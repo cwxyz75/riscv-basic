@@ -315,18 +315,20 @@ those of the `qemu-system-riscv64` processes already running on the machine, wou
 else `os.cpu_count`). With more harts in flight than cores, each hand-over of the big lock waits for the host to run the next hart, and
 boots stall or fail timing tests for no fault of the kernel (T266, "Fixer (2026-11-28)"). The refusal names the rule, the harts asked
 for, the boots in flight with their pids and harts, and the cores, and the harness exits with status 3. A boot under instruction
-counting (`OS_ICOUNT`, record and replay) counts as one, as QEMU runs all its harts on one thread. Every QEMU the OS track's
-scripts start goes through `scripts/host_cores.py` (`spawn`: the count, the decision and the exec under one lock shared by every
-checkout on the machine): `os_boot_test.py` and the scripts built on it (`chaos.py`, `os_repeat.py`, `entropy_boot_test.py`), the
-serial sessions (`s4a_serial_test.py` and the tests built on it), `kaslr_check.py` and `bench_release.py`. `scripts/chaos.py` packs its
-boots so the harts in flight never exceed the cores (a small boot may go ahead of a large one by one seed at most), leaves out a hart
-count above the cores when it chose the counts, and refuses one asked for with `--smp`; `make os-boot-test-checked` runs its eight-hart
-boot at `min(8, cores)`. `OS_ALLOW_OVERCOMMIT=1` lets an overcommitted boot run, for an experiment: the harness then says, at the
+counting (`OS_ICOUNT`, record and replay) counts as one, as QEMU runs all its harts on one thread. Every OS-track boot goes
+through `scripts/host_cores.py` (`spawn`: the count, the decision and the exec under one lock shared by every checkout and user on the
+machine): `os_boot_test.py` and the scripts built on it (`chaos.py`, `os_repeat.py`, `entropy_boot_test.py`), the serial sessions
+(`s4a_serial_test.py` and the tests built on it), `kaslr_check.py`, `bench_release.py`, and the interactive `make os-run` and `make
+os-release-run` (`host_cores.py --exec`). The one exception is `entropy_boot_test.py`'s `dumpdtb` call, which writes the device tree
+and exits before any hart runs. `scripts/chaos.py` packs its boots so the harts in flight never exceed the cores (a small boot may go
+ahead of a large one by one seed at most), leaves out a hart count above the cores when it chose the counts, refuses one asked for with
+`--smp`, refuses a run whose largest boot does not fit beside the boots already running, and stops when the harness refuses a boot;
+each refusal exits 3. `make os-boot-test-checked` runs its eight-hart boot at `min(8, cores)`. `OS_ALLOW_OVERCOMMIT=1` lets an overcommitted boot run, for an experiment: the harness then says, at the
 boot's start and at the end of the run, that the run is overcommitted and its timing results are not evidence. `host_cores.py
 --self-test` (in the docs check and the feature gate) checks the rule, the parsing of QEMU's command lines, the packing, and
 `chaos.py --dry-run` (the scheduler with made-up boots on a made-up host of four cores). On a hosted runner (four cores) every
-target boots at four harts or fewer, one boot at a time; `SOAK_JOBS` above 1 runs targets side by side, and their boots are refused
-when their harts do not fit.
+target boots at four harts or fewer, one boot at a time; `SOAK_JOBS` above 1 runs targets side by side, and a boot whose harts do
+not fit is refused: `tier.py` reports that target as REFUSED, not FAIL.
 
 **Timing.** `make soak` runs its targets one at a time (`SOAK_JOBS`, default 1) and ends with one line per target: PASS or FAIL, its
 wall time, and the log of a failing one under `target/tier/` (`scripts/tier.py run`). The tests follow the host's clock, so several

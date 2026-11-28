@@ -36,9 +36,10 @@ change (OD95 and SCHED-SMP-SPEC stand). Recorded as **OD183**. What was built:
 - **The rule in the harness** (`scripts/host_cores.py`): a boot whose harts, added to those of every `qemu-system-riscv64` already
   running on the machine, would exceed the host's cores is refused before its QEMU starts, with exit status 3 and a message naming
   the rule, the harts asked for, the boots in flight (pid and harts) and the cores. The count, the decision and the exec are under one
-  machine-wide lock, so two boots that start at once cannot both miss the other. Every QEMU the OS track's scripts start passes it:
+  machine-wide lock, so two boots that start at once cannot both miss the other. Every OS-track boot passes it:
   `os_boot_test.py` (and `chaos.py`, `os_repeat.py`, `entropy_boot_test.py` through it), `s4a_serial_test.py` and the serial tests
-  built on it, `kaslr_check.py`, `bench_release.py`. `OS_ALLOW_OVERCOMMIT=1` overrides it for an experiment; the run then says, at the
+  built on it, `kaslr_check.py`, `bench_release.py`, `make os-run` and `make os-release-run` (only `entropy_boot_test.py`'s `dumpdtb`, which
+  runs no hart, does not). `OS_ALLOW_OVERCOMMIT=1` overrides it for an experiment; the run then says, at the
   boot's start and at its end, that it is overcommitted and its timing results are not evidence.
 - **The runs that broke it**: `chaos.py` packs its boots so the harts in flight never exceed the cores, and leaves out the eight-hart
   boots on a host with fewer than eight cores (saying so first and last; an explicit `--smp 8` there is refused).

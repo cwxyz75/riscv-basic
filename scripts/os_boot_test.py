@@ -1708,8 +1708,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    status = main()
-    # OD183: an overcommitted run says so last as well as first, where a reader of its result looks (every mode: --neg too)
-    for w in host_cores.WARNINGS:
-        print(f"note: {w}")
-    sys.exit(status)
+    # (OD183: an overcommitted run's closing note is host_cores's, at exit)
+    sys.exit(main())

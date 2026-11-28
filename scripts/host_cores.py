@@ -4,6 +4,8 @@
     host_cores.py --self-test        the rule, the parsing of QEMU's command lines and the packing, on made-up hosts (no emulator)
     host_cores.py --cap N LABEL      print min(N, the host's cores) for a target that fits its hart count to the host, and say
                                      loudly on stderr when it was cut (`make os-boot-test-checked`'s eight-hart boot)
+    host_cores.py --exec QEMU ARG... check the rule under the lock and exec QEMU in place of this process (`make os-run`,
+                                     `make os-release-run`: an interactive boot is counted like any other)
 
 Why. The big kernel lock is a FIFO ticket lock (OD95). With more harts in flight than the host has cores, each hand-over waits until
 the host runs the vCPU thread whose turn it is, and the guest's time runs unevenly against the host clock: lock-heavy tests run up to a
@@ -41,6 +43,16 @@ RULE = "OD183: no more harts in flight than the host has cores"
 WARNINGS = []
 
 
+def _say_warnings_last():
+    """OD183: an overcommitted run says so last as well as first, where a reader of its result looks (every script that boots)."""
+    for w in dict.fromkeys(WARNINGS):
+        print(f"note: {w}", flush=True)
+
+
+import atexit  # noqa: E402
+atexit.register(_say_warnings_last)
+
+
 def host_cores():
     """The cores this process may run on."""
     try:
@@ -54,13 +66,15 @@ def overridden(env=None):
 
 
 def smp_harts(value):
-    """The harts of a `-smp` value: `8`, `4,sockets=1`, `cpus=8`, `sockets=2,cores=2` (the product, as QEMU computes it)."""
+    """The harts of a `-smp` value: `8`, `4,sockets=1`, `cpus=8`, `maxcpus=4` (QEMU then starts maxcpus), `sockets=2,cores=2`
+    (the product, as QEMU computes it)."""
     parts = value.split(",")
     if parts[0].isdigit():
         return int(parts[0])
     opts = dict(p.split("=", 1) for p in parts if "=" in p)
-    if opts.get("cpus", "").isdigit():
-        return int(opts["cpus"])
+    for k in ("cpus", "maxcpus"):
+        if opts.get(k, "").isdigit():
+            return int(opts[k])
     n = 1
     for k in ("sockets", "dies", "clusters", "cores", "threads"):
         if opts.get(k, "").isdigit():
@@ -87,12 +101,13 @@ def threads_of(argv):
 
 
 def parse_ps(text):
-    """[(pid, harts, host threads)] of the QEMU processes in `ps -o pid=,args=` output."""
+    """[(pid, harts, host threads)] of the QEMU processes in `ps -o pid=,args=` output. `ps` joins the words with spaces, so the
+    emulator is found by its name ending a word (a path with a space in it still matches) and its arguments are the words after it."""
     out = []
     for line in text.splitlines():
-        words = line.split()
-        if len(words) >= 2 and words[0].isdigit() and os.path.basename(words[1]) == QEMU:
-            out.append((int(words[0]), *threads_of(words[1:])))
+        m = re.match(rf"\s*(\d+)\s+(?:\S.*?/)?{QEMU}(?=\s|$)(.*)$", line)
+        if m:
+            out.append((int(m.group(1)), *threads_of(m.group(2).split())))
     return out
 
 
@@ -154,7 +169,8 @@ def check(argv, cores=None, scan=None, env=None, warn=True):
     if not ok:
         refuse(msg)
     if msg and warn:
-        WARNINGS.append(msg)
+        if msg not in WARNINGS:
+            WARNINGS.append(msg)
         print(f"boot {msg}", file=sys.stderr, flush=True)
     return msg
 
@@ -164,9 +180,18 @@ def _lock_file():
     for d in ("/tmp", tempfile.gettempdir()):
         path = os.path.join(d, "riscv-os-qemu-admission.lock")
         try:
-            return open(path, "a")
+            # (readable and writable by every user, so another user's boots share it; flock needs no write access to an existing one)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+            try:
+                os.fchmod(fd, 0o666)
+            except OSError:
+                pass  # (another user's file)
+            return os.fdopen(fd, "r+")
         except OSError:
-            continue
+            try:
+                return open(path, "r")
+            except OSError:
+                continue
     refuse("cannot open the admission lock in /tmp or the temp directory, so the count of harts in flight could race "
            f"({RULE})")
 
@@ -245,7 +270,8 @@ def self_test():
     results["only OS_ALLOW_OVERCOMMIT=1 overrides"] = check_status([QEMU, "-smp", "4"], 4, [(5, 2, 2)], {OVERRIDE: "yes"}) == REFUSED
     WARNINGS.clear()
     # what a command line asks for
-    results["-smp forms"] = [smp_harts(v) for v in ("8", "4,sockets=1", "cpus=6", "sockets=2,cores=2", "maxcpus=4")] == [8, 4, 6, 4, 1]
+    results["-smp forms"] = [smp_harts(v) for v in ("8", "4,sockets=1", "cpus=6", "sockets=2,cores=2", "maxcpus=4",
+                                                       "cores=4,maxcpus=8", "sockets=1")] == [8, 4, 6, 4, 4, 8, 1]
     results["no -smp is one hart"] = threads_of(["-machine", "virt"]) == (1, 1)
     results["record and replay run on one thread"] = threads_of(["-smp", "8", "-icount", "shift=1,rr=record,rrfile=x"]) == (8, 1)
     results["-machine none runs no hart"] = threads_of(["-machine", "none", "-netdev", "user,id=u0"]) == (0, 0)
@@ -253,8 +279,10 @@ def self_test():
           f"  102 {QEMU} -machine none -nographic\n"
           f"  103 python3 scripts/os_boot_test.py {QEMU}\n"
           f"  104 /usr/bin/{QEMU}-wrapper -smp 4\n"
-          f"  105 {QEMU} -icount shift=0,sleep=off -smp 2\n")
-    results["ps output: only QEMU itself, with its harts"] = parse_ps(ps) == [(101, 8, 8), (102, 0, 0), (105, 2, 1)]
+          f"  105 {QEMU} -icount shift=0,sleep=off -smp 2\n"
+          f"  106 /Applications/My Tools/bin/{QEMU} -smp 3\n")
+    results["ps output: only QEMU itself, with its harts (a path with a space too)"] = (
+        parse_ps(ps) == [(101, 8, 8), (102, 0, 0), (105, 2, 1), (106, 3, 3)])
     results["the scan of this host runs"] = isinstance(in_flight(), list)
     # the packing of several boots on one host
     def schedule(smps, seeds, budget):
@@ -288,7 +316,18 @@ def self_test():
         and "NOT RUN at 8 harts" in r.stdout and "smp=8" not in r.stdout)
     r = subprocess.run([sys.executable, chaos, "none", "1", "--smp", "2,8", "--dry-run", "--cores", "4"], capture_output=True,
                        text=True, env={k: v for k, v in os.environ.items() if k != OVERRIDE})
-    results["chaos.py refuses an explicit 8-hart count on 4 cores"] = r.returncode == 2 and "OD183" in r.stderr
+    results["chaos.py refuses an explicit 8-hart count on 4 cores"] = r.returncode == REFUSED and "OD183" in r.stderr
+    def dry(*args):
+        return subprocess.run([sys.executable, chaos, "none", "1..2", "--dry-run", *args], capture_output=True, text=True,
+                              env={k: v for k, v in os.environ.items() if k != OVERRIDE})
+    r = dry("--cores", "8", "--others", "2")
+    results["chaos.py refuses a run whose 8-hart boots do not fit beside 2 harts of other boots on 8 cores"] = (
+        r.returncode == REFUSED and "does not fit" in r.stderr and "ok " not in r.stdout)
+    r = dry("--cores", "8", "--others", "2", "--smp", "2,4")
+    results["but runs its 2- and 4-hart boots in the 6 that are left"] = (
+        r.returncode == 0 and "harts in flight: at most 6 of 6" in r.stdout and "4/4 boots passed" in r.stdout)
+    r = dry("--cores", "1")
+    results["chaos.py refuses a run left with no hart count (one core)"] = r.returncode == REFUSED and "boot nothing" in r.stderr
     # the cap of a target's hart count
     results["the cap cuts 8 to 4 on 4 cores"] = cap(8, "test", cores=4, env={}) == 4
     results["the cap keeps 8 on 10 cores"] = cap(8, "test", cores=10, env={}) == 8
@@ -301,6 +340,16 @@ def self_test():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(self_test())
+    if len(sys.argv) >= 3 and sys.argv[1] == "--exec" and os.path.basename(sys.argv[2]) == QEMU:
+        import fcntl
+        lock = _lock_file()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        check(sys.argv[2:])
+        # (the lock's descriptor is close-on-exec, so it is released once QEMU has replaced this process and the next count sees it)
+        atexit.unregister(_say_warnings_last)
+        _say_warnings_last()
+        sys.stdout.flush()
+        os.execvp(sys.argv[2], sys.argv[2:])
     if len(sys.argv) == 4 and sys.argv[1] == "--cap" and sys.argv[2].isdigit():
         print(cap(int(sys.argv[2]), sys.argv[3]))
         sys.exit(0)
