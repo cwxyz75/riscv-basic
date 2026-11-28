@@ -475,15 +475,16 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     let me = any_state(|s| leave_record(s, code, whole));
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {
+            // (the siblings first: this leave is now the only one that will wake them, so nothing comes between the mark and the wake)
+            if first {
+                wake_threads_of(pid);
+            }
             notify(); // waiters on this thread
                       // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the
                       // leave that marked it so. A plain `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill,
                       // which woke them all as it marked it, or by an earlier whole exit, which did the same) every sibling has been woken and sees the
                       // mark before it sleeps again. Waking all of them on every exit is quadratic in the thread count: 2047 exits took minutes at
                       // four harts, and so did a kill of a process with 2000 suspended threads, each of which woke the rest as it died (T290)
-            if first {
-                wake_threads_of(pid);
-            }
         }
         Some((pid, true, _, _)) => {
             teardown(pid);

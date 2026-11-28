@@ -1615,12 +1615,16 @@ pub fn exit() -> ! {
         #[cfg(feature = "fault-early-reap")]
         {
             let me = running_here();
-            // (taken under the thread table, dropped after it is let go: freeing a stack takes a lock that comes before the table's)
+            // (taken under the thread table, dropped after it is let go: K5, no thread-table guard is held while a stack is freed)
             let freed = kernel().threads.get_mut(&me).and_then(|t| t.stack.take());
             drop(freed);
             // (and the thread goes on running kernel code on the freed stack, as one freed early would: a few kilobytes of frames, past
             // the line the free left unpoisoned for its own frames; the switch alone is too shallow to reach it)
             core::hint::black_box(early_reap_frames(8));
+            // (then the slot is handed out again at once, here: the free list is last in, first out, so this takes the slot just freed and
+            // its check stops the kernel; left to another hart's next spawn, that hart could zero the stack under this thread first and
+            // the kernel would die of a wild fault instead of the report)
+            drop(crate::kstack::alloc());
         }
         reschedule();
     });

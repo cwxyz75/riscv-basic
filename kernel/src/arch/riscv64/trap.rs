@@ -836,13 +836,14 @@ fn trap_body(frame: &mut TrapFrame) {
 #[inline(never)] // (a frame of its own: folded into `trap_body` it deepens every kernel path that starts with a trap, KT13)
 fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
     let hart = crate::percpu::this().index.load(Ordering::Relaxed);
-    // SAFETY (of the walk, which is safe code over `RamOnly`'s reads): the root is the kernel's, set once at boot, and its top-level entries never change
-    // (OD41). Below them, the kernel's table frames are never freed while the kernel runs: the heap window and the stack window only ever add mappings
-    // (`heap::grow`, `kstack::make_slot`; slots are kept for good), and the one path that unmaps (`kstack::map_slot` undoing a slot it could not finish,
-    // which may free a level-0 table it made in the same call, under `KPT`) touches addresses no thread was given. A walk racing an edit reads each entry
-    // once, an aligned 64-bit read: the entry before the edit or after it. And `RamOnly` reads nothing outside the RAM the direct map covers, so even a
-    // table frame freed and reused under the walk (which the rule above excludes) gives a wrong answer, at worst one needless flush and retry, never a
-    // read of an unmapped address. The worst a wrong "mapped" costs is that retry: the second fault at the same place is reported as before.
+    // Why the walk is safe with no lock (it is safe code over `RamOnly`'s reads): the guarantee is `RamOnly`, which reads nothing outside the usable RAM
+    // the direct map covers, where every table frame lives, so no entry the walk follows, however stale, makes it read an unmapped address, fault in the
+    // fault handler or recurse. The root is the kernel's, set once at boot, and its top-level entries never change (OD41); a walk racing an edit reads each
+    // entry once, an aligned 64-bit read: the entry before the edit or after it. The windows' tables are kept for good (`heap::grow` and
+    // `kstack::make_slot` only add; `kstack::map_slot`'s undo of a slot it could not finish may free a table it made in the same call), but tables under
+    // the kernel's lazy regions are pruned when the self-tests unmap them (`PageTable::unmap`): a walk that meets a table freed and reused under it gives a
+    // wrong answer, nothing worse. A wrong "mapped" costs one needless flush and retry (the second fault at the same place is reported as before), a wrong
+    // "not mapped" sends the fault on to the locked path, as before T82.
     let allowed = kmem::kernel_table()
         .translate_unlocked(&kmem::RamOnly, frame.stval)
         .is_some_and(|t| match access {

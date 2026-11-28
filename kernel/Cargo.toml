@@ -78,8 +78,8 @@ fault-skip-fp-save = []
 # it must then stay asleep, and the test that guards the forced wake must fail.
 fault-skip-forced-touch = []
 # (L11d) the scheduler's negative controls: pokes are dropped (and an idle hart takes no tick, as in tickless idle, so the poke is its only
-# wake), a hart never pulls, an exiting detached thread's stack is freed before its switch completes (and its record kept: the poison
-# of the freed stack must stop the kernel, T164).
+# wake), a hart never pulls, an exiting thread's stack is freed before its switch completes (and its record kept: the poison of the freed
+# stack must stop the kernel, T164).
 fault-skip-poke = []
 fault-skip-entry-check = []
 # T188 item 5: `senvcfg.CBZE` is not set, so a user `cbo.zero` traps (`vector_state_is_private_to_each_thread_and_process` must fail)

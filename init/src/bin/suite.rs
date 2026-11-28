@@ -23080,7 +23080,8 @@ fn abi_nr_spawn() -> usize {
 /// NO_MEMORY, with nothing changed and no kernel panic. A job with no limits holds a child that is blocked in a wait; the suite first gives
 /// it suspended threads on a caller stack (none runs or touches memory) until no kernel stack slot is left free (`debug_stat` 220), so the
 /// next thread needs a slot made from fresh frames; then commits VMOs in that job until the kernel has no frame left; then `thread_spawn`
-/// and `process_start` are refused (the second process was made before the drain). Everything is given back, and the job's use, the
+/// and `process_start` are refused (the second process was made before the drain), and the kernel says a stack slot could not be made
+/// (`debug_stat` 221), so the refusal is the one this test is about. Everything is given back, and the job's use, the
 /// leak oracles of the boot and a retried start show nothing was lost. While the frames are out the suite touches no new page of its own:
 /// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
 /// (each dying thread woke every sibling: quadratic, minutes at four harts).
@@ -23110,10 +23111,15 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
     };
     // (written now: no page of these is touched for the first time while the frames are out)
     let mut threads = vec![0u64; MOST];
-    let mut vmos = vec![0u64; 64];
+    // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4) as usize];
     let (mut nt, mut nv) = (0usize, 0usize);
     let mut refused: Option<(usize, Option<S>)> = None;
     let mut started = None;
+    // (what is only judged once the memory is back: a status no drain expects, and the stack refusals before and after step 3)
+    let mut odd: Option<(u64, usize, Option<S>)> = None;
+    let mut stack_refusals = (0u64, 0u64);
+    let mut moved = false;
     let r = (|| -> Outcome {
         // 1. every free kernel stack slot taken, while memory is plentiful
         while sys::debug_stat(220) > 0 && nt < MOST {
@@ -23142,15 +23148,18 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
                         Some(S::Ok) => off += slice,
                         Some(S::NoMemory) if slice == 1 => break 'drain,
                         Some(S::NoMemory) => break,
-                        other => ensure!(false, "commit at page {off} of VMO {nv}: {other:?}"),
+                        other => {
+                            odd = Some((off, nv, other));
+                            break 'drain;
+                        }
                     }
                 }
             }
         }
-        ensure!(
-            nv < vmos.len(),
-            "{nv} VMOs of 32 MiB and the frames are not out"
-        );
+        if odd.is_some() || nv == vmos.len() {
+            return Ok(()); // (judged below, with the memory back: a failure message needs pages of its own)
+        }
+        stack_refusals.0 = sys::debug_stat(221);
         // 3. a thread now needs a kernel stack from frames that are not there: NO_MEMORY (a few may still find frames another hart's
         // cache or a free gave back)
         for k in 0..64 {
@@ -23166,6 +23175,7 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
                 }
             }
         }
+        stack_refusals.1 = sys::debug_stat(221);
         started = Some(st(sys::process_start(
             p2,
             0x1_0000,
@@ -23173,6 +23183,7 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
             theirs2,
             0,
         )));
+        moved = started == Some(Some(S::Ok));
         Ok(())
     })();
     // the memory back before anything else (a failure message needs pages of its own)
@@ -23180,9 +23191,18 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
         sys::handle_close(v);
     }
     let checks = r.and_then(|()| -> Outcome {
+        ensure!(odd.is_none(), "a commit while draining: {odd:?}");
+        ensure!(
+            nv < vmos.len(),
+            "{nv} VMOs of 32 MiB and the frames are not out"
+        );
         ensure!(
             matches!(refused, Some((_, Some(S::NoMemory)))),
             "thread_spawn with no frames left: {refused:?}"
+        );
+        ensure!(
+            stack_refusals.1 > stack_refusals.0,
+            "the refusal did not come from the kernel stack (slots refused {stack_refusals:?})"
         );
         ensure!(
             matches!(started, Some(Some(S::NoMemory))),
@@ -23204,7 +23224,10 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
                 theirs2,
                 0,
             )) {
-                Some(S::Ok) => break,
+                Some(S::Ok) => {
+                    moved = true;
+                    break;
+                }
                 Some(S::NoMemory) if sys::clock_get() < t0 + 5000 => rt::io::nap(5),
                 other => ensure!(false, "the retried start: {other:?}"),
             }
@@ -23230,6 +23253,9 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
         .and_then(|()| job_use_settles(j, 2, 0, 3000));
     for h in [p, m, p2, mine2, j, root] {
         sys::handle_close(h);
+    }
+    if !moved {
+        sys::handle_close(theirs2); // (a start that never went through left the bootstrap end with us)
     }
     checks?;
     ended

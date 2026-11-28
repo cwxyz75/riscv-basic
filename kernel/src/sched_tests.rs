@@ -618,7 +618,7 @@ fn a_freed_stack_that_is_written_is_caught() -> Outcome {
     const WORD: usize = 100; // (above the guard words, far below anything a thread would have used)
     for _ in 0..8 {
         let s = crate::kstack::alloc().ok_or("a kernel stack")?;
-        let (slot, bottom) = (s.slot(), s.bottom());
+        let slot = s.slot();
         // a free and a take with nothing written in between: nothing is reported (the free list is last in, first out)
         crate::kstack::catch_poison(slot);
         drop(s);
@@ -633,10 +633,8 @@ fn a_freed_stack_that_is_written_is_caught() -> Outcome {
             "the word reported of a freed stack nobody wrote",
         )?;
         crate::kstack::catch_poison(slot);
-        drop(again);
-        // SAFETY: the slot's stack pages stay mapped for good and word WORD is inside the stack; the stack is free, and nothing else uses
-        // it (this is the write of a thread still running on a freed stack, made on purpose).
-        unsafe { core::ptr::write_volatile((bottom as *mut u64).add(WORD), 0x1234) };
+        // (freed with one word written after the poison and before the slot is on the free list, so no other hart can be using it)
+        crate::kstack::free_written(again, WORD, 0x1234);
         let third = crate::kstack::alloc().ok_or("the stack a third time")?;
         let caught = crate::kstack::caught_poison();
         if third.slot() != slot && caught.is_none() {

@@ -554,9 +554,14 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     }
     // 220 (T160; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the kernel stack slots that are free (made, with their
     // frames, and not in use), so a test can use them all up and know the next thread needs a slot made from fresh frames
-    if a[1] == 220 {
+    // 221: how many times a kernel stack slot could not be made for want of memory (a test that drains the frames sees its refusal came from there)
+    if a[1] == 220 || a[1] == 221 {
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        return crate::kstack::free_slots() as u64;
+        return if a[1] == 220 {
+            crate::kstack::free_slots() as u64
+        } else {
+            crate::kstack::slots_refused()
+        };
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
