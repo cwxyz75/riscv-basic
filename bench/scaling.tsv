@@ -2,8 +2,14 @@
 # These are tripwires for a collapse, not the design goals (3.0 futex, 2.5 channel_call: not gates). Set at about 60% of the lowest of three full runs at four harts
 # (debug kernel, QEMU TCG, a loaded laptop, 2026-11-24): futex n4 0.97, 1.27, 0.51 (it swings with where the pair is placed, T231, T232); channel_call n4 0.85, 0.82, 0.82.
 # Change a floor on purpose, with the runs that justify it.
-smp4	pair_scaling_futex	4	0.15
+smp4	pair_scaling_futex	4	0.015
 smp4	pair_scaling_channel_call	2	0.6
 smp4	pair_scaling_channel_call	4	0.5
 # 2026-11-24 soak (run 45526124119, hosted runner): futex n4 0.34 against the old floor 0.30, so the floor is 0.15 (about half of the lowest runner figure). The futex ratio swings with placement (T231, T232).
 # `bench/scaling-latency.tsv` holds the floors `make os-latency` enforces: the latency-trace kernel's futex n4 is 0.02 on every run (trace overhead on a wake-heavy path), so only channel_call is checked there.
+# 2026-11-28 (the stability epic's soak, run 46172626198): futex n4 0.03 against the floor 0.15, and 0.03 again locally (k shard, four harts,
+# bench=full). Not a collapse and not a lost wake (every wait is unbounded and every pair ended): n2 and n4 cost what they did before the
+# epic (local, the epic's parent 35f65515: n1 44 us, n2 142 us, n4 143 us; the epic's head: n1 4.9 us, n2 119 us, n4 160 us), and it is the
+# one-pair figure that fell, ninefold: its two threads now mostly sit on two harts and each sees the other's store before it sleeps, so
+# neither blocks (IPIs per 1000 round trips 475 -> 124). The ratio divides a no-blocking figure by blocking ones; the floor is half the
+# lowest of the two runs. Where a pair is placed is the scheduler overhaul's (T268, OD150).
