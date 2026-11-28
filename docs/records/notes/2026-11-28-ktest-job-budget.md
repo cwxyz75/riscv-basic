@@ -50,7 +50,8 @@ hart count, debug and release, is the evidence that `before + 1` is not where th
 The plain two-hart boot and the AB3 boot were the same shard at the same hart count. Now: one hart under `aslr=off` (HD2's first-fit
 placements and `programs_are_placed_at_random`'s `aslr=off` branch), and two harts with the `ff=` counters and random placement on.
 Every configuration the three boots covered still runs in smoke: random placement at two and four harts, `aslr=off` at one,
-counters across the 32-bit boundaries at two, counters from zero at one and four. No test is retagged or leaves smoke: the kill
+counters across the 32-bit boundaries at two, counters from zero at one and four (and at two in `abi`'s shuffle boot, release, ASLR
+on; random placement at one hart also runs in `os-count`, the shard under icount). No test is retagged or leaves smoke: the kill
 storms, the frames-run-out test and the block-device errors run in all three kernel-only debug boots (one, two, four harts) as before.
 
 Local, the new target one at a time: 1 min 59.6 s and 1 min 59.9 s warm (boots 57.4 s and 56.7 s, suite guest 48 s and 46 s), all
