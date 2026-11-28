@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use kcore::sched2::MS;
 
 type Outcome = Result<(), String>;
 type Test = (&'static str, fn() -> Outcome);
@@ -87,7 +88,7 @@ pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
             break None;
         }
         let start = thread::now_ns();
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
         let end = thread::now_ns();
         if end - start < stall_ns {
             continue;
@@ -127,6 +128,30 @@ fn stall_verdict(
             "no stall of {ms} ms was seen as a pause: {jumps} sleeps of 1 ms took at least {ms} ms, and the detector said {best:?} for the last"
         )),
     }
+}
+
+/// Hart 0's scheduler clock starts when the scheduler is built (T168 (3)): the boot thread, the first test's runner, has not been charged for the
+/// boot before `thread::init` (with the clock left at 0 its first charge was everything since the clock's zero), and hart 0's clock is within a
+/// slice of the real one.
+fn the_boot_thread_is_not_charged_for_boot() -> Outcome {
+    let cpu = thread::charge_and_cpu_ns();
+    let now = thread::now_ns();
+    let since = now.saturating_sub(thread::init_ns());
+    ensure(
+        thread::init_ns() > 0,
+        "the boot took no time before the scheduler was built: this check could not fail",
+    )?;
+    if cpu > since {
+        return Err(format!(
+            "the boot thread was charged {cpu} ns, but only {since} ns have passed since the scheduler was built at {} ns",
+            thread::init_ns()
+        ));
+    }
+    let lag = now.saturating_sub(thread::sched_clock_on(0));
+    ensure(
+        lag <= kcore::sched2::TIMESLICE,
+        &format!("hart 0's scheduler clock is {lag} ns behind the real one"),
+    )
 }
 
 fn timer_ticks_advance() -> Outcome {
@@ -180,7 +205,7 @@ fn sleep_wakes_on_time() -> Outcome {
     // (on the precise clock, AB2: a sleep is a number of milliseconds from the instant it starts, and the tick count of one hart
     // can differ by one from it)
     let t0 = thread::now_ns();
-    thread::sleep_ticks(5);
+    thread::sleep_ns(5 * MS);
     let elapsed_ns = thread::now_ns() - t0;
     ensure(
         (5_000_000..=(6 + LATE_TICKS) * 1_000_000 + 40_000_000).contains(&elapsed_ns), // (a real clock: a host stall adds to it)
@@ -190,7 +215,7 @@ fn sleep_wakes_on_time() -> Outcome {
 
 fn idle_runs_when_nothing_else_does() -> Outcome {
     let before = IDLE_SPINS.load(SeqCst);
-    thread::sleep_ticks(3);
+    thread::sleep_ns(3 * MS);
     ensure(
         IDLE_SPINS.load(SeqCst) > before,
         "the idle thread did not run while everything slept",
@@ -240,7 +265,7 @@ fn wbb_prepared_wake_is_kept(me: kcore::sched::Tid) -> Outcome {
                 if WBB_DONE.load(SeqCst) {
                     return;
                 }
-                thread::sleep_ticks(1);
+                thread::sleep_ns(MS);
             }
             WBB_RESCUED.store(true, SeqCst);
             thread::wake(me as u64);
@@ -306,20 +331,20 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
             "waker",
             NORMAL,
             |me| {
-                thread::sleep_ticks(3);
+                thread::sleep_ns(3 * MS);
                 while !WBB_WOKEN.load(SeqCst) && !thread::wake_counted(me as u64) {
-                    thread::sleep_ticks(1);
+                    thread::sleep_ns(MS);
                 }
                 for _ in 0..WBB_RESCUE_TICKS {
                     if WBB_WOKEN.load(SeqCst) {
                         return;
                     }
-                    thread::sleep_ticks(1);
+                    thread::sleep_ns(MS);
                 }
                 WBB_LOST.store(true, SeqCst);
                 while !WBB_WOKEN.load(SeqCst) {
                     thread::wake(me as u64);
-                    thread::sleep_ticks(1);
+                    thread::sleep_ns(MS);
                 }
             },
             me as usize,
@@ -379,7 +404,7 @@ fn producer_consumer_loses_no_wakeup() -> Outcome {
             ITEMS.fetch_add(1, SeqCst);
             thread::wake_one(q);
             if i % 7 == 0 {
-                thread::sleep_ticks(1); // let the consumer drain and block again
+                thread::sleep_ns(MS); // let the consumer drain and block again
             }
         }
         thread::join(c);
@@ -455,7 +480,7 @@ fn equal_priority_hogs_share_the_cpu() -> Outcome {
         HOG_B.store(0, SeqCst);
         let a = thread::spawn("hog-a", NORMAL, hog, 0);
         let b = thread::spawn("hog-b", NORMAL, hog, 1);
-        thread::sleep_ticks(80); // eight time slices each, give or take
+        thread::sleep_ns(80 * MS); // eight time slices each, give or take
         STOP.store(true, SeqCst);
         thread::join(a);
         thread::join(b);
@@ -480,7 +505,7 @@ fn settles(ticks: u64, mut ready: impl FnMut() -> bool) -> bool {
         if ready() {
             return true;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     ready()
 }
@@ -530,7 +555,7 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
             settles(SETTLE_TICKS, || DONE_COUNT.load(SeqCst) >= 1),
             "the waiter one wake_one released never finished",
         )?;
-        thread::sleep_ticks(2 + LATE_TICKS); // (a second waiter released by the one wake would show by now)
+        thread::sleep_ns((2 + LATE_TICKS) * MS); // (a second waiter released by the one wake would show by now)
         ensure_eq(
             DONE_COUNT.load(SeqCst),
             1,
@@ -593,7 +618,7 @@ fn sleeper(_: usize) {
 fn stack_guard_damage_is_detected() -> Outcome {
     clean(|| {
         let t = thread::spawn("sleeper", NORMAL, sleeper, 0);
-        thread::sleep_ticks(2 + LATE_TICKS); // it runs and blocks
+        thread::sleep_ns((2 + LATE_TICKS) * MS); // it runs and blocks
         ensure(thread::stacks_intact(), "guards intact before the damage")?;
         thread::debug_set_guard(t, false);
         ensure(
@@ -805,7 +830,7 @@ mod priority {
                 },
                 0,
             );
-            thread::sleep_ticks(30);
+            thread::sleep_ns(30 * MS);
             ensure_eq(
                 HOG_B.load(SeqCst),
                 0,
@@ -919,7 +944,7 @@ mod priority {
             // (nanoseconds on the real clock: there is no tick to round to)
             let start = thread::now_ns();
             let target = start + 3_000_000;
-            thread::sleep_ticks(3);
+            thread::sleep_ns(3 * MS);
             let end = thread::now_ns();
             match rs.judge(window_pause(start, end, bound_us, guest_time), bound_us) {
                 Verdict::Keep => {
@@ -1070,6 +1095,10 @@ mod priority {
 }
 
 pub const TESTS: &[Test] = &[
+    (
+        "the_boot_thread_is_not_charged_for_boot",
+        the_boot_thread_is_not_charged_for_boot,
+    ),
     ("timer_ticks_advance", timer_ticks_advance),
     ("threads_start_run_and_finish", threads_start_run_and_finish),
     ("many_threads_do_not_leak", many_threads_do_not_leak),

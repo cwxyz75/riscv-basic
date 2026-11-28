@@ -6,6 +6,7 @@ use crate::{smp, thread};
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::Ordering;
+use kcore::sched2::MS;
 
 type Test = (&'static str, fn() -> Result<(), String>);
 
@@ -107,7 +108,7 @@ fn wake_deltas(n: usize) -> alloc::vec::Vec<u64> {
             + percpu::hart(h).idle_suspend.load(Ordering::Relaxed)
     };
     let before: alloc::vec::Vec<u64> = (0..n).map(entries).collect();
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     (0..n)
         .map(|h| entries(h).saturating_sub(before[h]))
         .collect()
@@ -157,7 +158,7 @@ fn light_pair_harts(n: usize) -> usize {
             thread::spawn_free("light_b", 20, periodic_light, 0),
         )
     });
-    thread::sleep_ticks(20); // (let them settle in)
+    thread::sleep_ns(20 * MS); // (let them settle in)
     let took = harts_with_wakes(n);
     SLEEPER_STOP.store(true, Ordering::Relaxed);
     thread::join(a);
@@ -233,7 +234,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
         .collect();
     let state = |h: usize| percpu::hart(h).hart_state.load(Ordering::Acquire);
     let b0 = TICKS.load(Ordering::Relaxed);
-    thread::sleep_ticks(10);
+    thread::sleep_ns(10 * MS);
     let baseline = TICKS.load(Ordering::Relaxed) - b0; // (wakes in 10 ms with every hart online)
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut result = Ok(());
@@ -261,7 +262,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
         let (s0, n0, t0, t1, s1, n1) = loop {
             let (s0, n0) = (hart_window_snapshot(n), thread::now_ns());
             let t0 = TICKS.load(Ordering::Relaxed);
-            thread::sleep_ticks(10);
+            thread::sleep_ns(10 * MS);
             let t1 = TICKS.load(Ordering::Relaxed);
             let (s1, n1) = (hart_window_snapshot(n), thread::now_ns());
             let pause = match crate::pause::covering(n0, n1, 2_000) {
@@ -321,7 +322,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
                 result = Err("the last online hart went offline".into());
                 break;
             }
-            thread::sleep_ticks(5);
+            thread::sleep_ns(5 * MS);
             if TICKS.load(Ordering::Relaxed) <= t1 {
                 result = Err("the sleepers stopped with one hart online".into());
                 break;
@@ -389,7 +390,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
         percpu::hart(1).idle_suspend.load(Ordering::Relaxed),
         percpu::hart(1).idle_wfi.load(Ordering::Relaxed),
     );
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     // (one long idle is one entry, begun before the window: the count since boot is what shows it)
     let suspends = percpu::hart(1).idle_suspend.load(Ordering::Relaxed);
     let _ = s0;
@@ -405,10 +406,10 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     let before = thread::DEFAULT_AFFINITY.swap(2, Ordering::SeqCst);
     let t = thread::spawn("short_sleeper", 20, short_sleeper, 0);
     thread::DEFAULT_AFFINITY.store(before, Ordering::SeqCst);
-    thread::sleep_ticks(10); // (let it settle in)
+    thread::sleep_ns(10 * MS); // (let it settle in)
     let s1 = percpu::hart(2).idle_suspend.load(Ordering::Relaxed);
     let w1 = percpu::hart(2).idle_wfi.load(Ordering::Relaxed);
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     let suspends2 = percpu::hart(2).idle_suspend.load(Ordering::Relaxed) - s1;
     let wfis2 = percpu::hart(2).idle_wfi.load(Ordering::Relaxed) - w1;
     SLEEPER_STOP.store(true, Ordering::Relaxed);
@@ -488,7 +489,7 @@ fn wait_for(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
         if ready() {
             return true;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     ready()
 }
@@ -583,7 +584,7 @@ fn ipi_reaches_every_hart() -> Result<(), String> {
             )
         })
         .collect();
-    thread::sleep_ticks(30);
+    thread::sleep_ns(30 * MS);
     for (i, &(ipis, ticks)) in after.iter().enumerate().skip(1) {
         let h = percpu::hart(i);
         if h.ipis.load(Ordering::SeqCst) != ipis {
@@ -921,7 +922,7 @@ fn user_threads_run_in_parallel() -> Result<(), String> {
         a.map_err(|e| format!("{e:?}"))?,
         b.map_err(|e| format!("{e:?}"))?,
     );
-    thread::sleep_ticks(80);
+    thread::sleep_ns(80 * MS);
     let high = user::max_harts_in_user_mode();
     for (pid, tid) in [a, b] {
         user::end_process(pid, -7);
@@ -987,7 +988,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     for round in 0..120 {
         let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
-        thread::sleep_ticks(1 + (round % 3));
+        thread::sleep_ns((1 + (round % 3)) * MS);
         user::end_process(pid, -9);
         let code = user::finish(pid, tid);
         if code != -9 {
@@ -1062,7 +1063,7 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
             #[cfg(debug_assertions)]
             crate::irq::without(thread::dump_sched);
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     let result = (|| {
         let h = host.ok_or_else(|| {
@@ -1074,12 +1075,12 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
                     .collect::<alloc::vec::Vec<_>>()
             )
         })?;
-        thread::sleep_ticks(20); // the start-up traps settle (the first tick's full path records the epoch)
+        thread::sleep_ns(20 * MS); // the start-up traps settle (the first tick's full path records the epoch)
         let (takes0, ticks0) = (
             percpu::hart(h).bkl_takes.load(Ordering::Relaxed),
             percpu::hart(h).timer_ticks.load(Ordering::Relaxed),
         );
-        thread::sleep_ticks(80);
+        thread::sleep_ns(80 * MS);
         let takes = percpu::hart(h).bkl_takes.load(Ordering::Relaxed) - takes0;
         let ticks = percpu::hart(h).timer_ticks.load(Ordering::Relaxed) - ticks0;
         // (a thread that traps all the time is often between `user_mode_left` and `user_mode_entered`: `in_user` is no test of it)
@@ -1157,7 +1158,7 @@ fn kill_a_spinner_on_another_hart() -> Result<(), String> {
             user::finish(pid, tid);
             return Err(why);
         }
-        thread::sleep_ticks(2); // let the start-up IPIs settle
+        thread::sleep_ns(2 * MS); // let the start-up IPIs settle
         let (t0, before) = (crate::timer::now(), ipis());
         user::end_process(pid, -3);
         let code = user::finish(pid, tid);
@@ -1218,7 +1219,7 @@ fn process_churn(_: usize) {
         let code = match user::start(user::CRASH_ELF, mode) {
             Ok((pid, tid)) => {
                 if want < 0 && want > -100 {
-                    thread::sleep_ticks(round % 3);
+                    thread::sleep_ns((round % 3) * MS);
                     user::end_process(pid, want);
                 }
                 user::finish(pid, tid)
@@ -1259,7 +1260,7 @@ fn churn_watch(_: usize) {
     let start = crate::timer::now_ns();
     let mut last = start;
     while !CHURN_WATCH_STOP.load(Ordering::SeqCst) {
-        thread::sleep_ticks(100);
+        thread::sleep_ns(100 * MS);
         let now = crate::timer::now_ns();
         if now.saturating_sub(last) >= 10_000_000_000 {
             churn_watch_line(
@@ -1309,7 +1310,7 @@ fn churn_watch_line(secs: u64, window: u64) {
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn smp_churn_stress() -> Result<(), String> {
     use crate::user;
-    thread::sleep_ticks(10); // let earlier tests' exited threads be reaped before counting
+    thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
     let vmos_before = crate::irq::without(|| crate::kmem::get().vmos.count());
@@ -1367,7 +1368,7 @@ fn smp_churn_stress() -> Result<(), String> {
     if !wait_for(3000, || user::process_count() == 0) {
         return Err(String::from("processes are left"));
     }
-    thread::sleep_ticks(5);
+    thread::sleep_ns(5 * MS);
     if user::job_ledger() != (1, 0, 0, 0, 0, 0) {
         return Err(format!("job ledger {:?}", user::job_ledger()));
     }

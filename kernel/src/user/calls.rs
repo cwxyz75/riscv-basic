@@ -660,6 +660,18 @@ fn thread_spawn_steps(
     let creator = creator_prio(s);
     let _as = AsLocks::all(s)?;
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
+    spawn_and_register(s, (me, creator, a), prepared, pin)
+}
+
+/// `thread_spawn_steps` once the kernel stack is prepared: the call, then the spawn and its registration (the `Spawn` lives in this frame only:
+/// KT13).
+#[inline(never)]
+fn spawn_and_register(
+    s: &mut UserState,
+    (me, creator, a): (u64, kcore::sched::Prio, [u64; 6]),
+    prepared: thread::PreparedThread,
+    pin: Option<usize>,
+) -> Result<(u64, Tid), Status> {
     let spawn = spawn_in(s, me, creator, a)?;
     let handle = spawn.handle;
     Ok((handle, spawn_registered(s, prepared, spawn, pin)))

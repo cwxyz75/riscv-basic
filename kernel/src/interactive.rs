@@ -5,6 +5,7 @@
 //! `##` rewritten to `# #`, so no program can forge a verdict line.
 
 use crate::{console, thread, user};
+use kcore::sched2::MS;
 
 type Outcome = Result<(), String>;
 use alloc::format;
@@ -73,7 +74,7 @@ fn bridge_main(_: usize) {
             Err(abi::status::Status::PeerClosed) => return flush_output(&sock), // init is gone
             Err(_) => {}
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     flush_output(&sock);
 }
@@ -132,9 +133,9 @@ pub fn run() -> crate::report::Report {
         if user::process_count() == 0 && user::job_ledger() == (1, 0, 0, 0, 0, 0) {
             break;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
-    thread::sleep_ticks(3);
+    thread::sleep_ns(3 * MS);
     let dropped = DROPPED.load(core::sync::atomic::Ordering::Relaxed);
     tests.push((
         "interactive_no_input_was_dropped".into(),

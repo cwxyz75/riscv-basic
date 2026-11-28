@@ -7,6 +7,7 @@ use crate::{kmem, thread, user};
 use abi::status::Status;
 use alloc::format;
 use alloc::string::String;
+use kcore::sched2::MS;
 
 use crate::report::Outcome;
 
@@ -107,7 +108,7 @@ fn helper_main(_: usize) {
                     let _ = end.write(&msg);
                 }
                 b'D' => {
-                    thread::sleep_ticks(3);
+                    thread::sleep_ns(3 * MS);
                     let _ = end.write(&msg);
                 }
                 b'N' => {
@@ -140,7 +141,7 @@ fn helper_main(_: usize) {
                     let _ = end.write_with_vmo(&msg[..5], user::HELLO_ELF);
                 }
                 b'T' => {
-                    thread::sleep_ticks(3);
+                    thread::sleep_ns(3 * MS);
                     break;
                 }
                 _ => {} // 'S' and anything else: silence
@@ -164,7 +165,7 @@ fn bkl_is_released() -> Outcome {
     let probe_cycles = crate::timer::cycles_from_ns(40_000_000); // 40 ms of the counter
     let probe = |phase: &str| -> Outcome {
         smp::start_work(1, smp::WORK_BKL_PROBE, probe_cycles);
-        thread::sleep_ticks(60);
+        thread::sleep_ns(60 * MS);
         let r = smp::wait_work(1, 10 * crate::timer::timebase())
             .ok_or_else(|| format!("{phase}: no answer"))?;
         let (ok, fail) = (r & 0xffff_ffff, r >> 32);
@@ -197,13 +198,13 @@ fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
     if smp::started() < 2 {
         return Ok(());
     }
-    thread::sleep_ticks(20); // let the previous test's work on hart 1 drain
+    thread::sleep_ns(20 * MS); // let the previous test's work on hart 1 drain
     let before = thread::wake_stat(17);
     let ticks0 = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed);
     // (L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it)
-    thread::sleep_ticks(1000);
+    thread::sleep_ns(1000 * MS);
     let takes = thread::wake_stat(17) - before;
     let ticks = crate::percpu::hart(1)
         .timer_ticks
@@ -281,7 +282,7 @@ pub fn run_all() -> Report {
     while (user::process_count() != 0 || user::job_ledger().1 != 0)
         && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
     {
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     let took = thread::ticks().wrapping_sub(t0);
     if took > SETTLE_BUDGET_TICKS {
@@ -317,7 +318,7 @@ pub fn run_all() -> Report {
         if free_frames() == frames {
             break;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     push(
         "process_teardown_returns_every_frame",
@@ -381,7 +382,7 @@ pub fn run_all() -> Report {
             while (user::process_count() != 0 || user::dying::count() != 0)
                 && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
             {
-                thread::sleep_ticks(10);
+                thread::sleep_ns(10 * MS);
             }
             let _ = core::fmt::Write::write_fmt(
                 &mut crate::console::Console,
@@ -399,7 +400,7 @@ pub fn run_all() -> Report {
             Err(summary)
         },
     );
-    thread::sleep_ticks(3); // detached user threads and their stacks are freed as the hart switches away from them
+    thread::sleep_ns(3 * MS); // detached user threads and their stacks are freed as the hart switches away from them
     push(
         "no_kernel_thread_survives_init",
         if thread::thread_count() == threads_before {

@@ -270,6 +270,12 @@ pub fn init(boot_prio: Prio) {
     for h in 1..harts {
         sched.set_online(h, false);
     }
+    // hart 0's clock starts now, as a secondary's does when it joins (the clock runs: `dtb::init_timebase` set its rate): the boot thread's
+    // first charge is then for the time since here, not for the whole boot since the clock's zero (T168 (3); with RT budgets enforced that would
+    // book the boot to the boot thread's real-time share)
+    let now = now_ns();
+    INIT_NS.store(now, Ordering::Relaxed);
+    sched.set_clock(0, now);
     let boot = sched
         .adopt_current_on(
             0,
@@ -311,6 +317,22 @@ pub fn init(boot_prio: Prio) {
         .in_sched
         .store(true, Ordering::Release);
     SCHEDULER_READY.store(true, Ordering::Release);
+}
+
+/// The clock when `init` built the scheduler (hart 0's scheduler clock starts there).
+static INIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The clock when the scheduler was built (`init`).
+pub fn init_ns() -> u64 {
+    INIT_NS.load(Ordering::Relaxed)
+}
+
+/// Hart `h`'s scheduler clock (the time of its last settle).
+pub fn sched_clock_on(h: usize) -> u64 {
+    let was = irq::save_and_disable();
+    let t = sched().now_on(h);
+    irq::restore(was);
+    t
 }
 
 /// Set once `init` has finished: the secondary harts then join the scheduler.
@@ -1267,11 +1289,6 @@ pub fn timer_interrupt() -> bool {
     switch
 }
 
-/// Ticks (1 ms) to the scheduler's nanoseconds; "never" (`u64::MAX`) stays never.
-fn ticks_to_ns(t: u64) -> u64 {
-    t.saturating_mul(MS)
-}
-
 /// Nanoseconds since boot (the clock user mode sees; AB2).
 pub fn now_ns() -> u64 {
     crate::timer::now_ns()
@@ -1370,10 +1387,10 @@ pub fn wake_counted(tid: Tid) -> bool {
     })
 }
 
-/// Sleep for `ns` nanoseconds (or until woken): the same as `sleep_ticks`, at the clock's own resolution.
+/// Sleep until the clock reads `deadline` (or until woken). A loop: a stale entry on a wait queue can wake a sleeper early, and the sleep must not
+/// end before its deadline.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn sleep_ns(ns: u64) {
-    let deadline = now_ns().saturating_add(ns);
+fn sleep_until(deadline: u64) {
     loop {
         let done = irq::off(|| {
             if now_ns() >= deadline {
@@ -1393,48 +1410,29 @@ pub fn sleep_ns(ns: u64) {
     }
 }
 
-/// Sleep for `n` ticks (or until woken).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: ticks() + n: ticks far below u64::MAX and n is a kernel-chosen duration; the caller is a running thread
-pub fn sleep_ticks(n: u64) {
-    let deadline = now_ns().saturating_add(ticks_to_ns(n));
-    // A loop: a stale entry on a wait queue can wake a sleeper early, and the sleep must not
-    // end before its deadline.
-    loop {
-        let done = irq::off(|| {
-            if now_ns() >= deadline {
-                return true;
-            }
-            if sched()
-                .sleep_until_on(hart(), deadline)
-                .expect("running thread")
-            {
-                reschedule();
-            }
-            false
-        });
-        if done {
-            #[cfg(feature = "fault-rt-wake-late")]
-            if priority_of(current()).is_some_and(|p| p > crate::MAIN_PRIO) {
-                // (T284's planted delay: the kernel holds a real-time wake back 5 ms, in steps of 1 ms so that every timer it arms is
-                // near: a timer armed far ahead is one the emulator delivers late on some hosts, which the pause detector would rightly
-                // call the host's)
-                for _ in 0..5 {
-                    sleep_ns(MS);
-                }
-            }
-            #[cfg(feature = "fault-rt-wake-late-irqoff")]
-            if priority_of(current()).is_some_and(|p| p > crate::MAIN_PRIO) {
-                // (the twin: the kernel holds the hart 5 ms with interrupts off at every real-time wake, which delays this hart's timer
-                // interrupts too; seen on one hart only, it is not a pause of the host)
-                irq::off(|| {
-                    let until = now_ns().saturating_add(5 * MS);
-                    while now_ns() < until {
-                        core::hint::spin_loop();
-                    }
-                });
-            }
-            return;
+/// Sleep for `ns` nanoseconds (or until woken). (The kernel's tests sleep in milliseconds as `sleep_ns(n * MS)`: the tick-count shims went with
+/// the tick, T168 (2).)
+pub fn sleep_ns(ns: u64) {
+    sleep_until(now_ns().saturating_add(ns));
+    #[cfg(feature = "fault-rt-wake-late")]
+    if priority_of(current()).is_some_and(|p| p > crate::MAIN_PRIO) {
+        // (T284's planted delay: the kernel holds a real-time wake back 5 ms, in steps of 1 ms so that every timer it arms is
+        // near: a timer armed far ahead is one the emulator delivers late on some hosts, which the pause detector would rightly
+        // call the host's)
+        for _ in 0..5 {
+            sleep_until(now_ns().saturating_add(MS));
         }
+    }
+    #[cfg(feature = "fault-rt-wake-late-irqoff")]
+    if priority_of(current()).is_some_and(|p| p > crate::MAIN_PRIO) {
+        // (the twin: the kernel holds the hart 5 ms with interrupts off at every real-time wake, which delays this hart's timer
+        // interrupts too; seen on one hart only, it is not a pause of the host)
+        irq::off(|| {
+            let until = now_ns().saturating_add(5 * MS);
+            while now_ns() < until {
+                core::hint::spin_loop();
+            }
+        });
     }
 }
 

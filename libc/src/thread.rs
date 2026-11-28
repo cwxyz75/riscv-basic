@@ -36,8 +36,8 @@ pub struct Tcb {
     errno: c_int,
     state: AtomicU32,
     retval: *mut c_void,
-    /// The thread object's handle: 0 until the creator has stored it (a thread can start, and even
-    /// exit, before `pthread_create` returns).
+    /// The thread object's handle (0 for a detached thread): stored by the creator before the thread is resumed, so it is there from the
+    /// thread's first instruction.
     handle: AtomicU64,
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
@@ -217,6 +217,10 @@ pub unsafe extern "C" fn pthread_create(
     }
     // the creator's `pthread_t` is stored before the thread can run (a thread may read it at once)
     *out = t as PthreadT;
+    // A joinable thread is made SUSPENDED (EX1) and resumed only once its handle is in its TCB, so whoever holds its `pthread_t` (the thread
+    // itself, a joiner, a detacher) finds the handle there from the thread's first instruction: nobody waits for the creator to get round to it,
+    // which under strict priorities, with the creator below them, it might never do (T83 (7)). A detached thread has no handle and is not made
+    // suspended (nothing could resume it).
     let rec = rt::SpawnArgs {
         entry: thread_main as *const () as usize as u64,
         arg: t as u64,
@@ -225,7 +229,7 @@ pub unsafe extern "C" fn pthread_create(
         flags: if detached {
             rt::abi::spawn::DETACHED
         } else {
-            0
+            rt::abi::spawn::SUSPENDED
         },
         ..Default::default()
     };
@@ -234,25 +238,40 @@ pub unsafe extern "C" fn pthread_create(
     rt::sys::handle_close(me);
     if r.status != 0 {
         drop(Box::from_raw(t));
+        *out = 0;
         return EAGAIN;
     }
     // (a detached thread may already have run and freed `t`: it is not touched again)
-    if !detached {
-        (*t).handle.store(r.a1 as u64, Ordering::SeqCst);
+    if detached {
+        return 0;
     }
+    let handle = r.a1 as u64;
+    (*t).handle.store(handle, Ordering::SeqCst);
+    let resumed = rt::sys::thread_resume(handle).status;
+    if resumed == rt::abi::status::Status::BadState as i32 {
+        // (the thread has ended without running a line: its process is being killed; nothing else holds `t`)
+        rt::sys::handle_close(handle);
+        drop(Box::from_raw(t));
+        *out = 0;
+        return EAGAIN;
+    }
+    // (any other refusal means the handle was taken from under the creator, by a program that used the `pthread_t` before `pthread_create`
+    // returned: the thread could never run, so this is loud rather than a thread parked for ever)
+    assert!(
+        resumed == 0,
+        "pthread_create: thread_resume refused ({resumed})"
+    );
     0
 }
 
-/// The thread object's handle, once the creator has stored it (a thread can start, and even exit, before
-/// `pthread_create` returns).
+/// The thread object's handle: in the TCB before the thread first runs (`pthread_create` resumes it only then), so whoever holds a joinable
+/// thread's `pthread_t` finds it there.
 unsafe fn handle_of(t: *mut Tcb) -> u64 {
-    loop {
-        let h = (*t).handle.load(Ordering::SeqCst);
-        if h != 0 {
-            return h;
-        }
-        rt::sys::thread_yield();
-    }
+    let h = (*t).handle.load(Ordering::SeqCst);
+    // (a joinable thread without its handle is the hand-off broken: a thread ran before its creator stored it, T83 (7); the C transcript's
+    // self-detaching threads end the program here if that ever comes back)
+    assert!(h != 0, "a joinable thread has no handle in its TCB");
+    h
 }
 
 #[no_mangle]
@@ -294,6 +313,9 @@ pub unsafe extern "C" fn pthread_detach(th: PthreadT) -> c_int {
     let old = (*t).state.fetch_or(DETACHED, Ordering::SeqCst);
     if old & DETACHED != 0 {
         return EINVAL; // already detached (a second detach, or a thread made detached): nothing to do
+    }
+    if (*t).main {
+        return 0; // (the main thread has no handle, and its TCB lives as long as the process)
     }
     rt::sys::handle_close(handle_of(t));
     if old & EXITED != 0 {
