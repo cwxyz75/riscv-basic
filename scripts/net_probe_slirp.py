@@ -8,6 +8,9 @@ answers, and writes everything it saw to a pcap.  Needs only the Python standard
 """
 import os, socket, struct, subprocess, sys, time, random, tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemu_monitor  # noqa: E402  (unix sockets for QEMU's listeners, and host forwards slirp binds itself)
+
 QEMU = os.environ.get("QEMU", "qemu-system-riscv64")
 GMAC = bytes.fromhex("525400123456")
 BCAST = b"\xff" * 6
@@ -48,8 +51,10 @@ def parse_dhcp_options(p):
     return opts
 
 class Guest:
-    def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=3)
+    def __init__(self, path):
+        # (the slirp QEMU's `-netdev stream,server=on` on a unix socket: the socket netdev's framing)
+        self.s = qemu_monitor.connect_unix(path)
+        self.s.settimeout(3)
         self.log = []
     def send(self, frame):
         self.log.append((time.time(), frame))
@@ -78,23 +83,26 @@ class Guest:
             if pred(f): return f
         return None
 
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+def slirp_qemu(hostfwd):
+    """Start the slirp QEMU with `hostfwd` (a rule whose host port is 0: slirp binds one itself). Returns (process, the stream
+    netdev's socket path, the monitor's socket path)."""
+    qpath, mpath = qemu_monitor.socket_path("slirp"), qemu_monitor.socket_path("monitor")
+    cmd = [QEMU, "-machine", "none", "-nographic", "-nodefaults", *qemu_monitor.monitor_args(mpath), "-serial", "none",
+           "-netdev", "user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=" + hostfwd,
+           "-netdev", "hubport,id=h0,hubid=0,netdev=u0",
+           "-netdev", "stream,id=s0,server=on,addr.type=unix,addr.path=" + qpath,
+           "-netdev", "hubport,id=h1,hubid=0,netdev=s0"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), qpath, mpath
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "slirp-probe.pcap"
-    qport, hport = free_port(), free_port()
-    cmd = [QEMU, "-machine", "none", "-nographic", "-nodefaults", "-monitor", "none", "-serial", "none",
-           "-netdev", "user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:%d-:7777" % hport,
-           "-netdev", "hubport,id=h0,hubid=0,netdev=u0",
-           "-netdev", "socket,id=s0,listen=127.0.0.1:%d" % qport,
-           "-netdev", "hubport,id=h1,hubid=0,netdev=s0"]
-    q = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    q, qpath, mpath = slirp_qemu("udp:127.0.0.1:0-:7777")
     try:
-        for _ in range(50):
-            try: g = Guest(qport); break
-            except OSError: time.sleep(0.1)
-        else:
+        try:
+            g = Guest(qpath)
+            hport = qemu_monitor.hostfwd_ports(mpath)[("udp", 7777)]
+        except (OSError, KeyError):
+            q.kill()
             print("could not connect:", q.stdout.read(500)); return 1
         res = {}
         # 1. ARP who-has 10.0.2.2 and 10.0.2.3

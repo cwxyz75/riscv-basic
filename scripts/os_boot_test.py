@@ -26,6 +26,7 @@ lines (`kcore::testlog`), so the two cannot share a misreading of the format.
 """
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -36,6 +37,7 @@ import refused_devices  # noqa: E402  (IOMMU-SPEC amendment 2026-11-27 part 2, L
 import host_fixtures  # noqa: E402  (T195: the servers the guest connects to, on ports of their own per boot)
 import host_stall  # noqa: E402  (T284: OS_HOST_STALL stops the emulator on purpose, to show what a host pause does)
 import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores; a boot that would exceed them is refused)
+import qemu_monitor  # noqa: E402  (QEMU's listeners on unix sockets, and host forwards slirp binds itself: no loopback-port race)
 from host_fixtures import file21, tcp_pattern  # noqa: E402
 
 # The machine the OS track runs on (OD75): AIA (APLIC + IMSIC), required since PL6 (inter-hart interrupts are IMSIC messages).
@@ -593,17 +595,17 @@ def run_profiled(cmd, kernel):
         for raw in proc.stdout:
             stamped.append((time.monotonic(), raw))
             if b"httpd: listening on" in raw and not http_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(th)
                 th.start()
             if b"s8: udpecho ready" in raw and not client:
-                port = int(os.environ.get("OS_NET_LAST_HOSTPORT", "0"))
+                port = forwarded_port("udp", 7777)
                 th = threading.Thread(target=host_udp_client, args=(port, HOST_NET.append), daemon=True)
                 client.append(th)
                 th.start()
             if b"s9: tcpecho ready" in raw and not tcp_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_tcp_client, args=(tp, HOST_NET.append), daemon=True)
                 tcp_client.append(th)
                 th.start()
@@ -858,17 +860,17 @@ def run_streaming(cmd):
             chunks.append(raw)
             last_out[0] = time.monotonic()
             if b"httpd: listening on" in raw and not http_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(t)
                 t.start()
             if b"s8: udpecho ready" in raw and not client:
-                port = int(os.environ.get("OS_NET_LAST_HOSTPORT", "0"))
+                port = forwarded_port("udp", 7777)
                 t = threading.Thread(target=host_udp_client, args=(port, HOST_NET.append), daemon=True)
                 client.append(t)
                 t.start()
             if b"s9: tcpecho ready" in raw and not tcp_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_tcp_client, args=(tp, HOST_NET.append), daemon=True)
                 tcp_client.append(t)
                 t.start()
@@ -1073,24 +1075,39 @@ def net_problems(text):
     return found
 
 
-def free_udp_port():
-    import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# The host forwards (to the guest's UDP 7777 and TCP 7778) are bound by slirp itself on ports the host's kernel picks
+# (`hostfwd=...:0-:PORT`), unless OS_NET_HOSTPORT / OS_NET_TCP_HOSTPORT name them; the harness reads them back from the monitor of
+# the QEMU that runs slirp (the guest's, or the slirp QEMU in lossy mode), which listens on a unix socket. A port chosen by binding
+# port 0 and closing it could be taken before QEMU bound it (the home smoke of run 46162173974 failed that way on its monitor).
+NET_FWD = {"monitor": None, "ports": {}}
 
 
-def free_tcp_port():
-    import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def forwarded_port(proto, guest_port):
+    """The host port that forwards to the guest's `proto` port `guest_port` on this boot (asked of slirp the first time). Called
+    from the output pump, so it never raises: a failed lookup is reported as a host-net failure and gives port 0, on which the
+    host's client then fails loudly (and the pump keeps draining QEMU's output)."""
+    key = (proto, guest_port)
+    try:
+        if key not in NET_FWD["ports"]:
+            NET_FWD["ports"].update(qemu_monitor.hostfwd_ports(NET_FWD["monitor"]))
+        return NET_FWD["ports"][key]
+    except Exception as e:  # (the monitor unreachable or silent, or no such forward)
+        HOST_NET.append(f"##HOSTNET forwarded_port {proto}/{guest_port} FAIL: {type(e).__name__}: {e}")
+        return 0
+
+
+def remove_socket_dirs(*paths):
+    """Remove the private directories `qemu_monitor.socket_path` made for these sockets."""
+    for p in paths:
+        if p:
+            shutil.rmtree(os.path.dirname(p), ignore_errors=True)
 
 
 NET_PCAP = os.environ.get("OS_NET_PCAP")
 
 
 LOSSY_PROCS = []
+LOSSY_SOCKETS = []
 
 # the tests that run in lossy mode (the guest's suite runs only these when the kernel line says `net=lossy`)
 LOSSY_REQUIRED = ["net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_tcp_echo_for_the_host"]
@@ -1099,50 +1116,46 @@ LOSSY_REQUIRED = ["net_fetch_from_a_host_server", "net_httpd_for_the_host", "net
 def lossy_start(udp_port, tcp_port):
     """S9-SPEC 3.1: slirp lives in a second QEMU with no machine; the lossy relay sits between it and the guest's QEMU.
     OS_NET_LOSSY is the seed; OS_NET_LOSS, OS_NET_DUP, OS_NET_REORDER (fractions) and OS_NET_DELAY (ms) shape the link.
-    Returns the guest's -netdev value."""
-    import time
-    slirp_port, relay_port = free_tcp_port(), free_tcp_port()
-    qemu = ["qemu-system-riscv64", "-machine", "none", "-nographic", "-nodefaults", "-monitor", "none", "-serial", "none",
+    The three are joined by unix sockets of their own (stream netdevs, the socket netdev's framing). Returns the guest's -netdev value."""
+    slirp_path, relay_path = qemu_monitor.socket_path("slirp"), qemu_monitor.socket_path("relay")
+    qemu = ["qemu-system-riscv64", "-machine", "none", "-nographic", "-nodefaults", *qemu_monitor.monitor_args(NET_FWD["monitor"]),
+            "-serial", "none",
             "-netdev", f"user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:{udp_port}-:7777,hostfwd=tcp:127.0.0.1:{tcp_port}-:7778",
             "-netdev", "hubport,id=h0,hubid=0,netdev=u0",
-            "-netdev", f"socket,id=s0,listen=127.0.0.1:{slirp_port}",
+            "-netdev", f"stream,id=s0,server=on,addr.type=unix,addr.path={slirp_path}",
             "-netdev", "hubport,id=h1,hubid=0,netdev=s0"]
     LOSSY_PROCS.append(subprocess.Popen(qemu, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    for _ in range(100):  # wait for slirp's QEMU to listen
-        try:
-            socket_probe(slirp_port)
-            break
-        except OSError:
-            time.sleep(0.1)
     env = os.environ
     relay = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_lossy_relay.py"),
-             "--listen", str(relay_port), "--slirp", str(slirp_port), "--seed", env["OS_NET_LOSSY"],
+             "--listen", relay_path, "--slirp", slirp_path, "--seed", env["OS_NET_LOSSY"],
              "--loss", env.get("OS_NET_LOSS", "0.02"), "--dup", env.get("OS_NET_DUP", "0.01"),
              "--reorder", env.get("OS_NET_REORDER", "0.05"), "--delay", env.get("OS_NET_DELAY", "5")]
     LOSSY_PROCS.append(subprocess.Popen(relay, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
-    for _ in range(100):
-        try:
-            socket_probe(relay_port)
-            break
-        except OSError:
-            time.sleep(0.1)
-    return f"socket,id=n0,connect=127.0.0.1:{relay_port}"
-
-
-def socket_probe(port):
-    import socket
-    # (the slirp QEMU and the relay each accept one connection, so probing by connecting would use it up: probe by binding)
-    with socket.socket() as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError:
-            return  # taken: someone is listening
-        raise OSError("not listening yet")
+    LOSSY_SOCKETS.extend([slirp_path, relay_path])
+    # (the relay connects to slirp's socket, waiting for it, and makes its own listening socket appear whole, renaming it into
+    # place once it listens: once the path exists the guest's QEMU can connect)
+    end = time.monotonic() + 15
+    while not os.path.exists(relay_path):
+        dead = [p for p in LOSSY_PROCS if p.poll() is not None]
+        if dead or time.monotonic() > end:
+            slirp_q, relay_p = LOSSY_PROCS[-2], LOSSY_PROCS[-1]
+            slirp_status = slirp_q.poll()
+            relay_p.kill()
+            try:
+                _, relay_err = relay_p.communicate(timeout=5)
+            except Exception:
+                relay_err = b""
+            lossy_stop()
+            raise SystemExit(f"the lossy relay never listened (slirp QEMU exit status {slirp_status}, relay exit status "
+                             f"{relay_p.returncode}): {(relay_err or b'').decode(errors='replace').strip()}")
+        time.sleep(0.05)
+    return f"stream,id=n0,server=off,addr.type=unix,addr.path={relay_path}"
 
 
 def lossy_stop():
     stats = ""
+    remove_socket_dirs(*LOSSY_SOCKETS)
+    LOSSY_SOCKETS.clear()
     for p in LOSSY_PROCS:
         p.terminate()
         try:
@@ -1157,12 +1170,17 @@ def lossy_stop():
 
 
 def net_args():
-    port = int(os.environ.get("OS_NET_HOSTPORT") or free_udp_port())
-    pcap = os.environ.get("OS_NET_PCAP") or os.path.join(tempfile.gettempdir(), f"os-net-{os.getpid()}-{port}.pcap")
+    # (0: slirp binds the forward on a port of the kernel's choosing, read back by `forwarded_port`)
+    port = int(os.environ.get("OS_NET_HOSTPORT") or 0)
+    if os.environ.get("OS_NET_PCAP"):
+        pcap = os.environ["OS_NET_PCAP"]
+    else:
+        fd, pcap = tempfile.mkstemp(prefix=f"os-net-{os.getpid()}-", suffix=".pcap")
+        os.close(fd)
     # the TCP forward is ready for S9 (guest port 7778; nothing listens there in S8, so a connect would be reset)
-    tcp_port = int(os.environ.get("OS_NET_TCP_HOSTPORT") or free_tcp_port())
-    os.environ["OS_NET_LAST_HOSTPORT"] = str(port)
-    os.environ["OS_NET_LAST_TCP_HOSTPORT"] = str(tcp_port)
+    tcp_port = int(os.environ.get("OS_NET_TCP_HOSTPORT") or 0)
+    NET_FWD["ports"] = {}
+    NET_FWD["monitor"] = qemu_monitor.socket_path("monitor")
     os.environ["OS_NET_PCAP_USED"] = pcap
     user = f"user,id=n0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:{port}-:7777,hostfwd=tcp:127.0.0.1:{tcp_port}-:7778"
     if os.environ.get("OS_NET_LOSSY"):
@@ -1174,6 +1192,8 @@ def net_args():
     return [
         "-netdev", netdev,
         "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}",
+        # (the monitor of the QEMU that runs slirp, for `forwarded_port`; in lossy mode that is the slirp QEMU's own)
+        *([] if os.environ.get("OS_NET_LOSSY") else qemu_monitor.monitor_args(NET_FWD["monitor"])),
     ]
 
 
@@ -1296,7 +1316,7 @@ def run_with(kernel, extra, fixtures):
         # The network (S8, NET-SPEC 3.1): one virtio-net device on QEMU's user-mode network, with the addresses set
         # explicitly so no test depends on a default, a host-forwarded UDP port to the guest's 7777, and a packet
         # capture of everything the guest and slirp exchange. OS_NET=0 leaves it off; OS_NET_PCAP names the capture;
-        # OS_NET_HOSTPORT names the forwarded host port (otherwise a free one is chosen).
+        # OS_NET_HOSTPORT names the forwarded host port (otherwise slirp binds one of its choosing, `forwarded_port`).
         *(net_args() if net_on() else []),
         *extra, "-kernel", kernel,
     ]
@@ -1308,6 +1328,8 @@ def run_with(kernel, extra, fixtures):
             out, status, timed_out = run_streaming(cmd)
     finally:
         lossy_stop()  # (also when the boot was refused: OD183)
+        if net_on():
+            remove_socket_dirs(NET_FWD["monitor"])
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
     return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text

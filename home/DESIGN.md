@@ -158,7 +158,8 @@ What worked and what bit us:
 - Without `-device ramfb` the file `etc/ramfb` does not exist; `gfx::init`
   reports that instead of faulting.
 - Tests need no window: the QEMU monitor command `screendump FILE` (over a
-  loopback TCP monitor, because a macOS UNIX-socket path is limited to 104 bytes)
+  unix-socket monitor in a fresh directory of its own, under `/tmp` when `$TMPDIR`
+  is too long for a socket path, which macOS limits to 104 bytes; see D25)
   writes a PPM of the current screen, and `scripts/logo_test.py` draws with LOGO and
   checks the screenshot pixel by pixel. `make run-logo` opens a real window;
   press `2` at the menu for LOGO.
@@ -254,3 +255,4 @@ forking them. Its architecture is `docs/specs/OS-ARCHITECTURE.md`, its decision 
 | D22 | The disk format is a fixed-directory floppy: header, free-sector map, 64 directory entries, chained data sectors, in the pure `cartfs` crate. One disk shared by both languages, files tagged by language, plain-text contents | Decided |
 | D23 | The repository has two tracks. The home computer (`kernel/`, BASIC, LOGO) is finished and keeps its non-goals. A new **OS track** (S-series) is a separate kernel binary and new crates, specified in `OS-ARCHITECTURE.md`, and may reuse the pure crates without forking them. D3 and the non-goals above apply to the home computer only | Decided |
 | D24 | OS-track design decisions are logged in `OS-ARCHITECTURE.md` section 17 (OD1, OD2, ...), not in this table, so the two tracks' histories stay separate | Decided |
+| D25 | The screenshot tests' QEMU monitor listens on a unix socket in a fresh private directory (`boot_test.monitor_socket`), not on a loopback TCP port: a port chosen by binding port 0 and closing it can be taken before QEMU binds it (the epic smoke of run 46162173974 failed with `Address already in use`), and the parallel LOGO diff test makes that likely | Decided |
