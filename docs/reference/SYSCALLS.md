@@ -949,7 +949,7 @@ Set a thread's base priority (1 to 63) and flags (bit 0: round robin within its 
 passed to the scheduler, so a real-time thread (32 to 63) never rotates whatever the flag says, `work/T268.md` (its T107 part); the normal band always rotates). `thread` 0 names the caller (no right needed and still bounded). Otherwise MANAGE on the thread
 handle. ACCESS_DENIED if `priority` exceeds the thread's job's `max_prio`. A new user thread inherits its creator's base
 priority clamped to its job's maximum; the first thread of a process starts at 10, clamped. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended; a thread is registered by its spawner before the handle is returned, so one that has not run yet is found, EX1).
+ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended; a thread is registered by its spawner before the handle is returned, `ksys::thread_registered_by_spawner` (T177 PR 3a), so one that has not run yet is found).
 
 ### thread_get_sched(thread) -> status, sched, tid
 
@@ -994,9 +994,10 @@ End the calling thread (see above). Its thread object is TERMINATED with exit co
 and the thread's code is the same as the process's). Rights: INSPECT. Errors: BAD_HANDLE;
 WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet); NO_MEMORY (`which` 1 on a handle: no memory for the kernel's note of the time).
 
-Since L20 a syscall no longer runs under the big kernel lock: it runs with interrupts on and takes the object lock (class OBJ) for
-the object domain, and the other locks it needs, in the order of INVARIANTS K5; syscalls on different harts serialise only on the
-locks they share (T11, closed by L20).
+Since L20 a syscall does not hold the big lock (the object lock, class OBJ) across the call: it runs with interrupts off and takes
+interrupts only at its `irq::window()` points (T206), takes the object lock (`irq::without`) for each section that touches shared
+state, and the other locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share
+(T11, closed by L20).
 
 ## Sockets and ports (S3c-3)
 

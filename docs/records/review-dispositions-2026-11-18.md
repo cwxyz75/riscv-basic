@@ -62,6 +62,19 @@ T150 fixed three still-live defects. Each was first shown by a check that failed
   - Check: a new `fatal-trap-demo` kernel boot in `make os-boot-test-overflow` (soak tier). With the old writer it reports "no
     ##PANIC containing 'unexpected trap'".
 
+The epic's smoke repeats none of these three checks:
+
+- The fatal-trap boot is soak tier.
+- The two sweep scenarios run only in `os-allocfail`, an overnight target, because the suite skips the sweep unless the kernel is
+  built with `fault-alloc`.
+
+The engineer ran each check by hand on T150's branch (PR 634): it failed before the fix and passed after. The soak and the overnight
+runs repeat them only when the owner asks for those runs.
+
+The rows `syscall-tests.tsv` gives for the new NO_MEMORY of `process_info` and `thread_info` were chosen by `syscall_tests.py`'s
+heuristic, which picks a test that calls the syscall and mentions the status. The tests it named do not reach this NO_MEMORY. The
+real check is the sweep scenario above, which calls `sys::process_cpu_ns`, so the generator cannot pick it.
+
 | Review | Finding | Disposition | Evidence |
 |---|---|---|---|
 | design | D16 | Accepted; the rest is owner | OD135 and KERNEL-V1-SPEC 4.7 keep one NO_MEMORY for both a job limit and an exhausted machine. OD161 (T285, PR 627) narrowed it to real exhaustion. Cancel is by closing the reply channel and by deadlines (SCHED-SMP-SPEC Q6), plus `thread_interrupt` (T56, SYSCALLS). Left for the owner (Q-REVIEWLEFT 5): S9-SPEC open point 6's QUOTA status, and whether a protocol says what a timed-out request did |
@@ -108,7 +121,8 @@ T150 fixed three still-live defects. Each was first shown by a check that failed
 | L12 step 1 | 8 | Fixed | In T150 the reschedule IPI's lock-taking paths service the heap, and its quiet return to user mode requires the heap not low, as the tick's paths do (`ipi_trap` in `kernel/src/arch/riscv64/trap.rs`). INVARIANTS K6 lists both |
 | L12 step 1 | 9 | Fixed | PR 168 updated K1 and K5. In T150 the `kernel/src/bkl.rs` header and item 1 of the INVARIANTS lock order no longer say the lock is taken at every trap or is reentrant per hart, and SYSCALLS' paragraph on syscalls under the big lock now describes L20 |
 
-**Count: 48 findings, none left without a disposition.**
+**Count: 48 findings, none left without a disposition.** A row is counted under its first disposition. So "Overtaken; the rest
+is tracked" counts as overtaken, and "Accepted; the rest is owner" counts as accepted.
 
 | Disposition | Findings |
 |---|---|
