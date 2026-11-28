@@ -3624,8 +3624,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         "shrink to 2 MiB (the tail goes in batches)"
     );
     ensure_eq!(st(sys::process_unmap(me, base)), Some(S::Ok), "unmap");
-    job_use_settles(root, 2, before + 1, 20_000)
-        .or_else(|_| job_use_settles(root, 2, before, 20_000))?;
+    // (everything is given back: the count settles at `before`. Waiting first for `before + 1` spent its whole 20 s bound in every boot of
+    // every smoke job, at every hart count, debug and release: the count never stops there)
+    job_use_settles(root, 2, before, 20_000)?;
     ensure_eq!(
         st(sys::vmo_create_flags(abi_top_pages() + 1, 0, 0)),
         Some(S::InvalidArgs),

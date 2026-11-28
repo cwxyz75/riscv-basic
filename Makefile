@@ -205,12 +205,13 @@ os-ktest: os-ktest-small os-ktest-4
 # one and two harts, without the tests marked `slow` in init/ktests.txt (the harness check first)
 os-ktest-small: kernel-main
 	OS_SHARD=k python3 scripts/os_boot_test.py --selftest-k
-	OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
+	# HD2: one hart under `aslr=off` (every placement the first fit; random placement runs at two and four harts)
+	OS_BOOT_ARGS="aslr=off" OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
 	# HD3: ten boots, at least six distinct slides and four distinct direct-map bases; `kaslr=off` gives one layout
 	python3 scripts/kaslr_check.py $(OS_ELF)
-	OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
-	# AB3 (CNT1): every counter starts 16 below 2^32, so the whole shard runs across the old 32-bit boundaries
-	OS_BOOT_ARGS="aslr=off ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+	# AB3 (CNT1): two harts with every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
+	# from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849)
+	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # four harts, every Kernel test
 os-ktest-4: kernel-main
