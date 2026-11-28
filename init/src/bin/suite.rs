@@ -23076,6 +23076,191 @@ fn abi_nr_spawn() -> usize {
     rt::abi::syscall::THREAD_SPAWN
 }
 
+/// T160 (KT9, T177): the kernel runs out of frames for a kernel stack while a process starts threads, and every start is refused with
+/// NO_MEMORY, with nothing changed and no kernel panic. A job with no limits holds a child that is blocked in a wait; the suite first gives
+/// it suspended threads on a caller stack (none runs or touches memory) until no kernel stack slot is left free (`debug_stat` 220), so the
+/// next thread needs a slot made from fresh frames; then commits VMOs in that job until the kernel has no frame left; then `thread_spawn`
+/// and `process_start` are refused (the second process was made before the drain), and the kernel says a stack slot could not be made
+/// (`debug_stat` 221), so the refusal is the one this test is about. Everything is given back, and the job's use, the
+/// leak oracles of the boot and a retried start show nothing was lost. While the frames are out the suite touches no new page of its own:
+/// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
+/// (each dying thread woke every sibling: quadratic, minutes at four harts).
+fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
+    const MOST: usize = 4200; // (more threads than the system-wide backstop allows at 256 MiB: the loops end on a refusal or a goal)
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+    let entry = child_entry(p)?;
+    // a second process for `process_start`: one page of code (`jal x0, 0`), made and mapped now, started only when the frames are out
+    let p2 = proc_create_in(j)?;
+    let seg = ok(sys::vmo_create_in(1, j), "segment")?.a1 as u64;
+    ok(
+        sys::vmo_write(seg, 0, 0x0000_006fu32.to_le_bytes().as_ptr(), 4),
+        "write the code",
+    )?;
+    ok(
+        sys::process_map(p2, seg, 0x1_0000, 0, 4096, PF_R | PF_X),
+        "map the code",
+    )?;
+    let (mine2, theirs2) = channel()?;
+    let rec = rt::SpawnArgs {
+        entry,
+        flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::SUSPENDED,
+        sp: entry & !0xf,
+        ..rt::SpawnArgs::default()
+    };
+    // (written now: no page of these is touched for the first time while the frames are out)
+    let mut threads = vec![0u64; MOST];
+    // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4) as usize];
+    let (mut nt, mut nv) = (0usize, 0usize);
+    let mut refused: Option<(usize, Option<S>)> = None;
+    let mut started = None;
+    // (what is only judged once the memory is back: a status no drain expects, and the stack refusals before and after step 3)
+    let mut odd: Option<(u64, usize, Option<S>)> = None;
+    let mut stack_refusals = (0u64, 0u64);
+    let mut moved = false;
+    let r = (|| -> Outcome {
+        // 1. every free kernel stack slot taken, while memory is plentiful
+        while sys::debug_stat(220) > 0 && nt < MOST {
+            let t = sys::thread_spawn(p, &rec);
+            ensure_eq!(
+                st(t),
+                Some(S::Ok),
+                "suspended thread {nt} while slots were free"
+            );
+            threads[nt] = t.a1 as u64;
+            nt += 1;
+        }
+        ensure_eq!(sys::debug_stat(220), 0, "no free kernel stack slot is left");
+        // 2. the frames drained: VMOs of 32 MiB committed a megabyte at a time, then a page at a time, until the kernel has none
+        'drain: while nv < vmos.len() {
+            let v = sys::vmo_create_in(8192, j);
+            if st(v) != Some(S::Ok) {
+                break;
+            }
+            vmos[nv] = v.a1 as u64;
+            nv += 1;
+            let mut off = 0;
+            for slice in [256u64, 1] {
+                while off < 8192 {
+                    match st(sys::vmo_commit(vmos[nv - 1], off * 4096, slice * 4096)) {
+                        Some(S::Ok) => off += slice,
+                        Some(S::NoMemory) if slice == 1 => break 'drain,
+                        Some(S::NoMemory) => break,
+                        other => {
+                            odd = Some((off, nv, other));
+                            break 'drain;
+                        }
+                    }
+                }
+            }
+        }
+        if odd.is_some() || nv == vmos.len() {
+            return Ok(()); // (judged below, with the memory back: a failure message needs pages of its own)
+        }
+        stack_refusals.0 = sys::debug_stat(221);
+        // 3. a thread now needs a kernel stack from frames that are not there: NO_MEMORY (a few may still find frames another hart's
+        // cache or a free gave back)
+        for k in 0..64 {
+            let t = sys::thread_spawn(p, &rec);
+            match st(t) {
+                Some(S::Ok) if nt < MOST => {
+                    threads[nt] = t.a1 as u64;
+                    nt += 1;
+                }
+                other => {
+                    refused = Some((k, other));
+                    break;
+                }
+            }
+        }
+        stack_refusals.1 = sys::debug_stat(221);
+        started = Some(st(sys::process_start(
+            p2,
+            0x1_0000,
+            0x1_0000 + 4096,
+            theirs2,
+            0,
+        )));
+        moved = started == Some(Some(S::Ok));
+        Ok(())
+    })();
+    // the memory back before anything else (a failure message needs pages of its own)
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    let checks = r.and_then(|()| -> Outcome {
+        ensure!(odd.is_none(), "a commit while draining: {odd:?}");
+        ensure!(
+            nv < vmos.len(),
+            "{nv} VMOs of 32 MiB and the frames are not out"
+        );
+        ensure!(
+            matches!(refused, Some((_, Some(S::NoMemory)))),
+            "thread_spawn with no frames left: {refused:?}"
+        );
+        ensure!(
+            stack_refusals.1 > stack_refusals.0,
+            "the refusal did not come from the kernel stack (slots refused {stack_refusals:?})"
+        );
+        ensure!(
+            matches!(started, Some(Some(S::NoMemory))),
+            "process_start with no frames left: {started:?}"
+        );
+        // nothing changed: the bootstrap handle is still ours, and with memory back the same start and a thread go through
+        ensure_eq!(
+            st(sys::object_signals(theirs2)),
+            Some(S::Ok),
+            "the bootstrap handle after the refusal"
+        );
+        let t0 = sys::clock_get();
+        loop {
+            // (a large VMO's frames go back in batches: KT9)
+            match st(sys::process_start(
+                p2,
+                0x1_0000,
+                0x1_0000 + 4096,
+                theirs2,
+                0,
+            )) {
+                Some(S::Ok) => {
+                    moved = true;
+                    break;
+                }
+                Some(S::NoMemory) if sys::clock_get() < t0 + 5000 => rt::io::nap(5),
+                other => ensure!(false, "the retried start: {other:?}"),
+            }
+        }
+        let extra = ok(sys::thread_spawn(p, &rec), "a thread once memory is back")?.a1 as u64;
+        sys::handle_close(extra);
+        Ok(())
+    });
+    // (whatever happened: the children end and take their threads with them)
+    for &t in &threads[..nt] {
+        sys::handle_close(t);
+    }
+    for q in [p, p2] {
+        sys::process_kill(q, -3);
+    }
+    // (the code page's VMO is charged to the job while a handle holds it)
+    sys::handle_close(seg);
+    // (a kill of a process with thousands of suspended threads is linear in them: each dying thread used to wake every sibling, and 2000 of
+    // them took minutes, T290; the bound is generous for one hart)
+    let ended = wait_ended(p, 30_000)
+        .and_then(|()| wait_ended(p2, 3000))
+        .and_then(|()| job_use_settles(j, 1, 0, 3000))
+        .and_then(|()| job_use_settles(j, 2, 0, 3000));
+    for h in [p, m, p2, mine2, j, root] {
+        sys::handle_close(h);
+    }
+    if !moved {
+        sys::handle_close(theirs2); // (a start that never went through left the bootstrap end with us)
+    }
+    checks?;
+    ended
+}
+
 /// Stacks come back: after many spawn-and-join rounds (some detached) the root job's page use is where it began.
 fn thread_spawn_gives_every_stack_back() -> Outcome {
     let root = root_job()?;
@@ -24842,6 +25027,10 @@ pub fn app_main() -> i32 {
             thread_spawn_arena_is_bounded_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "threads_until_the_frames_run_out_get_no_memory",
+            threads_until_the_frames_run_out_get_no_memory,
+        ),
         (
             "ten_thousand_threads_leak_nothing",
             ten_thousand_threads_leak_nothing,

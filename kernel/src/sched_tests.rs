@@ -607,6 +607,48 @@ fn stack_guard_damage_is_detected() -> Outcome {
     })
 }
 
+/// T164: a freed kernel stack that is written (a thread still running on it, or a second owner) is caught when its slot is handed out
+/// again, naming the word; a freed stack nobody wrote is not; and the stack handed out is clean. The catch is armed for the slot so the
+/// report is recorded instead of stopping the kernel (the `fault-early-reap` control shows the stop). A kernel without the poison (the
+/// release build) has nothing to check.
+fn a_freed_stack_that_is_written_is_caught() -> Outcome {
+    if !crate::kstack::POISONS {
+        return Ok(());
+    }
+    const WORD: usize = 100; // (above the guard words, far below anything a thread would have used)
+    for _ in 0..8 {
+        let s = crate::kstack::alloc().ok_or("a kernel stack")?;
+        let slot = s.slot();
+        // a free and a take with nothing written in between: nothing is reported (the free list is last in, first out)
+        crate::kstack::catch_poison(slot);
+        drop(s);
+        let again = crate::kstack::alloc().ok_or("the stack again")?;
+        let clean = crate::kstack::caught_poison();
+        if again.slot() != slot {
+            continue; // (another hart took the slot in between: try again)
+        }
+        ensure_eq(
+            clean,
+            None,
+            "the word reported of a freed stack nobody wrote",
+        )?;
+        crate::kstack::catch_poison(slot);
+        // (freed with one word written after the poison and before the slot is on the free list, so no other hart can be using it)
+        crate::kstack::free_written(again, WORD, 0x1234);
+        let third = crate::kstack::alloc().ok_or("the stack a third time")?;
+        let caught = crate::kstack::caught_poison();
+        if third.slot() != slot && caught.is_none() {
+            continue;
+        }
+        ensure_eq(caught, Some(WORD), "the word the check names")?;
+        return ensure(
+            third.iter().all(|&w| w == 0),
+            "the stack handed out after the catch is zeroed",
+        );
+    }
+    Err("the slot was taken by another hart eight times running".into())
+}
+
 /// A frame the optimiser cannot drop, recursing until the thread's own stack has used `target` bytes: KT13's deliberate deep stack
 /// (measured with the same scan as the boot's check, so the test does not depend on the size of a debug or release frame).
 #[inline(never)]
@@ -1064,6 +1106,10 @@ pub const TESTS: &[Test] = &[
     (
         "stack_guard_damage_is_detected",
         stack_guard_damage_is_detected,
+    ),
+    (
+        "a_freed_stack_that_is_written_is_caught",
+        a_freed_stack_that_is_written_is_caught,
     ),
     (
         "the_stack_budget_check_trips_on_deep_recursion",

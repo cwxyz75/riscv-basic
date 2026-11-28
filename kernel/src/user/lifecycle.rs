@@ -474,16 +474,19 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     }
     let me = any_state(|s| leave_record(s, code, whole));
     match me {
-        Some((pid, _, alive)) if alive > 0 => {
-            notify(); // waiters on this thread
-                      // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it). A plain `thread_exit`
-                      // changes nothing a sibling waits on, and waking all of them on every exit is quadratic in the thread count: 2047 exits took
-                      // minutes at four harts
-            if whole {
+        Some((pid, _, alive, first)) if alive > 0 => {
+            // (the siblings first: this leave is now the only one that will wake them, so nothing comes between the mark and the wake)
+            if first {
                 wake_threads_of(pid);
             }
+            notify(); // waiters on this thread
+                      // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the
+                      // leave that marked it so. A plain `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill,
+                      // which woke them all as it marked it, or by an earlier whole exit, which did the same) every sibling has been woken and sees the
+                      // mark before it sleeps again. Waking all of them on every exit is quadratic in the thread count: 2047 exits took minutes at
+                      // four harts, and so did a kill of a process with 2000 suspended threads, each of which woke the rest as it died (T290)
         }
-        Some((pid, true, _)) => {
+        Some((pid, true, _, _)) => {
             teardown(pid);
         }
         // the last thread of a kernel-started process: `finish` tears it down, but waiters
@@ -494,10 +497,11 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
 }
 
 /// `leave` under the object lock: the thread's record goes, its CPU time and end are recorded, and (with `whole`) its process is marked ending.
-/// Its process's id, whether it is detached, and how many of its threads are left; `None` for a thread with no record.
+/// Its process's id, whether it is detached, how many of its threads are left, and whether this leave is the one that marked the process ending
+/// (a whole exit of a process no kill or earlier whole exit had marked: its siblings are to be woken); `None` for a thread with no record.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: threads_alive >= 1 for a thread that is leaving
 #[inline(never)]
-fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize)> {
+fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize, bool)> {
     let tid = thread::current();
     let (pid, tobj) = retire_thread(s, tid)?;
     crate::heap::nofail(|| pi_thread_gone(s, tid, pid)); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23)
@@ -506,6 +510,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     p.live_tids.remove(&tid);
     // A code the process was already given by a kill wins over this thread's own.
     let code = p.killed.unwrap_or(code);
+    let first = whole && p.killed.is_none();
     let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
     ipc::thread_cpu_final(objs, tobj, p.obj, cpu);
     if let Some(o) = tobj {
@@ -529,7 +534,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     } else if p.threads_alive == 0 {
         p.exit_code.get_or_insert(code);
     }
-    Some((pid, p.detached, p.threads_alive))
+    Some((pid, p.detached, p.threads_alive, first))
 }
 
 /// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its

@@ -9,6 +9,13 @@
 //! creating a thread after the first few costs no frame traffic. (Returning frames needs a shootdown;
 //! a later step can add it.) The first slot is made at boot, so the window's top-level page-table entry
 //! exists before the kernel half is snapshotted (OD41).
+//!
+//! **Poison (T164).** Because a freed stack stays mapped, a thread still running on a stack that was freed under it, or a stack handed
+//! out to two threads, would go unnoticed: the memory is intact. So a kernel with debug assertions (or the `kstack-poison` feature)
+//! fills a stack with [`POISON`] when it is freed, its guard words included (all of it, or only the words below the freeing code's own
+//! frames when it frees the stack it runs on, `kcore::kwindow::poison_words`), records with the slot how many words it filled, and
+//! checks every one of them when the slot is handed out again: a word that changed stops the kernel ("kernel stack slot N was written
+//! after it was freed"). The `fault-early-reap` control is that bug, planted.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -31,9 +38,24 @@ pub const MAX_SLOTS: u32 = (KSTACK_WINDOW_SIZE / KSTACK_SLOT_BYTES) as u32;
 struct Slots {
     /// The next slot never used.
     next: u32,
-    /// Slots whose stacks are free (their frames stay mapped).
-    free: Vec<u32>,
+    /// Slots whose stacks are free (their frames stay mapped), each with the count of words its free poisoned (0 in a kernel without
+    /// the poison). Its capacity is kept at `next` or more (`make_slot`), so the push of a free never allocates.
+    free: Vec<(u32, u32)>,
+    /// How many times a slot could not be made for want of memory (`debug_stat` 221, T160: the suite's frame-drain test checks that its
+    /// refusal came from here).
+    refused: u64,
 }
+
+/// Whether this kernel poisons freed stacks (T164): every kernel with debug assertions, and any built with `kstack-poison`.
+pub const POISONS: bool = cfg!(any(debug_assertions, feature = "kstack-poison"));
+
+/// What a freed stack is filled with: neither 0 (a fresh stack) nor the guard's canary (`thread::CANARY`), and not an address.
+pub const POISON: u64 = 0xf4ee_d57a_c4f4_ee00;
+
+/// The bytes below the freeing code's stack pointer that a stack freed by the code running on it keeps unpoisoned: room for the frames
+/// the poison loop's own callees push in an unoptimised build (the pointer arithmetic and the volatile write, with their debug checks),
+/// with plenty to spare; the `Drop` and the push to the free list are above the line already.
+const POISON_MARGIN: u64 = 1024;
 
 /// The slot allocator, under its own lock (class `KSTACK`, instance 0; the kernel page table's lock, `kmem::KPT`, is instance 1 and comes after it).
 static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
@@ -42,6 +64,7 @@ static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
     Slots {
         next: 0,
         free: Vec::new(),
+        refused: 0,
     },
 );
 
@@ -99,9 +122,99 @@ impl DerefMut for KStack {
 impl Drop for KStack {
     fn drop(&mut self) {
         let slot = self.slot;
+        let poisoned = poison(self.bottom());
         LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-        slots().free.push(slot);
+        // (no allocation: `make_slot` keeps the capacity at the slot count, and every slot is either live or on this list)
+        slots().free.push((slot, poisoned));
     }
+}
+
+/// Fill a freed stack (its lowest word at `bottom`) with [`POISON`]: the whole stack, or the words below this frame less
+/// [`POISON_MARGIN`] when it is the stack this code runs on. Returns the count of words filled (0 in a kernel without the poison).
+#[inline(never)] // (its own frame, so the stack pointer read here is below the caller's frames)
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < n <= the stack's word count, so bottom + 8 * i is a word of the stack
+fn poison(bottom: usize) -> u32 {
+    if !POISONS {
+        return 0;
+    }
+    let words = KSTACK_BYTES / 8;
+    let n = kcore::kwindow::poison_words(
+        bottom as u64,
+        words,
+        crate::arch::stack_pointer() as u64,
+        POISON_MARGIN,
+    );
+    let at = bottom as *mut u64;
+    for i in 0..n as usize {
+        // SAFETY: the slot's stack pages stay mapped read-write for good (slots are never unmapped) and `i` is below the stack's word
+        // count; the stack is being freed, so nothing may use these words now except a thread that is still running on it, which is the
+        // bug this detects, and below this frame's stack pointer less the margin (`poison_words`), so not this code's own frames.
+        unsafe { core::ptr::write_volatile(at.add(i), POISON) };
+    }
+    n as u32
+}
+
+/// Check the `n` poisoned words of a freed stack (at `bottom`, in slot `slot`) as it is handed out again: a word that is no longer
+/// [`POISON`] was written after the free (a thread ran on a freed stack, or one stack was handed to two threads), and the kernel stops.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < n <= the stack's word count, so bottom + 8 * i is a word of the stack
+fn check_poison(slot: u32, bottom: usize, n: u32) {
+    let at = bottom as *const u64;
+    for i in 0..n as usize {
+        // SAFETY: as in `poison`: a word of the slot's stack, mapped for good; the slot is now this caller's alone (just taken from the
+        // free list), unless a thread still runs on it, which is what the check is for. A volatile read, so every word is read.
+        let w = unsafe { core::ptr::read_volatile(at.add(i)) };
+        if w != POISON {
+            poison_broken(slot, i, n, w);
+            return;
+        }
+    }
+}
+
+/// A poisoned word of slot `slot` changed: stop the kernel, unless the self-test armed the catch for that slot (then it is recorded).
+#[allow(clippy::panic)]
+// INVARIANT: a freed kernel stack was written: a thread ran on a stack after its free, or a stack was handed out twice; nothing a program can cause, and nothing to recover
+#[cold]
+fn poison_broken(slot: u32, word: usize, n: u32, value: u64) {
+    #[cfg(not(feature = "release"))]
+    {
+        let armed = u64::from(slot).wrapping_add(1) << 32;
+        let hit = armed | (word as u64).wrapping_add(1);
+        if CATCH
+            .compare_exchange(
+                armed,
+                hit,
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return;
+        }
+    }
+    panic!(
+        "kernel stack slot {slot} was written after it was freed (word {word} of the {n} poisoned is {value:#x})"
+    );
+}
+
+/// The self-test's catch (`a_freed_stack_that_is_written_is_caught`): 0 off; (slot + 1) << 32 armed for that slot; with the word it caught + 1
+/// in the low half once it has caught one (and then disarmed: a second broken poison stops the kernel as usual).
+#[cfg(not(feature = "release"))]
+static CATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// (self-test) The next broken poison found in `slot` is recorded instead of stopping the kernel; once, and for that slot only.
+#[cfg(not(feature = "release"))]
+pub fn catch_poison(slot: u32) {
+    CATCH.store(
+        u64::from(slot).wrapping_add(1) << 32,
+        core::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// (self-test) Disarm the catch; the word it caught, if any.
+#[cfg(not(feature = "release"))]
+pub fn caught_poison() -> Option<usize> {
+    let w = CATCH.swap(0, core::sync::atomic::Ordering::SeqCst) & 0xffff_ffff;
+    w.checked_sub(1).map(|w| w as usize)
 }
 
 /// Make a slot with frames: map the four stack pages of the next unused slot. `None` if the window is
@@ -112,10 +225,19 @@ fn make_slot(s: &mut Slots) -> Option<u32> {
     if s.next >= MAX_SLOTS {
         return None;
     }
+    // (room on the free list for every slot that will exist, so that freeing a stack never allocates: `Drop`)
+    if s.free
+        .try_reserve(s.next as usize + 1 - s.free.len())
+        .is_err()
+    {
+        s.refused = s.refused.saturating_add(1);
+        return None;
+    }
     let slot = s.next;
     let _kpt = crate::kmem::KPT.lock();
     let mut frames = [0u64; PAGES as usize];
     if !slot_frames(&mut frames) || !map_slot(slot, &frames) {
+        s.refused = s.refused.saturating_add(1);
         return None;
     }
     // (a mapping that was invalid is now valid: no remote flush is needed for that, and this hart is the
@@ -173,17 +295,26 @@ pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsi
 
 /// A zeroed kernel stack, or `None` if there is no slot or no memory.
 pub fn alloc() -> Option<KStack> {
-    let slot = {
+    let (slot, poisoned) = {
         let mut s = slots();
         match s.free.pop() {
             Some(x) => x,
-            None => make_slot(&mut s)?,
+            None => (make_slot(&mut s)?, 0),
         }
     };
     LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut stack = KStack { slot };
+    check_poison(slot, stack.bottom(), poisoned);
     stack.fill(0); // a recycled stack starts clean (and `thread::stack_high_water` relies on it)
     Some(stack)
+}
+
+impl KStack {
+    /// The slot this stack is (for the poison's self-test).
+    #[cfg(not(feature = "release"))]
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
 }
 
 /// Make the first slot now (boot, before the kernel half is snapshotted), so the window's top-level
@@ -192,7 +323,36 @@ pub fn alloc() -> Option<KStack> {
 pub fn init() {
     let mut s = slots();
     let slot = make_slot(&mut s).expect("memory for the first kernel stack slot");
-    s.free.push(slot);
+    s.free.push((slot, 0));
+}
+
+/// The slots whose stacks are free (`debug_stat` 220, T160).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn free_slots() -> usize {
+    slots().free.len()
+}
+
+/// How many times a slot could not be made for want of memory (`debug_stat` 221, T160).
+#[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+pub fn slots_refused() -> u64 {
+    slots().refused
+}
+
+/// (self-test) Free `stack` as `Drop` does, but write `value` to its word `word` after the poison and before the slot goes back on the free
+/// list: the write of a thread still running on a freed stack, made where no other hart can have taken the slot yet.
+#[cfg(not(feature = "release"))]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller passes a word index inside the stack (checked below)
+pub fn free_written(stack: KStack, word: usize, value: u64) {
+    let (slot, bottom) = (stack.slot, stack.bottom());
+    core::mem::forget(stack); // (freed here, by hand)
+    let poisoned = poison(bottom);
+    if word < (KSTACK_BYTES / 8) as usize {
+        // SAFETY: the slot's stack pages stay mapped read-write for good, `word` is inside the stack, and the slot is on no list and in
+        // no thread's hands (its `KStack` was consumed above): the planted write of a thread on a freed stack.
+        unsafe { core::ptr::write_volatile((bottom as *mut u64).add(word), value) };
+    }
+    LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    slots().free.push((slot, poisoned));
 }
 
 /// Frames held by slots (made and kept): leak checks add this to the free count.

@@ -29,6 +29,26 @@ pub fn heap_window(pages: u64) -> u64 {
     }
 }
 
+/// How many words of a kernel stack the free poisons (T164), counted from its lowest word: the whole stack (`words` words from `bottom`),
+/// unless the stack pointer `sp` of the code that frees it is inside the stack (a thread freeing the stack it runs on: a premature free,
+/// or the `fault-early-reap` control), in which case only the words wholly below `sp - margin` (the frames the freeing call is still
+/// using, and the ones it is about to push, are above that line). So the poisoned range never covers a live frame of the caller.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: every subtraction is guarded by the comparison before it; the division is by 8
+pub fn poison_words(bottom: u64, words: u64, sp: u64, margin: u64) -> u64 {
+    let Some(top) = words.checked_mul(8).and_then(|b| bottom.checked_add(b)) else {
+        return 0;
+    };
+    if sp < bottom || sp > top {
+        return words;
+    }
+    let line = sp.saturating_sub(margin);
+    if line <= bottom {
+        0
+    } else {
+        (line - bottom) / 8
+    }
+}
+
 #[cfg(kani)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: proof harnesses over bounded values (at most 130 slots, 1100 pages) of the kernel's windows
 mod proofs {
@@ -94,5 +114,28 @@ mod proofs {
             k += 1;
         }
         assert_eq!(heap_window(pages), pages + c.tables);
+    }
+
+    /// T164: the poisoned words of a freed stack never reach a live frame of the code that freed it. For every stack (8-aligned, up to
+    /// 4096 words, anywhere it fits), every stack pointer and every margin up to a page: with `sp` inside the stack, the poisoned words
+    /// end at or below `sp - margin` (and inside the stack); with `sp` outside it, the whole stack is poisoned.
+    #[kani::proof]
+    fn the_poison_of_a_freed_stack_never_covers_the_callers_frames() {
+        let bottom: u64 = kani::any();
+        let words: u64 = kani::any();
+        let sp: u64 = kani::any();
+        let margin: u64 = kani::any();
+        kani::assume(bottom % 8 == 0 && words <= 4096 && margin <= 4096);
+        kani::assume(bottom.checked_add(words * 8 + 8 + 4096).is_some());
+        let top = bottom + words * 8;
+        let n = poison_words(bottom, words, sp, margin);
+        assert!(n <= words);
+        if sp >= bottom && sp <= top {
+            assert!(n == 0 || bottom + n * 8 + margin <= sp);
+            // (and it is the most it may be: one more word would reach the line)
+            assert!(bottom + (n + 1) * 8 + margin > sp || n == words);
+        } else {
+            assert_eq!(n, words);
+        }
     }
 }

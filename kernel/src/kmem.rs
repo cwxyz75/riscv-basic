@@ -41,6 +41,27 @@ impl PhysMem for DirectMap {
     }
 }
 
+/// Physical memory through the direct map for a walk that takes no lock (T82, the trap path's `stale_entry`): a read outside the usable RAM the direct map
+/// covers is 0 (an invalid entry), not a read of an unmapped address, so a walk that follows an entry it read while another hart edited it cannot fault
+/// in the fault handler. Reads only; a write is refused (it does nothing).
+pub struct RamOnly;
+
+impl PhysMem for RamOnly {
+    fn read_u64(&self, pa: u64) -> u64 {
+        let frame = pa >> 12;
+        let mapped = usable_ranges()
+            .iter()
+            .any(|&(first, count)| frame.checked_sub(first).is_some_and(|d| d < count as u64));
+        if mapped && pa.is_multiple_of(8) {
+            DirectMap.read_u64(pa)
+        } else {
+            0
+        }
+    }
+
+    fn write_u64(&mut self, _pa: u64, _value: u64) {}
+}
+
 /// A 32-bit word of user memory reached by its physical address through the direct map, with atomic operations (the PI futex's lock word, L23: the
 /// user stores to it with its own compare-and-swaps, so the kernel's reads and writes must be atomic too).
 pub struct PhysWord(pub u64);

@@ -350,6 +350,10 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
   blocks, which makes "a thread killed before it ran" deterministic at any hart count. It is not a CPU-affinity call (a user-visible one
   is a candidate for the scheduler overhaul, T268): the suite is its only caller.
 
+- 220 (T160; the same kernels as 219, a release kernel answers 0): the kernel stack slots that are free, made with their frames and not
+  in use. A test that has used them all up knows the next thread needs a slot made from fresh frames (`threads_until_the_frames_run_out_get_no_memory`).
+  221 (the same kernels): how many times a slot could not be made for want of memory, so that test sees its refusal came from there.
+
 The timing tests take a window that a pause later than their bound covered again (three in a row fail them), so a wake the scheduler
 delayed after an interrupt taken on time, and a hart held with interrupts off, still fail them. Read under the object lock, like every
 selector; the detector itself is lock-free (one word per sample).
