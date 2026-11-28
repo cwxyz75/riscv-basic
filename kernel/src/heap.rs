@@ -4,16 +4,17 @@
 //!
 //! Allocation tries the boot heap, then the grown one. It never grows by itself: the allocator runs with
 //! interrupts off, from the timer interrupt and with or without the big kernel lock, and the frame database is
-//! under the big lock and its own `FRAME` lock (L16). Growth happens at **safe points** (`service`, called with the big lock held at the tail
-//! of every trap that takes the big lock and by the idle loop): when the free bytes fall below `LOW_WATER` the heap is extended
+//! under the big lock and its own `FRAME` lock (L16). Growth happens at **safe points** (`service`, called at the tail
+//! of every trap that takes the big lock, by a wake's notify, and by the idle loop, which holds no big lock since L20; `grow` takes `KPT` and the
+//! frame lock itself, T224: INVARIANTS K6): when the free bytes fall below `LOW_WATER` the heap is extended
 //! by `GROW_STEP`. A single syscall allocates far less than `LOW_WATER`, so an allocation cannot find both heaps
 //! empty unless something allocates without bound (which the caps of OD50 and the job quotas forbid). The grown
 //! heap does not shrink (the frames stay; T-SPEC revision).
 //!
 //! **Small objects (MM4)** (up to 2048 bytes, aligned to at most 2048) come from a slab allocator (`kcore::slab`) behind per-hart
 //! magazines: a hart's own allocation and free take no shared lock, a magazine refills from and drains to the slabs in batches under the
-//! `HEAP` lock. The slabs' frames come from a **frame pool** that `service` keeps stocked at the safe points (under the big lock, the
-//! frame database's lock; the allocator itself cannot take it, it runs from interrupts). A small request that cannot be served (the pool is
+//! `HEAP` lock. The slabs' frames come from a **frame pool** that `service` keeps stocked at the safe points (under the frame lock, which
+//! `kmem::frame_alloc` takes; the allocator itself cannot take it, it runs from interrupts). A small request that cannot be served (the pool is
 //! empty, or early boot before frames exist) falls back to the free-list heaps above, so the allocator never fails where it used to
 //! succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the free-list heaps
 //! until the frame database has a lock of its own (L16): then the allocator can take frame runs inline and `linked_list_allocator` goes.
@@ -618,7 +619,7 @@ pub fn grow(bytes: usize) -> usize {
     // (a hart that cached the entry while it was invalid and is handed the memory later takes a fault the kernel's trap handler answers with a local flush: T241)
     crate::arch::tlb_flush_all();
     let added = mapped * PAGE_SIZE as usize;
-    // (the big kernel lock is held and interrupts are off; `irq::without` would take the BKL again, after the memory locks `k` holds)
+    // (interrupts are off and `KPT` and the frame lock are held: the heap lock comes after them, K5; `irq::without` would take the object lock after them)
     with_heaps(|h| {
         // SAFETY: the pages `[window + have, window + have + added)` were just mapped read-write, are
         // contiguous with the grown heap (or start it), and nothing else uses them.
@@ -641,7 +642,8 @@ pub fn needs_service() -> bool {
     LOW.load(Ordering::Relaxed)
 }
 
-/// The safe point: with the big kernel lock held, make sure the heap has headroom (see the module comment).
+/// The safe point: make sure the heap has headroom (see the module comment). Takes its own locks (`grow`: `KPT`, then the frame lock), so the
+/// caller needs none; never from inside `irq::window()` (T206).
 pub fn service() {
     // (until the heap is back above the low-water mark, or nothing more can be added)
     while LOW.load(Ordering::Relaxed) && free_bytes() < low_water() {
@@ -652,8 +654,8 @@ pub fn service() {
     service_pool();
 }
 
-/// Stock the slabs' frame pool to `POOL_TARGET` frames from the frame database, and give frames back above `POOL_HIGH`. Needs the big kernel
-/// lock (the frame database's).
+/// Stock the slabs' frame pool to `POOL_TARGET` frames from the frame database, and give frames back above `POOL_HIGH`. Takes the frame lock
+/// through `kmem::frame_alloc` and the heap lock (`with_heaps`); the caller holds none of them, with interrupts off (this hart's frame cache, FC1).
 fn service_pool() {
     if !POOL_READY.load(Ordering::Relaxed) {
         return;

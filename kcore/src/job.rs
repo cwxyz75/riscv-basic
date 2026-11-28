@@ -179,11 +179,14 @@ pub struct SchedLimits {
     pub cpu_weight: u32,
 }
 
+/// The real-time budget's window (100 ms): a budget is a share of it, so none may exceed it.
+pub const RT_WINDOW_NS: u64 = 100_000_000;
+
 impl SchedLimits {
     /// The root job's: everything.
     pub const ROOT: SchedLimits = SchedLimits {
         max_prio: 63,
-        rt_budget: 100_000_000,
+        rt_budget: RT_WINDOW_NS,
         cpu_weight: 1024,
     };
 }
@@ -421,7 +424,7 @@ impl Jobs {
         let parent = self.rec(id).ok_or(SchedError::NoSuchJob)?.parent;
         // (an RT budget is a share of a 100 ms window: more than the window is meaningless, and without this the
         // root, which has no parent to bound it, could be given anything)
-        if s.max_prio > 63 || !(1..=65536).contains(&s.cpu_weight) || s.rt_budget > 100_000_000 {
+        if s.max_prio > 63 || !(1..=65536).contains(&s.cpu_weight) || s.rt_budget > RT_WINDOW_NS {
             return Err(SchedError::Invalid);
         }
         if let Some(p) = parent.and_then(|p| self.rec(p)) {

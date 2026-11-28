@@ -11,7 +11,7 @@
 )] // KT3 (KERNEL-V1-SPEC 7.4): no panic a program can cause; remaining sites carry `#[allow] // INVARIANT:` (scripts/kernel_allows.py)
 
 use crate::arch::{Fault, FaultKind, UserTrap};
-use crate::{console::Console, finisher, kmem};
+use crate::{finisher, kmem};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::aspace::{Access, FaultError};
@@ -672,9 +672,11 @@ fn ipi_trap(frame: &mut TrapFrame) {
         if frame.sstatus & (1 << 8) == 0 {
             // interrupted user mode (L12b): no big lock when the hart need not switch and no kill or stop was recorded (the
             // kill IPI follows the epoch bump, so it takes the full path, where a killed process dies at the return to user mode)
+            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of K6, L12 step 1 review finding 8, T150)
             if crate::fp::light_save(frame)
                 && !crate::thread::reschedule_fast()
                 && crate::user::user_return_is_quiet()
+                && !crate::heap::needs_service()
                 && !crate::thread::need_resched_pending()
             {
                 return;
@@ -684,11 +686,13 @@ fn ipi_trap(frame: &mut TrapFrame) {
             crate::thread::reschedule_this_hart();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
+            crate::heap::service();
             crate::bkl::unlock();
         } else if crate::thread::reschedule_fast() {
             // interrupted kernel code and the hart must switch: only now the big kernel lock
             crate::bkl::lock();
             crate::thread::switch_if_designated();
+            crate::heap::service();
             crate::bkl::unlock();
         }
     }
@@ -902,6 +906,10 @@ impl core::fmt::Display for FatalRegs<'_> {
 
 fn fatal(frame: &TrapFrame, what: core::fmt::Arguments) -> ! {
     crate::console::break_lock();
-    let _ = testlog::panic(&mut Console, &format_args!("{what}: {}", FatalRegs(frame)));
+    // (the panic handler's writer: once the lock is broken a `Console` write prints nothing, `BROKEN`; T150, `make os-boot-test-overflow`'s fatal-trap boot)
+    let _ = testlog::panic(
+        &mut crate::console::PanicConsole::new(),
+        &format_args!("{what}: {}", FatalRegs(frame)),
+    );
     finisher::exit(false)
 }

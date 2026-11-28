@@ -436,6 +436,10 @@ pub mod cpu {
     pub fn seed_csr_read() -> usize {
         unimplemented!()
     }
+    #[cfg(feature = "fatal-trap-demo")]
+    pub fn illegal_instruction() {
+        unimplemented!()
+    }
     pub fn cpu_idle() {
         unimplemented!()
     }

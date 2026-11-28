@@ -104,6 +104,7 @@ OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOREPEND_ELF := target/os-fault-repend/$(KERNEL_TARGET)/debug/kernel
 OS_OVERFLOW_ELF := target/os-overflow/$(KERNEL_TARGET)/debug/kernel
+OS_FATAL_ELF := target/os-fatal/$(KERNEL_TARGET)/debug/kernel
 OS_NOUNMASK_ELF := target/os-fault-unmask/$(KERNEL_TARGET)/debug/kernel
 OS_VNOUNMASK_ELF := target/os-fault-vunmask/$(KERNEL_TARGET)/debug/kernel
 OS_VNOREPEND_ELF := target/os-fault-vrepend/$(KERNEL_TARGET)/debug/kernel
@@ -364,6 +365,9 @@ os-boot-test-nodisk: kernel
 os-boot-test-overflow: kernel-main
 	cd kernel && cargo build --features stack-overflow-demo --target-dir ../target/os-overflow
 	python3 scripts/os_boot_test.py --expect-panic "kernel stack overflow" $(OS_OVERFLOW_ELF)
+	# (and a fatal trap, an illegal instruction in kernel mode: its report goes through the panic writer, or it would print nothing, T150)
+	cd kernel && cargo build --features fatal-trap-demo --target-dir ../target/os-fatal
+	python3 scripts/os_boot_test.py --expect-panic "unexpected trap" $(OS_FATAL_ELF)
 
 # Benchmarks (slice B, SCHED-SMP-SPEC 6.1; soak tier): the suite's `##BENCH` lines at full length at one and four
 # harts, compared with the checked-in baseline (a 3x slowdown fails). The numbers are QEMU debug-build costs on whatever
@@ -675,7 +679,7 @@ os-fuzz-host:
 # runs the first mode only. A failing case replays with `KALLOC_CHILD=<scenario>:<n>[:persist] cargo test -p ksys --test allocfail child_entry -- --exact --nocapture`.
 os-allocfail: os-user
 	KALLOC_PERSIST=1 cargo test --profile release-checked -p ksys --test allocfail every -- --nocapture
-	# the guest half: a kernel whose heap fails the N-th allocation of an armed thread, and the suite's `kernel_allocation_failure_sweep` over six scenarios
+	# the guest half: a kernel whose heap fails the N-th allocation of an armed thread, and the suite's `kernel_allocation_failure_sweep` over its scenarios
 	cd kernel && cargo build --features fault-alloc --target-dir ../target/os-fault-alloc
 	OS_REQUIRE_LINE="alloc sweep: map and touch" OS_BOOT_ARGS="kaslr=off aslr=off" OS_SHARD=k OS_SMP=1 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
 

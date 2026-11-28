@@ -148,7 +148,8 @@ pub fn job_set_sched(
     me: u64,
     a: [u64; 6],
 ) -> Result<JobId, Status> {
-    if a[1] > 63 || a[3] > 65536 {
+    // (every argument error before the handle's: the ranges `Jobs::set_sched` enforces again, checked here first, T150)
+    if a[1] > 63 || !(1..=65536).contains(&a[3]) || a[2] > kcore::job::RT_WINDOW_NS {
         return Err(Status::InvalidArgs);
     }
     let caller = procs.get(&me).ok_or(Status::BadState)?;

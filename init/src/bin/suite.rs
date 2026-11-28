@@ -6234,7 +6234,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 11] = [
+    let scenarios: [(&str, fn()); 13] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -6375,10 +6375,30 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
                 if j.status == 0 {
-                    let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 0);
+                    // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
+                    let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
                     sys::handle_close(j.a1 as u64);
                 }
                 sys::handle_close(root.a1 as u64);
+            }
+        }),
+        ("process cpu times", || {
+            // (the kernel lists the CPU time of every live thread before the call proper: a list it may find no memory for, NO_MEMORY, T150)
+            let me = sys::process_self();
+            if me.status == 0 {
+                let _ = sys::process_cpu_ns(me.a1 as u64);
+                sys::handle_close(me.a1 as u64);
+            }
+        }),
+        ("resource dtb", || {
+            // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
+            let res = sys::resource_root();
+            if res.status == 0 {
+                let d = sys::resource_dtb(res.a1 as u64);
+                if d.status == 0 {
+                    sys::handle_close(d.a1 as u64);
+                }
+                sys::handle_close(res.a1 as u64);
             }
         }),
         ("map and touch", || {

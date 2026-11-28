@@ -1662,10 +1662,10 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 #[inline(never)]
 fn dtb_vmo(blob: &[u8], job: JobId) -> Option<u64> {
     let pages = (blob.len() as u64).div_ceil(4096);
+    let copy = scrubbed_dtb(blob)?; // (first: a refusal leaves nothing to undo)
     let k = kmem::get();
     k.vmos.reserve_one().ok()?;
     let id = k.vmos.create_in(k.jobs, pages, job);
-    let copy = scrubbed_dtb(blob);
     if k.vmos.write(k.mm, k.jobs, id, 0, &copy).is_err() {
         let _ = k.vmos.release(k.mm, k.jobs, id);
         return None;
@@ -1673,17 +1673,20 @@ fn dtb_vmo(blob: &[u8], job: JobId) -> Option<u64> {
     Some(id)
 }
 
-/// A heap copy of the device tree with the firmware's seeds zeroed (HD1).
+/// A heap copy of the device tree with the firmware's seeds zeroed (HD1). `None`: no memory for it (a call-driven allocation of the tree's size, class
+/// R: refused rather than the allocation-error panic, T150).
 #[inline(never)]
-fn scrubbed_dtb(blob: &[u8]) -> Vec<u8> {
+fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     let seeds = crate::dtb::chosen_seeds();
-    let mut copy = blob.to_vec();
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(blob.len()).ok()?;
+    copy.extend_from_slice(blob);
     for (off, len) in [seeds.rng_seed, seeds.kaslr_seed].into_iter().flatten() {
         if let Some(range) = copy.get_mut(off..off.saturating_add(len)) {
             range.fill(0);
         }
     }
-    copy
+    Some(copy)
 }
 
 /// `interrupt_create(resource, irq)`: a wired source's object, its identity on the calling hart's interrupt file.
