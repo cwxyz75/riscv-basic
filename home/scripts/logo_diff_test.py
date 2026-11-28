@@ -21,30 +21,13 @@ Each run is its own QEMU process; runs go in parallel.
 import concurrent.futures
 import os
 import pathlib
-import socket
 import sys
 import tempfile
 import time
 
-from boot_test import boot
+from boot_test import boot, monitor_command, monitor_socket
 
 GOLDEN = pathlib.Path(__file__).resolve().parent.parent / "logo" / "tests" / "golden"
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def monitor_command(port: int, command: str) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as m:
-        m.settimeout(5)
-        buffer = b""
-        while b"(qemu)" not in buffer:
-            buffer += m.recv(4096)
-        m.sendall(command.encode() + b"\n")
-        time.sleep(1.0)
 
 
 ROOT = GOLDEN.parent.parent.parent
@@ -96,7 +79,7 @@ def run(kernel: str, name: str, engine: str, drawing: bool) -> tuple:
     typed = script[1:] if drawing else script  # the `;canvas` comment is only for the host harness
     engine_lines = [] if engine == "jit" else ['.engine "ast']
     expected = with_echo(typed, (GOLDEN / f"{name}.out").read_text(), engine_lines)
-    port = free_port()
+    monitor, monitor_path = monitor_socket()
     shot = os.path.join(tempfile.mkdtemp(), "screen.ppm")
     state = {"grabbed": not drawing}
 
@@ -108,7 +91,7 @@ def run(kernel: str, name: str, engine: str, drawing: bool) -> tuple:
             return False
         if drawing and not state["grabbed"]:
             time.sleep(0.5)
-            monitor_command(port, f"screendump {shot}")
+            monitor_command(monitor_path, f"screendump {shot}")
             state["grabbed"] = True
         return True
 
@@ -119,7 +102,7 @@ def run(kernel: str, name: str, engine: str, drawing: bool) -> tuple:
         menu_choice=b"2",
         timeout=120,
         extra_args=["-device", "ramfb"],
-        monitor=f"tcp:127.0.0.1:{port},server,nowait",
+        monitor=monitor,
         stop_when=[done],
     )
     got = text.split("RISCV LOGO V0.2\n\n", 1)[1] if "RISCV LOGO V0.2\n\n" in text else text

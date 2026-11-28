@@ -16,7 +16,8 @@ its checksums, TCP included.
 import hashlib, os, socket, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from net_probe_slirp import QEMU, GMAC, BCAST, Guest, csum, eth, ip, free_port  # noqa: E402
+from net_probe_slirp import QEMU, GMAC, BCAST, Guest, csum, eth, ip, slirp_qemu  # noqa: E402
+import qemu_monitor  # noqa: E402
 
 ME, GW = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
 FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
@@ -170,17 +171,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     out = args[0] if args else "slirp-tcp-probe.pcap"
     long = "--long" in sys.argv
-    qport, fport = free_port(), free_port()
-    ssock = socket.socket()
-    ssock.bind(("127.0.0.1", 0))
-    tport = ssock.getsockname()[1]
-    ssock.close()
-    cmd = [QEMU, "-machine", "none", "-nographic", "-nodefaults", "-monitor", "none", "-serial", "none",
-           "-netdev", "user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=tcp:127.0.0.1:%d-:8080" % fport,
-           "-netdev", "hubport,id=h0,hubid=0,netdev=u0",
-           "-netdev", "socket,id=s0,listen=127.0.0.1:%d" % qport,
-           "-netdev", "hubport,id=h1,hubid=0,netdev=s0"]
-    q = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    q, qpath, mpath = slirp_qemu("tcp:127.0.0.1:0-:8080")
     res = []
 
     def row(k, v):
@@ -188,13 +179,11 @@ def main():
         print("%-44s %s" % (k, v), flush=True)
 
     try:
-        for _ in range(50):
-            try:
-                g = Guest(qport)
-                break
-            except OSError:
-                time.sleep(0.1)
-        else:
+        try:
+            g = Guest(qpath)
+            fport = qemu_monitor.hostfwd_ports(mpath)[("tcp", 8080)]
+        except OSError:
+            q.kill()
             print("could not connect:", q.stdout.read(500))
             return 1
         print("QEMU:", subprocess.run([QEMU, "--version"], capture_output=True, text=True).stdout.splitlines()[0])

@@ -14,10 +14,42 @@ port and `check()` reports missing strings. Output is compared with CRLF
 normalised to LF.
 """
 import argparse
+import os
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+
+
+def monitor_socket():
+    """A fresh path for a QEMU monitor on a unix socket, and the `-monitor` argument that listens there.
+
+    A unix socket in a directory of its own cannot be taken by anyone else between choosing the name and
+    QEMU listening on it (a loopback TCP port chosen by binding port 0 and closing it can be, and was: the
+    smoke of run 46162173974 failed with `Address already in use`). The path is kept short, as `sun_path`
+    holds about a hundred bytes and `$TMPDIR` can be long."""
+    base = tempfile.gettempdir()
+    if len(base) > 60 and os.path.isdir("/tmp"):
+        base = "/tmp"
+    path = os.path.join(tempfile.mkdtemp(prefix="qmon-", dir=base), "m")
+    return f"unix:{path},server,nowait", path
+
+
+def monitor_command(path: str, command: str, settle: float = 1.0) -> None:
+    """Send one command to the QEMU monitor listening on the unix socket `path` (see `monitor_socket`)."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as m:
+        m.settimeout(5)
+        m.connect(path)
+        buffer = b""
+        while b"(qemu)" not in buffer:
+            chunk = m.recv(4096)
+            if not chunk:
+                raise ConnectionError("the QEMU monitor closed before its prompt")
+            buffer += chunk
+        m.sendall(command.encode() + b"\n")
+        time.sleep(settle)  # screendump writes the file before returning
 
 
 def boot(
@@ -42,7 +74,8 @@ def boot(
     The kernel starts with a language menu ("2) LOGO" is its last option line).
     `extra_args` are added to the QEMU command line (for example
     `["-device", "ramfb"]`) and `monitor` is the QEMU `-monitor` argument
-    (default none; the framebuffer test uses a loopback TCP monitor).
+    (default none; the framebuffer tests use a unix-socket monitor from
+    `monitor_socket()`).
 
     Once the menu is shown, `menu_choice` (default `1`, BASIC) is sent as the first
     keypress; pass `b""` to drive the menu yourself.
