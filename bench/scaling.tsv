@@ -1,15 +1,48 @@
-# Scaling floors (T252; SCHED-SMP-SPEC amendment of 2026-11-24): label, series, N, the lowest acceptable `pair_scaling` ratio (cost at one pair over cost at N).
-# These are tripwires for a collapse, not the design goals (3.0 futex, 2.5 channel_call: not gates). Set at about 60% of the lowest of three full runs at four harts
-# (debug kernel, QEMU TCG, a loaded laptop, 2026-11-24): futex n4 0.97, 1.27, 0.51 (it swings with where the pair is placed, T231, T232); channel_call n4 0.85, 0.82, 0.82.
-# Change a floor on purpose, with the runs that justify it.
-smp4	pair_scaling_futex	4	0.015
-smp4	pair_scaling_channel_call	2	0.6
-smp4	pair_scaling_channel_call	4	0.5
-# 2026-11-24 soak (run 45526124119, hosted runner): futex n4 0.34 against the old floor 0.30, so the floor is 0.15 (about half of the lowest runner figure). The futex ratio swings with placement (T231, T232).
-# `bench/scaling-latency.tsv` holds the floors `make os-latency` enforces: the latency-trace kernel's futex n4 is 0.02 on every run (trace overhead on a wake-heavy path), so only channel_call is checked there.
-# 2026-11-28 (the stability epic's soak, run 46172626198): futex n4 0.03 against the floor 0.15, and 0.03 again locally (k shard, four harts,
-# bench=full). Not a collapse and not a lost wake (every wait is unbounded and every pair ended): n2 and n4 cost what they did before the
-# epic (local, the epic's parent 35f65515: n1 44 us, n2 142 us, n4 143 us; the epic's head: n1 4.9 us, n2 119 us, n4 160 us), and it is the
-# one-pair figure that fell, ninefold: its two threads now mostly sit on two harts and each sees the other's store before it sleeps, so
-# neither blocks (IPIs per 1000 round trips 475 -> 124). The ratio divides a no-blocking figure by blocking ones; the floor is half the
-# lowest of the two runs. Where a pair is placed is the scheduler overhaul's (T268, OD150).
+# Scaling floors (T252; SCHED-SMP-SPEC amendment of 2026-11-24), checked by `bench_compare.py --scaling-floor` in `make os-bench`: label, series, N,
+# ref_label, ref_N, the lowest acceptable ratio of the cost per round trip at ref_N pairs on the ref_label boot over the cost at N pairs on the label
+# boot (how many times more round trips the label boot gets through). These are tripwires for a collapse, not the design goals (3.0 futex, 2.5
+# channel_call: not gates). Change a floor on purpose, with the runs that justify it.
+#
+# The reference is the same series on the one-hart boot (`make os-bench` runs it before the four-hart one, into the same file), not the four-hart
+# one pair. Until 2026-11-28 every row divided by the four-hart n1, and the futex one stopped meaning anything: its two threads now mostly sit on
+# two harts and each sees the other's store before it sleeps, so neither blocks (n1 5 to 17 us a round trip against 44 us locally before the stability
+# epic), while n2 and n4 block; the n4 ratio fell from about 0.3 to 0.03 with no regression, and the floor
+# had been lowered to 0.015, which nothing short of a hang would trip. The four-hart n2 is two-moded the same way (20 us in `bench/baseline.tsv`,
+# 127 to 363 us in the runs below). On one hart every round trip blocks and switches, whatever the placement, so `smp1 nN` is a stable figure for
+# the same work, and the ratio is the speed-up four harts give it: a cost that only the multi-hart boot pays brings it down, and a pair that stops
+# blocking only raises it. channel_call moved to the same reference (its four-hart n1 blocks today, two IPIs a round trip,
+# but rests on placement just the same). `bench/scaling-latency.tsv` (one four-hart boot) keeps the four-hart n1 for channel_call.
+#
+# The figures (smp1 nN / smp4 nN; debug kernel, QEMU TCG): futex n2, futex n4, channel_call n2, channel_call n4.
+#   soak 45199049626 (2026-11-23, hosted runner)   11.9   1.60   0.82   0.75   (futex n2 in the no-blocking mode: 55 us)   single release
+#   soak 45220783939 (2026-11-23, hosted runner)   1.99   1.86   0.93   0.68                                                 single release
+#   soak 45526124119 (2026-11-25, hosted runner)   2.46   1.95   1.11   0.86                                                 single release
+#   soak 46172626198 (2026-11-28, hosted runner)   2.02   1.69   0.94   0.82
+#   local, epic/stability 92f6c911 (2026-11-28, Apple M5, k shard, bench=full)   2.33   2.74   1.31   1.11
+# ("single release": before T232 (2026-11-27) a figure was one release, not the median of five; the lowest futex n4 and channel_call figures are
+# theirs, so the floors are on the cautious side: re-derive them when more median-of-five soaks are recorded.)
+# The floors are about 60% of the lowest: futex 1.2 and 1.0 (four harts get at least as many round trips through as one), channel_call 0.5 and 0.4.
+# What the ratio cannot see: a slowdown that the one-hart and four-hart boots share cancels out (only `bench/baseline.tsv`'s ratio, 30 in the soak,
+# sees that), and the two figures come from two boots minutes apart, so a runner whose speed drifts by 40% between them would trip a row (the
+# headroom is x1.6 to x1.7).
+#
+# Mutation checks (2026-11-28, local, k shard, bench=full; each kernel booted at four harts, and at one where the mutation reaches it; a futex
+# figure is smp4 n4 in us, then the n4 row's ratio):
+#   F  futex_wake spins 500 us when more than one hart runs      373 us  x0.79: the n4 row TRIPS (n2 x1.18 trips by 2% only; the old n4-over-n1
+#                                                                rule: x1.35, passes)
+#   C  a reschedule IPI to another hart is dropped               the kernel's starvation check panics ("starved thread ... while hart 1 idles")
+#                                                                before the benchmarks (a lost futex wake proper would hang an unbounded wait)
+#   A  the four pairs serialised on a user futex lock held        207 us  x1.96 against smp1 n4 405 us: passes
+#      across each round trip
+#   E  futex_wake serialised on one kernel spin lock held 100 us  273 us  x1.84 against smp1 n4 502 us: passes
+#   B  a reschedule IPI to another hart sent 300 us late           39 us  (the pairs stop blocking: faster)
+#   D  every woken thread placed on hart 0                         117 us  (the balancer spreads them again: unchanged)
+# A and E do not trip, and no floor on these figures could make them: a serialised section S per round trip costs the one-hart boot too, so the
+# ratio tends to 1 + (one-hart cost) / S, above 1, and the four-hart n4 of a serialised kernel (207, 273 us) is inside the unmutated runs'
+# spread (108 to 451 us). The n4-over-n2 ratio does not separate them either (A 0.62, E 0.82; unmodified 0.80 to 1.17, 0.14 with n2 not blocking).
+# So the floor catches a four-hart run that is slower than one hart doing the same work; a serialisation that leaves four harts faster than one is
+# beyond what a TCG benchmark of unpinned pairs can see. `bench_compare.py --self-test` replays the local run and mutation F against this file.
+smp4	pair_scaling_futex	2	smp1	2	1.2
+smp4	pair_scaling_futex	4	smp1	4	1.0
+smp4	pair_scaling_channel_call	2	smp1	2	0.5
+smp4	pair_scaling_channel_call	4	smp1	4	0.4
