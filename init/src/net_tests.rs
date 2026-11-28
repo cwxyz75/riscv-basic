@@ -3093,12 +3093,19 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
             return Ok(());
         };
         let by_addr = alloc::format!("http://10.0.2.2:{http}/file.bin");
+        // (the probe's 4 s is the whole fetch, 256 KiB and all: behind the lossy relay the download alone can take longer, and its
+        // timeout (exit 7) was read as "no server", skipping the test, which the harness then failed. There it gets 30 s.)
+        let (secs, wait): (&[u8], u64) = if sys::debug_stat(9) != 0 {
+            (b"30", 40_000)
+        } else {
+            (b"4", 12_000)
+        };
         let probe = run_with_svc(
             &mut f,
             b"bin/fetch",
-            &[b"fetch", b"-m", b"4", by_addr.as_bytes()],
+            &[b"fetch", b"-m", secs, by_addr.as_bytes()],
             vec![],
-            12_000,
+            wait,
         )?;
         if probe.0 == 4 || probe.0 == 7 {
             sys::debug_write(b"s9: no host HTTP server on its port (the harness did not start one): fetch tests skipped\n");

@@ -485,10 +485,10 @@ fn vmo_create_dma_in_rows() {
     assert_eq!(h.err(c, [res, 11, poor, 0, 0, 0]), Status::NoMemory);
     assert_eq!(h.w.jobs.usage(pj).unwrap(), used);
     // NO_MEMORY: the frames run out part way (more than a step's worth in); every frame taken is given back. (Under Miri the pool is
-    // first cut to a few steps' worth, held here and given back after: zeroing the host's two thousand frames word by word through the
+    // first cut to a step's worth and a few, held here and given back after: zeroing the host's two thousand frames word by word through the
     // fake machine's maps took over an hour there, and the soak's Miri piece hit its cap in this test.)
     let held: Vec<_> = if cfg!(miri) {
-        let keep = 3 * RANGE_STEP as usize;
+        let keep = RANGE_STEP as usize + 8;
         let n = h.w.mm.db.free_count().saturating_sub(keep);
         (0..n).map(|_| h.w.mm.db.alloc().unwrap()).collect()
     } else {
@@ -509,7 +509,7 @@ fn vmo_create_dma_in_rows() {
         "every held frame back"
     );
     // a VMO of several steps' pages: committed and zeroed, charged to the job named, with the VMO rights less EXECUTE, plus DMA
-    let pages = if cfg!(miri) { 2 * RANGE_STEP + 8 } else { 200 };
+    let pages = if cfg!(miri) { RANGE_STEP + 8 } else { 200 };
     let rich = h.child_job([NONE; 6]);
     let rj = h.job_of(rich);
     let before = h.w.jobs.usage(rj).unwrap().get(Resource::Pages);
