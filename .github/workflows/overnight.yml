@@ -16,7 +16,7 @@ on:
         default: ''
         type: string
       chaos_seeds:
-        description: "os-chaos: the seed range of the piece (A..B or A,B,C)"
+        description: "os-chaos: the seed range of the piece (A..B or A,B,C; about 10 seeds fit two hours on a hosted runner)"
         required: false
         default: ''
         type: string

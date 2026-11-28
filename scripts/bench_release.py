@@ -10,6 +10,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores)
+
 WORK = {
     "fib": "local function f(n) if n < 2 then return n end return f(n-1) + f(n-2) end f(28)",
     "sort": "local t = {} for i = 1, 200000 do t[i] = (i * 7919) % 100003 end table.sort(t)",
@@ -28,7 +31,7 @@ def main():
     if os.environ.get("OS_CPU"):
         cmd[1:1] = ["-cpu", os.environ["OS_CPU"]]
     t0 = time.time()
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = host_cores.spawn(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def read_until(marker, limit=300):
         buf = b""
