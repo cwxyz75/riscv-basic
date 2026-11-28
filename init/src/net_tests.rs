@@ -3216,6 +3216,10 @@ pub fn net_httpd_for_the_host() -> Outcome {
             vec![(b"/www".to_vec(), www.ch)],
             60_000,
         )?;
+        // (httpd quits once it has written its last answer and closed; the stack still owes the host the unacknowledged tail of those
+        // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
+        // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
+        nap(drain_ms(300))?;
         ensure_eq!(code, 0, "httpd served its 16 connections and quit");
         Ok(())
     })();

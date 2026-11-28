@@ -3064,37 +3064,46 @@ fn a_stopped_process_with_parked_threads_is_killed_without_a_resume() -> Outcome
 
 fn a_process_can_stop_itself() -> Outcome {
     let (p, mine) = launch(72)?;
-    let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
-    ensure_eq!(
-        st(sys::channel_write(
-            mine,
-            b"k".as_ptr(),
-            1,
-            [me_with_kill].as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "send the child a handle to itself"
-    );
-    nap(30)?;
-    ensure_eq!(
-        sys::object_signals(p).a1 as u32 & sig::STOPPED,
-        sig::STOPPED,
-        "it stopped itself"
-    );
-    ensure_eq!(
-        sys::object_signals(mine).a1 as u32 & sig::READABLE,
-        0,
-        "and ran nothing more"
-    );
-    ensure_eq!(
-        st(sys::process_resume(p)),
-        Some(S::Ok),
-        "resume it from outside"
-    );
-    wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 4, "it went on to its end");
-    Ok(())
+    let r = (|| -> Outcome {
+        let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+        ensure_eq!(
+            st(sys::channel_write(
+                mine,
+                b"k".as_ptr(),
+                1,
+                [me_with_kill].as_ptr(),
+                1
+            )),
+            Some(S::Ok),
+            "send the child a handle to itself"
+        );
+        // (waited for, not a fixed nap: under the chaos kernel the child took longer than 30 ms to read the message and stop, T287's rule)
+        wait_signal(p, sig::STOPPED, 2000, "it stopped itself")?;
+        nap(10)?; // (a stopped process runs nothing: had the stop not held, the child would write "r" now)
+        ensure_eq!(
+            sys::object_signals(mine).a1 as u32 & sig::READABLE,
+            0,
+            "and ran nothing more"
+        );
+        ensure_eq!(
+            st(sys::process_resume(p)),
+            Some(S::Ok),
+            "resume it from outside"
+        );
+        wait_ended(p, 500)?;
+        ensure_eq!(sys::process_info(p).a1 as i64, 4, "it went on to its end");
+        Ok(())
+    })();
+    if r.is_err() {
+        // (the child holds a handle to itself, so closing ours ends nothing: a failure kills it, or it outlives init stopped and every
+        // leak check after this test fails with it)
+        sys::process_kill(p, 9);
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1000);
+    }
+    for h in [p, mine] {
+        sys::handle_close(h);
+    }
+    r
 }
 
 fn kill_a_blocked_child() -> Outcome {
@@ -6886,11 +6895,24 @@ fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
         mine > 1,
         "the suite runs above the lowest priority (it runs at {mine})"
     );
-    for round in 0..10 {
+    // Under the round-robin class (`debug_stat` 127) priority orders nothing: a waiting thread gets the hart at the end of the running
+    // one's slice (10 ms, `kcore::sched2::TIMESLICE`), so the 20 ms spin below would hand it the hart and it would exit(42) before the
+    // kill. There the kill comes first because it comes early in a fresh slice: this thread naps just before the spawn (a woken thread
+    // starts a whole slice) and kills at once. A round whose spawn-to-kill window was not well inside the slice (the host stopped the
+    // emulator meanwhile) is evidence of nothing, and is run again.
+    let rr = sys::debug_stat(127) == 1;
+    let (mut round, mut tries) = (0, 0);
+    while round < 10 {
+        tries += 1;
+        ensure!(
+            tries <= 40,
+            "{round} of 10 rounds in {tries} tries: the spawn-to-kill window kept outlasting half a slice"
+        );
         let (p, m) = launch(25)?;
         let v = vmo(4)?;
         let base = map_child_stack(p, v)?;
         nap(3)?;
+        let entry = child_entry(p)?;
         let pinned = rt::syscall(
             nr_debug_stat(),
             [rt::debug::handle() as usize, 219, 0, 0, 0, 0],
@@ -6902,25 +6924,36 @@ fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
         );
         // a thread that would exit(42) at once
         let rec = rt::SpawnArgs {
-            entry: child_entry(p)?,
+            entry,
             arg: 8,
             flags: rt::abi::spawn::CALLER_STACK,
             sp: base + 4 * 4096,
             priority: mine - 1,
             ..rt::SpawnArgs::default()
         };
-        let t = ok(sys::thread_spawn(p, &rec), "thread_spawn")?.a1 as u64;
-        // (20 ms of running, not blocking: a free thread starts on another hart meanwhile, as the kernel without the pin shows, ending the
-        // child before the kill; the pinned one cannot, its hart is this thread's and this thread outranks it)
-        let until = sys::clock_ns() + 20_000_000;
-        while sys::clock_ns() < until {
-            core::hint::spin_loop();
+        if rr {
+            nap(1)?; // (a fresh slice)
         }
-        ensure_eq!(
-            st(sys::process_kill(p, 55)),
-            Some(S::Ok),
-            "kill before it ran"
-        );
+        let since = sys::clock_ns();
+        let t = ok(sys::thread_spawn(p, &rec), "thread_spawn")?.a1 as u64;
+        if !rr {
+            // (20 ms of running, not blocking: a free thread starts on another hart meanwhile, as the kernel without the pin shows, ending
+            // the child before the kill; the pinned one cannot, its hart is this thread's and this thread outranks it)
+            let until = sys::clock_ns() + 20_000_000;
+            while sys::clock_ns() < until {
+                core::hint::spin_loop();
+            }
+        }
+        let killed = st(sys::process_kill(p, 55));
+        if rr && sys::clock_ns() - since > 5_000_000 {
+            // (not well inside the slice: the outcome says nothing; leave nothing behind and run the round again)
+            wait_ended(p, 1000)?;
+            for h in [t, p, v, m] {
+                sys::handle_close(h);
+            }
+            continue;
+        }
+        ensure_eq!(killed, Some(S::Ok), "kill before it ran");
         wait_ended(p, 1000)?;
         ensure_eq!(
             sys::process_info(p).a1 as i64,
@@ -6931,6 +6964,7 @@ fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
         for h in [t, p, v, m] {
             sys::handle_close(h);
         }
+        round += 1;
     }
     Ok(())
 }
@@ -13004,6 +13038,13 @@ fn dut_message(m: &Matrix, d: Dut, address: u64, data: u32) -> Outcome {
         Dut::Rng => msi_send(m.f, &m.rng_domain(), address, data),
         Dut::Blk => {
             let r = (|| {
+                // (the rings emptied first: the page still holds the last request, sector 0 into a buffer, with the available index at
+                // 1, and QEMU kicks every queue when the driver sets DRIVER_OK, so the bring-up would replay that read. Its data, copied
+                // out of QEMU's bounce buffer when the read completes, then landed after the message and over it: a chaos seed at two
+                // harts found the disk's buffer holding sector 0 where the message word should be.)
+                for off in (0..0x300).step_by(8) {
+                    wr64(MBLK_RINGS_VA + off, 0);
+                }
                 mblk_up(m.g, m.blk_rings_io)?;
                 m.g.msix_on(pcicore::MsixEntry {
                     address,
@@ -21720,10 +21761,13 @@ fn pi_futex_owner_death_poisons() -> Outcome {
     Ok(())
 }
 
+// (Each side says it holds its lock with a bit of its own in PI_STATE, A bit 0 and B bit 1. Plain stores of 1 and 2 raced: when B ran
+// first, A's 1 overwrote B's 2 and A yielded for ever, B's ask found no cycle and timed out, and A was left waiting: a chaos seed at four
+// harts showed it.)
 extern "C" fn pi_deadlock_a(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
-    PI_STATE.store(1, Ordering::SeqCst);
-    while PI_STATE.load(Ordering::SeqCst) < 2 {
+    PI_STATE.fetch_or(1, Ordering::SeqCst);
+    while PI_STATE.load(Ordering::SeqCst) & 2 == 0 {
         sys::thread_yield();
     }
     // (B holds the second lock: wait for it, which B will end by refusing the cycle and then handing the lock over)
@@ -21738,9 +21782,19 @@ extern "C" fn pi_deadlock_a(_: usize) -> ! {
 
 extern "C" fn pi_deadlock_b(_: usize) -> ! {
     pi_lock(&PI_WORD2, u64::MAX);
-    PI_STATE.store(2, Ordering::SeqCst);
-    nap_ticks(100); // A is waiting for the second lock
-                    // A holds the first and waits for ours: waiting for it would close the cycle
+    // (A holds the first lock before B says it holds the second, so A asks for the second only once B has it)
+    let t0 = sys::clock_get();
+    while PI_STATE.load(Ordering::SeqCst) & 1 == 0 && sys::clock_get() < t0 + 8_000 {
+        nap_ticks(1);
+    }
+    PI_STATE.fetch_or(2, Ordering::SeqCst);
+    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 31), which it does as it queues A (not a fixed nap: a
+    // slow start of A under load would make B's ask a plain wait instead of the cycle)
+    let t0 = sys::clock_get();
+    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 8_000 {
+        nap_ticks(1);
+    }
+    // A holds the first and waits for ours: waiting for it would close the cycle
     let r = pi_lock(&PI_WORD, sys::clock_get() + 8_000);
     PI_RESULT_B.store(r as u64, Ordering::SeqCst);
     pi_unlock(&PI_WORD2); // hands the lock to A
