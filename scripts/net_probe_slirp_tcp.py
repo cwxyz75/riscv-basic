@@ -182,7 +182,7 @@ def main():
         try:
             g = Guest(qpath)
             fport = qemu_monitor.hostfwd_ports(mpath)[("tcp", 8080)]
-        except OSError:
+        except (OSError, KeyError):
             q.kill()
             print("could not connect:", q.stdout.read(500))
             return 1

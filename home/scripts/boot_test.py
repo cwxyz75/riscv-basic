@@ -15,6 +15,7 @@ normalised to LF.
 """
 import argparse
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -156,6 +157,11 @@ def boot(
         time.sleep(0.02)
     proc.wait()
     thread.join(timeout=2)
+    if monitor.startswith("unix:"):
+        # (the private directory `monitor_socket` made for this boot's monitor goes with it)
+        directory = os.path.dirname(monitor[len("unix:"):].split(",")[0])
+        if os.path.basename(directory).startswith("qmon-"):
+            shutil.rmtree(directory, ignore_errors=True)
     text = bytes(captured).decode("utf-8", errors="replace").replace("\r\n", "\n")
     return text, timed_out, proc.returncode
 

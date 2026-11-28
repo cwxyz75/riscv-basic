@@ -88,6 +88,7 @@ def relay(listen_path, slirp_path, dist, quiet=False):
     os.rename(listen_path + ".tmp", listen_path)
     guest_sock, _ = ls.accept()
     ls.close()
+    os.unlink(listen_path)
     sides = {"guest": Side(guest_sock, "guest"), "slirp": Side(slirp, "slirp")}
     peer = {"guest": "slirp", "slirp": "guest"}
     sel = selectors.DefaultSelector()

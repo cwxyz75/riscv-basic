@@ -101,7 +101,7 @@ def main():
         try:
             g = Guest(qpath)
             hport = qemu_monitor.hostfwd_ports(mpath)[("udp", 7777)]
-        except OSError:
+        except (OSError, KeyError):
             q.kill()
             print("could not connect:", q.stdout.read(500)); return 1
         res = {}

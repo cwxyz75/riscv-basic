@@ -26,6 +26,7 @@ lines (`kcore::testlog`), so the two cannot share a misreading of the format.
 """
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -1082,17 +1083,31 @@ NET_FWD = {"monitor": None, "ports": {}}
 
 
 def forwarded_port(proto, guest_port):
-    """The host port that forwards to the guest's `proto` port `guest_port` on this boot (asked of slirp the first time)."""
+    """The host port that forwards to the guest's `proto` port `guest_port` on this boot (asked of slirp the first time). Called
+    from the output pump, so it never raises: a failed lookup is reported as a host-net failure and gives port 0, on which the
+    host's client then fails loudly (and the pump keeps draining QEMU's output)."""
     key = (proto, guest_port)
-    if key not in NET_FWD["ports"]:
-        NET_FWD["ports"].update(qemu_monitor.hostfwd_ports(NET_FWD["monitor"]))
-    return NET_FWD["ports"][key]
+    try:
+        if key not in NET_FWD["ports"]:
+            NET_FWD["ports"].update(qemu_monitor.hostfwd_ports(NET_FWD["monitor"]))
+        return NET_FWD["ports"][key]
+    except Exception as e:  # (the monitor unreachable or silent, or no such forward)
+        HOST_NET.append(f"##HOSTNET forwarded_port {proto}/{guest_port} FAIL: {type(e).__name__}: {e}")
+        return 0
+
+
+def remove_socket_dirs(*paths):
+    """Remove the private directories `qemu_monitor.socket_path` made for these sockets."""
+    for p in paths:
+        if p:
+            shutil.rmtree(os.path.dirname(p), ignore_errors=True)
 
 
 NET_PCAP = os.environ.get("OS_NET_PCAP")
 
 
 LOSSY_PROCS = []
+LOSSY_SOCKETS = []
 
 # the tests that run in lossy mode (the guest's suite runs only these when the kernel line says `net=lossy`)
 LOSSY_REQUIRED = ["net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_tcp_echo_for_the_host"]
@@ -1116,16 +1131,31 @@ def lossy_start(udp_port, tcp_port):
              "--loss", env.get("OS_NET_LOSS", "0.02"), "--dup", env.get("OS_NET_DUP", "0.01"),
              "--reorder", env.get("OS_NET_REORDER", "0.05"), "--delay", env.get("OS_NET_DELAY", "5")]
     LOSSY_PROCS.append(subprocess.Popen(relay, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    LOSSY_SOCKETS.extend([slirp_path, relay_path])
     # (the relay connects to slirp's socket, waiting for it, and makes its own listening socket appear whole, renaming it into
     # place once it listens: once the path exists the guest's QEMU can connect)
-    end = time.monotonic() + 10
-    while not os.path.exists(relay_path) and time.monotonic() < end:
+    end = time.monotonic() + 15
+    while not os.path.exists(relay_path):
+        dead = [p for p in LOSSY_PROCS if p.poll() is not None]
+        if dead or time.monotonic() > end:
+            slirp_q, relay_p = LOSSY_PROCS[-2], LOSSY_PROCS[-1]
+            slirp_status = slirp_q.poll()
+            relay_p.kill()
+            try:
+                _, relay_err = relay_p.communicate(timeout=5)
+            except Exception:
+                relay_err = b""
+            lossy_stop()
+            raise SystemExit(f"the lossy relay never listened (slirp QEMU exit status {slirp_status}, relay exit status "
+                             f"{relay_p.returncode}): {(relay_err or b'').decode(errors='replace').strip()}")
         time.sleep(0.05)
     return f"stream,id=n0,server=off,addr.type=unix,addr.path={relay_path}"
 
 
 def lossy_stop():
     stats = ""
+    remove_socket_dirs(*LOSSY_SOCKETS)
+    LOSSY_SOCKETS.clear()
     for p in LOSSY_PROCS:
         p.terminate()
         try:
@@ -1298,6 +1328,8 @@ def run_with(kernel, extra, fixtures):
             out, status, timed_out = run_streaming(cmd)
     finally:
         lossy_stop()  # (also when the boot was refused: OD183)
+        if net_on():
+            remove_socket_dirs(NET_FWD["monitor"])
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
     return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text
