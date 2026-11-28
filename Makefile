@@ -636,10 +636,10 @@ os-kchecked-build:
 	cd init && cargo build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --profile release-checked --target-dir ../target/os-kchecked
 
-# KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`SEEDS="1..200"` by default);
+# KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`CHAOS_SEEDS=1..20` by default: about 10 seeds fit a two-hour piece on a 4-core runner (OD183), so 20 fit the 300-minute overnight job; a larger range is run as pieces);
 # a failure prints its seed and keeps its log under target/chaos/. Overnight. The boots run side by side only while their harts fit the host's
 # cores, and the eight-hart ones only on a host of eight cores or more (OD183, `scripts/chaos.py`).
-CHAOS_SEEDS ?= 1..200
+CHAOS_SEEDS ?= 1..20
 OS_CHAOS_ELF := target/os-chaos/$(KERNEL_TARGET)/debug/kernel
 os-chaos:
 	cd init && cargo build
