@@ -664,6 +664,37 @@ impl<F: PageTableFormat> PageTable<F> {
         None
     }
 
+    /// Translate `va` with nothing but reads of `mem` (T82): no `Mm`, so no frame lock; each entry is read once, and a walk that meets a
+    /// table being edited sees either the entry before the edit or the one after it (an aligned 64-bit read). For the kernel's trap path,
+    /// which must tell a stale entry this hart cached from a real fault before it may take a memory lock. Whether the tables it follows
+    /// can be freed under it is the caller's business (the kernel's are never freed: `arch::trap::stale_entry`). Agrees with
+    /// [`translate`](Self::translate) on a table nobody edits (`kcore/tests/pagetable_walk.rs`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `translate`: indices below 512, the span 1 << (9 * level) with level < 4
+    pub fn translate_unlocked<M: PhysMem>(&self, mem: &M, va: u64) -> Option<Translation> {
+        if !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        let mut level = F::LEVELS;
+        while level > 0 {
+            level -= 1;
+            let pte = mem.read_u64((table << 12) | (index(va, level) << 3));
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                let span = 1u64 << (9 * level);
+                return Some(Translation {
+                    pfn: F::pfn_of(pte) + ((va >> 12) & (span - 1)),
+                    perms: F::perms_of(pte),
+                });
+            }
+            table = F::pfn_of(pte);
+        }
+        // (a pointer entry at level 0: not a mapping)
+        None
+    }
+
     /// Call `f(va, translation, level)` for every leaf mapping, in address order.
     /// `level` is 0 for a 4 KiB page, 1 for 2 MiB, 2 for 1 GiB. Used to audit a
     /// table (for example: no leaf is both writable and executable).

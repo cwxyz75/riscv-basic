@@ -317,7 +317,9 @@ os-boot-test-sched-neg: kernel
 	cd kernel && cargo build --features fault-skip-pull --target-dir ../target/os-fault-pull
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "starved thread" $(OS_NOPULL_ELF)
 	cd kernel && cargo build --features fault-early-reap --target-dir ../target/os-fault-earlyreap
-	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_EARLYREAP_ELF) teardown_with_threads_on_other_harts
+	# (T164: the control frees only the stack, as a premature free would; its poison, overwritten by the frames the thread pushes on its
+	# way out, stops the kernel at the next hand-out of the slot)
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "written after it was freed" $(OS_EARLYREAP_ELF)
 	# T284: a host pause is told from a kernel delay. The planted delay (every real-time wake 5 ms late, the interrupts on time) fails the
 	# latency test with and without the host-stall injector; the normal kernel passes the kernel-only boot with the emulator stopped for
 	# 20 ms about every 200 ms (the windows a pause covers are taken again, and the guest's own self-test shows the stalls land)

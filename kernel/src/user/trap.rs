@@ -552,6 +552,14 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
+    // 220 (T160; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the kernel stack slots that are free (made, with their
+    // frames, and not in use), so a test can use them all up and know the next thread needs a slot made from fresh frames
+    if a[1] == 220 {
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        return crate::kstack::free_slots() as u64;
+        #[cfg(all(feature = "release", not(feature = "release-suite")))]
+        return 0;
+    }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
     // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)
     if a[1] == 132 {

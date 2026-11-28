@@ -74,9 +74,17 @@ const CANARY: u64 = 0xdead_c0de_5ca1_ab1e;
 /// Words of guard pattern at the bottom of every stack (the overflow detector).
 const GUARD_WORDS: usize = 8;
 
-#[allow(clippy::indexing_slicing)] // INVARIANT: the stack is a whole stack (many words): GUARD_WORDS is far below its length
+/// Are the guard words of `stack` all still the canary? Volatile reads (T253 item 1): the words are written by whatever overran the
+/// stack, outside anything the compiler can see, and a check it could fold away or hoist would be no check.
 fn guard_intact(stack: &[u64]) -> bool {
-    stack[..GUARD_WORDS].iter().all(|&w| w == CANARY)
+    (0..GUARD_WORDS.min(stack.len())).all(|i| word(stack, i) == CANARY)
+}
+
+/// Word `i` of a stack, read volatile (the stack may be written by a thread running on it, on this hart or another: T242, T253).
+#[allow(clippy::indexing_slicing)] // INVARIANT: callers pass i below the stack's length
+fn word(stack: &[u64], i: usize) -> u64 {
+    // SAFETY: `&stack[i]` is a valid, aligned word of a mapped kernel stack (the bound is checked by the index).
+    unsafe { core::ptr::read_volatile(&stack[i]) }
 }
 
 /// What a user thread's return to user mode needs, kept in the thread's own record so that the common return reads it with no big lock (L19):
@@ -1600,27 +1608,36 @@ pub fn exit() -> ! {
             // switch, or the mark would stay set with no flag and no poke owed (PR 263 review)
             sc.reschedule_on(h);
         }
-        // negative control (L11d): the stack is freed while this thread still runs on it. The bug only bites if another thread takes the
-        // freed slot before this one has switched away, which is a race; the control makes it certain: the slot is taken at once and its
-        // new owner writes to it (soak, 2026-11-21: the race alone no longer lost often enough for `teardown_with_threads_on_other_harts`
-        // to notice)
+        // negative control (L11d, T164): the stack is freed while this thread still runs on it, and the record is kept, as a premature
+        // free would leave it. The poison of a freed stack (`kstack`, in every kernel with debug assertions) is then overwritten by the
+        // frames this thread pushes on its way out, and the next hand-out of the slot stops the kernel ("kernel stack slot N was
+        // written after it was freed")
         #[cfg(feature = "fault-early-reap")]
         {
-            // (`reap_if_dead` itself refuses a thread that is in transit, which is the guard this control removes: reap directly)
             let me = running_here();
-            if kernel().threads.get(&me).is_some_and(|t| t.detached) && sched().reap(me).is_ok() {
-                let gone = kernel().threads.remove(&me);
-                if let Some(t) = gone {
-                    note_stack_use(me, &t);
-                }
-                if let Some(mut stolen) = crate::kstack::alloc() {
-                    stolen.fill(0xdead_dead_dead_dead);
-                }
-            }
+            // (taken under the thread table, dropped after it is let go: freeing a stack takes a lock that comes before the table's)
+            let freed = kernel().threads.get_mut(&me).and_then(|t| t.stack.take());
+            drop(freed);
+            // (and the thread goes on running kernel code on the freed stack, as one freed early would: a few kilobytes of frames, past
+            // the line the free left unpoisoned for its own frames; the switch alone is too shallow to reach it)
+            core::hint::black_box(early_reap_frames(8));
         }
         reschedule();
     });
     unreachable!("an exited thread was scheduled again");
+}
+
+/// The `fault-early-reap` control's frames on a freed stack: `n + 1` frames of 256 bytes and more.
+#[cfg(feature = "fault-early-reap")]
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: a negative-control kernel only; n counts down from 8, and the index is below 256
+fn early_reap_frames(n: u32) -> u64 {
+    let pad = core::hint::black_box([n as u8; 256]);
+    if n == 0 {
+        u64::from(pad[0])
+    } else {
+        early_reap_frames(n - 1) + u64::from(pad[(n as usize * 97) % 256])
+    }
 }
 
 /// Wait for `tid` to exit, then free its stack and record. Returns false, without
@@ -2249,11 +2266,9 @@ static OVER_BUDGET_NAME: [core::sync::atomic::AtomicU64; 2] = [
 /// What a stack has used: the bytes from the top down to the lowest word that is not zero (stacks start zeroed).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: first < the stack's words (it is the index of a changed word)
 fn stack_used(stack: &[u64]) -> usize {
-    stack
-        .iter()
-        .skip(GUARD_WORDS)
-        .position(|&w| w != 0)
-        .map_or(0, |first| STACK_BYTES - (GUARD_WORDS + first) * 8)
+    (GUARD_WORDS..stack.len())
+        .find(|&i| word(stack, i) != 0)
+        .map_or(0, |first| STACK_BYTES - first * 8)
 }
 
 /// Does `used` bytes of stack break the budget?

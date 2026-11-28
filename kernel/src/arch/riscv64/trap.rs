@@ -784,6 +784,13 @@ fn trap_body(frame: &mut TrapFrame) {
         15 => Access::Write,
         _ => fatal(frame, format_args!("unexpected trap")),
     };
+    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
+    // `kstack::make_slot` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
+    // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before. Checked with no lock, before
+    // the lock check below (T82): a stale entry met while a memory lock is held (the first touch of heap pages another hart mapped, say) is retried, not fatal.
+    if cause != 12 && stale_entry(frame, access) {
+        return;
+    }
     // (a fault taken while a lock of class VMO or later is held cannot be handled: the handler would take them again. Say what it was.)
     if crate::bkl::violates(crate::bkl::Class::Vmo) {
         fatal(
@@ -792,12 +799,6 @@ fn trap_body(frame: &mut TrapFrame) {
         );
     }
     let k = kmem::get_as();
-    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
-    // `kstack::make_slot` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
-    // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before.
-    if cause != 12 && stale_entry(k.mm, frame, access) {
-        return;
-    }
     match k
         .aspace
         .handle_fault_mapped(k.mm, k.vmos, k.jobs, frame.stval, access)
@@ -831,15 +832,19 @@ fn trap_body(frame: &mut TrapFrame) {
 }
 
 /// Whether a kernel fault is a stale invalid entry this hart cached (T241), answered with a flush of the page (the caller then retries the access).
+/// Takes no lock (T82): the kernel's table is walked with plain reads (`PageTable::translate_unlocked` over [`kmem::RamOnly`]), so it may run with any lock held.
 #[inline(never)] // (a frame of its own: folded into `trap_body` it deepens every kernel path that starts with a trap, KT13)
-fn stale_entry(
-    mm: &mut kcore::Mm<crate::kmem::DirectMap>,
-    frame: &TrapFrame,
-    access: Access,
-) -> bool {
+fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
     let hart = crate::percpu::this().index.load(Ordering::Relaxed);
+    // SAFETY (of the walk, which is safe code over `RamOnly`'s reads): the root is the kernel's, set once at boot, and its top-level entries never change
+    // (OD41). Below them, the kernel's table frames are never freed while the kernel runs: the heap window and the stack window only ever add mappings
+    // (`heap::grow`, `kstack::make_slot`; slots are kept for good), and the one path that unmaps (`kstack::map_slot` undoing a slot it could not finish,
+    // which may free a level-0 table it made in the same call, under `KPT`) touches addresses no thread was given. A walk racing an edit reads each entry
+    // once, an aligned 64-bit read: the entry before the edit or after it. And `RamOnly` reads nothing outside the RAM the direct map covers, so even a
+    // table frame freed and reused under the walk (which the rule above excludes) gives a wrong answer, at worst one needless flush and retry, never a
+    // read of an unmapped address. The worst a wrong "mapped" costs is that retry: the second fault at the same place is reported as before.
     let allowed = kmem::kernel_table()
-        .translate(mm, frame.stval)
+        .translate_unlocked(&kmem::RamOnly, frame.stval)
         .is_some_and(|t| match access {
             Access::Read => t.perms.read,
             _ => t.perms.write,
