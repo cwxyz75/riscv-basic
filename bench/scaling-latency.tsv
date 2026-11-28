@@ -1,3 +1,6 @@
-# Scaling floors for `make os-latency` (the latency-trace kernel): channel_call only, same values as bench/scaling.tsv. The traced futex pair is not comparable (n4 ratio 0.02 on every local run, 2026-11-24).
-smp4	pair_scaling_channel_call	2	0.6
-smp4	pair_scaling_channel_call	4	0.5
+# Scaling floors for `make os-latency` (the latency-trace kernel), in `bench/scaling.tsv`'s format (label, series, N, ref_label, ref_N, floor):
+# channel_call only. The traced futex pair is not comparable (n4 over n1 0.02 on every local run, 2026-11-24). The boot is a four-hart one only, so
+# the reference is the four-hart one pair, which blocks on every round trip (two IPIs a round trip, 2026-11-28); `bench/scaling.tsv` says why
+# `make os-bench` uses the one-hart boot instead.
+smp4	pair_scaling_channel_call	2	smp4	1	0.6
+smp4	pair_scaling_channel_call	4	smp4	1	0.5
