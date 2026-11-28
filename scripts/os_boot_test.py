@@ -572,6 +572,23 @@ def fsck_second_disk():
     return []
 
 
+# The tests whose failure decides a negative control (`--neg`): once one of them reports FAIL the verdict is in, and the rest of the
+# boot is not run (the control of AB8 failed at about a tenth of its debug boot and then ran the other 250 tests for nothing, which
+# put `kernel (abi)` over its 7-minute budget, red smoke 46165735874). A control whose guarded test passes runs to the end as before.
+STOP_ON_FAIL = set()
+STOPPED = []
+
+
+def stop_at_verdict(proc, raw):
+    """Kill QEMU when `raw` is the FAIL line of a test in STOP_ON_FAIL (the negative control has its answer)."""
+    if not STOP_ON_FAIL or STOPPED:
+        return
+    m = TEST.match(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+    if m and m[2] == "FAIL" and m[1] in STOP_ON_FAIL:
+        STOPPED.append(m[1])
+        proc.kill()
+
+
 def run_profiled(cmd, kernel):
     """Like the plain run, but stamps every output line with the host time it arrived, and appends one
     row per test to $OS_PROFILE (TSV: label, test, host seconds the test took, guest ticks it took).
@@ -594,6 +611,7 @@ def run_profiled(cmd, kernel):
     def pump():
         for raw in proc.stdout:
             stamped.append((time.monotonic(), raw))
+            stop_at_verdict(proc, raw)
             if b"httpd: listening on" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
@@ -859,6 +877,7 @@ def run_streaming(cmd):
         for raw in proc.stdout:
             chunks.append(raw)
             last_out[0] = time.monotonic()
+            stop_at_verdict(proc, raw)
             if b"httpd: listening on" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
@@ -1447,8 +1466,14 @@ def negative_control(kernel, test):
     """A kernel built with a safety mechanism switched off (the `fault-*` features) must fail the
     test that guards the mechanism: by that test failing, or (when the missing mechanism crashes
     or hangs the kernel) by the run not completing. A clean run means the guard is vacuous."""
+    STOP_ON_FAIL.clear()
+    STOPPED.clear()
+    STOP_ON_FAIL.update(test.split(","))
     lines, status, timed_out, text = run(kernel)
     found = problems(lines, status, timed_out, False)
+    if STOPPED:
+        # (the boot was stopped at the guarded test's FAIL line: the verdict below is that line's, and the rest was not run)
+        print(f"negative control: the boot was stopped at the FAIL line of {STOPPED[0]}")
     if not found:
         print(f"negative control FAILED: {kernel} passed although it lacks the mechanism {test} guards",
               file=sys.stderr)
