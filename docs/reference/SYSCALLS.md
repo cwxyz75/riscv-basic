@@ -805,8 +805,9 @@ Rights: MANAGE on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W
 Errors, in order: BAD_HANDLE (process, then vmo); WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the
 process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 and bit 9 (512) are named for mechanisms this kernel does not have; nothing is mapped); INVALID_ARGS (`vaddr`, `vmo_offset` or `length` not page aligned or
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
-VMO; overlap with an existing mapping; a process picks its own stack, so no address range is
-reserved); NO_MEMORY. Mapping into a running process takes effect at once.
+VMO; overlap with an existing mapping; a fixed range that touches the **stack arena**, `abi::user::STACK_ARENA_BASE` (`0x30_0000_0000`) to
+`STACK_ARENA_END` (`0x38_0000_0000`), whose regions are the kernel's: the stacks `thread_spawn` provisions and a static-PIE's main stack, OD157 (1),
+`the_stack_arena_is_the_kernels`); NO_MEMORY. Mapping into a running process takes effect at once.
 
 **ANYWHERE (MM7):** the flag `ANYWHERE` (8; `vaddr` must be 0, else INVALID_ARGS) asks the kernel to choose (every argument error is found first, so a call refused for its arguments draws nothing from the entropy pool; one that fails later, for V1 or for want of memory, has drawn up to nine values): a page-aligned place in the mapping arena (`0x9_0000_0000`, above the runtime heap's range, up to the stack arena), picked at random (the kernel entropy pool: HD1): eight random positions are tried, then the first fit from a random start, wrapping once; the address comes back in `a1`. NO_MEMORY when nothing fits. A mapping that touches another of the same VMO at the next offset with the same permissions becomes part of it. The mapping remembers what it may later be raised to (`process_protect`): read, write if the VMO handle had WRITE, execute if it had EXECUTE. Nothing the kernel places (an ANYWHERE mapping, a static-PIE image, the system library, a main or `thread_spawn` stack) lands above the stack arena, from `abi::user::STACK_ARENA_END` (`0x38_0000_0000`) to the top of the user half: a program that needs a fixed address it knows to be free uses that range (T272).
 Tests: `process_map_*` in `init`.
@@ -814,7 +815,7 @@ Tests: `process_map_*` in `init`.
 ### process_unmap(process, vaddr, length) -> status
 
 With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there; otherwise `vaddr` or `length` not page aligned, or the range is not inside the user half); NO_MEMORY (the call needs to split a mapping and the address space is at its region limit: a range that lands on mapping boundaries needs no split and never fails for this).
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); NO_MEMORY (the call needs to split a mapping and the address space is at its region limit: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
@@ -1323,8 +1324,9 @@ Create and start a thread in a running process, with its stack. `args` points to
 | 48 | `u64` stack pointer (caller stack only; otherwise 0) |
 | 56 | `u64` reserved, 0 |
 
-The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `tp` as given, every
-other register zero. A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
+The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `a2` the base of the
+process's system library (AB7), `tp` as given, every other general register zero (`thread_spawn_starts_with_the_documented_state` reads all 31
+at the first instruction). A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
 job as it is touched, and is unmapped and freed when the thread has ended. Rights: MANAGE on `process`. Errors, in
 order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no MANAGE; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
@@ -1333,12 +1335,18 @@ limit: threads, pages, regions, objects; the caller's handle table; the system b
 On error nothing changes. Locks: legacy until task 19.
 
 **Built (task 9).** `a1` of the reply is the handle (0 for a detached thread), `a2` the tid. The stack arena is
-`0x30_0000_0000` to `0x38_0000_0000`; the kernel looks for the lowest gap that holds the guard and the stack at or after
-a per-process hint (just above the last stack it gave), wrapping once, and maps an anonymous VMO (charged to the
+`0x30_0000_0000` to `0x38_0000_0000`, and its regions are the kernel's (`process_map` at a fixed address there and `process_unmap` of
+anything there are INVALID_ARGS, OD157 (1)); the kernel looks for the lowest gap that holds the guard, the stack and a guard above it at or after
+a per-process hint (just above the last stack it gave), wrapping once, that also leaves every live spawned stack's **own** guard clear below and
+above it (a stack that asked for a small guard never sits inside a neighbour's larger one: T83 (8), `ksys/tests/spawn_calls.rs`), and maps an anonymous VMO (charged to the
 target's job as it is touched, with the page-table estimate charged at once like `process_map`) read-write above the
 guard. A priority above the job's maximum is ACCESS_DENIED, one above 63 is INVALID_ARGS. When the thread ends the
 region is unmapped, other harts' translations are shot down and the VMO is freed before the frames can be reused; a
-whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. Tests: `thread_spawn_*`,
+whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. **A joinable thread holds a handle** in the
+caller's table for as long as nobody closes it, so the joinable threads a process can hold are bounded by its handle table: at most
+`kcore::handle::MAX_SLOTS` (2^24 - 1) handles, less the ones it holds for anything else, and in practice by its job's kernel bytes, which pay
+for the table's growth (detached threads take no handle; the job's thread limit and the system backstop bound all threads). This is the design
+(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`,
 `two_thousand_threads_live`, `ten_thousand_threads_leak_nothing`, `find_gap_agrees_with_a_scan` (host).
 
 ### thread_set_sched(thread, priority, flags) -> status

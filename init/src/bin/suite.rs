@@ -1122,23 +1122,87 @@ fn clock_get_is_nanoseconds() -> Outcome {
 
 /// AB2 acceptance: no wait ends before its deadline, whatever the length (the kernel rounds a deadline up to the next tick, never
 /// down): 300 waits of random length from 0 to 3 ms.
+/// Every wait that takes a nanosecond deadline times out no earlier than it (T168 (1)): `object_wait_ns`, `futex_wait_ns`, `port_wait_ns` and
+/// `channel_call_ns` (to a silent server), 75 each at random lengths up to 3 ms, interleaved (the same 300 waits and guest time as when only
+/// `object_wait_ns` was covered: tier 1 is not to grow); and a `u64::MAX` deadline means for ever, ended only by a wake.
 fn sleep_never_wakes_early() -> Outcome {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    let p = port()?;
+    let mut reply = [0u8; 8];
+    let mut early = [(0u32, 0u64, ""); 4];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ sys::clock_ns();
-    for i in 0..300 {
+    for i in 0..300u32 {
         seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let len = (seed >> 33) % 3_000_000 + 1;
         let d = sys::clock_ns() + len;
-        let r = sys::object_wait_ns(BOOTSTRAP, sig::READABLE, d);
+        let (which, r) = match i % 4 {
+            0 => (
+                "object_wait_ns",
+                sys::object_wait_ns(BOOTSTRAP, sig::READABLE, d),
+            ),
+            1 => ("futex_wait_ns", sys::futex_wait_ns(WORD.as_ptr(), 0, d)),
+            2 => ("port_wait_ns", sys::port_wait_ns(p, d)),
+            _ => {
+                // (a request the helper reads and never answers: 'S')
+                let (m, n) = request(0x5100 + i, b'S', b"");
+                let args = CallArgs {
+                    req_bytes: m.as_ptr() as u64,
+                    req_handles: 0,
+                    req_nbytes: n as u32,
+                    req_nhandles: 0,
+                    rep_bytes: reply.as_mut_ptr() as u64,
+                    rep_handles: 0,
+                    rep_max_bytes: reply.len() as u32,
+                    rep_max_handles: 0,
+                    deadline: d,
+                };
+                ("channel_call_ns", sys::channel_call_ns(BOOTSTRAP, &args))
+            }
+        };
         let after = sys::clock_ns();
-        ensure_eq!(r.status, S::TimedOut.code(), "wait {i}");
-        ensure!(
-            after >= d,
-            "wait {i}: a {len} ns wait ended {} ns early",
-            d - after
-        );
+        ensure_eq!(r.status, S::TimedOut.code(), "{which} {i}");
+        if after < d {
+            // (every kind is tried to the end, so that a failure names each wait that ends early, not only the first)
+            let k = (i % 4) as usize;
+            early[k].0 += 1;
+            early[k].1 = early[k].1.max(d - after);
+            early[k].2 = which;
+        }
     }
+    sys::handle_close(p);
+    if early.iter().any(|e| e.0 > 0) {
+        let mut d = Detail::new();
+        for (n, worst, which) in early.iter().filter(|e| e.0 > 0) {
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("{which}: {n} of 75 waits ended early, the worst by {worst} ns; "),
+            );
+        }
+        return Err(d);
+    }
+    // u64::MAX is no deadline: the wait ends only when a second thread wakes it (the word stays 0, so the sleeper always sleeps; the waker
+    // repeats until its wake finds it)
+    extern "C" fn waker(_: usize) -> ! {
+        loop {
+            rt::io::nap(2);
+            if sys::futex_wake(WORD.as_ptr(), 1).a1 == 1 {
+                sys::thread_exit(0)
+            }
+        }
+    }
+    WORD.store(0, Ordering::SeqCst);
+    let t = new_thread(waker, 0)?;
+    let r = sys::futex_wait_ns(WORD.as_ptr(), 0, u64::MAX);
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a futex_wait_ns for ever, ended by a wake"
+    );
+    let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 1000);
+    ensure_eq!(w.status, 0, "the waker ended");
+    sys::handle_close(t);
     Ok(())
 }
 
@@ -22887,8 +22951,115 @@ fn spawn_rec(entry: extern "C" fn(u64, u64) -> !) -> rt::SpawnArgs {
     }
 }
 
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .globl spawn_regs_probe
+    .balign 4
+spawn_regs_probe:               # stores x1 to x31 as they are at the first instruction into SPAWN_REGS (x2 as sp - 256), then thread_exit(3)
+    addi sp, sp, -256
+    sd   zero, 0(sp)
+    sd   x1, 8(sp)
+    sd   x2, 16(sp)
+    sd   x3, 24(sp)
+    sd   x4, 32(sp)
+    sd   x5, 40(sp)
+    sd   x6, 48(sp)
+    sd   x7, 56(sp)
+    sd   x8, 64(sp)
+    sd   x9, 72(sp)
+    sd   x10, 80(sp)
+    sd   x11, 88(sp)
+    sd   x12, 96(sp)
+    sd   x13, 104(sp)
+    sd   x14, 112(sp)
+    sd   x15, 120(sp)
+    sd   x16, 128(sp)
+    sd   x17, 136(sp)
+    sd   x18, 144(sp)
+    sd   x19, 152(sp)
+    sd   x20, 160(sp)
+    sd   x21, 168(sp)
+    sd   x22, 176(sp)
+    sd   x23, 184(sp)
+    sd   x24, 192(sp)
+    sd   x25, 200(sp)
+    sd   x26, 208(sp)
+    sd   x27, 216(sp)
+    sd   x28, 224(sp)
+    sd   x29, 232(sp)
+    sd   x30, 240(sp)
+    sd   x31, 248(sp)
+    la   t0, SPAWN_REGS
+    mv   t1, sp
+    addi t2, sp, 256
+1:  ld   t3, 0(t1)
+    sd   t3, 0(t0)
+    addi t1, t1, 8
+    addi t0, t0, 8
+    bltu t1, t2, 1b
+    addi sp, sp, 256
+    li   a0, 3
+    la   t4, EX1_EXIT
+    ld   t4, 0(t4)
+    jr   t4
+"#
+);
+
+extern "C" {
+    fn spawn_regs_probe();
+}
+
+/// What `spawn_regs_probe` saw: x0 to x31 at a spawned thread's first instruction (x2 as `sp - 256`).
+#[no_mangle]
+static SPAWN_REGS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
 fn thread_spawn_starts_with_the_documented_state() -> Outcome {
     let me = me()?;
+    // every general register at the first instruction (T83 (9)): `sp`, `tp`, `a0` (the argument), `a1` (the tid) and `a2` (the system
+    // library's base, AB7) are set, everything else is zero
+    EX1_EXIT.store(
+        rt::library::entry(rt::abi::syscall::THREAD_EXIT),
+        Ordering::Relaxed,
+    );
+    for r in &SPAWN_REGS {
+        r.store(u64::MAX, Ordering::SeqCst);
+    }
+    let rec = rt::SpawnArgs {
+        entry: spawn_regs_probe as *const () as usize as u64,
+        arg: 0xfeed,
+        tp: 0x1234_5678,
+        ..rt::SpawnArgs::default()
+    };
+    let r = ok(sys::thread_spawn(me, &rec), "spawn the register probe")?;
+    let (h, tid) = (r.a1 as u64, r.a2 as u64);
+    let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
+    ensure_eq!(w.status, 0, "the probe ended");
+    ensure_eq!(sys::thread_info(h).a1 as i64, 3, "the probe's exit code");
+    sys::handle_close(h);
+    let regs: Vec<u64> = SPAWN_REGS
+        .iter()
+        .map(|r| r.load(Ordering::SeqCst))
+        .collect();
+    let sp = regs[2].wrapping_add(256);
+    ensure!(
+        (rt::abi::user::STACK_ARENA_BASE..rt::abi::user::STACK_ARENA_END).contains(&sp)
+            && sp.is_multiple_of(16),
+        "sp at the first instruction is an aligned top of a stack in the arena ({sp:#x})"
+    );
+    let lib = rt::library::base() as u64;
+    ensure!(lib != 0, "the system library's base is known");
+    for (i, &got) in regs.iter().enumerate().skip(1) {
+        let want = match i {
+            2 => continue,
+            4 => 0x1234_5678,
+            10 => 0xfeed,
+            11 => tid,
+            12 => lib,
+            _ => 0,
+        };
+        ensure_eq!(got, want, "x{i} at the first instruction");
+    }
     for a in &SPAWN_SEEN {
         a.store(0, Ordering::SeqCst);
     }
@@ -22962,6 +23133,181 @@ fn thread_spawn_starts_with_the_documented_state() -> Outcome {
         "it ran on the caller's stack ({sp:#x})"
     );
     sys::handle_close(r.a1 as u64);
+    Ok(())
+}
+
+/// Wait until a child's threads have run their start-up and gone to sleep: the process's CPU time stops moving (the child's threads share one start
+/// argument, `rt::start_arg`, so a thread added with another argument must not start before the first has read its own: T243).
+fn child_settled(p: u64) -> Outcome {
+    let (mut last, mut steady) = (0u64, 0u32);
+    for _ in 0..400 {
+        nap(5)?;
+        let now = ok(sys::process_cpu_ns(p), "the child's CPU time")?.a1 as u64;
+        if now > 0 && now == last {
+            steady += 1;
+            if steady >= 2 {
+                return Ok(());
+            }
+        } else {
+            steady = 0;
+        }
+        last = now;
+    }
+    Err(detail("the child never settled"))
+}
+
+/// `thread_spawn` into another process with a stack the kernel provisions (T83 (9)): the stack is in the *target's* arena, the thread starts as documented, and it runs the target's code: a child that blocks for ever ends with the exit code its new thread
+/// chose (crash mode 8: 42).
+fn thread_spawn_into_another_process_provisions_the_stack_there() -> Outcome {
+    let (p, m) = launch(16)?;
+    child_settled(p)?;
+    let rec = rt::SpawnArgs {
+        entry: child_entry(p)?,
+        arg: 8,
+        flags: rt::abi::spawn::SUSPENDED,
+        ..rt::SpawnArgs::default()
+    };
+    let r = ok(sys::thread_spawn(p, &rec), "a thread in the child")?;
+    let (h, tid) = (r.a1 as u64, r.a2 as u64);
+    // (made SUSPENDED: its registers can be read before it runs)
+    let mut regs = [0u64; 32];
+    ok(
+        sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
+        "read its registers",
+    )?;
+    let sp = regs[1];
+    ensure!(
+        (rt::abi::user::STACK_ARENA_BASE..rt::abi::user::STACK_ARENA_END).contains(&sp)
+            && sp.is_multiple_of(16),
+        "it starts on an aligned stack in the arena ({sp:#x})"
+    );
+    let mut info = [0u64; 6];
+    ok(
+        sys::process_map_info(p, sp - 16, info.as_mut_ptr()),
+        "the child's mapping under sp",
+    )?;
+    ensure!(
+        info[0] < sp && info[0] + info[1] == sp && info[2] & 0b11 == 0b11,
+        "the stack is a read-write mapping in the child whose top is sp: {info:x?}"
+    );
+    ensure_eq!(regs[9], 8, "a0 is the argument");
+    ensure_eq!(regs[10], tid, "a1 is the tid");
+    ensure!(regs[11] != 0, "a2 is the child's system library");
+    ensure_eq!(regs[31], rec.entry, "pc is the entry");
+    ok(sys::thread_resume(h), "resume it")?;
+    wait_ended(p, 3000)?;
+    ensure_eq!(
+        sys::process_info(p).a1 as i64,
+        42,
+        "the new thread ran the child's code on its kernel stack and ended the child"
+    );
+    for x in [h, m, p] {
+        sys::handle_close(x);
+    }
+    Ok(())
+}
+
+extern "C" fn spawn_exit(_: u64, _: u64) -> ! {
+    sys::thread_exit(0)
+}
+
+/// The stack arena is the kernel's (OD157 (1), T83 (6) and (8)): a fixed `process_map` that touches it and a `process_unmap` of a stack in it are
+/// INVALID_ARGS and leave the stack where it was; and every stack keeps its own guard clear, whatever guard its neighbour asked for.
+fn the_stack_arena_is_the_kernels() -> Outcome {
+    let me = me()?;
+    const BIG: u64 = 64 * 1024;
+    // two stacks one after the other (the second is placed from just above the first): the first with a 64 KiB guard, the second with the
+    // default page; both SUSPENDED, so they stay mapped while their places are read
+    let mut made = Vec::new();
+    for guard in [BIG, 0] {
+        let rec = rt::SpawnArgs {
+            guard_bytes: guard,
+            flags: rt::abi::spawn::SUSPENDED,
+            ..spawn_rec(spawn_exit)
+        };
+        let r = ok(sys::thread_spawn(me, &rec), "a suspended thread")?;
+        let h = r.a1 as u64;
+        let mut regs = [0u64; 32];
+        ok(
+            sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
+            "its registers",
+        )?;
+        let mut info = [0u64; 6];
+        ok(
+            sys::process_map_info(me, regs[1] - 16, info.as_mut_ptr()),
+            "its stack",
+        )?;
+        made.push((h, info[0], info[0] + info[1]));
+    }
+    let (_, a_start, a_end) = made[0];
+    let (_, b_start, b_end) = made[1];
+    ensure!(
+        b_start >= a_end + BIG || b_end + BIG <= a_start,
+        "a stack [{b_start:#x}, {b_end:#x}) lies inside the 64 KiB guard of [{a_start:#x}, {a_end:#x})"
+    );
+    // nothing else is mapped in the big guard either
+    for (lo, hi) in [(a_start - BIG, a_start), (a_end, a_end + BIG)] {
+        let mut info = [0u64; 6];
+        ok(
+            sys::process_map_info(me, lo, info.as_mut_ptr()),
+            "the guard",
+        )?;
+        ensure!(
+            info[1] == 0 || info[0] >= hi || info[0] + info[1] <= lo,
+            "a mapping in the guard [{lo:#x}, {hi:#x}): {info:x?}"
+        );
+    }
+    // a program cannot map in the arena at a fixed address, nor take a stack away
+    let v = vmo(1)?;
+    let probe = rt::abi::user::STACK_ARENA_BASE + 0x1000;
+    for (what, at) in [
+        ("inside the arena", probe),
+        ("over a stack", a_start),
+        (
+            "across the arena's start",
+            rt::abi::user::STACK_ARENA_BASE - 4096,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::process_map(
+                me,
+                v,
+                at,
+                0,
+                4096 * (1 + u64::from(at < probe - 4096)),
+                PF_R
+            )),
+            Some(S::InvalidArgs),
+            "a fixed mapping {what}"
+        );
+    }
+    sys::handle_close(v);
+    ensure_eq!(
+        st(sys::process_unmap(me, a_start)),
+        Some(S::InvalidArgs),
+        "unmap a stack whole"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, b_start, 4096)),
+        Some(S::InvalidArgs),
+        "unmap a page of a stack"
+    );
+    let mut info = [0u64; 6];
+    ok(
+        sys::process_map_info(me, a_start, info.as_mut_ptr()),
+        "the stack after",
+    )?;
+    ensure_eq!(
+        (info[0], info[0] + info[1]),
+        (a_start, a_end),
+        "the stack is still there"
+    );
+    for (h, _, _) in made {
+        ok(sys::thread_resume(h), "resume")?;
+        let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
+        ensure_eq!(w.status, 0, "it ended");
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -25017,6 +25363,11 @@ pub fn app_main() -> i32 {
             "thread_spawn_starts_with_the_documented_state",
             thread_spawn_starts_with_the_documented_state,
         ),
+        (
+            "thread_spawn_into_another_process_provisions_the_stack_there",
+            thread_spawn_into_another_process_provisions_the_stack_there,
+        ),
+        ("the_stack_arena_is_the_kernels", the_stack_arena_is_the_kernels),
         ("thread_spawn_error_cases", thread_spawn_error_cases),
         (
             "thread_spawn_gives_every_stack_back",

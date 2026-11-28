@@ -195,10 +195,13 @@ impl StartMap for NoMap {
     fn unmap(&mut self, _: &mut AddressSpace, _: &mut Jobs, _: LibRange, _: u64) {}
 }
 
-/// The stack a `thread_spawn` provisioned: its region in the address space and the VMO behind it.
+/// The stack a `thread_spawn` provisioned: its region in the address space, its length, the guard it asked for (kept clear on both sides of it
+/// by every later placement: T83 (8)), and the VMO behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpawnStack {
     pub region: u64,
+    pub len: u64,
+    pub guard: u64,
     pub vmo: u64,
 }
 
@@ -535,6 +538,9 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     // length 0: the region that starts at `vaddr`, whole (the original call). Otherwise (MM7) every page of `[vaddr, vaddr + length)`:
     // holes are fine, regions are split at the edges.
     if a[2] == 0 {
+        if whole_region_in_stack_arena(target, a[1]) {
+            return Err(Status::InvalidArgs);
+        }
         let end = target
             .aspace
             .held_mut()
@@ -546,7 +552,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
             end,
         });
     }
-    if !in_user_range(a[1], a[2]) {
+    if !in_user_range(a[1], a[2]) || in_stack_arena(a[1], a[2]) {
         return Err(Status::InvalidArgs);
     }
     target
@@ -781,6 +787,26 @@ fn in_user_range(vaddr: u64, length: u64) -> bool {
         && vaddr
             .checked_add(length)
             .is_some_and(|end| end <= abi::user::TOP)
+}
+
+/// Does `[vaddr, vaddr + length)` touch the stack arena? Its regions are the kernel's (OD157 (1), T83 (6)): the stacks `thread_spawn` provisions
+/// and frees, and a static-PIE's main stack. `process_map` at a fixed address and `process_unmap` refuse a range that touches it (INVALID_ARGS), so
+/// no program maps where the kernel will place a stack, or takes one away.
+pub fn in_stack_arena(vaddr: u64, length: u64) -> bool {
+    let end = vaddr.saturating_add(length.max(1));
+    vaddr < abi::user::STACK_ARENA_END && end > abi::user::STACK_ARENA_BASE
+}
+
+/// Does the region of `target` that starts at `vaddr` (if one does) touch the stack arena? (`process_unmap` of a whole region; a frame of its own:
+/// KT13.)
+#[inline(never)]
+fn whole_region_in_stack_arena(target: &Process, vaddr: u64) -> bool {
+    target
+        .aspace
+        .held_ref()
+        .region_at_or_after(vaddr)
+        .filter(|r| r.start == vaddr)
+        .is_some_and(|r| in_stack_arena(r.start, r.pages.saturating_mul(4096)))
 }
 
 /// Where an ANYWHERE mapping of `bytes` goes (MM7): the mapping arena `[MAP_ARENA_BASE, the stack arena)`, at a random page-aligned place: eight
@@ -1041,6 +1067,8 @@ fn map_flags(vmos: &Vmos, vid: u64, a: &[u64; 6]) -> Result<(bool, Perms), Statu
         || (flags & PF_W != 0 && flags & PF_X != 0)
         || !in_user
         || !inside_vmo
+        // (the stack arena's regions are the kernel's: OD157 (1), T83 (6))
+        || (!anywhere && in_stack_arena(vaddr, length))
     {
         return Err(Status::InvalidArgs);
     }

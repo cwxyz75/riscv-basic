@@ -476,6 +476,79 @@ static void *try_lock_thread(void *arg) {
     return (void *)(long)pthread_mutex_trylock((pthread_mutex_t *)arg);
 }
 
+/* T83 (7): a thread's handle is in its TCB before it runs. Each of these detaches itself at once (it holds its own pthread_t before its creator
+   has returned from pthread_create), or joins the sibling created just before it, which may not have been joined by anyone yet */
+static int self_detached;
+static void *detach_self(void *arg) {
+    (void)arg;
+    int r = pthread_detach(pthread_self());
+    pthread_mutex_lock(&counter_lock);
+    self_detached += r == 0;
+    pthread_mutex_unlock(&counter_lock);
+    return NULL;
+}
+
+static void *join_sibling(void *arg) {
+    pthread_t *prev = arg;
+    void *ret = NULL;
+    long got = 1;
+    if (prev) got = pthread_join(*prev, &ret) == 0 ? (long)ret : 0;
+    return (void *)got;
+}
+
+static long ms_between(const struct timespec *a, const struct timespec *b) {
+    return (b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000;
+}
+
+static void handoffs(void) {
+    section("pthread hand-off");
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_t d;
+    int made = 0;
+    for (int i = 0; i < 100; i++) made += pthread_create(&d, NULL, detach_self, NULL) == 0;
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&counter_lock);
+        int n = self_detached;
+        pthread_mutex_unlock(&counter_lock);
+        if (n == 100) break;
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("created %d, detached themselves %d, within 10 s %d\n", made, self_detached, ms_between(&t0, &t1) < 10000);
+    /* a chain: each thread joins the one made before it; the last is joined here, and every link carried a 1 */
+    static pthread_t chain[100];
+    int ok = 1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 100; i++) ok &= pthread_create(&chain[i], NULL, join_sibling, i ? &chain[i - 1] : NULL) == 0;
+    void *ret = NULL;
+    ok &= pthread_join(chain[99], &ret) == 0;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("a chain of 100 joins %d, the last carried %ld, within 10 s %d\n", ok, (long)ret, ms_between(&t0, &t1) < 10000);
+}
+
+/* T168 (5): CLOCK_MONOTONIC never steps back over 1000 reads, has a finer grain than a millisecond, and brackets a 5 ms sleep */
+static void monotonic_clock(void) {
+    section("clock_gettime");
+    struct timespec prev, now;
+    clock_gettime(CLOCK_MONOTONIC, &prev);
+    int monotonic = 1, sub_ms = 0;
+    for (int i = 0; i < 1000; i++) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec < prev.tv_sec || (now.tv_sec == prev.tv_sec && now.tv_nsec < prev.tv_nsec)) monotonic = 0;
+        if (now.tv_nsec < 0 || now.tv_nsec >= 1000000000) monotonic = 0;
+        if (now.tv_nsec % 1000000 != 0) sub_ms = 1;
+        prev = now;
+    }
+    struct timespec before, after, five = {0, 5000000};
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    nanosleep(&five, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    long long ns = (long long)(after.tv_sec - before.tv_sec) * 1000000000LL + (after.tv_nsec - before.tv_nsec);
+    printf("monotonic %d, finer than a millisecond %d, a 5 ms sleep took at least 5 ms %d\n", monotonic, sub_ms, ns >= 5000000);
+}
+
 static int (*volatile deep_fn)(int);
 static int deep_sum(int n) {
     char pad[1024];
@@ -776,6 +849,8 @@ int main(int argc, char **argv) {
     rva23();
     searching();
     threads();
+    handoffs();
+    monotonic_clock();
     printf("done\n");
     return 0;
 }

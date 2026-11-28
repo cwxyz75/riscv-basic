@@ -186,6 +186,8 @@ struct SpawnArgs {
     stack_len: u64,
     /// Where the kernel's stack goes (above its guard); `None`: the caller brings its own.
     place: Option<u64>,
+    /// The guard the stack keeps clear below and above it (a page when the record says 0).
+    guard_len: u64,
     prio: u8,
 }
 
@@ -260,7 +262,7 @@ fn spawn_args<M: PhysMem>(
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
     let tpid = spawn_target(us, me, a[0])?;
-    let (tjob, stack_len, place) = spawn_checks(us, jobs, tpid, &w)?;
+    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, jobs, tpid, &w)?;
     let prio = if prio_req == 0 {
         clamp_prio(jobs, tjob, creator_prio)
     } else {
@@ -276,6 +278,7 @@ fn spawn_args<M: PhysMem>(
         caller_sp: w[6],
         stack_len,
         place,
+        guard_len,
         prio,
     })
 }
@@ -288,15 +291,15 @@ fn spawn_checks(
     jobs: &Jobs,
     tpid: u64,
     w: &[u64; 8],
-) -> Result<(JobId, u64, Option<u64>), Status> {
+) -> Result<(JobId, StackLens, Option<u64>), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
     spawn_valid(target, jobs, w)?;
     if total_threads(us) >= us.backstops.user_threads {
         return Err(Status::NoMemory);
     }
     let own_stack = (w[5] >> 32) as u32 & abi::spawn::CALLER_STACK != 0;
-    let (stack_len, place) = stack_plan(target, own_stack, (w[3], w[4]))?;
-    Ok((target.job, stack_len, place))
+    let (lens, place) = stack_plan(target, own_stack, (w[3], w[4]))?;
+    Ok((target.job, lens, place))
 }
 
 /// The process `thread_spawn`'s handle `h` names (MANAGE).
@@ -355,14 +358,17 @@ fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 8]) -> Result<(),
     Ok(())
 }
 
-/// The length of a new thread's stack and where the kernel puts it (`None`: the caller brings its own): a gap in the arena for the guard and
-/// the stack, at or after the hint, wrapping once.
+/// A new thread's stack length and guard length, in bytes.
+type StackLens = (u64, u64);
+
+/// The length of a new thread's stack and of its guard, and where the kernel puts the stack (`None`: the caller brings its own): a gap in the
+/// arena for the guard and the stack, at or after the hint, wrapping once.
 #[inline(never)]
 fn stack_plan(
     target: &crate::Process,
     own_stack: bool,
     (stack_bytes, guard_bytes): (u64, u64),
-) -> Result<(u64, Option<u64>), Status> {
+) -> Result<(StackLens, Option<u64>), Status> {
     use abi::spawn as sp;
     let stack_len = if stack_bytes == 0 {
         sp::DEFAULT_STACK
@@ -375,28 +381,56 @@ fn stack_plan(
         guard_bytes.next_multiple_of(4096)
     };
     if own_stack {
-        return Ok((stack_len, None));
+        return Ok(((stack_len, 0), None));
     }
-    Ok((stack_len, Some(stack_place(target, stack_len, guard_len)?)))
+    Ok((
+        (stack_len, guard_len),
+        Some(stack_place(target, stack_len, guard_len)?),
+    ))
 }
 
 /// Where a new stack of `stack_len` bytes goes in `target`'s stack arena (above its guard of `guard_len`): a gap for the guard, the stack and
 /// one more guard above it (the next stack up has a guard of its own below *its* start, so two stacks are never flush: a neighbour's overflow
-/// always faults), at or after the hint, wrapping once. NO_MEMORY: no gap.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the lengths are at most MAX_STACK each
+/// always faults), at or after the hint, wrapping once. The gap must also leave every live stack's **own** guard clear, below and above it
+/// (T83 (8)): only the stacks are mapped, so a gap search over the mappings alone would put a stack with a small guard inside a neighbour's
+/// larger one, where that neighbour's overflow would run into it instead of faulting. NO_MEMORY: no gap.
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: the lengths are at most MAX_STACK each and every live stack lies in the arena above its own guard, far below u64::MAX
 #[inline(never)]
 fn stack_place(target: &crate::Process, stack_len: u64, guard_len: u64) -> Result<u64, Status> {
     let (lo, hi) = (abi::user::STACK_ARENA_BASE, abi::user::STACK_ARENA_END);
     let total = guard_len + stack_len + guard_len;
-    let at = target
-        .aspace
-        .held_ref()
-        .find_gap(lo, hi, total, target.stack_hint)
-        .or_else(|| target.aspace.held_ref().find_gap(lo, hi, total, lo));
-    match at {
-        Some(at) => Ok(at + guard_len),
-        None => Err(Status::NoMemory),
+    let space = target.aspace.held_ref();
+    let mut from = target.stack_hint;
+    let mut wrapped = false;
+    loop {
+        let Some(at) = space.find_gap(lo, hi, total, from) else {
+            if wrapped {
+                return Err(Status::NoMemory);
+            }
+            (wrapped, from) = (true, lo);
+            continue;
+        };
+        let (start, end) = (at + guard_len, at + guard_len + stack_len);
+        // the furthest end of the guarded spans this stack would sit in; the search goes on from where this stack would start past it (each
+        // retry starts above the last candidate, so the walk ends)
+        match guarded_end_over(target, start, end) {
+            None => return Ok(start),
+            Some(past) => from = past.saturating_sub(guard_len).max(at + 4096),
+        }
     }
+}
+
+/// The end of the furthest guarded span (`[region - guard, region + len + guard)`) of a live spawned stack of `target` that `[start, end)`
+/// overlaps, or `None`.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `stack_place`: every live stack is in the arena above its own guard
+fn guarded_end_over(target: &crate::Process, start: u64, end: u64) -> Option<u64> {
+    target
+        .stacks
+        .values()
+        .filter(|s| start < s.region + s.len + s.guard && s.region - s.guard < end)
+        .map(|s| s.region + s.len + s.guard)
+        .max()
 }
 
 /// `thread_spawn`'s thread object and the caller's handle to it (not for a detached thread: `None`). On `Err` the thread's charge is credited.
@@ -456,7 +490,12 @@ fn spawn_stack<M: PhysMem>(
     }
     let t = procs.get_mut(&tpid).expect("target exists");
     match stack_map(t, (mm, vmos, jobs), (region, stack_len, tables)) {
-        Ok(vmo) => Ok(crate::SpawnStack { region, vmo }),
+        Ok(vmo) => Ok(crate::SpawnStack {
+            region,
+            len: stack_len,
+            guard: args.guard_len,
+            vmo,
+        }),
         Err(e) => {
             jobs.credit(tjob, Resource::Pages, tables);
             undo_spawn(made, procs, objs, jobs, (me, tjob));
@@ -573,25 +612,14 @@ fn spawn_register(
     stack: Option<crate::SpawnStack>,
     mut image: kcore::fbox::FBox<[u64; 32]>,
 ) -> Spawn {
-    let top = stack.map_or(args.caller_sp, |s| s.region + args.stack_len);
     use abi::spawn as sp;
     let (tpid, flags) = (args.tpid, args.flags);
     us.procs
         .get_mut(&tpid)
         .expect("target exists")
         .threads_alive += 1;
-    let lib_base = us.procs.get(&tpid).map_or(0, |p| p.libsys.base);
-    let token = new_start(us, tpid, args.entry, top, args.arg, made.map(|(_, o)| o));
     let suspended = flags & sp::SUSPENDED != 0;
-    fill_start(us, token, args, stack, lib_base);
-    if let (true, Some((_, o))) = (suspended, made) {
-        ipc::thread_set_suspended(&mut us.objs, o, true);
-    }
-    fill_image(
-        &mut image,
-        (args.entry, top, args.arg, args.tp, 0),
-        lib_base,
-    );
+    let token = spawn_start(us, args, made, stack, &mut image);
     Spawn {
         token,
         handle: made.map_or(0, |(h, _)| h.0),
@@ -604,6 +632,29 @@ fn spawn_register(
         spawned: true,
         image: Some(image),
     }
+}
+
+/// `spawn_register`'s start: registered (with the system library's base in `a2`), a SUSPENDED thread's object marked, and the register image
+/// filled. Its token. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's region plus its length was mapped, so it is below the user limit
+#[inline(never)]
+fn spawn_start(
+    us: &mut UserState,
+    args: &SpawnArgs,
+    made: Option<(Handle, ObjId)>,
+    stack: Option<crate::SpawnStack>,
+    image: &mut [u64; 32],
+) -> usize {
+    let top = stack.map_or(args.caller_sp, |s| s.region + args.stack_len);
+    let tpid = args.tpid;
+    let lib_base = us.procs.get(&tpid).map_or(0, |p| p.libsys.base);
+    let token = new_start(us, tpid, args.entry, top, args.arg, made.map(|(_, o)| o));
+    fill_start(us, token, args, stack, lib_base);
+    if let (true, Some((_, o))) = (args.flags & abi::spawn::SUSPENDED != 0, made) {
+        ipc::thread_set_suspended(&mut us.objs, o, true);
+    }
+    fill_image(image, (args.entry, top, args.arg, args.tp, 0), lib_base);
+    token
 }
 
 /// `process_start(process, entry, sp, channel, arg)` (SYSCALLS.md): move the bootstrap channel end into a Created process as its handle 1 and register

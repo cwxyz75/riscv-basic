@@ -1,6 +1,7 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
 use super::*;
+use kcore::sched2::MS;
 
 pub(super) fn user_thread_main(token: usize) {
     let top = thread::current_stack_top();
@@ -181,7 +182,7 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
     thread::join(tid);
     // Other threads of the process may outlive the first one.
     while locked_state(|s| s.procs.get(&pid).map_or(0, |p| p.threads_alive)) > 0 {
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     teardown(pid)
 }

@@ -627,3 +627,100 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         );
     }
 }
+
+/// Every live spawned stack of process 2, registered (as the kernel's spawner does in the same section), with its guard: (start, end, guard).
+fn live_stacks(w: &W) -> Vec<(u64, u64, u64)> {
+    w.us.procs[&2]
+        .stacks
+        .values()
+        .map(|s| (s.region, s.region + s.len, s.guard))
+        .collect()
+}
+
+/// Spawn into process 2 with `stack` and `guard` bytes (detached: no handle, so the caller's table never fills) and register the thread as
+/// `tid`. The stack's (start, end).
+fn spawn_guarded(w: &mut W, tid: u64, stack: u64, guard: u64) -> Result<(u64, u64), Status> {
+    let mut r = w.plain();
+    r[3] = stack;
+    r[4] = guard;
+    r[5] = u64::from(sp::DETACHED) << 32;
+    let mut s = w.spawn(r)?;
+    let st = s.stack.expect("a provisioned stack");
+    ksys::thread_registered_by_spawner(&mut w.us, tid, &mut s);
+    Ok((st.region, st.region + st.len))
+}
+
+/// No live stack lies inside another live stack's own guard, below or above it (T83 (8)): a later stack with a small guard must not sit in an
+/// earlier stack's larger one, or an overflow of the earlier stack by less than its guard runs into the later one instead of faulting.
+fn assert_guards_hold(w: &W, what: &str) {
+    let live = live_stacks(w);
+    for &(s, e, g) in &live {
+        for &(s2, e2, _) in &live {
+            if (s2, e2) == (s, e) {
+                continue;
+            }
+            assert!(
+                e2 <= s - g || s2 >= e + g,
+                "{what}: the stack [{s2:#x}, {e2:#x}) is inside the {g:#x}-byte guard of [{s:#x}, {e:#x})"
+            );
+        }
+        // and nothing else is mapped there either
+        let a = w.us.procs[&2].aspace.held_ref();
+        assert!(
+            !a.has_region_in(s - g, s) && !a.has_region_in(e, e + g),
+            "{what}: a mapping in the guard of [{s:#x}, {e:#x})"
+        );
+    }
+}
+
+#[test]
+fn a_stack_with_a_small_guard_never_sits_in_a_neighbours_large_guard() {
+    const BIG: u64 = 64 * 1024;
+    // above: the next stack starts at the hint, just above the first: it must clear the first's 64 KiB guard, not only its own 4 KiB one
+    let mut w = world();
+    let (_, a_end) = spawn_guarded(&mut w, 101, 0, BIG).unwrap();
+    let (b_start, _) = spawn_guarded(&mut w, 102, 0, 0).unwrap();
+    assert!(
+        b_start >= a_end + BIG,
+        "a 4 KiB-guarded stack at {b_start:#x} sits {:#x} bytes above a 64 KiB-guarded one",
+        b_start - a_end
+    );
+    assert_guards_hold(&w, "above");
+    // below: a hint that puts the small stack's gap (guard, stack, guard) just under the big stack's start, inside its guard
+    let mut w = world();
+    let (a_start, _) = spawn_guarded(&mut w, 101, 0, BIG).unwrap();
+    w.us.procs.get_mut(&2).unwrap().stack_hint = a_start - BIG - sp::DEFAULT_STACK - 4096;
+    let (_, b_end) = spawn_guarded(&mut w, 102, 0, 0).unwrap();
+    assert!(
+        b_end <= a_start - BIG || b_end > a_start,
+        "a 4 KiB-guarded stack ends {:#x} bytes below a 64 KiB-guarded one",
+        a_start - b_end
+    );
+    assert_guards_hold(&w, "below");
+}
+
+#[test]
+fn stacks_of_random_sizes_and_guards_at_random_hints_keep_every_guard() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..20u64 {
+        let mut w = world();
+        for i in 0..40u64 {
+            let stack = (1 + next(16)) * 16 * 1024;
+            let guard = [0, 4096, 16 * 1024, 64 * 1024, 1024 * 1024][next(5) as usize];
+            // the hint lands anywhere near the stacks already there (inside one, in a guard, in a gap), as a random start would
+            let live = live_stacks(&w);
+            if let Some(&(s, e, _)) = live.get(next(live.len() as u64 + 1) as usize) {
+                let span = e - s + 2 * 1024 * 1024;
+                w.us.procs.get_mut(&2).unwrap().stack_hint = (s - 1024 * 1024 + next(span)) & !4095;
+            }
+            spawn_guarded(&mut w, 1000 + round * 100 + i, stack, guard).unwrap();
+            assert_guards_hold(&w, &format!("round {round}, stack {i}"));
+        }
+    }
+}
