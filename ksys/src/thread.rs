@@ -413,7 +413,9 @@ fn stack_place(target: &crate::Process, stack_len: u64, guard_len: u64) -> Resul
         };
         let (start, end) = (at + guard_len, at + guard_len + stack_len);
         // the furthest end of the guarded spans this stack would sit in; the search goes on from where this stack would start past it (each
-        // retry starts above the last candidate, so the walk ends)
+        // retry starts above the last candidate, so the walk ends). A retry happens only where guards of different sizes meet (equal guards
+        // never put a candidate in a neighbour's: `find_gap` already keeps the candidate's own guard, as large, clear); its cost, a pass over
+        // the process's live stacks, is the calling process's, bounded by its job's thread limit.
         match guarded_end_over(target, start, end) {
             None => return Ok(start),
             Some(past) => from = past.saturating_sub(guard_len).max(at + 4096),

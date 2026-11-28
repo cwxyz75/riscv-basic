@@ -1185,12 +1185,14 @@ fn sleep_never_wakes_early() -> Outcome {
     // u64::MAX is no deadline: the wait ends only when a second thread wakes it (the word stays 0, so the sleeper always sleeps; the waker
     // repeats until its wake finds it)
     extern "C" fn waker(_: usize) -> ! {
-        loop {
+        // (bounded: a sleeper that never sleeps leaves the waker to end after about 2 s, and the test fails on the wait's status)
+        for _ in 0..1000 {
             rt::io::nap(2);
             if sys::futex_wake(WORD.as_ptr(), 1).a1 == 1 {
                 sys::thread_exit(0)
             }
         }
+        sys::thread_exit(1)
     }
     WORD.store(0, Ordering::SeqCst);
     let t = new_thread(waker, 0)?;
