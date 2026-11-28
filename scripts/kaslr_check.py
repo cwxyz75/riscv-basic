@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """HD3 acceptance (KERNEL-V1-SPEC 7.3): ten boots of the kernel give at least six distinct slides of the image and at least four distinct direct-map
 bases, and `kaslr=off` gives one of each. Each boot is stopped as soon as the kernel has printed its `kaslr:` line (a few seconds). Usage: kaslr_check.py KERNEL_ELF."""
+import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores)
 
 MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 LINE = re.compile(r"kaslr: image slid (0x[0-9a-f]+) bytes, direct map at (0x[0-9a-f]+)")
@@ -12,7 +16,7 @@ LINE = re.compile(r"kaslr: image slid (0x[0-9a-f]+) bytes, direct map at (0x[0-9
 def boot(kernel, args=""):
     cmd = ["qemu-system-riscv64", "-machine", MACHINE, "-bios", "default", "-m", "256M", "-display", "none", "-serial", "stdio", "-monitor", "none",
            "-cpu", "rva23s64", "-append", f"shard=k ram=256M {args}", "-kernel", kernel]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    p = host_cores.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
         for line in p.stdout:
             m = LINE.search(line)

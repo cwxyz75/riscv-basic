@@ -443,7 +443,7 @@ os-interactive: os-user
 
 # Boot the OS to its shell in this terminal (type `basic`; Ctrl-A then X leaves QEMU).
 os-run: os-interactive
-	qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_INTERACTIVE_ELF)
+	python3 scripts/host_cores.py --exec qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_INTERACTIVE_ELF)
 
 # The system as it is meant to be used (T48): optimised kernel and programs, no boot self-tests, no
 # test banners. `make os-release-run` boots it in this terminal; `os-release-smoke` boots it
@@ -455,7 +455,7 @@ os-release:
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --features release --target-dir ../target/os-release-run
 
 os-release-run: os-release
-	qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_RELEASE_ELF)
+	python3 scripts/host_cores.py --exec qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_RELEASE_ELF)
 
 os-release-smoke: os-release
 	python3 scripts/release_symbols.py --self-test
@@ -546,6 +546,8 @@ docs-check:
 	python3 scripts/host_fixtures.py --self-test
 	# T284: the host-stall injector stops a process for the time asked, and says so (no emulator)
 	python3 scripts/host_stall.py --self-test
+	# OD183: a boot that would put more harts in flight than the host has cores is refused, and chaos packs its boots to fit (no emulator)
+	python3 scripts/host_cores.py --self-test
 	# T283: the tiers' summary and pieces, and the docs check's own rules for the workflows' dispatch inputs
 	python3 scripts/tier.py --self-test
 	python3 scripts/check_docs.py --self-test
@@ -609,7 +611,7 @@ OVERNIGHT_TARGETS := overnight-repeat-smp os-boot-test-checked os-chaos os-mutan
 overnight-repeat-smp:
 	$(MAKE) os-repeat TARGET=os-ktest-4 N=$(N)
 
-# One overnight target as a piece of at most two hours (STAB0, T283): `make overnight-piece PIECE=os-chaos CHAOS_SEEDS=1..40`,
+# One overnight target as a piece of at most two hours (STAB0, T283): `make overnight-piece PIECE=os-chaos CHAOS_SEEDS=1..10`,
 # `PIECE=overnight-repeat-smp N=10`, `PIECE=os-mutants PKG=kcore SHARD=3/8`. overnight.yml's `piece` job runs it when the owner
 # dispatches the workflow with a `target`; a PIECE that is not an overnight target, or a malformed variable, is refused.
 overnight-piece:
@@ -617,19 +619,22 @@ overnight-piece:
 	$(MAKE) $(PIECE)
 
 # KT12: the release kernel with the debug assertions on, through the whole suite at four harts and the kernel-only shard at one, two and eight.
+# The eight-hart boot runs at min(8, the host's cores) (OD183: no more harts than cores): at eight on a host with eight cores or more (the
+# owner's laptop), at four on a hosted runner, and the log says so (`host_cores.py --cap`).
 OS_KCHK_ELF := target/os-kchecked/$(KERNEL_TARGET)/release-checked/kernel
 os-boot-test-checked:
 	$(MAKE) os-kchecked-build
 	OS_SHARD= OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
-	OS_SHARD=k OS_SMP=8 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
+	smp=$$(python3 scripts/host_cores.py --cap 8 "os-boot-test-checked: the eight-hart kernel-only boot") && OS_SHARD=k OS_SMP=$$smp python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 os-kchecked-build:
 	cd init && cargo build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --profile release-checked --target-dir ../target/os-kchecked
 
 # KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`SEEDS="1..200"` by default);
-# a failure prints its seed and keeps its log under target/chaos/. Overnight.
+# a failure prints its seed and keeps its log under target/chaos/. Overnight. The boots run side by side only while their harts fit the host's
+# cores, and the eight-hart ones only on a host of eight cores or more (OD183, `scripts/chaos.py`).
 CHAOS_SEEDS ?= 1..200
 OS_CHAOS_ELF := target/os-chaos/$(KERNEL_TARGET)/debug/kernel
 os-chaos:

@@ -189,7 +189,7 @@ test between tiers, and put the numbers in a dated record.
 | `make os-models` | the lock, latch, futex, park, idle and run-queue protocols under the loom and shuttle model checkers |
 | `make os-aarch64-check` | the kernel compiles against the AArch64 stub (the architecture boundary is complete) |
 | `make lint` | clippy with warnings denied: `lint-host` (the host crates) and `lint-target` (the home kernel, the user programs, the OS kernel with its panic-finding deny list) |
-| `make docs-check` | `scripts/check_docs.py` (documents, the decision log, the work queue, the testing tiers, the atomics allow-list, the architecture boundary, the workflows, the syscall-error table) the self-tests of the benchmark comparison and the packet-capture checker, and `scripts/refused_devices.py --self-test` (the boot harness refuses a command line that names a device which reads or reports memory at a physical address, `iommu-testdev`: IOMMU-SPEC amendment 2026-11-27 part 2, L7; the feature gate runs it too) |
+| `make docs-check` | `scripts/check_docs.py` (documents, the decision log, the work queue, the testing tiers, the atomics allow-list, the architecture boundary, the workflows, the syscall-error table) the self-tests of the benchmark comparison and the packet-capture checker, and `scripts/refused_devices.py --self-test` (the boot harness refuses a command line that names a device which reads or reports memory at a physical address, `iommu-testdev`: IOMMU-SPEC amendment 2026-11-27 part 2, L7; the feature gate runs it too), and `scripts/host_cores.py --self-test` (a boot that would put more harts in flight than the host has cores is refused, and `chaos.py` packs its boots to fit: OD183; the feature gate runs it too) |
 | `make build` | the OS kernel (with its user programs) and the home kernel, then `scripts/check_vector_codegen.py` (PL3): the built C code (Lua, the C tests) must hold vector instructions, so a `-march` that lost the V extension cannot pass silently |
 | `make os-miri` | the unit tests and the frame-database model under Miri (nightly toolchain; soak) |
 
@@ -275,11 +275,14 @@ prints them as `##BENCH irq_off_max`, `bkl_hold_max` and, for the ten worst sysc
 **Schedule perturbation.** `make os-chaos` (overnight) boots the kernel-only shard on the `chaos` kernel, one boot per
 seed in `CHAOS_SEEDS` and per hart count, with delays at lock, IPI, switch and user-return points. A failing seed is
 named and its log kept under `target/chaos/`; `OS_CHAOS_POINTS=<mask>` (1 acquire, 2 release, 4 IPI, 8 switch, 16 user
-return, 32 copy-out, 64 the stage boundaries of a process teardown) narrows the point.
+return, 32 copy-out, 64 the stage boundaries of a process teardown) narrows the point. The boots run side by side only while their
+harts fit the host's cores (OD183; "Running several boots at once"): the hart counts are 2, 4 and 8 on a host of eight cores or more,
+and 2 and 4 elsewhere, which the run says first and last.
 
 **The checked release kernel.** `make os-boot-test-checked` (overnight) runs the whole suite at four harts and the
 kernel-only shard at one, two and eight on the `release-checked` profile: optimised, with debug assertions and
-overflow checks on.
+overflow checks on. The eight-hart boot runs at the host's cores when it has fewer than eight (OD183: four on a hosted runner), and
+says so; its eight-hart form is a run on the owner's machine.
 
 **The matrix and the negative controls** (soak): `os-boot-test` (the normal, fail-demo, round-robin and release
 kernels), `os-boot-test-smp` (two and four harts), `os-boot-test-nodisk`,
@@ -307,6 +310,26 @@ network boots at once on one machine no longer collide (they did, at fixed ports
 --self-test` (in the docs check) starts two sets at once and checks that their ports differ and that each answers on its own. A boot whose
 guest ran the network tests must also have reached the fixtures: the harness fails it if the fetch or the host-server test skipped.
 
+**Harts and cores** (OD183, the owner's answer to Q-HOSTCORES). A boot is refused before its QEMU starts when its harts, added to
+those of the `qemu-system-riscv64` processes already running on the machine, would exceed the host's cores (`os.sched_getaffinity`,
+else `os.cpu_count`). With more harts in flight than cores, each hand-over of the big lock waits for the host to run the next hart, and
+boots stall or fail timing tests for no fault of the kernel (T266, "Fixer (2026-11-28)"). The refusal names the rule, the harts asked
+for, the boots in flight with their pids and harts, and the cores, and the harness exits with status 3. A boot under instruction
+counting (`OS_ICOUNT`, record and replay) counts as one, as QEMU runs all its harts on one thread. Every OS-track boot goes
+through `scripts/host_cores.py` (`spawn`: the count, the decision and the exec under one lock shared by every checkout and user on the
+machine): `os_boot_test.py` and the scripts built on it (`chaos.py`, `os_repeat.py`, `entropy_boot_test.py`), the serial sessions
+(`s4a_serial_test.py` and the tests built on it), `kaslr_check.py`, `bench_release.py`, and the interactive `make os-run` and `make
+os-release-run` (`host_cores.py --exec`). The exceptions run no hart: `entropy_boot_test.py`'s `dumpdtb` call, which writes the device
+tree and exits, and the `-machine none` slirp of the network probes and the lossy relay. `scripts/chaos.py` packs its boots so the harts in flight never exceed the cores (a small boot may go
+ahead of a large one by one seed at most), leaves out a hart count above the cores when it chose the counts, refuses one asked for with
+`--smp`, refuses a run whose largest boot does not fit beside the boots already running, and stops when the harness refuses a boot;
+each refusal exits 3. `make os-boot-test-checked` runs its eight-hart boot at `min(8, cores)`. `OS_ALLOW_OVERCOMMIT=1` lets an overcommitted boot run, for an experiment: the harness then says, at the
+boot's start and at the end of the run, that the run is overcommitted and its timing results are not evidence. `host_cores.py
+--self-test` (in the docs check and the feature gate) checks the rule, the parsing of QEMU's command lines, the packing, and
+`chaos.py --dry-run` (the scheduler with made-up boots on a made-up host of four cores). On a hosted runner (four cores) every
+target boots at four harts or fewer, one boot at a time; `SOAK_JOBS` above 1 runs targets side by side, and a boot whose harts do
+not fit is refused: `tier.py` reports that target as REFUSED, not FAIL.
+
 **Timing.** `make soak` runs its targets one at a time (`SOAK_JOBS`, default 1) and ends with one line per target: PASS or FAIL, its
 wall time, and the log of a failing one under `target/tier/` (`scripts/tier.py run`). The tests follow the host's clock, so several
 boots at once on one machine, or a machine doing anything else, report timing failures that are not bugs (the realtime and latency
@@ -317,7 +340,8 @@ target of the tier, with its size where it has one: `CHAOS_SEEDS=A..B` for `os-c
 `PKG=<crate> SHARD=k/n` for `os-mutants`. They refuse a target of another tier and a malformed size (`scripts/tier.py piece`). The
 workflows run them in their `piece` job when the owner dispatches with inputs, each piece within 120 minutes:
 `gh workflow run soak.yml --ref <branch> -f target=os-boot-test-smp`, `gh workflow run overnight.yml --ref <branch> -f
-target=os-chaos -f chaos_seeds=1..40`, `-f target=overnight-repeat-smp -f n=20`, `-f target=os-mutants -f pkg=kcore -f shard=3/8`.
+target=os-chaos -f chaos_seeds=1..10` (about 10 seeds a piece on a hosted runner, at two and four harts; `chaos.py` ends with the
+seconds a seed took and how many seeds of that size fit 120 minutes on the host it ran on), `-f target=overnight-repeat-smp -f n=20`, `-f target=os-mutants -f pkg=kcore -f shard=3/8`.
 With no input a dispatch runs the whole tier as before. The docs check refuses any other trigger, any other input, a piece job without
 its 120-minute limit or its guard, and a whole-tier job that would also run in a piece (`check_docs.py --self-test` plants each).
 

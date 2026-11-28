@@ -57,7 +57,11 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
    target is a soak run. Changes do not each record a run as owed: nothing is recorded per change, and one
    run of a tier covers everything merged before it. A red soak or overnight run means "fix next", not "revert".
    `make soak` runs its targets **one at a time** (`SOAK_JOBS=1`, T195): the tests follow the host's clock, so boots
-   side by side on one machine fail timing bounds for no fault of the kernel, and a red run must mean a defect. The
+   side by side on one machine fail timing bounds for no fault of the kernel, and a red run must mean a defect. **No boot
+   runs with more harts in flight than the host has cores** (OD183): the harness refuses a boot whose harts, added to those of
+   the emulators already running on the machine, exceed the cores, before its QEMU starts (exit status 3), and `chaos.py` and
+   `os-boot-test-checked` fit their hart counts to the host; `OS_ALLOW_OVERCOMMIT=1` overrides it for an experiment whose
+   timing results are not evidence (`TEST-TOOLS.md`, "Running several boots at once"). The
    owner may start either tier as pieces of at most two hours (the workflows' dispatch inputs, `make soak-piece`,
    `make overnight-piece`; `TEST-TOOLS.md`, "Running several boots at once").
 7. **A work item closes when its epic's gate is green.** An item's acceptance check is written first, as before. `scripts/work.py done` runs in the epic's closing commit,

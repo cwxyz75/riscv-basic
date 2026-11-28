@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import refused_devices  # noqa: E402  (IOMMU-SPEC amendment 2026-11-27 part 2, L7: the devices no test machine carries)
 import host_fixtures  # noqa: E402  (T195: the servers the guest connects to, on ports of their own per boot)
 import host_stall  # noqa: E402  (T284: OS_HOST_STALL stops the emulator on purpose, to show what a host pause does)
+import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores; a boot that would exceed them is refused)
 from host_fixtures import file21, tcp_pattern  # noqa: E402
 
 # The machine the OS track runs on (OD75): AIA (APLIC + IMSIC), required since PL6 (inter-hart interrupts are IMSIC messages).
@@ -581,7 +582,7 @@ def run_profiled(cmd, kernel):
         f"|smp{os.environ.get('OS_SMP', '1')}|{os.environ.get('OS_MACHINE', DEFAULT_MACHINE)}"
         f"|{os.environ.get('OS_CPU', 'rva23s64')}")
     start = time.monotonic()
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     stamped = []
     stall = host_stall.from_env(proc, lambda raw: stamped.append((time.monotonic(), raw)))
     client = []
@@ -843,7 +844,7 @@ def run_streaming(cmd):
     """Run QEMU, collect its output, and (when the guest announces its UDP echo program) run the host client against it."""
     import threading
     import time
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     chunks = []
     # (T284: the injector's `##HOSTSTALL` lines go into the log between the guest's whole lines)
     stall = host_stall.from_env(proc, chunks.append)
@@ -1222,6 +1223,9 @@ def run(kernel: str, extra=()):
     refused_devices.refuse([os.environ.get("OS_MACHINE", ""), os.environ.get("OS_BOOT_ARGS", ""), *extra])
     if os.environ.get("OS_LOAD") and int(os.environ["OS_LOAD"], 16) != elf_load_address(kernel):
         raise SystemExit(f"{kernel} is linked to load at {elf_load_address(kernel):#x}, not at OS_LOAD={os.environ['OS_LOAD']}: the load-address build did not take")
+    # OD183: a boot whose harts, with those of the boots already running here, would exceed the host's cores is refused before
+    # anything starts (the disks, the fixtures, the lossy relay); `host_cores.spawn` decides again, under its lock, as QEMU starts
+    host_cores.check(planned_qemu(), warn=False)
     HOST_NET.clear()
     # T195: the servers the guest connects to, on ports the host chose for this boot (two boots on one host no longer collide); the
     # kernel line tells the guest where (`hostports=`)
@@ -1233,23 +1237,20 @@ def run(kernel: str, extra=()):
             fixtures.close()
 
 
+def planned_qemu():
+    """The words of the boot's command line that say how many host threads it needs (`host_cores.threads_of`), from the environment,
+    before the full command is built."""
+    single = bool(os.environ.get("OS_ICOUNT") or os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"))
+    return ["qemu-system-riscv64", *(["-smp", os.environ["OS_SMP"]] if os.environ.get("OS_SMP") else []),
+            *(["-icount", "auto"] if single else [])]
+
+
 def oversubscribed_note():
-    """A line for a failed boot that had more harts than the host has cores (T266, 2026-11-28): the big kernel lock is a FIFO ticket
-    lock, so each hand-over waits until the host runs the hart whose turn it is, and lock-heavy tests slow by a thousand times (the
-    exclusion test 116 ms -> 139 s, `smp_churn_stress` seconds -> 20 minutes, measured at eight harts beside sixteen CPU hogs on ten
-    cores). Other boots running at the same time on the host count too (`chaos.py --jobs`), and this cannot see them."""
-    try:
-        harts = int(os.environ.get("OS_SMP", "1") or "1")
-    except ValueError:
-        return []  # (a topology such as `4,sockets=1`: no note)
-    try:
-        cores = len(os.sched_getaffinity(0))
-    except AttributeError:
-        cores = os.cpu_count() or 1
-    if harts <= cores:
-        return []
-    return [f"note: {harts} harts on a host with {cores} cores: a hand-over of the big lock waits for the host to run the next hart "
-            "in line, so lock-heavy tests run up to a thousand times slower and timing tests fail (T266, 2026-11-28)"]
+    """The lines for a failed boot that ran overcommitted (T266, 2026-11-28; OD183): more harts in flight than the host has cores,
+    which only `OS_ALLOW_OVERCOMMIT=1` lets start. The big kernel lock is a FIFO ticket lock, so each hand-over waits until the host
+    runs the hart whose turn it is, and lock-heavy tests slow by a thousand times (the exclusion test 116 ms -> 139 s,
+    `smp_churn_stress` seconds -> 20 minutes, measured at eight harts beside sixteen CPU hogs on ten cores)."""
+    return [f"note: {w}" for w in host_cores.WARNINGS]
 
 
 def run_with(kernel, extra, fixtures):
@@ -1300,13 +1301,13 @@ def run_with(kernel, extra, fixtures):
         *extra, "-kernel", kernel,
     ]
     refused_devices.refuse(cmd)
-    if os.environ.get("OS_PROFILE"):
-        out, status, timed_out = run_profiled(cmd, kernel)
-    else:
-        try:
+    try:
+        if os.environ.get("OS_PROFILE"):
+            out, status, timed_out = run_profiled(cmd, kernel)
+        else:
             out, status, timed_out = run_streaming(cmd)
-        finally:
-            lossy_stop()
+    finally:
+        lossy_stop()  # (also when the boot was refused: OD183)
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
     return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text
@@ -1707,4 +1708,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # (OD183: an overcommitted run's closing note is host_cores's, at exit)
     sys.exit(main())
