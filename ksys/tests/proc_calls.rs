@@ -895,6 +895,18 @@ fn job_set_sched_rows() {
         Err(Status::InvalidArgs),
         "a budget over the 100 ms window"
     );
+    // every argument error comes before the handle's, as `max_prio` 64 and weight 65537 always did: a zero weight and an overlong budget
+    // too (task 8 review finding 6, T150: they were found only after the handle and its rights)
+    assert_eq!(
+        call(&mut w, weak, 5, 0, 0),
+        Err(Status::InvalidArgs),
+        "a zero weight, no SET_LIMITS"
+    );
+    assert_eq!(
+        call(&mut w, 0x999, 5, 200_000_000, 1),
+        Err(Status::InvalidArgs),
+        "an overlong budget, a bad handle"
+    );
 }
 
 // ---- MM6: vmo_decommit and vmo_set_size ----

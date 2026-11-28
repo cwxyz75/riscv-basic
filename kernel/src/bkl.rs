@@ -1,7 +1,8 @@
 //! The big kernel lock (S5b, spec section 2) and the lock-order checker (K5).
 //!
 //! One lock protects all shared kernel state. It is taken by `irq::without` (disable interrupts,
-//! lock, run, unlock, restore), explicitly at the entry of every trap, and released on every path
+//! lock, run, unlock, restore), explicitly by the traps that take the full path (not the quiet ticks, inter-hart interrupts and ecalls of
+//! INVARIANTS K6, nor a page fault the `AS` lock resolves; a syscall since L20 only for its sections and its tail), and released on every path
 //! that leaves kernel code (the trap exit, `enter_user`, the idle loop's `wfi`). It is
 //! **not reentrant** (a hart that holds it and asks again is a bug: `lock` asserts; the few entry points reached both ways use `ensure`) and **released at a context switch** (K3, SCHED-SMP-SPEC
 //! G4): the switching thread releases it completely (`release_all`, keeping its depth on its own

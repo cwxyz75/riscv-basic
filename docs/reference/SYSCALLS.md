@@ -611,7 +611,7 @@ address (INVARIANTS D2); devices see I/O addresses from `iodomain_map`.
 A read-only VMO (rights READ, MAP, DUPLICATE, TRANSFER) holding a copy of the device tree OpenSBI
 handed to the kernel; `length` is its size in bytes. `resource` needs MANAGE. NOT_SUPPORTED if the
 kernel found no tree (or one over `MAX_DTB_BYTES`, 256 KiB); NO_MEMORY if the caller's job is out of
-pages. The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
+pages, or the kernel has no memory for the scrubbed copy it makes first. The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
 
 ### system_set_placement(resource, policy) -> status
 
@@ -859,7 +859,7 @@ memory, channels) is untouched and servers keep answering it. While stopped, the
 ### process_info(process, which) -> status, value
 
 `which` 0 (the default): the exit code of an ended process (`-1000 - kind` after a fault). `which` 1 (AB6): the CPU nanoseconds the process's threads have run, the ended ones and the live ones (works while it runs; a process that has ended gives its total). Rights: INSPECT.
-Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended yet); INVALID_ARGS (`which`).
+Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended yet); INVALID_ARGS (`which`); NO_MEMORY (`which` 1: no memory for the kernel's list of the live threads' times).
 
 ## Jobs and limits (S4.5, OD56-OD58)
 
@@ -938,17 +938,18 @@ priority any thread of the job may have (the real-time band, 32 to 63, therefore
 it); `rt_budget_ns` is real-time CPU per 100 ms window, enforced: when the job's threads of real-time base priority have run that long in a window they count as priority 31, round robin, until it ends, and a hart that has run real-time threads for 80 ms of a window gives the normal band the rest of it when the normal band has work; `cpu_weight` (1 to 65536) is stored
 for a later fair class. No value may exceed the parent job's (PR2: ACCESS_DENIED); a new job starts with its parent's values;
 **lowering `max_prio` lowers the base priority of every live thread in the job and below it that is above it, at once**
-(PR1: a job with maximum 0 still runs its threads at priority 1, the lowest a user thread has) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no SET_LIMITS, or a value above
-the parent's); INVALID_ARGS (`max_prio` above 63, `cpu_weight` outside 1 to 65536). Tests: `thread_priority_is_bounded_by_the_job`,
+(PR1: a job with maximum 0 still runs its threads at priority 1, the lowest a user thread has) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors, in order: INVALID_ARGS (`max_prio` above 63, `cpu_weight` outside 1
+to 65536, `rt_budget_ns` above the window: all checked before the handle, T150); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no SET_LIMITS,
+or a value above the parent's). Tests: `thread_priority_is_bounded_by_the_job`,
 `kcore/tests/job_sched.rs`.
 
 ### thread_set_sched(thread, priority, flags) -> status
 
 Set a thread's base priority (1 to 63) and flags (bit 0: round robin within its level; the flag is stored and reported but not yet
-passed to the scheduler, so a real-time thread (32 to 63) never rotates whatever the flag says, TIDY-UP T107; the normal band always rotates). `thread` 0 names the caller (no right needed and still bounded). Otherwise MANAGE on the thread
+passed to the scheduler, so a real-time thread (32 to 63) never rotates whatever the flag says, `work/T268.md` (its T107 part); the normal band always rotates). `thread` 0 names the caller (no right needed and still bounded). Otherwise MANAGE on the thread
 handle. ACCESS_DENIED if `priority` exceeds the thread's job's `max_prio`. A new user thread inherits its creator's base
 priority clamped to its job's maximum; the first thread of a process starts at 10, clamped. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended or has not started).
+ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended; a thread is registered by its spawner before the handle is returned, so one that has not run yet is found, EX1).
 
 ### thread_get_sched(thread) -> status, sched, tid
 
@@ -991,11 +992,11 @@ End the calling thread (see above). Its thread object is TERMINATED with exit co
 
 `which` 1 (AB6) is the CPU nanoseconds the thread has run (works while it runs, and gives the total once it has ended; handle 0 names the calling thread and needs no right); INVALID_ARGS for any `which` above 1. `which` 0, the default: the exit code of an ended thread (`-1000 - kind` is *not* used: a fault ends the process
 and the thread's code is the same as the process's). Rights: INSPECT. Errors: BAD_HANDLE;
-WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet).
+WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet); NO_MEMORY (`which` 1 on a handle: no memory for the kernel's note of the time).
 
-Syscalls run under the big kernel lock (OD60, S5): a thread holds it from the trap until it returns to user
-mode or goes idle, and the lock follows the thread across a context switch (INVARIANTS K1-K5, lock order).
-With several harts, syscalls on different harts serialise on it (TIDY-UP T11).
+Since L20 a syscall no longer runs under the big kernel lock: it runs with interrupts on and takes the object lock (class OBJ) for
+the object domain, and the other locks it needs, in the order of INVARIANTS K5; syscalls on different harts serialise only on the
+locks they share (T11, closed by L20).
 
 ## Sockets and ports (S3c-3)
 

@@ -87,6 +87,16 @@ pub fn tlb_flush_page(va: u64, asid: u16) {
     unsafe { asm!("sfence.vma {}, {}", in(reg) va, in(reg) u64::from(asid)) };
 }
 
+/// Execute an illegal instruction in kernel mode (the `fatal-trap-demo` kernel, T150): the trap handler's fatal path reports it and ends the
+/// run, so this never returns.
+#[cfg(feature = "fatal-trap-demo")]
+pub fn illegal_instruction() {
+    // SAFETY: `unimp` is an illegal instruction: it traps to the kernel's own handler, whose fatal path reports it and ends the run; nothing after it
+    // executes and no memory is touched.
+    unsafe { asm!("unimp", options(nomem, nostack)) };
+    unreachable!("the fatal trap returned")
+}
+
 /// Wait for an interrupt (returns when one is pending, even with interrupts masked).
 #[inline(always)]
 pub fn cpu_idle() {

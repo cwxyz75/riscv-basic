@@ -78,10 +78,14 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
 pub(super) struct KernelMachine {
     cpu: Vec<(kcore::sched::Tid, u64)>,
     current: u64,
+    /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
+    no_memory: bool,
 }
 
 impl KernelMachine {
-    /// For `thread_info` 1 and `process_info` 1: the CPU time of every thread the call may be asked about.
+    /// For `thread_info` 1 and `process_info` 1: the CPU time of every thread the call may be asked about. The list is user-driven (as long as the
+    /// process has threads), so its memory is reserved first and a refusal is NO_MEMORY (`no_memory`), not the allocation-error panic (class R,
+    /// T150).
     fn read_cpu(&mut self, s: &UserState, me: u64, n: usize, a: [u64; 6]) {
         let Some(caller) = s.procs.get(&me) else {
             return;
@@ -99,6 +103,9 @@ impl KernelMachine {
                 }
                 .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
                 if let Some(t) = tid {
+                    if !self.room(1) {
+                        return;
+                    }
                     self.cpu.push((t, thread::cpu_ns(t)));
                 }
             }
@@ -106,11 +113,22 @@ impl KernelMachine {
             ipc::process_cpu_info(&s.objs, &caller.handles, h, Rights::INSPECT)
         {
             if let Some(p) = s.procs.get(&pid) {
+                if !self.room(p.live_tids.len()) {
+                    return;
+                }
                 for &t in p.live_tids.iter() {
                     self.cpu.push((t, thread::cpu_ns(t)));
                 }
             }
         }
+    }
+
+    /// Room in the list for `n` more times; `false` (and `no_memory`) when the heap refuses.
+    #[inline(never)] // (the reservation's error stays out of `read_cpu`'s frame, KT13)
+    fn room(&mut self, n: usize) -> bool {
+        let ok = self.cpu.try_reserve_exact(n).is_ok();
+        self.no_memory |= !ok;
+        ok
     }
 }
 
@@ -382,6 +400,9 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     let mut machine = KernelMachine::default();
     if (n == nr::PROCESS_INFO || n == nr::THREAD_INFO) && a[1] == 1 {
         machine.read_cpu(s, me, n, a); // (before the memory lock: AB6)
+        if machine.no_memory {
+            return Err((Status::NoMemory, None, None));
+        }
     }
     // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none)
     let _as = if matches!(

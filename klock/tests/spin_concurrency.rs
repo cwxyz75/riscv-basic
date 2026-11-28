@@ -85,8 +85,19 @@ fn the_lock_excludes() {
 
 #[test]
 fn without_the_lock_the_model_loses_updates() {
-    // the negative control: the same model on an unprotected counter must be caught
-    assert!(std::panic::catch_unwind(|| explore(1, false)).is_err());
+    // the negative control: the same model on an unprotected counter must be caught, and for the reason claimed (the lost-update
+    // assertion, not some other panic of the model or the checker: T150, task 10 review finding 5)
+    let payload = std::panic::catch_unwind(|| explore(1, false))
+        .expect_err("the unprotected counter was not caught");
+    let msg = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        msg.contains("updates were lost"),
+        "caught by another panic: {msg}"
+    );
 }
 
 /// T135 (2026-11-17, PR 205: a panic at shuttle 0.8.1's `execution.rs:203`) was T155's shared hart number. Two model threads with

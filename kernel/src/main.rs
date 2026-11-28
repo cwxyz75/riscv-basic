@@ -246,6 +246,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         );
         thread::join(t);
     }
+    #[cfg(feature = "fatal-trap-demo")]
+    arch::illegal_instruction();
     #[cfg(not(feature = "release"))]
     for (name, test) in smp_tests::TESTS.iter() {
         match test() {
