@@ -750,12 +750,17 @@ def host_httpd_client(tcp_port, emit):
         except Exception:
             return -1
 
+    last = [None, b""]
+
     def get(path, extra=b"", method=b"GET", version=b"HTTP/1.1"):
-        return raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n")
+        line, body = raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n")
+        last[:] = [line, body]
+        return line, body
 
     def check(name, cond):
+        # (what came back, so that a failure behind the lossy relay says whether the answer was wrong, cut short or missing)
         if not cond:
-            bad.append(name)
+            bad.append("%s (got %r, %d bytes)" % (name, last[0], len(last[1])))
 
     line, body = get(b"/file.bin")
     head, _, payload = body.partition(b"\r\n\r\n")

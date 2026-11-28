@@ -3093,12 +3093,19 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
             return Ok(());
         };
         let by_addr = alloc::format!("http://10.0.2.2:{http}/file.bin");
+        // (the probe's 4 s is the whole fetch, 256 KiB and all: behind the lossy relay the download alone can take longer, and its
+        // timeout (exit 7) was read as "no server", skipping the test, which the harness then failed. There it gets 30 s.)
+        let (secs, wait): (&[u8], u64) = if sys::debug_stat(9) != 0 {
+            (b"30", 40_000)
+        } else {
+            (b"4", 12_000)
+        };
         let probe = run_with_svc(
             &mut f,
             b"bin/fetch",
-            &[b"fetch", b"-m", b"4", by_addr.as_bytes()],
+            &[b"fetch", b"-m", secs, by_addr.as_bytes()],
             vec![],
-            12_000,
+            wait,
         )?;
         if probe.0 == 4 || probe.0 == 7 {
             sys::debug_write(b"s9: no host HTTP server on its port (the harness did not start one): fetch tests skipped\n");
@@ -3216,6 +3223,10 @@ pub fn net_httpd_for_the_host() -> Outcome {
             vec![(b"/www".to_vec(), www.ch)],
             60_000,
         )?;
+        // (httpd quits once it has written its last answer and closed; the stack still owes the host the unacknowledged tail of those
+        // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
+        // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
+        nap(drain_ms(300))?;
         ensure_eq!(code, 0, "httpd served its 16 connections and quit");
         Ok(())
     })();
