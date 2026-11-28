@@ -110,6 +110,11 @@ def worker(seed, smp, flight_at_start):
         ok, refused = boot(seed, smp)
     except Exception as e:  # (the bookkeeping below must run, or the scheduler waits for this boot for ever)
         print(f"chaos: the boot of seed {seed} at {smp} harts raised {e!r}", file=sys.stderr, flush=True)
+        try:
+            with open(os.path.join(logdir, f"seed{seed}-smp{smp}.log"), "w") as f:
+                f.write(f"chaos.py: the boot raised {e!r}\n")
+        except OSError:
+            pass
         ok, refused = False, False
     secs = time.monotonic() - t0
     with cond:

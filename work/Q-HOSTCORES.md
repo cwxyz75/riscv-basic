@@ -38,8 +38,8 @@ change (OD95 and SCHED-SMP-SPEC stand). Recorded as **OD183**. What was built:
   the rule, the harts asked for, the boots in flight (pid and harts) and the cores. The count, the decision and the exec are under one
   machine-wide lock, so two boots that start at once cannot both miss the other. Every OS-track boot passes it:
   `os_boot_test.py` (and `chaos.py`, `os_repeat.py`, `entropy_boot_test.py` through it), `s4a_serial_test.py` and the serial tests
-  built on it, `kaslr_check.py`, `bench_release.py`, `make os-run` and `make os-release-run` (only `entropy_boot_test.py`'s `dumpdtb`, which
-  runs no hart, does not). `OS_ALLOW_OVERCOMMIT=1` overrides it for an experiment; the run then says, at the
+  built on it, `kaslr_check.py`, `bench_release.py`, `make os-run` and `make os-release-run` (only what runs no hart does not: `entropy_boot_test.py`'s
+  `dumpdtb` and the `-machine none` slirp of the network probes and the lossy relay). `OS_ALLOW_OVERCOMMIT=1` overrides it for an experiment; the run then says, at the
   boot's start and at its end, that it is overcommitted and its timing results are not evidence.
 - **The runs that broke it**: `chaos.py` packs its boots so the harts in flight never exceed the cores, and leaves out the eight-hart
   boots on a host with fewer than eight cores (saying so first and last; an explicit `--smp 8` there is refused).

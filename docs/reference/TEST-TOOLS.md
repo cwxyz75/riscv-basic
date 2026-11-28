@@ -319,8 +319,8 @@ counting (`OS_ICOUNT`, record and replay) counts as one, as QEMU runs all its ha
 through `scripts/host_cores.py` (`spawn`: the count, the decision and the exec under one lock shared by every checkout and user on the
 machine): `os_boot_test.py` and the scripts built on it (`chaos.py`, `os_repeat.py`, `entropy_boot_test.py`), the serial sessions
 (`s4a_serial_test.py` and the tests built on it), `kaslr_check.py`, `bench_release.py`, and the interactive `make os-run` and `make
-os-release-run` (`host_cores.py --exec`). The one exception is `entropy_boot_test.py`'s `dumpdtb` call, which writes the device tree
-and exits before any hart runs. `scripts/chaos.py` packs its boots so the harts in flight never exceed the cores (a small boot may go
+os-release-run` (`host_cores.py --exec`). The exceptions run no hart: `entropy_boot_test.py`'s `dumpdtb` call, which writes the device
+tree and exits, and the `-machine none` slirp of the network probes and the lossy relay. `scripts/chaos.py` packs its boots so the harts in flight never exceed the cores (a small boot may go
 ahead of a large one by one seed at most), leaves out a hart count above the cores when it chose the counts, refuses one asked for with
 `--smp`, refuses a run whose largest boot does not fit beside the boots already running, and stops when the harness refuses a boot;
 each refusal exits 3. `make os-boot-test-checked` runs its eight-hart boot at `min(8, cores)`. `OS_ALLOW_OVERCOMMIT=1` lets an overcommitted boot run, for an experiment: the harness then says, at the

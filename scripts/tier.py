@@ -84,7 +84,7 @@ def run(jobs, make, targets):
                 code = subprocess.run([make, "-C", ROOT, t], stdout=f, stderr=subprocess.STDOUT).returncode
         took = time.monotonic() - start
         # (OD183: a boot the harness refused because its harts did not fit beside the other targets' says so, and is not a defect)
-        refused = code != 0 and "boot refused (OD183" in open(log, errors="replace").read()
+        refused = code != 0 and "refused (OD183" in open(log, errors="replace").read()
         print(f"tier: {t} {'PASS' if code == 0 else 'REFUSED (OD183: its harts did not fit the cores)' if refused else 'FAIL'} "
               f"in {fmt(took)}", flush=True)
         return t, code == 0, took, log

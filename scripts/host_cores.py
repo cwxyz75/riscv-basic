@@ -100,14 +100,27 @@ def threads_of(argv):
     return harts, (1 if single else harts)
 
 
-def parse_ps(text):
-    """[(pid, harts, host threads)] of the QEMU processes in `ps -o pid=,args=` output. `ps` joins the words with spaces, so the
-    emulator is found by its name ending a word (a path with a space in it still matches) and its arguments are the words after it."""
+def parse_ps(comm_text, args_text):
+    """[(pid, harts, host threads)] of the QEMU processes, from `ps -o pid=,comm=` (which program each process runs: the emulator is
+    the one whose program is named qemu-system-riscv64, not one that has the name among its arguments) and `ps -o pid=,args=` (its
+    command line, which `ps` joins with spaces: the arguments are what follows the program's own path, which may hold a space)."""
+    progs = {}
+    for line in comm_text.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*?)\s*$", line)
+        if m and os.path.basename(m.group(2)) == QEMU:
+            progs[int(m.group(1))] = m.group(2)
     out = []
-    for line in text.splitlines():
-        m = re.match(rf"\s*(\d+)\s+(?:\S.*?/)?{QEMU}(?=\s|$)(.*)$", line)
-        if m:
-            out.append((int(m.group(1)), *threads_of(m.group(2).split())))
+    for line in args_text.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*)$", line)
+        if not m or int(m.group(1)) not in progs:
+            continue
+        args = m.group(2)
+        prog = progs[int(m.group(1))]
+        if args.startswith(prog):
+            rest = args[len(prog):]
+        else:  # (run by a bare name or a relative path: the first word is the program)
+            rest = args.split(None, 1)[1] if len(args.split(None, 1)) == 2 else ""
+        out.append((int(m.group(1)), *threads_of(rest.split())))
     return out
 
 
@@ -126,14 +139,17 @@ def in_flight():
             if argv and os.path.basename(argv[0]) == QEMU:
                 found.append((int(name), *threads_of(argv[1:])))
         return found
-    try:
-        r = subprocess.run(["ps", "axww", "-o", "pid=,args="], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        refuse(f"cannot count the harts in flight on this host ({e}), so the boot is refused ({RULE})")
-    if r.returncode != 0:
-        refuse(f"cannot count the harts in flight on this host (`ps` exited {r.returncode}: {r.stderr.strip()[:200]}), "
-               f"so the boot is refused ({RULE})")
-    return parse_ps(r.stdout)
+    texts = []
+    for fields in ("pid=,comm=", "pid=,args="):
+        try:
+            r = subprocess.run(["ps", "axww", "-o", fields], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            refuse(f"cannot count the harts in flight on this host ({e}), so the boot is refused ({RULE})")
+        if r.returncode != 0:
+            refuse(f"cannot count the harts in flight on this host (`ps` exited {r.returncode}: {r.stderr.strip()[:200]}), "
+                   f"so the boot is refused ({RULE})")
+        texts.append(r.stdout)
+    return parse_ps(*texts)
 
 
 def decide(asked, flight, cores, override, others=()):
@@ -275,14 +291,17 @@ def self_test():
     results["no -smp is one hart"] = threads_of(["-machine", "virt"]) == (1, 1)
     results["record and replay run on one thread"] = threads_of(["-smp", "8", "-icount", "shift=1,rr=record,rrfile=x"]) == (8, 1)
     results["-machine none runs no hart"] = threads_of(["-machine", "none", "-netdev", "user,id=u0"]) == (0, 0)
-    ps = (f"  101 /opt/homebrew/bin/{QEMU} -machine virt -smp 8 -kernel k\n"
-          f"  102 {QEMU} -machine none -nographic\n"
-          f"  103 python3 scripts/os_boot_test.py {QEMU}\n"
-          f"  104 /usr/bin/{QEMU}-wrapper -smp 4\n"
-          f"  105 {QEMU} -icount shift=0,sleep=off -smp 2\n"
-          f"  106 /Applications/My Tools/bin/{QEMU} -smp 3\n")
-    results["ps output: only QEMU itself, with its harts (a path with a space too)"] = (
-        parse_ps(ps) == [(101, 8, 8), (102, 0, 0), (105, 2, 1), (106, 3, 3)])
+    comm = (f"  101 /opt/homebrew/bin/{QEMU}\n  102 {QEMU}\n  103 /usr/bin/python3\n  104 /usr/bin/{QEMU}-wrapper\n"
+            f"  105 {QEMU}\n  106 /Applications/My Tools/bin/{QEMU}\n  107 /usr/bin/lldb\n")
+    args = (f"  101 /opt/homebrew/bin/{QEMU} -machine virt -smp 8 -kernel k\n"
+            f"  102 {QEMU} -machine none -nographic\n"
+            f"  103 python3 x.py /usr/bin/{QEMU} -smp 4\n"
+            f"  104 /usr/bin/{QEMU}-wrapper -smp 4\n"
+            f"  105 {QEMU} -icount shift=0,sleep=off -smp 2\n"
+            f"  106 /Applications/My Tools/bin/{QEMU} -smp 3\n"
+            f"  107 lldb /opt/homebrew/bin/{QEMU} -smp 6\n")
+    results["ps output: only QEMU itself, with its harts (a path with a space too; not a program that names it)"] = (
+        parse_ps(comm, args) == [(101, 8, 8), (102, 0, 0), (105, 2, 1), (106, 3, 3)])
     results["the scan of this host runs"] = isinstance(in_flight(), list)
     # the packing of several boots on one host
     def schedule(smps, seeds, budget):
