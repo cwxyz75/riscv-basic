@@ -14,18 +14,24 @@
 # but rests on placement just the same). `bench/scaling-latency.tsv` (one four-hart boot) keeps the four-hart n1 for channel_call.
 #
 # The figures (smp1 nN / smp4 nN; debug kernel, QEMU TCG): futex n2, futex n4, channel_call n2, channel_call n4.
-#   soak 45199049626 (2026-11-23, hosted runner)   11.9   1.60   0.82   0.75   (futex n2 in the no-blocking mode: 55 us)
-#   soak 45220783939 (2026-11-23, hosted runner)   1.99   1.86   0.93   0.68
-#   soak 45526124119 (2026-11-25, hosted runner)   2.46   1.95   1.11   0.86
+#   soak 45199049626 (2026-11-23, hosted runner)   11.9   1.60   0.82   0.75   (futex n2 in the no-blocking mode: 55 us)   single release
+#   soak 45220783939 (2026-11-23, hosted runner)   1.99   1.86   0.93   0.68                                                 single release
+#   soak 45526124119 (2026-11-25, hosted runner)   2.46   1.95   1.11   0.86                                                 single release
 #   soak 46172626198 (2026-11-28, hosted runner)   2.02   1.69   0.94   0.82
 #   local, epic/stability 92f6c911 (2026-11-28, Apple M5, k shard, bench=full)   2.33   2.74   1.31   1.11
+# ("single release": before T232 (2026-11-27) a figure was one release, not the median of five; the lowest futex n4 and channel_call figures are
+# theirs, so the floors are on the cautious side: re-derive them when more median-of-five soaks are recorded.)
 # The floors are about 60% of the lowest: futex 1.2 and 1.0 (four harts get at least as many round trips through as one), channel_call 0.5 and 0.4.
+# What the ratio cannot see: a slowdown that the one-hart and four-hart boots share cancels out (only `bench/baseline.tsv`'s ratio, 30 in the soak,
+# sees that), and the two figures come from two boots minutes apart, so a runner whose speed drifts by 40% between them would trip a row (the
+# headroom is x1.6 to x1.7).
 #
 # Mutation checks (2026-11-28, local, k shard, bench=full; each kernel booted at four harts, and at one where the mutation reaches it; a futex
 # figure is smp4 n4 in us, then the n4 row's ratio):
-#   F  futex_wake spins 500 us when more than one hart runs      373 us  x0.79 (n2 x1.18): both futex rows TRIP (the old n4-over-n1 rule: x1.35, passes)
+#   F  futex_wake spins 500 us when more than one hart runs      373 us  x0.79: the n4 row TRIPS (n2 x1.18 trips by 2% only; the old n4-over-n1
+#                                                                rule: x1.35, passes)
 #   C  a reschedule IPI to another hart is dropped               the kernel's starvation check panics ("starved thread ... while hart 1 idles")
-#                                                                before the benchmarks: a lost wake is caught there, and by the unbounded waits
+#                                                                before the benchmarks (a lost futex wake proper would hang an unbounded wait)
 #   A  the four pairs serialised on a user futex lock held        207 us  x1.96 against smp1 n4 405 us: passes
 #      across each round trip
 #   E  futex_wake serialised on one kernel spin lock held 100 us  273 us  x1.84 against smp1 n4 502 us: passes
