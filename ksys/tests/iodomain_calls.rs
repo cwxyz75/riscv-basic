@@ -499,9 +499,15 @@ fn vmo_create_dma_in_rows() {
     h.w.vmos.set_dma_total_cap(free + 100);
     assert_eq!(h.err(c, [res, free + 1, 0, 0, 0, 0]), Status::NoMemory);
     assert_eq!(h.w.mm.db.free_count() as u64, free);
+    let held_n = held.len() as u64;
     for f in held {
         assert_eq!(h.w.mm.db.dec(f), Ok(true));
     }
+    assert_eq!(
+        h.w.mm.db.free_count() as u64,
+        free + held_n,
+        "every held frame back"
+    );
     // a VMO of several steps' pages: committed and zeroed, charged to the job named, with the VMO rights less EXECUTE, plus DMA
     let pages = if cfg!(miri) { 2 * RANGE_STEP + 8 } else { 200 };
     let rich = h.child_job([NONE; 6]);

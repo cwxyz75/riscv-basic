@@ -3066,17 +3066,17 @@ fn a_process_can_stop_itself() -> Outcome {
     let (p, mine) = launch(72)?;
     let r = (|| -> Outcome {
         let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
-        ensure_eq!(
-            st(sys::channel_write(
-                mine,
-                b"k".as_ptr(),
-                1,
-                [me_with_kill].as_ptr(),
-                1
-            )),
-            Some(S::Ok),
-            "send the child a handle to itself"
-        );
+        let sent = st(sys::channel_write(
+            mine,
+            b"k".as_ptr(),
+            1,
+            [me_with_kill].as_ptr(),
+            1,
+        ));
+        if sent != Some(S::Ok) {
+            sys::handle_close(me_with_kill); // (not moved: still ours)
+        }
+        ensure_eq!(sent, Some(S::Ok), "send the child a handle to itself");
         // (waited for, not a fixed nap: under the chaos kernel the child took longer than 30 ms to read the message and stop, T287's rule)
         wait_signal(p, sig::STOPPED, 2000, "it stopped itself")?;
         nap(10)?; // (a stopped process runs nothing: had the stop not held, the child would write "r" now)
@@ -21784,17 +21784,18 @@ extern "C" fn pi_deadlock_b(_: usize) -> ! {
     pi_lock(&PI_WORD2, u64::MAX);
     // (A holds the first lock before B says it holds the second, so A asks for the second only once B has it)
     let t0 = sys::clock_get();
-    while PI_STATE.load(Ordering::SeqCst) & 1 == 0 && sys::clock_get() < t0 + 8_000 {
+    while PI_STATE.load(Ordering::SeqCst) & 1 == 0 && sys::clock_get() < t0 + 4_000 {
         nap_ticks(1);
     }
     PI_STATE.fetch_or(2, Ordering::SeqCst);
     // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 31), which it does as it queues A (not a fixed nap: a
     // slow start of A under load would make B's ask a plain wait instead of the cycle)
     let t0 = sys::clock_get();
-    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 8_000 {
+    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 4_000 {
         nap_ticks(1);
     }
-    // A holds the first and waits for ours: waiting for it would close the cycle
+    // A holds the first and waits for ours: waiting for it would close the cycle (the waits above give up after 4 s each and this one
+    // after 8, inside the test's 20 s, so a failure leaves neither thread behind to meet the next PI test)
     let r = pi_lock(&PI_WORD, sys::clock_get() + 8_000);
     PI_RESULT_B.store(r as u64, Ordering::SeqCst);
     pi_unlock(&PI_WORD2); // hands the lock to A
