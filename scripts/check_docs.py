@@ -194,7 +194,8 @@ def check_pieces(makefile, rules):
     """`make soak-piece` and `make overnight-piece` validate the piece against the tier's own targets (T283)."""
     out = []
     soak, night = make_var(makefile, "SOAK_TARGETS"), make_var(makefile, "OVERNIGHT_TARGETS")
-    allowed = {"soak-piece": set(soak) | {p for parts in SOAK_SPLIT.values() for p in parts} | {"os-miri"}, "overnight-piece": set(night)}
+    miri = make_var(makefile, "MIRI_SHARDS")
+    allowed = {"soak-piece": set(soak) | {p for parts in SOAK_SPLIT.values() for p in parts} | set(miri), "overnight-piece": set(night)}
     lists = {"soak-piece": "SOAK_PIECES", "overnight-piece": "OVERNIGHT_TARGETS"}
     for target, var in lists.items():
         if target not in rules:
@@ -208,6 +209,57 @@ def check_pieces(makefile, rules):
         extra = set(make_var(makefile, var)) - allowed[target]
         if extra:
             out.append(f"Makefile: {var} names targets outside its tier: {sorted(extra)}")
+    out += check_miri_shards(makefile, rules)
+    return out
+
+
+# The crates whose Miri run is split file by file across the shards: crate -> the Makefile's list prefix (`MIRI_KSYS_1`, ...).
+MIRI_SPLIT = {"ksys": "MIRI_KSYS", "iommucore": "MIRI_IOMMU"}
+
+
+def check_miri_shards(makefile, rules):
+    """Miri runs as shards that each fit a two-hour piece (T283): every ksys and iommucore test file is in exactly one shard, every shard is a soak piece
+    and a job of soak.yml's `miri` matrix, and `os-miri` runs them all."""
+    out = []
+    shards = make_var(makefile, "MIRI_SHARDS")
+    if not shards:
+        return ["Makefile: MIRI_SHARDS is missing (Miri runs as shards that fit a two-hour piece, T283)"]
+    # (the crates Miri runs file by file: each file of their tests/ is in exactly one shard's list)
+    for crate, var in MIRI_SPLIT.items():
+        files = sorted(f[:-3] for f in os.listdir(os.path.join(ROOT, crate, "tests")) if f.endswith(".rs"))
+        where = {}
+        for i in range(1, len(shards) + 1):
+            for t in make_var(makefile, f"{var}_{i}"):
+                where.setdefault(t, []).append(i)
+        for f in files:
+            if len(where.get(f, [])) != 1:
+                out.append(f"Makefile: {crate}/tests/{f}.rs is in {len(where.get(f, []))} of the {var}_n lists; it must be in exactly one (no Miri coverage lost)")
+        for t in sorted(set(where) - set(files)):
+            out.append(f"Makefile: {var}_n names {t}, which is not a file in {crate}/tests/")
+    if "$(MIRI_SHARDS)" not in rules.get("os-miri", ("", ""))[1]:
+        out.append("Makefile: os-miri must run every shard (`$(MAKE) $(MIRI_SHARDS)`): it is all of Miri, for a local run")
+    if "os-miri" in make_var(makefile, "SOAK_PIECES"):
+        out.append("Makefile: os-miri is longer than a piece; SOAK_PIECES names its shards instead")
+    soakyml = read(".github/workflows/soak.yml")
+    for i, s in enumerate(shards, 1):
+        if s not in rules:
+            out.append(f"Makefile: the Miri shard {s} has no rule")
+        else:
+            for crate, var in MIRI_SPLIT.items():
+                if make_var(makefile, f"{var}_{i}") and f"$({var}_{i})" not in rules[s][1]:
+                    out.append(f"Makefile: the Miri shard {s} must run the {crate} tests of {var}_{i}")
+        if s not in make_var(makefile, "SOAK_PIECES"):
+            out.append(f"Makefile: SOAK_PIECES must name the Miri shard {s}")
+    # the crates Miri covers besides ksys, each in some shard
+    recipes = "".join(rules.get(s, ("", ""))[1] for s in shards)
+    for crate in ("abi", "kcore", "klock"):
+        if not re.search(rf"miri test (?:-p \S+ )*-p {crate}\b", recipes):
+            out.append(f"Makefile: no Miri shard runs `-p {crate}` (no Miri coverage lost)")
+    # (the `miri` job's own matrix, not a mention anywhere in the file: the header comment names the shards too)
+    m = re.search(r"^  miri:\n(?:(?!^  \S).*\n)*?\s+shard:\s*\[([^\]]*)\]", soakyml, re.M)
+    listed = [x.strip() for x in m.group(1).split(",")] if m else []
+    if listed != shards:
+        out.append(f"soak.yml: the `miri` job's `shard:` matrix is {listed}; it must be the Makefile's MIRI_SHARDS, {shards}")
     return out
 
 

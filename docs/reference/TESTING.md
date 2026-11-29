@@ -131,7 +131,8 @@ about tests or boots changes.
   job (in `ci.yml`, `soak.yml` or `overnight.yml`) that boots without CI's QEMU, or uses it without needing the `qemu` job;
 - a commit hook that runs a test or a boot;
 - `make check` being anything but `smoke`;
-- a soak or overnight target that its workflow does not run, or that a lower tier does;
+- a soak or overnight target that its workflow does not run, or that a lower tier does; a `ksys` or `iommucore` test file in no Miri
+  shard or in two, or a Miri shard that is not a soak piece or that soak.yml does not run (Miri runs as six pieces, T283);
 - a schedule, push or pull-request trigger on `soak.yml` or `overnight.yml`, or any trigger there but a manual dispatch; a dispatch
   input that is not a piece input; a piece job without its 120-minute limit, its guard or `make soak-piece` / `make
   overnight-piece` (which refuse a target outside the tier), and a whole-tier job that would also run in a piece

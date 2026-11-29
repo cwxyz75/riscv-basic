@@ -244,24 +244,34 @@ impl World {
 
 const X: u64 = 0x40_0000;
 
+/// The seeds each test runs, and the rounds of each seed. Under Miri the file is the same model, smaller (T283): it is deterministic
+/// and loops on nothing but its rounds, but a round is about 1.5 ms of the host's debug build (the fake memory's every word is a
+/// map lookup, and a fault zeroes a frame word by word) and some 6000 times that under Miri, so the host's 40 seeds of 60 rounds
+/// would take Miri most of a day. Three seeds of 12 rounds still run every call kind (each round picks unmap, protect or decommit),
+/// and each control must still catch its kernel on every seed: on these seeds within the 12 rounds (the slowest takes 6).
+const SEEDS: u64 = if cfg!(miri) { 3 } else { 40 };
+const ROUNDS: u32 = if cfg!(miri) { 12 } else { 60 };
+
 /// The rounds of `unmap_while_siblings_touch` and its two siblings (decommit, protect), with a seeded mix of sizes and offsets. Returns
-/// the first stale translation found after a call, with the round and the call.
-fn rounds(skip_remote: bool, seed: u64) -> Result<u32, String> {
+/// how many rounds of each call (unmap, protect, decommit) were checked, or the first stale translation found after a call, with the
+/// round and the call.
+fn rounds(skip_remote: bool, seed: u64) -> Result<[u32; 3], String> {
     rounds_with(skip_remote, None, seed)
 }
 
-fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result<u32, String> {
+fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result<[u32; 3], String> {
     let (mut w, ph) = world(skip_remote);
     w.harts.skip_call = skip_call;
-    let mut rng = seed | 1;
+    // (mixed, not `seed | 1`: that made seed 2k the same sequence as 2k + 1, so half the seeds repeated the other half)
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = |n: u64| {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
         rng % n
     };
-    let mut checked = 0;
-    for round in 1..=60u32 {
+    let mut checked = [0u32; 3];
+    for round in 1..=ROUNDS {
         let pages = 1 + next(8);
         let v = w.vmo(pages);
         w.call(nr::PROCESS_MAP, [ph, v, X, 0, pages * 4096, R | W]);
@@ -272,7 +282,8 @@ fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result
             }
         }
         w.every_hart_caches_everything();
-        let (what, n, a) = match next(3) {
+        let kind = next(3);
+        let (what, n, a) = match kind {
             // take the whole mapping away
             0 => ("unmap", nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]),
             // take write away from a part of it
@@ -297,7 +308,7 @@ fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result
             }
         };
         w.call(n, a);
-        checked += 1;
+        checked[kind as usize] += 1;
         if let Some(s) = w.stale() {
             return Err(format!("round {round}, after {what} {a:x?}: {s}"));
         }
@@ -316,16 +327,25 @@ fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result
 
 #[test]
 fn no_hart_keeps_a_translation_the_table_lost() {
-    for seed in 1..=40 {
+    let mut seen = [0u32; 3];
+    for seed in 1..=SEEDS {
         let checked = rounds(false, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        assert_eq!(checked, 60);
+        assert_eq!(checked.iter().sum::<u32>(), ROUNDS);
+        for (k, n) in checked.iter().enumerate() {
+            seen[k] += n;
+        }
     }
+    // (the Miri-sized run is short: it must still have checked every call kind)
+    assert!(
+        seen.iter().all(|&n| n > 0),
+        "rounds of unmap, protect, decommit: {seen:?}"
+    );
 }
 
 #[test]
 fn a_machine_that_skips_the_remote_flush_is_caught() {
     // the model must be able to fail: with the shootdown a no-op (the `fault-skip-shootdown` kernel), every seed finds a stale translation
-    for seed in 1..=40 {
+    for seed in 1..=SEEDS {
         let e = rounds(true, seed)
             .expect_err("a machine without the remote flush keeps stale translations");
         assert!(e.contains("caches"), "{e}");
@@ -339,7 +359,7 @@ fn a_decommit_or_a_protect_without_its_shootdown_is_caught() {
         (nr::VMO_DECOMMIT, "decommit"),
         (nr::PROCESS_PROTECT, "protect"),
     ] {
-        for seed in 1..=40 {
+        for seed in 1..=SEEDS {
             let e = rounds_with(false, Some(call), seed)
                 .expect_err("a call without its shootdown leaves a stale translation");
             assert!(e.contains(&format!("after {what}")), "seed {seed}: {e}");
