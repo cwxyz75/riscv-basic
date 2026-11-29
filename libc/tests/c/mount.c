@@ -138,7 +138,12 @@ int mount_test(const char *mnt) {
     CHECK(fd >= 0 && w < 0 && errno == ENOSPC && total > 0, "writing past the end of the volume is ENOSPC");
     if (fd >= 0)
         close(fd);
-    CHECK(unlink(fill) == 0, "and the space comes back when the file goes");
+    CHECK(unlink(fill) == 0, "the file goes");
+    fd = open(fill, O_WRONLY | O_CREAT, 0644);
+    CHECK(fd >= 0 && write(fd, block, sizeof block) == (ssize_t)sizeof block, "and the space comes back when it does");
+    if (fd >= 0)
+        close(fd);
+    unlink(fill);
     /* leave one file behind: the shell test reads it from a later session (the volume is durable) */
     char kept[256];
     snprintf(kept, sizeof kept, "%s/kept", mnt);

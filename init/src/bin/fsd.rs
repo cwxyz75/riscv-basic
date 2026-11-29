@@ -116,6 +116,7 @@ fn err_status(e: Error, name_len: usize) -> i32 {
 /// failed or damaged disk as `IO_ERROR`.
 fn fstat(e: FsError, name_len: usize) -> i32 {
     match e {
+        FsError::Fs(Error::Quota) => status::NO_SPACE, // the volume-wide caps (nodes, metadata, bytes): the volume is full
         FsError::Fs(e) => err_status(e, name_len),
         FsError::NoSpace => status::NO_SPACE,
         FsError::Corrupt | FsError::Io => status::IO_ERROR,

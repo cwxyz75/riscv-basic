@@ -952,6 +952,7 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         "sync is valid on either kind of connection"
     );
     assert_eq!(file::status::IO_ERROR, -114);
+    assert_eq!(file::status::NO_SPACE, -117);
     assert_eq!(op::handles(29), None, "29 is not defined");
     assert_eq!(
         [

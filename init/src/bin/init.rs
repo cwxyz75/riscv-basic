@@ -360,7 +360,8 @@ fn fs_error(what: &str, path: &[u8], status: i32) -> String {
         st::IS_DIRECTORY => "is a directory",
         st::NOT_DIRECTORY => "not a directory",
         -3 => "access denied",
-        st::QUOTA => "no space",
+        st::NO_SPACE => "no space",
+        st::QUOTA => "over quota",
         _ => "error",
     };
     alloc::format!("{what}: {}: {why}\n", String::from_utf8_lossy(path))
