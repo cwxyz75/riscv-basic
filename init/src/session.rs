@@ -264,6 +264,8 @@ pub fn start_stack(
             sys::debug_write(
                 alloc::format!("sessiond: clone of the root failed: {e}\n").as_bytes(),
             );
+            root.close();
+            programs_root.close();
             return Err(35);
         }
     };
