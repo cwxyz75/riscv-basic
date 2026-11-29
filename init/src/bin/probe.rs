@@ -22,12 +22,50 @@ fn code<T>(r: Result<T, i32>) -> i32 {
     }
 }
 
+fn accounts(p: &prog::Prog) -> i32 {
+    let Some(cwd) = p.env.namespace(b".") else {
+        return 1;
+    };
+    let mut dir = Fs::new(cwd);
+    let mut held = alloc::vec::Vec::new();
+    let end = loop {
+        match dir.clone_conn(rights::READ | rights::ENUMERATE) {
+            Ok(c) => held.push(c),
+            Err(e) => break e,
+        }
+        if held.len() > 1000 {
+            break 0;
+        }
+    };
+    if let Err(c) = p.out(format!("clones {} refused {}\n", held.len(), end).as_bytes()) {
+        return c;
+    }
+    if let Some(stdin) = p.stdin {
+        let mut b = [0u8; 8];
+        while let Ok(n) = rt::io::read(stdin, &mut b) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    for c in held {
+        c.close();
+    }
+    0
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
     };
+    // `probe accounts` (the suite's launcher test): clone the working directory until the server refuses, say how far it got, then
+    // stay (holding it all) until the input closes. The launcher gave this directory its own account, so the count is that
+    // account's limit, whatever the server's pool is.
+    if p.args().first().map(|a| &a[..]) == Some(&b"accounts"[..]) {
+        return accounts(&p);
+    }
     let Some(cwd) = p.env.namespace(b".") else {
         return match p.out(b"probe: no working directory\n") {
             Ok(()) => 1,

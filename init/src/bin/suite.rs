@@ -10130,6 +10130,159 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     Ok(())
 }
 
+/// A `probe accounts` program started through the launcher on a connection to `dir`'s node (OD186, R-SPEC section 3): the launcher
+/// gives it the connection as the root of an account of its own.
+struct AccountProbe {
+    proc: u64,
+    in_w: u64,
+    out_r: u64,
+}
+
+fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<AccountProbe, Detail> {
+    let (off, len) = image_entry(bi, b"bin/probe")?;
+    let cwd = dir.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let in_r_child = weaker(in_r, Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    sys::handle_close(in_r);
+    sys::handle_close(out_w);
+    let s = Startup {
+        args: vec![b"probe".to_vec(), b"accounts".to_vec()],
+        namespace: vec![(b".".to_vec(), 2)],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        txid,
+        off,
+        len,
+        &bytes,
+        &[in_r_child, out_w_child, cwd.ch],
+    )?;
+    ensure_eq!(status, 0, "the launcher started the program");
+    Ok(AccountProbe {
+        proc: proc.ok_or_else(|| msg_at(line!()))?,
+        in_w,
+        out_r,
+    })
+}
+
+/// What the program says once the server refused it: `(clones made, the status that stopped it)`.
+fn account_probe_says(p: &AccountProbe) -> Result<(usize, i32), Detail> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        let w = sys::object_wait(
+            p.out_r,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 20_000,
+        );
+        ensure_eq!(w.status, 0, "the program answered");
+        let r = sys::socket_read(p.out_r, b.as_mut_ptr(), 1);
+        ensure_eq!(st(r), Some(S::Ok), "read what it said");
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    let text = core::str::from_utf8(&line).map_err(|_| msg_at(line!()))?;
+    let mut w = text.split(' ');
+    ensure_eq!(w.next(), Some("clones"), "the line begins with a count");
+    let n = w
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    ensure_eq!(w.next(), Some("refused"), "and says why it stopped");
+    let e = w
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    Ok((n, e))
+}
+
+fn end_account_probe(p: AccountProbe) -> Outcome {
+    sys::handle_close(p.in_w);
+    wait_ended(p.proc, 10_000)?;
+    ensure_eq!(sys::process_info(p.proc).a1 as i64, 0, "it ended cleanly");
+    sys::handle_close(p.proc);
+    sys::handle_close(p.out_r);
+    Ok(())
+}
+
+/// How many connections the root account has room for right now: clone `dir` until the server refuses, then let them all go.
+/// Connections closed a moment ago come back asynchronously, so the answer is taken when two in a row agree.
+fn root_room(dir: &mut Fs) -> Result<usize, Detail> {
+    let mut last = usize::MAX;
+    for _ in 0..200 {
+        let mut held = Vec::new();
+        let end = loop {
+            match dir.clone_conn(RO_DIR) {
+                Ok(c) => held.push(c),
+                Err(e) => break e,
+            }
+            if held.len() > 1000 {
+                return Err(msg_at(line!()));
+            }
+        };
+        ensure_eq!(end, pst::QUOTA, "the pool refuses with QUOTA");
+        let n = held.len();
+        for c in held {
+            c.close();
+        }
+        if n == last {
+            return Ok(n);
+        }
+        last = n;
+        rt::io::nap(2);
+    }
+    Err(msg_at(line!()))
+}
+
+/// The scenario of "every program gets its own account on each file server" for the server `root` is a connection to: a program
+/// started by the launcher that clones its connection until refused stops at its own account's limit (16 connections: the
+/// account's root and fifteen clones) and not at the server's pool; a second program is not affected, and neither is the root
+/// account; and the room comes back when the program ends.
+fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
+    let (_lp, lch, bi) = start_launcher()?;
+    let base = root_room(root)?;
+    let a = start_account_probe(lch, bi, 1, root)?;
+    ensure_eq!(
+        account_probe_says(&a)?,
+        (15, pst::QUOTA),
+        "the first program stops at its account's limit, not the server's pool"
+    );
+    // a second program, while the first holds everything its account allows
+    let b = start_account_probe(lch, bi, 2, root)?;
+    ensure_eq!(
+        account_probe_says(&b)?,
+        (15, pst::QUOTA),
+        "the second program has a full account of its own"
+    );
+    end_account_probe(b)?;
+    // the server is not full, and the root account has lost exactly the first program's sixteen
+    ensure_eq!(
+        root_room(root)?,
+        base - 16,
+        "the root account is charged for the first program's account, and no more"
+    );
+    end_account_probe(a)?;
+    ensure_eq!(
+        root_room(root)?,
+        base,
+        "the program's account and its connections are back when it ends"
+    );
+    Ok(())
+}
+
+fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    launcher_programs_have_accounts_on(&mut root)
+}
+
 fn memfsd_quotas_and_connection_limit() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
@@ -15970,6 +16123,39 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
         "and the space is free again"
     );
     g.close();
+    root.close();
+    wait_ended(p1, 5000)?;
+    servers.done(p1);
+    sys::handle_close(p1);
+    sys::handle_close(mgr_ch);
+    wait_ended(mgr, 3000)?;
+    sys::handle_close(mgr);
+    job_use_settles(mj, 0, 0, 3000)?;
+    job_use_settles(mj, 1, 0, 3000)?;
+    job_use_settles(mj, 2, 0, 3000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(())
+}
+
+/// The same as for memfsd (`launcher_gives_each_program_its_own_account_on_memfsd`), on a volume server.
+fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    if !pci_disks_present()? {
+        return Ok(()); // OS_DISK=0
+    }
+    let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let mut guard = KillOnDrop(mj);
+    let mut servers = KillProcsOnDrop(Vec::new());
+    let blk = open_disk(mgr_ch, 1, 1)?;
+    {
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, "fsdacct").map_err(|_| msg_at(line!()))?;
+    }
+    let (p1, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p1);
+    launcher_programs_have_accounts_on(&mut root)?;
     root.close();
     wait_ended(p1, 5000)?;
     servers.done(p1);
@@ -25126,6 +25312,10 @@ pub fn app_main() -> i32 {
             memfsd_accounts_confine_a_client,
         ),
         (
+            "launcher_gives_each_program_its_own_account_on_memfsd",
+            launcher_gives_each_program_its_own_account_on_memfsd,
+        ),
+        (
             "memfsd_quotas_and_connection_limit",
             memfsd_quotas_and_connection_limit,
         ),
@@ -25561,6 +25751,10 @@ pub fn app_main() -> i32 {
         (
             "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
             fsd_a_full_volume_is_no_space_and_the_space_comes_back,
+        ),
+        (
+            "launcher_gives_each_program_its_own_account_on_fsd",
+            launcher_gives_each_program_its_own_account_on_fsd,
         ),
         (
             "clock_service_reports_the_rtc",

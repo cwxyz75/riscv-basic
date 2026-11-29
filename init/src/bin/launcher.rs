@@ -1,15 +1,18 @@
 //! The launcher service (S4b, S4-SPEC section 6): builds and starts processes for its client. It
-//! holds no filesystem authority; the caller supplies the program as a VMO extent. One client
+//! holds no filesystem authority of its own (the caller supplies the program as a VMO extent, and it only re-roots the directory
+//! connections it is forwarded, each in an account of its own on its server). One client
 //! channel (role `SERVICE_LAUNCH`); one request at a time.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use proto::file::status;
 use proto::launch::{self, LaunchError};
 use proto::startup::{Role, Startup};
 use rt::abi;
+use rt::fs::Fs;
 use rt::service::{self, Core, Service};
 use rt::spawn::{self, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -35,6 +38,31 @@ const PROGRAM_IPC_BYTES: u64 = 192 * 1024;
 /// bytes = the 28-byte header plus at most a 16 KiB startup message.
 const MAX_REQ_BYTES: usize = launch::HEADER + proto::startup::MAX_BYTES;
 const MAX_REQ_HANDLES: usize = launch::MAX_HANDLES;
+
+/// What each program's account on a file server may use: R-SPEC's default (16 connections, 64 KiB held, 16 requests in
+/// flight). A connection that is itself in a tighter account has this refused as "looser" (`BAD_REQUEST`) and is kept as it is.
+const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
+
+/// Replace each namespace entry's connection with the root of a new account on the same node (`Account`, op 8). A server
+/// that does not serve accounts, or refuses this one, leaves the connection as it was (today's behaviour for that server).
+/// `Err` is a status for the spawn reply: a server that did not answer in time (its late reply would be taken for the
+/// program's own), which ends the spawn; the caller closes every handle in `fwd`.
+fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
+    let timed_out = abi::status::Status::TimedOut.code();
+    for &(_, idx) in &startup.namespace {
+        let slot = &mut fwd[idx as usize];
+        let mut dir = Fs::new(*slot);
+        match dir.account_same_rights(&PROGRAM_ACCOUNT) {
+            Ok(accounted) => {
+                dir.close();
+                *slot = accounted.ch;
+            }
+            Err(e) if e == timed_out => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
 
 fn close_all(hs: &[u64]) {
     for &h in hs {
@@ -95,17 +123,31 @@ impl Launcher {
         };
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
-        if hs.is_empty() || Startup::decode(req.startup, hs.len() - 1).is_err() {
-            close_all(hs);
-            return self.reply(key, txid, status::BAD_REQUEST, None);
-        }
+        let startup = match (!hs.is_empty())
+            .then(|| Startup::decode(req.startup, hs.len() - 1))
+            .and_then(Result::ok)
+        {
+            Some(s) => s,
+            None => {
+                close_all(hs);
+                return self.reply(key, txid, status::BAD_REQUEST, None);
+            }
+        };
         let image_vmo = hs[0];
-        let forwarded = &hs[1..];
+        let mut fwd: Vec<u64> = hs[1..].to_vec();
         let Some(image) = spawn::read_image(image_vmo, req.image_offset, req.image_len) else {
             close_all(hs);
             return self.reply(key, txid, status::BAD_REQUEST, None);
         };
         sys::handle_close(image_vmo);
+        // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
+        // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
+        if let Err(st) = account_namespace(&startup, &mut fwd) {
+            close_all(&fwd);
+            drop(image);
+            return self.reply(key, txid, st, None);
+        }
+        let forwarded = &fwd[..];
         // Every program gets a job of its own under the launcher's (S4.5): it can make no other
         // process, only a few threads, and a bounded amount of memory, whatever it does.
         let result = match self.jobs {
