@@ -10079,8 +10079,35 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     let all = prt::READ | prt::ENUMERATE;
     // an account of 3 connections (itself, and two more)
     let mut a = root
-        .account(3, 8, 64 * 1024, all)
+        .account(3, 8, 64 * 1024)
         .map_err(|e| msg_e(e, line!()))?;
+    // the new root has the rights of the connection the op was sent on (R-SPEC section 3), whatever the request said: an account
+    // made on the writable /tmp can still write there
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut tmp_acct = tmp.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
+    // ... and one made on a read-only clone of it cannot (the new root is no wider than the connection it was sent on)
+    let mut tmp_ro = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut ro_acct = tmp_ro.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(ro_acct.open(b"nope", pfl::CREATE, prt::READ | prt::WRITE)),
+        Some(S::AccessDenied.code()),
+        "an account made on a read-only connection cannot create"
+    );
+    ro_acct.close();
+    tmp_ro.close();
+    let mut note = tmp_acct
+        .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        note.write(0, b"x"),
+        Ok(1),
+        "a file written through an account's root"
+    );
+    note.close();
+    tmp_acct.close();
+    tmp.close();
     let a1 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let a2 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -10096,17 +10123,17 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     );
     // another account, and the root, are not affected
     let mut b = root
-        .account(3, 8, 64 * 1024, all)
+        .account(3, 8, 64 * 1024)
         .map_err(|e| msg_e(e, line!()))?;
     let _b1 = b.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let _r1 = root.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     // a child account may only be tighter than its parent, and uses the parent's room too
     ensure_eq!(
-        code(b.account(5, 8, 64 * 1024, all)),
+        code(b.account(5, 8, 64 * 1024)),
         Some(pst::BAD_REQUEST),
         "a looser child"
     );
-    let mut c = b.account(2, 4, 1024, all).map_err(|e| msg_e(e, line!()))?;
+    let mut c = b.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         code(c.clone_conn(all)),
         Some(pst::QUOTA),
@@ -10213,33 +10240,62 @@ fn end_account_probe(p: AccountProbe) -> Outcome {
     Ok(())
 }
 
-/// How many connections the root account has room for right now: clone `dir` until the server refuses, then let them all go.
-/// Connections closed a moment ago come back asynchronously, so the answer is taken when two in a row agree.
-fn root_room(dir: &mut Fs) -> Result<usize, Detail> {
-    let mut last = usize::MAX;
-    for _ in 0..200 {
-        let mut held = Vec::new();
-        let end = loop {
-            match dir.clone_conn(RO_DIR) {
-                Ok(c) => held.push(c),
-                Err(e) => break e,
-            }
-            if held.len() > 1000 {
-                return Err(msg_at(line!()));
-            }
-        };
-        ensure_eq!(end, pst::QUOTA, "the pool refuses with QUOTA");
-        let n = held.len();
-        for c in held {
-            c.close();
+/// One reading of the root account's room: clone `dir` until the server refuses, then let them all go.
+fn root_room_once(dir: &mut Fs) -> Result<usize, Detail> {
+    let mut held = Vec::new();
+    let end = loop {
+        match dir.clone_conn(RO_DIR) {
+            Ok(c) => held.push(c),
+            Err(e) => break e,
         }
-        if n == last {
-            return Ok(n);
+        if held.len() > 1000 {
+            return Err(msg_at(line!()));
         }
-        last = n;
-        rt::io::nap(2);
+    };
+    ensure_eq!(end, pst::QUOTA, "the pool refuses with QUOTA");
+    let n = held.len();
+    for c in held {
+        c.close();
     }
-    Err(msg_at(line!()))
+    Ok(n)
+}
+
+/// The room the root account has once everything closed a moment ago has come back (the server takes closes in its own time,
+/// so a reading is only a lower bound on the room). With `want`, readings are taken until one is exactly that, within 20 s of
+/// guest time, and the last reading is what a failure reports: no luck about a nap. Without it (the baseline, when nothing of
+/// ours is open), the room only grows as closes arrive and is at its end once ten readings in a row, spread over a second or
+/// so, do not grow it.
+fn root_room(dir: &mut Fs, want: Option<usize>) -> Result<usize, Detail> {
+    let deadline = sys::clock_get() + 20_000;
+    let (mut best, mut steady) = (0usize, 0);
+    loop {
+        let n = root_room_once(dir)?;
+        match want {
+            Some(w) if n == w => return Ok(n),
+            Some(_) => best = n,
+            None => {
+                if n > best {
+                    best = n;
+                    steady = 0;
+                } else {
+                    steady += 1;
+                    if steady >= 10 {
+                        return Ok(best);
+                    }
+                }
+            }
+        }
+        if sys::clock_get() >= deadline {
+            return match want {
+                Some(w) => {
+                    ensure_eq!(best, w, "the root account's room settled");
+                    Ok(best)
+                }
+                None => Err(msg_at(line!())),
+            };
+        }
+        rt::io::nap(want.map_or(10, |_| 5));
+    }
 }
 
 /// The scenario of "every program gets its own account on each file server" for the server `root` is a connection to: a program
@@ -10248,7 +10304,7 @@ fn root_room(dir: &mut Fs) -> Result<usize, Detail> {
 /// account; and the room comes back when the program ends.
 fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
     let (_lp, lch, bi) = start_launcher()?;
-    let base = root_room(root)?;
+    let base = root_room(root, None)?;
     let a = start_account_probe(lch, bi, 1, root)?;
     ensure_eq!(
         account_probe_says(&a)?,
@@ -10265,13 +10321,13 @@ fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
     end_account_probe(b)?;
     // the server is not full, and the root account has lost exactly the first program's sixteen
     ensure_eq!(
-        root_room(root)?,
+        root_room(root, Some(base - 16))?,
         base - 16,
         "the root account is charged for the first program's account, and no more"
     );
     end_account_probe(a)?;
     ensure_eq!(
-        root_room(root)?,
+        root_room(root, Some(base))?,
         base,
         "the program's account and its connections are back when it ends"
     );
@@ -10281,6 +10337,58 @@ fn launcher_programs_have_accounts_on(root: &mut Fs) -> Outcome {
 fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     launcher_programs_have_accounts_on(&mut root)
+}
+
+/// The account of a program nests under the account of the connection it was made from (what the session's account for the shell
+/// relies on): the programs started from a 24-connection account hold, all together, no more than it has, though each one's own
+/// account would allow 16.
+fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut outer = root
+        .account(24, 16, 64 * 1024)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (_lp, lch, bi) = start_launcher()?;
+    let a = start_account_probe(lch, bi, 1, &mut outer)?;
+    ensure_eq!(
+        account_probe_says(&a)?,
+        (15, pst::QUOTA),
+        "the first program has its account's sixteen"
+    );
+    // the outer account holds its own root and the first program's sixteen: 7 of its 24 are left, minus one the clone for the
+    // second program takes until the launcher has moved it
+    let b = start_account_probe(lch, bi, 2, &mut outer)?;
+    let (n, end) = account_probe_says(&b)?;
+    ensure_eq!(end, pst::QUOTA, "the second program is refused");
+    ensure!(
+        (1..=6).contains(&n),
+        "the second program got {n} clones: the outer account's room, not its own sixteen"
+    );
+    end_account_probe(b)?;
+    end_account_probe(a)?;
+    // and with both gone, the outer account has all its room again
+    let deadline = sys::clock_get() + 20_000;
+    loop {
+        let mut held = Vec::new();
+        while let Ok(c) = outer.clone_conn(RO_DIR) {
+            held.push(c);
+            if held.len() > 100 {
+                break;
+            }
+        }
+        let room = held.len();
+        for c in held {
+            c.close();
+        }
+        if room == 23 || sys::clock_get() >= deadline {
+            ensure_eq!(
+                room,
+                23,
+                "the outer account's room is back (24 less its root)"
+            );
+            return Ok(());
+        }
+        rt::io::nap(5);
+    }
 }
 
 fn memfsd_quotas_and_connection_limit() -> Outcome {
@@ -25310,6 +25418,10 @@ pub fn app_main() -> i32 {
         (
             "memfsd_accounts_confine_a_client",
             memfsd_accounts_confine_a_client,
+        ),
+        (
+            "launcher_program_accounts_nest_under_the_account_they_were_made_from",
+            launcher_program_accounts_nest_under_the_account_they_were_made_from,
         ),
         (
             "launcher_gives_each_program_its_own_account_on_memfsd",

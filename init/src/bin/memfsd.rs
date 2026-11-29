@@ -264,6 +264,7 @@ impl Server {
                     path,
                     req.flags,
                     req.rights,
+                    false,
                     endpoint.unwrap(),
                 );
                 match st {
@@ -276,10 +277,13 @@ impl Server {
             }
             op::ACCOUNT => {
                 // A clone that is the root of a new account (R-SPEC.md section 3): `a` is the connection
-                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers.
-                if req.rights & !conn_rights != 0 {
+                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers. The rights are
+                // unchanged (R-SPEC section 3): the new root has the rights of this connection, whatever the request's rights
+                // field says (a client that wants fewer clones the new root). A request that names rights is refused, not
+                // silently widened: the field must be 0.
+                if req.rights != 0 {
                     close_ep(endpoint);
-                    self.send(key, txid, denied, 0, &[], None);
+                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 }
                 let Ok(held_bytes) = u32::try_from(req.b) else {
@@ -317,7 +321,8 @@ impl Server {
                     conn_rights,
                     &[],
                     0,
-                    req.rights,
+                    conn_rights,
+                    true,
                     endpoint.unwrap(),
                 ) {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
@@ -612,6 +617,7 @@ impl Server {
         path: &[u8],
         fl: u16,
         want: u32,
+        same_rights: bool,
         endpoint: u64,
     ) -> Result<u8, i32> {
         let denied = Status::AccessDenied.code();
@@ -676,10 +682,10 @@ impl Server {
         // Asking to write something read-only is refused (rights only shrink, and a read-only
         // node never grants WRITE or CREATE).
         let readonly = self.fs.is_readonly(target).unwrap_or(true);
-        if readonly && want & (pr::WRITE | pr::CREATE) != 0 {
+        if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
             return undo(self, denied);
         }
-        if !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
+        if !same_rights && !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
             return undo(self, status::BAD_REQUEST);
         }
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {

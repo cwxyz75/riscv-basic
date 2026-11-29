@@ -70,7 +70,12 @@ class Session(base.Session):
     def step(self, send, want, what):
         if self.wait_for_prompt:
             self.prompt()
-        return super().step(send, want, what)
+        t0 = time.time()
+        r = super().step(send, want, what)
+        # (the shell test has a 7-minute budget in CI: a step that takes long says so, to find where the time goes)
+        if time.time() - t0 >= 3:
+            print(f"slow step ({time.time() - t0:.1f} s): {what}", flush=True)
+        return r
 
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
@@ -90,9 +95,10 @@ def make_volume():
     if subprocess.run(["cargo", "build", "-q", "-p", "doofs-tools"], cwd=here).returncode != 0:
         print("s4e shell test FAILED: could not build the host tools")
         sys.exit(1)
+    # (1 MiB: the C mount test fills the volume to see ENOSPC, and the fill is most of its time; the rest of the test keeps a few KiB there)
     img = tempfile.NamedTemporaryFile(prefix="s4e-vol-", suffix=".img", delete=False).name
     r = subprocess.run([os.path.join(here, "target", "debug", "mkfs-doofs"), "--uuid", UUID, "--label", "shelltest",
-                        "--size-mib", "4", img], capture_output=True, text=True)
+                        "--size-mib", "1", img], capture_output=True, text=True)
     if r.returncode != 0:
         print(f"s4e shell test FAILED: mkfs-doofs: {r.stderr}")
         sys.exit(1)
