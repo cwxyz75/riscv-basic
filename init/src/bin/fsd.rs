@@ -112,12 +112,13 @@ fn err_status(e: Error, name_len: usize) -> i32 {
     }
 }
 
-/// The status for a failure of any kind: the filesystem's own errors as `memfsd` reports them, a full volume as `QUOTA`, a
+/// The status for a failure of any kind: the filesystem's own errors as `memfsd` reports them, a full volume as `NO_SPACE`, a
 /// failed or damaged disk as `IO_ERROR`.
 fn fstat(e: FsError, name_len: usize) -> i32 {
     match e {
+        FsError::Fs(Error::Quota) => status::NO_SPACE, // the volume-wide caps (nodes, metadata, bytes): the volume is full
         FsError::Fs(e) => err_status(e, name_len),
-        FsError::NoSpace => status::QUOTA,
+        FsError::NoSpace => status::NO_SPACE,
         FsError::Corrupt | FsError::Io => status::IO_ERROR,
     }
 }

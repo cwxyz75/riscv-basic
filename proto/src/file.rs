@@ -153,6 +153,9 @@ pub mod status {
     pub const SYMLINK: i32 = -115;
     /// A name that is not valid UTF-8 or has a control character (FS-SPEC F6): the library says `EILSEQ`.
     pub const BAD_NAME: i32 = -116;
+    /// The volume or store under the server has no room left (a full disk): the library says `ENOSPC`. `QUOTA` stays for an
+    /// account's or a job's limit (`EDQUOT`).
+    pub const NO_SPACE: i32 = -117;
 }
 
 /// A request, borrowing its payload.
