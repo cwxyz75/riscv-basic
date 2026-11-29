@@ -10083,11 +10083,20 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     // the new root has the rights of the connection the op was sent on (R-SPEC section 3), whatever the request said: an account
     // made on the writable /tmp can still write there
-    let mut tmp_acct = root
+    let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?
-        .account(2, 4, 1024)
         .map_err(|e| msg_e(e, line!()))?;
+    let mut tmp_acct = tmp.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
+    // ... and one made on a read-only clone of it cannot (the new root is no wider than the connection it was sent on)
+    let mut tmp_ro = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut ro_acct = tmp_ro.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(ro_acct.open(b"nope", pfl::CREATE, prt::READ | prt::WRITE)),
+        Some(S::AccessDenied.code()),
+        "an account made on a read-only connection cannot create"
+    );
+    ro_acct.close();
+    tmp_ro.close();
     let mut note = tmp_acct
         .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -10098,6 +10107,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     );
     note.close();
     tmp_acct.close();
+    tmp.close();
     let a1 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let a2 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(

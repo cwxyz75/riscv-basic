@@ -214,7 +214,7 @@ pub fn start_stack(
     // The shell's account on memfsd (OD191, R-SPEC section 3): everything the shell holds there is in one account, sized for what it
     // does (a handful of connections for itself, a few clones for each program it starts, a spawn grant per live program), and the
     // account of each program the launcher starts is made under it, so what all the programs hold together cannot pass it. It is
-    // 160 of memfsd's 200 connections; the rest is for the server's other clients. Only the connection used to make it (and the
+    // 160 of memfsd's 200 connections (this memfsd serves the shell and nobody else, the rest is slack). Only the connection used to make it (and the
     // account) is in the root account, and it is closed below.
     let mut boot_root = rt::fs::Fs::new(fs_mine);
     let mut root = match boot_root.account(
@@ -230,6 +230,7 @@ pub fn start_stack(
             sys::debug_write(
                 alloc::format!("sessiond: the shell's account on memfsd failed: {e}\n").as_bytes(),
             );
+            boot_root.close();
             return Err(35);
         }
     };
