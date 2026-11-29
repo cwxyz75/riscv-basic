@@ -54,7 +54,11 @@ fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
     for &(_, idx) in &startup.namespace {
         let slot = &mut fwd[idx as usize];
         let mut dir = Fs::new(*slot);
-        match dir.account_same_rights(&PROGRAM_ACCOUNT) {
+        match dir.account(
+            PROGRAM_ACCOUNT.conns,
+            PROGRAM_ACCOUNT.inflight,
+            PROGRAM_ACCOUNT.held_bytes,
+        ) {
             Ok(accounted) => {
                 dir.close();
                 *slot = accounted.ch;

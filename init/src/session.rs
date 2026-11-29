@@ -80,6 +80,15 @@ pub struct Stack {
     pub term: Option<u64>,
 }
 
+/// What the shell's account on memfsd may use (OD191): see where it is made. 160 of the server's 200 connections, 16 requests in
+/// flight, 1 MiB of held replies (of 2 MiB).
+const SHELL_ACCOUNT: svc::Limits = svc::Limits {
+    conns: 160,
+    held_bytes: 1024 * 1024,
+    inflight: 16,
+    stream_bytes: 0,
+};
+
 pub fn kill_close(h: u64) {
     rt::sys::process_kill(h, -1);
     rt::sys::handle_close(h);
@@ -202,7 +211,28 @@ pub fn start_stack(
         // the profile's home is `/home` in this session
         alloc::vec![[&b"HOME_SRC="[..], who.profile.home.as_bytes()].concat()],
     )?;
-    let mut root = rt::fs::Fs::new(fs_mine);
+    // The shell's account on memfsd (OD191, R-SPEC section 3): everything the shell holds there is in one account, sized for what it
+    // does (a handful of connections for itself, a few clones for each program it starts, a spawn grant per live program), and the
+    // account of each program the launcher starts is made under it, so what all the programs hold together cannot pass it. It is
+    // 160 of memfsd's 200 connections; the rest is for the server's other clients. Only the connection used to make it (and the
+    // account) is in the root account, and it is closed below.
+    let mut boot_root = rt::fs::Fs::new(fs_mine);
+    let mut root = match boot_root.account(
+        SHELL_ACCOUNT.conns,
+        SHELL_ACCOUNT.inflight,
+        SHELL_ACCOUNT.held_bytes,
+    ) {
+        Ok(r) => {
+            boot_root.close();
+            r
+        }
+        Err(e) => {
+            sys::debug_write(
+                alloc::format!("sessiond: the shell's account on memfsd failed: {e}\n").as_bytes(),
+            );
+            return Err(35);
+        }
+    };
     let sh_fs = match root.clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE) {
         Ok(f) => f,
         Err(e) => {
