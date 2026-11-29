@@ -46,9 +46,11 @@ const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
 /// Replace each namespace entry's connection with the root of a new account on the same node (`Account`, op 8). A server
 /// that does not serve accounts, or refuses this one, leaves the connection as it was (today's behaviour for that server).
 /// `Err` is a status for the spawn reply: a server that did not answer in time (its late reply would be taken for the
-/// program's own), which ends the spawn; the caller closes every handle in `fwd`.
+/// program's own) or has no room for the account (`QUOTA`, no memory), which ends the spawn (a hung server makes spawns fail
+/// after its reply timeout); the caller closes every handle in `fwd`.
 fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
     let timed_out = abi::status::Status::TimedOut.code();
+    let no_memory = abi::status::Status::NoMemory.code();
     for &(_, idx) in &startup.namespace {
         let slot = &mut fwd[idx as usize];
         let mut dir = Fs::new(*slot);
@@ -57,7 +59,8 @@ fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
                 dir.close();
                 *slot = accounted.ch;
             }
-            Err(e) if e == timed_out => return Err(e),
+            // a server that is out of room (or memory) must not leave the program in the root account: no spawn
+            Err(e) if e == timed_out || e == status::QUOTA || e == no_memory => return Err(e),
             Err(_) => {}
         }
     }

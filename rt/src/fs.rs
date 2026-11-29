@@ -295,10 +295,17 @@ impl Fs {
             &[],
             Some(theirs),
         ) {
-            Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
-                sys::handle_close(mine);
-                Err(r.status)
+                // (a reply carries no handle; one that does is a misbehaving server's, and ours to close)
+                if let Some(h) = r.handle {
+                    sys::handle_close(h);
+                }
+                if r.status == 0 {
+                    Ok(Fs::new(mine))
+                } else {
+                    sys::handle_close(mine);
+                    Err(r.status)
+                }
             }
             Err(e) => {
                 sys::handle_close(mine);
