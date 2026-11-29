@@ -3554,7 +3554,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
 
 /// T207: a decommit inside the window a child inherits makes holes, and a hole's leaf is charged to the child's job: a job that cannot pay stops the
 /// call with QUOTA, nothing changed.
-fn a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory() -> Outcome {
+fn a_decommit_the_job_cannot_pay_the_holes_for_is_quota() -> Outcome {
     let root = root_job()?;
     let parent = ok(sys::vmo_create(64), "a parent of 64 pages")?.a1 as u64;
     ok(
@@ -15921,6 +15921,71 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     Ok(())
 }
 
+/// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT).
+fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    if !pci_disks_present()? {
+        return Ok(()); // OS_DISK=0
+    }
+    let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let mut guard = KillOnDrop(mj);
+    let mut servers = KillProcsOnDrop(Vec::new());
+    let blk = open_disk(mgr_ch, 1, 1)?;
+    {
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, "fsdfull").map_err(|_| msg_at(line!()))?;
+    }
+    let (p1, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p1);
+    let mut f = root
+        .open(b"fill", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = fsd_pattern(32 * 1024);
+    let mut off = 0u64;
+    let mut end = None;
+    // (the disk is 1 MiB: well before 8 MiB the volume says it is full)
+    while off < 8 << 20 {
+        match f.write(off, &chunk) {
+            Ok(n) => off += n as u64,
+            Err(e) => {
+                end = Some(e);
+                break;
+            }
+        }
+    }
+    ensure_eq!(
+        end,
+        Some(pst::NO_SPACE),
+        "a full volume is NO_SPACE, not QUOTA"
+    );
+    ensure!(off > 0, "some of it was written");
+    f.close();
+    ensure_eq!(root.unlink(b"fill"), Ok(()), "the file goes");
+    let mut g = root
+        .open(b"again", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.write(0, &chunk),
+        Ok(chunk.len()),
+        "and the space is free again"
+    );
+    g.close();
+    root.close();
+    wait_ended(p1, 5000)?;
+    servers.done(p1);
+    sys::handle_close(p1);
+    sys::handle_close(mgr_ch);
+    wait_ended(mgr, 3000)?;
+    sys::handle_close(mgr);
+    job_use_settles(mj, 0, 0, 3000)?;
+    job_use_settles(mj, 1, 0, 3000)?;
+    job_use_settles(mj, 2, 0, 3000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(())
+}
+
 // --- The wall clock (FS-SPEC step C1) ---------------------------------------------------------
 
 /// The harness starts QEMU with `-rtc base=2030-06-15T12:00:00,clock=vm`: the real-time clock starts there and follows the
@@ -25165,8 +25230,8 @@ pub fn app_main() -> i32 {
             a_decommit_under_way_refuses_the_calls_that_would_race_it,
         ),
         (
-            "a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory",
-            a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory,
+            "a_decommit_the_job_cannot_pay_the_holes_for_is_quota",
+            a_decommit_the_job_cannot_pay_the_holes_for_is_quota,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -25492,6 +25557,10 @@ pub fn app_main() -> i32 {
         (
             "fsd_keeps_files_across_a_restart",
             fsd_keeps_files_across_a_restart,
+        ),
+        (
+            "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
+            fsd_a_full_volume_is_no_space_and_the_space_comes_back,
         ),
         (
             "clock_service_reports_the_rtc",

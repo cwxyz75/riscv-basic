@@ -419,7 +419,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
 }
 
 #[test]
-fn a_full_handle_table_refuses_with_no_memory_and_charges_nothing() {
+fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     // (AB1: a process's table has no fixed size any more, so the guest cannot fill it: the host table has a limit of 64)
     let mut w = world();
     let mut held = Vec::new();

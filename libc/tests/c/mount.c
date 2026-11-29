@@ -123,6 +123,22 @@ int mount_test(const char *mnt) {
     CHECK(mkdir(np, 0755) != 0 && errno == EILSEQ, "a control character in a name is refused (mkdir)");
     f = fopen("/tmp/caf\xc3\xa9", "w");
     CHECK(f != NULL && fclose(f) == 0 && unlink("/tmp/caf\xc3\xa9") == 0, "a UTF-8 name works in /tmp");
+    /* a full volume is ENOSPC (not EDQUOT, which is an account's quota) */
+    char fill[256];
+    snprintf(fill, sizeof fill, "%s/fill", mnt);
+    int fd = open(fill, O_WRONLY | O_CREAT, 0644);
+    static char block[65536];
+    long total = 0;
+    ssize_t w = 0;
+    errno = 0;
+    if (fd >= 0) {
+        while (total < (64L << 20) && (w = write(fd, block, sizeof block)) > 0)
+            total += w;
+    }
+    CHECK(fd >= 0 && w < 0 && errno == ENOSPC && total > 0, "writing past the end of the volume is ENOSPC");
+    if (fd >= 0)
+        close(fd);
+    CHECK(unlink(fill) == 0, "and the space comes back when the file goes");
     /* leave one file behind: the shell test reads it from a later session (the volume is durable) */
     char kept[256];
     snprintf(kept, sizeof kept, "%s/kept", mnt);

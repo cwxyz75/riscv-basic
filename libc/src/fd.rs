@@ -169,7 +169,8 @@ fn errno_of(status: i32) -> c_int {
         ps::IS_DIRECTORY => 21,   // EISDIR
         ps::NOT_DIRECTORY => 20,  // ENOTDIR
         ps::NAME_TOO_LONG => 36,  // ENAMETOOLONG
-        ps::QUOTA => 122,         // EDQUOT: a file-system quota (OD188)
+        ps::QUOTA => 122,         // EDQUOT: an account's or a job's quota (OD188)
+        ps::NO_SPACE => 28,       // ENOSPC: the volume is full
         ps::BAD_REQUEST => 22,    // EINVAL
         ps::BAD_NAME => 84, // EILSEQ: a name that is not UTF-8 or has a control character (FS-SPEC F6)
         ps::SYMLINK | LOOP => 40, // ELOOP

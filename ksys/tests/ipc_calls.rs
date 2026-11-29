@@ -789,7 +789,7 @@ fn ports_bind_rearm_unbind_rows() {
 }
 
 #[test]
-fn job_quota_refuses_creation_with_no_memory() {
+fn job_quota_refuses_creation_with_quota() {
     let mut w = world();
     let job = w
         .jobs
