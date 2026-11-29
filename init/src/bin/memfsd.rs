@@ -277,13 +277,13 @@ impl Server {
             }
             op::ACCOUNT => {
                 // A clone that is the root of a new account (R-SPEC.md section 3): `a` is the connection
-                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers. The rights are
-                // unchanged (R-SPEC section 3): the new root has the rights of this connection, whatever the request's rights
-                // field says (a client that wants fewer clones the new root). A request that names rights is refused, not
-                // silently widened: the field must be 0.
-                if req.rights != 0 {
+                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers. The rights field names the new
+                // root's rights, which may not exceed this connection's (refused as a `Clone` is; OD194). They are the connection's
+                // nominal rights (the open skips the node's own restrictions, which the data layer enforces whatever a connection
+                // says: a root with every right on a read-only node writes nothing there).
+                if req.rights & !conn_rights != 0 {
                     close_ep(endpoint);
-                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    self.send(key, txid, denied, 0, &[], None);
                     return;
                 }
                 let Ok(held_bytes) = u32::try_from(req.b) else {
@@ -321,7 +321,7 @@ impl Server {
                     conn_rights,
                     &[],
                     0,
-                    conn_rights,
+                    req.rights,
                     true,
                     endpoint.unwrap(),
                 ) {

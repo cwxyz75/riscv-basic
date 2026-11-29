@@ -10079,24 +10079,17 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     let all = prt::READ | prt::ENUMERATE;
     // an account of 3 connections (itself, and two more)
     let mut a = root
-        .account(3, 8, 64 * 1024)
+        .account(3, 8, 64 * 1024, all)
         .map_err(|e| msg_e(e, line!()))?;
-    // the new root has the rights of the connection the op was sent on (R-SPEC section 3), whatever the request said: an account
-    // made on the writable /tmp can still write there
+    // The rights field names the new root's rights (OD194): the same as the connection's, narrower, never wider (refused as a Clone
+    // is). An account on the writable /tmp with every right can write there; one asked for read rights only cannot, though the
+    // connection it was made on can; and asking for more than the connection has is refused.
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let mut tmp_acct = tmp.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
-    // ... and one made on a read-only clone of it cannot (the new root is no wider than the connection it was sent on)
-    let mut tmp_ro = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let mut ro_acct = tmp_ro.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        code(ro_acct.open(b"nope", pfl::CREATE, prt::READ | prt::WRITE)),
-        Some(S::AccessDenied.code()),
-        "an account made on a read-only connection cannot create"
-    );
-    ro_acct.close();
-    tmp_ro.close();
+    let mut tmp_acct = tmp
+        .account(2, 4, 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
     let mut note = tmp_acct
         .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -10107,6 +10100,27 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     );
     note.close();
     tmp_acct.close();
+    let mut ro_acct = tmp
+        .account(2, 4, 1024, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(ro_acct.open(b"nope", pfl::CREATE, prt::READ | prt::WRITE)),
+        Some(S::AccessDenied.code()),
+        "an account asked for read rights cannot create"
+    );
+    ensure_eq!(
+        ro_acct.open(b"note", 0, prt::READ).map(Fs::close),
+        Ok(()),
+        "but reads what the connection it was made on wrote"
+    );
+    ro_acct.close();
+    let mut tmp_ro = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(tmp_ro.account(2, 4, 1024, RW_DIR)),
+        Some(S::AccessDenied.code()),
+        "an account cannot ask for more rights than its connection has"
+    );
+    tmp_ro.close();
     tmp.close();
     let a1 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let a2 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
@@ -10123,17 +10137,17 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     );
     // another account, and the root, are not affected
     let mut b = root
-        .account(3, 8, 64 * 1024)
+        .account(3, 8, 64 * 1024, all)
         .map_err(|e| msg_e(e, line!()))?;
     let _b1 = b.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let _r1 = root.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     // a child account may only be tighter than its parent, and uses the parent's room too
     ensure_eq!(
-        code(b.account(5, 8, 64 * 1024)),
+        code(b.account(5, 8, 64 * 1024, all)),
         Some(pst::BAD_REQUEST),
         "a looser child"
     );
-    let mut c = b.account(2, 4, 1024).map_err(|e| msg_e(e, line!()))?;
+    let mut c = b.account(2, 4, 1024, all).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         code(c.clone_conn(all)),
         Some(pst::QUOTA),
@@ -10345,7 +10359,7 @@ fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
 fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut outer = root
-        .account(24, 16, 64 * 1024)
+        .account(24, 16, 64 * 1024, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
     let a = start_account_probe(lch, bi, 1, &mut outer)?;

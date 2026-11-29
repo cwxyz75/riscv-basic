@@ -80,6 +80,9 @@ struct Os {
     root: Fs,
     cwd: Fs,
     cwd_path: Vec<u8>,
+    /// A connection to memfsd's root with every right, in the account all programs' accounts are under (`Role::FsRoot`): the
+    /// source of each program's account on that server. `None` in a session without one (programs then get plain clones).
+    full_root: Option<Fs>,
     launch: u64,
     ctl: u64,
     init_ch: u64,
@@ -173,6 +176,66 @@ fn drop_stdio(stdio: Stdio) {
 const SPAWN_DEPTH: u8 = 4;
 const SPAWN_LIVE: usize = 32;
 
+/// The program limits the shell sets (T293, OD191, R-SPEC section 4): R-SPEC's default of 16 connections and 64 KiB held for a
+/// server's account of a program, and a larger account for the few programs that are known to open many files at once. A program
+/// the shell starts for a program gets at most what its starter's account has (the starter's account is the outer cap).
+fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
+    let mut l = svc::DEFAULT_LIMITS;
+    match prog {
+        b"busybox" | b"ctest" => l.conns = 64,
+        b"sqlite3" | b"lua" => l.conns = 32,
+        _ => {}
+    }
+    if let Some(c) = cap {
+        l.conns = l.conns.min(c.conns);
+        l.held_bytes = l.held_bytes.min(c.held_bytes);
+        l.inflight = l.inflight.min(c.inflight);
+    }
+    l
+}
+
+/// The rights of a program's account root (the shell's source for its connections): what any of them may have, a directory read and
+/// written (the program's `/tmp`), never `PUBLISH`.
+const PROGRAM_RIGHTS: u32 = rights::ALL & !rights::PUBLISH;
+
+/// What a program holds in the file servers' accounts (T293, OD191): one account per server, minted by the shell from a root
+/// connection it holds, with every connection of the program's namespace on that server derived from it (clone, open). The shell
+/// keeps the account's root while the program runs: its children's accounts are made under it, so they are charged to it.
+struct Accts {
+    limits: svc::Limits,
+    /// Accounts are being made (the shell's own opens, which are not a program's, make none).
+    on: bool,
+    /// On the memory filesystem: its root, in an account of its own.
+    mem: Option<Fs>,
+    /// On each volume (by its registry name `vol-<name>`): the volume's root, in an account of its own.
+    vols: Vec<(Vec<u8>, Fs)>,
+}
+
+impl Default for Accts {
+    fn default() -> Accts {
+        Accts {
+            limits: svc::DEFAULT_LIMITS,
+            on: false,
+            mem: None,
+            vols: Vec::new(),
+        }
+    }
+}
+
+impl Accts {
+    fn none() -> Accts {
+        Accts::default()
+    }
+    fn close(self) {
+        if let Some(m) = self.mem {
+            m.close();
+        }
+        for (_, v) in self.vols {
+            v.close();
+        }
+    }
+}
+
 /// The shell's end of the spawn channel of one running program (OD118): what the program holds (so a child never holds more),
 /// where it was started from, and how deep in the chain it is.
 struct Broker {
@@ -182,8 +245,9 @@ struct Broker {
     root: u32,
     ch: u64,
     depth: u8,
-    cwd: Fs,
     cwd_path: Vec<u8>,
+    /// What the program holds in the file servers' accounts; its children's accounts are made under these.
+    accts: Accts,
     /// Each mount in the program's namespace, whether it is writable and what it is made from.
     mounts: Vec<Held>,
     /// The shell's end of the channel the program receives signals on (S11, OD119).
@@ -195,6 +259,13 @@ struct Broker {
     tmp: Option<Vec<u8>>,
     /// The program has said it handles SIGINT (a handler or ignoring it): Ctrl-C is passed on to it as a signal.
     handles_int: bool,
+}
+
+impl Broker {
+    fn close(self) {
+        close_all(&[self.ch, self.sig]);
+        self.accts.close();
+    }
 }
 
 /// A program a program started (the shell holds its process handle too: it reaps it and ends it with its chain's root).
@@ -741,9 +812,7 @@ impl Os {
     /// A program is gone: its spawn channel closes.
     fn drop_broker(&mut self, pid: u32) {
         if let Some(i) = self.brokers.iter().position(|b| b.pid == pid) {
-            let b = self.brokers.remove(i);
-            close_all(&[b.ch, b.sig]);
-            b.cwd.close();
+            self.brokers.remove(i).close();
         }
     }
 
@@ -821,9 +890,7 @@ impl Os {
             if keep {
                 i += 1;
             } else {
-                let b = self.brokers.remove(i);
-                close_all(&[b.ch, b.sig]);
-                b.cwd.close();
+                self.brokers.remove(i).close();
             }
         }
     }
@@ -1301,6 +1368,141 @@ impl Os {
         stdio: Stdio,
         mut parent: Option<&mut Broker>,
     ) -> Result<u64, HostError> {
+        // The program's account on the memory filesystem: made from the shell's full root, or (a program started by a program)
+        // from its starter's own account, so that it is charged to it and the starter's limit holds for all that it starts.
+        let mut accts = Accts {
+            limits: program_limits(prog, parent.as_deref().map(|p| p.accts.limits)),
+            on: true,
+            ..Accts::default()
+        };
+        let l = accts.limits;
+        let minted = match parent.as_deref_mut() {
+            Some(p) => p.accts.mem.as_mut(),
+            None => self.full_root.as_mut(),
+        }
+        .map(|src| src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS));
+        match minted {
+            Some(Ok(a)) => accts.mem = Some(a),
+            Some(Err(e)) if e == proto::file::status::QUOTA => {
+                drop_stdio(stdio);
+                return Err(HostError::Other(String::from("quota")));
+            }
+            _ => {}
+        }
+        let r = self.start_inner(pid, prog, argv, env, stdio, parent, &mut accts);
+        match (&r, self.pending_broker.as_mut()) {
+            // the broker keeps the program's accounts for its children
+            (Ok(_), Some(b)) => b.accts = accts,
+            _ => accts.close(),
+        }
+        r
+    }
+
+    /// A connection to `rel` (a path from the root; empty for the root itself) on the memory filesystem, in the program's account.
+    fn mem_conn(&mut self, accts: &mut Accts, rel: &[u8], want: u32) -> Result<Fs, i32> {
+        let src = match accts.mem.as_mut() {
+            Some(a) => a,
+            None => &mut self.root,
+        };
+        if rel.is_empty() {
+            src.clone_conn(want)
+        } else {
+            src.open(rel, flags::DIRECTORY, want)
+        }
+    }
+
+    /// The directory `name` of the shell's `/tmp` area, as a writable connection in the program's account.
+    fn tmp_conn(&mut self, accts: &mut Accts, name: &[u8]) -> Result<Fs, i32> {
+        let want = rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE;
+        match accts.mem.as_mut() {
+            Some(a) => a.open(&[&b"tmp/"[..], name].concat(), flags::DIRECTORY, want),
+            None => match self.tmp.as_mut() {
+                Some(t) => t.open(name, flags::DIRECTORY, want),
+                None => Err(proto::file::status::NOT_FOUND),
+            },
+        }
+    }
+
+    /// A connection to `sub` (empty: the root) of the volume `name` (`vol-<volume>`), in the program's account on that volume.
+    /// The account is made once per program: from the volume's root as the registry opens it for a program the shell starts, from
+    /// the starter's account on it for a program a program starts. A volume that makes no account (an old server) gives a plain
+    /// connection, which the launcher puts in an account of its own.
+    fn vol_conn(
+        &mut self,
+        accts: &mut Accts,
+        mut parent: Option<&mut Broker>,
+        name: &[u8],
+        sub: &[u8],
+        want: u32,
+        wait: u64,
+    ) -> Result<Fs, i32> {
+        let l = accts.limits;
+        if accts.on && !accts.vols.iter().any(|(n, _)| n == name) {
+            let minted = match parent.as_mut() {
+                Some(b) => b
+                    .accts
+                    .vols
+                    .iter_mut()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, p)| p.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS)),
+                None => self.registry.as_mut().map(|r| {
+                    let mut c = r.open_retry(
+                        name,
+                        flags::DIRECTORY,
+                        rights::ALL & !rights::PUBLISH,
+                        sys::clock_get() + wait,
+                    )?;
+                    let a = c.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS);
+                    c.close();
+                    a
+                }),
+            };
+            match minted {
+                Some(Ok(p)) => accts.vols.push((name.to_vec(), p)),
+                Some(Err(e)) if e == proto::file::status::QUOTA => return Err(e),
+                _ => {}
+            }
+        }
+        if let Some((_, p)) = accts.vols.iter_mut().find(|(n, _)| n == name) {
+            let go = |p: &mut Fs, w: u32| {
+                if sub.is_empty() {
+                    p.clone_conn(w)
+                } else {
+                    p.open(sub, flags::DIRECTORY, w)
+                }
+            };
+            // (the volume may allow less than the grant asks, and the open used to give what it allowed)
+            return match go(p, want) {
+                Err(e) if e == Status::AccessDenied.code() => {
+                    go(p, want & (rights::READ | rights::ENUMERATE))
+                }
+                other => other,
+            };
+        }
+        let reg = self
+            .registry
+            .as_mut()
+            .ok_or(proto::file::status::NOT_FOUND)?;
+        let mut v = reg.open_retry(name, flags::DIRECTORY, want, sys::clock_get() + wait)?;
+        if sub.is_empty() {
+            return Ok(v);
+        }
+        let r = v.open(sub, flags::DIRECTORY, want);
+        v.close();
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        &mut self,
+        pid: u32,
+        prog: &[u8],
+        argv: &[Vec<u8>],
+        env: &[(Vec<u8>, Vec<u8>)],
+        stdio: Stdio,
+        mut parent: Option<&mut Broker>,
+        accts: &mut Accts,
+    ) -> Result<u64, HostError> {
         let allow: Option<Vec<Held>> = parent.as_ref().map(|p| p.mounts.clone());
         let mut mounts: Vec<Held> = Vec::new();
         let name = prog;
@@ -1348,12 +1550,14 @@ impl Os {
                 (stdin, stdout, stderr)
             }
         };
-        let (cwd, cwd_path) = match parent.as_deref_mut() {
-            Some(p) => (p.cwd.clone_conn(want), p.cwd_path.clone()),
-            None => (self.cwd.clone_conn(want), self.cwd_path.clone()),
+        // (the working directory is always a path from the memory filesystem's root: `chdir` opens it that way)
+        let cwd_path = match parent.as_deref() {
+            Some(p) => p.cwd_path.clone(),
+            None => self.cwd_path.clone(),
         };
+        let cwd = self.mem_conn(accts, &cwd_path[1..], want);
         let root = if trusted {
-            Some(self.root.clone_conn(want))
+            Some(self.mem_conn(accts, b"", want))
         } else {
             None
         };
@@ -1478,14 +1682,7 @@ impl Os {
         if shared && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             // a program started by a program shares its chain's directory (the root's)
             let name = chain_tmp.clone().unwrap_or_default();
-            let opened = self.tmp.as_mut().and_then(|t| {
-                t.open(
-                    &name,
-                    flags::DIRECTORY,
-                    rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE,
-                )
-                .ok()
-            });
+            let opened = self.tmp_conn(accts, &name).ok();
             if let Some(c) = opened {
                 ns_push(
                     &mut startup,
@@ -1500,18 +1697,18 @@ impl Os {
         } else if self.tmp.is_some() && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             self.jobs += 1;
             let name = format!("j{}", self.jobs).into_bytes();
-            let opened = self.tmp.as_mut().and_then(|t| {
-                t.mkdir(&name).ok()?;
-                let c = t.open(
-                    &name,
-                    flags::DIRECTORY,
-                    rights::READ | rights::WRITE | rights::CREATE | rights::ENUMERATE,
-                );
+            let made = self.tmp.as_mut().is_some_and(|t| t.mkdir(&name).is_ok());
+            let opened = if made {
+                let c = self.tmp_conn(accts, &name);
                 if c.is_err() {
-                    let _ = t.unlink(&name);
+                    if let Some(t) = self.tmp.as_mut() {
+                        let _ = t.unlink(&name);
+                    }
                 }
                 c.ok()
-            });
+            } else {
+                None
+            };
             if let Some(c) = opened {
                 ns_push(
                     &mut startup,
@@ -1539,7 +1736,7 @@ impl Os {
                 if !may_pass_on(allow.as_deref(), path.as_bytes(), b"", writable) {
                     continue;
                 }
-                match self.open_grant(path, rw) {
+                match self.open_grant_in(accts, parent.as_deref_mut(), path, rw) {
                     Ok(f) => {
                         ns_push(
                             &mut startup,
@@ -1577,12 +1774,9 @@ impl Os {
                 } else {
                     rights::ALL & !rights::PUBLISH
                 };
-                let opened = match self.registry.as_mut() {
-                    Some(r) => r
-                        .open_retry(&name, flags::DIRECTORY, want, sys::clock_get() + 4000)
-                        .ok(),
-                    None => None,
-                };
+                let opened = self
+                    .vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000)
+                    .ok();
                 // a volume that is not there (no disk, or its server is down for good) is not a reason to refuse to run `ls`:
                 // the program starts without that mount point and its own errors say what is missing
                 if let Some(f) = opened {
@@ -1606,13 +1800,9 @@ impl Os {
             let c = sys::channel_create();
             if c.status == 0 {
                 let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
-                let cw = match parent {
-                    Some(p) => p.cwd.clone_conn(rights::READ | rights::ENUMERATE),
-                    None => self.cwd.clone_conn(rights::READ | rights::ENUMERATE),
-                };
                 let sg = sys::channel_create();
-                match cw {
-                    Ok(cw) if sg.status == 0 => {
+                match sg.status {
+                    0 => {
                         startup
                             .roles
                             .push((Role::ServiceSpawn, forward.len() as u32));
@@ -1627,7 +1817,7 @@ impl Os {
                             root: 0,
                             ch: mine,
                             depth,
-                            cwd: cw,
+                            accts: Accts::none(),
                             cwd_path: cwd_path.clone(),
                             mounts: mounts.clone(),
                             confined: confined.clone(),
@@ -1635,16 +1825,7 @@ impl Os {
                             handles_int: false,
                         });
                     }
-                    Ok(cw) => {
-                        cw.close();
-                        close_all(&[mine, theirs]);
-                    }
-                    Err(_) => {
-                        close_all(&[mine, theirs]);
-                        if sg.status == 0 {
-                            close_all(&[sg.a1 as u64, sg.a2 as u64]);
-                        }
-                    }
+                    _ => close_all(&[mine, theirs]),
                 }
             }
         }
@@ -1655,8 +1836,7 @@ impl Os {
             Ok(p) => Ok(p),
             Err(e) => {
                 if let Some(b) = self.pending_broker.take() {
-                    close_all(&[b.ch, b.sig]);
-                    b.cwd.close();
+                    b.close();
                 }
                 close_all(&forward);
                 Err(HostError::Other(format!("could not start ({e})")))
@@ -2383,6 +2563,17 @@ impl Os {
     /// A connection for a `confine` grant: a path under `/mnt/<volume>` is that volume (from the registry), anything else a
     /// directory of the shell's own root, with the rights asked for (a read-only root cannot give write access).
     fn open_grant(&mut self, path: &str, rw: &str) -> Result<Fs, HostError> {
+        self.open_grant_in(&mut Accts::none(), None, path, rw)
+    }
+
+    /// `open_grant` for a program being started: the connection is in the program's account on its server.
+    fn open_grant_in(
+        &mut self,
+        accts: &mut Accts,
+        parent: Option<&mut Broker>,
+        path: &str,
+        rw: &str,
+    ) -> Result<Fs, HostError> {
         let want = if rw == "rw" {
             rights::ALL & !rights::PUBLISH
         } else {
@@ -2401,24 +2592,11 @@ impl Os {
                 None => (rest, &b""[..]),
             };
             let name = [&b"vol-"[..], vol].concat();
-            let Some(reg) = self.registry.as_mut() else {
-                return Err(HostError::NotFound);
-            };
-            let mut v = reg
-                .open_retry(&name, flags::DIRECTORY, want, sys::clock_get() + 2000)
-                .map_err(map)?;
-            if sub.is_empty() {
-                return Ok(v);
-            }
-            let r = v.open(sub, flags::DIRECTORY, want).map_err(map);
-            v.close();
-            return r;
+            return self
+                .vol_conn(accts, parent, &name, sub, want, 2000)
+                .map_err(map);
         }
-        if rel.is_empty() {
-            self.root.clone_conn(want).map_err(map)
-        } else {
-            self.root.open(rel, flags::DIRECTORY, want).map_err(map)
-        }
+        self.mem_conn(accts, rel, want).map_err(map)
     }
 
     /// Write a file (create or truncate; or append).
@@ -2476,6 +2654,7 @@ pub fn app_main() -> i32 {
         root,
         cwd,
         cwd_path: b"/home".to_vec(),
+        full_root: env.handle(Role::FsRoot).map(Fs::new),
         launch,
         ctl: ctl_ch.unwrap_or(u64::MAX),
         init_ch: init_ch.unwrap_or(u64::MAX),

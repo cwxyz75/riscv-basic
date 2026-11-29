@@ -80,10 +80,19 @@ pub struct Stack {
     pub term: Option<u64>,
 }
 
-/// What the shell's account on memfsd may use (OD191): see where it is made. 160 of the server's 200 connections, 16 requests in
-/// flight, 1 MiB of held replies (of 2 MiB).
+/// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
+/// transiently a few more (the image it reads to start a program, a directory it makes).
 const SHELL_ACCOUNT: svc::Limits = svc::Limits {
-    conns: 160,
+    conns: 40,
+    held_bytes: 256 * 1024,
+    inflight: 16,
+    stream_bytes: 0,
+};
+
+/// The account all the programs' accounts are made under: 150 of the server's 200 connections, so that the two accounts together
+/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB).
+const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
+    conns: 150,
     held_bytes: 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
@@ -211,21 +220,18 @@ pub fn start_stack(
         // the profile's home is `/home` in this session
         alloc::vec![[&b"HOME_SRC="[..], who.profile.home.as_bytes()].concat()],
     )?;
-    // The shell's account on memfsd (OD191, R-SPEC section 3): everything the shell holds there is in one account, sized for what it
-    // does (a handful of connections for itself, a few clones for each program it starts, a spawn grant per live program), and the
-    // account of each program the launcher starts is made under it, so what all the programs hold together cannot pass it. It is
-    // 160 of memfsd's 200 connections (this memfsd serves the shell and nobody else, the rest is slack). Only the connection used to make it (and the
-    // account) is in the root account, and it is closed below.
+    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool of 200 connections: one for what the shell holds
+    // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
+    // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs
+    // together stay. Only the connection used to make them is in the root account, and it is closed here.
     let mut boot_root = rt::fs::Fs::new(fs_mine);
     let mut root = match boot_root.account(
         SHELL_ACCOUNT.conns,
         SHELL_ACCOUNT.inflight,
         SHELL_ACCOUNT.held_bytes,
+        proto::file::rights::ALL,
     ) {
-        Ok(r) => {
-            boot_root.close();
-            r
-        }
+        Ok(r) => r,
         Err(e) => {
             sys::debug_write(
                 alloc::format!("sessiond: the shell's account on memfsd failed: {e}\n").as_bytes(),
@@ -234,6 +240,24 @@ pub fn start_stack(
             return Err(35);
         }
     };
+    let programs_root = match boot_root.account(
+        PROGRAMS_ACCOUNT.conns,
+        PROGRAMS_ACCOUNT.inflight,
+        PROGRAMS_ACCOUNT.held_bytes,
+        proto::file::rights::ALL & !proto::file::rights::PUBLISH,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            sys::debug_write(
+                alloc::format!("sessiond: the programs' account on memfsd failed: {e}\n")
+                    .as_bytes(),
+            );
+            root.close();
+            boot_root.close();
+            return Err(35);
+        }
+    };
+    boot_root.close();
     let sh_fs = match root.clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE) {
         Ok(f) => f,
         Err(e) => {
@@ -433,6 +457,8 @@ pub fn start_stack(
         sh_roles.push((Role::TmpDir, sh_handles.len() as u32));
         sh_handles.push(t.ch);
     }
+    sh_roles.push((Role::FsRoot, sh_handles.len() as u32));
+    sh_handles.push(programs_root.ch);
     if let Some(d) = dev_conn {
         sh_roles.push((Role::DevDir, sh_handles.len() as u32));
         sh_handles.push(d.ch);
