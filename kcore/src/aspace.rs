@@ -25,6 +25,17 @@ pub enum Access {
     Exec,
 }
 
+impl FaultError {
+    /// The error for a refused charge or allocation: QUOTA stays QUOTA, anything else is NO_MEMORY.
+    pub fn from_status(s: abi::status::Status) -> FaultError {
+        if s == abi::status::Status::Quota {
+            FaultError::Quota
+        } else {
+            FaultError::NoMemory
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultError {
     /// The address is in no region.
@@ -33,7 +44,10 @@ pub enum FaultError {
     Denied,
     /// The region's VMO has been destroyed and the page was never mapped.
     VmoGone,
+    /// No frame, no page-table frame or no room for the bookkeeping: the machine has no memory to give (NO_MEMORY).
     NoMemory,
+    /// The job of the VMO, or one above it, is at a limit (pages or kernel bytes): QUOTA (OD188).
+    Quota,
     /// The page table refused the mapping for a reason other than memory (for
     /// example something is already mapped there with other permissions).
     MapFailed(MapError),
@@ -140,8 +154,10 @@ pub enum ProtectError {
     NotMapped,
     /// A permission asked for is beyond what the mapping may be raised to, or write and execute together.
     Denied,
-    /// Splitting at the edges would pass `MAX_REGIONS`.
+    /// Splitting at the edges would pass `MAX_REGIONS`, or the kernel has no memory for the entry (NO_MEMORY).
     TooMany,
+    /// Splitting at the edges would pass the job's limit on regions (`set_region_limit`): QUOTA.
+    Quota,
 }
 
 /// A region as `process_map_info` reports it.
@@ -167,8 +183,10 @@ pub enum RegionError {
     /// The pages asked for are not all inside the VMO.
     OutsideVmo,
     NoRegion,
-    /// The address space already has `MAX_REGIONS` regions.
+    /// The address space already has `MAX_REGIONS` regions, or the kernel has no memory for the entry (NO_MEMORY).
     TooMany,
+    /// The address space already has as many regions as its job's limit allows (`set_region_limit`): QUOTA.
+    Quota,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,11 +249,25 @@ impl DmaBuild {
     }
 }
 
+impl VmoError {
+    /// The error for a refused charge or allocation: QUOTA stays QUOTA, anything else is NO_MEMORY.
+    pub fn from_status(s: abi::status::Status) -> VmoError {
+        if s == abi::status::Status::Quota {
+            VmoError::Quota
+        } else {
+            VmoError::NoMemory
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmoError {
     Gone,
     OutOfRange,
+    /// No frame, or no room for the bookkeeping, or the system-wide backstop is spent: NO_MEMORY.
     NoMemory,
+    /// The VMO's job, or one above it, is at a limit (pages or kernel bytes): QUOTA (OD188).
+    Quota,
     /// Device memory is never read or written through the kernel.
     Device,
     /// The VMO's memory is fixed (DMA frames are committed for good).
@@ -360,8 +392,8 @@ impl Vmo {
         self.kind != VmoKind::Device
     }
 
-    /// Record `raw` (a frame, or `None` for a hole) at `page`. A new leaf is charged to the VMO's job first (`NoMemory`, nothing changed, when
-    /// the job refuses or the memory is not there); the charge goes back if the insert fails.
+    /// Record `raw` (a frame, or `None` for a hole) at `page`. A new leaf is charged to the VMO's job first (`Quota` when the job refuses,
+    /// `NoMemory` when the memory is not there; nothing changed); the charge goes back if the insert fails.
     fn put(
         &mut self,
         jobs: &mut Jobs,
@@ -369,12 +401,9 @@ impl Vmo {
         raw: Option<Pfn>,
     ) -> Result<(), abi::status::Status> {
         let charge = self.index_charged() && !self.committed.has_leaf(page);
-        if charge
-            && jobs
-                .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
-                .is_err()
-        {
-            return Err(abi::status::Status::NoMemory);
+        if charge {
+            jobs.charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
+                .map_err(|e| e.status())?;
         }
         let r = match raw {
             Some(pfn) => self.committed.insert(page, pfn),
@@ -420,8 +449,10 @@ impl Vmo {
         let stop = stop.min(at.saturating_add(out.len() as u64));
         let mut n = 0usize;
         while at < stop {
-            if self.committed.entry(at) == Entry::None && self.put(jobs, at, None).is_err() {
-                return (at, n, Some(VmoError::NoMemory));
+            if self.committed.entry(at) == Entry::None {
+                if let Err(e) = self.put(jobs, at, None) {
+                    return (at, n, Some(VmoError::from_status(e)));
+                }
             }
             if let Some(pfn) = self.committed.make_hole(at) {
                 if let Some(slot) = out.get_mut(n) {
@@ -491,10 +522,10 @@ impl Vmo {
             return Err(FaultError::NoMemory);
         };
         // (the bookkeeping first: if it cannot be had, the frame and the charge go back and nothing was committed)
-        if self.put(jobs, page, Some(pfn)).is_err() {
+        if let Err(e) = self.put(jobs, page, Some(pfn)) {
             let _ = mm.db.dec(pfn);
             give_back(jobs, &mut reserve);
-            return Err(FaultError::NoMemory);
+            return Err(FaultError::from_status(e));
         }
         Ok(pfn)
     }
@@ -972,7 +1003,7 @@ impl Vmos {
     /// (**not** promised contiguous: a device sees them through its domain, so no request fails for want of an aligned block), committed
     /// and charged to `job` now (the pages, and the page index as kernel bytes), pinned and fixed for the VMO's life (the kind refuses a
     /// decommit, a resize, a child and a pager). No per-object limit. `OutOfRange` for 0 pages or more than the whole system backstop
-    /// (INVALID_ARGS); `NoMemory` for the job's limits, the backstop's remaining room or the frames. On any failure nothing is left behind.
+    /// (INVALID_ARGS); `Quota` for the job's limits; `NoMemory` for the backstop's remaining room or the frames. On any failure nothing is left behind.
     ///
     /// Every step of [`Vmos::dma_begin`], [`DmaBuild::step`] and [`Vmos::dma_finish`] in one call (the host tests; the kernel takes the
     /// locks per step: IOMMU-SPEC amendment 2026-11-26 part 1 point 5).
@@ -1013,14 +1044,14 @@ impl Vmos {
             return Err(VmoError::NoMemory);
         }
         jobs.charge(job, Resource::Pages, pages)
-            .map_err(|_| VmoError::NoMemory)?;
+            .map_err(|_| VmoError::Quota)?;
         // (the index: one leaf for every 64 pages, all of them full)
         let leaf_bytes = pages
             .div_ceil(64)
             .saturating_mul(crate::pagemap::LEAF_BYTES);
         if jobs.charge(job, Resource::KernelBytes, leaf_bytes).is_err() {
             jobs.credit(job, Resource::Pages, pages);
-            return Err(VmoError::NoMemory);
+            return Err(VmoError::Quota);
         }
         self.dma_pages += pages;
         Ok(DmaBuild {
@@ -1402,7 +1433,7 @@ impl Vmos {
                 continue;
             }
             if djob != sjob && jobs.charge(djob, Resource::Pages, 1).is_err() {
-                return Err((moved, VmoError::NoMemory));
+                return Err((moved, VmoError::Quota));
             }
             let Some(pfn) = self.vmo(src).and_then(|v| v.committed.get(spage + i)) else {
                 if djob != sjob {
@@ -1411,13 +1442,15 @@ impl Vmos {
                 return Err((moved, VmoError::NotSuppliable));
             };
             // (the destination first, so that a refusal (the page, or a new leaf of the index) leaves the source whole: nothing to put back)
-            let inserted = Self::vmo_in(&mut self.slots, dst)
-                .is_some_and(|v| v.put(jobs, dpage + i, Some(pfn)).is_ok());
-            if !inserted {
+            let inserted = match Self::vmo_in(&mut self.slots, dst) {
+                Some(v) => v.put(jobs, dpage + i, Some(pfn)),
+                None => Err(abi::status::Status::NoMemory),
+            };
+            if let Err(e) = inserted {
                 if djob != sjob {
                     jobs.credit(djob, Resource::Pages, 1);
                 }
-                return Err((moved, VmoError::NoMemory));
+                return Err((moved, VmoError::from_status(e)));
             }
             if let Some(v) = Self::vmo_in(&mut self.slots, src) {
                 v.take_frame(jobs, spage + i);
@@ -2337,6 +2370,7 @@ impl Vmos {
             self.page_for(mm, jobs, None, id, at / PAGE_SIZE, true, true)
                 .map_err(|e| match e {
                     FaultError::NeedPager(_) => VmoError::NeedPager,
+                    FaultError::Quota => VmoError::Quota,
                     _ => VmoError::NoMemory,
                 })?;
             at = (at / PAGE_SIZE + 1) * PAGE_SIZE;
@@ -2370,6 +2404,7 @@ impl Vmos {
                     self.commit_undo(mm, jobs, id, done);
                     return Err(match e {
                         FaultError::NeedPager(_) => VmoError::NeedPager,
+                        FaultError::Quota => VmoError::Quota,
                         _ => VmoError::NoMemory,
                     });
                 }
@@ -2400,7 +2435,10 @@ impl Vmos {
         // Refuse at once what cannot fit (no frames taken and given back for nothing): count the pages
         // this call would commit and compare with the job's room and the free frames.
         let needed = (first..end).filter(|p| !vmo.committed.contains(*p)).count() as u64;
-        if needed > jobs.room(vmo.job, Resource::Pages) || needed > mm.db.free_count() as u64 {
+        if needed > jobs.room(vmo.job, Resource::Pages) {
+            return Err(VmoError::Quota);
+        }
+        if needed > mm.db.free_count() as u64 {
             return Err(VmoError::NoMemory);
         }
         let mut done: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -2823,7 +2861,7 @@ impl Vmos {
     }
 
     /// The charge for a new page of a VMO of job `job` (`Vmo::new_page`): from the reservation when there is one (whether it was prepaid), else
-    /// charged now (`false`). `NoMemory`: the job is full.
+    /// charged now (`false`). `Quota`: the job is full.
     #[inline(never)]
     fn charge_page(
         jobs: &mut Jobs,
@@ -2831,11 +2869,13 @@ impl Vmos {
         job: JobId,
     ) -> Result<bool, FaultError> {
         match reserve {
-            Some(r) => r.take(jobs, job).map_err(|_| FaultError::NoMemory),
+            Some(r) => r
+                .take(jobs, job)
+                .map_err(|e| FaultError::from_status(e.status())),
             None => jobs
                 .charge(job, Resource::Pages, 1)
                 .map(|_| false)
-                .map_err(|_| FaultError::NoMemory),
+                .map_err(|e| FaultError::from_status(e.status())),
         }
     }
 
@@ -3103,6 +3143,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.owner = owner;
     }
 
+    /// The error for a table at its limit: QUOTA when the limit is the job's (`set_region_limit` lowered it), TooMany when it is the backstop.
+    fn region_full(&self) -> RegionError {
+        if self.region_limit < abi::limits::MAX_REGIONS {
+            RegionError::Quota
+        } else {
+            RegionError::TooMany
+        }
+    }
+
     /// Set the most regions this space may hold (the job's quota: `Jobs::region_limit`); the hard backstop `MAX_REGIONS` caps it. A space already over it keeps its
     /// regions and can add none.
     pub fn set_region_limit(&mut self, limit: u64) {
@@ -3160,7 +3209,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), RegionError> {
         let end = Self::map_check(vmos, start, pages, vmo, vmo_page, perms)?;
         if self.regions.len() >= self.region_limit {
-            return Err(RegionError::TooMany);
+            return Err(self.region_full());
         }
         // (KT9: the room for the entry before anything changes; no memory is `TooMany` as well, and reaches the caller as NO_MEMORY just the same)
         self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
@@ -3338,7 +3387,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Ok(());
         }
         if self.regions.len() >= self.region_limit {
-            return Err(RegionError::TooMany);
+            return Err(self.region_full());
         }
         let lower_pages = (va - start) / PAGE_SIZE;
         let (vmo, vmo_page, perms, max_perms, pages, dying) =
@@ -3409,7 +3458,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (room for the splits this range needs, before anything changes: none at all for a range on region boundaries)
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
-            return Err(RegionError::TooMany);
+            return Err(self.region_full());
         }
         self.split_at(vmos, start)?;
         self.split_at(vmos, end)?;
@@ -3433,7 +3482,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let end = Self::range_end(start, len)?;
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
-            return Err(RegionError::TooMany);
+            return Err(self.region_full());
         }
         self.split_at(vmos, start)?;
         self.split_at(vmos, end)?;
@@ -3611,7 +3660,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
-            return Err(ProtectError::TooMany);
+            return Err(match self.region_full() {
+                RegionError::Quota => ProtectError::Quota,
+                _ => ProtectError::TooMany,
+            });
         }
         self.split_at(vmos, start)
             .map_err(|_| ProtectError::TooMany)?;

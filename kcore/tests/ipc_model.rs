@@ -222,12 +222,12 @@ fn a_full_table_leaves_the_message_queued() {
     let (a, b) = channel_create(&mut reg, &mut t).unwrap(); // 2 used
     let e1 = event_create(&mut reg, &mut t).unwrap();
     let e2 = event_create(&mut reg, &mut t).unwrap(); // 4 used: full
-    assert_eq!(event_create(&mut reg, &mut t), Err(Status::NoMemory));
+    assert_eq!(event_create(&mut reg, &mut t), Err(Status::Quota));
     channel_write(&mut reg, &mut t, a, b"m", &[e1, e2]).unwrap(); // frees 2 slots
     let (_c, _d) = channel_create(&mut reg, &mut t).unwrap(); // fills them again
     assert_eq!(
         channel_read(&mut reg, &mut t, b, 10, 10),
-        Err(ReadError::Status(Status::NoMemory)),
+        Err(ReadError::Status(Status::Quota)),
         "no room for the two handles"
     );
     t.close(&mut reg, _c).unwrap();
@@ -528,7 +528,7 @@ fn random_channels_agree_with_the_model() {
                 0 | 1 => {
                     let result = channel_create(&mut reg, &mut tables[p]);
                     if m.limit - m.tables[p].len() < 2 {
-                        assert_eq!(result, Err(Status::NoMemory), "{ctx}");
+                        assert_eq!(result, Err(Status::Quota), "{ctx}");
                     } else {
                         let (ha, hb) = result.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
                         let (a, b) = (m.objs.len(), m.objs.len() + 1);
@@ -543,7 +543,7 @@ fn random_channels_agree_with_the_model() {
                 2 => {
                     let result = event_create(&mut reg, &mut tables[p]);
                     if m.tables[p].len() >= m.limit {
-                        assert_eq!(result, Err(Status::NoMemory), "{ctx}");
+                        assert_eq!(result, Err(Status::Quota), "{ctx}");
                     } else {
                         let h = result.unwrap();
                         let o = m.objs.len();
@@ -751,7 +751,7 @@ fn random_channels_agree_with_the_model() {
                             "{ctx}"
                         );
                     } else if m.limit - m.tables[p].len() < front.handles.len() {
-                        assert_eq!(result, Err(ReadError::Status(Status::NoMemory)), "{ctx}");
+                        assert_eq!(result, Err(ReadError::Status(Status::Quota)), "{ctx}");
                     } else {
                         let got = result.unwrap_or_else(|e| panic!("{ctx}: read {e:?}"));
                         let msg = m.objs[co].queue.remove(i).unwrap();
@@ -777,7 +777,7 @@ fn random_channels_agree_with_the_model() {
                     if !have.contains(Rights::DUPLICATE) {
                         assert_eq!(result, Err(Status::AccessDenied), "{ctx}");
                     } else if m.tables[p].len() >= m.limit {
-                        assert_eq!(result, Err(Status::NoMemory), "{ctx}");
+                        assert_eq!(result, Err(Status::Quota), "{ctx}");
                     } else {
                         m.tables[p].insert(result.unwrap(), (o, have));
                         m.objs[o].refs += 1;
@@ -1171,7 +1171,7 @@ fn peek_predicts_exactly_what_a_read_would_do() {
     );
     assert_eq!(
         channel_peek(&reg, &small, b, None, 0, 2),
-        Err(ReadError::Status(Status::NoMemory))
+        Err(ReadError::Status(Status::Quota))
     );
     small.drain(&mut reg);
     assert_eq!(reg.live(), 0);

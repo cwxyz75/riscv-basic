@@ -238,7 +238,7 @@ impl HandleTable {
         rights: Rights,
     ) -> Result<Handle, Status> {
         if self.live >= self.limit {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         reg.shade(obj);
         let entry = Some(Entry { obj, rights });
@@ -250,7 +250,7 @@ impl HandleTable {
             None => {
                 // (retired slots stay in the vector, so the slot numbers must still fit)
                 if self.slots.len() >= self.slot_cap {
-                    return Err(Status::NoMemory);
+                    return Err(Status::Quota);
                 }
                 self.reserve(1)?;
                 GROWTH_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -332,7 +332,7 @@ impl HandleTable {
         }
         let rights = Self::resolve_rights(entry.rights, rights)?;
         if self.room() == 0 {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         // (the room in memory before the reference is taken, so a failure leaves nothing to undo: KT9)
         self.reserve(1)?;
@@ -361,7 +361,7 @@ impl HandleTable {
         // Removing may retire this slot (its last generation); then the new handle needs another
         // one, and if there is none the replace must fail with the old handle untouched.
         if self.slots[slot].gen + 1 >= GENERATIONS && self.slots_left() == 0 {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         // (the room in memory first: the new handle goes into the slot the old one frees, or into a new slot if that one retires)
         self.reserve(1)?;
@@ -519,19 +519,15 @@ mod tests {
         assert_eq!(t.room(), 1, "one usable slot, far below the limit");
         let h = event_create(&mut reg, &mut t).unwrap();
         assert_eq!(t.room(), 0, "no slot left");
-        assert_eq!(
-            event_create(&mut reg, &mut t),
-            Err(Status::NoMemory),
-            "create"
-        );
+        assert_eq!(event_create(&mut reg, &mut t), Err(Status::Quota), "create");
         assert_eq!(
             t.duplicate(&mut reg, h, Rights::SAME),
-            Err(Status::NoMemory),
+            Err(Status::Quota),
             "duplicate"
         );
         assert_eq!(
             t.replace(&mut reg, h, Rights::SAME),
-            Err(Status::NoMemory),
+            Err(Status::Quota),
             "replace would retire the slot with nowhere to go"
         );
         assert!(t.get(h).is_ok(), "the handle survived the failed replace");

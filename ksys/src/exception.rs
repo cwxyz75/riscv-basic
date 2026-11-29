@@ -343,7 +343,7 @@ fn exc_target(
     let (existing, job, pid_or_job) = exc_of(us, me, target)?;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     if caller.handles.room() < 1 {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     if let Some(old) = existing {
         if !ipc::channel_peer_closed(&us.objs, &us.ktable, old) {

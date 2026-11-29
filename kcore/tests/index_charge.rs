@@ -38,7 +38,7 @@ fn a_sparse_write_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_no
         match vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1]) {
             Ok(()) => done += 1,
             Err(e) => {
-                assert_eq!(e, VmoError::NoMemory);
+                assert_eq!(e, VmoError::Quota);
                 break;
             }
         }
@@ -51,7 +51,7 @@ fn a_sparse_write_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_no
     );
     assert_eq!(
         vmos.write(&mut mm, &mut jobs, id, 15 * 64 * PAGE, &[1]),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(
         (
@@ -106,7 +106,7 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     let pv = vmos.create_pager_in(&mut jobs, 4, poor, 7, 1);
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
-        Err((0, VmoError::NoMemory))
+        Err((0, VmoError::Quota))
     );
     assert_eq!(vmos.committed_pages(src), Some(2), "the source is whole");
     assert_eq!(
@@ -194,7 +194,7 @@ fn a_dma_run_pays_for_its_leaves_with_its_pages() {
     let free = mm.db.free_count();
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 1, poor),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(
         (

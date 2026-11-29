@@ -16,6 +16,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
         FaultError::Denied,
         FaultError::VmoGone,
         FaultError::NoMemory,
+        FaultError::Quota,
         FaultError::MapFailed(MapError::AlreadyMapped),
         FaultError::NeedPager(PagerNeed {
             pager: 1,
@@ -30,6 +31,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
                 FaultError::Denied => "Denied",
                 FaultError::VmoGone => "VmoGone",
                 FaultError::NoMemory => "NoMemory",
+                FaultError::Quota => "Quota",
                 FaultError::MapFailed(_) => "MapFailed",
                 FaultError::NeedPager(_) => "NeedPager",
             };
@@ -42,6 +44,7 @@ fn status_named(s: &str) -> Status {
     match s {
         "INVALID_ARGS" => Status::InvalidArgs,
         "NO_MEMORY" => Status::NoMemory,
+        "QUOTA" => Status::Quota,
         "SHOULD_WAIT" => Status::ShouldWait,
         other => panic!("SYSCALLS.md names a status this test does not know: {other}"),
     }
@@ -92,4 +95,6 @@ fn every_fault_reports_the_status_syscalls_md_documents() {
     // (OD161) a bad address is never reported as exhaustion, and exhaustion never as a bad address
     assert_eq!(fault_status(&FaultError::VmoGone), Status::InvalidArgs);
     assert_eq!(fault_status(&FaultError::NoMemory), Status::NoMemory);
+    // (OD188) a job at its limit is QUOTA, never NO_MEMORY, and the machine out of frames never QUOTA
+    assert_eq!(fault_status(&FaultError::Quota), Status::Quota);
 }

@@ -167,6 +167,18 @@ pub enum JobError {
     TooManyJobs,
 }
 
+impl JobError {
+    /// The status a refusal reports (OD188, KERNEL-V1-SPEC 4.7): a limit of the job or of an ancestor is QUOTA; the system-wide backstop
+    /// on the number of jobs is NO_MEMORY (the machine has no more to give); a job that is gone is BAD_STATE.
+    pub const fn status(self) -> abi::status::Status {
+        match self {
+            JobError::Exceeded => abi::status::Status::Quota,
+            JobError::TooManyJobs => abi::status::Status::NoMemory,
+            JobError::NoSuchJob => abi::status::Status::BadState,
+        }
+    }
+}
+
 /// What a job may do with priority (SCHED-SMP-SPEC 4.9). Invariants (PR1, PR2): a job's values never exceed its
 /// parent's, so a thread's base priority (bounded by its job's `max_prio`) is bounded by every ancestor's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -79,9 +79,12 @@ impl KernelEnd {
             let k = kmem::get();
             let pages = (image.len() as u64).div_ceil(4096).max(1);
             let id = k.vmos.create(k.jobs, pages);
-            if k.vmos.write(k.mm, k.jobs, id, 0, image).is_err() {
+            if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, image) {
                 let _ = k.vmos.release(k.mm, k.jobs, id);
-                return Err(Status::NoMemory);
+                return Err(match e {
+                    kcore::aspace::VmoError::Quota => Status::Quota,
+                    _ => Status::NoMemory,
+                });
             }
             let h = match ipc::vmo_object_create_in(
                 &mut s.objs,
@@ -217,9 +220,12 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
         let k = kmem::get();
         let pages = (bytes.len() as u64).div_ceil(4096).max(1);
         let id = k.vmos.create(k.jobs, pages);
-        if k.vmos.write(k.mm, k.jobs, id, 0, bytes).is_err() {
+        if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, bytes) {
             let _ = k.vmos.release(k.mm, k.jobs, id);
-            return Err(Status::NoMemory);
+            return Err(match e {
+                kcore::aspace::VmoError::Quota => Status::Quota,
+                _ => Status::NoMemory,
+            });
         }
         let h = match ipc::vmo_object_create_in(
             &mut s.objs,

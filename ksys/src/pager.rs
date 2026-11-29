@@ -19,6 +19,7 @@ fn map_vmo_error(e: VmoError) -> Status {
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::NoMemory => Status::NoMemory,
+        VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
         VmoError::Busy => Status::ShouldWait,
         _ => Status::InvalidArgs,
@@ -38,7 +39,7 @@ fn pager_room(us: &mut UserState, me: u64) -> Result<kcore::job::JobId, Status> 
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     let job = caller.job;
     if caller.handles.room() < 2 {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     us.procs
         .get_mut(&me)

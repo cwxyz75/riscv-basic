@@ -274,7 +274,7 @@ touches memory, whatever the pointer. A call that fails on a pointer changes not
 
 What a copy reports when the walk cannot make a page available (OD161; `kcore::usercopy::fault_status`, checked against this table by
 `kcore/tests/usercopy_status.rs`). A bad address reports the status the caller would have met touching the memory itself; NO_MEMORY is only
-real exhaustion; SHOULD_WAIT only a page a pager owes (see `pager_create_vmo`):
+real exhaustion of the machine, QUOTA only a job at its limit (OD188); SHOULD_WAIT only a page a pager owes (see `pager_create_vmo`):
 
 | What the walk found | Status |
 |---|---|
@@ -283,6 +283,7 @@ real exhaustion; SHOULD_WAIT only a page a pager owes (see `pager_create_vmo`):
 | `VmoGone`: the region's VMO was destroyed and the page never mapped | INVALID_ARGS |
 | `MapFailed`: the page table refused the mapping for a reason other than memory | INVALID_ARGS |
 | `NoMemory`: no frame for a commit or a copy-on-write copy, or for a page-table frame | NO_MEMORY |
+| `Quota`: the job of the VMO (or a job above it) is at its page or kernel-byte limit (OD188) | QUOTA |
 | `NeedPager`: a page of a pager's VMO that nobody has supplied | SHOULD_WAIT |
 
 **Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the

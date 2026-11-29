@@ -174,6 +174,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Ok(()) => Ok((None, None)),
         Err(kcore::aspace::VmoError::Gone) => fail(Status::BadHandle),
         Err(kcore::aspace::VmoError::NoMemory) => fail(Status::NoMemory),
+        Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
         Err(_) => fail(Status::InvalidArgs),
@@ -232,6 +233,7 @@ fn vmo_rw_in<M: PhysMem>(
         vmos.write(mm, jobs, id, offset, &data)
             .map_err(|e| match e {
                 kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+                kcore::aspace::VmoError::Quota => Status::Quota,
                 _ => Status::NoMemory,
             })
     } else {

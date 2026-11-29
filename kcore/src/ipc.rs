@@ -317,7 +317,7 @@ impl Quota<'_> {
             Some(job) => {
                 self.jobs
                     .charge(job, Resource::Objects, n)
-                    .map_err(|_| Status::NoMemory)?;
+                    .map_err(|e| e.status())?;
                 // (the bodies' memory: all or nothing with the count)
                 if self
                     .jobs
@@ -325,7 +325,7 @@ impl Quota<'_> {
                     .is_err()
                 {
                     self.jobs.credit(job, Resource::Objects, n);
-                    return Err(Status::NoMemory);
+                    return Err(Status::Quota);
                 }
                 // each charged object holds a use of its job until its credit is applied
                 // (`settle`), so the record cannot be freed while it still has usage
@@ -351,12 +351,24 @@ pub fn settle(reg: &mut Kobjs, jobs: &mut Jobs) {
     }
 }
 
+/// Room for `n` new objects with `n` handles each in `table` (OD188): QUOTA when the process's handle table is full (its own limit), NO_MEMORY
+/// when the machine has none to give (the table cannot allocate, or the kernel's object cap is reached). Nothing changes on `Err`.
+fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Status> {
+    if table.room() < n {
+        return Err(Status::Quota);
+    }
+    if table.reserve(n).is_err() || reg.live().saturating_add(n) > reg.cap() {
+        return Err(Status::NoMemory);
+    }
+    Ok(())
+}
+
 /// Charge `n` queued bytes to the job of `obj` (nothing for an object that is not charged).
 fn charge_bytes(reg: &Kobjs, jobs: &mut Jobs, obj: ObjId, n: usize) -> Result<(), Status> {
     match reg.job_of(obj) {
         Some(job) => jobs
             .charge(job, Resource::IpcBytes, n as u64)
-            .map_err(|_| Status::NoMemory),
+            .map_err(|e| e.status()),
         None => Ok(()),
     }
 }
@@ -428,9 +440,7 @@ pub fn channel_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
-    if table.room() < 2 || table.reserve(2).is_err() || reg.live() + 2 > reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 2)?;
     q.objects(reg, 2)?;
     let a = new_channel_end(reg, q.job);
     let b = new_channel_end(reg, q.job);
@@ -748,7 +758,7 @@ pub fn channel_claim(
         });
     }
     if table.room() < msg.handles.len() {
-        return Err(Status::NoMemory.into());
+        return Err(Status::Quota.into());
     }
     Ok((
         ReadClaim {
@@ -835,7 +845,7 @@ fn commit_handles(
 /// Room for `n` handles in the reader's table, and the list of their numbers (empty, with room for `n`).
 fn commit_room(table: &mut HandleTable, n: usize) -> Result<Vec<Handle>, Status> {
     if table.room() < n {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     table.reserve(n)?;
     let mut handles = Vec::new();
@@ -957,9 +967,7 @@ pub fn event_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let id = reg.create_charged(KObj::Event(Event { signals: 0 }), q.job);
     Ok(table
@@ -1175,9 +1183,7 @@ pub fn socket_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
-    if table.room() < 2 || table.reserve(2).is_err() || reg.live() + 2 > reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 2)?;
     q.objects(reg, 2)?;
     let a = new_socket_end(reg, q.job);
     let b = new_socket_end(reg, q.job);
@@ -1256,7 +1262,7 @@ fn socket_write_peer(reg: &Kobjs, me: ObjId) -> Result<ObjId, Status> {
     .ok_or(Status::PeerClosed)
 }
 
-/// What the IPC backstop and the job of `peer` still allow a socket write (`meter` read before), or NO_MEMORY for nothing.
+/// What the IPC backstop and the job of `peer` still allow a socket write (`meter` read before), NO_MEMORY for the backstop's nothing and QUOTA for the job's.
 fn socket_room(reg: &Kobjs, jobs: &Jobs, peer: ObjId, meter: usize) -> Result<usize, Status> {
     let global_room = reg.ipc_cap().saturating_sub(meter);
     if global_room == 0 {
@@ -1266,7 +1272,7 @@ fn socket_room(reg: &Kobjs, jobs: &Jobs, peer: ObjId, meter: usize) -> Result<us
     let job = reg.job_of(peer);
     let job_room = job.map_or(usize::MAX, |j| jobs.room(j, Resource::IpcBytes) as usize);
     if job_room == 0 {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     Ok(global_room.min(job_room))
 }
@@ -1439,9 +1445,7 @@ pub fn port_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Port(PortObj {
@@ -1877,9 +1881,7 @@ pub fn resource_object_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Resource, q.job);
     Ok(table
@@ -1894,9 +1896,7 @@ pub fn debug_object_create_in(
     table: &mut HandleTable,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Debug, q.job);
     Ok(table
@@ -1929,9 +1929,7 @@ pub fn interrupt_object_create_in(
     irq: u32,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Interrupt(IrqObj {
@@ -1957,9 +1955,7 @@ pub fn vector_object_create_in(
     v: VectorRef,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Interrupt(IrqObj {
@@ -2056,9 +2052,7 @@ pub fn iodomain_object_create_in(
     job: JobId,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     q.jobs.retain(job);
     let obj = reg.create_charged(
@@ -2158,9 +2152,7 @@ pub fn vmo_object_create_with(
     rights: Rights,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Vmo(id), q.job);
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
@@ -2176,9 +2168,7 @@ pub fn job_object_create(
     rights: Rights,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Job(id), q.job);
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
@@ -2209,9 +2199,7 @@ pub fn pager_object_create_in(
     rights: Rights,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Pager(id), q.job);
     Ok((
@@ -2261,9 +2249,7 @@ pub fn process_object_create_in(
     kill_on_close: bool,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Process(ProcessObj {
@@ -2342,9 +2328,7 @@ pub fn exception_object_create_in(
     e: ExceptionObj,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(KObj::Exception(e), q.job);
     Ok((
@@ -2412,9 +2396,7 @@ pub fn thread_object_create_in(
     pid: u64,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
-    if table.room() < 1 || table.reserve(1).is_err() || reg.live() >= reg.cap() {
-        return Err(Status::NoMemory);
-    }
+    create_room(reg, table, 1)?;
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Thread(ThreadObj {

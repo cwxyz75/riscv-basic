@@ -339,7 +339,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = tight;
-    assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     assert_eq!(
         (w.threads_charged(tight), w.pages_used(tight)),
         (0, 0),
@@ -358,7 +358,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         )
         .unwrap();
     w.us.procs.get_mut(&1).unwrap().job = none;
-    assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     w.us.procs.get_mut(&1).unwrap().job = JobId::ROOT;
     assert_eq!(
         (w.threads_charged(JobId::ROOT), w.pages_used(JobId::ROOT)),
@@ -372,7 +372,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
 }
 
 #[test]
-fn the_priority_is_inherited_clamped_to_the_job_and_at_least_one() {
+fn the_priority_is_inherited_and_clamped_to_the_job() {
     // (moved from the retired `thread_create` tests, AB5: with priority 0 in the record the thread takes its creator's base priority)
     let mut w = world();
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -403,7 +403,7 @@ fn the_priority_is_inherited_clamped_to_the_job_and_at_least_one() {
     };
     assert_eq!(prio_of(10), 4, "clamped to the job's maximum");
     assert_eq!(prio_of(2), 2, "inherited below the maximum");
-    assert_eq!(prio_of(0), 1, "never the idle priority");
+    // (a job's maximum is at least 1, OD185, so no clamp reaches 0, the idle priority: `clamp_prio` asserts it)
     assert_eq!(
         ksys::clamp_prio(&w.jobs, JobId::ROOT, 200),
         63.min(w.jobs.sched(JobId::ROOT).unwrap().max_prio)
@@ -424,7 +424,7 @@ fn a_full_handle_table_refuses_with_no_memory_and_charges_nothing() {
         assert!(held.len() >= 50, "the table filled up");
     }
     let plain = w.plain();
-    assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::Quota));
     assert_eq!(w.us.procs[&2].threads_alive, 0, "nothing was started");
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
     let ksys::UserState { objs, procs, .. } = &mut w.us;

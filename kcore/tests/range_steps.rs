@@ -201,7 +201,7 @@ fn a_hole_the_job_cannot_pay_stops_the_call_with_what_it_did_and_the_end_frees_t
         vmos.range_free(&mut mm, &mut jobs, c, &batch[..st.n]);
         exact(&vmos, &jobs, job);
         if st.err.is_some() {
-            assert_eq!(st.err, Some(VmoError::NoMemory));
+            assert_eq!(st.err, Some(VmoError::Quota));
             break st.next;
         }
         assert!(!st.done, "thirty leaves of holes cannot fit");

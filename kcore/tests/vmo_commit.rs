@@ -82,7 +82,7 @@ fn a_refused_commit_changes_nothing() {
     // 6 more would exceed the job's 5 pages: refused, and the 3 that fit are given back
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 2, 6),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(
         (used(&jobs, j), mm.db.free_count()),
@@ -166,7 +166,7 @@ fn a_failed_commit_over_already_committed_pages_keeps_them_and_double_credits_no
     // pages 0-2 are already ours; 0..8 would need five more (total 8 > 5): refused, nothing changes
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 0, 8),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(
         used(&jobs, j),

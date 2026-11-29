@@ -1034,7 +1034,7 @@ fn write_fp_state(s: &mut UserState, tid: Tid, ran: bool, data: &[u8]) -> Result
         s.pending_regs_entry(tid)?;
     }
     if !crate::fp::write_fp(tid, job_of(s, tid), &g) {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     if ran {
         if let Ok(p) = s.pending_regs_entry(tid) {
@@ -1051,7 +1051,7 @@ fn write_vec_state(s: &mut UserState, tid: Tid, ran: bool, data: &[u8]) -> Resul
         s.pending_regs_entry(tid)?;
     }
     if !crate::fp::write_vec(tid, job_of(s, tid), data) {
-        return Err(Status::NoMemory);
+        return Err(Status::Quota);
     }
     if ran {
         if let Ok(p) = s.pending_regs_entry(tid) {

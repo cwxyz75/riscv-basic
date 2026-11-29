@@ -228,7 +228,7 @@ fn every_failure_gives_back_what_it_took() {
         .unwrap();
     let ph = w.job_handle(procs, Rights::JOB);
     let before2 = snapshot(&w);
-    assert_eq!(w.create(true, [ph, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [ph, 0, 0, 0, 0, 0]), Err(Status::Quota));
     let pages = w
         .jobs
         .create(
@@ -240,7 +240,7 @@ fn every_failure_gives_back_what_it_took() {
         )
         .unwrap();
     let pgh = w.job_handle(pages, Rights::JOB);
-    assert_eq!(w.create(true, [pgh, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [pgh, 0, 0, 0, 0, 0]), Err(Status::Quota));
     assert_eq!(
         (
             w.used(procs, Resource::Processes),
@@ -261,7 +261,7 @@ fn every_failure_gives_back_what_it_took() {
         )
         .unwrap();
     let nh = w.job_handle(none, Rights::JOB);
-    assert_eq!(w.create(true, [nh, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [nh, 0, 0, 0, 0, 0]), Err(Status::Quota));
     assert_eq!(
         (
             w.used(none, Resource::Processes),
