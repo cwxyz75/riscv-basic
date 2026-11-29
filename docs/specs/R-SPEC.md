@@ -93,3 +93,9 @@ accounts in the file protocol. 4. The other servers. 5. Documents; T28 and T30 r
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5b yes"); an agent may not amend a spec without it.**
 
 Every request of the protocols this document defines follows one rule. A client that stops waiting for a reply (a timeout, a cancelled wait, a closed handle) does not know whether the server acted: the request may or may not have taken effect. Every request that changes state is therefore either idempotent (doing it twice leaves the same state as doing it once) or carries a request id chosen by the client; the server remembers the outcome of a connection's recent request ids, and a retry with an id it remembers returns the first outcome without acting again. Requests that only read are always safe to retry. Each request's description says which of the two it is.
+
+## Amendment 2026-11-29: Account narrows rights as Clone does (OD194, T299) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering T299: "let's do B"); an agent may not amend a spec without it.**
+
+Section 3, the paragraph "Proposed wire change". The sentence "Rights are unchanged." is withdrawn. `Account(rights, limits)` (op 8) is a `Clone` whose new connection is the root of a new account, as S4-SPEC section 7 defines it: its rights field names the rights of the new root, which must be a subset of the rights of the connection the op is sent on (more is refused, exactly as for `Clone`). Minting an account and narrowing its rights are one step, so whoever mints an account for a program chooses that program's rights at the same moment.
