@@ -1568,7 +1568,7 @@ impl Netd {
                         self.arm_wr(key);
                         break;
                     }
-                    Some(Sys::NoMemory) => {
+                    Some(Sys::NoMemory | Sys::Quota) => {
                         // the client's own quota is spent: WRITABLE stays set, so wait on a timer (20 ms doubling to 500 ms)
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                             st.retry_at = Some(now + st.retry_delay);
