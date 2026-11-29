@@ -1334,6 +1334,7 @@ order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED 
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
 range; reserved bits or fields set; a caller stack pointer not 16-aligned or outside user memory); NO_MEMORY (a job
 limit: threads, pages, regions, objects; the caller's handle table; the system backstop; no room in the stack arena).
+**NO_MEMORY may come first** (OD184, owner 2026-11-29): the kernel reserves the new thread's kernel stack and checks the thread-id headroom before it reads `args` or looks at the handle, so that a refusal changes nothing; under exhaustion a call that also has an argument or handle error may report NO_MEMORY instead. The order above holds among the other errors.
 On error nothing changes. Locks: legacy until task 19.
 
 **Built (task 9).** `a1` of the reply is the handle (0 for a detached thread), `a2` the tid. The stack arena is

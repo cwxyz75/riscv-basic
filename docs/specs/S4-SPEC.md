@@ -409,3 +409,9 @@ Defaults chosen for the product-owner questions (change any by saying so):
 5. Whole-stack rebuild on a core service death is enough for S4.
 6. No terminal end-of-file for programs in S4 (Ctrl-C only); no socket half-close.
 7. Serial access through the kernel bridge thread plus a socket (OD52), with `##` escaping.
+
+## Amendment 2026-11-29: a request that timed out may still have taken effect (OD189, Q-REVIEWLEFT 5) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5b yes"); an agent may not amend a spec without it.**
+
+Every request of the protocols this document defines follows one rule. A client that stops waiting for a reply (a timeout, a cancelled wait, a closed handle) does not know whether the server acted: the request may or may not have taken effect. Every request that changes state is therefore either idempotent (doing it twice leaves the same state as doing it once) or carries a request id chosen by the client; the server remembers the outcome of a connection's recent request ids, and a retry with an id it remembers returns the first outcome without acting again. Requests that only read are always safe to retry. Each request's description says which of the two it is.
