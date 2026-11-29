@@ -311,6 +311,27 @@ def main():
                       b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
          "probe: nothing outside the working directory")
 
+    # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
+    # account of 16 connections, so after cloning one entry until refused the other gets nothing; a program's child is charged to the
+    # program's account, so what it can take is what is left of the parent's
+    def line_with(send, echo, what):
+        s.prompt()
+        s.p.stdin.write(send)
+        s.p.stdin.flush()
+        got = s.next_line(what)
+        if got != echo:
+            fail(s, f"{what}: expected {echo!r}, got {got!r}")
+
+    line_with(b"probe accounts once\n", b"$ probe accounts once", "probe accounts once")
+    m = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("probe accounts once"))
+    if not m or not 5 <= int(m.group(1)) <= 15 or int(m.group(2)) != 0:
+        fail(s, f"one account for a program's connections to a server: got {m and m.group(0)!r}, want clones 5..15 tmp 0")
+    line_with(b"probe accounts child\n", b"$ probe accounts child", "probe accounts child")
+    child = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child's line"))
+    parent = re.fullmatch(rb"parent clones (\d+) tmp (\d+) child status 0", s.next_line("the parent's line"))
+    if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
+        fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
+
     # limits (S4.5): a program is the only process of its job, runs at most four threads, and
     # has a bounded amount of memory, whatever it tries
     step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -15", b"bomb: threads: 31 then -15"],

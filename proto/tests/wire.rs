@@ -1391,6 +1391,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     );
     assert_eq!(Role::from_u32(53), Some(Role::DeviceDomain));
     assert_eq!(Role::from_u32(54), Some(Role::BlkQueueDma));
+    assert_eq!(Role::from_u32(55), Some(Role::FsRoot));
     assert_eq!(
         Role::from_u32(13),
         None,

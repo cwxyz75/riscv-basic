@@ -272,8 +272,15 @@ impl Fs {
 
     /// A new connection to the same node that is the root of a **new account** with these limits (slice R):
     /// everything opened or cloned from it is charged to it, and to this connection's own account above it.
-    /// The limits may not exceed this connection's account's (BAD_REQUEST). The new root has this connection's rights.
-    pub fn account(&mut self, conns: u32, inflight: u32, held_bytes: u32) -> Result<Fs, i32> {
+    /// The limits may not exceed this connection's account's (BAD_REQUEST), and the rights may not exceed this connection's
+    /// (refused as `clone_conn` is).
+    pub fn account(
+        &mut self,
+        conns: u32,
+        inflight: u32,
+        held_bytes: u32,
+        rights: u32,
+    ) -> Result<Fs, i32> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(c.status);
@@ -283,7 +290,7 @@ impl Fs {
         match self.call(
             file::op::ACCOUNT,
             0,
-            0,
+            rights,
             a,
             u64::from(held_bytes),
             &[],
@@ -306,6 +313,41 @@ impl Fs {
                 Err(e)
             }
         }
+    }
+
+    /// Like [`Fs::account`], with this connection's own rights, which the caller does not know (the launcher gets directory
+    /// connections it did not make): everything first, and if that is denied, each right alone (refused with `AccessDenied` before
+    /// anything changes; a probe that succeeds is closed again and the server gives its account back), then all that were allowed.
+    /// A server that does not serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
+    /// rights: both are `Err` and the caller keeps what it has.
+    pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
+        let denied = abi::status::Status::AccessDenied.code();
+        let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
+        match self.account(conns, inflight, held, file::rights::ALL) {
+            Err(e) if e == denied => {}
+            other => return other,
+        }
+        let mut mask = 0;
+        for bit in [
+            file::rights::READ,
+            file::rights::WRITE,
+            file::rights::ENUMERATE,
+            file::rights::CREATE,
+            file::rights::PUBLISH,
+        ] {
+            match self.account(conns, inflight, held, bit) {
+                Ok(probe) => {
+                    probe.close();
+                    mask |= bit;
+                }
+                Err(e) if e == denied => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if mask == 0 {
+            return Err(denied);
+        }
+        self.account(conns, inflight, held, mask)
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens

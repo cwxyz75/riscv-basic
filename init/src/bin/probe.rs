@@ -22,7 +22,126 @@ fn code<T>(r: Result<T, i32>) -> i32 {
     }
 }
 
+/// Clone a namespace entry's connection until the server refuses; how many were made (held in `held`).
+fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<Fs>) -> usize {
+    let Some(h) = p.env.namespace(entry) else {
+        return 0;
+    };
+    let mut dir = Fs::new(h);
+    let mut n = 0;
+    while n < 1000 {
+        match dir.clone_conn(rights::READ | rights::ENUMERATE) {
+            Ok(c) => held.push(c),
+            Err(_) => break,
+        }
+        n += 1;
+    }
+    n
+}
+
+/// `probe accounts once`: the connections the working directory and `/tmp` allow, one after the other. A program's connections to
+/// one server are all in one account (T293), so once the first has taken the account's room the second gets none.
+/// `probe accounts child`: three clones of the working directory, then one child (`probe accounts once`, asked of the shell through
+/// the spawn grant) that runs to its end: what the child can take is what is left of this program's account.
+fn accounts_once(p: &prog::Prog, with_child: bool) -> i32 {
+    let mut held = alloc::vec::Vec::new();
+    let mut spawn_status = None;
+    if with_child {
+        let _ = clone_until_refused_n(b".", p, &mut held, 3);
+        spawn_status = Some(spawn_child(p));
+    }
+    let n1 = clone_until_refused(b".", p, &mut held);
+    let n2 = clone_until_refused(b"/tmp", p, &mut held);
+    let line = match spawn_status {
+        Some(st) => format!("parent clones {n1} tmp {n2} child status {st}\n"),
+        None => format!("clones {n1} tmp {n2}\n"),
+    };
+    for c in held {
+        c.close();
+    }
+    match p.out(line.as_bytes()) {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+fn clone_until_refused_n(
+    entry: &[u8],
+    p: &prog::Prog,
+    held: &mut alloc::vec::Vec<Fs>,
+    n: usize,
+) -> usize {
+    let Some(h) = p.env.namespace(entry) else {
+        return 0;
+    };
+    let mut dir = Fs::new(h);
+    let mut made = 0;
+    while made < n {
+        match dir.clone_conn(rights::READ | rights::ENUMERATE) {
+            Ok(c) => held.push(c),
+            Err(_) => break,
+        }
+        made += 1;
+    }
+    made
+}
+
+/// Ask the shell to start `probe accounts once` with this program's output, and wait for it to end: the shell's status.
+fn spawn_child(p: &prog::Prog) -> i32 {
+    use rt::abi::rights::Rights;
+    let Some(ch) = p.env.handle(proto::startup::Role::ServiceSpawn) else {
+        return -1;
+    };
+    let Some(out) = p.stdout else {
+        return -2;
+    };
+    let msg = match proto::spawn::encode(1, b"probe", &[b"probe", b"accounts", b"once"], &[]) {
+        Ok(m) => m,
+        Err(_) => return -3,
+    };
+    let mut hs = [0u64; 3];
+    for h in hs.iter_mut() {
+        let d = sys::handle_duplicate(out, Rights::SAME.0);
+        if d.status != 0 {
+            return d.status;
+        }
+        *h = d.a1 as u64;
+    }
+    let w = sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len());
+    if w.status != 0 {
+        return w.status;
+    }
+    let deadline = sys::clock_get() + 30_000;
+    let wait = sys::object_wait(
+        ch,
+        rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+        deadline,
+    );
+    if wait.status != 0 {
+        return wait.status;
+    }
+    let mut buf = [0u8; 16];
+    let mut ph = [0u64; 1];
+    let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), ph.as_mut_ptr(), 1);
+    if r.status != 0 {
+        return r.status;
+    }
+    let Some((_, status, _)) = proto::spawn::decode_reply(&buf[..r.a1]) else {
+        return -4;
+    };
+    if status == 0 && r.a2 == 1 {
+        sys::object_wait(ph[0], rt::abi::signals::TERMINATED, deadline);
+        sys::handle_close(ph[0]);
+    }
+    status
+}
+
 fn accounts(p: &prog::Prog) -> i32 {
+    match p.args().get(1).map(|a| &a[..]) {
+        Some(b"once") => return accounts_once(p, false),
+        Some(b"child") => return accounts_once(p, true),
+        _ => {}
+    }
     let Some(cwd) = p.env.namespace(b".") else {
         return 1;
     };
