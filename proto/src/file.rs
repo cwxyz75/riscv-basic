@@ -45,7 +45,8 @@ pub mod op {
     /// (`a`: connections in the low 32 bits and requests in flight in the high 32; `b`: bytes held for slow
     /// readers). Valid on a connection of either kind. The new account's limits may not exceed the
     /// connection's own account's (BAD_REQUEST), and everything it uses is also charged to that account.
-    /// A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
+    /// The request's rights field names the new root's rights: a subset of the connection's (more is refused as a `CLONE`
+    /// refuses it; OD194). A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
     pub const ACCOUNT: u16 = 8;
     /// Registry (slice SD, SD-SPEC.md): publish a service name; `payload` is the name, the endpoint is the
     /// listener channel the registry will forward connections to. Needs the `PUBLISH` right.

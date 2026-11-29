@@ -194,6 +194,12 @@ fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
     l
 }
 
+/// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
+/// program is not given connections outside its account (the launcher does the same).
+fn refuses_room(e: i32) -> bool {
+    e == proto::file::status::QUOTA || e == Status::NoMemory.code() || e == Status::TimedOut.code()
+}
+
 /// The rights of a program's account root (the shell's source for its connections): what any of them may have, a directory read and
 /// written (the program's `/tmp`), never `PUBLISH`.
 const PROGRAM_RIGHTS: u32 = rights::ALL & !rights::PUBLISH;
@@ -1122,6 +1128,7 @@ impl Os {
                 }
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
+                    HostError::Other(ref m) if m == "quota" => proto::file::status::QUOTA,
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1383,7 +1390,7 @@ impl Os {
         .map(|src| src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
-            Some(Err(e)) if e == proto::file::status::QUOTA => {
+            Some(Err(e)) if refuses_room(e) => {
                 drop_stdio(stdio);
                 return Err(HostError::Other(String::from("quota")));
             }
@@ -1438,28 +1445,40 @@ impl Os {
     ) -> Result<Fs, i32> {
         let l = accts.limits;
         if accts.on && !accts.vols.iter().any(|(n, _)| n == name) {
+            // (the volume may allow its clients less than the program's rights, as a read-only mount does: then the account gets
+            // what the connection has)
+            let mint =
+                |c: &mut Fs| match c.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
+                    Err(e) if e == Status::AccessDenied.code() => c.account_same_rights(&l),
+                    other => other,
+                };
             let minted = match parent.as_mut() {
                 Some(b) => b
                     .accts
                     .vols
                     .iter_mut()
                     .find(|(n, _)| n == name)
-                    .map(|(_, p)| p.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS)),
-                None => self.registry.as_mut().map(|r| {
-                    let mut c = r.open_retry(
-                        name,
-                        flags::DIRECTORY,
-                        rights::ALL & !rights::PUBLISH,
-                        sys::clock_get() + wait,
-                    )?;
-                    let a = c.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS);
-                    c.close();
-                    a
-                }),
+                    .map(|(_, p)| mint(p)),
+                None => match self.registry.as_mut() {
+                    Some(r) => {
+                        // a volume that cannot be opened is not made to wait a second time below
+                        let mut c = r.open_retry(
+                            name,
+                            flags::DIRECTORY,
+                            rights::ALL & !rights::PUBLISH,
+                            sys::clock_get() + wait,
+                        )?;
+                        let a = mint(&mut c);
+                        c.close();
+                        Some(a)
+                    }
+                    None => None,
+                },
             };
             match minted {
                 Some(Ok(p)) => accts.vols.push((name.to_vec(), p)),
-                Some(Err(e)) if e == proto::file::status::QUOTA => return Err(e),
+                // no room for the account (or no memory): the program does not get an unaccounted connection
+                Some(Err(e)) if refuses_room(e) => return Err(e),
                 _ => {}
             }
         }
@@ -1774,9 +1793,17 @@ impl Os {
                 } else {
                     rights::ALL & !rights::PUBLISH
                 };
-                let opened = self
-                    .vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000)
-                    .ok();
+                let opened =
+                    match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000) {
+                        Ok(f) => Some(f),
+                        // a volume server with no room for the program's account is a refusal to start it, not a missing mount
+                        Err(e) if refuses_room(e) => {
+                            sys::handle_close(vmo);
+                            close_all(&forward);
+                            return Err(HostError::Other(String::from("quota")));
+                        }
+                        Err(_) => None,
+                    };
                 // a volume that is not there (no disk, or its server is down for good) is not a reason to refuse to run `ls`:
                 // the program starts without that mount point and its own errors say what is missing
                 if let Some(f) = opened {
@@ -2584,6 +2611,7 @@ impl Os {
         let map = |e: i32| match e {
             e if e == proto::file::status::NOT_FOUND => HostError::NotFound,
             e if e == Status::AccessDenied.code() => HostError::Denied,
+            e if e == proto::file::status::QUOTA => HostError::Other(String::from("quota")),
             e => HostError::Other(format!("error {e}")),
         };
         if let Some(rest) = rel.strip_prefix(b"mnt/") {

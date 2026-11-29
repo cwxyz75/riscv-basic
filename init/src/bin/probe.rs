@@ -22,10 +22,11 @@ fn code<T>(r: Result<T, i32>) -> i32 {
     }
 }
 
-/// Clone a namespace entry's connection until the server refuses; how many were made (held in `held`).
+/// Clone a namespace entry's connection until the server refuses; how many were made (held in `held`); `usize::MAX` if the
+/// program has no such entry.
 fn clone_until_refused(entry: &[u8], p: &prog::Prog, held: &mut alloc::vec::Vec<Fs>) -> usize {
     let Some(h) = p.env.namespace(entry) else {
-        return 0;
+        return usize::MAX; // (an entry that is not there is not an entry that was refused)
     };
     let mut dir = Fs::new(h);
     let mut n = 0;
