@@ -89,7 +89,7 @@ pub fn app_main() -> i32 {
         };
         lines.push(format!("{what}: {r}\n"));
     }
-    // it may not start another process: its job allows only itself (NO_MEMORY, -5)
+    // it may not start another process: its job allows only itself (QUOTA, -15)
     let w = sys::process_create();
     lines.push(format!("spawn: {}\n", w.status));
     for l in &lines {

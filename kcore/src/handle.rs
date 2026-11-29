@@ -161,7 +161,7 @@ impl HandleTable {
 
     /// Settle the table's growth with its job (MM5): `charge(n)` asks the ledger for `n` more bytes and says whether it was granted. A
     /// refusal keeps the table from growing further (its handle limit drops to the slots it has: the free slots stay usable, a new one
-    /// is NO_MEMORY) until a later call is granted; the growth that already happened stays pending, so the overshoot is bounded by one
+    /// is QUOTA) until a later call is granted; the growth that already happened stays pending, so the overshoot is bounded by one
     /// call's insertions (per thread: threads of one process that each have an unsettled call add up, bounded by the thread limit). Called after the calls that can insert, never in the middle of one.
     pub fn settle_growth(&mut self, charge: impl FnOnce(u64) -> bool) {
         let have = self.slot_bytes();

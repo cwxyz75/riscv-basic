@@ -815,7 +815,7 @@ Tests: `process_map_*` in `init`.
 ### process_unmap(process, vaddr, length) -> status
 
 With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); NO_MEMORY (the call needs to split a mapping and the address space is at its job's region limit, which is QUOTA, or at the `MAX_REGIONS` backstop, which is NO_MEMORY: a range that lands on mapping boundaries needs no split and never fails for this).
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
@@ -834,7 +834,7 @@ not have been started or ended, `entry` must lie in a mapping that is executable
 16-byte aligned and in the user half (what is mapped below it is the caller's business).
 Errors, in order: BAD_HANDLE (process, then bootstrap); WRONG_TYPE (not a process / not a
 channel); ACCESS_DENIED; NOT_SUPPORTED (`features`, HD5, the sixth argument, a 64-bit word that must be 0: bit 0 landing pads, bit 1 a shadow stack, bit 2 pointer masking are named for mechanisms this kernel does not have; any other bit is INVALID_ARGS); BAD_STATE (already started, or ended); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
-is at its thread, page or kernel-byte limit); NO_MEMORY (the system already has `MAX_USER_THREADS` threads; the refusal comes before anything changes).
+is at its thread, page, kernel-byte or region limit); NO_MEMORY (the system already has `MAX_USER_THREADS` threads; the refusal comes before anything changes).
 On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`,
 `a_refused_process_start_changes_nothing_and_can_be_retried`, `reserved_abi_space_is_refused`.
 

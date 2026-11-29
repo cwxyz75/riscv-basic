@@ -574,6 +574,7 @@ fn stack_map<M: PhysMem>(
         let _ = vmos.release(mm, jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
     }

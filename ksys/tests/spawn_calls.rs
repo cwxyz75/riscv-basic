@@ -366,6 +366,14 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     );
     assert_eq!(w.us.procs[&2].threads_alive, 0);
     assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
+    // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
+    let few = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.jobs.set_region_limit(few, 0).unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = few;
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
+    assert_eq!((w.threads_charged(few), w.pages_used(few)), (0, 0));
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    assert!(w.us.procs[&2].stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
     w.us.procs.get_mut(&2).unwrap().threads_alive = w.us.backstops.user_threads;
     assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));

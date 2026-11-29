@@ -1917,9 +1917,12 @@ fn self_view(
     )?;
     // narrow the default rights: a self handle cannot be sent away (a table whose last free slot is on its last
     // generation refuses the replace: give the new object back)
-    let Ok(h) = p.handles.replace(objs, h, rights) else {
-        let _ = p.handles.close(objs, h);
-        return Err(Status::Quota);
+    let h = match p.handles.replace(objs, h, rights) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = p.handles.close(objs, h);
+            return Err(e);
+        }
     };
     if first {
         p.obj = Some(obj);
