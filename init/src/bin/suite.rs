@@ -2164,9 +2164,11 @@ fn track(p: u64) -> u64 {
             .is_ok()
         {
             TRACKED_ID[i].store(id, Ordering::SeqCst);
-            break;
+            return p;
         }
     }
+    // (a test that starts more servers than this keeps the rest: it is said, not silent)
+    sys::debug_write(b"suite: too many tracked servers in one test\n");
     p
 }
 
@@ -11032,11 +11034,41 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
 /// leaves the server running unless the suite ends it: `reap_tracked`, which `timed` runs after every test. The boot has 64
 /// address-space cells for all its processes, so more servers than that, each left by a test, fail with NO_MEMORY unless they are
 /// ended (T293: the suite's own tests did exactly that, and every test that made a process after the last cell was gone failed).
-fn servers_a_test_leaves_are_ended_after_it() -> Outcome {
+/// This test leaves one running and says which; the next one (`the_server_the_last_test_left_is_gone`) looks for it.
+static LEFT_H: AtomicU64 = AtomicU64::new(0);
+static LEFT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn a_server_is_left_running_by_a_test() -> Outcome {
+    let (p, root, _bi) = start_memfsd()?;
+    let _ = root; // (left open, as the tests leave them)
+    LEFT_H.store(p, Ordering::SeqCst);
+    LEFT_ID.store(sys::object_info(p).a1 as u64, Ordering::SeqCst);
+    ensure!(LEFT_ID.load(Ordering::SeqCst) != 0, "the server is there");
+    Ok(())
+}
+
+/// What `timed` did after the test before this one: its server is ended and its handle closed.
+fn the_server_the_last_test_left_is_gone() -> Outcome {
+    let (h, id) = (
+        LEFT_H.load(Ordering::SeqCst),
+        LEFT_ID.load(Ordering::SeqCst),
+    );
+    ensure!(h != 0 && id != 0, "the test before this one ran");
+    let info = sys::object_info(h);
+    ensure!(
+        info.status != 0 || info.a1 as u64 != id,
+        "the server the last test left is still there"
+    );
+    Ok(())
+}
+
+/// The boot's cells are not used up by servers the tests leave: more than a boot has, one after another, each left open and ended
+/// by `reap_tracked`.
+fn servers_a_test_leaves_do_not_use_up_the_cells() -> Outcome {
     for round in 0..80 {
         let (p, root, _bi) = start_memfsd()
             .map_err(|_| detail("a server could not start: the cells are used up"))?;
-        let _ = root; // (left open, as the tests leave them)
+        root.close();
         reap_tracked();
         ensure!(
             sys::object_info(p).status != 0,
@@ -25580,8 +25612,16 @@ pub fn app_main() -> i32 {
             memfsd_exits_when_every_client_is_gone,
         ),
         (
-            "servers_a_test_leaves_are_ended_after_it",
-            servers_a_test_leaves_are_ended_after_it,
+            "a_server_is_left_running_by_a_test",
+            a_server_is_left_running_by_a_test,
+        ),
+        (
+            "the_server_the_last_test_left_is_gone",
+            the_server_the_last_test_left_is_gone,
+        ),
+        (
+            "servers_a_test_leaves_do_not_use_up_the_cells",
+            servers_a_test_leaves_do_not_use_up_the_cells,
         ),
         (
             "syscalls_stay_fast_with_many_live_processes",

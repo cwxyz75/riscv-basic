@@ -182,16 +182,24 @@ fn refuses_room(e: i32) -> bool {
     e == proto::file::status::QUOTA || e == Status::NoMemory.code() || e == Status::TimedOut.code()
 }
 
-/// Make a program's account from `src`, giving a refusal for want of room a little time to clear: what a program that has just ended
-/// held on the server is given back as the server takes the closes (and the kernel's credit for what it held), which is a moment
-/// after the shell has seen the program end, so a program started straight after another has room a moment later, not at once
-/// (T293: a command started right after a hog is the test of it). A refusal that lasts is the answer.
-fn mint_waiting(src: &mut Fs, l: &svc::Limits) -> Result<Fs, i32> {
-    let mut tries = 0;
+/// Make a program's account from `src` (the volume may allow its clients less than the program's rights, as a read-only mount does:
+/// then the account gets what the connection has). With `wait`, a refusal for want of room is given a little time to clear: what a
+/// program that has just ended held on the server is given back as the server takes the closes (and the kernel its credit), a
+/// moment after the shell has seen the program end, so a program started straight after another has room a moment later, not at
+/// once (T293: a command started right after a hog is the test of it). Only for the shell's own source: a program that starts a
+/// program holds what it holds and is blocked on this very call, so its refusal will not clear. A refusal that lasts is the answer.
+fn mint_account(src: &mut Fs, l: &svc::Limits, wait: bool) -> Result<Fs, i32> {
+    let deadline = sys::clock_get() + 1000;
     loop {
-        match src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
-            Err(e) if refuses_room(e) && e != Status::TimedOut.code() && tries < 50 => {
-                tries += 1;
+        let r = match src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
+            Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
+            other => other,
+        };
+        match r {
+            Err(e) if wait && refuses_room(e) && e != Status::TimedOut.code() => {
+                if sys::clock_get() >= deadline {
+                    return r;
+                }
                 io::nap(20);
             }
             other => return other,
@@ -1382,11 +1390,12 @@ impl Os {
             ..Accts::default()
         };
         let l = accts.limits;
+        let from_shell = parent.is_none();
         let minted = match parent.as_deref_mut() {
             Some(p) => p.accts.mem.as_mut(),
             None => self.full_root.as_mut(),
         }
-        .map(|src| mint_waiting(src, &l));
+        .map(|src| mint_account(src, &l, from_shell));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if refuses_room(e) => {
@@ -1444,20 +1453,13 @@ impl Os {
     ) -> Result<Fs, i32> {
         let l = accts.limits;
         if accts.on && !accts.vols.iter().any(|(n, _)| n == name) {
-            // (the volume may allow its clients less than the program's rights, as a read-only mount does: then the account gets
-            // what the connection has)
-            let mint =
-                |c: &mut Fs| match c.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
-                    Err(e) if e == Status::AccessDenied.code() => c.account_same_rights(&l),
-                    other => other,
-                };
             let minted = match parent.as_mut() {
                 Some(b) => b
                     .accts
                     .vols
                     .iter_mut()
                     .find(|(n, _)| n == name)
-                    .map(|(_, p)| mint(p)),
+                    .map(|(_, p)| mint_account(p, &l, false)),
                 None => match self.registry.as_mut() {
                     Some(r) => {
                         // a volume that cannot be opened is not made to wait a second time below
@@ -1467,7 +1469,7 @@ impl Os {
                             rights::ALL & !rights::PUBLISH,
                             sys::clock_get() + wait,
                         )?;
-                        let a = mint(&mut c);
+                        let a = mint_account(&mut c, &l, true);
                         c.close();
                         Some(a)
                     }

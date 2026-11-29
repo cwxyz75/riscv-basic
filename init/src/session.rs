@@ -279,8 +279,7 @@ pub fn start_stack(
                 alloc::format!("sessiond: clone of the root failed: {e}\n").as_bytes(),
             );
             root.close();
-            programs_root.close();
-            return Err(35);
+            return Err(35); // (`pending` closes `programs_root`)
         }
     };
     pending.0.push(sh_fs.ch);
