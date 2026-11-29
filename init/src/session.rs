@@ -98,6 +98,18 @@ const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
     stream_bytes: 0,
 };
 
+/// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
+/// it (a connection to memfsd or a channel left open would keep the server and the account behind it alive).
+struct Pending(Vec<u64>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        for &h in &self.0 {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
 pub fn kill_close(h: u64) {
     rt::sys::process_kill(h, -1);
     rt::sys::handle_close(h);
@@ -196,6 +208,7 @@ pub fn start_stack(
     };
     // the launcher: its only client is the shell
     let (launch_sh, launch_theirs) = chan()?;
+    let mut pending = Pending(alloc::vec![launch_sh]);
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
     let apps_for_launcher = sys::handle_duplicate(apps, Rights::MANAGE.0 | Rights::TRANSFER.0);
     sys::handle_close(apps);
@@ -258,6 +271,7 @@ pub fn start_stack(
         }
     };
     boot_root.close();
+    pending.0.push(programs_root.ch);
     let sh_fs = match root.clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE) {
         Ok(f) => f,
         Err(e) => {
@@ -265,10 +279,10 @@ pub fn start_stack(
                 alloc::format!("sessiond: clone of the root failed: {e}\n").as_bytes(),
             );
             root.close();
-            programs_root.close();
-            return Err(35);
+            return Err(35); // (`pending` closes `programs_root`)
         }
     };
+    pending.0.push(sh_fs.ch);
     // `/tmp`: a writable connection for the shell, which makes each program a private directory in it (UV2)
     let tmp_conn = root.open(
         b"tmp",
@@ -279,6 +293,9 @@ pub fn start_stack(
             | proto::file::rights::ENUMERATE,
     );
     root.close();
+    if let Ok(t) = &tmp_conn {
+        pending.0.push(t.ch);
+    }
     // `/dev`: the device directory server, one connection for the shell (best effort)
     let dev_conn = (|| -> Option<rt::fs::Fs> {
         let (dev_mine, dev_theirs) = chan().ok()?;
@@ -294,6 +311,9 @@ pub fn start_stack(
         d.close();
         c
     })();
+    if let Some(d) = &dev_conn {
+        pending.0.push(d.ch);
+    }
     // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
     // which the shell tells it about the programs it starts; the shell gets one connection to its root.
     let proc_conn = (|| -> Option<(rt::fs::Fs, u64)> {
@@ -316,6 +336,10 @@ pub fn start_stack(
         d.close();
         Some((c?, ctl_mine))
     })();
+    if let Some((c, ctl)) = &proc_conn {
+        pending.0.push(c.ch);
+        pending.0.push(*ctl);
+    }
     // the console server: the serial line, the terminal socket, the control channel (a session with a terminal socket of its
     // own has none: its shell reads a script from the socket)
     let mut term_init: Option<u64> = None;
@@ -326,7 +350,9 @@ pub fn start_stack(
                 return Err(36);
             }
             let (tty_console, tty_sh) = (tty.a1 as u64, tty.a2 as u64);
+            pending.0.push(tty_sh);
             let (ctl_console, ctl_sh) = chan()?;
+            pending.0.push(ctl_sh);
             let serial_dup = sys::handle_duplicate(serial, Rights::SAME.0);
             if serial_dup.status != 0 {
                 return Err(37);
@@ -436,6 +462,9 @@ pub fn start_stack(
         Some((r, s)) => (Some(r), Some(s)),
         None => (None, None),
     };
+    if let Some(r) = &sh_registry {
+        pending.0.push(r.ch);
+    }
     let mut sh_roles = alloc::vec![
         (Role::Tty, 0),
         (Role::ServiceFs, 1),
@@ -445,6 +474,7 @@ pub fn start_stack(
     let mut halt_init = None;
     if let Some(ctl_sh) = ctl_sh {
         let (hi, halt_sh) = chan()?;
+        pending.0.push(halt_sh);
         halt_init = Some(hi);
         sh_roles.push((Role::ServiceConsole, 3));
         sh_roles.push((Role::ServiceInit, 4));
@@ -471,6 +501,7 @@ pub fn start_stack(
         sh_roles.push((Role::ServiceProc, sh_handles.len() as u32));
         sh_handles.push(ctl);
     }
+    pending.0.clear(); // (the shell's startup message takes them)
     let sh = start_env(
         who.profile.shell.as_bytes(),
         sh_roles,

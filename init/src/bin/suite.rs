@@ -2147,6 +2147,47 @@ fn launch_image_with(
     Ok((proc, mine))
 }
 
+/// The service processes a test starts through the `start_*` helpers (`track`), with the object id each had when it was started:
+/// the suite ends them after the test (`reap_tracked`). A test ends with its connections open (a connection is a handle, and a handle
+/// is closed by hand), so a server such as memfsd, which ends when its last client is gone, would otherwise outlive the test, and the
+/// address-space cells a boot has are few (64 on the 256 MiB machine): the suite ran out of them, and every test after it that makes
+/// a process failed with NO_MEMORY (T293).
+const TRACKED_MAX: usize = 32;
+static TRACKED_H: [AtomicU64; TRACKED_MAX] = [const { AtomicU64::new(0) }; TRACKED_MAX];
+static TRACKED_ID: [AtomicU64; TRACKED_MAX] = [const { AtomicU64::new(0) }; TRACKED_MAX];
+
+fn track(p: u64) -> u64 {
+    let id = sys::object_info(p).a1 as u64;
+    for i in 0..TRACKED_MAX {
+        if TRACKED_H[i]
+            .compare_exchange(0, p, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            TRACKED_ID[i].store(id, Ordering::SeqCst);
+            return p;
+        }
+    }
+    // (a test that starts more servers than this keeps the rest: it is said, not silent)
+    sys::debug_write(b"suite: too many tracked servers in one test\n");
+    p
+}
+
+/// End and close every tracked process (not one whose handle the test closed, and the number was reused: the object id says).
+fn reap_tracked() {
+    for i in 0..TRACKED_MAX {
+        let h = TRACKED_H[i].swap(0, Ordering::SeqCst);
+        if h == 0 {
+            continue;
+        }
+        let id = TRACKED_ID[i].load(Ordering::SeqCst);
+        let info = sys::object_info(h);
+        if info.status == 0 && info.a1 as u64 == id {
+            sys::process_kill(h, -1);
+            sys::handle_close(h);
+        }
+    }
+}
+
 fn wait_ended(proc: u64, ticks: u64) -> Result<(), Detail> {
     let r = wait_signal(proc, sig::TERMINATED, ticks, "the process ended")?;
     ensure!(r.a1 as u32 & sig::TERMINATED != 0, "TERMINATED is set");
@@ -8907,11 +8948,13 @@ fn start_launcher() -> Result<(u64, u64, u64), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn the launcher: {e:?}"));
-        d
-    })?;
+    let p = rt::spawn::spawn(&image, &bytes, &[theirs])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn the launcher: {e:?}"));
+            d
+        })?;
     Ok((p, mine, bi))
 }
 
@@ -9177,11 +9220,13 @@ fn start_memfsd() -> Result<(u64, Fs, u64), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs, image_dup]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn memfsd: {e:?}"));
-        d
-    })?;
+    let p = rt::spawn::spawn(&image, &bytes, &[theirs, image_dup])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn memfsd: {e:?}"));
+            d
+        })?;
     Ok((p, Fs::new(mine), bi))
 }
 
@@ -9899,11 +9944,13 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
-        d
-    })?;
+    let p = rt::spawn::spawn(&image, &bytes, &[theirs])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn registryd: {e:?}"));
+            d
+        })?;
     Ok((p, Fs::new(mine)))
 }
 
@@ -10120,6 +10167,42 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
         Some(S::AccessDenied.code()),
         "an account cannot ask for more rights than its connection has"
     );
+    // The account of a connection whose rights the caller does not know (a read-only mount, say; the launcher and the shell make
+    // the account of each program's connections this way) has exactly the connection's rights: the read-only one cannot write
+    // or create, the writable one can.
+    let lim = svc::Limits {
+        conns: 2,
+        held_bytes: 1024,
+        inflight: 4,
+        stream_bytes: 0,
+    };
+    let mut same_ro = tmp_ro
+        .account_same_rights(&lim)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(same_ro.open(b"nope2", pfl::CREATE, prt::READ | prt::WRITE)),
+        Some(S::AccessDenied.code()),
+        "the account of a read-only connection cannot create"
+    );
+    ensure_eq!(
+        same_ro.open(b"note", 0, prt::READ).map(Fs::close),
+        Ok(()),
+        "but reads"
+    );
+    same_ro.close();
+    let mut same_rw = tmp
+        .account_same_rights(&lim)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut made = same_rw
+        .open(b"note2", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        made.write(0, b"y"),
+        Ok(1),
+        "the account of a writable connection writes"
+    );
+    made.close();
+    same_rw.close();
     tmp_ro.close();
     tmp.close();
     let a1 = a.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
@@ -10943,6 +11026,54 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
         ensure_eq!(a.status, 0, "reply {got}");
         ensure_eq!(a.payload.len(), 32 * 1024, "its length");
         got += 1;
+    }
+    Ok(())
+}
+
+/// A test that starts a server and returns with its connection open (a connection is a handle, and handles are closed by hand)
+/// leaves the server running unless the suite ends it: `reap_tracked`, which `timed` runs after every test. The boot has 64
+/// address-space cells for all its processes, so more servers than that, each left by a test, fail with NO_MEMORY unless they are
+/// ended (T293: the suite's own tests did exactly that, and every test that made a process after the last cell was gone failed).
+/// This test leaves one running and says which; the next one (`the_server_the_last_test_left_is_gone`) looks for it.
+static LEFT_H: AtomicU64 = AtomicU64::new(0);
+static LEFT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn a_server_is_left_running_by_a_test() -> Outcome {
+    let (p, root, _bi) = start_memfsd()?;
+    let _ = root; // (left open, as the tests leave them)
+    LEFT_H.store(p, Ordering::SeqCst);
+    LEFT_ID.store(sys::object_info(p).a1 as u64, Ordering::SeqCst);
+    ensure!(LEFT_ID.load(Ordering::SeqCst) != 0, "the server is there");
+    Ok(())
+}
+
+/// What `timed` did after the test before this one: its server is ended and its handle closed.
+fn the_server_the_last_test_left_is_gone() -> Outcome {
+    let (h, id) = (
+        LEFT_H.load(Ordering::SeqCst),
+        LEFT_ID.load(Ordering::SeqCst),
+    );
+    ensure!(h != 0 && id != 0, "the test before this one ran");
+    let info = sys::object_info(h);
+    ensure!(
+        info.status != 0 || info.a1 as u64 != id,
+        "the server the last test left is still there"
+    );
+    Ok(())
+}
+
+/// The boot's cells are not used up by servers the tests leave: more than a boot has, one after another, each left open and ended
+/// by `reap_tracked`.
+fn servers_a_test_leaves_do_not_use_up_the_cells() -> Outcome {
+    for round in 0..80 {
+        let (p, root, _bi) = start_memfsd()
+            .map_err(|_| detail("a server could not start: the cells are used up"))?;
+        root.close();
+        reap_tracked();
+        ensure!(
+            sys::object_info(p).status != 0,
+            "round {round}: the ended server's handle is closed"
+        );
     }
     Ok(())
 }
@@ -15924,11 +16055,13 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         ..Startup::default()
     };
     let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-    let p = rt::spawn::spawn(&image, &bytes, &[theirs, blk_ch]).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
-        d
-    })?;
+    let p = rt::spawn::spawn(&image, &bytes, &[theirs, blk_ch])
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
+            d
+        })?;
     Ok((p, Fs::new(mine)))
 }
 
@@ -17267,6 +17400,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         ..Startup::default()
     };
     let p = rt::spawn::spawn(&image, &s.encode().map_err(|_| msg_at(line!()))?, &[theirs])
+        .map(track)
         .map_err(|_| msg_at(line!()))?;
     let mut root = Fs::new(mine);
     let list = root.read_dir().map_err(|e| msg_e(e, line!()))?;
@@ -25478,6 +25612,18 @@ pub fn app_main() -> i32 {
             memfsd_exits_when_every_client_is_gone,
         ),
         (
+            "a_server_is_left_running_by_a_test",
+            a_server_is_left_running_by_a_test,
+        ),
+        (
+            "the_server_the_last_test_left_is_gone",
+            the_server_the_last_test_left_is_gone,
+        ),
+        (
+            "servers_a_test_leaves_do_not_use_up_the_cells",
+            servers_a_test_leaves_do_not_use_up_the_cells,
+        ),
+        (
             "syscalls_stay_fast_with_many_live_processes",
             syscalls_stay_fast_with_many_live_processes,
         ),
@@ -25912,6 +26058,7 @@ pub fn app_main() -> i32 {
         let t0 = sys::clock_get();
         let f0 = sys::debug_stat(150);
         let r = test();
+        reap_tracked();
         let ticks = sys::clock_get() - t0;
         let faults = sys::debug_stat(150) - f0;
         let ok = report(name, r);
