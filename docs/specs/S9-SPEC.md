@@ -1376,3 +1376,9 @@ H13 and H14 take their numbers from the RFC text and not from this file.
 **Not verified at all:** that S8 will be built as `NET-SPEC.md` says (it is a draft the owner has not accepted); every
 performance expectation; everything in section 4 beyond what the code reading supports, until step 1 runs.
 
+
+## Amendment 2026-11-29: open point 6 is closed, the kernel separates QUOTA from NO_MEMORY (OD188) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5a reopen and add a quota vs system limit error"); an agent may not amend a spec without it.**
+
+Section 9, "On the QUOTA status", and open point 6. The kernel now reports a job limit as QUOTA and an exhausted machine as NO_MEMORY (KERNEL-V1-SPEC amendment 2026-11-29). Open point 6 is closed. The C library maps both to `ENOMEM` unless a closer errno fits (`EDQUOT` for a file-system quota); the socket protocol's own `Quota` and `NoBuffers` replies are unchanged.

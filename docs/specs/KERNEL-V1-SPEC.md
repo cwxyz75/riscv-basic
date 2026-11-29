@@ -619,3 +619,9 @@ boot starts **no system servers** (no file system, no network stack, no session)
 servers it needs** (`devmgr` and the driver under test) and must tear them down itself before it ends. Such tests exercise kernel
 paths (device domains, vector grants, the teardown order) that a real driver reaches only through its supervisor, and the
 end-of-session leak oracles still find nothing live.
+
+## Amendment 2026-11-29: a job limit is QUOTA, an exhausted machine is NO_MEMORY (OD188, Q-REVIEWLEFT 5) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5a reopen and add a quota vs system limit error"); an agent may not amend a spec without it. The owner reopened this section of the frozen kernel's contract for this change.**
+
+Section 4.7 (Who pays), the third bullet. A call refused because the caller's job, or a job above it, is at one of its limits (pages, kernel bytes, objects, threads, processes, IPC bytes, handles) fails with a new status, **QUOTA**; other jobs are unaffected. A call refused because the machine has no memory to give (RAM itself, or a system-wide backstop derived from it) fails with **NO_MEMORY**. There is still no kernel out-of-memory killer. A caller that sees QUOTA can free its own memory or ask for a larger limit; one that sees NO_MEMORY can only back off and retry. Every syscall's error list in `docs/reference/SYSCALLS.md` names which of the two each refusal is.
