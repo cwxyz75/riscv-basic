@@ -85,7 +85,8 @@ const HOLD_TIMEOUT: u64 = 30_000;
 
 struct Launcher {
     core: Core<()>,
-    jobs: Option<u64>,
+    /// The job each program's job is made under.
+    jobs: u64,
 }
 
 impl Service for Launcher {
@@ -153,38 +154,32 @@ impl Launcher {
         let forwarded = &fwd[..];
         // Every program gets a job of its own under the launcher's (S4.5): it can make no other
         // process, only a few threads, and a bounded amount of memory, whatever it does.
-        let result = match self.jobs {
-            None => spawn::spawn_exact(&image, req.startup, forwarded),
-            Some(parent) => {
-                let j = sys::job_create(
-                    parent,
-                    &[
-                        PROGRAM_PROCESSES,
-                        PROGRAM_THREADS,
-                        PROGRAM_PAGES,
-                        0,
-                        PROGRAM_OBJECTS,
-                        PROGRAM_IPC_BYTES,
-                    ],
-                );
-                if j.status != 0 {
-                    close_all(forwarded);
-                    drop(image);
-                    return self.reply(key, txid, j.status, None);
-                }
-                let job = j.a1 as u64;
-                // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
-                // real-time budget. (Without this every job inherits the root's 63.)
-                let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-                // (PL8: the regions of its address space are a quota too, no constant)
-                let _ = sys::job_set_region_limit(job, PROGRAM_REGIONS);
-                let r = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
-                // (the process holds the job now; ours is not needed, and must not be kept: a
-                // handle to its own job's MANAGE would let the launcher outlive nothing useful)
-                sys::handle_close(job);
-                r
-            }
-        };
+        let j = sys::job_create(
+            self.jobs,
+            &[
+                PROGRAM_PROCESSES,
+                PROGRAM_THREADS,
+                PROGRAM_PAGES,
+                0,
+                PROGRAM_OBJECTS,
+                PROGRAM_IPC_BYTES,
+            ],
+        );
+        if j.status != 0 {
+            close_all(forwarded);
+            drop(image);
+            return self.reply(key, txid, j.status, None);
+        }
+        let job = j.a1 as u64;
+        // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
+        // real-time budget. (Without this every job inherits the root's 63.)
+        let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
+        // (PL8: the regions of its address space are a quota too, no constant)
+        let _ = sys::job_set_region_limit(job, PROGRAM_REGIONS);
+        let result = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
+        // (the process holds the job now; ours is not needed, and must not be kept: a
+        // handle to its own job's MANAGE would let the launcher outlive nothing useful)
+        sys::handle_close(job);
         drop(image);
         match result {
             // (the runtime owns the process handle from here: it closes it if the reply cannot go)
@@ -212,7 +207,11 @@ pub fn app_main() -> i32 {
     let Some(ch) = env.handle(Role::ServiceLaunch) else {
         return 3;
     };
-    let jobs = env.handle(Role::Job);
+    // (T294: every program runs in a job of its own, made under this one; a launcher without it would run programs in its own job, charged to
+    // whatever the launcher is charged to and bounded by nothing of theirs)
+    let Some(jobs) = env.handle(Role::Job) else {
+        return 4;
+    };
     let p = sys::port_create();
     if p.status != 0 {
         return 7;

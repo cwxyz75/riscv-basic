@@ -40,6 +40,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let mut base = 0u64;
     let mut stack_top = STACK_TOP;
     let mut lib = ksys::LibRange::default();
+    // The page tables this process's mappings can need, charged to its job as `process_map` charges them (T294: a frame no job pays for is a hole
+    // in the ledger): (where the region starts, the pages charged, where it ends).
+    let mut table_pages: Vec<(u64, u64, u64)> = Vec::new();
     let built = (|| -> Result<(), LoadError> {
         let mut random = |n: u64| crate::entropy::placement_below(n);
         if parsed.pie {
@@ -72,6 +75,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             aspace
                 .map_region(k.vmos, first * 4096, end - first, id, 0, seg.perms)
                 .map_err(|_| LoadError::NoMemory)?;
+            table_pages.push((first * 4096, (end - first) / 512 + 4, end * 4096));
         }
         let stack = k.vmos.create(k.jobs, STACK_PAGES);
         vmo_ids.push(stack);
@@ -85,10 +89,16 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 Perms::RW.user(),
             )
             .map_err(|_| LoadError::NoMemory)?;
+        table_pages.push((
+            stack_top - STACK_PAGES * 4096,
+            STACK_PAGES / 512 + 4,
+            stack_top,
+        ));
         // AB7: the system library, at a random place of its own
-        let (range, _) = super::syslib::map_into(k.mm, k.vmos, k.jobs, &mut aspace)
+        let (range, span) = super::syslib::map_into(k.mm, k.vmos, k.jobs, &mut aspace)
             .map_err(|_| LoadError::NoMemory)?;
         lib = range;
+        table_pages.push((range.base, span / 4096 / 512 + 4, range.base + span));
         Ok(())
     })();
     let (pid, tag, first_gen) = with_state(|s| {
@@ -143,6 +153,22 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     };
     // Every process starts with one handle, value 1: the bootstrap channel (SYSCALLS.md).
     let mut process = process;
+    // (boot: the records of the table charge, like the handle table above, are a failure to start if there is no memory for them)
+    #[allow(clippy::expect_used)]
+    // INVARIANT: boot code; a kernel that cannot make its first process's records cannot run
+    {
+        process
+            .table_charge
+            .try_insert(u64::MAX, 1)
+            .expect("memory for the first process's table charge");
+        for &(at, tables, end) in &table_pages {
+            assert!(
+                process.reserve_charge().is_ok(),
+                "memory for the first process's table charge"
+            );
+            process.add_charge(at, tables, end);
+        }
+    }
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
             &mut s.objs,
@@ -183,6 +209,16 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (the root job has no limits: these charges only keep its usage honest)
     let jobs = &mut *k.jobs;
     let _ = jobs.charge(JobId::ROOT, Resource::Processes, 1);
+    let _ = jobs.charge(
+        JobId::ROOT,
+        Resource::KernelBytes,
+        kcore::job::PROCESS_RECORD_BYTES,
+    );
+    let _ = jobs.charge(
+        JobId::ROOT,
+        Resource::Pages,
+        process.table_charge.values().sum::<u64>(),
+    );
     let _ = charge_thread(jobs, JobId::ROOT);
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     drop(k);

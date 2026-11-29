@@ -573,7 +573,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         let mut jobs = Jobs::new();
         let parent = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let j = jobs.create(parent, Limits::UNLIMITED).unwrap();
-        let (pages, threads) = (next(10_000), next(50));
+        let (pages, threads) = (8 + next(10_000), next(50)); // (kernel bytes come from pages: room for the thread's record)
         jobs.charge(j, Resource::Pages, pages).unwrap();
         jobs.charge(j, Resource::Threads, threads).unwrap();
         // (the parent holds some of its own, so its use is not the child's)
@@ -634,6 +634,44 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
             "round {round}: the credit puts it all back"
         );
     }
+}
+
+/// T294: a thread's record is charged as kernel bytes with the thread and given back with it (`THREAD_RECORD_BYTES`); a job with room for the slot and the
+/// stack but not the record refuses the thread and moves nothing.
+#[test]
+fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
+    use kcore::job::{Jobs, THREAD_RECORD_BYTES};
+    let mut jobs = Jobs::new();
+    // pages for the stack, kernel bytes (512 a page) for less than the record
+    let pages = THREAD_RECORD_BYTES / 512 - 1;
+    assert!(pages >= ksys::KSTACK_PAGES);
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert!(
+        ksys::charge_thread(&mut jobs, j).is_err(),
+        "not room for the record"
+    );
+    let u = jobs.usage(j).unwrap();
+    assert_eq!(
+        (u.threads, u.pages, u.get(Resource::KernelBytes)),
+        (0, 0, 0),
+        "nothing moved"
+    );
+    jobs.set_limits(j, Limits::UNLIMITED).unwrap();
+    ksys::charge_thread(&mut jobs, j).unwrap();
+    assert_eq!(
+        jobs.usage(j).unwrap().get(Resource::KernelBytes),
+        THREAD_RECORD_BYTES
+    );
+    ksys::credit_thread(&mut jobs, j);
+    assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);
 }
 
 /// Every live spawned stack of process 2, registered (as the kernel's spawner does in the same section), with its guard: (start, end, guard).

@@ -27,6 +27,7 @@ mod interactive;
 mod kmem;
 mod kstack;
 mod latency;
+mod ledger;
 mod pause;
 mod percpu;
 mod report;
@@ -255,6 +256,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             Err(detail) => tally.record(name, Err(&detail)),
         }
     }
+    ledger::init();
     let before = user::reported();
     #[cfg(all(feature = "interactive", not(feature = "release-suite")))]
     let report = interactive::run();

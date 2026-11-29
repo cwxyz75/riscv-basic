@@ -11,7 +11,7 @@ use kcore::fbox::FBox;
 use kcore::handle::HandleTable;
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, Quota};
-use kcore::job::{Jobs, Resource};
+use kcore::job::{Jobs, Resource, PROCESS_RECORD_BYTES};
 use kcore::pagetable::{PageTable, PhysMem};
 use kcore::Mm;
 use klock::aslock::AsCell;
@@ -80,6 +80,12 @@ fn charge_create(
         jobs.credit(job, Resource::Processes, 1);
         return Err(crate::job_status(e));
     }
+    // and the kernel's record of the process (T294)
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
+        jobs.credit(job, Resource::Pages, 1);
+        jobs.credit(job, Resource::Processes, 1);
+        return Err(crate::job_status(e));
+    }
     jobs.retain(job);
     Ok(job)
 }
@@ -87,6 +93,7 @@ fn charge_create(
 /// What `charge_create` charged, given back.
 fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
     jobs.credit(job, Resource::Pages, 1);
+    jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
     jobs.credit(job, Resource::Processes, 1);
     jobs.release(job);
 }
