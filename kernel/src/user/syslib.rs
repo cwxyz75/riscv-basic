@@ -123,15 +123,15 @@ pub(super) fn map_into(
     )
     .ok_or(Status::NoMemory)?;
     for (i, s) in lib.segs.iter().enumerate() {
-        if aspace
-            .map_region(vmos, base + s.first * 4096, s.pages, s.vmo, 0, s.perms)
-            .is_err()
-        {
+        if let Err(e) = aspace.map_region(vmos, base + s.first * 4096, s.pages, s.vmo, 0, s.perms) {
             // undo what is mapped: the regions start at known places
             for done in lib.segs.iter().take(i) {
                 let _ = aspace.unmap_region(mm, vmos, jobs, base + done.first * 4096);
             }
-            return Err(Status::NoMemory);
+            return Err(match e {
+                kcore::aspace::RegionError::Quota => Status::Quota,
+                _ => Status::NoMemory,
+            });
         }
     }
     Ok((

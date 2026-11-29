@@ -17,7 +17,7 @@ fn growth_is_charged_in_step_and_a_refusal_stops_the_table_growing_until_it_is_p
         match event_create(&mut reg, &mut t) {
             Ok(h) => handles.push(h),
             Err(e) => {
-                assert_eq!(e, Status::NoMemory);
+                assert_eq!(e, Status::Quota);
                 refused_at.get_or_insert(i);
                 break;
             }

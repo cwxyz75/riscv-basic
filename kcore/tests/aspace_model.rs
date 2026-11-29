@@ -616,7 +616,7 @@ fn committed_pages_are_charged_to_the_vmos_job_and_credited_back() {
             BASE + 3 * 4096,
             Access::Write
         ),
-        Err(FaultError::NoMemory)
+        Err(FaultError::Quota)
     );
     assert_eq!(jobs.usage(job).unwrap().pages, 3);
     assert_eq!(mm.db.free_count(), free_full);
@@ -638,7 +638,7 @@ fn committed_pages_are_charged_to_the_vmos_job_and_credited_back() {
             BASE + 16 * 4096,
             Access::Write
         ),
-        Err(FaultError::NoMemory)
+        Err(FaultError::Quota)
     );
     let free_root = vmos.create(&mut jobs, 1);
     aspace

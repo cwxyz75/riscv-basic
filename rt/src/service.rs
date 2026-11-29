@@ -274,7 +274,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait) | Some(Status::NoMemory) => {
+            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => {
                 match self
                     .conns
                     .hold(&mut self.accounts, key, bytes, handle, sys::clock_get())
@@ -310,7 +310,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(slot.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait) | Some(Status::NoMemory) => Sent::Held,
+            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => Sent::Held,
             _ => {
                 self.close_conn(key);
                 Sent::Closed
@@ -357,7 +357,7 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => self.bind(key, ch, false),
-            Some(Status::ShouldWait) | Some(Status::NoMemory)
+            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota)
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still full: keep it, with its first `since`

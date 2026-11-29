@@ -350,7 +350,7 @@ pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
                     return if done > 0 { Ok(done) } else { Err(EINTR) };
                 }
             }
-            Some(Status::NoMemory) => {
+            Some(Status::NoMemory) | Some(Status::Quota) => {
                 let now = sys::clock_get();
                 if now.saturating_sub(*nomem_since.get_or_insert(now)) >= 1000 {
                     return Err(12);

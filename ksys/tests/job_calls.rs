@@ -82,7 +82,7 @@ fn job_create_rows() {
     w.ok(nr::JOB_CREATE, [one, BASE, 0, 0, 0, 0]);
     assert_eq!(
         w.err(nr::JOB_CREATE, [one, BASE, 0, 0, 0, 0]),
-        Status::NoMemory,
+        Status::Quota,
         "the job allows one child job"
     );
     // and a child can never have more than its ancestor allows, whatever its own limits say
@@ -110,7 +110,7 @@ fn job_create_failure_leaks_no_job() {
     let live = w.jobs.live();
     assert_eq!(
         w.err(nr::JOB_CREATE, [root, BASE, 0, 0, 0, 0]),
-        Status::NoMemory
+        Status::Quota
     );
     assert_eq!(
         w.jobs.live(),

@@ -768,7 +768,7 @@ impl Stream {
                     }
                 }
                 // our own job's quota is spent: wait a little for the stack to drain what is queued
-                Some(Status::NoMemory) => {
+                Some(Status::NoMemory) | Some(Status::Quota) => {
                     if sys::clock_get() >= deadline {
                         return Err(NetError::TimedOut);
                     }

@@ -247,7 +247,7 @@ fn the_named_job_dma_charge_obeys_j1_and_j2() {
     let free = mm.db.free_count();
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 11, child),
-        Err(VmoError::NoMemory),
+        Err(VmoError::Quota),
         "the parent's limit binds the named child"
     );
     assert_eq!(

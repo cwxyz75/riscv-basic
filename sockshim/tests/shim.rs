@@ -28,6 +28,7 @@ fn the_errno_table_is_the_one_in_the_spec() {
     }
     assert_eq!(errno_of_kernel(-6), EAGAIN);
     assert_eq!(errno_of_kernel(-5), ENOBUFS);
+    assert_eq!(errno_of_kernel(-15), ENOBUFS, "QUOTA (OD188)");
     assert_eq!(errno_of_kernel(-7), EPIPE);
     // the Linux numbers the headers publish
     assert_eq!(

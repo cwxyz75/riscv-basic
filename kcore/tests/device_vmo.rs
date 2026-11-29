@@ -197,7 +197,7 @@ fn the_jobs_page_charge_follows_dma_exactly() {
     let used = |j: &kcore::job::Jobs| j.usage(job).unwrap().get(Resource::Pages);
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 7, job),
-        Err(VmoError::NoMemory),
+        Err(VmoError::Quota),
         "over the job limit"
     );
     assert_eq!(used(&jobs), 0, "a refused creation charges nothing");
@@ -206,7 +206,7 @@ fn the_jobs_page_charge_follows_dma_exactly() {
     assert_eq!(used(&jobs), 4);
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 3, job),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(used(&jobs), 4);
     vmos.release(&mut mm, &mut jobs, a).unwrap();
@@ -430,7 +430,7 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
         .unwrap();
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 6, small),
-        Err(VmoError::NoMemory),
+        Err(VmoError::Quota),
         "the job's limit"
     );
     assert_eq!(jobs.usage(small).unwrap().get(Resource::Pages), 0);

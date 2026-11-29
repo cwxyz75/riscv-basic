@@ -52,7 +52,7 @@ fn vmo_create_is_charged_to_the_job_and_a_failure_frees_the_vmo() {
     let before = w.mm.db.free_count();
     assert_eq!(
         w.err(nr::VMO_CREATE, [8 * 4096, 0, 0, 0, 0, 0]),
-        Status::NoMemory,
+        Status::Quota,
         "no object left in the job"
     );
     assert_eq!(

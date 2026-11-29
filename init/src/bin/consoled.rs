@@ -142,7 +142,7 @@ impl Console {
                     }
                     return true;
                 }
-                Some(Status::NoMemory) => {
+                Some(Status::NoMemory | Status::Quota) => {
                     self.retry = true;
                     if self.serial_w_bound {
                         // (a level-triggered binding would fire at once and spin)
@@ -208,7 +208,7 @@ impl Console {
                     }
                     return true;
                 }
-                Some(Status::NoMemory) => {
+                Some(Status::NoMemory | Status::Quota) => {
                     self.retry = true;
                     if self.tty_w_bound {
                         self.unbind(K_TTY_W);

@@ -179,7 +179,7 @@ pub fn stream_buffers_are_charged_to_the_client() -> Outcome {
     charged_to(false)
 }
 
-/// P2: a client whose job has almost no IPC quota left: the server's write is refused with NO_MEMORY while the end is still
+/// P2: a client whose job has almost no IPC quota left: the server's write is refused with QUOTA while the end is still
 /// WRITABLE, the server's retry rule keeps the attempts few, another client is unaffected, and the first resumes as it reads.
 pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let root = root_job()?;
@@ -210,7 +210,7 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let (n1, s1) = fill(e1);
     ensure_eq!(
         s1,
-        S::NoMemory.code(),
+        S::Quota.code(),
         "the poor client's quota, not its buffer, ended the writes"
     );
     ensure!(
@@ -219,7 +219,7 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     );
     ensure!(
         sys::object_signals(e1).a1 as u32 & sig::WRITABLE != 0,
-        "WRITABLE stays set at NO_MEMORY (so a level-triggered wait on it would spin)"
+        "WRITABLE stays set at QUOTA (so a level-triggered wait on it would spin)"
     );
     // the retry rule of S9-SPEC 4.4: 20 ms, doubling to 500 ms; count the attempts in two seconds
     let (mut attempts, mut delay) = (0u32, 20u64);
@@ -229,8 +229,8 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
         let w = sys::socket_write(e1, block.as_ptr(), block.len());
         ensure_eq!(
             w.status as i32,
-            S::NoMemory.code(),
-            "still no memory while the client does not read"
+            S::Quota.code(),
+            "still QUOTA while the client does not read"
         );
         nap(delay)?;
         delay = (delay * 2).min(500);

@@ -31,7 +31,7 @@ fn object_bodies_are_charged_refused_at_the_derived_limit_and_credited_back() {
         match ipc::channel_create_in(&mut reg, &mut table, &mut q) {
             Ok(pair) => made.push(pair),
             Err(e) => {
-                assert_eq!(e, Status::NoMemory);
+                assert_eq!(e, Status::Quota);
                 break;
             }
         }
@@ -77,7 +77,7 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
         match ipc::channel_create_in(&mut reg, &mut table, &mut q) {
             Ok(pair) => made.push(pair),
             Err(e) => {
-                assert_eq!(e, Status::NoMemory, "the parent's limit stops the child");
+                assert_eq!(e, Status::Quota, "the parent's limit stops the child");
                 break;
             }
         }

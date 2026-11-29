@@ -427,10 +427,8 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
     if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
         return err(Status::BadState);
     }
-    if e.mem(|_, _, jobs, _| iod::charge_create(jobs, job))
-        .is_err()
-    {
-        return err(Status::NoMemory);
+    if let Err(x) = e.mem(|_, _, jobs, _| iod::charge_create(jobs, job)) {
+        return err(x.status());
     }
     let made =
         e.iommu(|s, mem, regs, db| s.create(mem, regs, &mut DbFrames { db, mem }, device, job));
@@ -535,7 +533,7 @@ fn map_hold(
     job: JobId,
     (vmo, first, pages): (u64, u64, u64),
 ) -> Result<iod::MapCharge, Status> {
-    let charge = iod::charge_map(jobs, job, pages).map_err(|_| Status::NoMemory)?;
+    let charge = iod::charge_map(jobs, job, pages).map_err(|e| e.status())?;
     if let Err(x) = vmos.hold_for_io(vmo, first, pages) {
         charge.refund(jobs);
         return Err(match x {
@@ -919,6 +917,7 @@ fn dma_resolve<M: PhysMem>(
     match o.vmos.dma_begin(o.jobs, pages, job) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
+        Err(VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
     }
     o.jobs.retain(job);
@@ -1012,7 +1011,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             if d.destroyed || s.vector_state(dom, k) != Some(iod::VectorState::Free) {
                 return Err(Status::BadState);
             }
-            iod::charge_vector(c.jobs, d.job).map_err(|_| Status::NoMemory)?;
+            iod::charge_vector(c.jobs, d.job).map_err(|e| e.status())?;
             match c.vecs.grant_begin(c.ids, c.harts, dom, k, d.job) {
                 Ok(v) => Ok((v, dom, k)),
                 Err(_) => {

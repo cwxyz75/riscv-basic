@@ -3553,7 +3553,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
 }
 
 /// T207: a decommit inside the window a child inherits makes holes, and a hole's leaf is charged to the child's job: a job that cannot pay stops the
-/// call with NO_MEMORY, nothing changed.
+/// call with QUOTA, nothing changed.
 fn a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory() -> Outcome {
     let root = root_job()?;
     let parent = ok(sys::vmo_create(64), "a parent of 64 pages")?.a1 as u64;
@@ -3571,8 +3571,8 @@ fn a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory() -> Outcome {
     let before = job_use(tiny, 8)?.0;
     ensure_eq!(
         st(sys::vmo_decommit(child, 0, 4096)),
-        Some(S::NoMemory),
-        "no room for the hole's leaf"
+        Some(S::Quota),
+        "no room for the hole's leaf (QUOTA)"
     );
     ensure_eq!(job_use(tiny, 8)?.0, before, "nothing was charged");
     let mut b = [0u8; 1];
@@ -6082,6 +6082,12 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         "priority 64"
     );
     ensure_eq!(
+        st(sys::job_set_sched(g, 0, 0, 1024)),
+        Some(S::InvalidArgs),
+        "a maximum of 0 is refused (OD185)"
+    );
+    ensure_eq!(job_use(g, 6)?.0, 15, "and the refusal changed nothing");
+    ensure_eq!(
         st(sys::job_set_sched(g, 10, 0, 0)),
         Some(S::InvalidArgs),
         "weight 0"
@@ -6156,7 +6162,7 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
     Ok(())
 }
 
-/// A job's thread limit is reached with NO_MEMORY (PL8: there is no per-process constant any more: the job's `threads` level bounds the threads of a process,
+/// A job's thread limit is reached with QUOTA (PL8: there is no per-process constant any more: the job's `threads` level bounds the threads of a process,
 /// and the system-wide backstop bounds the rest), and the slots come back when the process ends. The threads of the child share one stack mapping (a slice each).
 fn thread_limit_and_slots_are_reused() -> Outcome {
     const LIMIT: u64 = 64;
@@ -6178,7 +6184,7 @@ fn thread_limit_and_slots_are_reused() -> Outcome {
         let top = base + (ts.len() as u64 + 1) * STACK_PAGES * 4096;
         let r = sys::thread_on_stack(p, entry, top, 16);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "the limit is NO_MEMORY");
+            ensure_eq!(st(r), Some(S::Quota), "the limit is QUOTA");
             break;
         }
         ensure!(
@@ -6515,7 +6521,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
 }
 
 /// PL8: a job's region quota bounds the regions of one address space of its processes (the quota replaces the constant): mapping one more VMO than it allows is
-/// NO_MEMORY, an unmap makes room, a lowered quota leaves what is mapped and refuses more, and `job_info` 11 reports the effective value.
+/// QUOTA, an unmap makes room, a lowered quota leaves what is mapped and refuses more, and `job_info` 11 reports the effective value.
 fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -6565,7 +6571,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         let v = vmo(1)?;
         let r = sys::process_map_anywhere(p, v, 0, 4096, PF_R | PF_W);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "the quota is NO_MEMORY");
+            ensure_eq!(st(r), Some(S::Quota), "the quota is QUOTA");
             sys::handle_close(v);
             break;
         }
@@ -6589,7 +6595,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     let v = vmo(1)?;
     ensure_eq!(
         st(sys::process_map_anywhere(p, v, 0, 4096, PF_R | PF_W)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "nothing more"
     );
     sys::handle_close(v);
@@ -8283,7 +8289,10 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         }
     }
     ensure!(
-        matches!(refused, Some(S::NoMemory) | Some(S::ShouldWait)),
+        matches!(
+            refused,
+            Some(S::NoMemory) | Some(S::Quota) | Some(S::ShouldWait)
+        ),
         "refused after {sent} messages with {refused:?}"
     );
     ensure!(
@@ -13740,7 +13749,7 @@ fn hostile_maps_until_its_job_refuses() -> Outcome {
                 let (s, io) = drv.map(drv.hs[1], drv.hs[3], 3)?;
                 match s {
                     Some(S::Ok) => ios.push(io),
-                    Some(S::NoMemory) => break,
+                    Some(S::Quota) => break,
                     other => ensure!(false, "map {}: {other:?}", ios.len()),
                 }
                 ensure!(ios.len() as u64 <= limit, "more mappings than the limit");
@@ -13823,7 +13832,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                             let (s, _) = drv.map(drv.hs[0], drv.hs[1], 3)?;
                             match s {
                                 Some(S::Ok) => n += 1,
-                                Some(S::NoMemory) => break,
+                                Some(S::Quota) => break,
                                 other => ensure!(false, "map {n}: {other:?}"),
                             }
                             ensure!(n <= 3, "past the parent's limit");
@@ -13836,7 +13845,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                             if st(g) == Some(S::Ok) {
                                 irqs.push(g.a1 as u64);
                             } else {
-                                ensure_eq!(st(g), Some(S::NoMemory), "vector {i}: the limit");
+                                ensure_eq!(st(g), Some(S::Quota), "vector {i}: the limit");
                                 break;
                             }
                         }
@@ -19361,7 +19370,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
             );
             ensure_eq!(
                 st(sys::vmo_create_dma_in(res, 4, small)),
-                Some(S::NoMemory),
+                Some(S::Quota),
                 "dma_in: past the job's pages"
             );
             // iodomain_create
@@ -19436,7 +19445,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                 );
                 ensure_eq!(
                     st(sys::iodomain_map(d, buf, 0, 1, 3)),
-                    Some(S::NoMemory),
+                    Some(S::Quota),
                     "map: past the job's I/O pages"
                 );
                 // iodomain_unmap
@@ -22332,7 +22341,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     let b = ok(sys::process_create_in(j), "second")?.a1 as u64;
     ensure_eq!(
         st(sys::process_create_in(j)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "a third process is over the limit"
     );
     // lowering the limit below usage keeps what exists and refuses more
@@ -22483,7 +22492,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     ensure_eq!(job_use(j, 2)?.0, 4, "charged now");
     ensure_eq!(
         st(sys::vmo_commit(v, 4 * 4096, 4 * 4096)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "four more pages would pass the six-page limit (all or nothing)"
     );
     ensure_eq!(job_use(j, 2)?.0, 4, "a refused commit changes nothing");
@@ -22576,7 +22585,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let other = ok(sys::vmo_create_in(4, b), "a VMO in b")?.a1 as u64;
     ensure_eq!(
         st(sys::vmo_write(other, 0, page.as_ptr(), 4096)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "no pages left for the sibling"
     );
     ensure_eq!(job_use(b, 2)?.0, 0, "a refused page is not charged");
@@ -22597,7 +22606,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     )?;
     ensure_eq!(
         st(sys::vmo_write(other, 4096, page.as_ptr(), 4096)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "over the lowered limit"
     );
     for h in [other, a, b, parent, root] {
@@ -22630,12 +22639,12 @@ fn job_kill_ends_every_process_below_and_forbids_more() -> Outcome {
     // nothing new may start in the killed subtree
     ensure_eq!(
         st(sys::process_create_in(top)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "no process in the killed job"
     );
     ensure_eq!(
         st(sys::process_create_in(low)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "none below it either"
     );
     job_use_settles(top, 0, 0, 500)?;
@@ -22701,7 +22710,7 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     let t = ok(sys::vmo_create_in(64, tiny), "a VMO in a tiny job")?.a1 as u64;
     let tb = job_use(tiny, 8)?.0;
     let r = sys::vmo_write(t, 0, b"x".as_ptr(), 1);
-    ensure_eq!(st(r), Some(S::NoMemory), "no room for the leaf");
+    ensure_eq!(st(r), Some(S::Quota), "no room for the leaf");
     ensure_eq!(job_use(tiny, 8)?.0, tb, "nothing was charged");
     ensure_eq!(job_use(tiny, 2)?.0, 0, "no page either");
     for h in [t, tiny, j, root] {
@@ -22805,7 +22814,7 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     for attempt in 1..=3 {
         ensure_eq!(
             st(sys::process_start(p, 0x1_0000, 0x1_0000 + 4096, theirs, 0)),
-            Some(S::NoMemory),
+            Some(S::Quota),
             "start {attempt} in a job with no threads"
         );
         // the bootstrap handle is still ours: nothing moved
@@ -22871,7 +22880,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let entry = child_entry(p)?;
     ensure_eq!(
         st(sys::thread_on_stack(p, entry, base + 4 * 4096, 16)),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "a thread whose stack does not fit the job"
     );
     // (nothing is charged: with the caller's stack already mapped the only charge is the thread's, all or nothing, and the stopped child
@@ -23855,7 +23864,7 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     loop {
         let r = sys::process_map(p, v, 0x1_0000_0000 + mapped * 0x20_0000, 0, 4096, PF_R);
         if r.status != 0 {
-            ensure_eq!(st(r), Some(S::NoMemory), "the mapping that did not fit");
+            ensure_eq!(st(r), Some(S::Quota), "the mapping that did not fit");
             break;
         }
         mapped += 1;
@@ -23902,7 +23911,7 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
     ensure_eq!(
         st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX])),
-        Some(S::NoMemory),
+        Some(S::Quota),
         "a fourth, anywhere below top"
     );
     sys::handle_close(c);

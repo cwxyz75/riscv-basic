@@ -274,6 +274,21 @@ int posix2_test(void) {
         CHECK(mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOSYS, "PROT_NONE is not supported");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
+    {
+        /* OD188: a program's job at one of its limits (here the objects or the regions: every anonymous mapping is a VMO and a region)
+           is QUOTA to the kernel and ENOMEM to C, the same errno as a machine that has no memory to give (NO_MEMORY). */
+        enum { MANY = 4000 };
+        static void *maps[MANY];
+        int made = 0;
+        errno = 0;
+        for (; made < MANY; made++) {
+            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) break;
+            maps[made] = p;
+        }
+        CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
+        for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+    }
     printf("posix2: %d failures\n", failures);
     return failures;
 }

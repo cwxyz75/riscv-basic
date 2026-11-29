@@ -395,7 +395,7 @@ fn process_map_over_the_page_limit_charges_nothing() {
     let v = w.vmo(1, JobId::ROOT);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
-        Status::NoMemory,
+        Status::Quota,
         "four table pages do not fit in three"
     );
     assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
@@ -651,7 +651,7 @@ fn process_self_gives_views_that_cannot_be_sent_away() {
             break;
         }
     }
-    assert_eq!(st, Some(Status::NoMemory));
+    assert_eq!(st, Some(Status::Quota));
 }
 
 // ---- the decisions of kill, suspend, job_kill and the scheduling calls ----
@@ -884,6 +884,11 @@ fn job_set_sched_rows() {
         Err(Status::AccessDenied),
         "SET_LIMITS is needed"
     );
+    // OD185: a maximum of 0 is refused before the handle, and changes nothing
+    let before = w.jobs.sched(sub);
+    assert_eq!(call(&mut w, jh, 0, 0, 1), Err(Status::InvalidArgs));
+    assert_eq!(call(&mut w, 0x999, 0, 0, 1), Err(Status::InvalidArgs));
+    assert_eq!(w.jobs.sched(sub), before, "a refusal changes nothing");
     assert_eq!(call(&mut w, jh, 5, 0, 100), Ok(sub));
     assert_eq!(w.jobs.sched(sub).unwrap().max_prio, 5);
     // a child cannot exceed its parent
@@ -1499,7 +1504,7 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     assert!(full > 0);
     assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, [v, 0, 4096, 0, snap, 0]),
-        Status::NoMemory
+        Status::Quota
     );
     assert_eq!(w.vmos.count(), vmos_before, "no VMO was made");
     assert!(!w.vmos.has_parent(id), "the source was not restructured");

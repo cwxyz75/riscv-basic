@@ -351,14 +351,14 @@ pub fn app_main() -> i32 {
             loop {
                 let v = rt::sys::vmo_create(256);
                 if v.status != 0 {
-                    return if v.status == -5 { pages } else { -1 };
+                    return if v.status == -15 { pages } else { -1 };
                 }
                 let vmo = v.a1 as u64;
                 let buf = [1u8; 4096];
                 for page in 0..256u64 {
                     let w = rt::sys::vmo_write(vmo, page * 4096, buf.as_ptr(), 4096);
                     if w.status != 0 {
-                        return if w.status == -5 { pages } else { -2 };
+                        return if w.status == -15 { pages } else { -2 };
                     }
                     pages += 1;
                 }
@@ -381,7 +381,7 @@ pub fn app_main() -> i32 {
             {
                 code |= 2;
             }
-            if rt::sys::process_create().status == -5 {
+            if rt::sys::process_create().status == -15 {
                 code |= 4;
             }
             return code;
@@ -422,7 +422,7 @@ pub fn app_main() -> i32 {
             loop {
                 let r = rt::sys::process_create();
                 if r.status != 0 {
-                    return if r.status == -5 { made } else { -1 };
+                    return if r.status == -15 { made } else { -1 };
                 }
                 made += 1;
             }
@@ -440,7 +440,7 @@ pub fn app_main() -> i32 {
             if first.status == 0 {
                 code |= 1;
             }
-            if second.status == -5 {
+            if second.status == -15 {
                 code |= 2;
             }
             return code;
@@ -453,7 +453,7 @@ pub fn app_main() -> i32 {
             loop {
                 let pair = rt::sys::socket_create();
                 if pair.status != 0 {
-                    return if pair.status == -5 {
+                    return if pair.status == -15 {
                         (queued / 1024) as i32
                     } else {
                         -1
@@ -462,7 +462,7 @@ pub fn app_main() -> i32 {
                 for _ in 0..32 {
                     let w = rt::sys::socket_write(pair.a1 as u64, block.as_ptr(), block.len());
                     if w.status != 0 {
-                        return if w.status == -5 {
+                        return if w.status == -15 {
                             (queued / 1024) as i32
                         } else {
                             -2
@@ -479,7 +479,7 @@ pub fn app_main() -> i32 {
             loop {
                 let e = rt::sys::event_create();
                 if e.status != 0 {
-                    return if e.status == -5 { made } else { -1 };
+                    return if e.status == -15 { made } else { -1 };
                 }
                 made += 1;
             }
@@ -2152,7 +2152,9 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
             return true;
         }
         use rt::abi::status::Status as St;
-        let waitable = w.status == St::ShouldWait as i32 || w.status == St::NoMemory as i32;
+        let waitable = w.status == St::ShouldWait as i32
+            || w.status == St::NoMemory as i32
+            || w.status == St::Quota as i32;
         if !waitable || rt::sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0 {
             rt::sys::handle_close(hs[0]);
             rt::sys::handle_close(hs[1]);

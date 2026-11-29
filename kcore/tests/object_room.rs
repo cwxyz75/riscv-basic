@@ -26,7 +26,7 @@ fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
     let live = reg.live();
     assert_eq!(
         vmo_object_create_with(&mut reg, &mut t, 3, Rights::READ, &mut q),
-        Err(Status::NoMemory)
+        Err(Status::Quota)
     );
     assert_eq!(reg.live(), live, "a refusal makes nothing");
 }
@@ -48,7 +48,7 @@ fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() 
     let live = reg.live();
     assert_eq!(
         thread_object_create_in(&mut reg, &mut t, 7, &mut q).err(),
-        Some(Status::NoMemory)
+        Some(Status::Quota)
     );
     assert_eq!(reg.live(), live, "a refusal makes nothing");
 }

@@ -225,6 +225,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
         VmoError::NotResizable => Status::AccessDenied,
         VmoError::HasChildren => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
+        VmoError::Quota => Status::Quota,
         VmoError::Busy => Status::ShouldWait,
         _ => Status::InvalidArgs,
     }
@@ -561,6 +562,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
         .unmap_begin(vmos, a[1], a[2])
         .map_err(|x| match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         })?;
     Ok(UnmapCall {
@@ -689,6 +691,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
         .map_err(|x| match x {
             kcore::aspace::ProtectError::Denied => Status::AccessDenied,
             kcore::aspace::ProtectError::TooMany => Status::NoMemory,
+            kcore::aspace::ProtectError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         })?;
     Ok(ProtectCall {
@@ -1131,6 +1134,7 @@ fn map_commit<M: PhysMem>(
         jobs.credit(target.job, Resource::Pages, tables);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
     }
@@ -1176,6 +1180,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
             VmoError::TooDeep => Status::BadState,
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
+            VmoError::Quota => Status::Quota,
             VmoError::Busy => Status::ShouldWait,
             _ => Status::InvalidArgs,
         })?;
@@ -1424,7 +1429,14 @@ fn target_room(target: &Process, jobs: &Jobs, vaddr: u64, pages: u64) -> Result<
             .region_limit(target.job)
             .min(abi::limits::MAX_REGIONS as u64)
     {
-        return Err(Status::NoMemory);
+        // (the job's own limit is QUOTA; the backstop `MAX_REGIONS` is NO_MEMORY)
+        return Err(
+            if jobs.region_limit(target.job) < abi::limits::MAX_REGIONS as u64 {
+                Status::Quota
+            } else {
+                Status::NoMemory
+            },
+        );
     }
     Ok(end)
 }
@@ -1507,6 +1519,7 @@ fn clone_source(
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::Busy => Status::ShouldWait,
             VmoError::NoMemory => Status::NoMemory,
+            VmoError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         }),
     }
@@ -1556,6 +1569,7 @@ fn clone_map<M: PhysMem, X: Machine>(
         undo(mm, vmos, jobs);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
     }
@@ -1854,7 +1868,10 @@ fn process_self<M: PhysMem, X: Machine>(
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let rights =
         Rights(Rights::MANAGE.0 | Rights::INSPECT.0 | Rights::WAIT.0 | Rights::DUPLICATE.0);
-    if p.handles.room() < 1 || p.handles.reserve(1).is_err() {
+    if p.handles.room() < 1 {
+        return Err(Status::Quota);
+    }
+    if p.handles.reserve(1).is_err() {
         return Err(Status::NoMemory);
     }
     // A process its parent created has a kill-on-close object (the parent's handle to it); the child's own view must not be
@@ -1900,9 +1917,12 @@ fn self_view(
     )?;
     // narrow the default rights: a self handle cannot be sent away (a table whose last free slot is on its last
     // generation refuses the replace: give the new object back)
-    let Ok(h) = p.handles.replace(objs, h, rights) else {
-        let _ = p.handles.close(objs, h);
-        return Err(Status::NoMemory);
+    let h = match p.handles.replace(objs, h, rights) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = p.handles.close(objs, h);
+            return Err(e);
+        }
     };
     if first {
         p.obj = Some(obj);

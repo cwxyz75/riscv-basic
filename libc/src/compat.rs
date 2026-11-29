@@ -519,7 +519,7 @@ fn map_flags(prot: c_int) -> Option<u64> {
 fn mem_errno(status: i32) -> c_int {
     use rt::abi::status::Status;
     match Status::from_code(status) {
-        Some(Status::NoMemory) | Some(Status::TooBig) => 12,
+        Some(Status::NoMemory) | Some(Status::Quota) | Some(Status::TooBig) => 12,
         Some(Status::AccessDenied) => 13,
         Some(Status::InvalidArgs) => 22,
         _ => 12,

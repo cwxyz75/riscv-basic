@@ -1,7 +1,7 @@
 //! Blocking helpers over sockets (S4-SPEC section 9): `read`/`write_all` that wait on the
 //! right signal. Stdio waits have no deadline (a slow pipe reader must not break a
-//! pipeline); only `NO_MEMORY` from the kernel's shared IPC budget is retried for a bounded
-//! time and then returned.
+//! pipeline); only `NO_MEMORY` from the kernel's shared IPC budget and `QUOTA` from the job's own
+//! queued-data limit (OD188) are retried for a bounded time and then returned.
 
 use crate::sys;
 use abi::limits::SOCKET_BUFFER;
@@ -14,6 +14,8 @@ pub enum IoError {
     PeerClosed,
     /// The shared IPC budget stayed exhausted for a full second.
     NoMemory,
+    /// The job's own queued-data limit stayed full for a full second (OD188).
+    Quota,
     Other(i32),
 }
 
@@ -64,11 +66,15 @@ pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
             Some(Status::ShouldWait) => {
                 wait(h, signals::WRITABLE | signals::PEER_CLOSED, u64::MAX)?
             }
-            Some(Status::NoMemory) => {
+            Some(s @ (Status::NoMemory | Status::Quota)) => {
                 let now = sys::clock_get();
                 let since = *nomem_since.get_or_insert(now);
                 if now.saturating_sub(since) >= 1000 {
-                    return Err(IoError::NoMemory);
+                    return Err(if s == Status::Quota {
+                        IoError::Quota
+                    } else {
+                        IoError::NoMemory
+                    });
                 }
                 nap(10);
             }

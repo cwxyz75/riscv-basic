@@ -167,6 +167,18 @@ pub enum JobError {
     TooManyJobs,
 }
 
+impl JobError {
+    /// The status a refusal reports (OD188, KERNEL-V1-SPEC 4.7): a limit of the job or of an ancestor is QUOTA; the system-wide backstop
+    /// on the number of jobs is NO_MEMORY (the machine has no more to give); a job that is gone is BAD_STATE.
+    pub const fn status(self) -> abi::status::Status {
+        match self {
+            JobError::Exceeded => abi::status::Status::Quota,
+            JobError::TooManyJobs => abi::status::Status::NoMemory,
+            JobError::NoSuchJob => abi::status::Status::BadState,
+        }
+    }
+}
+
 /// What a job may do with priority (SCHED-SMP-SPEC 4.9). Invariants (PR1, PR2): a job's values never exceed its
 /// parent's, so a thread's base priority (bounded by its job's `max_prio`) is bounded by every ancestor's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +209,7 @@ pub enum SchedError {
     NoSuchJob,
     /// A value above the parent's (PR2).
     AboveParent,
-    /// `max_prio` above 63 or `cpu_weight` outside 1 to 65536.
+    /// `max_prio` 0 or above 63, or `cpu_weight` outside 1 to 65536.
     Invalid,
 }
 
@@ -424,7 +436,10 @@ impl Jobs {
         let parent = self.rec(id).ok_or(SchedError::NoSuchJob)?.parent;
         // (an RT budget is a share of a 100 ms window: more than the window is meaningless, and without this the
         // root, which has no parent to bound it, could be given anything)
-        if s.max_prio > 63 || !(1..=65536).contains(&s.cpu_weight) || s.rt_budget > RT_WINDOW_NS {
+        if !(1..=63).contains(&s.max_prio)
+            || !(1..=65536).contains(&s.cpu_weight)
+            || s.rt_budget > RT_WINDOW_NS
+        {
             return Err(SchedError::Invalid);
         }
         if let Some(p) = parent.and_then(|p| self.rec(p)) {

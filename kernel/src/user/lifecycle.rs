@@ -82,11 +82,7 @@ fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
             .expect("a process lives while one of its threads does");
         // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
         // no table yet): clamp it now (PR1; review of task 8).
-        let max = kmem::jobs()
-            .jobs
-            .sched(p.job)
-            .map_or(63, |j| j.max_prio)
-            .max(1);
+        let max = kmem::jobs().jobs.sched(p.job).map_or(63, |j| j.max_prio);
         let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
         if late_clamp {
             thread::set_priority(thread::current(), max);
@@ -579,7 +575,7 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
 }
 
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
-/// leaves the table unable to grow, so the calls that insert handles say NO_MEMORY.
+/// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
 pub(super) fn settle_handle_table(growth_at_entry: u64) {
     // (the usual syscall grew no table anywhere while it ran: two loads and out, before the big lock is touched. `growth_at_entry` is the
     // count when this call began, kept by the call itself, so a thread that was switched to another hart meanwhile still compares its own)

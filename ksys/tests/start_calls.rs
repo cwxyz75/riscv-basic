@@ -250,7 +250,7 @@ fn every_refusal_changes_nothing() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = tight;
-    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::NoMemory));
+    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::Quota));
     assert_eq!((w.threads(tight), w.threads(JobId::ROOT)), (0, before.0));
     // the system-wide thread limit
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;

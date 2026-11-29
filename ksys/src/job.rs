@@ -11,13 +11,10 @@ use kcore::job::{IoResource, JobError, Limits, Resource};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::copy_from_user;
 
-/// What a failed ledger call looks like to a program: running into a limit is "out of memory" (the one resource-exhausted status),
-/// a job that is gone is a bad state.
+/// What a failed ledger call looks like to a program (OD188): running into a limit of the job or of an ancestor is QUOTA, the system-wide
+/// backstop on jobs NO_MEMORY, a job that is gone a bad state (`JobError::status`).
 pub fn job_status(e: JobError) -> Status {
-    match e {
-        JobError::Exceeded | JobError::TooManyJobs => Status::NoMemory,
-        JobError::NoSuchJob => Status::BadState,
-    }
+    e.status()
 }
 
 /// Read six limits (processes, threads, pages, jobs, objects, ipc_bytes: `u64::MAX` means none) from the 48 bytes of user memory at

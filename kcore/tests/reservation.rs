@@ -93,7 +93,7 @@ fn a_job_at_its_limit_is_refused_exactly_there_not_early() {
             Access::Write,
         ) {
             Ok(_) => {}
-            Err(FaultError::NoMemory) => break,
+            Err(FaultError::Quota) => break,
             Err(e) => panic!("{e:?}"),
         }
         got = vmos.committed_pages(id).unwrap();
