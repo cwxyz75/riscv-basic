@@ -97,11 +97,13 @@ pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
     jobs.credit(job, Resource::Pages, KSTACK_PAGES);
 }
 
-/// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio` (and at least 1: a user thread is
-/// never the idle priority).
+/// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:
+/// `job_set_sched` refuses 0), so no clamp reaches 0, the idle thread's priority.
 pub fn clamp_prio(jobs: &Jobs, job: JobId, want: u8) -> u8 {
     let max = jobs.sched(job).map_or(10, |s| s.max_prio);
-    want.min(max).max(1)
+    let p = want.min(max);
+    debug_assert!(p != 0, "a user thread's priority is never 0");
+    p
 }
 
 /// Register a thread start and return its token.

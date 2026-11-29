@@ -82,11 +82,7 @@ fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
             .expect("a process lives while one of its threads does");
         // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
         // no table yet): clamp it now (PR1; review of task 8).
-        let max = kmem::jobs()
-            .jobs
-            .sched(p.job)
-            .map_or(63, |j| j.max_prio)
-            .max(1);
+        let max = kmem::jobs().jobs.sched(p.job).map_or(63, |j| j.max_prio);
         let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
         if late_clamp {
             thread::set_priority(thread::current(), max);

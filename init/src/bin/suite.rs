@@ -6082,6 +6082,12 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         "priority 64"
     );
     ensure_eq!(
+        st(sys::job_set_sched(g, 0, 0, 1024)),
+        Some(S::InvalidArgs),
+        "a maximum of 0 is refused (OD185)"
+    );
+    ensure_eq!(job_use(g, 6)?.0, 15, "and the refusal changed nothing");
+    ensure_eq!(
         st(sys::job_set_sched(g, 10, 0, 0)),
         Some(S::InvalidArgs),
         "weight 0"

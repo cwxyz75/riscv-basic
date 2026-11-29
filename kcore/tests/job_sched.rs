@@ -35,7 +35,7 @@ fn random_walk_keeps_every_job_within_its_parent() {
                     let before: Vec<_> = ids.iter().map(|&j| jobs.sched(j)).collect();
                     let parent_s = jobs.parent(id).and_then(|p| jobs.sched(p));
                     let r = jobs.set_sched(id, want);
-                    let bad_value = want.max_prio > 63
+                    let bad_value = !(1..=63).contains(&want.max_prio)
                         || !(1..=65536).contains(&want.cpu_weight)
                         || want.rt_budget > 100_000_000;
                     let above = parent_s.is_some_and(|p| {
@@ -121,4 +121,29 @@ fn lowering_a_parent_lowers_its_whole_subtree() {
         jobs.set_sched(b, SchedLimits::ROOT),
         Err(SchedError::NoSuchJob)
     );
+}
+
+#[test]
+fn a_maximum_of_zero_is_refused_and_changes_nothing() {
+    // OD185: a job max_prio is 1 to 63; priority 0 is the idle thread.
+    let mut jobs = Jobs::new();
+    let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let b = jobs.create(a, Limits::UNLIMITED).unwrap();
+    let zero = SchedLimits {
+        max_prio: 0,
+        rt_budget: 0,
+        cpu_weight: 1024,
+    };
+    let all = [JobId::ROOT, a, b];
+    let before = all.map(|j| jobs.sched(j));
+    for j in all {
+        assert_eq!(jobs.set_sched(j, zero), Err(SchedError::Invalid));
+    }
+    assert_eq!(before, all.map(|j| jobs.sched(j)));
+    let one = SchedLimits {
+        max_prio: 1,
+        ..zero
+    };
+    assert_eq!(jobs.set_sched(a, one), Ok(()));
+    assert_eq!(jobs.sched(b).unwrap().max_prio, 1);
 }

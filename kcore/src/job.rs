@@ -197,7 +197,7 @@ pub enum SchedError {
     NoSuchJob,
     /// A value above the parent's (PR2).
     AboveParent,
-    /// `max_prio` above 63 or `cpu_weight` outside 1 to 65536.
+    /// `max_prio` 0 or above 63, or `cpu_weight` outside 1 to 65536.
     Invalid,
 }
 
@@ -424,7 +424,10 @@ impl Jobs {
         let parent = self.rec(id).ok_or(SchedError::NoSuchJob)?.parent;
         // (an RT budget is a share of a 100 ms window: more than the window is meaningless, and without this the
         // root, which has no parent to bound it, could be given anything)
-        if s.max_prio > 63 || !(1..=65536).contains(&s.cpu_weight) || s.rt_budget > RT_WINDOW_NS {
+        if !(1..=63).contains(&s.max_prio)
+            || !(1..=65536).contains(&s.cpu_weight)
+            || s.rt_budget > RT_WINDOW_NS
+        {
             return Err(SchedError::Invalid);
         }
         if let Some(p) = parent.and_then(|p| self.rec(p)) {

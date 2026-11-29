@@ -884,6 +884,11 @@ fn job_set_sched_rows() {
         Err(Status::AccessDenied),
         "SET_LIMITS is needed"
     );
+    // OD185: a maximum of 0 is refused before the handle, and changes nothing
+    let before = w.jobs.sched(sub);
+    assert_eq!(call(&mut w, jh, 0, 0, 1), Err(Status::InvalidArgs));
+    assert_eq!(call(&mut w, 0x999, 0, 0, 1), Err(Status::InvalidArgs));
+    assert_eq!(w.jobs.sched(sub), before, "a refusal changes nothing");
     assert_eq!(call(&mut w, jh, 5, 0, 100), Ok(sub));
     assert_eq!(w.jobs.sched(sub).unwrap().max_prio, 5);
     // a child cannot exceed its parent

@@ -1219,7 +1219,7 @@ fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
             }
         };
         if thread::priority_of(tid).is_some_and(|now| now > max) {
-            thread::set_priorities(&[(tid, max.max(1))]);
+            thread::set_priorities(&[(tid, max)]);
         }
     }
 }

@@ -180,7 +180,7 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 | job_root |  | `a1` handle |
 | job_set_limits | `a0` job, `a1` pointer to the limits |  |
 | job_set_region_limit | `a0` job, `a1` the most regions one address space of its processes may hold |  |
-| job_set_sched | `a0` job, `a1` max_prio 0-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
+| job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
 | object_info | `a0` handle | `a1` koid, `a2` peer koid |
 | object_signals | `a0` handle | `a1` the signal word |
 | object_wait | `a0` handle, `a1` mask, `a2` deadline | `a1` observed signals |
@@ -933,12 +933,12 @@ INVALID_ARGS (`which`).
 
 ### job_set_sched(job, max_prio, rt_budget_ns, cpu_weight) -> status
 
-Set a job's scheduling limits (slice SC, SCHED-SMP-SPEC 4.9). Needs SET_LIMITS. `max_prio` (0 to 63) is the highest **base**
+Set a job's scheduling limits (slice SC, SCHED-SMP-SPEC 4.9). Needs SET_LIMITS. `max_prio` (1 to 63) is the highest **base**
 priority any thread of the job may have (the real-time band, 32 to 63, therefore only exists in a job whose maximum reaches
 it); `rt_budget_ns` is real-time CPU per 100 ms window, enforced: when the job's threads of real-time base priority have run that long in a window they count as priority 31, round robin, until it ends, and a hart that has run real-time threads for 80 ms of a window gives the normal band the rest of it when the normal band has work; `cpu_weight` (1 to 65536) is stored
 for a later fair class. No value may exceed the parent job's (PR2: ACCESS_DENIED); a new job starts with its parent's values;
 **lowering `max_prio` lowers the base priority of every live thread in the job and below it that is above it, at once**
-(PR1: a job with maximum 0 still runs its threads at priority 1, the lowest a user thread has) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors, in order: INVALID_ARGS (`max_prio` above 63, `cpu_weight` outside 1
+(PR1: the maximum is at least 1, so no thread reaches 0, the idle thread's priority) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors, in order: INVALID_ARGS (`max_prio` 0 or above 63, refused with nothing changed (OD185), `cpu_weight` outside 1
 to 65536, `rt_budget_ns` above the window: all checked before the handle, T150); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no SET_LIMITS,
 or a value above the parent's). Tests: `thread_priority_is_bounded_by_the_job`,
 `kcore/tests/job_sched.rs`.
@@ -1389,7 +1389,7 @@ WRONG_TYPE; ACCESS_DENIED; BAD_STATE (ended). Every blocking call lists INTERRUP
 
 ### job_set_sched(job, max_prio, rt_budget_ns, cpu_weight) -> status
 
-Set a job's scheduling limits. Rights: SET_LIMITS. `max_prio` 0 to 63 and `rt_budget_ns` (per 100 ms window) must not
+Set a job's scheduling limits. Rights: SET_LIMITS. `max_prio` 1 to 63 (0 is INVALID_ARGS, OD185) and `rt_budget_ns` (per 100 ms window) must not
 exceed the parent job's; `cpu_weight` 1 to 65536 (reserved for the fair class; stored). Lowering `max_prio` lowers the
 base priority of every thread in the job and its descendants that is above it. Errors: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED (no SET_LIMITS; or a value above the parent's); INVALID_ARGS. `job_info` gains selectors 6 (`max_prio`),
