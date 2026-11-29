@@ -164,3 +164,23 @@ fn the_pool_is_still_the_server_wide_limit() {
         "the root owner may use the whole pool"
     );
 }
+
+#[test]
+fn deleting_the_file_of_an_owner_nothing_else_holds_still_credits_every_owner_above() {
+    let mut fs = small();
+    let a = fs.owner_open(ROOT_OWNER).unwrap();
+    let a1 = fs.owner_open(a).unwrap();
+    fs.set_actor(a1);
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    fs.write(f, 0, &vec![3u8; CHUNK]).unwrap();
+    fs.owner_release(a1);
+    fs.owner_release(a); // the file is all that holds them
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, CHUNK);
+    fs.unlink(ROOT, b"f").unwrap();
+    assert_eq!(
+        fs.owner_usage(ROOT_OWNER).unwrap().0,
+        0,
+        "the root is credited though the owners went with the file"
+    );
+    assert_eq!(fs.bytes_used(), 0);
+}

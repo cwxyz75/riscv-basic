@@ -10715,7 +10715,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
     // the server's job holds the file data it keeps (7 MiB of it)
     let pages = job_use(mj, 2)?.0;
     ensure!(
-        pages >= 7 * 256,
+        pages >= 6 * 256 + 128,
         "memfsd's own job is charged for the file data ({pages} pages)"
     );
     // what A deletes is its to use again

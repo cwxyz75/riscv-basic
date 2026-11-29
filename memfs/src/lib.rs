@@ -452,7 +452,7 @@ impl Fs {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let Some(o) = self.owners.get(&c) else {
-                return true;
+                return false; // fail closed: an owner that is gone has no room
             };
             if o.used.checked_add(grow).is_none_or(|u| u > o.limit) {
                 return false;
@@ -830,11 +830,14 @@ impl Fs {
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
                 self.meta -= n.cost + n.attr_cost;
+                // credit before release: the release can remove an owner nothing else holds, and the credit then has no one to credit
+                if let Data::File(b) = &n.data {
+                    self.owner_credit(n.owner, b.len);
+                }
                 self.owner_release(n.owner);
                 match &n.data {
                     Data::File(b) => {
                         self.bytes -= b.len;
-                        self.owner_credit(n.owner, b.len);
                     }
                     // Defence in depth: whatever a dying directory still names dies with it.
                     Data::Dir(m) => {
