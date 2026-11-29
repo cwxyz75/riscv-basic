@@ -21,7 +21,7 @@ use svc::Limits as Limits2;
 /// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
 /// replies held for clients that have no room (all connections together). With the file quota (8 MiB), the
 /// name budget (2 MiB) and this, the worst case fits the heap; a connection that would push the total over is
-/// dropped. (Per-account limits come with the `Account` op; every connection is in the root account for now.)
+/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
 const POOL: Limits2 = Limits2 {
     conns: 200,
     held_bytes: 2 * 1024 * 1024,

@@ -295,16 +295,59 @@ impl Fs {
             &[],
             Some(theirs),
         ) {
-            Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
-                sys::handle_close(mine);
-                Err(r.status)
+                // (a reply carries no handle; one that does is a misbehaving server's, and ours to close)
+                if let Some(h) = r.handle {
+                    sys::handle_close(h);
+                }
+                if r.status == 0 {
+                    Ok(Fs::new(mine))
+                } else {
+                    sys::handle_close(mine);
+                    Err(r.status)
+                }
             }
             Err(e) => {
                 sys::handle_close(mine);
                 Err(e)
             }
         }
+    }
+
+    /// Like [`Fs::account`], but the new connection has **this connection's own rights**, which the caller does not know
+    /// (the launcher gets directory connections it did not make). The wire has no "same rights", so the rights are found by
+    /// asking: everything first, and if that is denied, each right alone (`ACCOUNT` is refused with `AccessDenied` before it
+    /// changes anything; a probe that succeeds is closed again, and the server gives its account back). A server that does not
+    /// serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no rights at all:
+    /// both are `Err` and the caller keeps what it has.
+    pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
+        let denied = abi::status::Status::AccessDenied.code();
+        let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
+        match self.account(conns, inflight, held, file::rights::ALL) {
+            Err(e) if e == denied => {}
+            other => return other,
+        }
+        let mut mask = 0;
+        for bit in [
+            file::rights::READ,
+            file::rights::WRITE,
+            file::rights::ENUMERATE,
+            file::rights::CREATE,
+            file::rights::PUBLISH,
+        ] {
+            match self.account(conns, inflight, held, bit) {
+                Ok(probe) => {
+                    probe.close();
+                    mask |= bit;
+                }
+                Err(e) if e == denied => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if mask == 0 {
+            return Err(denied);
+        }
+        self.account(conns, inflight, held, mask)
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens
