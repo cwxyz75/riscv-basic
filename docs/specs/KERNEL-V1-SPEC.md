@@ -625,3 +625,18 @@ end-of-session leak oracles still find nothing live.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5a reopen and add a quota vs system limit error"); an agent may not amend a spec without it. The owner reopened this section of the frozen kernel's contract for this change.**
 
 Section 4.7 (Who pays), the third bullet. A call refused because the caller's job, or a job above it, is at one of its limits (pages, kernel bytes, objects, threads, processes, IPC bytes, handles) fails with a new status, **QUOTA**; other jobs are unaffected. A call refused because the machine has no memory to give (RAM itself, or a system-wide backstop derived from it) fails with **NO_MEMORY**. There is still no kernel out-of-memory killer. A caller that sees QUOTA can free its own memory or ask for a larger limit; one that sees NO_MEMORY can only back off and retry. Every syscall's error list in `docs/reference/SYSCALLS.md` names which of the two each refusal is.
+
+## Amendment 2026-11-29: commit accounting; no lazy touch fails for want of a frame (OD187, OD192) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29: "4 b" and "i will accept all your recommendations on T294 questions"); an agent may not amend a spec without it.**
+
+Section 4.7 (Who pays). Memory is **commit-accounted**. A job's page limit is a cap on the memory the job has committed. The machine's commit limit is its RAM frames less the kernel's own reserve; there is no swap. Memory is charged when it is committed, not when it is first touched, and the call that commits it fails with QUOTA (a job limit) or NO_MEMORY (the commit limit), changing nothing:
+
+* An ordinary VMO is charged its whole size at `vmo_create`, and again for what it gains when it grows.
+* A VMO made with the new flag **RESERVE** is charged nothing; its pages are committed by `vmo_commit` before they are used. Touching an uncommitted page of a RESERVE VMO is a fault that ends the process: a program bug, not an exhausted machine.
+* A writable copy-on-write child (`vmo_create_child`, `process_clone_region`) is charged its whole size when it is made, since each of its pages may need a private copy.
+* A pager-backed VMO is charged page by page as `pager_supply` delivers; a supply the VMO's job cannot pay fails, and the pager reports it with `pager_fail`. The kernel reclaims no pages.
+* The page tables a committed mapping needs, the kernel stacks, object bodies, handle tables, FP and vector state, queued data and pager requests are charged when the call that needs them is made, as before.
+* Every frame in use is charged to some job: the root services, the programs `init`'s launcher starts, and every kernel object.
+
+A fault on committed memory always finds its frame, so no process ends because the machine ran out; the only touch that ends a process is one outside committed memory. In user space, the C library's anonymous `mmap` and `malloc` commit at once, and memfsd's file data is charged to memfsd's own job, each client held to a per-account file-bytes quota.

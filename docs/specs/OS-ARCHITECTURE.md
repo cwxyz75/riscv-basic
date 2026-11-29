@@ -767,3 +767,9 @@ Line numbers are those of this file as it stood on 2026-11-25.
    ranges IOMMU-SPEC 2.6 admits. The second is superseded: a driver's whole authority over its device is the VMO of its register BAR, one
    interrupt handle per granted vector, its DMA VMOs, and a handle to its device's domain with the map and unmap rights only (IOMMU-SPEC 9). It
    holds no control right on the domain and nothing that names a physical address, an interrupt identity or configuration space.
+
+## Amendment 2026-11-29: a request that timed out may still have taken effect, in every protocol (OD189, OD193) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29: "5b yes" and "i will accept all your recommendations ... on T296"); an agent may not amend a spec without it.**
+
+Every IPC protocol of the system follows one rule, whichever document defines it (the file, service-directory and runtime protocols of S4, SD and R, and equally the network, block, device-manager, launch, spawn, console and terminal protocols). A client that stops waiting for a reply (a timeout, a cancelled wait, a closed handle) does not know whether the server acted: the request may or may not have taken effect. Every request that changes state is therefore either idempotent (doing it twice leaves the same state as doing it once) or carries a request id chosen by the client; the server remembers the outcome of a connection's recent request ids, and a retry with an id it remembers returns the first outcome without acting again. Requests that only read are always safe to retry. Each request's description says which of the two it is.
