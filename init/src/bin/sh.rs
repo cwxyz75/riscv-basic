@@ -176,28 +176,27 @@ fn drop_stdio(stdio: Stdio) {
 const SPAWN_DEPTH: u8 = 4;
 const SPAWN_LIVE: usize = 32;
 
-/// The program limits the shell sets (T293, OD191, R-SPEC section 4): R-SPEC's default of 16 connections and 64 KiB held for a
-/// server's account of a program, and a larger account for the few programs that are known to open many files at once. A program
-/// the shell starts for a program gets at most what its starter's account has (the starter's account is the outer cap).
-fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
-    let mut l = svc::DEFAULT_LIMITS;
-    match prog {
-        b"busybox" | b"ctest" => l.conns = 64,
-        b"sqlite3" | b"lua" => l.conns = 32,
-        _ => {}
-    }
-    if let Some(c) = cap {
-        l.conns = l.conns.min(c.conns);
-        l.held_bytes = l.held_bytes.min(c.held_bytes);
-        l.inflight = l.inflight.min(c.inflight);
-    }
-    l
-}
-
 /// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
 /// program is not given connections outside its account (the launcher does the same).
 fn refuses_room(e: i32) -> bool {
     e == proto::file::status::QUOTA || e == Status::NoMemory.code() || e == Status::TimedOut.code()
+}
+
+/// Make a program's account from `src`, giving a refusal for want of room a little time to clear: what a program that has just ended
+/// held on the server is given back as the server takes the closes (and the kernel's credit for what it held), which is a moment
+/// after the shell has seen the program end, so a program started straight after another has room a moment later, not at once
+/// (T293: a command started right after a hog is the test of it). A refusal that lasts is the answer.
+fn mint_waiting(src: &mut Fs, l: &svc::Limits) -> Result<Fs, i32> {
+    let mut tries = 0;
+    loop {
+        match src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
+            Err(e) if refuses_room(e) && e != Status::TimedOut.code() && tries < 50 => {
+                tries += 1;
+                io::nap(20);
+            }
+            other => return other,
+        }
+    }
 }
 
 /// The rights of a program's account root (the shell's source for its connections): what any of them may have, a directory read and
@@ -1128,7 +1127,7 @@ impl Os {
                 }
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
-                    HostError::Other(ref m) if m == "quota" => proto::file::status::QUOTA,
+                    HostError::Other(ref m) if m.starts_with("quota") => proto::file::status::QUOTA,
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1378,7 +1377,7 @@ impl Os {
         // The program's account on the memory filesystem: made from the shell's full root, or (a program started by a program)
         // from its starter's own account, so that it is charged to it and the starter's limit holds for all that it starts.
         let mut accts = Accts {
-            limits: program_limits(prog, parent.as_deref().map(|p| p.accts.limits)),
+            limits: shell_core::program_limits(prog, parent.as_deref().map(|p| p.accts.limits)),
             on: true,
             ..Accts::default()
         };
@@ -1387,12 +1386,12 @@ impl Os {
             Some(p) => p.accts.mem.as_mut(),
             None => self.full_root.as_mut(),
         }
-        .map(|src| src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS));
+        .map(|src| mint_waiting(src, &l));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
             Some(Err(e)) if refuses_room(e) => {
                 drop_stdio(stdio);
-                return Err(HostError::Other(String::from("quota")));
+                return Err(HostError::Other(format!("quota (memory filesystem: {e})")));
             }
             _ => {}
         }
@@ -1800,7 +1799,7 @@ impl Os {
                         Err(e) if refuses_room(e) => {
                             sys::handle_close(vmo);
                             close_all(&forward);
-                            return Err(HostError::Other(String::from("quota")));
+                            return Err(HostError::Other(format!("quota (volume: {e})")));
                         }
                         Err(_) => None,
                     };

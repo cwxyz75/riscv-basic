@@ -5,3 +5,4 @@ edition = "2021"
 description = "OS track: the pure half of the shell (S4-SPEC section 8): line grammar and lexical paths. no_std, no unsafe, host-tested."
 
 [dependencies]
+svc = { path = "../svc" }

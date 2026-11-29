@@ -182,6 +182,25 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
     }
 }
 
+/// The limits the shell sets on a program's account at each file server (T293, OD191, R-SPEC section 4): R-SPEC's default of 16
+/// connections, 64 KiB held and 16 requests in flight, and a larger account for the few programs that are known to open many
+/// files at once. `cap` is the account of the program that starts this one (a program started by a program), the outer cap: nothing
+/// in it is more than the starter's, so what all a program starts holds together stays within the program's own limit.
+pub fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
+    let mut l = svc::DEFAULT_LIMITS;
+    match prog {
+        b"busybox" | b"ctest" => l.conns = 64,
+        b"sqlite3" | b"lua" => l.conns = 32,
+        _ => {}
+    }
+    if let Some(c) = cap {
+        l.conns = l.conns.min(c.conns);
+        l.held_bytes = l.held_bytes.min(c.held_bytes);
+        l.inflight = l.inflight.min(c.inflight);
+    }
+    l
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -206,6 +225,41 @@ mod tests {
         v.iter()
             .map(|s| s.iter().map(|w| String::from(*w)).collect())
             .collect()
+    }
+
+    #[test]
+    fn program_limits_are_the_default_but_for_the_programs_known_to_need_more() {
+        let d = svc::DEFAULT_LIMITS;
+        assert_eq!(program_limits(b"ls", None), d);
+        assert_eq!(program_limits(b"probe", None), d);
+        // the larger accounts of the programs that open many files at once
+        assert_eq!(program_limits(b"busybox", None).conns, 64);
+        assert_eq!(program_limits(b"ctest", None).conns, 64);
+        assert_eq!(program_limits(b"sqlite3", None).conns, 32);
+        assert_eq!(program_limits(b"lua", None).conns, 32);
+        // and nothing else is larger (the held bytes and the requests in flight stay the default)
+        assert_eq!(program_limits(b"busybox", None).held_bytes, d.held_bytes);
+        assert_eq!(program_limits(b"busybox", None).inflight, d.inflight);
+    }
+
+    #[test]
+    fn a_started_program_gets_no_more_than_its_starter_has() {
+        let starter = svc::Limits {
+            conns: 16,
+            held_bytes: 32 * 1024,
+            inflight: 8,
+            stream_bytes: 0,
+        };
+        let l = program_limits(b"busybox", Some(starter));
+        assert_eq!((l.conns, l.held_bytes, l.inflight), (16, 32 * 1024, 8));
+        // a starter with more than the default does not give its child more than the child's own limit
+        let big = svc::Limits {
+            conns: 64,
+            held_bytes: 1 << 20,
+            inflight: 64,
+            stream_bytes: 0,
+        };
+        assert_eq!(program_limits(b"ls", Some(big)), svc::DEFAULT_LIMITS);
     }
 
     #[test]
