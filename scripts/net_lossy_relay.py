@@ -2,15 +2,18 @@
 """A lossy relay between the guest's QEMU and the slirp QEMU (S9-SPEC 3.1, Q30).
 
 Both QEMUs speak QEMU's socket-netdev framing (a 4-byte big-endian length, then one Ethernet frame). The relay listens for the
-guest's QEMU (`-netdev socket,connect=`), connects to the slirp QEMU (`-netdev socket,listen=`) and forwards frames both ways,
+guest's QEMU (`-netdev stream,server=off`), connects to the slirp QEMU (`-netdev stream,server=on`) and forwards frames both ways,
 dropping, duplicating, reordering and delaying them from a seeded generator, so a run can be repeated. Only IPv4 TCP frames are
 disturbed: ARP, DHCP, ICMP and UDP pass untouched (the TCP stack is what is under test, and the link comes up cleanly).
 
-    net_lossy_relay.py --listen PORT --slirp PORT --seed N [--loss P] [--dup P] [--reorder P] [--delay MS]
+    net_lossy_relay.py --listen PATH --slirp PATH --seed N [--loss P] [--dup P] [--reorder P] [--delay MS]
+
+Both are unix sockets (a loopback port chosen by its number could be taken by another socket before its listener bound it). The
+listening socket is bound under a temporary name and renamed to PATH once it listens, so PATH existing means it can be connected to.
 
 Probabilities are fractions (0.02 is two percent). `--selftest` checks the framing and the disturbances without a QEMU.
 """
-import argparse, heapq, random, selectors, socket, struct, sys, time
+import argparse, heapq, os, random, selectors, socket, struct, sys, time
 
 
 def is_tcp(frame: bytes) -> bool:
@@ -63,15 +66,29 @@ class Side:
         return res
 
 
-def relay(listen_port, slirp_port, dist, quiet=False):
-    ls = socket.socket()
-    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ls.bind(("127.0.0.1", listen_port))
+def connect_unix(path, wait=10.0):
+    end = time.monotonic() + wait
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(path)
+            return s
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.05)
+
+
+def relay(listen_path, slirp_path, dist, quiet=False):
+    slirp = connect_unix(slirp_path)
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ls.bind(listen_path + ".tmp")
     ls.listen(1)
-    slirp = socket.create_connection(("127.0.0.1", slirp_port), timeout=10)
-    slirp.settimeout(None)
+    os.rename(listen_path + ".tmp", listen_path)
     guest_sock, _ = ls.accept()
     ls.close()
+    os.unlink(listen_path)
     sides = {"guest": Side(guest_sock, "guest"), "slirp": Side(slirp, "slirp")}
     peer = {"guest": "slirp", "slirp": "guest"}
     sel = selectors.DefaultSelector()
@@ -139,8 +156,8 @@ def selftest():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--listen", type=int)
-    ap.add_argument("--slirp", type=int)
+    ap.add_argument("--listen")
+    ap.add_argument("--slirp")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--loss", type=float, default=0.02)
     ap.add_argument("--dup", type=float, default=0.01)

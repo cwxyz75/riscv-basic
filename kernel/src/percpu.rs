@@ -75,6 +75,10 @@ pub struct PerHart {
     pub bkl_depth: kcore::ticket::Depth,
     /// What this hart holds (a stack of lock classes), for the lock-order checker.
     pub held: HeldCell,
+    /// The order test is probing on this hart (`bkl::order_check`): a violation the checker finds here is counted in
+    /// `order_probe_hits` instead of panicking. Per hart, so a real violation on another hart still panics meanwhile.
+    pub order_probing: core::sync::atomic::AtomicBool,
+    pub order_probe_hits: AtomicU32,
     /// The device identities this hart claimed from its interrupt file and has not delivered yet (IOMMU4): here, not on the trap's stack
     /// (KT13). Only this hart touches it, in its trap path with interrupts off.
     pub claimed: kcore::msiid::IdSet,
@@ -127,6 +131,11 @@ pub struct PerHart {
     pub vs_buf: AtomicUsize,
     /// Spin iterations in the current wait for a lock (the deadlock detector's counter).
     pub spins: AtomicU64,
+    /// What the deadlock detector saw when the current wait began (T266, T212): the big lock's owner (hart + 1, 0 none), that hart's
+    /// `bkl_takes` and this hart's clock (ns), so the report can say whether the owner held the lock the whole time.
+    pub spin_owner: AtomicU64,
+    pub spin_owner_takes: AtomicU64,
+    pub spin_at: AtomicU64,
     /// The lock class this hart last asked for (diagnostics for the deadlock detector).
     pub last_class: AtomicU32,
     /// This hart's magazines of free slab objects, one per size class (MM4): touched only by this hart with interrupts off.
@@ -276,6 +285,8 @@ impl PerHart {
             tp_seen: AtomicUsize::new(0),
             bkl_depth: kcore::ticket::Depth::new(),
             held: HeldCell(core::cell::UnsafeCell::new(klock::Held::new())),
+            order_probing: core::sync::atomic::AtomicBool::new(false),
+            order_probe_hits: AtomicU32::new(0),
             claimed: kcore::msiid::IdSet::new(),
             work_kind: AtomicU32::new(0),
             work_arg: AtomicU64::new(0),
@@ -301,6 +312,9 @@ impl PerHart {
             fs_buf: AtomicUsize::new(0),
             vs_buf: AtomicUsize::new(0),
             spins: AtomicU64::new(0),
+            spin_owner: AtomicU64::new(0),
+            spin_owner_takes: AtomicU64::new(0),
+            spin_at: AtomicU64::new(0),
             last_class: AtomicU32::new(0),
             magazines: Magazines::new(),
             asid_seen: AtomicU64::new(0),

@@ -157,6 +157,12 @@ fn random_entry(rng: &mut Rng) -> (Entry, Result<MsiPte, [u64; 2]>) {
     }
 }
 
+/// The steps of each seed, and how often every outcome must have come up. Miri's `STEPS` (40) is too short for this model: the
+/// writes through an MRIF entry come only after the first entries are set, and four seeds of 40 steps reached none of them (the
+/// outcome check failed under Miri, T283). 120 steps reach every outcome at least 5 times on Miri's four seeds.
+const MSI_STEPS: u64 = if cfg!(miri) { 120 } else { STEPS };
+const MIN_SEEN: u64 = if cfg!(miri) { 4 } else { 20 };
+
 #[test]
 fn msi_writes_follow_the_reference() {
     let mut seen = BTreeMap::new();
@@ -215,7 +221,7 @@ fn msi_writes_follow_the_reference() {
         sim.write32(regs::FQCSR, regs::QCSR_EN);
         sim.write64(regs::DDTP, d.ddtp().bits());
 
-        for step in 0..STEPS {
+        for step in 0..MSI_STEPS {
             let ctx = format!("seed {seed} step {step}");
             match rng.below(10) {
                 0 | 1 => {
@@ -425,7 +431,7 @@ fn msi_writes_follow_the_reference() {
         "page fault",
     ] {
         assert!(
-            seen.get(kind).copied().unwrap_or(0) > 20,
+            seen.get(kind).copied().unwrap_or(0) > MIN_SEEN,
             "{kind}: {seen:?}"
         );
     }

@@ -209,6 +209,12 @@ fn misaligned_and_out_of_range_arguments_change_nothing() {
 
 /// `destroy_step` (IOMMU-SPEC amendment 2026-11-26 part 1, OD168): a large table is freed in steps of at most the budget, each step
 /// freeing what it says, and at the end every table is freed and the root names nothing.
+/// The mappings each table gets before it is destroyed. A step walks from the root again, so the work grows with the square of
+/// the tables (a budget of 1 is one step per table): 300 random mappings in six modes is a fraction of a second on the host and
+/// far over an hour under Miri (T283; 24 mappings took 26 minutes there on a laptop), where 8 still give each mode eight to thirty
+/// tables over every level to free in steps.
+const DESTROY_MAPPINGS: u64 = if cfg!(miri) { 8 } else { 300 };
+
 #[test]
 fn destroy_in_steps_frees_every_table_within_each_budget() {
     let mut rng = Rng::new(0x5eed);
@@ -218,7 +224,7 @@ fn destroy_in_steps_frees_every_table_within_each_budget() {
             let mut frames = FakeFrames::new(&mem, 0x1_0000_0000, 4096);
             let mut t = Iopt::new(&mem, 0x8000_0000, mode).unwrap();
             let mut n = 0u64;
-            while n < 300 {
+            while n < DESTROY_MAPPINGS {
                 let iova = random_iova(&mut rng, mode);
                 if t.map(
                     &mem,

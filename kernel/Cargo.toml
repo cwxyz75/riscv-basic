@@ -41,6 +41,9 @@ fail-demo = []
 # A kernel thread that overflows its stack on purpose: the guard page and the emergency stack must turn it
 # into a `##PANIC kernel stack overflow` report (`make os-boot-test-overflow`).
 stack-overflow-demo = []
+# The kernel executes an illegal instruction on purpose: the fatal-trap path must print a `##PANIC unexpected trap` report and fail the run
+# (`make os-boot-test-overflow`'s second boot, T150).
+fatal-trap-demo = []
 # The latency trace (slice B, SCHED-SMP-SPEC 3.12): per hart the longest interrupts-off span and its site, and per syscall
 # the big-lock hold and wait times; printed at the end of the run (`make os-latency`). Off: no code at all.
 latency-trace = []
@@ -78,13 +81,17 @@ fault-skip-fp-save = []
 # it must then stay asleep, and the test that guards the forced wake must fail.
 fault-skip-forced-touch = []
 # (L11d) the scheduler's negative controls: pokes are dropped (and an idle hart takes no tick, as in tickless idle, so the poke is its only
-# wake), a hart never pulls, an exiting detached thread's stack is freed before its switch completes.
+# wake), a hart never pulls, an exiting thread's stack is freed before its switch completes (and its record kept: the poison of the freed
+# stack must stop the kernel, T164).
 fault-skip-poke = []
 fault-skip-entry-check = []
 # T188 item 5: `senvcfg.CBZE` is not set, so a user `cbo.zero` traps (`vector_state_is_private_to_each_thread_and_process` must fail)
 fault-skip-cbze = []
 fault-skip-pull = ["kcore/fault-skip-pull"]
 fault-early-reap = []
+# T164: freed kernel stacks are poisoned and checked when handed out again (`kstack`); on in every kernel with debug assertions, and
+# this turns it on in a release build too.
+kstack-poison = []
 # KT9 (guest half): the kernel heap fails the Nth allocation made by an armed thread (`debug_stat` 200 to 202); only for `make os-allocfail`
 fault-alloc = []
 # Negative control for the AIA: an acknowledged source is never unmasked again (needs the AIA machine).
@@ -96,3 +103,11 @@ fault-msiid-free-at-move = ["kcore/fault-msiid-free-at-move"]
 # IOMMU9: the vector twins of the two above (D5 for an MSI-X vector through the IOMMU's MRIF).
 fault-vector-no-unmask = ["kcore/fault-vector-no-unmask"]
 fault-vector-no-repend = ["kcore/fault-vector-no-repend"]
+# T284's planted delay: a kernel thread above the boot thread's priority returns from `sleep_ns` 5 ms after its deadline (every caller of
+# `sleep_ns`, since `sleep_ticks` went with T168 (2): the hart-offline poll too, when it runs at such a priority; five more
+# sleeps of 1 ms: the kernel delays every real-time wake while every timer interrupt comes on time, and no timer is armed far ahead);
+# `realtime_thread_stays_responsive_under_load` must fail on its bound with and without `OS_HOST_STALL` (`make os-boot-test-sched-neg`)
+fault-rt-wake-late = []
+# Its twin with interrupts off: the same thread spins 5 ms with interrupts off after the wake (a kernel that holds its hart at every
+# real-time wake); the one hart late is not a pause of the host, so the test must still fail on its bound
+fault-rt-wake-late-irqoff = []

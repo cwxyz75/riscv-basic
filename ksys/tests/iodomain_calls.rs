@@ -8,6 +8,7 @@ use abi::signals;
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
+use kcore::iodomain::RANGE_STEP;
 use kcore::ipc;
 use kcore::job::{JobId, Resource, UNLIMITED};
 use kcore::pagetable::PhysMem;
@@ -483,26 +484,46 @@ fn vmo_create_dma_in_rows() {
     let used = h.w.jobs.usage(pj).unwrap();
     assert_eq!(h.err(c, [res, 11, poor, 0, 0, 0]), Status::NoMemory);
     assert_eq!(h.w.jobs.usage(pj).unwrap(), used);
-    // NO_MEMORY: the frames run out part way (more than a step's worth in); every frame taken is given back
+    // NO_MEMORY: the frames run out part way (more than a step's worth in); every frame taken is given back. (Under Miri the pool is
+    // first cut to a step's worth and a few, held here and given back after: zeroing the host's two thousand frames word by word through the
+    // fake machine's maps took over an hour there, and the soak's Miri piece hit its cap in this test.)
+    let held: Vec<_> = if cfg!(miri) {
+        let keep = RANGE_STEP as usize + 8;
+        let n = h.w.mm.db.free_count().saturating_sub(keep);
+        (0..n).map(|_| h.w.mm.db.alloc().unwrap()).collect()
+    } else {
+        Vec::new()
+    };
     let free = h.w.mm.db.free_count() as u64;
+    assert!(free > RANGE_STEP, "more than a step's worth of frames");
     h.w.vmos.set_dma_total_cap(free + 100);
     assert_eq!(h.err(c, [res, free + 1, 0, 0, 0, 0]), Status::NoMemory);
     assert_eq!(h.w.mm.db.free_count() as u64, free);
+    let held_n = held.len() as u64;
+    for f in held {
+        assert_eq!(h.w.mm.db.dec(f), Ok(true));
+    }
+    assert_eq!(
+        h.w.mm.db.free_count() as u64,
+        free + held_n,
+        "every held frame back"
+    );
     // a VMO of several steps' pages: committed and zeroed, charged to the job named, with the VMO rights less EXECUTE, plus DMA
+    let pages = if cfg!(miri) { RANGE_STEP + 8 } else { 200 };
     let rich = h.child_job([NONE; 6]);
     let rj = h.job_of(rich);
     let before = h.w.jobs.usage(rj).unwrap().get(Resource::Pages);
-    let v = h.ok(c, [res, 200, rich, 0, 0, 0]).0.unwrap();
+    let v = h.ok(c, [res, pages, rich, 0, 0, 0]).0.unwrap();
     assert_eq!(
         h.w.jobs.usage(rj).unwrap().get(Resource::Pages),
-        before + 200
+        before + pages
     );
     let e = h.w.handles.get(Handle(v)).unwrap();
     assert_eq!(
         e.rights,
         Rights((Rights::VMO.0 & !Rights::EXECUTE.0) | Rights::DMA.0)
     );
-    let f = h.frames(v, 0, 200);
+    let f = h.frames(v, 0, pages);
     for &p in &f {
         assert!(
             (0..512).all(|i| h.w.mm.mem.read_u64((p << 12) + i * 8) == 0),

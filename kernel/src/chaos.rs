@@ -19,6 +19,14 @@ pub enum Point {
     Schedule,
     /// Before the trap handler returns to user mode.
     ReturnToUser,
+    /// Between a big read's claim and its copy-out (T266, T233-a; OD161: `finish_read`, the message claimed and not yet taken): no lock is held,
+    /// interrupts are on, and a delay here also **yields**, so another thread (of another process, perhaps) runs and returns to user
+    /// mode on this hart before the reader copies out.
+    CopyOut,
+    /// At the stage boundaries of a process's teardown (T265): after it is taken out of the table, after its handles are closed and its
+    /// objects swept, and before its job is credited (no lock is held at any of them). A delay here widens the windows in which another
+    /// hart kills, closes or counts the same process or its job.
+    Teardown,
 }
 
 #[cfg(not(feature = "chaos"))]
@@ -82,6 +90,10 @@ mod on {
             DELAYS.fetch_add(1, Ordering::Relaxed);
             for _ in 0..n {
                 core::hint::spin_loop();
+            }
+            if matches!(p, Point::CopyOut) {
+                // (the one point where no lock is held and the thread may be switched out: `kernel/src/user/trap.rs`, before `finish_read`)
+                crate::thread::yield_now();
             }
         }
     }

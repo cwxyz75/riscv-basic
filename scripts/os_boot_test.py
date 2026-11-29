@@ -26,6 +26,7 @@ lines (`kcore::testlog`), so the two cannot share a misreading of the format.
 """
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -33,6 +34,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import refused_devices  # noqa: E402  (IOMMU-SPEC amendment 2026-11-27 part 2, L7: the devices no test machine carries)
+import host_fixtures  # noqa: E402  (T195: the servers the guest connects to, on ports of their own per boot)
+import host_stall  # noqa: E402  (T284: OS_HOST_STALL stops the emulator on purpose, to show what a host pause does)
+import host_cores  # noqa: E402  (OD183: no more harts in flight than the host has cores; a boot that would exceed them is refused)
+import qemu_monitor  # noqa: E402  (QEMU's listeners on unix sockets, and host forwards slirp binds itself: no loopback-port race)
+from host_fixtures import file21, tcp_pattern  # noqa: E402
 
 # The machine the OS track runs on (OD75): AIA (APLIC + IMSIC), required since PL6 (inter-hart interrupts are IMSIC messages).
 DEFAULT_MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
@@ -49,17 +55,17 @@ REQUIRED = [
     "bss_is_zeroed", "iommu_translation_matches_the_tables", "latch_works_on_the_target", "harts_come_online", "ipi_reaches_every_hart", "bkl_is_exclusive_under_contention", "a_wake_preempts_a_lower_priority_hart", "user_threads_run_in_parallel", "teardown_with_threads_on_other_harts", "unmap_while_siblings_touch", "kill_a_spinner_on_another_hart", "smp_churn_stress", "lock_order_violations_are_detected", "bkl_is_released_on_user_entry_and_idle", "idle_harts_take_no_big_lock_for_their_ticks",
     "paging_enabled", "runs_in_the_upper_half", "low_half_is_empty",
     "kernel_mappings_are_w_xor_x", "kernel_sections_have_the_right_permissions",
-    "direct_map_does_not_alias_the_image", "ram_matches_the_machine", "the_console_is_where_the_boot_line_says", "the_image_is_where_the_loader_put_it", "kaslr_choice_follows_the_seed", "the_entropy_pool_is_seeded_as_the_tree_says", "heap_works", "frame_database_is_sane",
+    "direct_map_does_not_alias_the_image", "ram_matches_the_machine", "the_console_is_where_the_boot_line_says", "the_image_is_where_the_loader_put_it", "kaslr_choice_follows_the_seed", "the_entropy_pool_is_seeded_as_the_tree_says", "heap_works", "frame_database_is_sane", "kernel_windows_hold_what_their_formulas_say",
     "lazy_commit_on_read", "lazy_commit_on_write", "unmapped_region_is_gone",
     "fault_outside_region_is_refused", "write_to_read_only_region_is_refused",
     "shared_vmo_is_one_memory", "churn_does_not_leak",
     # S2: threads, timer, scheduler
-    "timer_ticks_advance", "heap_grows_at_a_safe_point", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_big_lock", "user_clock_get_and_yield_take_no_big_lock", "threads_start_run_and_finish", "many_threads_do_not_leak",
+    "the_boot_thread_is_not_charged_for_boot", "timer_ticks_advance", "heap_grows_at_a_safe_point", "frame_cache_serves_and_accounts", "slab_serves_small_objects_and_everything_comes_back", "wfi_returns_with_interrupts_masked", "rt_threads_take_the_harts", "long_idle_suspends_and_a_short_sleeper_does_not", "pack_keeps_light_threads_on_few_harts", "harts_go_offline_and_come_back", "user_mode_ticks_take_no_big_lock", "user_clock_get_and_yield_take_no_big_lock", "threads_start_run_and_finish", "many_threads_do_not_leak",
     "sleep_wakes_on_time", "idle_runs_when_nothing_else_does",
     "wake_before_block_is_not_lost", "producer_consumer_loses_no_wakeup",
     "equal_priority_hogs_share_the_cpu", "two_waiters_on_one_queue_wake_in_order",
     "a_thread_can_spawn_threads", "joining_nothing_does_not_hang",
-    "stack_guard_damage_is_detected", "the_stack_budget_check_trips_on_deep_recursion", "fp_unit_is_off", "scheduler_class_is_fixed_priority",
+    "stack_guard_damage_is_detected", "a_freed_stack_that_is_written_is_caught", "the_stack_budget_check_trips_on_deep_recursion", "fp_unit_is_off", "scheduler_class_is_fixed_priority",
     "higher_priority_runs_at_once_on_spawn", "wake_many_makes_every_waiter_runnable_before_any_runs", "lower_priority_waits_for_higher",
     "set_priority_takes_effect", "realtime_thread_stays_responsive_under_load",
     "the_latency_test_can_fail",
@@ -77,7 +83,7 @@ REQUIRED = [
     "rights_cannot_be_widened", "stack_grows_lazily", "syscall_layer_bounds",
     "cycles_do_not_grow_memory",
     "user_programs_are_embedded", "init_runs_in_user_mode_and_passes",
-    "process_teardown_returns_every_frame", "kernel_stack_budget", "process_exit_releases_all_objects",
+    "process_teardown_returns_every_frame", "kernel_windows_hold_what_their_formulas_say_after_init", "kernel_stack_budget", "process_exit_releases_all_objects",
     "user_store_to_kernel_memory_is_fatal", "user_load_from_kernel_memory_is_fatal",
     "user_store_to_own_text_is_fatal", "user_jump_to_data_is_fatal",
     "user_privileged_instruction_is_fatal", "user_jump_to_unmapped_memory_is_fatal",
@@ -96,7 +102,7 @@ REQUIRED = [
     "channel_call_times_out_but_the_request_was_sent", "channel_call_buffer_too_small",
     "channel_call_argument_errors", "wait_and_call_argument_edges", "channel_call_carries_handles",
     "kernel_ends_survive_a_sweep", "wait_is_woken_by_the_peer_closing",
-    "vmo_basics", "process_map_argument_checks", "process_start_argument_checks", "fetch_the_program_image", "child_exit_code_and_terminated_signal", "programs_are_placed_at_random", "the_system_library_is_in_every_process", "child_faults_are_contained", "parent_and_child_talk", "kill_a_spinning_child", "kill_a_blocked_child", "closing_the_last_process_handle_kills_the_child", "a_process_that_never_started_can_be_killed", "process_self_and_mapping_into_ourselves", "many_children_do_not_leak", "vmo_closed_while_mapped_keeps_its_pages", "caller_stack_argument_checks", "threads_share_memory_and_report_exit_codes", "a_user_signal_wakes_a_blocked_thread", "thread_limit_and_slots_are_reused", "second_thread_outlives_the_first", "a_thread_can_end_the_whole_process", "a_fault_in_any_thread_ends_the_process", "the_last_thread_sets_the_exit_code", "many_threaded_children_do_not_leak", "threads_created_but_not_run_when_the_process_ends", "kill_a_process_that_is_creating_threads", "a_thread_handle_closed_early_is_harmless", "a_thread_hog_cannot_exhaust_the_kernel", "wake_baseline_bystanders_and_counters", "sending_a_waited_handle_ends_a_siblings_wait", "port_waiters_are_not_woken_by_unrelated_syscalls", "futex_sleepers_are_not_woken_by_unrelated_syscalls", "fp_state_is_private_to_each_thread_and_process", "vector_state_is_private_to_each_thread_and_process", "socket_syscalls", "socket_end_of_stream", "socket_half_close", "no_dma_device_outside_the_iommu", "device_caps_need_the_resource", "port_oneshot_rearm_and_many_bindings", "benchmarks_run_and_report", "blk_round_trip", "blk_driver_restart", "c_transcript_matches_the_host", "lua_script_matches_the_host_build", "lua_upstream_calls", "lua_upstream_closure", "lua_upstream_constructs", "lua_upstream_events", "lua_upstream_goto", "lua_upstream_literals", "lua_upstream_locals", "lua_upstream_math", "lua_upstream_nextvar", "lua_upstream_pm", "lua_upstream_sort", "lua_upstream_strings", "lua_upstream_utf8", "lua_upstream_vararg", "lua_upstream_bitwise", "lua_upstream_tpack", "lua_upstream_coroutine", "lua_upstream_errors", "lua_upstream_db", "lua_upstream_gc", "lua_upstream_gengc", "lua_upstream_cstack", "lua_upstream_attrib", "lua_upstream_files", "futex_argument_errors", "several_waiters_on_one_port_are_woken_in_turn", "a_binding_ends_with_the_handle_it_was_made_through", "a_call_lends_its_priority_to_the_server", "pi_futex_bounds_inversion", "pi_futex_owner_death_poisons", "pi_futex_deadlock_is_refused", "pi_futex_argument_errors", "futex_times_out_not_early", "futex_wake_counts_and_fifo", "kill_a_futex_waiter", "mutex_excludes_across_harts", "condvar_producer_consumer", "once_and_semaphore", "backstops_follow_the_ram_of_the_machine", "reserved_abi_space_is_refused", "basic_golden_corpus_on_the_target", "devmgr_starts_blkd_for_the_disk", "fsd_keeps_files_across_a_restart", "clock_service_reports_the_rtc", "volmgr_serves_volumes_by_the_table", "devd_serves_null_and_zero", "symlinks_are_followed_by_the_client_not_the_server", "a_child_has_no_device_authority", "interrupt_object_fires_and_masks", "device_interrupts_arrive_where_asked", "interrupt_identities_above_63_work", "interrupt_moves_do_not_lose_or_leak", "iommu_is_on_and_denies_by_default", "iommu_denies_messages_by_default", "iodomain_maps_exactly_what_was_granted", "iodomain_unmap_stops_the_device", "iodomain_faults_reach_the_supervisor", "iodomain_outlives_its_makers", "iodomain_calls_check_handles_rights_and_arguments", "msi_granted_vector_is_delivered", "msi_ungranted_vector_faults", "msi_forgery_faults", "msi_revoke_stops_the_vector", "msi_destroy_revokes_every_vector", "vector_calls_check_handles_rights_and_arguments", "hostile_dma_at_a_kernel_address", "hostile_dma_at_another_process_frame", "hostile_dma_at_another_device_buffer", "hostile_dma_at_another_device_bar", "hostile_dma_at_an_interrupt_file", "hostile_dma_one_page_past_its_buffer", "hostile_dma_through_a_read_only_mapping", "hostile_dma_after_its_own_unmap", "hostile_dma_after_the_domain_is_destroyed", "hostile_dma_after_its_supervisor_died", "hostile_msi_at_another_device_vector", "hostile_msi_at_the_inter_hart_identity", "hostile_msi_at_the_iommu_identity", "hostile_msi_on_an_ungranted_vector", "hostile_msi_with_a_wrong_data_word", "hostile_msi_after_the_vector_is_revoked", "hostile_cannot_map_without_the_dma_right", "hostile_cannot_map_writable_without_write", "hostile_cannot_destroy_its_domain", "hostile_cannot_grant_itself_a_vector", "hostile_cannot_read_or_wait_for_its_faults", "hostile_learns_no_physical_address", "hostile_maps_until_its_job_refuses", "hostile_child_job_is_held_to_the_parents_limits", "every_driver_job_has_finite_io_limits", "dma_survives_a_dead_supervisor", "socket_ends_travel_over_channels", "a_child_reads_a_socket_to_the_end", "a_blocked_reader_wakes_when_data_arrives", "a_blocked_writer_wakes_when_space_appears", "port_argument_checks", "port_wait_many_takes_a_batch_in_order", "port_wait_many_leaves_everything_on_a_bad_buffer", "port_wait_levels_timeouts_and_fairness", "port_wait_blocks_until_an_object_is_ready", "port_wait_sees_socket_data_and_object_wait_works_on_a_port", "kill_a_child_blocked_in_port_wait", "socket_memory_is_bounded", "kill_needs_the_kill_right_and_nothing_else", "fetch_the_hello_image", "fetch_the_conformance_image", "abi_conformance_passes", "runtime_startup_heap_and_stdio", "runtime_heap_stops_at_its_cap", "runtime_refuses_a_bad_startup_message", "runtime_without_a_startup_message", "runtime_io_fails_instead_of_spinning_without_wait", "launcher_spawns_a_program_from_the_boot_image", "the_process_handle_the_launcher_returns_cannot_manage", "the_launcher_refuses_bad_images_and_requests_without_leaks", "many_launcher_spawns_do_not_leak", "memfsd_serves_the_boot_image", "memfsd_tmp_is_the_only_writable_place", "memfsd_rename", "memfsd_paths_cannot_escape_a_directory_handle", "memfsd_rights_only_shrink", "memfsd_protocol_violations", "registry_publish_open_unavailable_and_views", "memfsd_accounts_confine_a_client", "memfsd_quotas_and_connection_limit", "object_info_names_objects_and_peers", "memfsd_refuses_endpoints_it_cannot_serve_and_orphans", "memfsd_refuses_both_ends_of_one_channel", "memfsd_survives_memory_pressure_from_quota_legal_clients", "memfsd_rights_are_checked_op_by_op", "memfsd_unlinked_open_files_live_until_closed", "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_listing_pages_and_a_slow_client_stalls_only_itself", "memfsd_exits_when_every_client_is_gone", "syscalls_stay_fast_with_many_live_processes", "the_object_cap_is_reached_without_a_kernel_panic", "mappings_per_process_are_bounded", "queued_handles_are_charged_to_the_budget", "dead_port_bindings_vanish_at_once", "replacing_a_handle_ends_a_siblings_wait", "a_thread_killed_before_it_ran_runs_no_user_code", "kill_a_child_whose_threads_never_ran", "kill_a_child_with_blocked_and_spinning_threads", "closing_handles_early_and_kill_on_close", "kill_on_close_holds_after_the_child_took_a_self_handle", "a_thread_made_by_the_parent_faults_or_exits", "job_syscalls_check_handles_rights_and_arguments", "job_info_counts_the_cpu_time_its_threads_run", "a_runaway_rt_thread_does_not_hang_the_system", "cpu_time_is_counted_per_thread_and_process", "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not", "job_limits_stop_a_process_bomb_and_usage_comes_back", "job_limits_stop_a_thread_bomb", "job_memory_limits_stop_a_hog_and_are_credited_back", "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound", "the_heap_gives_memory_back_when_it_is_freed", "runtime_heap_stops_at_its_cap_after_giving_memory_back", "a_decommit_under_way_refuses_the_calls_that_would_race_it", "a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory", "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back", "a_close_that_frees_a_chain_takes_interrupts_between_its_slices", "vmo_decommit_and_resize_from_user_mode", "copy_on_write_children_from_user_mode", "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written", "a_stopped_thread_can_be_sent_to_a_handler_and_back", "a_thread_started_suspended_runs_only_after_resume_with_registers_written_first", "a_thread_started_suspended_and_resumed_at_once_runs", "suspend_and_state_calls_check_their_arguments_and_rights", "a_handler_thread_can_make_a_faulting_store_succeed_and_retry", "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction", "next_reaches_the_job_channel_and_closing_the_handle_is_next", "a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped", "a_pager_serves_a_vmo_to_a_reader_in_another_process", "killing_a_reader_waiting_for_a_pager_leaks_nothing", "a_pager_that_dies_fails_the_reader_with_a_pager_fault", "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry", "pager_calls_check_their_arguments", "fp_and_vector_state_round_trip_through_thread_state", "process_protect_and_range_unmap_from_user_mode", "a_write_to_a_protected_page_ends_the_process", "touching_past_a_shrunk_vmo_ends_the_process_cleanly", "a_confined_program_cannot_hold_much_uncharged_kernel_memory", "vmo_commit_charges_up_front_and_foreign_maps_need_it", "a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling", "job_kill_ends_every_process_below_and_forbids_more", "jobs_do_not_leak", "dma_runs_are_allocated_and_freed_repeatedly", "a_refused_process_start_changes_nothing_and_can_be_retried", "thread_interrupt_argument_errors", "thread_interrupt_ends_an_object_wait", "thread_interrupt_ends_a_port_wait", "thread_interrupt_ends_a_futex_wait", "thread_interrupt_ends_a_channel_call", "thread_interrupt_before_the_wait_is_not_lost", "thread_interrupt_is_not_taken_by_a_poll", "thread_interrupt_waits_for_a_wait_that_would_block", "thread_interrupt_polls_leave_the_flag_on_every_wait", "thread_interrupt_is_taken_once", "thread_priority_is_bounded_by_the_job", "page_tables_are_charged_to_the_job", "thread_stacks_are_charged_to_the_job_and_credited_back", "thousands_of_threads_come_and_go", "stream_buffers_are_charged_to_the_client", "a_client_at_quota_stalls_only_itself", "one_socket_two_one_shot_bindings", "stream_pipe_numbers", "bystander_cost_of_sleeping_bindings", "a_dead_client_frees_everything", "a_bad_stream_handle_is_refused", "stream_budgets_with_the_launcher_defaults", "random_service_gives_seeded_distinct_bytes", "rng_seeds_through_the_iommu", "c_sockets_over_the_stack", "net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_streams_over_loopback", "net_stream_quotas_and_bad_handles", "net_tcp_echo_for_the_host", "net_tcp_to_the_host_server", "net_tcp_churn", "net_streams_survive_a_stack_restart", "net_ping_round_trip_is_measured", "net_faults_are_survived", "net_clients_are_confined", "net_children_restart", "net_device_cannot_write_the_transmit_pool", "net_dhcp_configures_the_interface", "net_udp_echo_through_hostfwd", "net_static_config_and_ping_the_gateway", "net_driver_attaches_and_exchanges_a_frame", "a_process_ending_with_spawned_threads_leaks_nothing", "thread_spawn_starts_with_the_documented_state", "thread_spawn_error_cases", "thread_spawn_gives_every_stack_back", "thread_spawn_arena_is_bounded_and_reused", "two_thousand_threads_live", "ten_thousand_threads_leak_nothing", "a_job_limits_how_many_jobs_may_exist_below_it", "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back", "job_create_sees_the_credit_of_a_job_closed_just_before", "threads_left_behind_when_init_exits", "no_kernel_thread_survives_init", "no_process_or_vmo_survives_init",
+    "vmo_basics", "process_map_argument_checks", "process_start_argument_checks", "fetch_the_program_image", "child_exit_code_and_terminated_signal", "programs_are_placed_at_random", "the_system_library_is_in_every_process", "child_faults_are_contained", "parent_and_child_talk", "kill_a_spinning_child", "kill_a_blocked_child", "closing_the_last_process_handle_kills_the_child", "a_process_that_never_started_can_be_killed", "process_self_and_mapping_into_ourselves", "many_children_do_not_leak", "vmo_closed_while_mapped_keeps_its_pages", "caller_stack_argument_checks", "threads_share_memory_and_report_exit_codes", "a_user_signal_wakes_a_blocked_thread", "thread_limit_and_slots_are_reused", "second_thread_outlives_the_first", "a_thread_can_end_the_whole_process", "a_fault_in_any_thread_ends_the_process", "the_last_thread_sets_the_exit_code", "many_threaded_children_do_not_leak", "threads_created_but_not_run_when_the_process_ends", "kill_a_process_that_is_creating_threads", "a_thread_handle_closed_early_is_harmless", "a_thread_hog_cannot_exhaust_the_kernel", "wake_baseline_bystanders_and_counters", "sending_a_waited_handle_ends_a_siblings_wait", "port_waiters_are_not_woken_by_unrelated_syscalls", "futex_sleepers_are_not_woken_by_unrelated_syscalls", "fp_state_is_private_to_each_thread_and_process", "vector_state_is_private_to_each_thread_and_process", "socket_syscalls", "socket_end_of_stream", "socket_half_close", "no_dma_device_outside_the_iommu", "device_caps_need_the_resource", "port_oneshot_rearm_and_many_bindings", "benchmarks_run_and_report", "blk_round_trip", "blk_driver_restart", "blk_reports_read_only_io_errors_and_timeouts", "c_transcript_matches_the_host", "lua_script_matches_the_host_build", "lua_upstream_calls", "lua_upstream_closure", "lua_upstream_constructs", "lua_upstream_events", "lua_upstream_goto", "lua_upstream_literals", "lua_upstream_locals", "lua_upstream_math", "lua_upstream_nextvar", "lua_upstream_pm", "lua_upstream_sort", "lua_upstream_strings", "lua_upstream_utf8", "lua_upstream_vararg", "lua_upstream_bitwise", "lua_upstream_tpack", "lua_upstream_coroutine", "lua_upstream_errors", "lua_upstream_db", "lua_upstream_gc", "lua_upstream_gengc", "lua_upstream_cstack", "lua_upstream_attrib", "lua_upstream_files", "futex_argument_errors", "several_waiters_on_one_port_are_woken_in_turn", "a_binding_ends_with_the_handle_it_was_made_through", "a_call_lends_its_priority_to_the_server", "pi_futex_bounds_inversion", "pi_futex_owner_death_poisons", "pi_futex_deadlock_is_refused", "pi_futex_argument_errors", "futex_times_out_not_early", "futex_wake_counts_and_fifo", "kill_a_futex_waiter", "mutex_excludes_across_harts", "condvar_producer_consumer", "once_and_semaphore", "backstops_follow_the_ram_of_the_machine", "reserved_abi_space_is_refused", "basic_golden_corpus_on_the_target", "devmgr_starts_blkd_for_the_disk", "fsd_keeps_files_across_a_restart", "clock_service_reports_the_rtc", "volmgr_serves_volumes_by_the_table", "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes", "devd_serves_null_and_zero", "symlinks_are_followed_by_the_client_not_the_server", "a_child_has_no_device_authority", "interrupt_object_fires_and_masks", "device_interrupts_arrive_where_asked", "interrupt_identities_above_63_work", "interrupt_moves_do_not_lose_or_leak", "iommu_is_on_and_denies_by_default", "iommu_denies_messages_by_default", "iodomain_maps_exactly_what_was_granted", "iodomain_unmap_stops_the_device", "iodomain_faults_reach_the_supervisor", "iodomain_outlives_its_makers", "iodomain_calls_check_handles_rights_and_arguments", "msi_granted_vector_is_delivered", "msi_ungranted_vector_faults", "msi_forgery_faults", "msi_revoke_stops_the_vector", "msi_destroy_revokes_every_vector", "vector_calls_check_handles_rights_and_arguments", "hostile_dma_at_a_kernel_address", "hostile_dma_at_another_process_frame", "hostile_dma_at_another_device_buffer", "hostile_dma_at_another_device_bar", "hostile_dma_at_an_interrupt_file", "hostile_dma_one_page_past_its_buffer", "hostile_dma_through_a_read_only_mapping", "hostile_dma_after_its_own_unmap", "hostile_dma_after_the_domain_is_destroyed", "hostile_dma_after_its_supervisor_died", "hostile_msi_at_another_device_vector", "hostile_msi_at_the_inter_hart_identity", "hostile_msi_at_the_iommu_identity", "hostile_msi_on_an_ungranted_vector", "hostile_msi_with_a_wrong_data_word", "hostile_msi_after_the_vector_is_revoked", "hostile_cannot_map_without_the_dma_right", "hostile_cannot_map_writable_without_write", "hostile_cannot_destroy_its_domain", "hostile_cannot_grant_itself_a_vector", "hostile_cannot_read_or_wait_for_its_faults", "hostile_learns_no_physical_address", "hostile_maps_until_its_job_refuses", "hostile_child_job_is_held_to_the_parents_limits", "every_driver_job_has_finite_io_limits", "dma_survives_a_dead_supervisor", "socket_ends_travel_over_channels", "a_child_reads_a_socket_to_the_end", "a_blocked_reader_wakes_when_data_arrives", "a_blocked_writer_wakes_when_space_appears", "port_argument_checks", "port_wait_many_takes_a_batch_in_order", "port_wait_many_leaves_everything_on_a_bad_buffer", "port_wait_levels_timeouts_and_fairness", "port_wait_blocks_until_an_object_is_ready", "port_wait_sees_socket_data_and_object_wait_works_on_a_port", "kill_a_child_blocked_in_port_wait", "socket_memory_is_bounded", "kill_needs_the_kill_right_and_nothing_else", "fetch_the_hello_image", "fetch_the_conformance_image", "abi_conformance_passes", "runtime_startup_heap_and_stdio", "runtime_heap_stops_at_its_cap", "runtime_refuses_a_bad_startup_message", "runtime_without_a_startup_message", "runtime_io_fails_instead_of_spinning_without_wait", "launcher_spawns_a_program_from_the_boot_image", "the_process_handle_the_launcher_returns_cannot_manage", "the_launcher_refuses_bad_images_and_requests_without_leaks", "many_launcher_spawns_do_not_leak", "memfsd_serves_the_boot_image", "memfsd_tmp_is_the_only_writable_place", "memfsd_rename", "memfsd_paths_cannot_escape_a_directory_handle", "memfsd_rights_only_shrink", "memfsd_protocol_violations", "registry_publish_open_unavailable_and_views", "memfsd_accounts_confine_a_client", "memfsd_quotas_and_connection_limit", "object_info_names_objects_and_peers", "memfsd_refuses_endpoints_it_cannot_serve_and_orphans", "memfsd_refuses_both_ends_of_one_channel", "memfsd_survives_memory_pressure_from_quota_legal_clients", "memfsd_rights_are_checked_op_by_op", "memfsd_unlinked_open_files_live_until_closed", "memfsd_hands_out_programs_the_launcher_can_run", "memfsd_listing_pages_and_a_slow_client_stalls_only_itself", "memfsd_exits_when_every_client_is_gone", "syscalls_stay_fast_with_many_live_processes", "the_object_cap_is_reached_without_a_kernel_panic", "mappings_per_process_are_bounded", "queued_handles_are_charged_to_the_budget", "dead_port_bindings_vanish_at_once", "replacing_a_handle_ends_a_siblings_wait", "a_thread_killed_before_it_ran_runs_no_user_code", "kill_a_child_whose_threads_never_ran", "kill_a_child_with_blocked_and_spinning_threads", "closing_handles_early_and_kill_on_close", "kill_on_close_holds_after_the_child_took_a_self_handle", "a_thread_made_by_the_parent_faults_or_exits", "job_syscalls_check_handles_rights_and_arguments", "job_info_counts_the_cpu_time_its_threads_run", "a_runaway_rt_thread_does_not_hang_the_system", "cpu_time_is_counted_per_thread_and_process", "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not", "job_limits_stop_a_process_bomb_and_usage_comes_back", "job_limits_stop_a_thread_bomb", "job_memory_limits_stop_a_hog_and_are_credited_back", "a_two_gib_vmo_committed_whole_stays_within_the_latency_bound", "the_heap_gives_memory_back_when_it_is_freed", "runtime_heap_stops_at_its_cap_after_giving_memory_back", "a_decommit_under_way_refuses_the_calls_that_would_race_it", "a_decommit_the_job_cannot_pay_the_holes_for_is_no_memory", "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back", "a_close_that_frees_a_chain_takes_interrupts_between_its_slices", "vmo_decommit_and_resize_from_user_mode", "copy_on_write_children_from_user_mode", "thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written", "a_stopped_thread_can_be_sent_to_a_handler_and_back", "a_thread_started_suspended_runs_only_after_resume_with_registers_written_first", "a_thread_started_suspended_and_resumed_at_once_runs", "suspend_and_state_calls_check_their_arguments_and_rights", "a_handler_thread_can_make_a_faulting_store_succeed_and_retry", "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction", "next_reaches_the_job_channel_and_closing_the_handle_is_next", "a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped", "a_pager_serves_a_vmo_to_a_reader_in_another_process", "killing_a_reader_waiting_for_a_pager_leaks_nothing", "a_pager_that_dies_fails_the_reader_with_a_pager_fault", "a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry", "pager_calls_check_their_arguments", "fp_and_vector_state_round_trip_through_thread_state", "process_protect_and_range_unmap_from_user_mode", "a_write_to_a_protected_page_ends_the_process", "touching_past_a_shrunk_vmo_ends_the_process_cleanly", "a_confined_program_cannot_hold_much_uncharged_kernel_memory", "vmo_commit_charges_up_front_and_foreign_maps_need_it", "a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling", "job_kill_ends_every_process_below_and_forbids_more", "jobs_do_not_leak", "dma_runs_are_allocated_and_freed_repeatedly", "a_refused_process_start_changes_nothing_and_can_be_retried", "thread_interrupt_argument_errors", "thread_interrupt_ends_an_object_wait", "thread_interrupt_ends_a_port_wait", "thread_interrupt_ends_a_futex_wait", "thread_interrupt_ends_a_channel_call", "thread_interrupt_before_the_wait_is_not_lost", "thread_interrupt_is_not_taken_by_a_poll", "thread_interrupt_waits_for_a_wait_that_would_block", "thread_interrupt_polls_leave_the_flag_on_every_wait", "thread_interrupt_is_taken_once", "thread_priority_is_bounded_by_the_job", "page_tables_are_charged_to_the_job", "thread_stacks_are_charged_to_the_job_and_credited_back", "thousands_of_threads_come_and_go", "stream_buffers_are_charged_to_the_client", "a_client_at_quota_stalls_only_itself", "one_socket_two_one_shot_bindings", "stream_pipe_numbers", "bystander_cost_of_sleeping_bindings", "a_dead_client_frees_everything", "a_bad_stream_handle_is_refused", "stream_budgets_with_the_launcher_defaults", "random_service_gives_seeded_distinct_bytes", "rng_seeds_through_the_iommu", "c_sockets_over_the_stack", "net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_streams_over_loopback", "net_stream_quotas_and_bad_handles", "net_tcp_echo_for_the_host", "net_tcp_to_the_host_server", "net_tcp_churn", "net_streams_survive_a_stack_restart", "net_ping_round_trip_is_measured", "net_faults_are_survived", "net_clients_are_confined", "net_children_restart", "net_device_cannot_write_the_transmit_pool", "net_dhcp_configures_the_interface", "net_udp_echo_through_hostfwd", "net_static_config_and_ping_the_gateway", "net_driver_attaches_and_exchanges_a_frame", "a_process_ending_with_spawned_threads_leaks_nothing", "thread_spawn_starts_with_the_documented_state", "thread_spawn_into_another_process_provisions_the_stack_there", "the_stack_arena_is_the_kernels", "thread_spawn_error_cases", "thread_spawn_gives_every_stack_back", "thread_spawn_arena_is_bounded_and_reused", "two_thousand_threads_live", "threads_until_the_frames_run_out_get_no_memory", "ten_thousand_threads_leak_nothing", "a_job_limits_how_many_jobs_may_exist_below_it", "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back", "job_create_sees_the_credit_of_a_job_closed_just_before", "threads_left_behind_when_init_exits", "no_kernel_thread_survives_init", "no_process_or_vmo_survives_init",
 ]
 
 # Tests that only make sense for the fixed-priority class: a kernel booted with the
@@ -116,6 +122,16 @@ BOOT = re.compile(r"^##BOOT (\S+) (\S+)$")
 # malformed `##` line.
 BENCH = re.compile(r"^##BENCH (\w+) (\d+) ([\w/]+)$")
 LAST_BENCH = []
+# T284: `##HOSTSTALL <t> <ms>`, the harness's own line for each stall of the injector (`OS_HOST_STALL`, scripts/host_stall.py), and
+# `##PAUSE <test> hart <h> late <us> us`, the guest's line for a window of a timing test that a pause covered (re-sampled). A boot with the
+# injector must show at least one stall, and its guest must have seen one (`a_host_stall_is_seen_by_the_guest`).
+HOSTSTALL = re.compile(r"^##HOSTSTALL (\d+\.\d{3}) (\d+\.\d{3})$")
+PAUSE = re.compile(r"^##PAUSE (\w+) hart (\d+) late (\d+) us$")
+# T287 (T167): `##SLOW <test> <what>`, a test's record of something that came late but did not fail it (a thread not yet running at 300
+# ticks, with where it waited): a passing boot prints it as a note, so the next occurrence is read from any log, not only a failing one.
+SLOW = re.compile(r"^##SLOW (\w+) (.+)$")
+LAST_HOSTSTALLS = []
+HOST_STALL_TEST = "a_host_stall_is_seen_by_the_guest"
 # `## iommu: fault cause=<decimal> dev=<bb:dd.f> iova=0x<hex> <read|write|exec|none>` (IOMMU-SPEC 7.2) and `## iommu: fence timeout dev=<bb:dd.f>`
 # (6.4; `dev=none` for a fence of no one device): the IOMMU's console lines. Kept for the checks after the run; any other `## iommu:`
 # line is malformed.
@@ -146,6 +162,17 @@ PCI_DEVICES = [
     (7, "virtio-net-pci", "1af4:1041", ",mac=52:54:00:12:34:57,romfile=", True),
 ]
 PCI_DISK_SLOTS = (5, 6)
+# T286 (T44): the fault disks, on bus 0 in the kernel-only boot (`OS_SHARD=k`) with the disks: at slot 8 a read-only disk of 1 MiB
+# (`readonly=on`: the device offers VIRTIO_BLK_F_RO) whose reads of sector RO_BAD_SECTOR fail with EIO (QEMU's `blkdebug`), and at
+# slot 9 a disk throttled to 2 KiB/s (QEMU's block throttling: a request right after another waits about four seconds, past
+# `blkd`'s two, without stalling the emulator; a reset drains a throttled request at once). `blk_reports_read_only_io_errors_and_timeouts`
+# drives them. Only there: a System test (the volume manager, a session) would probe the throttled disk and pay its seconds.
+PCI_FAULT_DISKS = [
+    (8, "virtio-blk-pci", "1af4:1042", ",drive=pd2,num-queues=1", True),
+    (9, "virtio-blk-pci", "1af4:1042", ",drive=pd3,num-queues=1", True),
+]
+RO_BAD_SECTOR = 64
+SLOW_DISK_BPS = 2048
 
 
 # IOMMU11: the network function's backend and address when the boot has the network (`net_on`): QEMU's user network `n0`
@@ -165,6 +192,8 @@ def pci_devices():
     devs = PCI_DEVICES
     if os.environ.get("OS_DISK") == "0":
         devs = [d for d in devs if d[0] not in PCI_DISK_SLOTS]
+    elif fault_disks_on():
+        devs = sorted(devs + PCI_FAULT_DISKS)
     if net_on():
         devs = [(s, m, i, PCI_NET_EXTRA if s == PCI_NET_SLOT else e, c) for s, m, i, e, c in devs]
     return devs
@@ -184,6 +213,31 @@ DEVMGR_PCI = re.compile(r"^user: ## devmgr: pci (?:([0-9a-f]{2}:[0-9a-f]{2}\.[0-
 LAST_DEVMGR_PCI = []
 
 
+def fault_disks_on():
+    """Whether this boot has the fault disks (PCI_FAULT_DISKS): the kernel-only boot with the disks and the PCI functions, not under
+    record and replay (blkreplay reads its image node directly, so a drive's throttle would not apply, and the throttle's timers run
+    on the host's clock, which replay does not reproduce)."""
+    return (SHARD == "k" and os.environ.get("OS_DISK") != "0" and os.environ.get("OS_PCI_TEST") != "0"
+            and not os.environ.get("OS_RECORD") and not os.environ.get("OS_REPLAY"))
+
+
+def disk_throttle(name):
+    """QEMU throttling options for drive `name` asked for by hand (T286): `OS_DISK_THROTTLE=<drive>:<options>[;<drive>:<options>]`,
+    e.g. `OS_DISK_THROTTLE=pd1:iops-total=20` makes the second disk a slow one (`throttling.<option>` on its `-drive`), to show a
+    budget that a slow device overruns. Not used by any gate."""
+    out = ""
+    if os.environ.get("OS_DISK_THROTTLE") and (os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY")):
+        sys.exit("OS_DISK_THROTTLE does not work under record and replay (blkreplay bypasses a drive's throttle, and its timers "
+                 "run on the host's clock)")
+    for part in filter(None, os.environ.get("OS_DISK_THROTTLE", "").split(";")):
+        drive, _, opts = part.partition(":")
+        if not opts or not re.fullmatch(r"pd[0-3]", drive):
+            sys.exit(f"OS_DISK_THROTTLE={os.environ['OS_DISK_THROTTLE']!r}: want <pd0..pd3>:<option>=<value>[,...][;...]")
+        if drive == name:
+            out += "".join(f",throttling.{o}" for o in opts.split(",") if o)
+    return out
+
+
 def pci_device(slot, model, extra):
     """The one way a PCI function gets on the command line (see PCI_DEVICES): a virtio function behind the IOMMU."""
     return ["-device", f"{model},iommu_platform=on,disable-legacy=on,addr={slot:#x}{extra}"]
@@ -197,12 +251,21 @@ def pci_args():
         return []
     drive = []
     if os.environ.get("OS_DISK") != "0":
-        for name, disk in (("pd0", scratch_disk()), ("pd1", second_disk())):
+        disks = [("pd0", f"file={scratch_disk()},format=raw", ""), ("pd1", f"file={second_disk()},format=raw", "")]
+        if fault_disks_on():
+            disks += [("pd2", f"driver=raw,file.driver=blkdebug,file.config={blkdebug_rules()},file.image.driver=file,"
+                              f"file.image.filename={read_only_disk()},readonly=on", ""),
+                      ("pd3", f"file={slow_disk()},format=raw", f",throttling.bps-total={SLOW_DISK_BPS}")]
+        for name, spec, top in disks:
+            # (`top`: the throttle, on the drive the device sees; there is none under record and replay: `fault_disks_on`,
+            # `disk_throttle`)
+            top += disk_throttle(name)
             if os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"):
-                drive += ["-drive", f"file={disk},if=none,format=raw,id={name}-direct",
-                          "-drive", f"driver=blkreplay,if=none,image={name}-direct,id={name}"]
+                ro = ",readonly=on" if "readonly=on" in spec else ""
+                drive += ["-drive", f"{spec},if=none,id={name}-direct",
+                          "-drive", f"driver=blkreplay,if=none,image={name}-direct,id={name}{ro}"]
             else:
-                drive += ["-drive", f"file={disk},if=none,format=raw,id={name}"]
+                drive += ["-drive", f"{spec},if=none,id={name}{top}"]
     return drive + [a for slot, model, _, extra, _ in pci_devices() for a in pci_device(slot, model, extra)]
 
 
@@ -462,6 +525,38 @@ def second_disk():
     return f.name
 
 
+def _temp_image(prefix, data, size):
+    import atexit, tempfile
+    f = tempfile.NamedTemporaryFile(prefix=prefix, suffix=".img", delete=False)
+    f.write(data)
+    f.truncate(size)
+    f.close()
+    atexit.register(lambda: os.path.exists(f.name) and os.unlink(f.name))
+    return f.name
+
+
+def read_only_disk():
+    """The read-only fault disk (PCI_FAULT_DISKS): 1 MiB, byte i of sector s = (s * 13 + i * 3 + 1) mod 256 (`ro_pattern` in the
+    suite), so a driver that reads zeroes or the wrong sector is visible."""
+    return _temp_image("os-disk-ro-", bytes((s * 13 + i * 3 + 1) & 0xFF for s in range(2048) for i in range(512)), 1024 * 1024)
+
+
+def slow_disk():
+    """The throttled fault disk (PCI_FAULT_DISKS): 16 MiB of zeros."""
+    return _temp_image("os-disk-slow-", b"", 16 * 1024 * 1024)
+
+
+def blkdebug_rules():
+    """QEMU `blkdebug` rules for the read-only disk: every read that covers sector RO_BAD_SECTOR fails with EIO (an I/O error the
+    device reports, `VIRTIO_BLK_S_IOERR`)."""
+    import atexit, tempfile
+    f = tempfile.NamedTemporaryFile("w", prefix="os-blkdebug-", suffix=".conf", delete=False)
+    f.write(f'[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "{RO_BAD_SECTOR}"\n')
+    f.close()
+    atexit.register(lambda: os.path.exists(f.name) and os.unlink(f.name))
+    return f.name
+
+
 def fsck_second_disk():
     """The second disk, looked at from the host once the guest is gone: the suite put a doofs volume on it (the disk
     filesystem server and the volume manager tests), and the host `fsck-doofs` must accept what is left, however the guest
@@ -477,6 +572,23 @@ def fsck_second_disk():
     return []
 
 
+# The tests whose failure decides a negative control (`--neg`): once one of them reports FAIL the verdict is in, and the rest of the
+# boot is not run (the control of AB8 failed at about a tenth of its debug boot and then ran the other 250 tests for nothing, which
+# put `kernel (abi)` over its 7-minute budget, red smoke 46165735874). A control whose guarded test passes runs to the end as before.
+STOP_ON_FAIL = set()
+STOPPED = []
+
+
+def stop_at_verdict(proc, raw):
+    """Kill QEMU when `raw` is the FAIL line of a test in STOP_ON_FAIL (the negative control has its answer)."""
+    if not STOP_ON_FAIL or STOPPED:
+        return
+    m = TEST.match(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+    if m and m[2] == "FAIL" and m[1] in STOP_ON_FAIL:
+        STOPPED.append(m[1])
+        proc.kill()
+
+
 def run_profiled(cmd, kernel):
     """Like the plain run, but stamps every output line with the host time it arrived, and appends one
     row per test to $OS_PROFILE (TSV: label, test, host seconds the test took, guest ticks it took).
@@ -489,30 +601,29 @@ def run_profiled(cmd, kernel):
         f"|smp{os.environ.get('OS_SMP', '1')}|{os.environ.get('OS_MACHINE', DEFAULT_MACHINE)}"
         f"|{os.environ.get('OS_CPU', 'rva23s64')}")
     start = time.monotonic()
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     stamped = []
-    HOST_NET.clear()
+    stall = host_stall.from_env(proc, lambda raw: stamped.append((time.monotonic(), raw)))
     client = []
     tcp_client = []
     http_client = []
-    tcp_server = HostTcpServer(HOST_NET.append)
-    web = HostWeb()
 
     def pump():
         for raw in proc.stdout:
             stamped.append((time.monotonic(), raw))
+            stop_at_verdict(proc, raw)
             if b"httpd: listening on" in raw and not http_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(th)
                 th.start()
             if b"s8: udpecho ready" in raw and not client:
-                port = int(os.environ.get("OS_NET_LAST_HOSTPORT", "0"))
+                port = forwarded_port("udp", 7777)
                 th = threading.Thread(target=host_udp_client, args=(port, HOST_NET.append), daemon=True)
                 client.append(th)
                 th.start()
             if b"s9: tcpecho ready" in raw and not tcp_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 th = threading.Thread(target=host_tcp_client, args=(tp, HOST_NET.append), daemon=True)
                 tcp_client.append(th)
                 th.start()
@@ -526,11 +637,13 @@ def run_profiled(cmd, kernel):
         proc.kill()
         proc.wait()
         status, timed_out = None, True
+    finally:
+        if stall:
+            stall.stop()
+            print(stall.summary(), file=sys.stderr)
     t.join(timeout=5)
     for c in client + tcp_client + http_client:
         c.join(timeout=60)
-    tcp_server.close()
-    web.close()
     total = time.monotonic() - start
     out = b"".join(raw for _, raw in stamped)
     prev, ticks, rows = start, {}, []
@@ -550,14 +663,6 @@ def run_profiled(cmd, kernel):
 
 
 HOST_NET = []  # lines the host-side network client produced during the last run
-
-TCP_SERVER_PORT = 47802   # the host TCP server the guest connects to (10.0.2.2:47802 through slirp)
-
-
-def tcp_pattern(seed, n, start=0):
-    """The byte pattern the guest's `pattern(seed, i)` makes: ((i * 2654435761) + seed) >> 24, 32-bit arithmetic."""
-    return bytes(((((i * 2654435761) & 0xffffffff) + seed) & 0xffffffff) >> 24 for i in range(start, start + n))
-
 
 def host_tcp_client(tcp_port, emit):
     """S9 step 4c: the host's own TCP as an independent client of the guest's echo listener, through `hostfwd=tcp`. 200,000
@@ -604,108 +709,6 @@ def host_tcp_client(tcp_port, emit):
     emit("##HOSTNET tcp_echo " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
 
 
-HTTP_SERVER_PORT = 47804   # the host HTTP server `fetch` talks to (10.0.2.2:47804)
-DNS_SERVER_PORT = 47803    # the scripted DNS server (10.0.2.2:47803, UDP)
-FILE21 = None
-
-
-def file21():
-    """The 256 KiB file the host HTTP server serves (and whose digest the guest's `fetch` must reproduce)."""
-    global FILE21
-    if FILE21 is None:
-        FILE21 = tcp_pattern(21, 262144)
-    return FILE21
-
-
-class HostWeb:
-    """The host side of the fetch tests (S9 step 7b): an HTTP/1.0 server on HTTP_SERVER_PORT and a scripted DNS server on
-    DNS_SERVER_PORT (UDP). `files.test` is 10.0.2.2, `alias.test` is a CNAME to it, `slow.test` drops its first query (the
-    resolver must retry), `nosuch.test` is NXDOMAIN."""
-
-    def __init__(self):
-        import socket, socketserver, threading, http.server
-        self.stop = threading.Event()
-        data = file21()
-
-        class H(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"
-
-            def do_GET(self):
-                if self.path == "/file.bin":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-                else:
-                    self.send_error(404)
-
-            def log_message(self, *a):
-                pass
-
-        class S(socketserver.ThreadingTCPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        self.http = None
-        self.dns = None
-        try:
-            self.http = S(("127.0.0.1", HTTP_SERVER_PORT), H)
-            threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        except OSError:
-            self.http = None
-        try:
-            self.dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.dns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.dns.bind(("127.0.0.1", DNS_SERVER_PORT))
-            self.dns.settimeout(0.3)
-            self.seen = {}
-            threading.Thread(target=self.dns_loop, daemon=True).start()
-        except OSError:
-            self.dns = None
-
-    def dns_loop(self):
-        import socket, struct
-        while not self.stop.is_set():
-            try:
-                q, who = self.dns.recvfrom(512)
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            if len(q) < 17:
-                continue
-            ident = q[:2]
-            i, labels = 12, []
-            while i < len(q) and q[i]:
-                labels.append(q[i + 1:i + 1 + q[i]])
-                i += 1 + q[i]
-            name = b".".join(labels).decode().lower()
-            question = q[12:i + 5]
-            self.seen[name] = self.seen.get(name, 0) + 1
-            if name == "slow.test" and self.seen[name] == 1:
-                continue  # drop the first query: the resolver retries after a second
-            def a_rr(owner_ptr=b"\xc0\x0c"):
-                return owner_ptr + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([10, 0, 2, 2])
-            if name in ("files.test", "slow.test"):
-                resp = ident + b"\x81\x80" + struct.pack("!HHHH", 1, 1, 0, 0) + question + a_rr()
-            elif name == "alias.test":
-                target = b"\x05files\x04test\x00"
-                cn = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 60, len(target)) + target
-                resp = ident + b"\x81\x80" + struct.pack("!HHHH", 1, 2, 0, 0) + question + cn + target + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([10, 0, 2, 2])
-            else:
-                resp = ident + b"\x81\x83" + struct.pack("!HHHH", 1, 0, 0, 0) + question
-            self.dns.sendto(resp, who)
-
-    def close(self):
-        self.stop.set()
-        if self.http:
-            self.http.shutdown()
-            self.http.server_close()
-        if self.dns:
-            self.dns.close()
-
-
 def host_httpd_client(tcp_port, emit):
     """S9 step 7b: the host's own HTTP client against the guest's `httpd` through hostfwd=tcp: 16 connections (a download whose
     digest is checked, the index, 404, HEAD, 405, three kinds of 400, 414, 431, 505, a hang-up in mid-head, and four downloads
@@ -747,12 +750,17 @@ def host_httpd_client(tcp_port, emit):
         except Exception:
             return -1
 
+    last = [None, b""]
+
     def get(path, extra=b"", method=b"GET", version=b"HTTP/1.1"):
-        return raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n")
+        line, body = raw(method + b" " + path + b" " + version + b"\r\nHost: x\r\n" + extra + b"\r\n")
+        last[:] = [line, body]
+        return line, body
 
     def check(name, cond):
+        # (what came back, so that a failure behind the lossy relay says whether the answer was wrong, cut short or missing)
         if not cond:
-            bad.append(name)
+            bad.append("%s (got %r, %d bytes)" % (name, last[0], len(last[1])))
 
     line, body = get(b"/file.bin")
     head, _, payload = body.partition(b"\r\n\r\n")
@@ -792,59 +800,6 @@ def host_httpd_client(tcp_port, emit):
         t.join(timeout=60)
     check("four downloads at once", len(results) == 4 and all(results))
     emit("##HOSTNET httpd " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
-
-
-class HostTcpServer:
-    """The host TCP server a guest test connects to (10.0.2.2:TCP_SERVER_PORT through slirp): it sends a greeting and 300,000
-    bytes, shuts down its write side, and checks the 100,000 bytes the guest sends back. Reports once, if the guest came."""
-
-    def __init__(self, emit):
-        import socket, threading
-        self.emit = emit
-        self.stop = threading.Event()
-        self.srv = socket.socket()
-        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            self.srv.bind(("127.0.0.1", TCP_SERVER_PORT))
-            self.srv.listen(4)
-            self.th = threading.Thread(target=self.run, daemon=True)
-            self.th.start()
-        except OSError as e:
-            self.th = None
-            emit("##HOSTNET tcp_server NOTRUN cannot bind %d: %s" % (TCP_SERVER_PORT, e))
-
-    def run(self):
-        import socket
-        self.srv.settimeout(0.5)
-        while not self.stop.is_set():
-            try:
-                c, _ = self.srv.accept()
-            except OSError:
-                continue
-            bad = []
-            try:
-                c.settimeout(30)
-                c.sendall(b"HELLO-FROM-HOST\n" + tcp_pattern(3, 300_000))
-                got = bytearray()
-                c.shutdown(socket.SHUT_WR)
-                while True:
-                    d = c.recv(65536)
-                    if not d:
-                        break
-                    got.extend(d)
-                if bytes(got) != tcp_pattern(4, 100_000):
-                    bad.append("received %d of 100000 bytes%s" % (len(got), "" if bytes(got) == tcp_pattern(4, len(got)) else " (and wrong)"))
-            except OSError as e:
-                bad.append(str(e))
-            c.close()
-            self.emit("##HOSTNET tcp_server " + ("FAIL " + "; ".join(bad) if bad else "PASS"))
-            return
-
-    def close(self):
-        self.stop.set()
-        if self.th:
-            self.th.join(timeout=3)
-        self.srv.close()
 
 
 def host_udp_client(hostport, emit):
@@ -914,32 +869,32 @@ def run_streaming(cmd):
     """Run QEMU, collect its output, and (when the guest announces its UDP echo program) run the host client against it."""
     import threading
     import time
-    HOST_NET.clear()
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    proc = host_cores.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     chunks = []
+    # (T284: the injector's `##HOSTSTALL` lines go into the log between the guest's whole lines)
+    stall = host_stall.from_env(proc, chunks.append)
     last_out = [time.monotonic()]
     client = []
     tcp_client = []
     http_client = []
-    tcp_server = HostTcpServer(HOST_NET.append)
-    web = HostWeb()
 
     def pump():
         for raw in proc.stdout:
             chunks.append(raw)
             last_out[0] = time.monotonic()
+            stop_at_verdict(proc, raw)
             if b"httpd: listening on" in raw and not http_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_httpd_client, args=(tp, HOST_NET.append), daemon=True)
                 http_client.append(t)
                 t.start()
             if b"s8: udpecho ready" in raw and not client:
-                port = int(os.environ.get("OS_NET_LAST_HOSTPORT", "0"))
+                port = forwarded_port("udp", 7777)
                 t = threading.Thread(target=host_udp_client, args=(port, HOST_NET.append), daemon=True)
                 client.append(t)
                 t.start()
             if b"s9: tcpecho ready" in raw and not tcp_client:
-                tp = int(os.environ.get("OS_NET_LAST_TCP_HOSTPORT", "0"))
+                tp = forwarded_port("tcp", 7778)
                 t = threading.Thread(target=host_tcp_client, args=(tp, HOST_NET.append), daemon=True)
                 tcp_client.append(t)
                 t.start()
@@ -947,6 +902,22 @@ def run_streaming(cmd):
     t = threading.Thread(target=pump, daemon=True)
     t.start()
     started = time.monotonic()
+    status, timed_out = None, False
+    try:
+        status, timed_out = wait_streaming(proc, started, last_out, chunks)
+    finally:
+        if stall:
+            stall.stop()
+            print(stall.summary(), file=sys.stderr)
+    t.join(timeout=5)
+    for c in client + tcp_client + http_client:
+        c.join(timeout=60)
+    return b"".join(chunks), status, timed_out
+
+
+def wait_streaming(proc, started, last_out, chunks):
+    """Wait for QEMU to exit, or kill it on the run's ceiling or a stall of its output: (status, timed out)."""
+    import time
     status, timed_out = None, False
     while True:
         try:
@@ -957,19 +928,15 @@ def run_streaming(cmd):
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s"
             elif now - last_out[0] > STALL:
-                TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(chunks[-1:]).decode(errors='replace').strip()[:100]!r})"
+                guest = [c for c in chunks if not c.startswith(b"##HOSTSTALL ")]  # (the guest's last line, not the injector's)
+                TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})"
             else:
                 continue
             proc.kill()
             proc.wait()
             status, timed_out = None, True
             break
-    t.join(timeout=5)
-    for c in client + tcp_client + http_client:
-        c.join(timeout=60)
-    tcp_server.close()
-    web.close()
-    return b"".join(chunks), status, timed_out
+    return status, timed_out
 
 
 # The smoke tier runs the suite as two boots that CI starts as parallel jobs (OS_SHARD=a | b; TESTING.md, OD121): the guest
@@ -995,6 +962,11 @@ if (any(o.strip() in ("sleep=off", "sleep=no", "sleep=false") for o in os.enviro
     # before the host has finished. Guest time bounds no host I/O there, so no test of a disk can pass or fail on its merits: such a
     # boot leaves the disks off (the instruction counts, `make os-count`; the disk path is the other Kernel boots' to prove).
     sys.exit("OS_ICOUNT with sleep=off needs OS_DISK=0: guest time does not bound the host's disk I/O in that mode")
+
+
+def icount_sleep_off():
+    """Whether OS_ICOUNT asks for `sleep=off`: the guest's clock is then its instruction count, which the host cannot pause."""
+    return any(o.strip() in ("sleep=off", "sleep=no", "sleep=false") for o in os.environ.get("OS_ICOUNT", "").split(","))
 
 
 def _read_lines(path):
@@ -1106,6 +1078,12 @@ def net_problems(text):
                     found.append("fetch %s: %r (wanted the host's digest %s)" % (tag, line, want[:12]))
             if "s9: fetch tests done" not in text:
                 found.append("the fetch tests did not finish")
+        # T195: the harness started the host fixtures and named their ports on the kernel line, so the tests that use them must have
+        # reached them (a skip here would hide a fixture that was never reached; lossy mode runs only the fetch tests of the two)
+        if "s9: fetch|" not in text:
+            found.append("the fetch tests did not reach the host's HTTP server ('s9: fetch tests done' missing)")
+        if not lossy and "s9: host-tcp-server done" not in text:
+            found.append("the guest did not reach the host's TCP server ('s9: host-tcp-server done' missing)")
         if "s9: host-tcp-server done" in text:
             r = [l for l in HOST_NET if l.startswith("##HOSTNET tcp_server")]
             if not r:
@@ -1121,24 +1099,39 @@ def net_problems(text):
     return found
 
 
-def free_udp_port():
-    import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# The host forwards (to the guest's UDP 7777 and TCP 7778) are bound by slirp itself on ports the host's kernel picks
+# (`hostfwd=...:0-:PORT`), unless OS_NET_HOSTPORT / OS_NET_TCP_HOSTPORT name them; the harness reads them back from the monitor of
+# the QEMU that runs slirp (the guest's, or the slirp QEMU in lossy mode), which listens on a unix socket. A port chosen by binding
+# port 0 and closing it could be taken before QEMU bound it (the home smoke of run 46162173974 failed that way on its monitor).
+NET_FWD = {"monitor": None, "ports": {}}
 
 
-def free_tcp_port():
-    import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def forwarded_port(proto, guest_port):
+    """The host port that forwards to the guest's `proto` port `guest_port` on this boot (asked of slirp the first time). Called
+    from the output pump, so it never raises: a failed lookup is reported as a host-net failure and gives port 0, on which the
+    host's client then fails loudly (and the pump keeps draining QEMU's output)."""
+    key = (proto, guest_port)
+    try:
+        if key not in NET_FWD["ports"]:
+            NET_FWD["ports"].update(qemu_monitor.hostfwd_ports(NET_FWD["monitor"]))
+        return NET_FWD["ports"][key]
+    except Exception as e:  # (the monitor unreachable or silent, or no such forward)
+        HOST_NET.append(f"##HOSTNET forwarded_port {proto}/{guest_port} FAIL: {type(e).__name__}: {e}")
+        return 0
+
+
+def remove_socket_dirs(*paths):
+    """Remove the private directories `qemu_monitor.socket_path` made for these sockets."""
+    for p in paths:
+        if p:
+            shutil.rmtree(os.path.dirname(p), ignore_errors=True)
 
 
 NET_PCAP = os.environ.get("OS_NET_PCAP")
 
 
 LOSSY_PROCS = []
+LOSSY_SOCKETS = []
 
 # the tests that run in lossy mode (the guest's suite runs only these when the kernel line says `net=lossy`)
 LOSSY_REQUIRED = ["net_fetch_from_a_host_server", "net_httpd_for_the_host", "net_tcp_echo_for_the_host"]
@@ -1147,50 +1140,46 @@ LOSSY_REQUIRED = ["net_fetch_from_a_host_server", "net_httpd_for_the_host", "net
 def lossy_start(udp_port, tcp_port):
     """S9-SPEC 3.1: slirp lives in a second QEMU with no machine; the lossy relay sits between it and the guest's QEMU.
     OS_NET_LOSSY is the seed; OS_NET_LOSS, OS_NET_DUP, OS_NET_REORDER (fractions) and OS_NET_DELAY (ms) shape the link.
-    Returns the guest's -netdev value."""
-    import time
-    slirp_port, relay_port = free_tcp_port(), free_tcp_port()
-    qemu = ["qemu-system-riscv64", "-machine", "none", "-nographic", "-nodefaults", "-monitor", "none", "-serial", "none",
+    The three are joined by unix sockets of their own (stream netdevs, the socket netdev's framing). Returns the guest's -netdev value."""
+    slirp_path, relay_path = qemu_monitor.socket_path("slirp"), qemu_monitor.socket_path("relay")
+    qemu = ["qemu-system-riscv64", "-machine", "none", "-nographic", "-nodefaults", *qemu_monitor.monitor_args(NET_FWD["monitor"]),
+            "-serial", "none",
             "-netdev", f"user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:{udp_port}-:7777,hostfwd=tcp:127.0.0.1:{tcp_port}-:7778",
             "-netdev", "hubport,id=h0,hubid=0,netdev=u0",
-            "-netdev", f"socket,id=s0,listen=127.0.0.1:{slirp_port}",
+            "-netdev", f"stream,id=s0,server=on,addr.type=unix,addr.path={slirp_path}",
             "-netdev", "hubport,id=h1,hubid=0,netdev=s0"]
     LOSSY_PROCS.append(subprocess.Popen(qemu, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    for _ in range(100):  # wait for slirp's QEMU to listen
-        try:
-            socket_probe(slirp_port)
-            break
-        except OSError:
-            time.sleep(0.1)
     env = os.environ
     relay = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_lossy_relay.py"),
-             "--listen", str(relay_port), "--slirp", str(slirp_port), "--seed", env["OS_NET_LOSSY"],
+             "--listen", relay_path, "--slirp", slirp_path, "--seed", env["OS_NET_LOSSY"],
              "--loss", env.get("OS_NET_LOSS", "0.02"), "--dup", env.get("OS_NET_DUP", "0.01"),
              "--reorder", env.get("OS_NET_REORDER", "0.05"), "--delay", env.get("OS_NET_DELAY", "5")]
     LOSSY_PROCS.append(subprocess.Popen(relay, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
-    for _ in range(100):
-        try:
-            socket_probe(relay_port)
-            break
-        except OSError:
-            time.sleep(0.1)
-    return f"socket,id=n0,connect=127.0.0.1:{relay_port}"
-
-
-def socket_probe(port):
-    import socket
-    # (the slirp QEMU and the relay each accept one connection, so probing by connecting would use it up: probe by binding)
-    with socket.socket() as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-        try:
-            s.bind(("127.0.0.1", port))
-        except OSError:
-            return  # taken: someone is listening
-        raise OSError("not listening yet")
+    LOSSY_SOCKETS.extend([slirp_path, relay_path])
+    # (the relay connects to slirp's socket, waiting for it, and makes its own listening socket appear whole, renaming it into
+    # place once it listens: once the path exists the guest's QEMU can connect)
+    end = time.monotonic() + 15
+    while not os.path.exists(relay_path):
+        dead = [p for p in LOSSY_PROCS if p.poll() is not None]
+        if dead or time.monotonic() > end:
+            slirp_q, relay_p = LOSSY_PROCS[-2], LOSSY_PROCS[-1]
+            slirp_status = slirp_q.poll()
+            relay_p.kill()
+            try:
+                _, relay_err = relay_p.communicate(timeout=5)
+            except Exception:
+                relay_err = b""
+            lossy_stop()
+            raise SystemExit(f"the lossy relay never listened (slirp QEMU exit status {slirp_status}, relay exit status "
+                             f"{relay_p.returncode}): {(relay_err or b'').decode(errors='replace').strip()}")
+        time.sleep(0.05)
+    return f"stream,id=n0,server=off,addr.type=unix,addr.path={relay_path}"
 
 
 def lossy_stop():
     stats = ""
+    remove_socket_dirs(*LOSSY_SOCKETS)
+    LOSSY_SOCKETS.clear()
     for p in LOSSY_PROCS:
         p.terminate()
         try:
@@ -1205,12 +1194,17 @@ def lossy_stop():
 
 
 def net_args():
-    port = int(os.environ.get("OS_NET_HOSTPORT") or free_udp_port())
-    pcap = os.environ.get("OS_NET_PCAP") or os.path.join(tempfile.gettempdir(), f"os-net-{os.getpid()}-{port}.pcap")
+    # (0: slirp binds the forward on a port of the kernel's choosing, read back by `forwarded_port`)
+    port = int(os.environ.get("OS_NET_HOSTPORT") or 0)
+    if os.environ.get("OS_NET_PCAP"):
+        pcap = os.environ["OS_NET_PCAP"]
+    else:
+        fd, pcap = tempfile.mkstemp(prefix=f"os-net-{os.getpid()}-", suffix=".pcap")
+        os.close(fd)
     # the TCP forward is ready for S9 (guest port 7778; nothing listens there in S8, so a connect would be reset)
-    tcp_port = int(os.environ.get("OS_NET_TCP_HOSTPORT") or free_tcp_port())
-    os.environ["OS_NET_LAST_HOSTPORT"] = str(port)
-    os.environ["OS_NET_LAST_TCP_HOSTPORT"] = str(tcp_port)
+    tcp_port = int(os.environ.get("OS_NET_TCP_HOSTPORT") or 0)
+    NET_FWD["ports"] = {}
+    NET_FWD["monitor"] = qemu_monitor.socket_path("monitor")
     os.environ["OS_NET_PCAP_USED"] = pcap
     user = f"user,id=n0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:{port}-:7777,hostfwd=tcp:127.0.0.1:{tcp_port}-:7778"
     if os.environ.get("OS_NET_LOSSY"):
@@ -1222,6 +1216,8 @@ def net_args():
     return [
         "-netdev", netdev,
         "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}",
+        # (the monitor of the QEMU that runs slirp, for `forwarded_port`; in lossy mode that is the slirp QEMU's own)
+        *([] if os.environ.get("OS_NET_LOSSY") else qemu_monitor.monitor_args(NET_FWD["monitor"])),
     ]
 
 
@@ -1271,6 +1267,37 @@ def run(kernel: str, extra=()):
     refused_devices.refuse([os.environ.get("OS_MACHINE", ""), os.environ.get("OS_BOOT_ARGS", ""), *extra])
     if os.environ.get("OS_LOAD") and int(os.environ["OS_LOAD"], 16) != elf_load_address(kernel):
         raise SystemExit(f"{kernel} is linked to load at {elf_load_address(kernel):#x}, not at OS_LOAD={os.environ['OS_LOAD']}: the load-address build did not take")
+    # OD183: a boot whose harts, with those of the boots already running here, would exceed the host's cores is refused before
+    # anything starts (the disks, the fixtures, the lossy relay); `host_cores.spawn` decides again, under its lock, as QEMU starts
+    host_cores.check(planned_qemu(), warn=False)
+    HOST_NET.clear()
+    # T195: the servers the guest connects to, on ports the host chose for this boot (two boots on one host no longer collide); the
+    # kernel line tells the guest where (`hostports=`)
+    fixtures = host_fixtures.Fixtures(HOST_NET.append) if net_on() else None
+    try:
+        return run_with(kernel, extra, fixtures)
+    finally:
+        if fixtures:
+            fixtures.close()
+
+
+def planned_qemu():
+    """The words of the boot's command line that say how many host threads it needs (`host_cores.threads_of`), from the environment,
+    before the full command is built."""
+    single = bool(os.environ.get("OS_ICOUNT") or os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"))
+    return ["qemu-system-riscv64", *(["-smp", os.environ["OS_SMP"]] if os.environ.get("OS_SMP") else []),
+            *(["-icount", "auto"] if single else [])]
+
+
+def oversubscribed_note():
+    """The lines for a failed boot that ran overcommitted (T266, 2026-11-28; OD183): more harts in flight than the host has cores,
+    which only `OS_ALLOW_OVERCOMMIT=1` lets start. The big kernel lock is a FIFO ticket lock, so each hand-over waits until the host
+    runs the hart whose turn it is, and lock-heavy tests slow by a thousand times (the exclusion test 116 ms -> 139 s,
+    `smp_churn_stress` seconds -> 20 minutes, measured at eight harts beside sixteen CPU hogs on ten cores)."""
+    return [f"note: {w}" for w in host_cores.WARNINGS]
+
+
+def run_with(kernel, extra, fixtures):
     cmd = [
         "qemu-system-riscv64", "-machine", os.environ.get("OS_MACHINE", DEFAULT_MACHINE), "-bios", "default",
         "-m", os.environ.get("OS_RAM", "256M"), "-display", "none", "-serial", "stdio", "-monitor", "none",
@@ -1303,24 +1330,30 @@ def run(kernel: str, extra=()):
                                            f"ram={os.environ.get('OS_RAM', '256M')}",
                                            f"load={elf_load_address(kernel):#x}",
                                            os.environ.get("OS_BOOT_ARGS", ""),
+                                           fixtures.boot_arg() if fixtures else "",
+                                           host_stall.boot_arg(),
+                                           # (T21, T284: guest time is the instruction count, so a timing test may hold a bound of the guest's own)
+                                           "guesttime" if icount_sleep_off() and not rr_args() and os.environ.get("OS_SMP", "1") == "1" else "",
                                            f"chaos={os.environ['OS_CHAOS_SEED']}" if os.environ.get("OS_CHAOS_SEED") else "",
                                            f"chaospoints={os.environ['OS_CHAOS_POINTS']}" if os.environ.get("OS_CHAOS_POINTS") else "") if a)]
           ),
         # The network (S8, NET-SPEC 3.1): one virtio-net device on QEMU's user-mode network, with the addresses set
         # explicitly so no test depends on a default, a host-forwarded UDP port to the guest's 7777, and a packet
         # capture of everything the guest and slirp exchange. OS_NET=0 leaves it off; OS_NET_PCAP names the capture;
-        # OS_NET_HOSTPORT names the forwarded host port (otherwise a free one is chosen).
+        # OS_NET_HOSTPORT names the forwarded host port (otherwise slirp binds one of its choosing, `forwarded_port`).
         *(net_args() if net_on() else []),
         *extra, "-kernel", kernel,
     ]
     refused_devices.refuse(cmd)
-    if os.environ.get("OS_PROFILE"):
-        out, status, timed_out = run_profiled(cmd, kernel)
-    else:
-        try:
+    try:
+        if os.environ.get("OS_PROFILE"):
+            out, status, timed_out = run_profiled(cmd, kernel)
+        else:
             out, status, timed_out = run_streaming(cmd)
-        finally:
-            lossy_stop()
+    finally:
+        lossy_stop()  # (also when the boot was refused: OD183)
+        if net_on():
+            remove_socket_dirs(NET_FWD["monitor"])
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
     return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text
@@ -1334,6 +1367,7 @@ def parse(lines):
     LAST_IOMMU_FAULTS.clear()
     LAST_IOMMU_FENCES.clear()
     LAST_DEVMGR_PCI.clear()
+    LAST_HOSTSTALLS.clear()
     for line in lines:
         if line.startswith("##FF "):
             LAST_FF.append(line)
@@ -1353,8 +1387,14 @@ def parse(lines):
             LAST_BENCH.append(m.groups())
         elif line.startswith("##PANIC "):
             panics.append(line[8:])
+        elif HOSTSTALL.match(line):
+            LAST_HOSTSTALLS.append(float(HOSTSTALL.match(line)[2]))
+        elif PAUSE.match(line):
+            pass  # (T284: a window of a timing test that a pause of the host covered, re-sampled; it stays in the serial log)
         elif line.startswith("##SCHED "):
             pass  # (T243: the scheduler report a failing test asks for with `debug_stat(132)`; it stays in the serial log)
+        elif SLOW.match(line):
+            pass  # (T287: printed as a note when the boot passes, below; it stays in the serial log)
         else:
             bad.append(line)
     return boot, tests, done, panics, bad
@@ -1369,6 +1409,15 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("no ##BOOT line")
     if bad:
         found.append(f"malformed ## lines: {bad}")
+    if os.environ.get("OS_HOST_STALL"):
+        # (T284) the injector must have stalled the emulator, and the guest must have seen a stall land (its own self-test, which runs
+        # only when the kernel line says `hoststall=`, and only in a test kernel: the injector is for test kernels)
+        if not LAST_HOSTSTALLS:
+            found.append("OS_HOST_STALL is set but the injector made no stall (no ##HOSTSTALL line)")
+        if HOST_STALL_TEST not in {n for n, _, _ in tests}:
+            found.append(f"OS_HOST_STALL is set but the guest did not report {HOST_STALL_TEST}")
+    elif LAST_HOSTSTALLS:
+        found.append("##HOSTSTALL lines in a boot without OS_HOST_STALL")
     if "ff=" in os.environ.get("OS_BOOT_ARGS", ""):
         # (T189) the run asked for counters near their end: the kernel must say it understood, and every name and value
         if not LAST_FF:
@@ -1422,8 +1471,14 @@ def negative_control(kernel, test):
     """A kernel built with a safety mechanism switched off (the `fault-*` features) must fail the
     test that guards the mechanism: by that test failing, or (when the missing mechanism crashes
     or hangs the kernel) by the run not completing. A clean run means the guard is vacuous."""
+    STOP_ON_FAIL.clear()
+    STOPPED.clear()
+    STOP_ON_FAIL.update(test.split(","))
     lines, status, timed_out, text = run(kernel)
     found = problems(lines, status, timed_out, False)
+    if STOPPED:
+        # (the boot was stopped at the guarded test's FAIL line: the verdict below is that line's, and the rest was not run)
+        print(f"negative control: the boot was stopped at the FAIL line of {STOPPED[0]}")
     if not found:
         print(f"negative control FAILED: {kernel} passed although it lacks the mechanism {test} guards",
               file=sys.stderr)
@@ -1461,7 +1516,15 @@ def negative_control(kernel, test):
                   f"{order[:1]}), so the control never reached it", file=sys.stderr)
             return 1
     how = "failed" if test in failed else "crashed or hung the kernel"
-    print(f"negative control passed: {test} {how} without its mechanism ({kernel})")
+    # (T284: `OS_NEG_DETAIL=<words>` requires the guarded test to have failed with those words, so a control is not passed by a failure
+    # of another kind, such as "host pause" for the planted-delay kernel under the injector)
+    want = os.environ.get("OS_NEG_DETAIL")
+    if want and not any(n == test and not ok and want in d for n, ok, d in tests):
+        print(f"negative control FAILED: {test} did not fail with {want!r} ({[d for n, ok, d in tests if n == test]})", file=sys.stderr)
+        return 1
+    # (the guarded test's own words, so a run by hand records how the control was caught: the round of a race, say; T283)
+    said = next((d for n, ok, d in tests if n == test and not ok), "")
+    print(f"negative control passed: {test} {how} without its mechanism ({kernel})" + (f": {said}" if said else ""))
     return 0
 
 
@@ -1604,6 +1667,10 @@ def main() -> int:
         if (strict and os.environ.get("OS_DISK") != "0"
                 and "s6: blkd exercised (interrupts)" not in text):
             found.append("the block-driver tests did not run with interrupts")
+        # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
+        if (strict and fault_disks_on()
+                and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
+            found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
         # On the AIA, device interrupts must have been taken, none on a hart they were not aimed at, and
         # (with several harts) some on a hart other than the boot hart: delivery goes to the hart that asked.
         # (`device_interrupts_arrive_where_asked` is a System test after the wired-source tests: shard a and the whole suite)
@@ -1638,10 +1705,11 @@ def main() -> int:
                 found.append("the disk filesystem server test did not run to its end")
             # the volume manager (FS-SPEC 5d, 5e): the junk disk was ignored and the table named the volume
             if os.environ.get("OS_DISK") != "0":
-                for want in ("fs: volmgr served the volume by the table and after a restart",
-                             "volmgr: device 0: not a doofs volume, ignored"):
-                    if want not in text:
-                        found.append(f"the volume manager test did not report {want!r}")
+                for want in (r"fs: volmgr served the volume by the table and after a restart",
+                             r"volmgr: t=\d+ device 0: not a doofs volume \(probe \d+ took \d+ ms, \d+ ms in all[^)]*\), ignored",
+                             r"fs: volmgr retried a device that was busy and published only mounted volumes"):
+                    if not re.search(want, text):
+                        found.append(f"the volume manager tests did not report {want!r}")
             # the wall-clock service (FS-SPEC step C1) must have seen both the RTC and the no-RTC case
             if "clock: the clock service reported the RTC and the Unset case" not in text:
                 found.append("the clock service test did not run to its end")
@@ -1652,6 +1720,7 @@ def main() -> int:
             found += c_transcript_problems(text)
             found += lua_transcript_problems(text)
         if found:
+            found += oversubscribed_note()
             failed = 1
             # (the log goes to a file too, for CI to keep as an artifact and for a person to read: KT2)
             try:
@@ -1677,8 +1746,19 @@ def main() -> int:
                 tts.sort(reverse=True)
                 print(f"suite guest time: {sum(t for t, _ in tts) / 1000:.0f} s over {len(tts)} tests; slowest: "
                       + ", ".join(f"{n} {t / 1000:.1f} s" for t, n in tts[:6]))
+            for l in lines:
+                if m := SLOW.match(l):
+                    print(f"note: {m[1]}: {m[2]}")
+            # T286 (T209): a volume server that took seconds to mount and say ready passes now (the tests wait out the volume
+            # manager's budgets), so a slow one is said here, with any host pause the detector saw, for the next one to be read
+            slow = [int(m[1]) for m in re.finditer(r"volmgr: t=\d+ volume \S+: ready in (\d+) ms", text) if int(m[1]) >= 5000]
+            if slow:
+                pauses = len(re.findall(r"##PAUSE", text))
+                print(f"note: a volume server took {max(slow)} ms to be ready ({len(slow)} slow of the volume manager's starts; "
+                      f"{pauses} host pauses seen)")
     return failed
 
 
 if __name__ == "__main__":
+    # (OD183: an overcommitted run's closing note is host_cores's, at exit)
     sys.exit(main())

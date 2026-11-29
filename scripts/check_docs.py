@@ -3,7 +3,8 @@
 document that says something false is a bug. This cannot prove the documents right; it keeps the known-stale
 statements from coming back and checks the decision log's bookkeeping.
 
-Usage: check_docs.py   (run from anywhere; exits 1 with a list of problems)
+Usage: check_docs.py               (run from anywhere; exits 1 with a list of problems)
+       check_docs.py --self-test   (the rules for the soak and overnight workflows' dispatch inputs, on planted workflows)
 """
 import os
 import re
@@ -98,6 +99,277 @@ def check_ci_qemu(wf, text, rules):
     return out
 
 
+# T283 (STAB0): the soak and overnight workflows take dispatch inputs that run one target as a piece of at most two hours. The only
+# trigger is a manual dispatch; the inputs are these, strings that default to empty; the `piece` job runs only when `target` is set,
+# within PIECE_BUDGET_MINUTES, and only `make <tier>-piece`, which refuses a target outside the tier; every other job (but the tool-build
+# job) runs only when it is not set, so a dispatch with no inputs is the whole tier as before.
+PIECE_INPUTS = {"soak.yml": {"target"}, "overnight.yml": {"target", "chaos_seeds", "n", "pkg", "shard"}}
+PIECE_TARGET = {"soak.yml": "soak-piece", "overnight.yml": "overnight-piece"}
+PIECE_BUDGET_MINUTES = 120
+PIECE_IF, WHOLE_IF = "inputs.target != ''", "inputs.target == ''"
+
+
+def yaml_block(text, key, indent):
+    """The lines under `key:` at `indent` spaces (up to the next line indented as much or less), or None when there is no such key."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.fullmatch(rf" {{{indent}}}{re.escape(key)}:\s*(#.*)?", line):
+            out = []
+            for l in lines[i + 1:]:
+                if l.strip() and not l.lstrip().startswith("#") and len(l) - len(l.lstrip()) <= indent:
+                    break
+                out.append(l)
+            return out
+    return None
+
+
+def keys_at(lines, indent):
+    return [m.group(1) for l in lines if (m := re.fullmatch(rf" {{{indent}}}([\w-]+):.*", l))]
+
+
+def check_dispatch(name, text):
+    """The triggers and the piece job of soak.yml or overnight.yml (OD142, T283)."""
+    out = []
+    on = yaml_block(text, "on", 0)
+    if on is None:
+        return [f"{name}: no `on:` block"]
+    if re.search(r"^on:[ \t]*[^\s#]", text, re.M):
+        out.append(f"{name}: `on:` must be a block with `workflow_dispatch:` alone (OD142)")
+    for t in keys_at(on, 2):
+        if t != "workflow_dispatch":
+            out.append(f"{name}: the trigger `{t}` is forbidden; the owner starts it by hand, `workflow_dispatch` only (OD142)")
+    wd = yaml_block("\n".join(on), "workflow_dispatch", 2) or []
+    for k in keys_at(wd, 4):
+        if k != "inputs":
+            out.append(f"{name}: `workflow_dispatch` takes `inputs:` only, not `{k}`")
+    inputs = yaml_block("\n".join(wd), "inputs", 4) or []
+    names = keys_at(inputs, 6)
+    for n in names:
+        if n not in PIECE_INPUTS.get(name, set()):
+            out.append(f"{name}: the dispatch input `{n}` is not one of the piece inputs {sorted(PIECE_INPUTS.get(name, set()))} (T283)")
+        props = yaml_block("\n".join(inputs), n, 6) or []
+        for k in keys_at(props, 8):
+            if k not in ("description", "required", "default", "type"):
+                out.append(f"{name}: the dispatch input `{n}` has `{k}`; an input is a description, `required: false`, `default: ''` and `type: string`")
+        body = "\n".join(props)
+        if not re.search(r"^ {8}type:\s*string\s*$", body, re.M) or not re.search(r"^ {8}required:\s*false\s*$", body, re.M) \
+                or not re.search(r"^ {8}default:\s*''\s*$", body, re.M):
+            out.append(f"{name}: the dispatch input `{n}` must be `type: string`, `required: false`, `default: ''` (empty: the whole tier)")
+    if not names:
+        return out
+    if "target" not in names:
+        out.append(f"{name}: the piece inputs need `target`")
+    jobs = re.split(r"^  (?=[a-z][\w-]*:\s*$)", text.split("\njobs:\n", 1)[-1], flags=re.M)
+    seen_piece = False
+    for job in jobs:
+        jname = job.split(":", 1)[0].strip()
+        if not re.fullmatch(r"[a-z][\w-]*", jname) or jname == TOOL_BUILD_JOB:
+            continue
+        cond = re.search(r"^    if:\s*(.*)$", job, re.M)
+        cond = cond.group(1).strip() if cond else ""
+        if jname == "piece":
+            seen_piece = True
+            if cond != PIECE_IF:
+                out.append(f"{name}: the piece job runs only when `target` is set (`if: {PIECE_IF}`)")
+            t = re.findall(r"timeout-minutes:\s*(\d+)", job)
+            if not t or any(int(x) > PIECE_BUDGET_MINUTES for x in t):
+                out.append(f"{name}: the piece job needs `timeout-minutes` of at most {PIECE_BUDGET_MINUTES} (a piece is two hours, STAB0)")
+            makes = re.findall(r"(?<![\w-])make\s+(?:-\S+\s+)*([a-z][\w-]*)", "\n".join(l for l in job.splitlines() if not l.lstrip().startswith("#")))
+            if PIECE_TARGET[name] not in makes:
+                out.append(f"{name}: the piece job must run `make {PIECE_TARGET[name]}` (which refuses a target outside the tier)")
+            for m in makes:
+                if m not in (PIECE_TARGET[name], "fetch-third-party"):
+                    out.append(f"{name}: the piece job runs `make {m}`; it runs only `make {PIECE_TARGET[name]}`")
+            # (an input may name the job, key a cache or set an environment variable; anywhere else, a script would see its text)
+            if any("${{ inputs." in l and not re.match(r"\s*(?:- )?(?:name|key|[A-Z][A-Z0-9_]*):", l) for l in job.splitlines()):
+                out.append(f"{name}: the piece job puts an input into a script's text; pass it through `env:`")
+        elif WHOLE_IF not in cond:
+            out.append(f"{name}: job {jname} must not run in a piece (`if: {WHOLE_IF}`), so a dispatch with no inputs is the whole tier")
+    if not seen_piece:
+        out.append(f"{name}: the dispatch inputs need a `piece` job")
+    return out
+
+
+def check_pieces(makefile, rules):
+    """`make soak-piece` and `make overnight-piece` validate the piece against the tier's own targets (T283)."""
+    out = []
+    soak, night = make_var(makefile, "SOAK_TARGETS"), make_var(makefile, "OVERNIGHT_TARGETS")
+    miri = make_var(makefile, "MIRI_SHARDS")
+    allowed = {"soak-piece": set(soak) | {p for parts in SOAK_SPLIT.values() for p in parts} | set(miri), "overnight-piece": set(night)}
+    lists = {"soak-piece": "SOAK_PIECES", "overnight-piece": "OVERNIGHT_TARGETS"}
+    for target, var in lists.items():
+        if target not in rules:
+            out.append(f"Makefile: the target {target} is missing (T283)")
+            continue
+        recipe = rules[target][1]
+        first = next((l for l in recipe.splitlines() if not l.strip().startswith("#")), "")
+        if not re.search(rf'python3 scripts/tier\.py piece "\$\$PIECE" \$\({var}\)', first):
+            out.append(f"Makefile: {target} must first check the piece with `python3 scripts/tier.py piece \"$$PIECE\" $({var})` (the shell's "
+                       "variable: make's $(PIECE) would paste the input into the script before it is checked)")
+        extra = set(make_var(makefile, var)) - allowed[target]
+        if extra:
+            out.append(f"Makefile: {var} names targets outside its tier: {sorted(extra)}")
+    out += check_miri_shards(makefile, rules)
+    return out
+
+
+# The crates whose Miri run is split file by file across the shards: crate -> the Makefile's list prefix (`MIRI_KSYS_1`, ...).
+MIRI_SPLIT = {"ksys": "MIRI_KSYS", "iommucore": "MIRI_IOMMU"}
+
+
+def check_miri_shards(makefile, rules):
+    """Miri runs as shards that each fit a two-hour piece (T283): every ksys and iommucore test file is in exactly one shard, every shard is a soak piece
+    and a job of soak.yml's `miri` matrix, and `os-miri` runs them all."""
+    out = []
+    shards = make_var(makefile, "MIRI_SHARDS")
+    if not shards:
+        return ["Makefile: MIRI_SHARDS is missing (Miri runs as shards that fit a two-hour piece, T283)"]
+    # (the crates Miri runs file by file: each file of their tests/ is in exactly one shard's list)
+    for crate, var in MIRI_SPLIT.items():
+        files = sorted(f[:-3] for f in os.listdir(os.path.join(ROOT, crate, "tests")) if f.endswith(".rs"))
+        where = {}
+        for i in range(1, len(shards) + 1):
+            for t in make_var(makefile, f"{var}_{i}"):
+                where.setdefault(t, []).append(i)
+        for f in files:
+            if len(where.get(f, [])) != 1:
+                out.append(f"Makefile: {crate}/tests/{f}.rs is in {len(where.get(f, []))} of the {var}_n lists; it must be in exactly one (no Miri coverage lost)")
+        for t in sorted(set(where) - set(files)):
+            out.append(f"Makefile: {var}_n names {t}, which is not a file in {crate}/tests/")
+    if "$(MIRI_SHARDS)" not in rules.get("os-miri", ("", ""))[1]:
+        out.append("Makefile: os-miri must run every shard (`$(MAKE) $(MIRI_SHARDS)`): it is all of Miri, for a local run")
+    if "os-miri" in make_var(makefile, "SOAK_PIECES"):
+        out.append("Makefile: os-miri is longer than a piece; SOAK_PIECES names its shards instead")
+    soakyml = read(".github/workflows/soak.yml")
+    for i, s in enumerate(shards, 1):
+        if s not in rules:
+            out.append(f"Makefile: the Miri shard {s} has no rule")
+        else:
+            for crate, var in MIRI_SPLIT.items():
+                if make_var(makefile, f"{var}_{i}") and f"$({var}_{i})" not in rules[s][1]:
+                    out.append(f"Makefile: the Miri shard {s} must run the {crate} tests of {var}_{i}")
+        if s not in make_var(makefile, "SOAK_PIECES"):
+            out.append(f"Makefile: SOAK_PIECES must name the Miri shard {s}")
+    # the crates Miri covers besides ksys, each in some shard
+    recipes = "".join(rules.get(s, ("", ""))[1] for s in shards)
+    for crate in ("abi", "kcore", "klock"):
+        if not re.search(rf"miri test (?:-p \S+ )*-p {crate}\b", recipes):
+            out.append(f"Makefile: no Miri shard runs `-p {crate}` (no Miri coverage lost)")
+    # (the split crates' unit and doc tests, which no tests/ file list covers)
+    for crate in MIRI_SPLIT:
+        for kind in ("--lib", "--doc"):
+            if not re.search(rf"miri test -p {crate} {kind}\b", recipes):
+                out.append(f"Makefile: no Miri shard runs `-p {crate} {kind}` (no Miri coverage lost)")
+    # (the `miri` job's own matrix, not a mention anywhere in the file: the header comment names the shards too)
+    m = re.search(r"^  miri:\n(?:(?!^  \S).*\n)*?\s+shard:\s*\[([^\]]*)\]", soakyml, re.M)
+    listed = [x.strip() for x in m.group(1).split(",")] if m else []
+    if listed != shards:
+        out.append(f"soak.yml: the `miri` job's `shard:` matrix is {listed}; it must be the Makefile's MIRI_SHARDS, {shards}")
+    return out
+
+
+def dispatch_self_test():
+    """Planted workflows: the rules accept the piece inputs and refuse an extra trigger, a stray input, a piece job without its budget or
+    its guard, and a whole-tier job that would also run in a piece; and the Miri shard rules on planted Makefiles and a planted matrix."""
+    global read
+    good = """on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "one target"
+        required: false
+        default: ''
+        type: string
+      chaos_seeds:
+        description: "seeds"
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  qemu:
+    runs-on: ubuntu-latest
+  chaos:
+    needs: qemu
+    if: inputs.target == ''
+    timeout-minutes: 300
+    steps:
+      - run: make os-chaos
+  piece:
+    needs: qemu
+    if: inputs.target != ''
+    timeout-minutes: 120
+    env:
+      PIECE: ${{ inputs.target }}
+    steps:
+      - run: make overnight-piece PIECE="$PIECE"
+"""
+    assert check_dispatch("overnight.yml", good) == [], check_dispatch("overnight.yml", good)
+    plain = "on:\n  workflow_dispatch:\n\njobs:\n  kernel:\n    steps:\n      - run: make os-bench\n"
+    assert check_dispatch("soak.yml", plain) == [], "no inputs: the tier as it was"
+    bad = {
+        "a schedule beside the dispatch": good.replace("  workflow_dispatch:\n", "  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"),
+        "a push trigger": good.replace("\njobs:", "  push:\n    branches: [main]\n\njobs:"),
+        "a workflow_call trigger that takes the same inputs": good.replace("  workflow_dispatch:\n", "  workflow_call:\n    inputs:\n      target:\n        type: string\n  workflow_dispatch:\n"),
+        "an input indented into a trigger": good.replace("      chaos_seeds:\n", "  repository_dispatch:\n      chaos_seeds:\n"),
+        "an input that is not a piece input": good.replace("      chaos_seeds:", "      cron:"),
+        "an input of another type": good.replace("        type: string\n      chaos_seeds", "        type: choice\n      chaos_seeds"),
+        "an input that is required": good.replace("        required: false\n        default: ''\n        type: string\n\n", "        required: true\n        default: ''\n        type: string\n\n"),
+        "an input with a default": good.replace("        default: ''\n        type: string\n\njobs", "        default: '1..200'\n        type: string\n\njobs"),
+        "a piece over two hours": good.replace("timeout-minutes: 120", "timeout-minutes: 300"),
+        "a piece with no timeout": good.replace("    timeout-minutes: 120\n", ""),
+        "a piece that runs whatever it is given": good.replace("make overnight-piece PIECE=\"$PIECE\"", "make \"$PIECE\""),
+        "a piece that runs a smoke target too": good.replace("      - run: make overnight-piece", "      - run: make os-ktest-4\n      - run: make overnight-piece"),
+        "an input in the script's text": good.replace("make overnight-piece PIECE=\"$PIECE\"", "make overnight-piece PIECE=${{ inputs.target }}"),
+        "an input in a block script's text": good.replace("      - run: make overnight-piece PIECE=\"$PIECE\"", "      - run: |\n          echo ${{ inputs.chaos_seeds }}\n          make overnight-piece PIECE=\"$PIECE\""),
+        "a piece job that runs on every dispatch": good.replace("    if: inputs.target != ''\n", ""),
+        "a whole-tier job that also runs in a piece": good.replace("    if: inputs.target == ''\n", ""),
+        "inputs with no piece job": good.split("  piece:")[0],
+    }
+    for what, text in bad.items():
+        found = check_dispatch("overnight.yml", text)
+        assert found, f"not refused: {what}"
+        if os.environ.get("CHECK_DOCS_VERBOSE"):
+            print(f"{what}: {found}")
+    assert check_dispatch("soak.yml", good), "soak.yml takes `target` only"
+    # the workflows in the tree pass
+    for wf in ("soak.yml", "overnight.yml"):
+        found = check_dispatch(wf, read(f".github/workflows/{wf}"))
+        assert found == [], found
+    makefile = read("Makefile")
+    assert check_pieces(makefile, make_rules(makefile)) == [], check_pieces(makefile, make_rules(makefile))
+    planted = makefile.replace("SOAK_PIECES := $(SOAK_TARGETS)", "SOAK_PIECES := os-ktest-4 $(SOAK_TARGETS)")
+    assert any("outside its tier" in p for p in check_pieces(planted, make_rules(planted))), "a smoke target among the soak pieces"
+    unchecked = makefile.replace('\tpython3 scripts/tier.py piece "$$PIECE" $(OVERNIGHT_TARGETS)\n', "")
+    assert unchecked != makefile and any("must first check" in p for p in check_pieces(unchecked, make_rules(unchecked))), "a piece target without its check"
+    pasted = makefile.replace('\tpython3 scripts/tier.py piece "$$PIECE" $(OVERNIGHT_TARGETS)\n', '\tpython3 scripts/tier.py piece "$(PIECE)" $(OVERNIGHT_TARGETS)\n')
+    assert pasted != makefile and any("must first check" in p for p in check_pieces(pasted, make_rules(pasted))), "make's text pasted into the check"
+    # the Miri shard rules (T283), on planted Makefiles and a planted soak.yml matrix
+    rules = make_rules(makefile)
+    assert check_miri_shards(makefile, rules) == [], check_miri_shards(makefile, rules)
+    def miri_refused(text, what, needle):
+        found = check_miri_shards(text, make_rules(text))
+        assert text != makefile and any(needle in f for f in found), f"not refused: {what}: {found}"
+    first = make_var(makefile, "MIRI_KSYS_1")[0]
+    miri_refused(re.sub(rf"^(MIRI_KSYS_1 :?= .*?)\b{first}\b", r"\1", makefile, count=1, flags=re.M), "a ksys test file in no shard", "exactly one")
+    miri_refused(makefile.replace("\tcargo +nightly miri test -p klock --target-dir target/miri\n", ""), "a crate no shard runs", "-p klock")
+    miri_refused(makefile.replace("\tcargo +nightly miri test -p iommucore --doc --target-dir target/miri\n", ""), "iommucore's doc tests in no shard", "-p iommucore --doc")
+    miri_refused(makefile.replace("SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release $(MIRI_SHARDS)",
+                                  "SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release os-miri"), "the whole of Miri as one piece", "longer than a piece")
+    real_soak = read(".github/workflows/soak.yml")
+    m = re.search(r"^  miri:\n(?:(?!^  \S).*\n)*?\s+shard:\s*\[([^\]]*)\]", real_soak, re.M)
+    assert m, "soak.yml's miri matrix"
+    orig_read = read
+    try:
+        read = lambda path: real_soak.replace(m.group(1), m.group(1).rsplit(",", 1)[0]) if path.endswith("soak.yml") else orig_read(path)
+        found = check_miri_shards(makefile, rules)
+        assert any("`shard:` matrix" in f for f in found), f"not refused: a soak.yml matrix missing a shard: {found}"
+    finally:
+        read = orig_read
+    print(f"check_docs self-test passed ({len(bad)} planted workflows refused, the piece inputs accepted, 5 planted Miri shard faults refused)")
+    return 0
+
+
 def check_tiers():
     """The testing tiers (OD83, OD144, TESTING.md) are enforced mechanically, so they cannot drift back: the feature gate
     starts no emulator; the epic gate (`make check`, ci.yml) holds only tier 0 and 1 targets and stays inside its budget;
@@ -183,6 +455,8 @@ def check_tiers():
             text = read(f".github/workflows/{name}")
             if re.search(r"^\s*schedule\s*:", text, re.M) or re.search(r"^\s*pull_request(_target)?\s*:", text, re.M) or re.search(r"^\s*push\s*:", text, re.M):
                 out.append(f"{name}: a schedule, push or pull_request trigger is forbidden; the owner starts it by hand (OD142)")
+            out += check_dispatch(name, text)
+        out += check_pieces(makefile, rules)
     if not os.path.exists(os.path.join(ROOT, "docs", "reference", "TESTING.md")):
         out.append("docs/reference/TESTING.md is missing")
     return out
@@ -211,38 +485,42 @@ ATOMICS = {
     "kcore/src/park.rs": (4, "the park word of the block/wake protocol (PK1), modelled under loom and shuttle"),
     "kcore/src/msiid.rs": (3, "`IdSet`, the identities a hart claimed from its IMSIC file and has not yet delivered: kept in the hart's own record (not on the trap stack, KT13), written by that hart's trap and emptied by its delivery under the lock; atomic only so a shared `PerHart` can hold it, never touched by another hart"),
     "kcore/src/latch.rs": (4, "the one-way latch, modelled under loom and shuttle"),
+    "kcore/src/pause.rs": (6, "T284 pause detector ring: one writer (the hart, interrupts off), any reader, one word per sample so no reader sees half of one"),
+    "kcore/src/usync.rs": (6, "T287: the user semaphore protocol, one count word shared by posters and takers (the futex compares it under its table lock); modelled under loom and shuttle over a model futex (usync_concurrency)"),
     "kcore/src/sched2.rs": (2, "`Home`, the thread's hart: written under run-queue locks, read lock-free (L11b, shuttle model)"),
     "kcore/src/sched_smp.rs": (40, "the scheduler's shared state: marks, pokes, hints, transit slots, counters (L11b, shuttle model `rq_concurrency`; the hint's `key` is read and written only under the hart's run-queue lock), and the three global masks, hints published at the release of a run-queue lock (SC2), and the placement policy, one byte read at each wake (PM4)"),
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
-    "kernel/src/percpu.rs": (95, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the syscall-window flag of T206: set and read by its own hart only)"),
+    "kernel/src/percpu.rs": (105, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
     "kernel/src/chaos.rs": (10, "the chaos feature's per-hart generator states, enable flag, point mask and delay counter (KT7: test-build diagnostics, no code without the feature)"),
     "kernel/src/latency.rs": (23, "latency trace counters (diagnostics only)"),
+    "kernel/src/pause.rs": (7, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only)"),
     "kernel/src/user/lifecycle.rs": (4, "the number of threads with suspend state (EX1): a copy of the table's size, read with no lock by `thread::block` so that a kernel thread that blocks holding a lock the big lock must not be taken under pays one load; the table itself is under the big lock"),
-    "kernel/src/smp.rs": (12, "hart bring-up and IPI flags, and the two counters of instruction-cache synchronisations (PL7)"),
+    "kernel/src/smp.rs": (14, "hart bring-up and IPI flags, the two counters of instruction-cache synchronisations (PL7), and the lock-exclusion test's deadline (T266)"),
     "kernel/src/arch/riscv64/iommu.rs": (22, "the IOMMU's on flag (set once at boot after the directory denies every device, read by `build_windows`) and its counters (IOMMU-SPEC 7.3: faults, dropped lines, overflows, the last fault, fence timeouts; the commands are the store's, under the lock; statistics read by `debug_stat` 150 to 157); `Direct` reads and writes the directory and the tables as `AtomicU64` words because the IOMMU reads them while the kernel writes them; the queues and the directory themselves are under the IOMMU lock (class Iommu); `UNFINISHED` (IOMMU6), a destruction begun and not ended as last seen by the store: written only under the IOMMU lock (by a last-handle close, and by `drain` after it settled the destructions), read with no lock by `drain`'s fast path; a stale true costs one settle, and a close's own write of true cannot be overtaken by a stale false because both writes are made under the lock"),
     "kernel/src/arch/riscv64/aia.rs": (34, "interrupt controller statistics (taken, misrouted, no route, the top identity, moves, and IOMMU7's vector notices taken and fired), IOMMU7's flag that a vector has work for the next lock-free drain (a charge due or an entry to rewrite), the per-file work flags and the file-to-hart and hart-to-file maps sized at boot (IOMMU4: written once by `init_hart`, read on the claim path without the lock), and the debug flag that catches a nested open of the route table; the route table itself is under the object lock"),
-    "kernel/src/thread.rs": (38, "scheduler ready flags, wake statistics, the watchdog's per-hart sample times and the stack-budget record (KT13: the high water, the first offender's use, its id and its name as two words, the exempt thread); and the count of donations the graph refused (L22); and the flag that lets one `hart_set_online` call run at a time (IOMMU4)"),
+    "kernel/src/thread.rs": (40, "scheduler ready flags, wake statistics, the watchdog's per-hart sample times and the stack-budget record (KT13: the high water, the first offender's use, its id and its name as two words, the exempt thread); and the count of donations the graph refused (L22); and the flag that lets one `hart_set_online` call run at a time (IOMMU4); and the time the scheduler was built, written once by `init` (T168 (3))"),
     "kernel/src/arch/riscv64/timer.rs": (6, "the clock's zero (the counter value at the first tick), and the counter's frequency and fixed-point multiplier (PL4b), set once at boot and read by `now_ns`"),
+    "kernel/src/user/dying.rs": (11, "the record of processes on their way out (T278): per slot the pid, the first note's tick, the tick it left the table and the stage, and the overflow count; a lock-free diagnostic, read only by leak reports"),
     "kernel/src/user/wake.rs": (8, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the deferred-reap flag, the user-mode counters and the exit-cycle record: the part of the old user.rs that wakes and cleans up)"),
     "kernel/src/user/mod.rs": (7, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the user-state slot); `STATE_OPEN` (debug builds: the open-closure flag of T239); `USER_READY`: the user state exists, read by the commit-on-drop of `irq::without` before it touches the state (L20)"),
     "kernel/src/user/trap.rs": (8, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the attention epoch); the pointer to the allocator's published generation (L19), set once at boot; the count of `clock_get` calls the kernel answers (AB7: a test reads it to see that the library's clock does not enter the kernel)"),
     "kernel/src/arch/riscv64/trap.rs": (14, "the expected-fault test hook and its log words, and the per-hart stale-page retry word (T241), and the count of interrupts taken inside a syscall window (T206, a statistic)"),
-    "kernel/src/kstack.rs": (2, "the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9)"),
-    "kernel/src/heap.rs": (30, "heap statistics, the growth guard, the frame pool's readiness, size mirror, starvation flag and refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only), and the reserve's switch (RESERVE_ON, KT9)"),
+    "kernel/src/kstack.rs": (4, "the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9); the poison self-test's catch (T164: test kernels only, armed by that one test)"),
+    "kernel/src/heap.rs": (34, "heap statistics, the growth guard, the frame pool's readiness, size mirror, starvation flag and refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only), and the reserve's switch (RESERVE_ON, KT9), and the pool's frame in hand and its finished moves (IN_TRANSIT, POOL_MOVES: the leak oracle's quiet reading, T227)"),
     "kernel/src/kmem.rs": (6, "the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224)"),
     "kernel/src/user/waits.rs": (2, "the flag that says a PI futex has had a waiter, so a thread's exit looks for owned PI futexes only then (L23)"),
-    "kernel/src/dtb.rs": (5, "the device tree's address and length, set once at boot (PL4a), and the boot-argument and device-tree flags"),
+    "kernel/src/dtb.rs": (17, "the device tree's address and length, set once at boot (PL4a), the boot-argument and device-tree flags, and where the /chosen properties the kernel reads after boot lie in the blob, found once at boot (T289)"),
     "kernel/src/arch/riscv64/fp.rs": (2, "the vector register length, read once on the boot hart (PL2)"),
     "kernel/src/entropy.rs": (8, "whether the pool was keyed from a real seed, its first output for the boot tests (HD1), and the test-build flag `aslr=off` (HD2)"),
     "kernel/src/arch/riscv64/sbi.rs": (4, "whether the firmware has the debug console extension, probed once; the count of calls to the IPI extension (stays 0, PL6)"),
     "kernel/src/console.rs": (12, "the console's panic flag and line state, the lock-broken flag that stops other harts' output after a panic (KT14), and the UART's address, the firmware-console switch and its two counters (PL5b)"),
     "kernel/src/arch/riscv64/finisher.rs": (3, "the test device's address from the device tree, set once at boot (PL5b)"),
     "kernel/src/interactive.rs": (4, "the interactive build's input flags"),
-    "kernel/src/sched_tests.rs": (49, "self-test flags and counters (the deep-recursion test of KT13 adds the use it measured; L1 adds the probe's 99th percentile)"),
-    "kernel/src/smp_tests.rs": (18, "self-test flags and counters (PM1: the offline test's tick counter)"),
+    "kernel/src/sched_tests.rs": (67, "self-test flags and counters (the deep-recursion test of KT13 adds the use it measured; L1 adds the probe's 99th percentile; T284 the probe's re-sampling record; the rescuer and waker flags of wake_before_block_is_not_lost)"),
+    "kernel/src/smp_tests.rs": (30, "self-test flags and counters (PM1: the offline test's tick counter; T265: the process churn's rounds and first bad round; T266: the exclusion test's per-hart counts, the churn watch's phase, stop flag and last lock takes)"),
 }
 ATOMIC_RE = re.compile(r"\bAtomic(?:U8|U16|U32|U64|Usize|Bool|I8|I16|I32|I64|Isize|Ptr)\b")
 
@@ -388,6 +666,14 @@ def check_kernel_allows():
     return ["KT3: " + p for p in kernel_allows.problems()]
 
 
+def check_stack_allows():
+    """KT13 (T289): the large-frame lint in every crate on a kernel stack, and its allows (boot or test only; the frames T289 left in kcore and ksys
+    pinned)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import stack_allows
+    return ["KT13: " + p for p in stack_allows.problems()]
+
+
 def check_syscall_tests():
     """Every error SYSCALLS.md lists for a call has a row in docs/reference/syscall-tests.tsv naming a test that covers it (KT4)."""
     import io, contextlib
@@ -516,7 +802,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_unsafe_inventory() + check_kernel_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -527,4 +813,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import stack_allows
+        stack_allows.self_test()
+        sys.exit(dispatch_self_test())
     sys.exit(main())

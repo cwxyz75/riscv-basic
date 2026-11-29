@@ -7,6 +7,7 @@ use crate::{kmem, thread, user};
 use abi::status::Status;
 use alloc::format;
 use alloc::string::String;
+use kcore::sched2::MS;
 
 use crate::report::Outcome;
 
@@ -30,6 +31,48 @@ fn frame_terms() -> (usize, usize, usize, usize) {
     )
 }
 
+/// What else a frame leak report says (T227): the per-hart frame-cache fill, a frame the heap's pool has in hand, the kernel stacks in use,
+/// the threads that have exited and still hold a stack, the FP and vector state records, and the walk oracle of both windows
+/// ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
+fn frame_extras() -> String {
+    let fill: alloc::vec::Vec<usize> = (0..crate::smp::started().max(1))
+        .map(|i| crate::percpu::hart(i).frame_cache.len())
+        .collect();
+    let (stacks, heap) = windows_walked();
+    format!(
+        "per-hart frame caches {fill:?}, in transit {}, kernel stacks live {}, exited threads not reaped {}, FP and vector records {}; \
+         walked and formula: stack window {stacks:?}, heap window {heap:?}",
+        crate::heap::in_transit(),
+        crate::kstack::LIVE.load(core::sync::atomic::Ordering::Relaxed),
+        thread::exited_unreaped(),
+        crate::fp::entry_count(),
+    )
+}
+
+/// T227's walk oracle: `(walked, formula)` for the kernel-stack window and the heap window, with interrupts off (`kstack::frames_walked`,
+/// `heap::window_frames_walked`).
+pub fn windows_walked() -> ((usize, usize), (usize, usize)) {
+    crate::irq::without(|| {
+        (
+            crate::kstack::frames_walked(),
+            crate::heap::window_frames_walked(),
+        )
+    })
+}
+
+/// The walk oracle as a check: both windows hold exactly what their formulas say (the leak oracle counts the formulas, so a frame a path
+/// leaves in a window uncounted would read as a leak, or hide one).
+pub fn windows_hold_what_their_formulas_say() -> Outcome {
+    let (stacks, heap) = windows_walked();
+    if stacks.0 == stacks.1 && heap.0 == heap.1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "walked and formula: stack window {stacks:?}, heap window {heap:?}"
+        ))
+    }
+}
+
 fn run(image: &[u8], arg: u64) -> Result<i32, String> {
     let (pid, tid) =
         user::start(image, arg).map_err(|e| format!("could not start the program: {e:?}"))?;
@@ -40,13 +83,17 @@ fn run(image: &[u8], arg: u64) -> Result<i32, String> {
 /// in ticks (milliseconds). Spent only on a failure.
 const LEAK_RESAMPLE_TICKS: u64 = 5000;
 
+/// How long the teardowns of the processes left when init ends may take before the boot prints where each one is (T265: about 0.23 s for
+/// some fifty at four harts on a quiet host, 0.3 s before the teardowns shared their sweeps). A diagnostic threshold, not a verdict.
+const SETTLE_BUDGET_TICKS: u64 = 1000;
+
 /// The kernel's end of init's bootstrap channel, for the helper thread.
 static mut HELPER_END: Option<user::KernelEnd> = None;
 
 /// A stand-in server on the kernel side of init's bootstrap channel (see the comment in
 /// suite.rs above `wait_arguments_are_checked`): the first 4 bytes of a request are a
 /// transaction id, the 5th the operation.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a test-only kernel thread whose frame holds the arms of the helper's requests; the boot-time stack budget check bounds it
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn helper_main(_: usize) {
     // SAFETY: set by `run_all` just before this thread is spawned, taken once here.
     let end =
@@ -61,7 +108,7 @@ fn helper_main(_: usize) {
                     let _ = end.write(&msg);
                 }
                 b'D' => {
-                    thread::sleep_ticks(3);
+                    thread::sleep_ns(3 * MS);
                     let _ = end.write(&msg);
                 }
                 b'N' => {
@@ -94,7 +141,7 @@ fn helper_main(_: usize) {
                     let _ = end.write_with_vmo(&msg[..5], user::HELLO_ELF);
                 }
                 b'T' => {
-                    thread::sleep_ticks(3);
+                    thread::sleep_ns(3 * MS);
                     break;
                 }
                 _ => {} // 'S' and anything else: silence
@@ -118,7 +165,7 @@ fn bkl_is_released() -> Outcome {
     let probe_cycles = crate::timer::cycles_from_ns(40_000_000); // 40 ms of the counter
     let probe = |phase: &str| -> Outcome {
         smp::start_work(1, smp::WORK_BKL_PROBE, probe_cycles);
-        thread::sleep_ticks(60);
+        thread::sleep_ns(60 * MS);
         let r = smp::wait_work(1, 10 * crate::timer::timebase())
             .ok_or_else(|| format!("{phase}: no answer"))?;
         let (ok, fail) = (r & 0xffff_ffff, r >> 32);
@@ -151,13 +198,13 @@ fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
     if smp::started() < 2 {
         return Ok(());
     }
-    thread::sleep_ticks(20); // let the previous test's work on hart 1 drain
+    thread::sleep_ns(20 * MS); // let the previous test's work on hart 1 drain
     let before = thread::wake_stat(17);
     let ticks0 = crate::percpu::hart(1)
         .timer_ticks
         .load(core::sync::atomic::Ordering::Relaxed);
     // (L13, acceptance: an idle hart takes no timer interrupt over a second: there is no tick, and nothing is armed on it)
-    thread::sleep_ticks(1000);
+    thread::sleep_ns(1000 * MS);
     let takes = thread::wake_stat(17) - before;
     let ticks = crate::percpu::hart(1)
         .timer_ticks
@@ -178,7 +225,7 @@ fn idle_harts_take_no_big_lock_for_their_ticks() -> Outcome {
 
 pub use crate::report::Report;
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn run_all() -> Report {
     let mut tests: alloc::vec::Vec<(String, Outcome)> = alloc::vec::Vec::new();
     let mut push = |name: &str, r: Outcome| tests.push((String::from(name), r));
@@ -203,6 +250,7 @@ pub fn run_all() -> Report {
     // The user-level suite, as a process.
     let frames = free_frames();
     let frames_terms = frame_terms();
+    let frames_extras = frame_extras();
     let vmos_before = crate::irq::without(|| kmem::get().vmos.count());
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
@@ -223,12 +271,32 @@ pub fn run_all() -> Report {
     })();
     // A child that outlived init dies asynchronously (kill flag, then its own exit): give it a
     // bounded time, so one leaking test does not also fail the leak checks below.
-    for _ in 0..200 {
-        if user::process_count() == 0 {
-            break;
-        }
-        thread::sleep_ticks(1);
+    // (T265, T278: init's end kills every child it left, some fifty at four harts, and their teardowns run at once; that took about 0.3 s
+    // on a quiet host and longer on a loaded one, past the 0.2 s this wait had, which failed the checks below on processes that were only
+    // slow. The wait is now for every process to be gone from the table and from the record of those on their way out, up to the 5 s of
+    // the leak watch: a stuck teardown still fails, a slow one does not, and how long it took is printed for every boot as one `leak:
+    // settle` line, with how many processes there were and how many sweeps ran meanwhile.)
+    let (t0, left, sweeps0) = (thread::ticks(), user::process_count(), user::sweep_epoch());
+    // (what the wait reads is the ledger: a process counts against the root job until its teardown's last step credits it; the record of
+    // those on their way out is a diagnostic, printed when the storm is slow)
+    while (user::process_count() != 0 || user::job_ledger().1 != 0)
+        && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
+    {
+        thread::sleep_ns(MS);
     }
+    let took = thread::ticks().wrapping_sub(t0);
+    if took > SETTLE_BUDGET_TICKS {
+        // (slower than a few times what a quiet host takes: say where each process is, so a slow stage names itself before any check fails)
+        user::report_processes();
+    }
+    let _ = core::fmt::Write::write_fmt(
+        &mut crate::console::Console,
+        format_args!(
+            "leak: settle {took} ms: {left} processes in the table when init ended, {} charged to the root job now, {} sweeps begun meanwhile\n",
+            user::job_ledger().1,
+            user::sweep_epoch().wrapping_sub(sweeps0)
+        ),
+    );
     let reported = user::reported();
     push(
         "init_runs_in_user_mode_and_passes",
@@ -250,7 +318,7 @@ pub fn run_all() -> Report {
         if free_frames() == frames {
             break;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     push(
         "process_teardown_returns_every_frame",
@@ -260,15 +328,22 @@ pub fn run_all() -> Report {
             let pending = kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire);
             let at = free_frames();
             crate::user::drain_dying();
+            let terms = frame_terms();
             Err(format!(
-                "free frames {} -> {} (database, caches, stacks, heap: {:?} -> {:?}; a dying VMO still to drain: {pending}; after one more drain: {})",
+                "free frames {} -> {} (database, caches, stacks, heap: {:?} -> {:?}; a dying VMO still to drain: {pending}; after one more drain: {}; \
+                 before init: {frames_extras}; now: {})",
                 frames,
                 at,
                 frames_terms,
-                frame_terms(),
-                free_frames()
+                terms,
+                free_frames(),
+                frame_extras()
             ))
         },
+    );
+    push(
+        "kernel_windows_hold_what_their_formulas_say_after_init",
+        windows_hold_what_their_formulas_say(),
     );
     push(
         "no_process_or_vmo_survives_init",
@@ -304,17 +379,18 @@ pub fn run_all() -> Report {
             // (T278: then wait a few seconds more and say what is left, so a teardown that is only slow is told from one that is stuck;
             // the check has failed already, on the counts above)
             let t0 = thread::ticks();
-            while user::process_count() != 0
+            while (user::process_count() != 0 || user::dying::count() != 0)
                 && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
             {
-                thread::sleep_ticks(10);
+                thread::sleep_ns(10 * MS);
             }
             let _ = core::fmt::Write::write_fmt(
                 &mut crate::console::Console,
                 format_args!(
-                    "leak: {} ms later: {} processes, {} kernel threads, (jobs, processes, threads) {:?}, {} objects, {} free frames\n",
+                    "leak: {} ms later: {} processes ({} on their way out), {} kernel threads, (jobs, processes, threads) {:?}, {} objects, {} free frames\n",
                     thread::ticks().wrapping_sub(t0),
                     user::process_count(),
+                    user::dying::count(),
                     thread::thread_count(),
                     user::job_ledger(),
                     user::live_objects(),
@@ -324,7 +400,7 @@ pub fn run_all() -> Report {
             Err(summary)
         },
     );
-    thread::sleep_ticks(3); // detached user threads and their stacks are freed as the hart switches away from them
+    thread::sleep_ns(3 * MS); // detached user threads and their stacks are freed as the hart switches away from them
     push(
         "no_kernel_thread_survives_init",
         if thread::thread_count() == threads_before {
@@ -347,7 +423,7 @@ pub fn run_all() -> Report {
         let _ = core::fmt::Write::write_fmt(
             &mut crate::console::Console,
             format_args!(
-                "kernel: deepest kernel stack use among ended threads: {used} of {} bytes (budget {})\n",
+                "kernel: deepest kernel stack use among ended threads (the deliberate deep-stack test left out): {used} of {} bytes (budget {})\n",
                 thread::STACK_BYTES,
                 thread::STACK_BUDGET
             ),

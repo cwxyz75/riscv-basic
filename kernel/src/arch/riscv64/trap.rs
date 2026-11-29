@@ -11,7 +11,7 @@
 )] // KT3 (KERNEL-V1-SPEC 7.4): no panic a program can cause; remaining sites carry `#[allow] // INVARIANT:` (scripts/kernel_allows.py)
 
 use crate::arch::{Fault, FaultKind, UserTrap};
-use crate::{console::Console, finisher, kmem};
+use crate::{finisher, kmem};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::aspace::{Access, FaultError};
@@ -537,6 +537,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::percpu::this()
             .timer_ticks
             .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        // (T284: how late this hart took its timer, measured before any lock is waited for)
+        crate::pause::timer_taken();
         // L12b: a tick that interrupted user mode takes the big lock only when something needs it: the user's FP registers are dirty
         // (saving them touches the FP tables), the hart must switch threads, a kill or stop was recorded since this hart last
         // returned to user mode, or the heap is low. Otherwise the thread resumes with no lock at all.
@@ -635,6 +637,7 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         crate::percpu::this()
             .timer_ticks
             .fetch_add(1, Ordering::SeqCst);
+        crate::pause::timer_taken();
         if crate::thread::timer_interrupt() {
             crate::percpu::this()
                 .need_resched
@@ -669,9 +672,11 @@ fn ipi_trap(frame: &mut TrapFrame) {
         if frame.sstatus & (1 << 8) == 0 {
             // interrupted user mode (L12b): no big lock when the hart need not switch and no kill or stop was recorded (the
             // kill IPI follows the epoch bump, so it takes the full path, where a killed process dies at the return to user mode)
+            // (and, as for the tick, a heap below its mark is a reason for the lock: these are the safe points of K6, L12 step 1 review finding 8, T150)
             if crate::fp::light_save(frame)
                 && !crate::thread::reschedule_fast()
                 && crate::user::user_return_is_quiet()
+                && !crate::heap::needs_service()
                 && !crate::thread::need_resched_pending()
             {
                 return;
@@ -681,11 +686,13 @@ fn ipi_trap(frame: &mut TrapFrame) {
             crate::thread::reschedule_this_hart();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
+            crate::heap::service();
             crate::bkl::unlock();
         } else if crate::thread::reschedule_fast() {
             // interrupted kernel code and the hart must switch: only now the big kernel lock
             crate::bkl::lock();
             crate::thread::switch_if_designated();
+            crate::heap::service();
             crate::bkl::unlock();
         }
     }
@@ -781,6 +788,13 @@ fn trap_body(frame: &mut TrapFrame) {
         15 => Access::Write,
         _ => fatal(frame, format_args!("unexpected trap")),
     };
+    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
+    // `kstack::make_slot` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
+    // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before. Checked with no lock, before
+    // the lock check below (T82): a stale entry met while a memory lock is held (the first touch of heap pages another hart mapped, say) is retried, not fatal.
+    if cause != 12 && stale_entry(frame, access) {
+        return;
+    }
     // (a fault taken while a lock of class VMO or later is held cannot be handled: the handler would take them again. Say what it was.)
     if crate::bkl::violates(crate::bkl::Class::Vmo) {
         fatal(
@@ -789,12 +803,6 @@ fn trap_body(frame: &mut TrapFrame) {
         );
     }
     let k = kmem::get_as();
-    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
-    // `kstack::make_slot` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
-    // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before.
-    if cause != 12 && stale_entry(k.mm, frame, access) {
-        return;
-    }
     match k
         .aspace
         .handle_fault_mapped(k.mm, k.vmos, k.jobs, frame.stval, access)
@@ -828,15 +836,20 @@ fn trap_body(frame: &mut TrapFrame) {
 }
 
 /// Whether a kernel fault is a stale invalid entry this hart cached (T241), answered with a flush of the page (the caller then retries the access).
+/// Takes no lock (T82): the kernel's table is walked with plain reads (`PageTable::translate_unlocked` over [`kmem::RamOnly`]), so it may run with any lock held.
 #[inline(never)] // (a frame of its own: folded into `trap_body` it deepens every kernel path that starts with a trap, KT13)
-fn stale_entry(
-    mm: &mut kcore::Mm<crate::kmem::DirectMap>,
-    frame: &TrapFrame,
-    access: Access,
-) -> bool {
+fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
     let hart = crate::percpu::this().index.load(Ordering::Relaxed);
+    // Why the walk is safe with no lock (it is safe code over `RamOnly`'s reads): the guarantee is `RamOnly`, which reads nothing outside the usable RAM
+    // the direct map covers, where every table frame lives, so no entry the walk follows, however stale, makes it read an unmapped address, fault in the
+    // fault handler or recurse. The root is the kernel's, set once at boot, and its top-level entries never change (OD41); a walk racing an edit reads each
+    // entry once, an aligned 64-bit read: the entry before the edit or after it. The windows' tables are kept for good (`heap::grow` and
+    // `kstack::make_slot` only add; `kstack::map_slot`'s undo of a slot it could not finish may free a table it made in the same call), but tables under
+    // the kernel's lazy regions are pruned when the self-tests unmap them (`PageTable::unmap`): a walk that meets a table freed and reused under it gives a
+    // wrong answer, nothing worse. A wrong "mapped" costs one needless flush and retry (the second fault at the same place is reported as before), a wrong
+    // "not mapped" sends the fault on to the locked path, as before T82.
     let allowed = kmem::kernel_table()
-        .translate(mm, frame.stval)
+        .translate_unlocked(&kmem::RamOnly, frame.stval)
         .is_some_and(|t| match access {
             Access::Read => t.perms.read,
             _ => t.perms.write,
@@ -893,6 +906,10 @@ impl core::fmt::Display for FatalRegs<'_> {
 
 fn fatal(frame: &TrapFrame, what: core::fmt::Arguments) -> ! {
     crate::console::break_lock();
-    let _ = testlog::panic(&mut Console, &format_args!("{what}: {}", FatalRegs(frame)));
+    // (the panic handler's writer: once the lock is broken a `Console` write prints nothing, `BROKEN`; T150, `make os-boot-test-overflow`'s fatal-trap boot)
+    let _ = testlog::panic(
+        &mut crate::console::PanicConsole::new(),
+        &format_args!("{what}: {}", FatalRegs(frame)),
+    );
     finisher::exit(false)
 }

@@ -10,14 +10,13 @@ encoding.
 """
 import os
 import pathlib
-import socket
 import struct
 import sys
 import tempfile
 import time
 import zlib
 
-from boot_test import boot
+from boot_test import boot, monitor_command, monitor_socket
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -57,9 +56,7 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     kernel, output = sys.argv[1], sys.argv[2]
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    monitor, monitor_path = monitor_socket()
     shot = os.path.join(tempfile.mkdtemp(), "screen.ppm")
     state = {"grabbed": False}
 
@@ -75,13 +72,7 @@ def main() -> int:
             return False
         if not state["grabbed"]:
             time.sleep(1.0)
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as m:
-                m.settimeout(5)
-                buffer = b""
-                while b"(qemu)" not in buffer:
-                    buffer += m.recv(4096)
-                m.sendall(f"screendump {shot}\n".encode())
-                time.sleep(1.5)
+            monitor_command(monitor_path, f"screendump {shot}", settle=1.5)
             state["grabbed"] = True
         return True
 
@@ -91,7 +82,7 @@ def main() -> int:
         menu_choice=b"2",
         timeout=120,
         extra_args=["-device", "ramfb"],
-        monitor=f"tcp:127.0.0.1:{port},server,nowait",
+        monitor=monitor,
         stop_when=[lambda t: state["grabbed"]],
     )
     magic, size, _, pixels = open(shot, "rb").read().split(b"\n", 3)

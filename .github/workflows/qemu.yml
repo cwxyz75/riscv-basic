@@ -49,11 +49,12 @@ jobs:
       - name: The machine starts to OpenSBI's banner with the devices and backends of the boot harness (scripts/os_boot_test.py)
         run: |
           dd if=/dev/zero of=disk.img bs=1M count=1
+          sock=$(mktemp -d)
           set +e
           timeout 10 qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -smp 4 -bios default -m 256M \
-            -display none -serial stdio -monitor none -rtc base=2030-06-15T12:00:00,clock=vm \
+            -display none -serial stdio -monitor none -monitor unix:$sock/monitor,server,nowait -rtc base=2030-06-15T12:00:00,clock=vm \
             -device virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=0x4 \
-            -netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:17777-:7777,hostfwd=tcp:127.0.0.1:17778-:7778 \
+            -netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:0-:7777,hostfwd=tcp:127.0.0.1:0-:7778 \
             -device virtio-net-pci,iommu_platform=on,disable-legacy=on,addr=0x7,netdev=n0,mac=52:54:00:12:34:56,romfile= \
             -object filter-dump,id=f0,netdev=n0,file=x.pcap \
             -drive file=disk.img,if=none,format=raw,id=pd0 \
@@ -64,12 +65,14 @@ jobs:
           # no kernel is given, so QEMU runs until the timeout (124); any other status is QEMU refusing an argument
           [ "$status" = 124 ] || { echo "::error::QEMU exited with $status"; exit 1; }
           grep "^OpenSBI v" out.txt
-      - name: The lossy relay's QEMU (hub, user and socket backends) and record mode start
+      - name: The lossy relay's QEMU (hub, user and unix-socket stream backends, a unix-socket monitor) and record mode start
         run: |
+          sock=$(mktemp -d)
           set +e
-          timeout 5 qemu-system-riscv64 -machine none -nographic -nodefaults -monitor none -serial none \
-            -netdev user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15 -netdev hubport,id=h0,hubid=0,netdev=u0 \
-            -netdev socket,id=s0,listen=127.0.0.1:17779 -netdev hubport,id=h1,hubid=0,netdev=s0
+          timeout 5 qemu-system-riscv64 -machine none -nographic -nodefaults -monitor unix:$sock/monitor,server,nowait -serial none \
+            -netdev user,id=u0,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,hostfwd=udp:127.0.0.1:0-:7777,hostfwd=tcp:127.0.0.1:0-:7778 \
+            -netdev hubport,id=h0,hubid=0,netdev=u0 \
+            -netdev stream,id=s0,server=on,addr.type=unix,addr.path=$sock/slirp -netdev hubport,id=h1,hubid=0,netdev=s0
           relay=$?
           timeout 10 qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M \
             -display none -serial stdio -monitor none -icount shift=auto,rr=record,rrfile=boot.rr > rr.txt 2>&1

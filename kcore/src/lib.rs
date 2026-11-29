@@ -5,6 +5,8 @@
 //! pieces to the machine.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::large_stack_frames)]
+// KT13 (T289): no frame over 1 KiB (`clippy.toml`): this code runs on the kernel stack too
 // KT3 (KERNEL-V1-SPEC 7.4): no panic a program can cause. The compiler finds the candidates; each remaining site carries an
 // `#[allow] // INVARIANT: ...` naming why it cannot fire (`scripts/kernel_allows.py` lists them). Unit tests are exempt.
 #![cfg_attr(
@@ -47,6 +49,7 @@ pub mod isa;
 pub mod job;
 pub mod jobsched;
 pub mod kaslr;
+pub mod kwindow;
 pub mod latch;
 pub mod limits;
 pub mod linestate;
@@ -57,19 +60,23 @@ pub mod pagemap;
 pub mod pager;
 pub mod pagetable;
 pub mod park;
+pub mod pause;
 pub mod pifutex;
 pub mod powerseq;
 pub mod sched;
 pub mod sched2;
 pub mod sched_smp;
 pub mod slab;
+pub mod stackwalk;
 pub mod suspend;
 pub mod sync;
 pub mod testlog;
 pub mod ticket;
 pub mod timebase;
 pub mod usercopy;
+pub mod usync;
 pub mod wait;
+pub mod watchdog;
 
 use frame::FrameDb;
 use pagetable::PhysMem;

@@ -22,6 +22,8 @@ exits with pass or fail. Its switches are environment variables:
 | `OS_BOOT_TIMEOUT` | the runaway ceiling in seconds (default 1800) |
 | `OS_PROFILE=<file>` | append host seconds and guest ticks per test to a TSV |
 | `OS_RECORD=<dir>`, `OS_REPLAY=<file>`, `OS_GDB=1` | record and replay (below) |
+| `OS_HOST_STALL=<ms>[:<period ms>[:<seed>]]` | the host-stall injector (below): stop the emulator for `<ms>` at seeded moments about every `<period>` |
+| `OS_DISK_THROTTLE=<drive>:<options>[;...]` | QEMU block throttling on a disk, by hand (below, "A slow or failing disk on cue") |
 
 **A boot is judged on progress, not on total time.** A loaded host slows a healthy suite several times over, so the
 harness fails a boot that prints nothing for the stall window, not one that is slow. A test must not assume the boot is
@@ -54,7 +56,7 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 | `scripts/kaslr_check.py ELF` | HD3: ten boots of the kernel (each stopped at its `kaslr:` line) show at least six slides and four direct-map bases, and `kaslr=off` one layout; run by `os-ktest-small` |
 | `scripts/unsafe_inventory.py [--list\|--check\|--self-test]` | KT14: every `unsafe` in `kernel/src` with a hash; the docs check fails for a block that is not in `docs/records/reviews/kt14-unsafe-audit.tsv` (a new or changed block is audited again) |
 | `make os-ktest-shuffle` | AB8: the kernel-only boot (two harts) of a release build whose syscall numbers are shuffled by a seed (`ABI_SHUFFLE_SEED`): a program or kernel path that uses a literal number fails |
-| `make os-ktest-entry-neg` | AB8: negative control `fault-skip-entry-check` (no `sepc` check); `child_faults_are_contained` must fail |
+| `make os-ktest-entry-neg` | AB8: negative control `fault-skip-entry-check` (no `sepc` check); `child_faults_are_contained` must fail (the boot stops there) |
 | `make os-ktest-release-content` | the kernel-only boot at four harts of a kernel with the release content (feature `release-suite`: no boot self-tests, no scheduler or SMP tests), run from the separately built suite (HD4 part 3) |
 | `make kquick` | format, the pure kernel crates' host tests and the four-hart kernel-only boot: one targeted boot for a kernel change |
 | `make os-release-smoke` | the release image boots to the shell and shows no test banners, and its symbol table holds no test-only code (`scripts/release_symbols.py`: the self-tests, the user-mode test driver, the SMP and scheduler tests are not compiled into a `release` kernel, HD4; the deny-list is in the script and its self-test plants a name) |
@@ -79,18 +81,96 @@ fails; `OS_REPLAY=<file>` replays it, and `OS_GDB=1` waits for gdb on :1234. Rec
 device, so use `OS_SHARD=k` (the PCI disks go through QEMU's `blkreplay` filter). Record mode runs the harts in one TCG thread: a race that needs truly parallel
 harts may not reproduce under it, and its instruction-counted time changes what timing-dependent tests see.
 
-**Repeat.** `make os-repeat TARGET=<target> N=<n>` runs a target N times, one at a time, prints `pass/N` and keeps the
-serial log of every failing run in `target/repeat/`. Over a soak target this is a soak run (`TESTING.md` rule 6).
+**A host pause or a kernel delay?** (T284) A bound on host time fails when the host does not run an emulated hart, and the boot used
+to say nothing about whether that happened. Two tools now say it:
 
-**Where a panic came from.** A kernel `##PANIC` line from a thread that entered from user mode ends with `[stack 0x... 0x...]`: the words on its
-kernel stack that point into the kernel's code, innermost first (the panic handler's own frames, then the return addresses of the calls that led
+- *The host-stall injector* (`scripts/host_stall.py`): `OS_HOST_STALL=<ms>[:<period>[:<seed>]]` makes the harness stop the QEMU process
+  (SIGSTOP) for `<ms>` milliseconds, then continue it, again and again, the gaps drawn uniformly from half to one and a half periods
+  (default period 1000 ms, seed 1). Each stall goes into the serial log as `##HOSTSTALL <t> <ms>` (seconds since QEMU started, the
+  measured stop). The kernel line gets `hoststall=<ms>:<period>`, and the guest's self-test `a_host_stall_is_seen_by_the_guest` (run only
+  then) must see a stall land: a 1 ms sleep across which the clock jumped by the stall, with the detector showing it. The harness fails a
+  boot with the variable set that made no stall or lacks that test. `host_stall.py --self-test` (the docs check) stops a child process
+  that reads its clock and sees the gap, and sees none without the injector. Reproduce "a loaded host" on purpose with
+  `OS_HOST_STALL=20:200 OS_SHARD=k OS_SMP=4`: the kernel before T284 failed `realtime_thread_stays_responsive_under_load` in every
+  such boot.
+- *The pause detector* (`kernel/src/pause.rs`, the rule in `kcore::pause`, `debug_stat` 216 to 218): per hart, how late its own timer
+  interrupts came against what it programmed. A window of a timing test is covered by a pause only when **two harts** were later than
+  the test's bound inside it (the one hart on a one-hart machine): a pause of the host stops every vCPU at once, while a kernel that
+  holds interrupts off or waits for a lock in its timer handler does it on one hart. While a test measures, every hart keeps a deadline
+  at most 1 ms ahead (the heartbeat, `pause::watch`, `debug_stat` 218), and after taking a timer interrupt a hart arms a 1 ms sentinel
+  until its handler arms the next event, so a stopped hart is late for something wherever the stop lands (without these, stalls were
+  seen to land between a taken interrupt and the re-arm, unseen). A hart that is late **now**, its armed interrupt overdue and not taken
+  when the window is judged, counts as late inside it (T287: a window was judged while the host still had two harts stopped, and no ring
+  had seen them yet). The negative controls of the latency probes (`the_latency_test_can_fail` and the user twin) do not give up on three
+  covered windows: a covered window is no evidence either way, so they look for at most 200 windows and stop at the first kept one past
+  their bound. The tests take a covered window again, print `##PAUSE <test> hart
+  <h> late <us> us` for it, and fail after three covered windows in a row (`host pause: ...` in the message); a late window with no
+  pause fails on the bound as before, and names a one-hart lateness it saw. Two planted delays are the controls, in
+  `os-boot-test-sched-neg`: `fault-rt-wake-late` (every real-time wake 5 ms late, the interrupts on time) and
+  `fault-rt-wake-late-irqoff` (the hart held 5 ms with interrupts off at every real-time wake); both must fail on the bound, with and
+  without the injector (`OS_NEG_DETAIL` makes `--neg` insist on the failure's words). Under `-icount` with `sleep=off` at one hart the
+  harness puts `guesttime` on the kernel line: nothing is excused there and the real-time probe's bound is 1 ms of guest time. What
+  the two-hart rule still cannot tell from a pause is a kernel delay that shows on two harts at once (a lock held with interrupts off
+  on one hart while another spins for it with interrupts off, for longer than the bound): only the three-in-a-row rule catches that,
+  when it happens at every wake, and the `latency-trace` build (`make os-latency`) measures such spans directly. Record
+  mode is a further discriminator: it runs every hart in one TCG thread, so a failure that also shows under `OS_RECORD` is not a pause
+  of one hart.
+
+**A late thread or a lost wake?** (T287) A test that waits for something to happen polls for it with a deadline far above any host
+pause, instead of a fixed nap, and when the deadline passes it says which: the semaphore test (`once_and_semaphore`) has each worker
+record how it took its permit (`kcore::usync::Took`: at once, after a wake, after a changed word, only after its futex wait timed out),
+and fails "a lost wake" for a permit left with a worker asleep or taken only after a timeout, "a late thread" for a worker that never
+began to wait. The protocol itself is checked on the host under loom and shuttle over a model futex built on the kernel's futex table
+(`kcore/tests/usync_concurrency.rs`, part of `make os-models`). A test may print `##SLOW <test> <what>` for something that came late
+without failing it (T167: a fresh user thread not running after 300 ticks, with its state, home, deadline, every hart's running thread,
+next event and armed timer, and the pause record): the harness prints it as `note:` when the boot passes. `harts_go_offline_and_come_back`
+says, when it fails, where each sleeper's timer sits, what each hart has armed, which harts are late now and the pause record of the
+window: a stopped vCPU shows deadlines overdue on online harts, a timer left behind shows one on the offline hart.
+
+On the development machine (macOS) the detector also showed the emulator taking a timer interrupt programmed T ahead about T / 2 late,
+every time, with the hart running and interrupts on (a 3 ms sleep about 1.6 ms, a 10 ms slice end 5.04 to 5.09 ms): a host lateness that
+the heartbeat keeps under a millisecond while a test measures.
+
+**A slow or failing disk on cue** (T286). Storage timing is made deterministic with QEMU's own block features rather than a loaded
+host. The kernel-only boot (`OS_SHARD=k`, with the disks) carries two fault disks besides the scratch and second disks: at `00:08.0` a
+read-only disk of 1 MiB (`readonly=on`, so the device offers `VIRTIO_BLK_F_RO`) whose reads of sector 64 fail with EIO (a `blkdebug`
+rule under `raw`), and at `00:09.0` a disk throttled to 2 KiB/s (`throttling.bps-total`: a request right after another waits about four
+seconds, past `blkd`'s two, while the emulator runs on; a device reset drains a throttled request at once).
+`blk_reports_read_only_io_errors_and_timeouts` asserts `ReadOnly`, `IoError` and `Timeout` on them and kills a driver while the device
+holds its request; the harness fails a kernel-only boot that did not reach its end. Only that boot has them, and not under record
+and replay (`blkreplay` reads its image node directly, past a drive's throttle, and the throttle's timers run on the host's clock): a System test (the
+volume manager, a session) probes every disk and would pay the throttled one's seconds. By hand, `OS_DISK_THROTTLE=<drive>:<options>`
+(`pd0` to `pd3`, several separated by `;`) adds `throttling.<option>` to a drive, e.g. `OS_DISK_THROTTLE=pd1:iops-total=4` makes the
+second disk a slow one for the filesystem and volume-manager tests of shard a. `.github/actions/install-qemu/check-qemu.sh` checks
+that CI's QEMU has the `blkdebug` driver.
+
+**Repeat.** `make os-repeat TARGET=<target> N=<n>` runs a target N times, one at a time, prints `pass/N` and keeps the
+serial log of every failing run in `target/repeat/`. Over a soak target this is a soak run (`TESTING.md` rule 6). The overnight
+`overnight-repeat-smp` is `os-repeat` of `os-ktest-4`, the kernel-only boot at four harts that the epic gate runs (OD161), `N` times
+(20 by default, about two hours on a hosted runner).
+
+**Where a panic came from.** A kernel `##PANIC` line ends with `[stack 0x... 0x...]` (T266: whatever stack the panic ran on, found from `sp` by
+`kcore::stackwalk`: a user or kernel thread's kernel stack, the hart's boot stack, which its idle loop runs on, or its emergency stack): the words on
+that stack that point into the kernel's code, innermost first (the panic handler's own frames, then the return addresses of the calls that led
 here, among a few stale ones). `python3 scripts/resolve_trace.py <kernel ELF> <log file>` names the symbol nearest each address (it needs only
-`nm`); `llvm-addr2line -e <ELF> <addr>` gives the line. It is how a panic whose location is the standard library's (T233) is traced to its caller.
+`nm`); `llvm-addr2line -e <ELF> <addr>` gives the line. It is how a panic whose location is the standard library's (T233) is traced to its caller. Two debug detectors say more than where they fired
+(T266): the big-lock spin panic (`has spun for ... 30 million iterations`) ends with `owner at the start: ..., owner takes since: <n>, waited <ms> ms` and a
+reading (the lock is FIFO: the same owner with no take since held it the whole wait, at the site named, unless the host did not run its hart;
+another owner means it passed through the harts queued ahead; takes since mean FIFO order broke), and the starvation watchdog counts a sample only
+when the hart the thread waits on took an interrupt since the last one (`kcore::watchdog`), so `starved thread` means that hart ran and left the
+thread, and `stalled hart` means it took no interrupt for 10 s.
 
 **What outlived init.** When `no_process_or_vmo_survives_init` or `no_kernel_thread_survives_init` fails, the kernel prints `leak:` lines
 first (T278): the live kernel objects by kind, every process left (its state, threads, handles by kind, job), and every thread that was not
 there before init started, with its scheduler state and the kernel-text words on its stack as `[stack ...]` in **link** addresses (KASLR's
 slide taken off), so `resolve_trace.py <ELF> 0x...` names them directly. `OS_SHOW=leak:` prints such lines from a passing run too.
+`leak: dying <pid>` lines (T265) name every process on its way out, in the table or already out of it (a process the job still counts after
+`teardown_take`): its stage (ending, closing handles, draining devices, freeing memory), the thread that noted it, and how long it has
+been ending and out of the table (`kernel/src/user/dying.rs`). When `process_teardown_returns_every_frame` fails, it prints the per-hart
+frame-cache fill, a frame the heap's pool has in hand, the live kernel stacks, the exited threads not yet reaped, the FP and vector
+records, and the **walk oracle** for the kernel-stack and heap windows: what a walk of the kernel's page table finds under each window
+(`PageTable::frames_in_range`) against what the leak oracle's formula counts (`kcore::kwindow`, proved by Kani; the boot self-test
+`kernel_windows_hold_what_their_formulas_say` and its twin after init check that the two agree).
 
 **The harness can see a failure.** `make os-boot-test-fail-demo` boots a kernel built with a deliberate fault and
 requires the harness to fail it; CI runs it when the harness or the Makefile changed.
@@ -109,9 +189,9 @@ test between tiers, and put the numbers in a dated record.
 | `make os-models` | the lock, latch, futex, park, idle and run-queue protocols under the loom and shuttle model checkers |
 | `make os-aarch64-check` | the kernel compiles against the AArch64 stub (the architecture boundary is complete) |
 | `make lint` | clippy with warnings denied: `lint-host` (the host crates) and `lint-target` (the home kernel, the user programs, the OS kernel with its panic-finding deny list) |
-| `make docs-check` | `scripts/check_docs.py` (documents, the decision log, the work queue, the testing tiers, the atomics allow-list, the architecture boundary, the workflows, the syscall-error table) the self-tests of the benchmark comparison and the packet-capture checker, and `scripts/refused_devices.py --self-test` (the boot harness refuses a command line that names a device which reads or reports memory at a physical address, `iommu-testdev`: IOMMU-SPEC amendment 2026-11-27 part 2, L7; the feature gate runs it too) |
+| `make docs-check` | `scripts/check_docs.py` (documents, the decision log, the work queue, the testing tiers, the atomics allow-list, the architecture boundary, the workflows, the syscall-error table) the self-tests of the benchmark comparison and the packet-capture checker, and `scripts/refused_devices.py --self-test` (the boot harness refuses a command line that names a device which reads or reports memory at a physical address, `iommu-testdev`: IOMMU-SPEC amendment 2026-11-27 part 2, L7; the feature gate runs it too), and `scripts/host_cores.py --self-test` (a boot that would put more harts in flight than the host has cores is refused, and `chaos.py` packs its boots to fit: OD183; the feature gate runs it too) |
 | `make build` | the OS kernel (with its user programs) and the home kernel, then `scripts/check_vector_codegen.py` (PL3): the built C code (Lua, the C tests) must hold vector instructions, so a `-march` that lost the V extension cannot pass silently |
-| `make os-miri` | the unit tests and the frame-database model under Miri (nightly toolchain; soak) |
+| `make os-miri` | Miri (nightly toolchain; soak): kcore's unit tests and frame-database model, and every test of `abi`, `ksys`, `klock` and `iommucore`. It is the six shards `make os-miri-1` .. `os-miri-6` one after the other (about six hours on a hosted runner); the soak runs each shard as its own job or piece ("Pieces of two hours") |
 
 **The fuzzer of the syscall layer.** `kfuzz-gen` generates call sequences from a model of what the process holds
 (mostly valid, some near-valid, some garbage). `ksys/tests/fuzz.rs` runs them against the real syscall layer on the fake
@@ -139,6 +219,25 @@ first on, with class N exempt as the reserve makes it: nothing may panic or leak
 that pass: its fault ends the process, which is the right answer, and the process is the one running the suite.)
 `KALLOC_SCENARIO=<name>` and `KALLOC_MAX=<n>` run one scenario; `KALLOC_CHILD=<scenario>:<n>[:persist]` replays one case.
 
+**Bounded proofs (Kani, by hand, OD177, OD182).** `cargo kani -p kcore` proves the window formulas (`kcore::kwindow`); `cargo kani -p klock`
+(about 75 s) proves the lock-order table and the held stack: the class order is strict and total and `Class::ALL` lists it; no sequence of
+five operations (takes of any class and instance, and releases of any held entry, out of order too) lets `Held` accept a descending take or
+hold a class more often than it may; and a release (`Held::release`, which `pop` asserts) succeeds exactly for a held entry or a `UART` one,
+removing just that entry (`klock/src/lib.rs`, `mod proofs`; under `cfg(kani)` the held stack is 8 deep, which no sequence of the proofs
+fills). Not in CI.
+
+**Kernel stack depth (KT13, T289).** Three checks, from cheap to real. Clippy's `large_stack_frames` is denied at 1 KiB in `kernel`,
+`ksys` and `kcore` (each has `clippy.toml`'s `stack-size-threshold`): its estimate is the sum of a function's MIR locals, about what an
+unoptimised frame holds. `scripts/stack_allows.py` (part of the docs check; `--self-test` plants the refusals, `--list` prints every allow)
+accepts an allow only as `KT13: boot or test only, on a stack nothing else is under` (a test file, or a function its `BOOT` list names) or
+`KT13: a const fn that builds a static at compile time`; it refuses `KT13: audited` in every crate (no frame on a run-time path is left
+over the estimate: T289). The real depth is measured in every boot: `kernel_stack_budget` fails a thread that ended above 8 KiB of its
+16 KiB stack (`thread::STACK_BUDGET`, the same in the debug and the optimised build); the line `kernel: deepest kernel stack use among ended
+threads` leaves out the deliberate deep-stack test. By hand, `python3 scripts/stack_depth.py <kernel ELF> [--root NAME]... [--top N]
+[--budget BYTES]` bounds the paths no boot takes, from the linked kernel itself: every function's frame from its prologue, the direct calls
+(tail calls counted as calls), the deepest chain under `thread_bootstrap`, `user_thread_main` and `trap_handler` plus a nested trap on top;
+indirect calls are not followed and recursion is cut and listed (`--self-test` checks the parser on a planted disassembly). Not in CI.
+
 **Mutation testing.** `make os-mutants` (overnight; cargo-mutants) mutates `kcore`, `klock` and `iommucore` with their host tests as
 the oracle. A survivor that is not in `mutants-accepted.txt` with a reason fails the run. `PKG=` and `SHARD=` run a slice.
 
@@ -158,9 +257,13 @@ with `bench/counts.tsv`. A rise of more than 25 % fails (the slack absorbs the r
 **Benchmarks.** The suite prints `##BENCH <name> <ns> ns` lines (a malformed one fails the boot). Every boot runs the
 benchmarks at a tenth of the iterations with sanity assertions only, so they cannot rot. `make os-bench` (soak) runs
 them in full at one and four harts and compares with `bench/baseline.tsv` through `scripts/bench_compare.py`: a
-threefold slowdown fails. The numbers are costs of the emulated machine and move with the host: read the ratios.
+threefold slowdown fails. The numbers are costs of the emulated machine and move with the host: read the ratios. Every run file
+and baseline names where it was measured in `#@ machine:` and `#@ qemu:` lines (`bench_compare.py --provenance`; the make targets start
+each run file with them, `make os-count-record` keeps them), and `bench_compare.py` says so when the run's machine or QEMU differs
+from the baseline's, or when the baseline names neither (T195): a laptop's wall times against another machine's baseline were 1.2 to 3
+times off, and one build's instruction counts under another QEMU 70% above `bench/counts.tsv`.
 `pair_scaling_<kind>_n<N>` (futex and `channel_call` pairs, one, two and four) is the cost per round trip over all pairs;
-`bench_compare.py` prints the scaling, the cost at one pair over the cost at N, and `--scaling-floor bench/scaling.tsv` (on in `make os-bench`; `make os-latency` uses `bench/scaling-latency.tsv`, channel_call only, because the traced futex pair is not comparable) fails if a ratio falls below its recorded floor. The floors are tripwires for a collapse (about 60% of the lowest of three full runs), not the design's goals of 3.0 and 2.5, which are not gates (SCHED-SMP-SPEC amendment of 2026-11-24, T252); the measured figures at four harts are futex 0.5 to 1.3 (it swings with the pair's placement) and `channel_call` 0.8. `rt_latency_p99` and `rt_latency_max` are the
+`bench_compare.py` prints the scaling, the cost at one pair over the cost at N (SCHED-SMP-SPEC 5.2's figure, for reading), and `--scaling-floor bench/scaling.tsv` (on in `make os-bench`) fails if a recorded ratio falls below its floor. A floor row names its reference: the ratio is the cost at `ref_N` pairs on the `ref_label` boot over the cost at N on the row's boot, both from the same run file. `bench/scaling.tsv` compares each four-hart figure with the same series on the one-hart boot (`smp4 nN` over `smp1 nN`, the speed-up four harts give the same work), because on one hart every round trip blocks whatever the placement, while the four-hart one pair (and the futex two pairs) need not: the futex pair's two threads on two harts each see the other's store before sleeping, so neither blocks (5 to 17 us a round trip, against 44 us locally when it blocked), and a ratio over that figure fell tenfold with no regression (2026-11-28). The floors are tripwires for a collapse (about 60% of the lowest of the recorded runs: futex 1.2 at n2 and 1.0 at n4, `channel_call` 0.5 and 0.4), not the design's goals of 3.0 and 2.5, which are not gates (SCHED-SMP-SPEC amendment of 2026-11-24, T252); the file holds the runs. A wake cost that only the multi-hart boot pays trips the futex n4 row, and a dropped reschedule IPI stops the kernel at its starvation check; a slowdown both boots share cancels out of the ratio (the baseline's ratio sees it); a serialisation that still leaves four harts faster than one does not trip them, and no ratio of these figures separates it from the runs' spread (the mutation checks are in the file). `make os-latency` uses `bench/scaling-latency.tsv`: one four-hart boot, so `channel_call` over its four-hart one pair, and no futex row (the traced futex pair is not comparable). `rt_latency_p99` and `rt_latency_max` are the
 real-time probe's lateness, printed by the kernel's scheduler test.
 
 **The latency trace.** `make os-latency` (soak) builds the kernel with the `latency-trace` feature, runs the suite at
@@ -172,20 +275,26 @@ prints them as `##BENCH irq_off_max`, `bkl_hold_max` and, for the ten worst sysc
 **Schedule perturbation.** `make os-chaos` (overnight) boots the kernel-only shard on the `chaos` kernel, one boot per
 seed in `CHAOS_SEEDS` and per hart count, with delays at lock, IPI, switch and user-return points. A failing seed is
 named and its log kept under `target/chaos/`; `OS_CHAOS_POINTS=<mask>` (1 acquire, 2 release, 4 IPI, 8 switch, 16 user
-return) narrows the point.
+return, 32 copy-out, 64 the stage boundaries of a process teardown) narrows the point. The boots run side by side only while their
+harts fit the host's cores (OD183; "Running several boots at once"): the hart counts are 2, 4 and 8 on a host of eight cores or more,
+and 2 and 4 elsewhere, which the run says first and last.
 
 **The checked release kernel.** `make os-boot-test-checked` (overnight) runs the whole suite at four harts and the
 kernel-only shard at one, two and eight on the `release-checked` profile: optimised, with debug assertions and
-overflow checks on.
+overflow checks on. The eight-hart boot runs at the host's cores when it has fewer than eight (OD183: four on a hosted runner), and
+says so; its eight-hart form is a run on the owner's machine.
 
 **The matrix and the negative controls** (soak): `os-boot-test` (the normal, fail-demo, round-robin and release
 kernels), `os-boot-test-smp` (two and four harts), `os-boot-test-nodisk`,
-`os-boot-test-cpu-neg` (a CPU without the profile ends in `##PANIC missing extension`), `os-boot-test-iommu-neg` (a machine without the platform IOMMU ends in `##PANIC ... no IOMMU`), `os-boot-test-overflow`, `os-serial-test`, and the negative controls, each a kernel built with one
+`os-boot-test-cpu-neg` (a CPU without the profile ends in `##PANIC missing extension`), `os-boot-test-iommu-neg` (a machine without the platform IOMMU ends in `##PANIC ... no IOMMU`), `os-boot-test-overflow` (a kernel stack overflow and a fatal trap, each ending in its `##PANIC` report), `os-serial-test`, and the negative controls, each a kernel built with one
 mechanism disabled that the suite must then fail: `os-boot-test-smp-neg`, `os-boot-test-sched-neg`, `os-boot-test-aia` (also the vector twins `fault-vector-no-unmask` and `fault-vector-no-repend`, which `pci_virtio_blk_interrupts_through_msix` must fail, and `fault-msiid-free-at-move`), `os-boot-test-iommu-bare` (`ddtp` Bare: `iommu_is_on_and_denies_by_default` must fail), `os-boot-test-iommu-inval`
 (`fault-iommu-skip-inval`, an unmap without its invalidation and fence: `iodomain_unmap_stops_the_device` and, since IOMMU12,
 the hostile-driver matrix's `hostile_dma_after_its_own_unmap` must fail),
 `os-boot-test-iommu-msi` (`fault-iommu-msi-basic`, basic-translate MSI entries that pass the device's data word to the hart:
 `msi_forgery_faults` must fail; `make os-models` also checks that the host model `iodomain_vectors_model` fails with it).
+Every `--neg` control (`scripts/os_boot_test.py --neg KERNEL TEST[,TEST...]`) stops at the first FAIL line of a named
+test (2026-11-28): the verdict is in, so the rest of the suite is not run. A control whose named test passes, crashes or hangs runs on
+to the end or the stall, as before, so that a vacuous guard or a later hang is still seen.
 
 **The network checks by tier.**
 
@@ -197,9 +306,66 @@ the hostile-driver matrix's `hostile_dma_after_its_own_unmap` must fail),
 
 ## Running several boots at once
 
-`make soak` runs `SOAK_JOBS` boots at once (default 3). The tests follow the host's clock, so on a machine that is
-doing anything else the network tests and the benchmark comparison fail from load. Use `SOAK_JOBS=1` for a result to
-trust, and never run two network boots at once by hand: their host ports are fixed and collide.
+**Host ports.** The host side of the network tests the guest connects to (a TCP server, a scripted DNS server and an HTTP server:
+`scripts/host_fixtures.py`) binds ports the host chooses, one set per boot, and the kernel line tells the guest where they are
+(`hostports=<tcp>,<dns>,<http>`, read as `debug_stat` 15). The ports the host forwards into the guest were already chosen per boot. So two
+network boots at once on one machine no longer collide (they did, at fixed ports 47802 to 47804, until T195); `host_fixtures.py
+--self-test` (in the docs check) starts two sets at once and checks that their ports differ and that each answers on its own. A boot whose
+guest ran the network tests must also have reached the fixtures: the harness fails it if the fetch or the host-server test skipped.
+
+**Harts and cores** (OD183, the owner's answer to Q-HOSTCORES). A boot is refused before its QEMU starts when its harts, added to
+those of the `qemu-system-riscv64` processes already running on the machine, would exceed the host's cores (`os.sched_getaffinity`,
+else `os.cpu_count`). With more harts in flight than cores, each hand-over of the big lock waits for the host to run the next hart, and
+boots stall or fail timing tests for no fault of the kernel (T266, "Fixer (2026-11-28)"). The refusal names the rule, the harts asked
+for, the boots in flight with their pids and harts, and the cores, and the harness exits with status 3. A boot under instruction
+counting (`OS_ICOUNT`, record and replay) counts as one, as QEMU runs all its harts on one thread. Every OS-track boot goes
+through `scripts/host_cores.py` (`spawn`: the count, the decision and the exec under one lock shared by every checkout and user on the
+machine): `os_boot_test.py` and the scripts built on it (`chaos.py`, `os_repeat.py`, `entropy_boot_test.py`), the serial sessions
+(`s4a_serial_test.py` and the tests built on it), `kaslr_check.py`, `bench_release.py`, and the interactive `make os-run` and `make
+os-release-run` (`host_cores.py --exec`). The exceptions run no hart: `entropy_boot_test.py`'s `dumpdtb` call, which writes the device
+tree and exits, and the `-machine none` slirp of the network probes and the lossy relay. `scripts/chaos.py` packs its boots so the harts in flight never exceed the cores (a small boot may go
+ahead of a large one by one seed at most), leaves out a hart count above the cores when it chose the counts, refuses one asked for with
+`--smp`, refuses a run whose largest boot does not fit beside the boots already running, and stops when the harness refuses a boot;
+each refusal exits 3. `make os-boot-test-checked` runs its eight-hart boot at `min(8, cores)`. `OS_ALLOW_OVERCOMMIT=1` lets an overcommitted boot run, for an experiment: the harness then says, at the
+boot's start and at the end of the run, that the run is overcommitted and its timing results are not evidence. `host_cores.py
+--self-test` (in the docs check and the feature gate) checks the rule, the parsing of QEMU's command lines, the packing, and
+`chaos.py --dry-run` (the scheduler with made-up boots on a made-up host of four cores). On a hosted runner (four cores) every
+target boots at four harts or fewer, one boot at a time; `SOAK_JOBS` above 1 runs targets side by side, and a boot whose harts do
+not fit is refused: `tier.py` reports that target as REFUSED, not FAIL.
+
+**Timing.** `make soak` runs its targets one at a time (`SOAK_JOBS`, default 1) and ends with one line per target: PASS or FAIL, its
+wall time, and the log of a failing one under `target/tier/` (`scripts/tier.py run`). The tests follow the host's clock, so several
+boots at once on one machine, or a machine doing anything else, report timing failures that are not bugs (the realtime and latency
+bounds, the benchmark comparison): a larger `SOAK_JOBS` is a quick look, not a result to trust.
+
+**Pieces of two hours** (STAB0). `make soak-piece PIECE=<soak target>` and `make overnight-piece PIECE=<overnight target>` run one
+target of the tier, with its size where it has one: `CHAOS_SEEDS=A..B` for `os-chaos`, `N=<boots>` for `overnight-repeat-smp`,
+`PKG=<crate> SHARD=k/n` for `os-mutants`. They refuse a target of another tier and a malformed size (`scripts/tier.py piece`). The
+workflows run them in their `piece` job when the owner dispatches with inputs, each piece within 120 minutes:
+`gh workflow run soak.yml --ref <branch> -f target=os-boot-test-smp`, `gh workflow run overnight.yml --ref <branch> -f
+target=os-chaos -f chaos_seeds=1..10` (about 10 seeds a piece on a hosted runner, at two and four harts; `chaos.py` ends with the
+seconds a seed took and how many seeds of that size fit 120 minutes on the host it ran on), `-f target=overnight-repeat-smp -f n=20`, `-f target=os-mutants -f pkg=kcore -f shard=3/8`.
+Miri is six pieces, each within the 120 minutes with room: `-f target=os-miri-1` .. `-f target=os-miri-6` (T283; the whole
+tier runs them as the six jobs of soak.yml's `miri` matrix). `make os-miri` runs all six for a local run, and is not a piece. The
+shards are lists of test files in the Makefile, `MIRI_KSYS_n` for `ksys/tests/` and `MIRI_IOMMU_n` for `iommucore/tests/`; the
+docs check refuses a file in no shard or in two, a crate (abi, kcore, klock) no shard runs, a shard that is not a soak piece, and a
+`miri` matrix in soak.yml that is not the Makefile's shards. Their minutes on a hosted runner, at the slow end (the runners vary
+by about two to one): from run 46186730721 (at 92f6c911) and earlier soaks for `ksys`, and for `iommucore` and `shootdown_model`
+a laptop's Miri times 2.5 (the ratio of the two on `job_calls`):
+
+| Shard | Minutes | What |
+|---|---|---|
+| `os-miri-1` | 60 | `ksys`: `iodomain_calls` (51 alone: `maps_and_unmaps_far_larger_than_a_step` 13, `vmo_create_dma_in_rows` 9), `create_calls`, `exception_calls`, `job_calls`, `pager_calls`, `place_anywhere` |
+| `os-miri-2` | 50 | `ksys`: `fuzz` 14, `proc_calls` 8, `read_commit` 8, `ipc_calls` 4, `spawn_calls`, `start_calls`, `vmo_calls`, `wait_calls`, `allocfail` |
+| `os-miri-3` | 35 | `ksys`'s `shootdown_model` 23 and its unit and doc tests, kcore's unit tests and frame model 2, `klock`, `iommucore`'s unit and doc tests and its `msi_model` 6, `vectors`, `accessors`, `sim_bringup`, `store_order` |
+| `os-miri-4` | 65 | `iommucore`: `iopt_model` 42, `queues` 14, `ddt_model` 7 |
+| `os-miri-5` | 65 | `iommucore`: `iova_props` 39, `sim_conformance` 25 |
+| `os-miri-6` | 65 | `iommucore`: `walkers` 62 |
+
+A new test file goes in a shard with room; one that would take a shard past about 75 minutes gets Miri-sized parameters
+(`cfg!(miri)`, as `fuzz.rs`, `proc_calls.rs`, `shootdown_model.rs`, `iopt_model.rs`, `msi_model.rs` and `walkers.rs` have) or a shard of its own.
+With no input a dispatch runs the whole tier as before. The docs check refuses any other trigger, any other input, a piece job without
+its 120-minute limit or its guard, and a whole-tier job that would also run in a piece (`check_docs.py --self-test` plants each).
 
 ## CI's QEMU
 

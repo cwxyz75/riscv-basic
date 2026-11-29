@@ -69,7 +69,9 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: HandleTable::new(64),
+        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+            .ok()
+            .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
         vmos: Vec::new(),
         entry: 0,
@@ -893,6 +895,18 @@ fn job_set_sched_rows() {
         Err(Status::InvalidArgs),
         "a budget over the 100 ms window"
     );
+    // every argument error comes before the handle's, as `max_prio` 64 and weight 65537 always did: a zero weight and an overlong budget
+    // too (task 8 review finding 6, T150: they were found only after the handle and its rights)
+    assert_eq!(
+        call(&mut w, weak, 5, 0, 0),
+        Err(Status::InvalidArgs),
+        "a zero weight, no SET_LIMITS"
+    );
+    assert_eq!(
+        call(&mut w, 0x999, 5, 200_000_000, 1),
+        Err(Status::InvalidArgs),
+        "an overlong budget, a bad handle"
+    );
 }
 
 // ---- MM6: vmo_decommit and vmo_set_size ----
@@ -1692,4 +1706,76 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
             "call {n} never did anything: {succeeded:?}"
         );
     }
+}
+
+/// The stack arena is the kernel's (OD157 (1), T83 (6)): `process_map` at a fixed address that touches it and `process_unmap` of anything in it are
+/// INVALID_ARGS, so a program can neither map over a stack the kernel will place nor take one away; the arena's neighbours are untouched.
+#[test]
+fn the_stack_arena_refuses_process_map_and_process_unmap() {
+    use abi::user::{STACK_ARENA_BASE as LO, STACK_ARENA_END as HI};
+    let (mut w, ph) = world();
+    let v = w.vmo(4, JobId::ROOT);
+    let pg = 4096;
+    for (what, at, len) in [
+        ("inside", LO + 0x10_0000, pg),
+        ("at its start", LO, pg),
+        ("its last page", HI - pg, pg),
+        ("across its start", LO - pg, 2 * pg),
+        ("across its end", HI - pg, 2 * pg),
+    ] {
+        assert_eq!(
+            w.err(nr::PROCESS_MAP, [ph, v, at, 0, len, R | W]),
+            Status::InvalidArgs,
+            "a mapping {what}"
+        );
+    }
+    // the neighbours are free to use
+    w.ok(nr::PROCESS_MAP, [ph, v, LO - pg, 0, pg, R]);
+    w.ok(nr::PROCESS_MAP, [ph, v, HI, 0, pg, R]);
+    // a stack the kernel put there (as `thread_spawn` does) cannot be unmapped, whole or by range, nor by a range that reaches into the arena
+    let stack = w.vmos.create(&mut w.jobs, 4);
+    let at = LO + 0x20_0000;
+    w.procs
+        .get_mut(&2)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .map_region(
+            &mut w.vmos,
+            at,
+            4,
+            stack,
+            0,
+            kcore::pagetable::Perms::RW.user(),
+        )
+        .unwrap();
+    for (what, a) in [
+        ("the region whole", [ph, at, 0, 0, 0, 0]),
+        ("a page of it", [ph, at + pg, pg, 0, 0, 0]),
+        ("a range over it", [ph, at - pg, 6 * pg, 0, 0, 0]),
+        (
+            "a range from below the arena",
+            [ph, LO - pg, 2 * pg, 0, 0, 0],
+        ),
+        ("a range to above it", [ph, HI - pg, 2 * pg, 0, 0, 0]),
+        ("a hole in it", [ph, LO + 0x30_0000, pg, 0, 0, 0]),
+    ] {
+        assert_eq!(
+            w.err(nr::PROCESS_UNMAP, a),
+            Status::InvalidArgs,
+            "unmap {what}"
+        );
+    }
+    assert!(
+        w.procs[&2].aspace.held_ref().region_perms_at(at).is_some(),
+        "the stack is still mapped"
+    );
+    assert_eq!(
+        (w.tlb.shootdowns, w.tlb.flushes),
+        (0, 0),
+        "nothing was unmapped"
+    );
+    // and the neighbours can go
+    w.ok(nr::PROCESS_UNMAP, [ph, LO - pg, 0, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, HI, pg, 0, 0, 0]);
 }

@@ -89,10 +89,17 @@ fn sim_translate(sim: &mut Sim<FakeMem>, iova: u64, op: Op) -> Result<u64, ()> {
     }
 }
 
+/// At least one seed per mode (the seed picks the mode): Miri's `SEEDS` (4) left two of the six modes out (T283). Under Miri a
+/// round also makes fewer probes (each is two walks of the simulated IOMMU, minutes per seed there), so the outcomes must each
+/// come up fewer times than the host's thousand.
+const WALK_SEEDS: u64 = if SEEDS < 6 { 6 } else { SEEDS };
+const PROBES: u32 = if cfg!(miri) { 12 } else { 40 };
+const MIN_COMPARED: u64 = if cfg!(miri) { 250 } else { 1000 };
+
 #[test]
 fn the_two_walkers_agree_on_random_and_corrupt_tables() {
     let mut compared = [0u64; 2]; // (agreed on an address, agreed on a fault)
-    for seed in 0..SEEDS {
+    for seed in 0..WALK_SEEDS {
         let mode = MODES[(seed % 6) as usize];
         let mut rng = Rng::new(seed);
         let mem = FakeMem::new();
@@ -141,7 +148,7 @@ fn the_two_walkers_agree_on_random_and_corrupt_tables() {
             // A fresh simulated IOMMU each round: its translation cache must not hide the corruption.
             let mut sim = Sim::new(&mem, SimConfig::qemu());
             sim.write64(regs::DDTP, d.ddtp().bits());
-            for _ in 0..40 {
+            for _ in 0..PROBES {
                 let base = if rng.chance(80) {
                     mapped[rng.below(mapped.len() as u64) as usize]
                 } else {
@@ -161,5 +168,8 @@ fn the_two_walkers_agree_on_random_and_corrupt_tables() {
         }
     }
     // Both outcomes were exercised in quantity.
-    assert!(compared[0] > 1000 && compared[1] > 1000, "{compared:?}");
+    assert!(
+        compared[0] > MIN_COMPARED && compared[1] > MIN_COMPARED,
+        "{compared:?}"
+    );
 }

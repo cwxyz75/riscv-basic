@@ -4,16 +4,17 @@
 //!
 //! Allocation tries the boot heap, then the grown one. It never grows by itself: the allocator runs with
 //! interrupts off, from the timer interrupt and with or without the big kernel lock, and the frame database is
-//! under the big lock and its own `FRAME` lock (L16). Growth happens at **safe points** (`service`, called with the big lock held at the tail
-//! of every trap that takes the big lock and by the idle loop): when the free bytes fall below `LOW_WATER` the heap is extended
+//! under the big lock and its own `FRAME` lock (L16). Growth happens at **safe points** (`service`, called at the tail
+//! of every trap that takes the big lock, by a wake's notify, and by the idle loop, which holds no big lock since L20; `grow` takes `KPT` and the
+//! frame lock itself, T224: INVARIANTS K6): when the free bytes fall below `LOW_WATER` the heap is extended
 //! by `GROW_STEP`. A single syscall allocates far less than `LOW_WATER`, so an allocation cannot find both heaps
 //! empty unless something allocates without bound (which the caps of OD50 and the job quotas forbid). The grown
 //! heap does not shrink (the frames stay; T-SPEC revision).
 //!
 //! **Small objects (MM4)** (up to 2048 bytes, aligned to at most 2048) come from a slab allocator (`kcore::slab`) behind per-hart
 //! magazines: a hart's own allocation and free take no shared lock, a magazine refills from and drains to the slabs in batches under the
-//! `HEAP` lock. The slabs' frames come from a **frame pool** that `service` keeps stocked at the safe points (under the big lock, the
-//! frame database's lock; the allocator itself cannot take it, it runs from interrupts). A small request that cannot be served (the pool is
+//! `HEAP` lock. The slabs' frames come from a **frame pool** that `service` keeps stocked at the safe points (under the frame lock, which
+//! `kmem::frame_alloc` takes; the allocator itself cannot take it, it runs from interrupts). A small request that cannot be served (the pool is
 //! empty, or early boot before frames exist) falls back to the free-list heaps above, so the allocator never fails where it used to
 //! succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the free-list heaps
 //! until the frame database has a lock of its own (L16): then the allocator can take frame runs inline and `linked_list_allocator` goes.
@@ -530,14 +531,61 @@ pub fn grown_bytes() -> usize {
 /// level-1 table for the window and one level-0 table per 2 MiB).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts of a window of HEAP_WINDOW_SIZE bytes
 pub fn frames_held() -> usize {
-    let pages = GROWN_BYTES.load(Ordering::Relaxed) / PAGE_SIZE as usize;
-    let grown = if pages == 0 {
-        0
-    } else {
-        pages + 1 + pages.div_ceil(512)
-    };
-    // (the slabs' frames and the pool's are the heap's too: counting them keeps `free_frames_accounted` constant while the heap caches)
+    let grown = window_formula(GROWN_BYTES.load(Ordering::Relaxed));
+    // (the slabs' frames and the pool's are the heap's too: counting them keeps `free_frames_accounted` constant while the heap caches;
+    // a frame in hand between the pool and a hart's frame cache is in neither count, which `pool_moves` lets the oracle see, T227)
     grown + with_heaps(|h| h.slab.frames() + h.pool_count)
+}
+
+/// The frames a grown heap of `bytes` holds in its window: its pages, plus the page-table frames under them (one level-1 table for the
+/// window and one level-0 table per 2 MiB). The arithmetic is `kcore::kwindow::heap_window`, proved by Kani against a page-by-page count.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant
+fn window_formula(bytes: usize) -> usize {
+    usize::try_from(kcore::kwindow::heap_window(
+        (bytes / PAGE_SIZE as usize) as u64,
+    ))
+    .unwrap_or(usize::MAX)
+}
+
+/// T227's walk oracle for the heap window: `(walked, formula)`, the frames the kernel's table holds under the window (tables and leaves)
+/// and what [`frames_held`] derives from the grown size, read under the kernel table's lock (which `grow` holds while it maps and sets the
+/// size). Equal unless a path maps or leaves a frame there that the formula does not count.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
+pub fn window_frames_walked() -> (usize, usize) {
+    let _kpt = crate::kmem::KPT.lock();
+    let k = crate::kmem::frames();
+    let walked = crate::kmem::kernel_table()
+        .frames_in_range(
+            k.mm,
+            HEAP_WINDOW_BASE,
+            HEAP_WINDOW_BASE.wrapping_add(HEAP_WINDOW_SIZE),
+        )
+        .total();
+    (
+        usize::try_from(walked).unwrap_or(usize::MAX),
+        window_formula(GROWN_BYTES.load(Ordering::Relaxed)),
+    )
+}
+
+/// Frames the pool's rebalance holds in hand (taken from this hart's frame cache and not yet pushed, or popped and not yet given back):
+/// a term of `frames_held`, so the leak oracle's sum does not dip while one is in flight; 0 at a quiet time (T227).
+static IN_TRANSIT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Moves of a frame between the pool and a hart's frame cache that have finished (bumped after each `IN_TRANSIT` decrement).
+static POOL_MOVES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The pool's move state, `(finished moves, frames in hand)`, for the leak oracle (T227): a sum of the frame counts read between two equal
+/// readings with nothing in hand saw no frame between the pool and a cache (the terms are read one after another, with no common lock, so a
+/// move that began and ended between two of the reads would otherwise make the sum one low or one high).
+pub fn pool_moves() -> (usize, usize) {
+    let moves = POOL_MOVES.load(Ordering::Acquire);
+    (moves, IN_TRANSIT.load(Ordering::Acquire))
+}
+
+/// [`IN_TRANSIT`], for a leak report.
+#[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
+pub fn in_transit() -> usize {
+    IN_TRANSIT.load(Ordering::Acquire)
 }
 
 /// Add `bytes` (rounded up to pages) to the grown heap: take frames from the frame database, map them at the end
@@ -571,7 +619,7 @@ pub fn grow(bytes: usize) -> usize {
     // (a hart that cached the entry while it was invalid and is handed the memory later takes a fault the kernel's trap handler answers with a local flush: T241)
     crate::arch::tlb_flush_all();
     let added = mapped * PAGE_SIZE as usize;
-    // (the big kernel lock is held and interrupts are off; `irq::without` would take the BKL again, after the memory locks `k` holds)
+    // (interrupts are off and `KPT` and the frame lock are held: the heap lock comes after them, K5; `irq::without` would take the object lock after them)
     with_heaps(|h| {
         // SAFETY: the pages `[window + have, window + have + added)` were just mapped read-write, are
         // contiguous with the grown heap (or start it), and nothing else uses them.
@@ -594,7 +642,8 @@ pub fn needs_service() -> bool {
     LOW.load(Ordering::Relaxed)
 }
 
-/// The safe point: with the big kernel lock held, make sure the heap has headroom (see the module comment).
+/// The safe point: make sure the heap has headroom (see the module comment). Takes its own locks (`grow`: `KPT`, then the frame lock), so the
+/// caller needs none; never from inside `irq::window()` (T206).
 pub fn service() {
     // (until the heap is back above the low-water mark, or nothing more can be added)
     while LOW.load(Ordering::Relaxed) && free_bytes() < low_water() {
@@ -605,8 +654,8 @@ pub fn service() {
     service_pool();
 }
 
-/// Stock the slabs' frame pool to `POOL_TARGET` frames from the frame database, and give frames back above `POOL_HIGH`. Needs the big kernel
-/// lock (the frame database's).
+/// Stock the slabs' frame pool to `POOL_TARGET` frames from the frame database, and give frames back above `POOL_HIGH`. Takes the frame lock
+/// through `kmem::frame_alloc` and the heap lock (`with_heaps`); the caller holds none of them, with interrupts off (this hart's frame cache, FC1).
 fn service_pool() {
     if !POOL_READY.load(Ordering::Relaxed) {
         return;
@@ -624,8 +673,13 @@ fn service_pool() {
 fn rebalance_pool() {
     // (frames come from this hart's cache, which takes `FRAME` only to refill or drain a batch)
     let count = || with_heaps(|h| h.pool_count);
+    // (T227: a frame in hand is marked by `IN_TRANSIT` from before it leaves one count to after it enters the other, and each finished move
+    // bumps `POOL_MOVES`: the leak oracle keeps only a sum read with nothing in hand and no move finished meanwhile, `pool_moves`)
     while count() < POOL_TARGET {
+        IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
         let Some(pfn) = crate::kmem::frame_alloc() else {
+            IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
+            POOL_MOVES.fetch_add(1, Ordering::AcqRel);
             POOL_STARVED.store(true, Ordering::Relaxed);
             break;
         };
@@ -638,8 +692,11 @@ fn rebalance_pool() {
             .push(frame);
             note_free(h);
         });
+        IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
+        POOL_MOVES.fetch_add(1, Ordering::AcqRel);
     }
     while count() > POOL_TARGET {
+        IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
         let frame = with_heaps(|h| {
             let f = Pool {
                 head: &mut h.pool_head,
@@ -649,9 +706,15 @@ fn rebalance_pool() {
             note_free(h);
             f
         });
-        let Some(frame) = frame else { break };
+        let Some(frame) = frame else {
+            IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
+            POOL_MOVES.fetch_add(1, Ordering::AcqRel);
+            break;
+        };
         let pfn = (frame as u64 - crate::kmem::direct_base()) >> 12;
         crate::kmem::frame_free_sole(pfn);
+        IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
+        POOL_MOVES.fetch_add(1, Ordering::AcqRel);
     }
 }
 

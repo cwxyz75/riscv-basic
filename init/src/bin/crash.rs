@@ -4,6 +4,9 @@
 #![no_main]
 
 use core::arch::asm;
+#[path = "../storm_pattern.rs"]
+mod storm_pattern;
+use storm_pattern::{msg_byte, msg_len, stream_byte};
 
 #[no_mangle]
 pub fn app_main() -> i32 {
@@ -899,7 +902,9 @@ const SPINS_PER_YIELD: u64 = 4096;
 /// The tests' power at several harts rests on this: a yield with nothing else queued on the hart (`yield_fast`) leaves the caller where it
 /// is, with no `satp` write, no `sfence` and no migration, so its cached translations survive it. A change to what a yield does must rerun
 /// the three negative controls of `os-boot-test-smp-neg` at four harts (`fault-skip-shootdown`, `fault-decommit-no-shootdown`,
-/// `fault-protect-no-shootdown`): they are in the soak tier, so no gate would notice the tests going blind.
+/// `fault-protect-no-shootdown`): they are in the soak tier, so no gate would notice the tests going blind. (What does not depend on the
+/// emulator is on the host: `ksys/tests/shootdown_model.rs` checks in the feature gate that every unmap, protect and decommit asks for the
+/// remote flush, against harts that keep every translation until flushed, T193; these tests check that the machine then honours it.)
 fn relax(spins: u64) {
     if spins.is_multiple_of(SPINS_PER_YIELD) {
         rt::sys::thread_yield();
@@ -1222,7 +1227,7 @@ fn churn(seed: u64) -> i32 {
     let buf = [0x42u8; 4096];
     let mut out = [0u8; 4096];
     for _ in 0..1500u32 {
-        match rnd(7) {
+        match rnd(8) {
             0 => {
                 let c = rt::sys::channel_create();
                 if c.status != 0 {
@@ -1331,6 +1336,15 @@ fn churn(seed: u64) -> i32 {
                     rt::sys::handle_close(t.a1 as u64);
                 }
             }
+            6 => {
+                // T265 (T40's process and job churn): a job of its own with one to three processes that never start, each holding a
+                // mapping of committed pages, ended one of three ways: a kill, the close of the last handle (kill on close), or a kill
+                // of the whole job. A never-started process is torn down by the caller, on this hart, while the others churn.
+                let code = job_churn(rnd(3), rnd(3), buf.as_ptr());
+                if code != 0 {
+                    return code;
+                }
+            }
             _ => {
                 rt::sys::thread_yield();
             }
@@ -1344,6 +1358,83 @@ fn churn(seed: u64) -> i32 {
         rt::sys::thread_yield();
     }
     160
+}
+
+/// One round of the churn's process and job churn (`churn`, operation 6): `1 + extra` processes in a new job below the root, each with two
+/// committed pages mapped, ended by `how` (0: `process_kill`, 1: closing the handle, 2: `job_kill`). 0, or 1700 + the step that failed
+/// (1750 + the status of the map that failed).
+fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
+    let root = rt::sys::job_root();
+    if root.status != 0 {
+        return 1700;
+    }
+    let root = root.a1 as u64;
+    let j = rt::sys::job_create(root, &[u64::MAX; 6]);
+    rt::sys::handle_close(root);
+    if j.status != 0 {
+        return 1701;
+    }
+    let j = j.a1 as u64;
+    let mut ps = [0u64; 3];
+    let n = 1 + extra as usize;
+    for p in ps.iter_mut().take(n) {
+        let r = rt::sys::process_create_in(j);
+        if r.status != 0 {
+            return 1702;
+        }
+        *p = r.a1 as u64;
+        let v = rt::sys::vmo_create(2);
+        if v.status != 0 {
+            return 1703;
+        }
+        let vmo = v.a1 as u64;
+        if rt::sys::vmo_write(vmo, 0, page, 4096).status != 0
+            || rt::sys::vmo_write(vmo, 4096, page, 4096).status != 0
+        {
+            return 1704;
+        }
+        let m = rt::sys::process_map(
+            *p,
+            vmo,
+            rt::abi::user::STACK_ARENA_END + 0x2_0000_0000,
+            0,
+            2 * 4096,
+            3,
+        );
+        rt::sys::handle_close(vmo);
+        if m.status != 0 {
+            return 1750 + (-(m.status as i64)) as i32;
+        }
+    }
+    match how {
+        0 => {
+            for &p in ps.iter().take(n) {
+                if rt::sys::process_kill(p, 7).status != 0 {
+                    return 1705;
+                }
+                rt::sys::handle_close(p);
+            }
+        }
+        1 => {
+            for &p in ps.iter().take(n) {
+                if rt::sys::handle_close(p).status != 0 {
+                    return 1706;
+                }
+            }
+        }
+        _ => {
+            if rt::sys::job_kill(j, 7).status != 0 {
+                return 1707;
+            }
+            for &p in ps.iter().take(n) {
+                rt::sys::handle_close(p);
+            }
+        }
+    }
+    if rt::sys::handle_close(j).status != 0 {
+        return 1708;
+    }
+    0
 }
 
 // --- floating point (slice A) ----------------------------------------------------------------------
@@ -1877,6 +1968,7 @@ fn vec_threads() -> i32 {
     901
 }
 
+#[inline(never)] // (T266: its buffers stay out of the frame of `main`, where child threads start on 16 KiB stacks)
 fn socket_hand() -> i32 {
     use rt::abi::signals as sig;
     let reply = |tag: u8, a: u32, b: i32, c: u32, h: Option<u64>| {
@@ -1895,6 +1987,7 @@ fn socket_hand() -> i32 {
         );
     };
     let mut kept = 0u64;
+    let mut sent = 0u64; // (the stream offset of the next 'P' byte)
     loop {
         let w = rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
         let mut m = [0u8; 8];
@@ -1961,8 +2054,110 @@ fn socket_hand() -> i32 {
                 }
                 reply(b'R', total, 0, 0, None);
             }
+            b'P' => {
+                // (T266) like 'W', but the bytes are the stream pattern at their offset (`stream_byte`), so the reader can check every byte
+                let mut block = [0u8; 1024];
+                let (mut done, mut last) = (0u32, 0i32);
+                let want = u64::from(m[1]) * 4096;
+                while u64::from(done) < want {
+                    let n = 1024.min((want - u64::from(done)) as usize);
+                    for (i, b) in block[..n].iter_mut().enumerate() {
+                        *b = stream_byte(sent + i as u64);
+                    }
+                    let w = rt::sys::socket_write(kept, block.as_ptr(), n);
+                    last = w.status as i32;
+                    if w.status != 0 {
+                        break;
+                    }
+                    done += w.a1 as u32;
+                    sent += w.a1 as u64;
+                }
+                reply(b'P', done, last, 0, None);
+            }
+            b'K' => {
+                // (T266) a channel pair: this hand keeps one end, the other goes back
+                let p = rt::sys::channel_create();
+                if p.status != 0 {
+                    reply(b'K', 0, p.status as i32, 0, None);
+                    continue;
+                }
+                kept = p.a1 as u64;
+                reply(b'K', 0, 0, 0, Some(p.a2 as u64));
+            }
+            b'M' => hand_send_messages(kept, m[1]),
+            b'S' => hand_serve_calls(kept),
             b'X' => return 0,
             _ => {}
         }
+    }
+}
+
+/// T266, the socket hand's 'M': write `n` messages on `ch`: message i is `msg_len(i)` bytes of `msg_byte(i, offset)` with two fresh events; a
+/// full queue or a job at its IPC limit is waited out, and a closed peer ends it. (Not inlined: its 64 KiB buffer must not be in the frame of
+/// `main`, which every child thread of this image starts in, on a stack of 16 KiB.)
+#[inline(never)]
+fn hand_send_messages(ch: u64, n: u8) {
+    let mut buf = [0u8; 64 * 1024];
+    for i in 0..u32::from(n) {
+        let len = msg_len(i);
+        for (o, b) in buf[..len].iter_mut().enumerate() {
+            *b = msg_byte(i, o);
+        }
+        if !send_with_two_events(ch, &buf[..len]) {
+            break;
+        }
+    }
+}
+
+/// T266, the socket hand's 'S': serve `channel_call`s on `ch` until the peer closes: a request is (txid, i); the reply is message i with the
+/// txid in its first four bytes, and two fresh events. (Not inlined, as `hand_send_messages`.)
+#[inline(never)]
+fn hand_serve_calls(ch: u64) {
+    use rt::abi::signals as sig;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let w = rt::sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut req = [0u8; 8];
+        let r = rt::sys::channel_read(ch, req.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            if w.a1 as u32 & sig::PEER_CLOSED != 0 {
+                return;
+            }
+            continue;
+        }
+        let i = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        let len = msg_len(i);
+        for (o, b) in buf[..len].iter_mut().enumerate() {
+            *b = msg_byte(i, o);
+        }
+        buf[..4].copy_from_slice(&req[..4]);
+        if !send_with_two_events(ch, &buf[..len]) {
+            return;
+        }
+    }
+}
+
+/// Write `bytes` with two fresh events on `ch`, waiting out a full queue or a job at its limit. False when the peer has closed (or
+/// the events cannot be made).
+fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
+    use rt::abi::signals as sig;
+    let (a, b) = (rt::sys::event_create(), rt::sys::event_create());
+    if a.status != 0 || b.status != 0 {
+        return false;
+    }
+    let hs = [a.a1 as u64, b.a1 as u64];
+    loop {
+        let w = rt::sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), 2);
+        if w.status == 0 {
+            return true;
+        }
+        use rt::abi::status::Status as St;
+        let waitable = w.status == St::ShouldWait as i32 || w.status == St::NoMemory as i32;
+        if !waitable || rt::sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0 {
+            rt::sys::handle_close(hs[0]);
+            rt::sys::handle_close(hs[1]);
+            return false;
+        }
+        rt::io::nap(1);
     }
 }

@@ -41,6 +41,27 @@ impl PhysMem for DirectMap {
     }
 }
 
+/// Physical memory through the direct map for a walk that takes no lock (T82, the trap path's `stale_entry`): a read outside the usable RAM the direct map
+/// covers is 0 (an invalid entry), not a read of an unmapped address, so a walk that follows an entry it read while another hart edited it cannot fault
+/// in the fault handler. Reads only; a write is refused (it does nothing).
+pub struct RamOnly;
+
+impl PhysMem for RamOnly {
+    fn read_u64(&self, pa: u64) -> u64 {
+        let frame = pa >> 12;
+        let mapped = usable_ranges()
+            .iter()
+            .any(|&(first, count)| frame.checked_sub(first).is_some_and(|d| d < count as u64));
+        if mapped && pa.is_multiple_of(8) {
+            DirectMap.read_u64(pa)
+        } else {
+            0
+        }
+    }
+
+    fn write_u64(&mut self, _pa: u64, _value: u64) {}
+}
+
 /// A 32-bit word of user memory reached by its physical address through the direct map, with atomic operations (the PI futex's lock word, L23: the
 /// user stores to it with its own compare-and-swaps, so the kernel's reads and writes must be atomic too).
 pub struct PhysWord(pub u64);
@@ -331,6 +352,13 @@ extern "C" {
     static __rodata_end: u8;
     static __data_start: u8;
     static __kernel_end: u8;
+    static __stack_bottom: u8;
+    static __stack_top: u8;
+}
+
+/// The boot hart's boot stack, `[low, high)` (the linker's `.stack`; its idle thread runs on it).
+pub fn boot_stack() -> (u64, u64) {
+    (sym(addr_of!(__stack_bottom)), sym(addr_of!(__stack_top)))
 }
 
 fn sym(s: *const u8) -> u64 {
@@ -370,8 +398,7 @@ fn map_image(pt: &mut PageTable, mm: &mut Mm<DirectMap>, (start, end): (u64, u64
 
 /// Build the kernel page table and switch to it. Needs the heap and the early
 /// boot table (which maps the direct map, so new tables can be written).
-#[allow(clippy::large_stack_frames)]
-// KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: boot code: addresses come from the device tree and the linker script; a kernel that cannot build its own page table cannot run
 pub fn init() {
     let s = sections();
@@ -725,30 +752,36 @@ pub fn flush_pages(first: u64, last: u64, asid: u16) {
 /// afterwards (OD41); `kernel_half_unchanged` checks.
 static mut KERNEL_HALF: [u64; 256] = [0; 256];
 
+/// Top-level entry `256 + i` of the kernel table now (each entry read where it is: no copy of the half on the stack, KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < 256 slots of the root table plus 256, and the root is a frame of the direct map
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
-fn kernel_half_now() -> [u64; 256] {
+fn kernel_half_entry(i: usize) -> u64 {
     let root = kernel_table().root();
     let f = frames();
-    let mut out = [0u64; 256];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = kcore::pagetable::PhysMem::read_u64(&f.mm.mem, (root << 12) + (256 + i as u64) * 8);
-    }
-    out
+    kcore::pagetable::PhysMem::read_u64(&f.mm.mem, (root << 12) + (256 + i as u64) * 8)
 }
 
 /// Remember the kernel half now (called once, after the S1 memory tests, before any process).
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
 pub fn snapshot_kernel_half() {
-    // SAFETY: the one call (`kmain`, after the memory tests) is before any reader: `kernel_half_unchanged` is called only on the paths that load or end a process, and
-    // the first process is loaded after it. Interrupts are on and the other harts are running by then, but none of them reads `KERNEL_HALF` yet (T242), and the first reader runs after the spawn of the process's first thread, whose thread-table lock orders this store before the read (KT14).
-    unsafe { *addr_of_mut!(KERNEL_HALF) = kernel_half_now() };
+    for i in 0..256 {
+        let e = kernel_half_entry(i);
+        // SAFETY: the one call (`kmain`, after the memory tests) is before any reader: `kernel_half_unchanged` is called only on the paths that load or end a process, and
+        // the first process is loaded after it. Interrupts are on and the other harts are running by then, but none of them reads `KERNEL_HALF` yet (T242), and the first reader runs after the spawn of the process's first thread, whose thread-table lock orders this store before the read (KT14). One entry at a time, through a pointer made without a reference to the array.
+        unsafe {
+            if let Some(slot) = (*addr_of_mut!(KERNEL_HALF)).get_mut(i) {
+                *slot = e;
+            }
+        }
+    }
 }
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+/// Whether the kernel half is as `snapshot_kernel_half` saw it (on every process load: compared entry by entry, nothing copied, KT13).
+#[inline(never)]
 pub fn kernel_half_unchanged() -> bool {
-    // SAFETY: read of a static written once by `snapshot_kernel_half`.
-    kernel_half_now() == unsafe { *addr_of!(KERNEL_HALF) }
+    (0..256).all(|i| {
+        // SAFETY: read of a static written once by `snapshot_kernel_half`, before any process (one entry, by value).
+        let saved = unsafe { (*addr_of!(KERNEL_HALF)).get(i).copied() };
+        saved == Some(kernel_half_entry(i))
+    })
 }
 
 /// Free frames, plus the frames held by kernel stack slots (which keep theirs for ever once made, so
@@ -757,17 +790,24 @@ pub fn kernel_half_unchanged() -> bool {
 pub fn free_frames_accounted() -> usize {
     // (the four counts are read one after another, and an idle hart's heap service moves frames between them with no common lock: the sum is read until two
     // reads agree)
+    // (T227: and only a sum read while no frame was in hand between the heap's pool and a hart's cache, with no such move finished during the
+    // read: such a move takes a frame out of one term and puts it in another, and with the terms read at different moments it could be
+    // counted twice or not at all)
     let read = || {
+        let before = crate::heap::pool_moves();
         let free = get().mm.db.free_count(); // (the locks are released before the calls below)
-        free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held()
+        let sum =
+            free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held();
+        let quiet = before.1 == 0 && crate::heap::pool_moves() == before;
+        (sum, quiet)
     };
     let mut last = read();
     for _ in 0..1000 {
         let now = read();
-        if now == last {
-            return now;
+        if now.1 && now == last {
+            return now.0;
         }
         last = now;
     }
-    last
+    last.0
 }

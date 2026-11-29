@@ -157,7 +157,7 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 | channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  |
 | clock_get |  | `a1` nanoseconds since boot |
 | debug_root |  | `a1` handle |
-| debug_stat | `a0` debug (INSPECT), `a1` which | `a1` the kernel counter |
+| debug_stat | `a0` debug (INSPECT), `a1` which, `a2`/`a3` for some selectors | `a1` the kernel counter or the selector's answer |
 | debug_write | `a0` debug (WRITE), `a1` ptr, `a2` len |  |
 | event_create |  | `a1` handle |
 | event_signal | `a0` event, `a1` clear, `a2` set |  |
@@ -271,6 +271,26 @@ backed page through the fault path if it is not yet mapped, (3) requires the pag
 user-accessible and to allow the access (read for a source, write for a destination),
 and copies through the direct map. Anything else is `INVALID_ARGS`; a zero length never
 touches memory, whatever the pointer. A call that fails on a pointer changes nothing.
+
+What a copy reports when the walk cannot make a page available (OD161; `kcore::usercopy::fault_status`, checked against this table by
+`kcore/tests/usercopy_status.rs`). A bad address reports the status the caller would have met touching the memory itself; NO_MEMORY is only
+real exhaustion; SHOULD_WAIT only a page a pager owes (see `pager_create_vmo`):
+
+| What the walk found | Status |
+|---|---|
+| `NoRegion`: no region at the address | INVALID_ARGS |
+| `Denied`: the region does not allow the access | INVALID_ARGS |
+| `VmoGone`: the region's VMO was destroyed and the page never mapped | INVALID_ARGS |
+| `MapFailed`: the page table refused the mapping for a reason other than memory | INVALID_ARGS |
+| `NoMemory`: no frame for a commit or a copy-on-write copy, or for a page-table frame | NO_MEMORY |
+| `NeedPager`: a page of a pager's VMO that nobody has supplied | SHOULD_WAIT |
+
+**Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
+reply of `channel_call` find what they would deliver, check the destinations against it, copy it out, and only then remove it from the
+queue (a message's handles are put in the caller's table and their numbers written as part of that last step, and taken out of the table
+again if the write fails). A copy that fails for any reason (a bad pointer, a sibling thread that unmapped or decommitted the buffer during
+the call, no memory, a page a pager owes) reports its status and leaves the message, or the bytes, queued, in place, for the next read. The
+destination's contents after a failed read are unspecified (the copy may have written part of it).
 `debug_write` is limited to 4096 bytes per call (TOO_BIG beyond). It is a debugging aid for
 the trusted boot-time suite: nothing ties a `##TEST` line to the program that wrote it.
 
@@ -279,7 +299,7 @@ the trusted boot-time suite: nothing ties a `##TEST` line to the program that wr
 A measuring aid for the boot-time suite (like `debug_write`; needs a **debug resource** handle with INSPECT, HD4: BAD_HANDLE, WRONG_TYPE for a handle of another kind, ACCESS_DENIED without the right; no effect on the system): `a1` is
 a kernel counter, `which` 0 the number of times a thread blocked in a wait, 1 how many of those blocks
 were by a thread that had been woken without being satisfied (a *spurious wake*), 2 how many threads
-were woken; 3 device interrupts taken on the AIA, 4 how many of those on a hart other than the boot hart, 5 how many on a hart they were not aimed at (always 0). 6 the `time` counter (10 MHz on QEMU `virt`: the benchmarks' clock), 7 whether the kernel command line has `bench=full` (1) or not (0), 13 which part of the suite the kernel line asks for (0 all, 1 `shard=a`, 2 `shard=b`; the smoke tier runs the two as parallel boots, OD121). Any other index reads 0. The counters only grow. They exist to measure the wake path
+were woken; 3 device interrupts taken on the AIA, 4 how many of those on a hart other than the boot hart, 5 how many on a hart they were not aimed at (always 0). 6 the `time` counter (10 MHz on QEMU `virt`: the benchmarks' clock), 7 whether the kernel command line has `bench=full` (1) or not (0), 13 which part of the suite the kernel line asks for (0 all, 1 `shard=a`, 2 `shard=b`; the smoke tier runs the two as parallel boots, OD121). 15 the host ports of the harness's test fixtures for this boot (`hostports=<tcp>,<dns>,<http>` on the kernel line, T195), packed as `tcp | dns << 16 | http << 32`, or 0 when the line names none (`kcore::testlog::host_ports`). Any other index reads 0. The counters only grow. They exist to measure the wake path
 (roadmap slice W): today a bystander blocked on an unrelated object is woken and goes back to sleep after
 nearly every syscall.
 
@@ -299,6 +319,44 @@ at them, and show the refusal by the fault record and the frame left intact: no 
 physical address, IOMMU-SPEC amendment 2026-11-27 part 2);
 a release kernel answers all ones (the translate path is not compiled into it), so no frame's physical address is learnable through a call on a release build (INVARIANTS D2). Like every
 selector it needs the debug resource with INSPECT.
+
+`which` 216 to 218 (T284) are the **pause detector**, answered by test kernels and the release-suite kernel (a release kernel answers 0
+and does nothing; the recording itself runs in every kernel: a `time` read and a few relaxed atomics per arm of the timer). Each hart
+records how late it took its own timer interrupt against what it programmed into `stimecmp` (`kcore::pause::rearm`: a value already
+past is due from the moment it was written, unless an interrupt still pending was due earlier; a re-arm that cancels an interrupt
+already due counts as that interrupt, late by as much), keeping the newest 128 that were at least 200 us late; after taking a timer
+interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
+
+- 216: `a2` is the start of a window in nanoseconds on the clock `clock_ns` reads (the window ends now) and `a3` a test's bound in
+  microseconds. It returns whether a **pause of the host** covered the window: at least two harts (the one hart, on a one-hart machine)
+  took a timer interrupt more than `a3` late whose late span (from its due time to when it was taken) meets the window, as (hart << 48) |
+  microseconds late of the worst, or 0. One hart late alone is not a pause: a hart that ran with interrupts off or waited for a lock in
+  its timer handler looks the same, and a pause of the emulator stops every vCPU at once. A hart that is late **now** counts too (T287):
+  an online hart other than the caller's whose armed interrupt fell due more than `a3` ago and has not been taken (the window ends now,
+  so its span meets it), since a hart the host still has stopped when the window is judged has taken nothing that would record it. Like a
+  late sample, an overdue hart may instead be one running with interrupts off (a big-lock holder and a hart spinning for it): two such
+  harts are counted as a pause, the blind spot of the two-hart rule, which only the three-in-a-row rule catches.
+- 217: `a2` as for 216; how long the harts were not taking their timer interrupts inside the window, summed over the harts, counting
+  only samples at least 2 ms late (microseconds).
+- 218 is the one selector with an effect, kept small and bounded (the debug resource is the trusted boot-time suite's, HD4; its handle
+  carries INSPECT only). For the next `a2` milliseconds (at most 60 s, so a test that dies with it on leaves it on for at most that; 0
+  stops it) every hart keeps its timer deadline at most 1 ms ahead (the other harts are told at once by a reschedule
+  interrupt), so that a hart the host stops is late for an interrupt whatever it was running. A timing test turns it on while it
+  measures, and off after.
+
+- 219 is not part of the detector but sits beside it (T226, OD160; the same kernels as 216 to 218, a release kernel answers 0 and does nothing): a **test-only pin**. The next user
+  thread the calling thread creates (`thread_spawn`, `process_start`) is placed only on the hart it is created on, instead of anywhere;
+  the slot is one, consumed by the caller's next `thread_spawn` or `process_start` whatever its outcome. Answers 1. With a priority below its creator's, such a thread cannot run before its creator
+  blocks, which makes "a thread killed before it ran" deterministic at any hart count. It is not a CPU-affinity call (a user-visible one
+  is a candidate for the scheduler overhaul, T268): the suite is its only caller.
+
+- 220 (T160; the same kernels as 219, a release kernel answers 0): the kernel stack slots that are free, made with their frames and not
+  in use. A test that has used them all up knows the next thread needs a slot made from fresh frames (`threads_until_the_frames_run_out_get_no_memory`).
+  221 (the same kernels): how many times a slot could not be made for want of memory, so that test sees its refusal came from there.
+
+The timing tests take a window that a pause later than their bound covered again (three in a row fail them), so a wake the scheduler
+delayed after an interrupt taken on time, and a hart held with interrupts off, still fail them. Read under the object lock, like every
+selector; the detector itself is lock-free (one word per sample).
 
 `which` 150 to 157 (IOMMU5, IOMMU-SPEC 7.3): 150 the fault records taken from the IOMMU's fault queue, 151 the fault lines not printed
 (over the console limit of 16 a second), 152 the fault-queue overflows, 153 the device id of the last fault record, 154 its I/O address,
@@ -402,8 +460,10 @@ not taken back, and its handles have gone): PEER_CLOSED (the peer closed before 
 TIMED_OUT (the deadline passed first; the reply may still arrive and can be read with
 `channel_read_txid`), BUFFER_TOO_SMALL (the reply is too big for the capacity; it stays queued
 and the sizes come back in `nbytes`, `nhandles`), INVALID_ARGS (the reply buffer or reply handles
-buffer is not writable; the reply stays queued), NO_MEMORY (the reply carries handles and the
-table has no room; it stays queued).
+buffer is not writable, or stops being writable during the copy; the reply stays queued), NO_MEMORY (the reply carries handles and the
+table has no room, or there is no memory to commit a page of the reply buffers or for the kernel's copy of a reply of 1 KiB or more; it
+stays queued). The reply is removed only after it has been copied (OD161); if another thread reads the reply off the channel while the call
+copies it, the call waits again for a reply with its transaction id, to its deadline.
 The kernel does not donate priority to the server yet (OS-ARCHITECTURE 5.3): the call is
 where that attaches.
 Tests: `channel_call_*` in `init`.
@@ -457,7 +517,7 @@ Make a copy-on-write child of the bytes `[offset, offset + bytes)` of a VMO (MM8
 
 ### process_clone_region(source, target, vaddr, mode) -> status
 
-Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: MANAGE on both processes (and so authority over everything either maps: a holder of MANAGE on two processes can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); BAD_STATE (either process has ended; a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); NO_MEMORY (the target is at the region limit; no memory). The page tables are charged to the target's job as for `process_map`. Nothing changes on an error. Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
+Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: MANAGE on both processes (and so authority over everything either maps: a holder of MANAGE on two processes can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); BAD_STATE (either process has ended; a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); NO_MEMORY (the target is at the region limit; no memory). The page tables are charged to the target's job as for `process_map`. Nothing changes on an error. A region of the stack arena is cloned like any other (a `fork` child needs the stack of the thread that forked at its address), and the clone is the target's from then on, freed with the process (`process_unmap` refuses it, as every region of the arena; OD157 (1) refuses the calls that map or unmap there by address, not this copy). Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
 
 ### vmo_commit(vmo, offset, length) -> status
 
@@ -551,7 +611,7 @@ address (INVARIANTS D2); devices see I/O addresses from `iodomain_map`.
 A read-only VMO (rights READ, MAP, DUPLICATE, TRANSFER) holding a copy of the device tree OpenSBI
 handed to the kernel; `length` is its size in bytes. `resource` needs MANAGE. NOT_SUPPORTED if the
 kernel found no tree (or one over `MAX_DTB_BYTES`, 256 KiB); NO_MEMORY if the caller's job is out of
-pages. The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
+pages, or the kernel has no memory for the scrubbed copy it makes first. The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
 
 ### system_set_placement(resource, policy) -> status
 
@@ -745,8 +805,9 @@ Rights: MANAGE on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W
 Errors, in order: BAD_HANDLE (process, then vmo); WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the
 process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 and bit 9 (512) are named for mechanisms this kernel does not have; nothing is mapped); INVALID_ARGS (`vaddr`, `vmo_offset` or `length` not page aligned or
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
-VMO; overlap with an existing mapping; a process picks its own stack, so no address range is
-reserved); NO_MEMORY. Mapping into a running process takes effect at once.
+VMO; overlap with an existing mapping; a fixed range that touches the **stack arena**, `abi::user::STACK_ARENA_BASE` (`0x30_0000_0000`) to
+`STACK_ARENA_END` (`0x38_0000_0000`), whose regions are the kernel's: the stacks `thread_spawn` provisions and a static-PIE's main stack, OD157 (1),
+`the_stack_arena_is_the_kernels`); NO_MEMORY. Mapping into a running process takes effect at once.
 
 **ANYWHERE (MM7):** the flag `ANYWHERE` (8; `vaddr` must be 0, else INVALID_ARGS) asks the kernel to choose (every argument error is found first, so a call refused for its arguments draws nothing from the entropy pool; one that fails later, for V1 or for want of memory, has drawn up to nine values): a page-aligned place in the mapping arena (`0x9_0000_0000`, above the runtime heap's range, up to the stack arena), picked at random (the kernel entropy pool: HD1): eight random positions are tried, then the first fit from a random start, wrapping once; the address comes back in `a1`. NO_MEMORY when nothing fits. A mapping that touches another of the same VMO at the next offset with the same permissions becomes part of it. The mapping remembers what it may later be raised to (`process_protect`): read, write if the VMO handle had WRITE, execute if it had EXECUTE. Nothing the kernel places (an ANYWHERE mapping, a static-PIE image, the system library, a main or `thread_spawn` stack) lands above the stack arena, from `abi::user::STACK_ARENA_END` (`0x38_0000_0000`) to the top of the user half: a program that needs a fixed address it knows to be free uses that range (T272).
 Tests: `process_map_*` in `init`.
@@ -754,7 +815,7 @@ Tests: `process_map_*` in `init`.
 ### process_unmap(process, vaddr, length) -> status
 
 With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there; otherwise `vaddr` or `length` not page aligned, or the range is not inside the user half); NO_MEMORY (the call needs to split a mapping and the address space is at its region limit: a range that lands on mapping boundaries needs no split and never fails for this).
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); NO_MEMORY (the call needs to split a mapping and the address space is at its region limit: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
@@ -798,7 +859,7 @@ memory, channels) is untouched and servers keep answering it. While stopped, the
 ### process_info(process, which) -> status, value
 
 `which` 0 (the default): the exit code of an ended process (`-1000 - kind` after a fault). `which` 1 (AB6): the CPU nanoseconds the process's threads have run, the ended ones and the live ones (works while it runs; a process that has ended gives its total). Rights: INSPECT.
-Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended yet); INVALID_ARGS (`which`).
+Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended yet); INVALID_ARGS (`which`); NO_MEMORY (`which` 1: no memory for the kernel's list of the live threads' times).
 
 ## Jobs and limits (S4.5, OD56-OD58)
 
@@ -877,17 +938,18 @@ priority any thread of the job may have (the real-time band, 32 to 63, therefore
 it); `rt_budget_ns` is real-time CPU per 100 ms window, enforced: when the job's threads of real-time base priority have run that long in a window they count as priority 31, round robin, until it ends, and a hart that has run real-time threads for 80 ms of a window gives the normal band the rest of it when the normal band has work; `cpu_weight` (1 to 65536) is stored
 for a later fair class. No value may exceed the parent job's (PR2: ACCESS_DENIED); a new job starts with its parent's values;
 **lowering `max_prio` lowers the base priority of every live thread in the job and below it that is above it, at once**
-(PR1: a job with maximum 0 still runs its threads at priority 1, the lowest a user thread has) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no SET_LIMITS, or a value above
-the parent's); INVALID_ARGS (`max_prio` above 63, `cpu_weight` outside 1 to 65536). Tests: `thread_priority_is_bounded_by_the_job`,
+(PR1: a job with maximum 0 still runs its threads at priority 1, the lowest a user thread has) and lowers every descendant job's values; a thread created but not yet run is clamped when it first runs. `rt_budget_ns` above the 100 ms window is INVALID_ARGS. Errors, in order: INVALID_ARGS (`max_prio` above 63, `cpu_weight` outside 1
+to 65536, `rt_budget_ns` above the window: all checked before the handle, T150); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no SET_LIMITS,
+or a value above the parent's). Tests: `thread_priority_is_bounded_by_the_job`,
 `kcore/tests/job_sched.rs`.
 
 ### thread_set_sched(thread, priority, flags) -> status
 
 Set a thread's base priority (1 to 63) and flags (bit 0: round robin within its level; the flag is stored and reported but not yet
-passed to the scheduler, so a real-time thread (32 to 63) never rotates whatever the flag says, TIDY-UP T107; the normal band always rotates). `thread` 0 names the caller (no right needed and still bounded). Otherwise MANAGE on the thread
+passed to the scheduler, so a real-time thread (32 to 63) never rotates whatever the flag says, `work/T268.md` (its T107 part); the normal band always rotates). `thread` 0 names the caller (no right needed and still bounded). Otherwise MANAGE on the thread
 handle. ACCESS_DENIED if `priority` exceeds the thread's job's `max_prio`. A new user thread inherits its creator's base
 priority clamped to its job's maximum; the first thread of a process starts at 10, clamped. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended or has not started).
+ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended; a thread is registered by its spawner before the handle is returned, `ksys::thread_registered_by_spawner` (T177 PR 3a), so one that has not run yet is found).
 
 ### thread_get_sched(thread) -> status, sched, tid
 
@@ -930,11 +992,12 @@ End the calling thread (see above). Its thread object is TERMINATED with exit co
 
 `which` 1 (AB6) is the CPU nanoseconds the thread has run (works while it runs, and gives the total once it has ended; handle 0 names the calling thread and needs no right); INVALID_ARGS for any `which` above 1. `which` 0, the default: the exit code of an ended thread (`-1000 - kind` is *not* used: a fault ends the process
 and the thread's code is the same as the process's). Rights: INSPECT. Errors: BAD_HANDLE;
-WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet).
+WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet); NO_MEMORY (`which` 1 on a handle: no memory for the kernel's note of the time).
 
-Syscalls run under the big kernel lock (OD60, S5): a thread holds it from the trap until it returns to user
-mode or goes idle, and the lock follows the thread across a context switch (INVARIANTS K1-K5, lock order).
-With several harts, syscalls on different harts serialise on it (TIDY-UP T11).
+Since L20 a syscall does not hold the big lock (the object lock, class OBJ) across the call: it runs with interrupts off and takes
+interrupts only at its `irq::window()` points (T206), takes the object lock (`irq::without`) for each section that touches shared
+state, and the other locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share
+(T11, closed by L20).
 
 ## Sockets and ports (S3c-3)
 
@@ -980,7 +1043,10 @@ A write that is not refused writes at least one byte.
 Remove up to `max` bytes from the own buffer into `buffer`. Rights: READ. `max` at most
 `SOCKET_BUFFER`. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG; then, if
 `max` > 0 and the buffer is empty: PEER_CLOSED (the peer is gone: end of stream) or
-SHOULD_WAIT; INVALID_ARGS (the destination is not writable user memory; nothing is removed).
+SHOULD_WAIT; INVALID_ARGS (the destination is not writable user memory; nothing is removed); NO_MEMORY (no memory to
+commit a page of the destination, or for the kernel's copy of a read of 1 KiB or more; nothing is removed); SHOULD_WAIT (a page of the destination in a pager's VMO, see `pager_create_vmo`).
+The bytes are removed only after they have been copied (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
+every byte queued, and a stream is never reordered.
 `max` 0 is OK with `read` 0.
 
 ### socket_shutdown(socket) -> status
@@ -1127,8 +1193,8 @@ Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; SHOULD_WAIT (queue empty and the 
 open); PEER_CLOSED (queue empty and the peer is gone: messages queued before the peer
 closed are still delivered first); BUFFER_TOO_SMALL (the front message does not fit
 `max_bytes` or `max_handles`; **the message stays queued** and the actual sizes are
-returned); NO_MEMORY (the caller's table lacks room for the message's handles; the
-message stays queued).
+returned); NO_MEMORY (the caller's table lacks room for the message's handles, or the kernel has no memory for its copy of a
+message of 1 KiB or more, or to commit a page of the destination; the message stays queued).
 Invariants: H4. Tests: `channel_basics`, `channel_errors`, `channel_model`.
 
 The user's destination pointers are checked against the **message actually delivered**, not
@@ -1136,11 +1202,16 @@ against the declared capacity: a 5-byte message needs 5 writable bytes however l
 `max_bytes` is (a capacity over the limits counts as the limit). They are checked *after*
 the status above is known (so BUFFER_TOO_SMALL and SHOULD_WAIT win over a bad pointer) and
 *before* the message is dequeued, so a bad pointer is INVALID_ARGS and never loses a message.
+The message is dequeued only after its bytes and handle numbers have been copied (OD161): a copy that fails later (a sibling thread that
+unmaps or decommits the destination during the call: INVALID_ARGS; no memory to commit it again: NO_MEMORY) leaves the message queued, first,
+with its handles.
 
 A message of 1 KiB or more is copied in (`channel_write`, `socket_write`) before the object lock is taken and out (`channel_read`, `socket_read`) after it is let go (T215). The
-errors and their order are those of a small message; one case differs: a thread of the same process that unmaps or decommits the destination
-between the check and the copy makes the copy fail, and the message, already taken, is lost with the error. A program that does that to its own
-buffer during the call has no use for the message.
+errors and their order are those of a small message. The read claims the message under the object lock, copies it out with the lock let go,
+and takes the lock again to commit: it removes exactly the message (or the bytes) it copied. If another reader of the same endpoint took it
+in between, the read starts again inside the kernel and delivers the next message (or the status an empty queue gives), so every message and
+every byte is delivered once, in order. A process killed during the copy takes nothing; the message stays for another holder of the
+endpoint. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of `ksys/tests/allocfail.rs`.
 
 ### channel_read_txid(channel, txid, max_bytes, max_handles) -> status, bytes, handles
 
@@ -1236,8 +1307,8 @@ kernel lock; the others run with interrupts on, take the locks named for short s
 them. A call is atomic with respect to other threads only where its entry says so."
 
 **Copying** (will be added): "A copy of more than 16 KiB is done in sections. If another thread of the same process unmaps the
-destination buffer of a read while the read is copying, the read fails with INVALID_ARGS and the message or bytes it
-had taken are lost: that race is the program's."
+destination buffer of a read while the read is copying, the read fails with INVALID_ARGS and the message or bytes stay queued (OD161: a read
+takes nothing until its copy has succeeded)."
 
 ### thread_spawn(process, args) -> status, handle, tid
 
@@ -1255,8 +1326,9 @@ Create and start a thread in a running process, with its stack. `args` points to
 | 48 | `u64` stack pointer (caller stack only; otherwise 0) |
 | 56 | `u64` reserved, 0 |
 
-The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `tp` as given, every
-other register zero. A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
+The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `a2` the base of the
+process's system library (AB7), `tp` as given, every other general register zero (`thread_spawn_starts_with_the_documented_state` reads all 31
+at the first instruction). A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
 job as it is touched, and is unmapped and freed when the thread has ended. Rights: MANAGE on `process`. Errors, in
 order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no MANAGE; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
@@ -1265,12 +1337,18 @@ limit: threads, pages, regions, objects; the caller's handle table; the system b
 On error nothing changes. Locks: legacy until task 19.
 
 **Built (task 9).** `a1` of the reply is the handle (0 for a detached thread), `a2` the tid. The stack arena is
-`0x30_0000_0000` to `0x38_0000_0000`; the kernel looks for the lowest gap that holds the guard and the stack at or after
-a per-process hint (just above the last stack it gave), wrapping once, and maps an anonymous VMO (charged to the
+`0x30_0000_0000` to `0x38_0000_0000`, and its regions are the kernel's (`process_map` at a fixed address there and `process_unmap` of
+anything there are INVALID_ARGS, OD157 (1)); the kernel looks for the lowest gap that holds the guard, the stack and a guard above it at or after
+a per-process hint (just above the last stack it gave), wrapping once, that also leaves every live spawned stack's **own** guard clear below and
+above it (a stack that asked for a small guard never sits inside a neighbour's larger one: T83 (8), `ksys/tests/spawn_calls.rs`), and maps an anonymous VMO (charged to the
 target's job as it is touched, with the page-table estimate charged at once like `process_map`) read-write above the
 guard. A priority above the job's maximum is ACCESS_DENIED, one above 63 is INVALID_ARGS. When the thread ends the
 region is unmapped, other harts' translations are shot down and the VMO is freed before the frames can be reused; a
-whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. Tests: `thread_spawn_*`,
+whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. **A joinable thread holds a handle** in the
+caller's table for as long as nobody closes it, so the joinable threads a process can hold are bounded by its handle table: at most
+`kcore::handle::MAX_SLOTS` (2^24 - 1) handles, less the ones it holds for anything else, and in practice by its job's kernel bytes, which pay
+for the table's growth (detached threads take no handle; the job's thread limit and the system backstop bound all threads). This is the design
+(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`,
 `two_thousand_threads_live`, `ten_thousand_threads_leak_nothing`, `find_gap_agrees_with_a_scan` (host).
 
 ### thread_set_sched(thread, priority, flags) -> status

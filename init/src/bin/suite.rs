@@ -1122,23 +1122,89 @@ fn clock_get_is_nanoseconds() -> Outcome {
 
 /// AB2 acceptance: no wait ends before its deadline, whatever the length (the kernel rounds a deadline up to the next tick, never
 /// down): 300 waits of random length from 0 to 3 ms.
+/// Every wait that takes a nanosecond deadline times out no earlier than it (T168 (1)): `object_wait_ns`, `futex_wait_ns`, `port_wait_ns` and
+/// `channel_call_ns` (to a silent server), 75 each at random lengths up to 3 ms, interleaved (the same 300 waits and guest time as when only
+/// `object_wait_ns` was covered: tier 1 is not to grow); and a `u64::MAX` deadline means for ever, ended only by a wake.
 fn sleep_never_wakes_early() -> Outcome {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    let p = port()?;
+    let mut reply = [0u8; 8];
+    let mut early = [(0u32, 0u64, ""); 4];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ sys::clock_ns();
-    for i in 0..300 {
+    for i in 0..300u32 {
         seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let len = (seed >> 33) % 3_000_000 + 1;
         let d = sys::clock_ns() + len;
-        let r = sys::object_wait_ns(BOOTSTRAP, sig::READABLE, d);
+        let (which, r) = match i % 4 {
+            0 => (
+                "object_wait_ns",
+                sys::object_wait_ns(BOOTSTRAP, sig::READABLE, d),
+            ),
+            1 => ("futex_wait_ns", sys::futex_wait_ns(WORD.as_ptr(), 0, d)),
+            2 => ("port_wait_ns", sys::port_wait_ns(p, d)),
+            _ => {
+                // (a request the helper reads and never answers: 'S')
+                let (m, n) = request(0x5100 + i, b'S', b"");
+                let args = CallArgs {
+                    req_bytes: m.as_ptr() as u64,
+                    req_handles: 0,
+                    req_nbytes: n as u32,
+                    req_nhandles: 0,
+                    rep_bytes: reply.as_mut_ptr() as u64,
+                    rep_handles: 0,
+                    rep_max_bytes: reply.len() as u32,
+                    rep_max_handles: 0,
+                    deadline: d,
+                };
+                ("channel_call_ns", sys::channel_call_ns(BOOTSTRAP, &args))
+            }
+        };
         let after = sys::clock_ns();
-        ensure_eq!(r.status, S::TimedOut.code(), "wait {i}");
-        ensure!(
-            after >= d,
-            "wait {i}: a {len} ns wait ended {} ns early",
-            d - after
-        );
+        ensure_eq!(r.status, S::TimedOut.code(), "{which} {i}");
+        if after < d {
+            // (every kind is tried to the end, so that a failure names each wait that ends early, not only the first)
+            let k = (i % 4) as usize;
+            early[k].0 += 1;
+            early[k].1 = early[k].1.max(d - after);
+            early[k].2 = which;
+        }
     }
+    sys::handle_close(p);
+    if early.iter().any(|e| e.0 > 0) {
+        let mut d = Detail::new();
+        for (n, worst, which) in early.iter().filter(|e| e.0 > 0) {
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("{which}: {n} of 75 waits ended early, the worst by {worst} ns; "),
+            );
+        }
+        return Err(d);
+    }
+    // u64::MAX is no deadline: the wait ends only when a second thread wakes it (the word stays 0, so the sleeper always sleeps; the waker
+    // repeats until its wake finds it)
+    extern "C" fn waker(_: usize) -> ! {
+        // (bounded: a sleeper that never sleeps leaves the waker to end after about 2 s, and the test fails on the wait's status)
+        for _ in 0..1000 {
+            rt::io::nap(2);
+            if sys::futex_wake(WORD.as_ptr(), 1).a1 == 1 {
+                sys::thread_exit(0)
+            }
+        }
+        sys::thread_exit(1)
+    }
+    WORD.store(0, Ordering::SeqCst);
+    let t = new_thread(waker, 0)?;
+    let r = sys::futex_wait_ns(WORD.as_ptr(), 0, u64::MAX);
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a futex_wait_ns for ever, ended by a wake"
+    );
+    let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 1000);
+    ensure_eq!(w.status, 0, "the waker ended");
+    sys::handle_close(t);
     Ok(())
 }
 
@@ -1526,7 +1592,9 @@ fn wait_is_woken_by_the_peer_closing() -> Outcome {
     // earlier than that, however long this thread is held off after the send. Read after the send, a stall of this thread
     // longer than three ticks between the send and the read made the close look instant: T267, seen at two harts on the
     // IOMMU machine, where `channel_write` was seen to return 80 to 120 ms late)
+    let watch = PauseWatch::start(5_000); // (every hart keeps a deadline near, so a pause of the host is seen wherever it lands)
     let t0 = sys::clock_get();
+    let t0_ns = sys::clock_ns();
     ensure_eq!(
         st(sys::channel_write(
             BOOTSTRAP,
@@ -1545,12 +1613,19 @@ fn wait_is_woken_by_the_peer_closing() -> Outcome {
         "a blocked wait is woken by PEER_CLOSED"
     );
     let waited = sys::clock_get() - t0;
+    // (T284: the window cannot be taken again, since the helper's close is once only; a pause of the host can only lengthen it, so the
+    // upper bound allows what the pause detector saw inside it, and the lower bound, the check, is as it was)
+    let pause_ms = host_pause_since(t0_ns, 4_000).map_or(0, |(h, us)| {
+        pause_line("wait_is_woken_by_the_peer_closing", h, us);
+        us.div_ceil(1000)
+    });
+    drop(watch);
     ensure!(
         // (the lower bound is the check: three ticks from the helper's read of the request, which follows `t0`, less one for
         // the millisecond clock's rounding; the upper one only catches a lost wake-up and is loose because a loaded CI runner
         // can delay the helper, or this thread, by many ticks)
-        within(waited, 2, 60),
-        "the close came after about 3 ticks (waited {waited})"
+        within(waited, 2, 60 + pause_ms),
+        "the close came after about 3 ticks (waited {waited}; a host pause of {pause_ms} ms inside the wait)"
     );
     let mut reply = [0u8; 32];
     let (m, n) = request(10, b'E', b"");
@@ -2073,10 +2148,53 @@ fn launch_image_with(
 }
 
 fn wait_ended(proc: u64, ticks: u64) -> Result<(), Detail> {
-    let r = sys::object_wait(proc, sig::TERMINATED, sys::clock_get() + ticks);
-    ensure_eq!(r.status, 0, "the process ended");
+    let r = wait_signal(proc, sig::TERMINATED, ticks, "the process ended")?;
     ensure!(r.a1 as u32 & sig::TERMINATED != 0, "TERMINATED is set");
     Ok(())
+}
+
+/// Wait up to `ticks` for `signal` on `h`, telling a host pause from a kernel delay (T265, T287): the result of the wait that saw it.
+fn wait_signal(h: u64, signal: u32, ticks: u64, what: &str) -> Result<Ret, Detail> {
+    // (T265: a deadline that a pause of the host covered says nothing about the kernel: a stop of the emulator longer than the wait
+    // times it out however promptly the kernel works, as the host-stall injector shows. A window the pause detector says a pause covered
+    // is waited again, at most three times in a row; a timeout with no pause in its window fails, and says what the detector saw.
+    // T287: the short waits with bare deadlines ("a thread ended", "an exception message arrives") are this wait too.)
+    // (every hart keeps a deadline near while it waits, so that a stop of the emulator makes two harts late wherever it lands, which is
+    // the detector's rule for a pause: without it an idle hart has no deadline to be late for. A wait that ends at once costs nothing.)
+    let mut covered = 0;
+    loop {
+        let since = sys::clock_ns();
+        // (a timing test that already keeps the heartbeat on keeps it: this wait neither replaces its deadline nor turns it off)
+        let _watch = if WATCH_ON.load(Ordering::SeqCst) {
+            None
+        } else {
+            PauseWatch::start(ticks.saturating_add(100))
+        };
+        let r = sys::object_wait(h, signal, sys::clock_get() + ticks);
+        if r.status == S::TimedOut.code() {
+            if let Some((hart, us)) = host_pause_since(since, 2_000) {
+                pause_line("wait_signal", hart, us);
+                covered += 1;
+                if covered < 3 {
+                    continue;
+                }
+            }
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "{what}: got {} (timed out after {ticks} ms; {covered} windows before it covered by a host pause; the \
+                     harts were stopped {} us in this one, summed; signals {:#x})",
+                    r.status,
+                    host_paused_us_since(since),
+                    sys::object_signals(h).a1
+                ),
+            );
+            return Err(d);
+        }
+        ensure_eq!(r.status, 0, "{what}");
+        return Ok(r);
+    }
 }
 
 /// Wait until a thread that a child program started has run its start-up and gone to sleep (its CPU time stops moving). The child's threads all
@@ -2946,37 +3064,46 @@ fn a_stopped_process_with_parked_threads_is_killed_without_a_resume() -> Outcome
 
 fn a_process_can_stop_itself() -> Outcome {
     let (p, mine) = launch(72)?;
-    let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
-    ensure_eq!(
-        st(sys::channel_write(
+    let r = (|| -> Outcome {
+        let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+        let sent = st(sys::channel_write(
             mine,
             b"k".as_ptr(),
             1,
             [me_with_kill].as_ptr(),
-            1
-        )),
-        Some(S::Ok),
-        "send the child a handle to itself"
-    );
-    nap(30)?;
-    ensure_eq!(
-        sys::object_signals(p).a1 as u32 & sig::STOPPED,
-        sig::STOPPED,
-        "it stopped itself"
-    );
-    ensure_eq!(
-        sys::object_signals(mine).a1 as u32 & sig::READABLE,
-        0,
-        "and ran nothing more"
-    );
-    ensure_eq!(
-        st(sys::process_resume(p)),
-        Some(S::Ok),
-        "resume it from outside"
-    );
-    wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 4, "it went on to its end");
-    Ok(())
+            1,
+        ));
+        if sent != Some(S::Ok) {
+            sys::handle_close(me_with_kill); // (not moved: still ours)
+        }
+        ensure_eq!(sent, Some(S::Ok), "send the child a handle to itself");
+        // (waited for, not a fixed nap: under the chaos kernel the child took longer than 30 ms to read the message and stop, T287's rule)
+        wait_signal(p, sig::STOPPED, 2000, "it stopped itself")?;
+        nap(10)?; // (a stopped process runs nothing: had the stop not held, the child would write "r" now)
+        ensure_eq!(
+            sys::object_signals(mine).a1 as u32 & sig::READABLE,
+            0,
+            "and ran nothing more"
+        );
+        ensure_eq!(
+            st(sys::process_resume(p)),
+            Some(S::Ok),
+            "resume it from outside"
+        );
+        wait_ended(p, 500)?;
+        ensure_eq!(sys::process_info(p).a1 as i64, 4, "it went on to its end");
+        Ok(())
+    })();
+    if r.is_err() {
+        // (the child holds a handle to itself, so closing ours ends nothing: a failure kills it, or it outlives init stopped and every
+        // leak check after this test fails with it)
+        sys::process_kill(p, 9);
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1000);
+    }
+    for h in [p, mine] {
+        sys::handle_close(h);
+    }
+    r
 }
 
 fn kill_a_blocked_child() -> Outcome {
@@ -3506,8 +3633,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         "shrink to 2 MiB (the tail goes in batches)"
     );
     ensure_eq!(st(sys::process_unmap(me, base)), Some(S::Ok), "unmap");
-    job_use_settles(root, 2, before + 1, 20_000)
-        .or_else(|_| job_use_settles(root, 2, before, 20_000))?;
+    // (everything is given back: the count settles at `before`. Waiting first for `before + 1` spent its whole 20 s bound in every boot of
+    // every smoke job, at every hart count, debug and release: the count never stops there)
+    job_use_settles(root, 2, before, 20_000)?;
     ensure_eq!(
         st(sys::vmo_create_flags(abi_top_pages() + 1, 0, 0)),
         Some(S::InvalidArgs),
@@ -4703,8 +4831,7 @@ extern "C" fn ex2_writer(_arg: usize) -> ! {
 type Ex2Message = (u64, u64, u64, u64, u64, u64, u64);
 
 fn ex2_message(ch: u64) -> Result<Ex2Message, Detail> {
-    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
-    ensure_eq!(r.status, 0, "an exception message arrives");
+    wait_signal(ch, sig::READABLE, 1000, "an exception message arrives")?;
     let mut b = [0u8; 40];
     let mut hs = [0u64; 4];
     let r = ok(
@@ -6117,7 +6244,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 11] = [
+    let scenarios: [(&str, fn()); 13] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -6258,10 +6385,30 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
                 if j.status == 0 {
-                    let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 0);
+                    // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
+                    let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
                     sys::handle_close(j.a1 as u64);
                 }
                 sys::handle_close(root.a1 as u64);
+            }
+        }),
+        ("process cpu times", || {
+            // (the kernel lists the CPU time of every live thread before the call proper: a list it may find no memory for, NO_MEMORY, T150)
+            let me = sys::process_self();
+            if me.status == 0 {
+                let _ = sys::process_cpu_ns(me.a1 as u64);
+                sys::handle_close(me.a1 as u64);
+            }
+        }),
+        ("resource dtb", || {
+            // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
+            let res = sys::resource_root();
+            if res.status == 0 {
+                let d = sys::resource_dtb(res.a1 as u64);
+                if d.status == 0 {
+                    sys::handle_close(d.a1 as u64);
+                }
+                sys::handle_close(res.a1 as u64);
             }
         }),
         ("map and touch", || {
@@ -6535,7 +6682,8 @@ fn kill_a_process_that_is_creating_threads() -> Outcome {
         let g = event()?;
         sys::object_wait(g, 1 << 24, sys::clock_get() + d % 4 + 1);
         ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill");
-        wait_ended(p, 500)?;
+        // (T266, T197: 5 s, beyond any host pause; a timeout prints the scheduler state. The latency of a kill is T267's)
+        wait_ended_or_say(p, &[], 5000)?;
         ensure_eq!(sys::process_info(p).a1 as i64, 5, "the kill's code");
     }
     Ok(())
@@ -6738,52 +6886,86 @@ fn replacing_a_handle_ends_a_siblings_wait() -> Outcome {
     Ok(())
 }
 
-fn child_with_a_ready_exit_thread() -> Result<(u64, u64, u64), Detail> {
-    let (p, m) = launch(25)?;
-    let v = vmo(4)?;
-    let base = map_child_stack(p, v)?;
-    nap(3)?;
-    // a thread that would exit(42) at once
-    let t = ok(
-        sys::thread_on_stack(p, child_entry(p)?, base + 4 * 4096, 8),
-        "thread_on_stack",
-    )?
-    .a1 as u64;
-    Ok((p, m, t))
-}
-
 fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
-    // The thread is made on another hart's behalf and can start there as soon as it exists, so whether the kill lands before it runs is a race that only one hart
-    // decides (T226: a deterministic version needs the placement masks of SC2). The property is about the runs the kill does win: such a run must end with the
-    // kill's code for the process and for the thread, and no run may end any other way than the thread having exited first with its own code (42).
-    let mut won = 0;
-    for _ in 0..40 {
-        let (p, _m, t) = child_with_a_ready_exit_thread()?;
-        ensure_eq!(
-            st(sys::process_kill(p, 55)),
-            Some(S::Ok),
-            "kill before it ran"
-        );
-        wait_ended(p, 1000)?;
-        let code = sys::process_info(p).a1 as i64;
-        if code == 55 {
-            thread_ended_with(t, 55)?;
-            won += 1;
-            if won >= 3 {
-                return Ok(());
-            }
-        } else {
-            ensure_eq!(
-                code,
-                42,
-                "the thread ran first and exited with its own code"
-            );
-        }
-    }
+    // T226 (OD160): the thread is made pinned to this thread's hart (the test-only pin, `debug_stat` 219) at a priority below this
+    // thread's, so it cannot run before this thread blocks, which it does only after the kill (in `wait_ended`): the kill comes first at
+    // every hart count, every time. (Made free, it could start on another hart as soon as it existed, and the test was a race.)
+    let mine = ok(sys::thread_get_sched(0), "thread_get_sched")?.a1 as u32 & 0xff;
     ensure!(
-        won > 0,
-        "in forty tries the kill never came before the thread ran"
+        mine > 1,
+        "the suite runs above the lowest priority (it runs at {mine})"
     );
+    // Under the round-robin class (`debug_stat` 127) priority orders nothing: a waiting thread gets the hart at the end of the running
+    // one's slice (10 ms, `kcore::sched2::TIMESLICE`), so the 20 ms spin below would hand it the hart and it would exit(42) before the
+    // kill. There the kill comes first because it comes early in a fresh slice: this thread naps just before the spawn (a woken thread
+    // starts a whole slice) and kills at once. A round whose spawn-to-kill window was not well inside the slice (the host stopped the
+    // emulator meanwhile) is evidence of nothing, and is run again.
+    let rr = sys::debug_stat(127) == 1;
+    let (mut round, mut tries) = (0, 0);
+    while round < 10 {
+        tries += 1;
+        ensure!(
+            tries <= 40,
+            "{round} of 10 rounds in {tries} tries: the spawn-to-kill window kept outlasting half a slice"
+        );
+        let (p, m) = launch(25)?;
+        let v = vmo(4)?;
+        let base = map_child_stack(p, v)?;
+        nap(3)?;
+        let entry = child_entry(p)?;
+        let pinned = rt::syscall(
+            nr_debug_stat(),
+            [rt::debug::handle() as usize, 219, 0, 0, 0, 0],
+        );
+        ensure_eq!(
+            (pinned.status, pinned.a1),
+            (0, 1),
+            "the test-only pin is set"
+        );
+        // a thread that would exit(42) at once
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: 8,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: base + 4 * 4096,
+            priority: mine - 1,
+            ..rt::SpawnArgs::default()
+        };
+        if rr {
+            nap(1)?; // (a fresh slice)
+        }
+        let since = sys::clock_ns();
+        let t = ok(sys::thread_spawn(p, &rec), "thread_spawn")?.a1 as u64;
+        if !rr {
+            // (20 ms of running, not blocking: a free thread starts on another hart meanwhile, as the kernel without the pin shows, ending
+            // the child before the kill; the pinned one cannot, its hart is this thread's and this thread outranks it)
+            let until = sys::clock_ns() + 20_000_000;
+            while sys::clock_ns() < until {
+                core::hint::spin_loop();
+            }
+        }
+        let killed = st(sys::process_kill(p, 55));
+        if rr && sys::clock_ns() - since > 5_000_000 {
+            // (not well inside the slice: the outcome says nothing; leave nothing behind and run the round again)
+            wait_ended(p, 1000)?;
+            for h in [t, p, v, m] {
+                sys::handle_close(h);
+            }
+            continue;
+        }
+        ensure_eq!(killed, Some(S::Ok), "kill before it ran");
+        wait_ended(p, 1000)?;
+        ensure_eq!(
+            sys::process_info(p).a1 as i64,
+            55,
+            "round {round}: the kill's code, not the thread's own (42)"
+        );
+        thread_ended_with(t, 55)?;
+        for h in [t, p, v, m] {
+            sys::handle_close(h);
+        }
+        round += 1;
+    }
     Ok(())
 }
 
@@ -8657,12 +8839,28 @@ fn fetch_boot_image_vmo() -> Result<u64, Detail> {
         rep_handles: got.as_mut_ptr() as u64,
         rep_max_bytes: 16,
         rep_max_handles: 2,
-        deadline: sys::clock_get() + 500,
+        deadline: sys::clock_get() + BOOT_IMAGE_FETCH_TICKS,
     };
+    let t0 = sys::clock_get();
     let r = sys::channel_call(BOOTSTRAP, &args);
-    ensure_eq!((r.status, r.a2), (0, 1), "the reply carries the boot image");
+    let took = sys::clock_get() - t0;
+    ensure_eq!(
+        (r.status, r.a2),
+        (0, 1),
+        "the reply carries the boot image (after {took} ms)"
+    );
+    println!(
+        "suite: the boot image ({} KiB) came in {took} ms",
+        sys::vmo_get_size(got[0]).a1 / 1024
+    );
     Ok(got[0])
 }
+
+/// How long the boot image may take to come from the kernel's helper (T286, T269): the helper copies the whole image (megabytes)
+/// into a new VMO under the big lock. The bound was 500 ms, and on a loaded four-hart runner the first fetch of a boot (in
+/// `blk_round_trip` then) took longer: status -12, and the virtio-mmio rig's error path left its window mapped, so seven later tests
+/// failed with "map the window: InvalidArgs" (soak run 45526124119). It costs time only when the helper does not answer.
+const BOOT_IMAGE_FETCH_TICKS: u64 = 10_000;
 
 /// (offset, length) of a boot image entry.
 fn image_entry(vmo: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
@@ -10864,14 +11062,17 @@ struct BlkDriver {
     ch: u64,
     conn: u64,
     job: u64,
+    /// The claimed function's requester id (its slot << 3): `release` waits until that one is unclaimed.
+    rid: u64,
 }
 
 fn blk_rig() -> Result<Option<BlkRig>, Detail> {
     if !pci_disks_present()? {
         return Ok(None);
     }
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    // (the boot image first: an error there returns before anything is held)
     let bi = boot_image_vmo()?;
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
     let job = root_job().and_then(|root| {
         let j = job(root, u64::MAX, u64::MAX, u64::MAX);
         sys::handle_close(root);
@@ -10946,13 +11147,18 @@ fn devmgr_connect(ch: u64, txid: u32) -> Result<u64, Detail> {
 /// Wait until `devmgr` (behind `ch`) lists the scratch disk's function as not claimed: the release is done (the manager is one
 /// thread, so a list that says so was answered after it).
 fn blk_unclaimed(ch: u64) -> Outcome {
+    blk_unclaimed_at(ch, PCI_BLK_DID)
+}
+
+/// The same for the function with requester id `rid`.
+fn blk_unclaimed_at(ch: u64, rid: u64) -> Outcome {
     let t0 = sys::clock_get();
     let mut txid = 500;
     loop {
         txid += 1;
         if pci_list(ch, txid)?
             .iter()
-            .any(|e| u64::from(e.rid) == PCI_BLK_DID && e.flags & proto::devmgr::PCI_CLAIMED == 0)
+            .any(|e| u64::from(e.rid) == rid && e.flags & proto::devmgr::PCI_CLAIMED == 0)
         {
             return Ok(());
         }
@@ -10967,6 +11173,11 @@ fn blk_unclaimed(ch: u64) -> Outcome {
 impl BlkRig {
     /// Claim the scratch disk for a new driver job and start `blkd` in it with the claim's handles.
     fn spawn(&self) -> Result<BlkDriver, Detail> {
+        self.spawn_at(PCI_BLK_SLOT)
+    }
+
+    /// The same for the disk at `slot` of bus 0.
+    fn spawn_at(&self, slot: u64) -> Result<BlkDriver, Detail> {
         let (off, len) = image_entry(self.bi, b"bin/blkd")?;
         let image = rt::spawn::read_image(self.bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let conn = devmgr_connect(self.mgr_ch, 1)?;
@@ -10983,9 +11194,13 @@ impl BlkRig {
                 "dup the driver's job",
             )?
             .a1 as u64;
-            let (s, claim, mut hs) = pci_claim(conn, 2, PCI_BLK_DID as u16, Some(send))?;
+            let (s, claim, mut hs) = pci_claim(conn, 2, (slot << 3) as u16, Some(send))?;
             let claimed = (|| {
-                ensure_eq!(s, proto::devmgr::Status::Ok, "the scratch disk is claimed");
+                ensure_eq!(
+                    s,
+                    proto::devmgr::Status::Ok,
+                    "the disk at slot {slot} is claimed"
+                );
                 let claim = claim.ok_or_else(|| msg_at(line!()))?;
                 // what the driver is given holds no physical address and no control of its domain: the BAR and the two DMA VMOs
                 // answer no address, and the domain handle maps and unmaps, nothing more
@@ -11065,11 +11280,12 @@ impl BlkRig {
                 ch,
                 conn,
                 job: dj,
+                rid: slot << 3,
             }),
             Err(e) => {
                 sys::handle_close(conn);
                 sys::handle_close(dj);
-                let _ = blk_unclaimed(self.mgr_ch);
+                let _ = blk_unclaimed_at(self.mgr_ch, slot << 3);
                 Err(e)
             }
         }
@@ -11079,9 +11295,10 @@ impl BlkRig {
     fn release(&self, d: BlkDriver) -> Outcome {
         let _ = sys::process_kill(d.p, 57);
         let ended = wait_ended(d.p, 2000);
+        let rid = d.rid;
         drop(d);
         ended?;
-        blk_unclaimed(self.mgr_ch)
+        blk_unclaimed_at(self.mgr_ch, rid)
     }
 }
 
@@ -11654,8 +11871,13 @@ fn blk_driver_killed_mid_write() -> Outcome {
         })();
         sys::handle_close(ch);
         r?;
-        let (status, h) = devmgr_open_at(mine, 40, 2)?;
-        ensure_eq!((status, h), (D::NoDevice, None), "there is no third disk");
+        let past = pci_disk_count()?;
+        let (status, h) = devmgr_open_at(mine, 40, past)?;
+        ensure_eq!(
+            (status, h),
+            (D::NoDevice, None),
+            "there is no disk past the last ({past})"
+        );
         Ok(())
     })();
     sys::handle_close(mine);
@@ -11678,6 +11900,213 @@ fn blk_driver_killed_mid_write() -> Outcome {
 
 /// The sector the rig variant writes.
 const LET_GO_SECTOR: u64 = 9200;
+
+/// T44 (T286): the statuses a driver reports for a device that refuses or fails, on the harness's fault disks (`PCI_RO_SLOT`,
+/// `PCI_SLOW_SLOT`; the kernel-only boot has them). The read-only disk: `Info` says so, a write and a flush are `ReadOnly`, a read of
+/// the sector QEMU fails is `IoError`, and the driver serves on after it. The throttled disk: a request the device holds past the
+/// driver's two seconds is answered `Timeout` and the driver exits 10, so its supervisor releases the claim. Then T269's question on
+/// the PCI path: a driver killed while the device still holds its request leaves nothing that refuses the next one (the BAR mapped
+/// again, a new domain with its buffers mapped, the vectors granted: the next driver's `Info` needs all of it), and the domains,
+/// their pages and the vectors return to where they were.
+fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
+    if !blk_fault_disks_present()? {
+        return Ok(()); // (only the kernel-only boot has the fault disks)
+    }
+    let Some(rig) = blk_rig()? else {
+        return Ok(());
+    };
+    let doms = (sys::debug_stat(159), sys::debug_stat(160));
+    let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+    // ---- the read-only disk, whose reads of BLK_BAD_SECTOR fail
+    let d = rig.spawn_at(PCI_RO_SLOT)?;
+    let r = (|| {
+        let (st, body) = blk_call(d.ch, 1, blk::Op::Info)?;
+        ensure_eq!(st, blk::Status::Ok, "info");
+        let info = blk::decode_info(&body).ok_or_else(|| msg_at(line!()))?;
+        ensure_eq!(
+            (info.sectors, info.read_only),
+            (2048, true),
+            "a read-only disk of 1 MiB"
+        );
+        let (st, s0) = blk_call(
+            d.ch,
+            2,
+            blk::Op::Read {
+                sector: 0,
+                count: 1,
+            },
+        )?;
+        ensure_eq!(st, blk::Status::Ok, "read sector 0");
+        ensure!(
+            s0.len() == 512 && (0..512).all(|i| s0[i] == ro_pattern(0, i)),
+            "sector 0 holds the harness's pattern"
+        );
+        let data = [0x5au8; 512];
+        let (st, _) = blk_call(
+            d.ch,
+            3,
+            blk::Op::Write {
+                sector: 0,
+                count: 1,
+                data: &data,
+            },
+        )?;
+        ensure_eq!(st, blk::Status::ReadOnly, "a write to a read-only disk");
+        let (st, _) = blk_call(d.ch, 4, blk::Op::Flush)?;
+        ensure_eq!(st, blk::Status::ReadOnly, "a flush of a read-only disk");
+        let (st, body) = blk_call(
+            d.ch,
+            5,
+            blk::Op::Read {
+                sector: BLK_BAD_SECTOR,
+                count: 1,
+            },
+        )?;
+        ensure_eq!(
+            (st, body.len()),
+            (blk::Status::IoError, 0),
+            "a read the device fails"
+        );
+        let (st, s1) = blk_call(
+            d.ch,
+            6,
+            blk::Op::Read {
+                sector: 1,
+                count: 1,
+            },
+        )?;
+        ensure_eq!(
+            st,
+            blk::Status::Ok,
+            "the driver serves on after an I/O error"
+        );
+        ensure!(
+            s1.len() == 512 && (0..512).all(|i| s1[i] == ro_pattern(1, i)),
+            "sector 1 holds the harness's pattern"
+        );
+        Ok(())
+    })();
+    rig.release(d)?;
+    r?;
+    // ---- the throttled disk: back-to-back requests, so that one waits longer than the driver's two seconds
+    let d = rig.spawn_at(PCI_SLOW_SLOT)?;
+    let r = (|| {
+        let (st, _) = blk_call(d.ch, 1, blk::Op::Info)?;
+        ensure_eq!(st, blk::Status::Ok, "info");
+        let mut timed_out = None;
+        for (k, sector) in [0u64, 16, 32].into_iter().enumerate() {
+            let t0 = sys::clock_get();
+            let (st, _) = blk_call(d.ch, 10 + k as u32, blk::Op::Read { sector, count: 16 })?;
+            let took = sys::clock_get() - t0;
+            match st {
+                blk::Status::Ok => continue,
+                blk::Status::Timeout => {
+                    timed_out = Some(took);
+                    break;
+                }
+                other => ensure!(false, "read {k} of the throttled disk: {other:?}"),
+            }
+        }
+        let Some(took) = timed_out else {
+            ensure!(false, "no read of the throttled disk timed out");
+            return Ok(());
+        };
+        ensure!(
+            took >= 1900,
+            "the driver gave the device its two seconds (it answered Timeout after {took} ms)"
+        );
+        wait_ended(d.p, 3000)?;
+        ensure_eq!(
+            sys::process_info(d.p).a1 as i64,
+            10,
+            "a driver whose device does not answer exits 10"
+        );
+        Ok(())
+    })();
+    rig.release(d)?;
+    r?;
+    // ---- a driver killed while the device holds its request, and the next one
+    let d = rig.spawn_at(PCI_SLOW_SLOT)?;
+    let r = (|| {
+        let (st, _) = blk_call(d.ch, 1, blk::Op::Info)?;
+        ensure_eq!(st, blk::Status::Ok, "a driver after the one that timed out");
+        // a read queued right after another waits seconds; if the throttle's bucket had drained meanwhile (a host pause between the
+        // sections) the first goes through at once, and fills the bucket for the next
+        for k in 0..3u32 {
+            let req = blk::Request {
+                txid: 2 + k,
+                op: blk::Op::Read {
+                    sector: 48 + 16 * u64::from(k),
+                    count: 16,
+                },
+            }
+            .encode();
+            ensure_eq!(
+                sysst(sys::channel_write(
+                    d.ch,
+                    req.as_ptr(),
+                    req.len(),
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "queue a read"
+            );
+            nap_ticks(300);
+            if sys::object_signals(d.ch).a1 as u32 & sig::READABLE == 0 {
+                return Ok(()); // the device holds it: the kill comes mid-request
+            }
+            let mut buf = vec![0u8; 16 * 1024];
+            let r = sys::channel_read(d.ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            ensure_eq!(sysst(r), Some(S::Ok), "read the reply");
+            let (t, status, _) = blk::decode_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+            ensure_eq!(
+                (t, status),
+                (2 + k, blk::Status::Ok),
+                "a read the throttle let through"
+            );
+        }
+        ensure!(
+            false,
+            "the device never held a read (the throttle makes the second of two back-to-back reads wait seconds)"
+        );
+        Ok(())
+    })();
+    // (the driver's job, kept past the release: what was charged to it, its channels, VMOs and pages, comes back to nothing)
+    let dj = ok(
+        sys::handle_duplicate(d.job, Rights::SAME.0),
+        "dup the driver's job",
+    )
+    .map(|r| r.a1 as u64);
+    let released = rig.release(d);
+    let dj = dj?;
+    let settled = released.and_then(|_| {
+        job_use_settles(dj, 4, 0, 3000)?;
+        job_use_settles(dj, 2, 0, 3000)
+    });
+    sys::handle_close(dj);
+    settled?;
+    r?;
+    domains_at_baseline(doms)?;
+    vectors_at_baseline(live, ids)?;
+    let d = rig.spawn_at(PCI_SLOW_SLOT)?;
+    let r = blk_call(d.ch, 1, blk::Op::Info).and_then(|(st, _)| {
+        ensure_eq!(
+            st,
+            blk::Status::Ok,
+            "the next driver is not refused: its BAR, domain and vectors"
+        );
+        Ok(())
+    });
+    rig.release(d)?;
+    r?;
+    domains_at_baseline(doms)?;
+    vectors_at_baseline(live, ids)?;
+    sys::debug_write(
+        b"s6: blkd reported ReadOnly, IoError and Timeout, and a driver killed mid-request was replaced\n",
+    );
+    Ok(())
+}
 
 /// On a claimed block function: a one-sector write whose header and data are in the data page and whose status byte is in the queue
 /// page (at 2048, past the queue of 8). Before the device is told, the data page is unmapped here and its every handle closed: only
@@ -12609,6 +13038,13 @@ fn dut_message(m: &Matrix, d: Dut, address: u64, data: u32) -> Outcome {
         Dut::Rng => msi_send(m.f, &m.rng_domain(), address, data),
         Dut::Blk => {
             let r = (|| {
+                // (the rings emptied first: the page still holds the last request, sector 0 into a buffer, with the available index at
+                // 1, and QEMU kicks every queue when the driver sets DRIVER_OK, so the bring-up would replay that read. Its data, copied
+                // out of QEMU's bounce buffer when the read completes, then landed after the message and over it: a chaos seed at two
+                // harts found the disk's buffer holding sector 0 where the message word should be.)
+                for off in (0..0x300).step_by(8) {
+                    wr64(MBLK_RINGS_VA + off, 0);
+                }
                 mblk_up(m.g, m.blk_rings_io)?;
                 m.g.msix_on(pcicore::MsixEntry {
                     address,
@@ -13934,6 +14370,27 @@ static ONCE: Once = Once::new();
 static ONCE_RUNS: AtomicU32 = AtomicU32::new(0);
 static SEM: Semaphore = Semaphore::new(0);
 static SEM_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// T287 (T222): each semaphore worker's record, so the test can tell a late taker from a lost wake: when it began to wait (tick + 1; 0:
+/// not yet), when it took a permit (tick + 1; 0: not yet), and how (`sem_how`: 0 not yet, 1 at once, 2 after a wake, 3 after a changed
+/// word, 4 only after its futex wait timed out, 5 it gave up with none).
+static SEM_BEGAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SEM_TOOK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SEM_HOW: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// A worker's own deadline (ticks from when it begins to wait): twice the test's poll, so a permit that is posted and not taken shows
+/// as a worker still asleep beside a count above zero when the poll ends (a lost wake), not as a timed-out worker that then took it.
+const SEM_WORKER_TICKS: u64 = 20_000;
+const SEM_POLL_TICKS: u64 = 10_000;
+
+fn sem_how(t: Option<rt::sync::Took>) -> u32 {
+    use rt::sync::Took;
+    match t {
+        Some(Took::AtOnce) => 1,
+        Some(Took::AfterWake) => 2,
+        Some(Took::AfterDiffered) => 3,
+        Some(Took::AfterTimeout) => 4,
+        None => 5,
+    }
+}
 
 extern "C" fn once_worker(_: usize) -> ! {
     ONCE.call_once(|| {
@@ -13945,11 +14402,94 @@ extern "C" fn once_worker(_: usize) -> ! {
     sys::thread_exit(i32::from(!ok_run))
 }
 
-extern "C" fn sem_worker(_: usize) -> ! {
-    if SEM.wait_until(sys::clock_get() + 5000) {
+extern "C" fn sem_worker(i: usize) -> ! {
+    let began = sys::clock_get();
+    if let Some(slot) = SEM_BEGAN.get(i) {
+        slot.store(began + 1, Ordering::SeqCst);
+    }
+    let took = SEM.wait_until_how(began + SEM_WORKER_TICKS);
+    if let (Some(at), Some(how)) = (SEM_TOOK.get(i), SEM_HOW.get(i)) {
+        if took.is_some() {
+            at.store(sys::clock_get() + 1, Ordering::SeqCst);
+        }
+        how.store(sem_how(took), Ordering::SeqCst);
+    }
+    if took.is_some() {
         SEM_TAKEN.fetch_add(1, Ordering::SeqCst);
     }
     sys::thread_exit(0)
+}
+
+/// The semaphore workers' records, for a failure message: per worker (began, took, how), ticks relative to `posted`.
+fn sem_records(posted: u64) -> alloc::string::String {
+    let rel = |v: u64| -> alloc::string::String {
+        if v == 0 {
+            alloc::string::String::from("not yet")
+        } else {
+            alloc::format!("{}", (v - 1) as i64 - posted as i64)
+        }
+    };
+    let mut out = alloc::string::String::new();
+    for i in 0..3 {
+        let _ = core::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                " worker {i}: began {}, took {}, how {};",
+                rel(SEM_BEGAN[i].load(Ordering::SeqCst)),
+                rel(SEM_TOOK[i].load(Ordering::SeqCst)),
+                SEM_HOW[i].load(Ordering::SeqCst)
+            ),
+        );
+    }
+    out
+}
+
+/// Wait (at most `SEM_POLL_TICKS`) until `want` permits have been taken since the posts at `posted`. A poll that ends short names the
+/// cause: permits left with a worker still asleep in its wait is a lost wake; a worker that never began to wait is a late thread (T167).
+fn sem_taken_reaches(want: u32, posted: u64) -> Outcome {
+    let until = posted + SEM_POLL_TICKS;
+    while SEM_TAKEN.load(Ordering::SeqCst) < want {
+        if sys::clock_get() >= until {
+            let asleep = (0..3)
+                .filter(|&i| {
+                    SEM_BEGAN[i].load(Ordering::SeqCst) != 0
+                        && SEM_HOW[i].load(Ordering::SeqCst) == 0
+                })
+                .count();
+            let never = (0..3)
+                .filter(|&i| SEM_BEGAN[i].load(Ordering::SeqCst) == 0)
+                .count();
+            let cause = if SEM.available() > 0 && asleep > 0 {
+                "a lost wake: a permit is there and a worker still sleeps"
+            } else if never > 0 {
+                "a late thread: a worker never began to wait"
+            } else {
+                "neither a lost wake nor a late thread"
+            };
+            ensure!(
+                false,
+                "{want} permits taken: got {} in {SEM_POLL_TICKS} ticks after the posts; {} left; {cause} (ticks since the posts;{} how: \
+                 1 at once, 2 after a wake, 3 after a changed word, 4 after a timeout, 5 none)",
+                SEM_TAKEN.load(Ordering::SeqCst),
+                SEM.available(),
+                sem_records(posted)
+            );
+        }
+        nap_ticks(2);
+    }
+    // a permit taken only after the taker's futex wait timed out, with the post long before its deadline, was a wake that did not come
+    // (every post here comes within `SEM_POLL_TICKS` plus a nap of the workers' start, half their deadline: the check holds that up)
+    ensure!(
+        (0..3).all(|i| {
+            let began = SEM_BEGAN[i].load(Ordering::SeqCst);
+            SEM_HOW[i].load(Ordering::SeqCst) != 4
+                || began == 0
+                || posted + 1_000 >= began - 1 + SEM_WORKER_TICKS
+        }),
+        "a lost wake: a worker took its permit only after its futex wait timed out ({} how 4 is after a timeout)",
+        sem_records(posted)
+    );
+    Ok(())
 }
 
 fn once_and_semaphore() -> Outcome {
@@ -13972,23 +14512,27 @@ fn once_and_semaphore() -> Outcome {
         ensure_eq!(sys::thread_info(t).a1 as i64, 0, "every caller saw it done");
         sys::handle_close(t);
     }
-    // a semaphore: three sleepers, two posts release exactly two
+    // a semaphore: three sleepers, two posts release exactly two (T287, T222: the test waits for the takers instead of a fixed nap, and
+    // each worker says how it took its permit, so a late sleeper and a lost wake are told apart)
     SEM_TAKEN.store(0, Ordering::SeqCst);
-    for _ in 0..3 {
-        ts.push(new_thread(sem_worker, 0)?);
+    for i in 0..3 {
+        SEM_BEGAN[i].store(0, Ordering::SeqCst);
+        SEM_TOOK[i].store(0, Ordering::SeqCst);
+        SEM_HOW[i].store(0, Ordering::SeqCst);
     }
-    nap_ticks(30);
+    for i in 0..3 {
+        ts.push(new_thread(sem_worker, i)?);
+    }
+    nap_ticks(30); // (the sleepers usually reach the futex first; the protocol is correct for any order)
+    let posted = sys::clock_get();
     SEM.post();
     SEM.post();
-    nap_ticks(60);
+    sem_taken_reaches(2, posted)?;
+    nap_ticks(60); // (a third taker would show by now if two posts had released three)
     ensure_eq!(SEM_TAKEN.load(Ordering::SeqCst), 2, "two posts, two taken");
+    let posted = sys::clock_get();
     SEM.post();
-    nap_ticks(60);
-    ensure_eq!(
-        SEM_TAKEN.load(Ordering::SeqCst),
-        3,
-        "the third post releases the last"
-    );
+    sem_taken_reaches(3, posted)?;
     ensure!(!SEM.try_wait(), "nothing left over");
     for t in ts {
         sys::handle_close(t);
@@ -14385,6 +14929,8 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     // start the manager, in a job of its own: when it and its driver are gone nothing of theirs is left (no leaked process, thread,
     // page or object)
     let (mine, mgr, mj) = start_devmgr_in_job(res)?;
+    // (T286: a failure part way must not leave the manager and a driver holding a disk's claim for the tests after this one)
+    let mut guard = KillOnDrop(mj);
     // a request that is not OpenBlock is refused with its txid
     let bad = [5u8, 0, 0, 0, 9, 0, 0, 0];
     ensure_eq!(
@@ -14548,6 +15094,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     job_use_settles(mj, 0, 0, 3000)?;
     job_use_settles(mj, 1, 0, 3000)?;
     job_use_settles(mj, 2, 0, 3000)?;
+    guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
     Ok(())
@@ -14695,15 +15242,16 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         // order
         let list = pci_list(mine, 1)?;
         let rids: Vec<u16> = list.iter().map(|e| e.rid).collect();
-        ensure_eq!(
-            rids,
-            if disks {
-                vec![0, 0x20, 0x28, 0x30, 0x38]
-            } else {
-                vec![0, 0x20, 0x38]
-            },
-            "bus 0: {list:x?}"
-        );
+        let mut want_rids = if disks {
+            vec![0, 0x20, 0x28, 0x30, 0x38]
+        } else {
+            vec![0, 0x20, 0x38]
+        };
+        // (and the fault disks of the kernel-only boot, T286)
+        if blk_fault_disks_present()? {
+            want_rids.extend([(PCI_RO_SLOT << 3) as u16, (PCI_SLOW_SLOT << 3) as u16]);
+        }
+        ensure_eq!(rids, want_rids, "bus 0: {list:x?}");
         let want = dm::PCI_CLAIMABLE | dm::PCI_MSIX | dm::PCI_VIRTIO | dm::PCI_ACCESS_PLATFORM;
         for e in &list {
             match e.rid {
@@ -14776,8 +15324,8 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         let (s, _, _) = pci_claim(c2, 4, 0, Some(send))?;
         ensure_eq!(s, D::Refused, "the host bridge");
         let send = ok(sys::handle_duplicate(dj, Rights::SAME.0), "dup")?.a1 as u64;
-        let (s, _, _) = pci_claim(c2, 5, 0x48, Some(send))?;
-        ensure_eq!(s, D::NoDevice, "no function at 00:09.0");
+        let (s, _, _) = pci_claim(c2, 5, 0xf8, Some(send))?;
+        ensure_eq!(s, D::NoDevice, "no function at 00:1f.0");
         ensure!(
             !blk_bus_master(res)?,
             "bus mastering is off before the claim"
@@ -15111,6 +15659,10 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
         return Ok(()); // OS_DISK=0
     }
     let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    // (T286: a failure part way must not leave the manager, its driver and the servers holding device 1's claim: every later test
+    // of the disk would fail to claim it, `claim failed Domain`, as a throttled second disk showed)
+    let mut guard = KillOnDrop(mj);
+    let mut servers = KillProcsOnDrop(Vec::new());
     // device 1 is the small second disk (the first belongs to the block-driver tests)
     let blk = open_disk(mgr_ch, 1, 1)?;
     {
@@ -15121,6 +15673,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     }
     // the first run: make some files, sync, then more that is never synced, then die
     let (p1, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p1);
     ensure_eq!(root.mkdir(b"docs"), Ok(()), "mkdir");
     let mut docs = root
         .open(b"docs", pfl::DIRECTORY, RW_DIR)
@@ -15187,8 +15740,12 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
         "the query finds both, ordered by key"
     );
     ensure!(!more, "nothing more");
+    // after the sync: more changes, then the server dies before it commits them (if it dies within the server's commit interval of
+    // the first change: a slow disk or a host pause can make the test's own steps take longer, and then the timer has committed
+    // them, all together: T286). The interval is measured from before the sync: anything that starts the server's timer after the
+    // sync (a change, a connection's close drained late) does so no earlier than this.
+    let unsynced_from = sys::clock_get();
     ensure_eq!(root.sync(), Ok(()), "sync");
-    // after the sync: more changes, then the server dies before it commits them
     ensure_eq!(
         a.attr_set(1, b"tag", b"late"),
         Ok(()),
@@ -15207,20 +15764,84 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
         Some(S::Ok),
         "kill the server"
     );
+    // (the server's timer commits COMMIT_INTERVAL, 2000 ticks, after its first change since the sync; 100 ticks of room for the
+    // kill to land)
+    let killed_in_time = sys::clock_get() + 100 < unsynced_from + 2000;
     wait_ended(p1, 3000)?;
+    servers.done(p1);
     sys::handle_close(p1);
     for f in [late, big, a, docs, root] {
         f.close();
     }
-    // the second run: a fresh server on the same disk sees the synced state and none of the rest
+    // the second run: a fresh server on the same disk sees the synced state and none of the rest. If the kill came after the commit
+    // interval, the timer may have committed part of the rest: a prefix of the three changes (the attribute, the new file, its
+    // write) in their order, never a part out of order (the file without the attribute, or the write without the file)
     let blk = open_disk(mgr_ch, 10, 1)?;
     let (p2, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p2);
     let top = root.read_dir().map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        names(&top),
-        vec![b"docs".to_vec()],
-        "the unsynced file is gone"
+    let (hits, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
+    let late_tag = hits
+        .iter()
+        .any(|h| h.key == b"late" && h.path == b"docs/b.txt");
+    let alpha_tag = hits
+        .iter()
+        .any(|h| h.key == b"alpha" && h.path == b"docs/b.txt");
+    let dir_tag = hits.iter().any(|h| h.key == b"dirtag" && h.path == b"docs");
+    let late_file = if names(&top).contains(&b"late".to_vec()) {
+        let mut l = root
+            .open(b"late", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let data = l.read_all().map_err(|e| msg_e(e, line!()))?;
+        l.close();
+        Some(data)
+    } else {
+        None
+    };
+    // how many of the three changes the volume holds, if they are a prefix
+    let prefix = match (late_tag, late_file.as_deref()) {
+        (false, None) => Some(0),
+        (true, None) => Some(1),
+        (true, Some(b"")) => Some(2),
+        (true, Some(b"never committed")) => Some(3),
+        _ => None,
+    };
+    ensure!(
+        prefix.is_some(),
+        "after the kill the volume holds the late attribute {late_tag} and the late file {late_file:?}: not a prefix of the changes"
     );
+    // the synced attributes and their index: the directory's always, the file's until the late change replaced it
+    ensure!(
+        dir_tag && alpha_tag == (prefix == Some(0)) && hits.len() == 2,
+        "the index after the restart (prefix {prefix:?}): {:?}",
+        hits.iter()
+            .map(|h| (
+                alloc::string::String::from_utf8_lossy(&h.key).into_owned(),
+                alloc::string::String::from_utf8_lossy(&h.path).into_owned()
+            ))
+            .collect::<Vec<_>>()
+    );
+    ensure!(
+        names(&top)
+            .iter()
+            .all(|n| n.as_slice() == b"docs" || n.as_slice() == b"late"),
+        "the root holds only docs and late: {:?}",
+        names(&top)
+    );
+    if killed_in_time {
+        ensure_eq!(
+            (names(&top), prefix),
+            (vec![b"docs".to_vec()], Some(0)),
+            "the unsynced file is gone (the kill came within the commit interval)"
+        );
+    } else if prefix != Some(0) {
+        println!(
+            "fs: the kill came after the commit interval: the timer had committed {prefix:?} of the 3 late changes, in order"
+        );
+        if late_file.is_some() {
+            ensure_eq!(root.unlink(b"late"), Ok(()), "remove the late file");
+        }
+    }
     let mut docs = root
         .open(b"docs", pfl::DIRECTORY, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -15259,10 +15880,12 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
         0,
         "the server exits 0 once its last client is gone"
     );
+    servers.done(p2);
     sys::handle_close(p2);
     // the third run: the orderly exit committed it
     let blk = open_disk(mgr_ch, 20, 1)?;
     let (p3, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p3);
     let mut docs = root
         .open(b"docs", pfl::DIRECTORY, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -15274,6 +15897,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     docs.close();
     root.close();
     wait_ended(p3, 5000)?;
+    servers.done(p3);
     sys::handle_close(p3);
     sys::debug_write(b"fs: fsd kept its files across a restart\n");
     sys::handle_close(mgr_ch);
@@ -15282,6 +15906,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     job_use_settles(mj, 0, 0, 3000)?;
     job_use_settles(mj, 1, 0, 3000)?;
     job_use_settles(mj, 2, 0, 3000)?;
+    guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
     Ok(())
@@ -15423,6 +16048,17 @@ fn clock_service_reports_the_rtc() -> Outcome {
 
 /// The device manager, a registry and the volume manager in one job: (a connection to the registry, the job).
 fn start_volmgr_rig(res: u64, bi: u64) -> Result<(Fs, u64), Detail> {
+    let (reg, mj, _) = start_volmgr_rig_with(res, bi, false)?;
+    Ok((reg, mj))
+}
+
+/// (a connection to the registry, the job, and with a stand-in: the test's end of the volume manager's device-manager channel and a
+/// connection to the real device manager)
+type VolmgrRig = (Fs, u64, Option<(u64, u64)>);
+
+/// The same; with `stand_in`, the volume manager's device-manager channel is the test's, and the third value is (the test's end of
+/// it, a connection to the real device manager): the test answers `OpenBlock` for the volume manager (`DevmgrStandIn`).
+fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig, Detail> {
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root_j);
@@ -15486,6 +16122,12 @@ fn start_volmgr_rig(res: u64, bi: u64) -> Result<(Fs, u64), Detail> {
         mj,
     )
     .map_err(|_| msg_at(line!()))?;
+    let (vol_dm, kept) = if stand_in {
+        let (ours, theirs) = channel()?;
+        (theirs, Some((ours, dm_mine)))
+    } else {
+        (dm_mine, None)
+    };
     let bi_dup2 = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     let (off, len) = image_entry(bi, b"bin/volmgr")?;
     let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
@@ -15501,29 +16143,427 @@ fn start_volmgr_rig(res: u64, bi: u64) -> Result<(Fs, u64), Detail> {
     rt::spawn::spawn_in(
         &image,
         &s.encode().map_err(|_| msg_at(line!()))?,
-        &[dm_mine, publish.ch, bi_dup2],
+        &[vol_dm, publish.ch, bi_dup2],
         mj,
     )
     .map_err(|_| msg_at(line!()))?;
-    Ok((root, mj))
+    Ok((root, mj, kept))
 }
 
-/// Open the published volume `name` (retrying while the volume manager has not published it yet).
+/// How long the volume manager may take to publish a volume (T286, T209): its own budgets (`mounts::discovery`), added up for the
+/// disks the machine has (each costs at most its bound and the probe under way: a probe of eight reads, counted here as a second
+/// bound), and the volume server's mount. The test's wait was 15 s against the server's 5 s per Busy device plus 15 s for the mount:
+/// the budgets did not nest. It costs time only when the volume does not come.
+fn volume_publish_bound() -> Result<u64, Detail> {
+    use mounts::discovery::{DEVICE_BOUND_MS, READY_MS};
+    // (every disk may hold a volume, and the volume manager starts its servers one after another)
+    Ok(u64::from(pci_disk_count()?.max(1)) * (2 * DEVICE_BOUND_MS + READY_MS))
+}
+
+/// Open the published volume `name` (retrying while the volume manager has not published it yet, up to `volume_publish_bound`);
+/// a failure says what the registry lists.
 fn open_volume(root: &mut Fs, name: &[u8], rights: u32) -> Result<Fs, Detail> {
     let mut view = root
         .view(&[name], prt::ALL)
         .map_err(|e| msg_e(e, line!()))?;
-    let until = sys::clock_get() + 15_000;
+    let t0 = sys::clock_get();
+    let until = t0 + volume_publish_bound()?;
     loop {
         match view.open_retry(name, pfl::DIRECTORY, rights, until) {
             Ok(f) => return Ok(f),
-            Err(e) if sys::clock_get() < until => {
-                let _ = e;
-                nap_ticks(100);
+            Err(_) if sys::clock_get() < until => nap_ticks(100),
+            Err(e) => {
+                let listed: Vec<alloc::string::String> = root
+                    .read_dir()
+                    .map(|es| {
+                        es.iter()
+                            .map(|e| alloc::string::String::from_utf8_lossy(&e.name).into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "open {}: status {e} after {} ms; the registry lists {listed:?}",
+                        alloc::string::String::from_utf8_lossy(name),
+                        sys::clock_get() - t0
+                    ),
+                );
+                return Err(d);
             }
-            Err(e) => return Err(msg_e(e, line!())),
         }
     }
+}
+
+/// What the test's stand-in device manager does with an `OpenBlock` (`DevmgrStandIn`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StandIn {
+    /// Answer `Busy`, as the manager does while a device's previous driver winds down.
+    Busy,
+    /// Answer `Ok` with a channel whose other end is already closed: the driver that went away under its client.
+    Dead,
+    /// Pass it to the real device manager and its answer back.
+    Pass,
+}
+
+/// The test between the volume manager and the device manager: it sees every `OpenBlock` (counted per device) and answers each as
+/// `policy(device, how many opens of it so far)` says.
+struct DevmgrStandIn {
+    ours: u64,
+    real: u64,
+    opens: [u32; 8],
+    /// How many opens of each device were passed to the real manager.
+    passed: [u32; 8],
+}
+
+impl DevmgrStandIn {
+    /// Serve the volume manager until `until`, or until `done` says so (asked between requests and every 20 ms).
+    fn serve(
+        &mut self,
+        until: u64,
+        policy: &mut dyn FnMut(u16, u32) -> StandIn,
+        done: &mut dyn FnMut(&Self) -> bool,
+    ) -> Result<bool, Detail> {
+        use proto::devmgr as dm;
+        loop {
+            if done(self) {
+                return Ok(true);
+            }
+            if sys::clock_get() >= until {
+                return Ok(false);
+            }
+            let w = sys::object_wait(self.ours, sig::READABLE, sys::clock_get() + 20);
+            if st(w) != Some(S::Ok) {
+                continue;
+            }
+            let mut buf = [0u8; 64];
+            let r = sys::channel_read(
+                self.ours,
+                buf.as_mut_ptr(),
+                buf.len(),
+                core::ptr::null_mut(),
+                0,
+            );
+            ensure_eq!(st(r), Some(S::Ok), "read the volume manager's request");
+            let req = &buf[..r.a1];
+            let (txid, index) = dm::decode_request(req).map_err(|_| msg_at(line!()))?;
+            let n = self
+                .opens
+                .get_mut(usize::from(index))
+                .ok_or_else(|| msg_at(line!()))?;
+            *n += 1;
+            match policy(index, *n) {
+                StandIn::Busy => {
+                    let rep = dm::encode_reply(txid, dm::Status::Busy);
+                    sys::channel_write(self.ours, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+                }
+                StandIn::Dead => {
+                    let (gone, given) = channel()?;
+                    sys::handle_close(gone);
+                    let rep = dm::encode_reply(txid, dm::Status::Ok);
+                    sys::channel_write(self.ours, rep.as_ptr(), rep.len(), &given, 1);
+                }
+                StandIn::Pass => {
+                    self.passed[usize::from(index)] += 1;
+                    ensure_eq!(
+                        st(sys::channel_write(
+                            self.real,
+                            req.as_ptr(),
+                            req.len(),
+                            core::ptr::null(),
+                            0
+                        )),
+                        Some(S::Ok),
+                        "pass the request on"
+                    );
+                    ensure_eq!(
+                        st(sys::object_wait(
+                            self.real,
+                            sig::READABLE,
+                            sys::clock_get() + 10_000
+                        )),
+                        Some(S::Ok),
+                        "the device manager answers"
+                    );
+                    let mut rb = [0u8; 64];
+                    let mut hs = [0u64; 2];
+                    let r = sys::channel_read(
+                        self.real,
+                        rb.as_mut_ptr(),
+                        rb.len(),
+                        hs.as_mut_ptr(),
+                        hs.len(),
+                    );
+                    ensure_eq!(st(r), Some(S::Ok), "read its answer");
+                    let w = sys::channel_write(self.ours, rb.as_ptr(), r.a1, hs.as_ptr(), r.a2);
+                    if st(w) != Some(S::Ok) {
+                        // (a failed write moves nothing)
+                        for &h in &hs[..r.a2] {
+                            sys::handle_close(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DevmgrStandIn {
+    fn drop(&mut self) {
+        sys::handle_close(self.ours);
+        sys::handle_close(self.real);
+    }
+}
+
+/// T286 (T209, T122): the volume manager's discovery and publishing, with the test answering for the device manager.
+///
+/// - **A device that is Busy and then fails is tried again, and the wait for the volume covers the volume manager's budgets**
+///   (T209: the test waited 15 s against the server's own budgets, and a probe that failed just after a `Busy` made the volume
+///   manager ignore the device for good). Each disk's opens are answered `Busy` for 4 s, then with a driver that is already gone
+///   (the probe cannot read) for 4 s more, then by the real manager. The volume is published, after more than the old 15 s, within
+///   `volume_publish_bound` (the wait `open_volume` uses), and serves its files; each disk was probed by a real driver once (a
+///   readable non-volume is not probed again). The code before T286 called the unreadable disks "not a doofs volume" and never
+///   published.
+/// - **A volume whose server does not mount it is never published** (T122: a name published before the server mounted handed
+///   clients a connection to a server that then exited, status -7). The disk's newest superblock names another geometry: the probe
+///   (which skips it) finds the older one, `fsd`'s mount takes the newest and fails, and the server exits before it is ready. Once
+///   the volume manager has looked at every device and its server has been seen to start, the name is absent (`NOT_FOUND`): with
+///   the names published at the server's start, as before T122's fix, it is there (stale).
+fn volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    if !pci_disks_present()? {
+        sys::handle_close(res);
+        return Ok(());
+    }
+    let bi = boot_image_vmo()?;
+    let r = (|| {
+        let blocks = format_second_disk(res, "standin")?;
+        let r = (|| {
+            volmgr_waits_out_busy_and_failing_devices(res, bi)?;
+            poison_second_disk(res, blocks)?;
+            volmgr_does_not_publish_an_unmountable_volume(res, bi)
+        })();
+        // (whatever happened: leave device 1 a volume that mounts, for the tests after this one)
+        let restored = format_second_disk(res, "standin").map(|_| ());
+        r.and(restored)
+    })();
+    sys::handle_close(res);
+    r?;
+    sys::debug_write(
+        b"fs: volmgr retried a device that was busy and published only mounted volumes\n",
+    );
+    Ok(())
+}
+
+/// Format device 1 (the second disk) as a fresh volume labelled `label`, with a device manager of its own: its size in blocks.
+fn format_second_disk(res: u64, label: &str) -> Result<u64, Detail> {
+    let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let mut guard = KillOnDrop(mj);
+    let blk = open_disk(mgr_ch, 1, 1)?;
+    let made = (|| {
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|_| msg_at(line!()))?;
+        Ok(fsfmt::Device::blocks(&dev))
+    })();
+    sys::handle_close(blk);
+    sys::handle_close(mgr_ch);
+    wait_ended(mgr, 3000)?;
+    sys::handle_close(mgr);
+    job_use_settles(mj, 0, 0, 3000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    made
+}
+
+/// Write a newest superblock of another geometry on device 1: it probes as a volume (the probe skips the slot) and does not mount.
+fn poison_second_disk(res: u64, blocks: u64) -> Outcome {
+    let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let mut guard = KillOnDrop(mj);
+    let blk = open_disk(mgr_ch, 1, 1)?;
+    let done = (|| {
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        let mut sb = fsfmt::probe(&mut dev).ok_or_else(|| msg_at(line!()))?;
+        sb.generation += 100;
+        sb.blocks += 1;
+        fsfmt::Device::write(
+            &mut dev,
+            fsfmt::superblock::slot_addr(1, blocks),
+            &sb.encode(),
+        )
+        .map_err(|_| msg_at(line!()))?;
+        fsfmt::Device::flush(&mut dev).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            fsfmt::probe(&mut dev).is_some() && fsfmt::mount(&mut dev).is_err(),
+            "the disk probes as a volume and does not mount"
+        );
+        Ok(())
+    })();
+    sys::handle_close(blk);
+    sys::handle_close(mgr_ch);
+    wait_ended(mgr, 3000)?;
+    sys::handle_close(mgr);
+    job_use_settles(mj, 0, 0, 3000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    done
+}
+
+/// End a volume manager rig: its connections, then the job (everything in it), then wait until nothing of it is left.
+fn end_volmgr_rig(reg: Fs, si: DevmgrStandIn, mj: u64, guard: &mut KillOnDrop) -> Outcome {
+    reg.close();
+    drop(si);
+    ok(sys::job_kill(mj, -1), "kill the rig")?;
+    job_use_settles(mj, 0, 0, 5000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    Ok(())
+}
+
+/// The first half of `volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes`.
+fn volmgr_waits_out_busy_and_failing_devices(res: u64, bi: u64) -> Outcome {
+    /// How long each disk is answered `Busy`, and then with a dead driver (ms): inside `mounts::discovery`'s windows (5 s each),
+    /// and together, for two disks, past the old 15 s wait.
+    const BUSY_FOR: u64 = 4000;
+    const DEAD_FOR: u64 = 4000;
+    let (mut reg, mj, kept) = start_volmgr_rig_with(res, bi, true)?;
+    let mut guard = KillOnDrop(mj);
+    let (ours, real) = kept.ok_or_else(|| msg_at(line!()))?;
+    let mut si = DevmgrStandIn {
+        ours,
+        real,
+        opens: [0; 8],
+        passed: [0; 8],
+    };
+    let mut view = reg
+        .view(&[&b"vol-store"[..]], prt::ALL)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut vol = None;
+    let (mut first_open, mut first_dead) = ([None::<u64>; 2], [None::<u64>; 2]);
+    let t0 = sys::clock_get();
+    let bound = volume_publish_bound()?;
+    let served = si.serve(
+        t0 + bound,
+        &mut |dev, _| {
+            let Some(i) = [0u16, 1].iter().position(|&d| d == dev) else {
+                return StandIn::Pass;
+            };
+            let now = sys::clock_get();
+            if now < *first_open[i].get_or_insert(now) + BUSY_FOR {
+                StandIn::Busy
+            } else if now < *first_dead[i].get_or_insert(now) + DEAD_FOR {
+                StandIn::Dead
+            } else {
+                StandIn::Pass
+            }
+        },
+        &mut |_| {
+            vol = view.open(b"vol-store", pfl::DIRECTORY, RO_DIR).ok();
+            vol.is_some()
+        },
+    )?;
+    let took = sys::clock_get() - t0;
+    let r = (|| {
+        ensure!(
+            served,
+            "the volume was not published in {took} ms (the bound {bound} ms; opens per device {:?}, passed {:?}): a device that \
+             failed after Busy was not tried again, or the bound does not cover the volume manager's budgets",
+            si.opens,
+            si.passed
+        );
+        let mut vol = vol.take().ok_or_else(|| msg_at(line!()))?;
+        let listed = vol.read_dir().map(|es| es.len());
+        vol.close();
+        ensure_eq!(listed, Ok(0), "the volume serves (an empty root)");
+        ensure!(
+            took > 15_000,
+            "the volume came after {took} ms: the test's timing does not reach past the old 15 s wait"
+        );
+        ensure_eq!(
+            (si.passed[0], si.passed[1]),
+            (1, 1),
+            "each disk probed through a real driver once (opens {:?})",
+            si.opens
+        );
+        ensure!(
+            si.opens[0] > si.passed[0] && si.opens[1] > si.passed[1],
+            "both disks were Busy and failed first: opens {:?}",
+            si.opens
+        );
+        Ok(())
+    })();
+    view.close();
+    let ended = end_volmgr_rig(reg, si, mj, &mut guard);
+    r.and(ended)
+}
+
+/// The second half of `volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes` (device 1 does not mount).
+fn volmgr_does_not_publish_an_unmountable_volume(res: u64, bi: u64) -> Outcome {
+    let (mut reg, mj, kept) = start_volmgr_rig_with(res, bi, true)?;
+    let mut guard = KillOnDrop(mj);
+    let (ours, real) = kept.ok_or_else(|| msg_at(line!()))?;
+    let mut si = DevmgrStandIn {
+        ours,
+        real,
+        opens: [0; 8],
+        passed: [0; 8],
+    };
+    let r = (|| {
+        // every device looked at (the manager answered the open past the last disk); the rig's processes counted before that
+        // answer, so that the volume server's start shows as one more
+        let past = usize::from(pci_disk_count()?);
+        let mut before = 0;
+        let t0 = sys::clock_get();
+        let seen = si.serve(
+            t0 + volume_publish_bound()?,
+            &mut |_, _| StandIn::Pass,
+            &mut |s| {
+                if s.opens.get(past).is_some_and(|&n| n > 0) {
+                    return true;
+                }
+                before = job_use(mj, 0).map(|(u, _)| u).unwrap_or(0);
+                false
+            },
+        )?;
+        ensure!(
+            seen,
+            "the volume manager did not look at every device: {:?}",
+            si.opens
+        );
+        // the volume server's start (a process more in the rig), its failed mount and exit: milliseconds
+        let until = sys::clock_get() + 5000;
+        let mut started = false;
+        while sys::clock_get() < until {
+            let (now, _) = job_use(mj, 0)?;
+            if now > before {
+                started = true;
+            } else if started {
+                break; // it came and went
+            }
+            rt::io::nap(1);
+        }
+        if !started {
+            // (a start too short to see between two looks: the 5 s above have passed in any case)
+            println!("fs: the unmountable volume's server came and went between two looks");
+        }
+        // (room for a publish made at the server's start, as before T122's fix, to land)
+        nap_ticks(500);
+        let mut view = reg
+            .view(&[&b"vol-store"[..]], prt::ALL)
+            .map_err(|e| msg_e(e, line!()))?;
+        let got = view
+            .open(b"vol-store", pfl::DIRECTORY, RO_DIR)
+            .map(|f| f.close());
+        view.close();
+        ensure_eq!(
+            got,
+            Err(pst::NOT_FOUND),
+            "a volume whose server did not mount it is not published"
+        );
+        Ok(())
+    })();
+    let ended = end_volmgr_rig(reg, si, mj, &mut guard);
+    r.and(ended)
 }
 
 /// Kills a job when it goes out of scope, so a test that fails part way does not leave services running on the disk for the
@@ -15538,6 +16578,25 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Kills the processes it holds when it goes out of scope (servers a test started in its own job, which `KillOnDrop` of a rig's job
+/// does not reach); `done` takes one off before the test closes its handle.
+struct KillProcsOnDrop(Vec<u64>);
+
+impl KillProcsOnDrop {
+    fn done(&mut self, p: u64) {
+        self.0.retain(|&q| q != p);
+    }
+}
+
+impl Drop for KillProcsOnDrop {
+    fn drop(&mut self) {
+        for &p in &self.0 {
+            let _ = sys::process_kill(p, -1);
+            sys::handle_close(p);
+        }
+    }
+}
+
 fn volmgr_serves_volumes_by_the_table() -> Outcome {
     let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
     let have_disk = pci_disks_present()?;
@@ -15547,6 +16606,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
     // setup: format the second disk (device 1) the way a host tool would
     {
         let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+        let mut guard = KillOnDrop(mj);
         let blk = open_disk(mgr_ch, 1, 1)?;
         let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
         fsfmt::mkfs(&mut dev, FSD_UUID, "volmgrtest").map_err(|_| msg_at(line!()))?;
@@ -15555,6 +16615,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         wait_ended(mgr, 3000)?;
         sys::handle_close(mgr);
         job_use_settles(mj, 0, 0, 3000)?;
+        guard.0 = 0;
         sys::handle_close(mj);
     }
     let bi = boot_image_vmo()?;
@@ -17502,22 +18563,59 @@ const PCI_BLK_DID: u64 = PCI_BLK_SLOT << 3;
 /// Whether the harness put the disks on bus 0 (the no-disk boot, `OS_DISK=0`, leaves them off): the scratch disk's function at
 /// `PCI_BLK_SLOT` answers its configuration reads with the virtio vendor.
 fn pci_disks_present() -> Result<bool, Detail> {
+    Ok(pci_slot_vendor(PCI_BLK_SLOT)? == 0x1af4)
+}
+
+/// The vendor id the function at `slot` of bus 0 answers with (0xffff: no function there).
+fn pci_slot_vendor(slot: u64) -> Result<u16, Detail> {
     let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
-    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
-    let cfg = ok(
-        sys::vmo_create_physical(res, PCI_ECAM + (PCI_BLK_SLOT << 15), 4096),
-        "the block function's configuration page",
-    )?
-    .a1 as u64;
+    let cfg = sys::vmo_create_physical(res, PCI_ECAM + (slot << 15), 4096);
     sys::handle_close(res);
+    let cfg = ok(cfg, "the function's configuration page")?.a1 as u64;
+    let me = match ok(sys::process_self(), "process_self") {
+        Ok(r) => r.a1 as u64,
+        Err(e) => {
+            sys::handle_close(cfg);
+            return Err(e);
+        }
+    };
     let m = sys::process_map(me, cfg, PCI_CFG_VA, 0, 4096, PF_R);
     sys::handle_close(cfg);
-    ensure_eq!(st(m), Some(S::Ok), "map it");
+    if st(m) != Some(S::Ok) {
+        sys::handle_close(me);
+        ensure!(false, "map the configuration page: {:?}", st(m));
+    }
     let vendor = cfg_rd16(0);
     sys::process_unmap(me, PCI_CFG_VA);
     sys::handle_close(me);
-    Ok(vendor == 0x1af4)
+    Ok(vendor)
 }
+
+/// The harness's fault disks (T286, T44), on bus 0 only in the kernel-only boot (`OS_SHARD=k`) with the disks: at `PCI_RO_SLOT`
+/// a read-only disk of 1 MiB whose reads of `BLK_BAD_SECTOR` fail (QEMU's `blkdebug`), at `PCI_SLOW_SLOT` a disk throttled to
+/// 2 KiB/s (QEMU's block throttling: a request right after another waits seconds). `OpenBlock`'s devices 2 and 3.
+const PCI_RO_SLOT: u64 = 8;
+const PCI_SLOW_SLOT: u64 = 9;
+const BLK_BAD_SECTOR: u64 = 64;
+
+fn blk_fault_disks_present() -> Result<bool, Detail> {
+    Ok(pci_slot_vendor(PCI_RO_SLOT)? == 0x1af4 && pci_slot_vendor(PCI_SLOW_SLOT)? == 0x1af4)
+}
+
+/// How many disks `OpenBlock` counts: the scratch disk and the second disk, and the fault disks where the harness put them.
+fn pci_disk_count() -> Result<u16, Detail> {
+    Ok(match (pci_disks_present()?, blk_fault_disks_present()?) {
+        (false, _) => 0,
+        (true, false) => 2,
+        (true, true) => 4,
+    })
+}
+
+/// The read-only disk's contents (the harness writes them): byte `i` of sector `s`.
+fn ro_pattern(s: u64, i: usize) -> u8 {
+    (s as usize * 13 + i * 3 + 1) as u8
+}
+
 /// Where the request's parts are in the data page (mapped at BUF_VA): the header, the sector, the status byte.
 const BLK_HDR: u64 = 0;
 const BLK_DATA: u64 = 0x200;
@@ -20023,27 +21121,171 @@ extern "C" fn rt_hog(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// T284: windows of the probe taken again because a pause of the host covered them, the worst such pause (as `debug_stat` 216 packs
+/// it), and the pause that covered the third window in a row when the probe gave up (0: it did not).
+static RT_RETAKEN: AtomicU64 = AtomicU64::new(0);
+static RT_WORST_PAUSE: AtomicU64 = AtomicU64::new(0);
+static RT_GAVE_UP: AtomicU64 = AtomicU64::new(0);
+/// The probe's bound in microseconds: a window that a pause later than this covered says nothing about the scheduler.
+const RT_BOUND_US: u64 = 4_000;
+/// The negative control's own bound (an equal-priority probe must be later than this): its windows are covered only by a pause later
+/// than it, as the kernel twin's (`the_latency_test_can_fail`).
+const RT_CONTROL_BOUND_US: u64 = 6_000;
+
+/// The pause detector (T284, `debug_stat` 216): whether a pause of the host covered the window since `since_ns` (the `clock_ns` clock) for
+/// a test whose bound is `bound_us` (two harts took a timer interrupt more than that late inside it), as (hart, microseconds late) of the
+/// worst, or None.
+fn host_pause_since(since_ns: u64, bound_us: u64) -> Option<(u64, u64)> {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [
+            rt::debug::handle() as usize,
+            216,
+            since_ns as usize,
+            bound_us as usize,
+            0,
+            0,
+        ],
+    );
+    let v = if r.status == 0 { r.a1 as u64 } else { 0 };
+    (v != 0).then_some((v >> 48, v & ((1 << 48) - 1)))
+}
+
+/// How long the harts were not taking their timer interrupts since `since_ns`, summed over the harts, counting samples at least 2 ms late,
+/// in microseconds (`debug_stat` 217).
+fn host_paused_us_since(since_ns: u64) -> u64 {
+    let r = rt::syscall(
+        nr_debug_stat(),
+        [
+            rt::debug::handle() as usize,
+            217,
+            since_ns as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        0
+    }
+}
+
+/// For the next `ms` milliseconds (0: stop) every hart keeps a timer deadline at most 1 ms ahead (`debug_stat` 218).
+fn host_pause_watch(ms: u64) -> bool {
+    rt::syscall(
+        nr_debug_stat(),
+        [rt::debug::handle() as usize, 218, ms as usize, 0, 0, 0],
+    )
+    .status
+        == 0
+}
+
+/// The heartbeat on for at most `ms`, and off again when this is dropped, however the test returns (an early `?` or a failed
+/// check must not leave every hart taking an interrupt a millisecond for the tests after it).
+struct PauseWatch;
+
+/// Whether a [`PauseWatch`] is alive (the kernel's heartbeat is one switch, not a count: an inner watch must not end an outer one).
+static WATCH_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+impl PauseWatch {
+    fn start(ms: u64) -> Option<PauseWatch> {
+        let w = host_pause_watch(ms).then_some(PauseWatch);
+        if w.is_some() {
+            WATCH_ON.store(true, Ordering::SeqCst);
+        }
+        w
+    }
+}
+
+impl Drop for PauseWatch {
+    fn drop(&mut self) {
+        WATCH_ON.store(false, Ordering::SeqCst);
+        let _ = host_pause_watch(0);
+    }
+}
+
+fn nr_debug_stat() -> usize {
+    rt::abi::syscall::DEBUG_STAT
+}
+
+/// `##PAUSE <test> hart <h> late <us> us`: a window of `test` that a pause of the host covered (the harness keeps the line in the log).
+fn pause_line(test: &str, hart: u64, late_us: u64) {
+    println!("##PAUSE {test} hart {hart} late {late_us} us");
+}
+
 extern "C" fn rt_probe(_: usize) -> ! {
     sys::thread_set_sched(0, RT_PROBE_PRIO.load(Ordering::SeqCst) as u8, 0);
     let gate = sys::event_create().a1 as u64;
     let (mut worst, mut second) = (0u64, 0u64);
-    for _ in 0..30 {
+    let (mut kept, mut in_a_row, mut retaken, mut worst_pause) = (0, 0, 0u64, 0u64);
+    let name = "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not";
+    // (T284: a wait that a pause of the host covered, a timer interrupt of any hart more than the bound late inside it, is taken
+    // again, at most three in a row: the third fails the test, since a host that does not run the hart is a failure too)
+    // (T287: the negative control, at the hogs' priority, asks only whether one window with the host running shows the probe held back
+    // by a slice: a covered window is no evidence either way and three in a row only that the host was busy, so the control keeps
+    // looking, for at most 200 windows, and stops at the first kept window past its bound, as the kernel twin does)
+    let control = RT_PROBE_PRIO.load(Ordering::SeqCst) != 40;
+    let mut windows = 0;
+    while kept < 30 {
+        windows += 1;
+        let start = sys::clock_ns();
         let target = sys::clock_get() + 3; // milliseconds: the wait's own unit
         sys::object_wait(gate, 1 << 24, target);
         // (the same clock before and after, in nanoseconds: the time counter has another origin, the firmware's start)
         let late = sys::clock_ns().saturating_sub(target * 1_000_000);
         let late = late / 1000; // microseconds
+        let bound = if control {
+            RT_CONTROL_BOUND_US
+        } else {
+            RT_BOUND_US
+        };
+        if let Some((h, us)) = host_pause_since(start, bound) {
+            pause_line(name, h, us);
+            in_a_row += 1;
+            if worst_pause & ((1 << 48) - 1) < us {
+                worst_pause = (h << 48) | us;
+            }
+            if in_a_row >= 3 && !(control && windows < 200) {
+                RT_GAVE_UP.store((h << 48) | us, Ordering::SeqCst);
+                break;
+            }
+            retaken += 1;
+            continue;
+        }
+        in_a_row = 0;
+        kept += 1;
         if late > worst {
             second = worst;
             worst = late;
         } else {
             second = second.max(late);
         }
+        if control && late > bound {
+            break;
+        }
     }
+    RT_RETAKEN.store(retaken, Ordering::SeqCst);
+    RT_WORST_PAUSE.store(worst_pause, Ordering::SeqCst);
     RT_SECOND_LATE_US.store(second, Ordering::SeqCst);
     RT_WORST_LATE_US.store(worst, Ordering::SeqCst);
     sys::handle_close(gate);
     sys::thread_exit(0)
+}
+
+/// What the probe's re-sampling did, for a failure message: "" when no window was taken again.
+fn rt_pauses_said() -> alloc::string::String {
+    let p = RT_WORST_PAUSE.load(Ordering::SeqCst);
+    if p == 0 {
+        return alloc::string::String::new();
+    }
+    alloc::format!(
+        "; {} windows taken again for a host pause, the worst {} us on hart {}",
+        RT_RETAKEN.load(Ordering::SeqCst),
+        p & ((1 << 48) - 1),
+        p >> 48
+    )
 }
 
 /// The probe's worst and second-worst lateness (microseconds) at `prio` with a hog on every hart.
@@ -20052,6 +21294,14 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
     RT_WORST_LATE_US.store(u64::MAX, Ordering::SeqCst);
+    RT_GAVE_UP.store(0, Ordering::SeqCst);
+    // (T284: every hart keeps a timer deadline near while the probe measures, so a pause of the host makes one late wherever it lands;
+    // asked before any hog exists, so a refusal leaves nothing running)
+    let watch = PauseWatch::start(20_000);
+    ensure!(
+        watch.is_some(),
+        "debug_stat 218 (the heartbeat) was refused"
+    );
     let mut hogs = Vec::new();
     for _ in 0..harts {
         hogs.push(new_thread(rt_hog, 0)?);
@@ -20059,6 +21309,7 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
     nap_ticks(5); // the hogs are running, one per hart
     let probe = new_thread(rt_probe, 0)?;
     let w = sys::object_wait(probe, sig::TERMINATED, sys::clock_get() + 20_000);
+    drop(watch);
     RT_STOP.store(1, Ordering::SeqCst);
     for h in hogs {
         sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
@@ -20066,6 +21317,13 @@ fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
     }
     sys::handle_close(probe);
     ensure_eq!(w.status, 0, "the probe finished");
+    let gave_up = RT_GAVE_UP.load(Ordering::SeqCst);
+    ensure!(
+        gave_up == 0,
+        "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {} us late on hart {}), so the probe could not measure the scheduler",
+        gave_up & ((1 << 48) - 1),
+        gave_up >> 48
+    );
     Ok((
         RT_WORST_LATE_US.load(Ordering::SeqCst),
         RT_SECOND_LATE_US.load(Ordering::SeqCst),
@@ -20078,14 +21336,16 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
     // (QEMU on a loaded host delivers a timer interrupt up to a few ms late, and a pause of the host delays one wake: the bound is on the second-worst of
     // the 30 samples, which a scheduler that delays every wake still fails, and the worst only has to stay within a hundredth of a second: T219)
     ensure!(
-        second <= 4_000 && rt <= 30_000,
-        "a real-time thread woke {rt} us late (second worst {second} us) with a hog on every hart (bound 4 ms, worst 30 ms)"
+        second <= RT_BOUND_US && rt <= 30_000,
+        "a real-time thread woke {rt} us late (second worst {second} us) with a hog on every hart (bound 4 ms, worst 30 ms){}",
+        rt_pauses_said()
     );
     // the negative control: at the hogs' priority the wake waits for a slice to end
     let (normal, _) = worst_lateness_us(10)?;
     ensure!(
-        normal > 6_000,
-        "an equal-priority probe was only {normal} us late: the hogs are not loading the harts"
+        normal > RT_CONTROL_BOUND_US,
+        "an equal-priority probe was only {normal} us late: the hogs are not loading the harts{}",
+        rt_pauses_said()
     );
     Ok(())
 }
@@ -20501,10 +21761,13 @@ fn pi_futex_owner_death_poisons() -> Outcome {
     Ok(())
 }
 
+// (Each side says it holds its lock with a bit of its own in PI_STATE, A bit 0 and B bit 1. Plain stores of 1 and 2 raced: when B ran
+// first, A's 1 overwrote B's 2 and A yielded for ever, B's ask found no cycle and timed out, and A was left waiting: a chaos seed at four
+// harts showed it.)
 extern "C" fn pi_deadlock_a(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
-    PI_STATE.store(1, Ordering::SeqCst);
-    while PI_STATE.load(Ordering::SeqCst) < 2 {
+    PI_STATE.fetch_or(1, Ordering::SeqCst);
+    while PI_STATE.load(Ordering::SeqCst) & 2 == 0 {
         sys::thread_yield();
     }
     // (B holds the second lock: wait for it, which B will end by refusing the cycle and then handing the lock over)
@@ -20519,9 +21782,20 @@ extern "C" fn pi_deadlock_a(_: usize) -> ! {
 
 extern "C" fn pi_deadlock_b(_: usize) -> ! {
     pi_lock(&PI_WORD2, u64::MAX);
-    PI_STATE.store(2, Ordering::SeqCst);
-    nap_ticks(100); // A is waiting for the second lock
-                    // A holds the first and waits for ours: waiting for it would close the cycle
+    // (A holds the first lock before B says it holds the second, so A asks for the second only once B has it)
+    let t0 = sys::clock_get();
+    while PI_STATE.load(Ordering::SeqCst) & 1 == 0 && sys::clock_get() < t0 + 4_000 {
+        nap_ticks(1);
+    }
+    PI_STATE.fetch_or(2, Ordering::SeqCst);
+    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 31), which it does as it queues A (not a fixed nap: a
+    // slow start of A under load would make B's ask a plain wait instead of the cycle)
+    let t0 = sys::clock_get();
+    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 4_000 {
+        nap_ticks(1);
+    }
+    // A holds the first and waits for ours: waiting for it would close the cycle (the waits above give up after 4 s each and this one
+    // after 8, inside the test's 20 s, so a failure leaves neither thread behind to meet the next PI test)
     let r = pi_lock(&PI_WORD, sys::clock_get() + 8_000);
     PI_RESULT_B.store(r as u64, Ordering::SeqCst);
     pi_unlock(&PI_WORD2); // hands the lock to A
@@ -20657,17 +21931,34 @@ fn a_runaway_rt_thread_does_not_hang_the_system() -> Outcome {
     for &h in &hogs {
         ok(sys::thread_set_sched(h, 40, 0), "a hog turns real-time")?;
     }
+    // (the worst of (billed, what host pauses explain) over the readings: the job's real-time time in the current 100 ms window,
+    // less what the harts were billed while the host did not run them)
     let mut worst_rt = 0u64;
-    let mut trace: Vec<(u64, u64)> = Vec::new(); // (ms into the 100 ms window, RT ms billed so far)
+    let mut worst_paused = 0u64;
+    let mut trace: Vec<(u64, u64, u64)> = Vec::new(); // (ms into the 100 ms window, RT ms billed so far, ms of host pause in it)
     let mut naps_done = 0;
     let until = sys::clock_get() + 20_000;
+    let watch = PauseWatch::start(20_000); // (T284: every hart keeps a deadline near, so a pause of the host is seen on each)
     while naps_done < 30 && sys::clock_get() < until {
         nap_ticks(10); // the hogs hold every hart: this sleep needs a hart to wake on
         let used = job_use(root, 9)?.0;
-        worst_rt = worst_rt.max(used);
-        trace.push((sys::clock_get() % 100, used / 1_000_000));
+        // T284: the scheduler bills a thread by the clock, so a hart the host did not run for 20 ms bills its hog 20 ms it never
+        // ran (the host-stall injector shows it: 254 ms billed in one window with one stall of 20 to 30 ms on all four harts). What
+        // the pause detector saw in this budget window (since its start on the same clock) is allowed for, hart by hart; a
+        // scheduler that overruns the budget by itself still fails.
+        let now = sys::clock_ns();
+        let paused_ns = host_paused_us_since(now - now % 100_000_000) * 1000;
+        if used.saturating_sub(paused_ns) > worst_rt.saturating_sub(worst_paused) {
+            (worst_rt, worst_paused) = (used, paused_ns);
+        }
+        trace.push((
+            sys::clock_get() % 100,
+            used / 1_000_000,
+            paused_ns / 1_000_000,
+        ));
         naps_done += 1;
     }
+    drop(watch);
     RT_STOP.store(1, Ordering::SeqCst);
     ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
     for h in hogs {
@@ -20677,8 +21968,8 @@ fn a_runaway_rt_thread_does_not_hang_the_system() -> Outcome {
     ensure_eq!(naps_done, 30, "thirty naps finished while the hogs ran");
     // (without the budget the job's real-time time in a window would be about `harts` windows long; allow a tick or two of overshoot)
     ensure!(
-        worst_rt <= 100_000_000 + harts * 20_000_000,
-        "the job was billed {worst_rt} ns of real-time time in one 100 ms window (budget 100 ms, {harts} harts); (ms into window, RT ms): {trace:?}"
+        worst_rt.saturating_sub(worst_paused) <= 100_000_000 + harts * 20_000_000,
+        "the job was billed {worst_rt} ns of real-time time in one 100 ms window, {worst_paused} ns of it while the host did not run the harts (budget 100 ms, {harts} harts); (ms into window, RT ms, host pause ms): {trace:?}"
     );
     Ok(())
 }
@@ -21011,8 +22302,12 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
 
 fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     let root = root_job()?;
-    let (base, _) = job_use(root, 0)?;
-    let j = job(root, 4, u64::MAX, u64::MAX)?;
+    // (T265: the credit to the ancestors is checked on a parent job of this test's own, not on the root: the root also counts processes
+    // of earlier tests that are still being torn down, and one whose teardown finished during this test made the root's count one lower
+    // than it was at the start, "got 5, want 6", once under a planted pause)
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (base, _) = job_use(parent, 0)?;
+    let j = job(parent, 4, u64::MAX, u64::MAX)?;
     // the child is one process of the four and makes the other three, then is refused
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 32, j)?;
     wait_ended(p, 2000)?;
@@ -21024,9 +22319,9 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     // everything it made dies with it (never started: closing their last handles ends them)
     job_use_settles(j, 0, 0, 500)?;
     ensure_eq!(
-        job_use(root, 0)?.0,
+        job_use(parent, 0)?.0,
         base,
-        "the root job's count is back where it was"
+        "the parent job's count is back where it was"
     );
     // set_limits works on a live job: raise it and a parent can make processes again
     ok(
@@ -21052,6 +22347,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     ok(sys::process_create_in(j), "room again once usage fell")?;
     sys::handle_close(p);
     sys::handle_close(j);
+    sys::handle_close(parent);
     sys::handle_close(root);
     Ok(())
 }
@@ -21625,7 +22921,32 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
         return Err(d);
     }
     // ending the process credits the stack back (everything settles to zero)
-    ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill");
+    let k = sys::process_kill(p, 3);
+    if k.status != 0 {
+        // (T270: BAD_STATE once, before the child was stopped here: say whether it had ended by itself and how)
+        let info = sys::process_info(p);
+        let ti = sys::thread_info(t);
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!(
+                "kill: status {}, want 0; process_info status {} a1 (exit code) {} a2 {:#x}; process signals {:#x}; thread signals {:#x}, \
+                 thread_info status {} a1 {:#x} a2 {:#x}; pages {} threads {}",
+                k.status,
+                info.status,
+                info.a1 as i64,
+                info.a2,
+                sys::object_signals(p).a1,
+                sys::object_signals(t).a1,
+                ti.status,
+                ti.a1,
+                ti.a2,
+                job_use(j, 2)?.0,
+                job_use(j, 1)?.0
+            ),
+        );
+        return Err(d);
+    }
     wait_ended(p, 1000)?;
     sys::handle_close(t);
     sys::handle_close(p);
@@ -21708,8 +23029,115 @@ fn spawn_rec(entry: extern "C" fn(u64, u64) -> !) -> rt::SpawnArgs {
     }
 }
 
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .globl spawn_regs_probe
+    .balign 4
+spawn_regs_probe:               # stores x1 to x31 as they are at the first instruction into SPAWN_REGS (x2 as sp - 256), then thread_exit(3)
+    addi sp, sp, -256
+    sd   zero, 0(sp)
+    sd   x1, 8(sp)
+    sd   x2, 16(sp)
+    sd   x3, 24(sp)
+    sd   x4, 32(sp)
+    sd   x5, 40(sp)
+    sd   x6, 48(sp)
+    sd   x7, 56(sp)
+    sd   x8, 64(sp)
+    sd   x9, 72(sp)
+    sd   x10, 80(sp)
+    sd   x11, 88(sp)
+    sd   x12, 96(sp)
+    sd   x13, 104(sp)
+    sd   x14, 112(sp)
+    sd   x15, 120(sp)
+    sd   x16, 128(sp)
+    sd   x17, 136(sp)
+    sd   x18, 144(sp)
+    sd   x19, 152(sp)
+    sd   x20, 160(sp)
+    sd   x21, 168(sp)
+    sd   x22, 176(sp)
+    sd   x23, 184(sp)
+    sd   x24, 192(sp)
+    sd   x25, 200(sp)
+    sd   x26, 208(sp)
+    sd   x27, 216(sp)
+    sd   x28, 224(sp)
+    sd   x29, 232(sp)
+    sd   x30, 240(sp)
+    sd   x31, 248(sp)
+    la   t0, SPAWN_REGS
+    mv   t1, sp
+    addi t2, sp, 256
+1:  ld   t3, 0(t1)
+    sd   t3, 0(t0)
+    addi t1, t1, 8
+    addi t0, t0, 8
+    bltu t1, t2, 1b
+    addi sp, sp, 256
+    li   a0, 3
+    la   t4, EX1_EXIT
+    ld   t4, 0(t4)
+    jr   t4
+"#
+);
+
+extern "C" {
+    fn spawn_regs_probe();
+}
+
+/// What `spawn_regs_probe` saw: x0 to x31 at a spawned thread's first instruction (x2 as `sp - 256`).
+#[no_mangle]
+static SPAWN_REGS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
 fn thread_spawn_starts_with_the_documented_state() -> Outcome {
     let me = me()?;
+    // every general register at the first instruction (T83 (9)): `sp`, `tp`, `a0` (the argument), `a1` (the tid) and `a2` (the system
+    // library's base, AB7) are set, everything else is zero
+    EX1_EXIT.store(
+        rt::library::entry(rt::abi::syscall::THREAD_EXIT),
+        Ordering::Relaxed,
+    );
+    for r in &SPAWN_REGS {
+        r.store(u64::MAX, Ordering::SeqCst);
+    }
+    let rec = rt::SpawnArgs {
+        entry: spawn_regs_probe as *const () as usize as u64,
+        arg: 0xfeed,
+        tp: 0x1234_5678,
+        ..rt::SpawnArgs::default()
+    };
+    let r = ok(sys::thread_spawn(me, &rec), "spawn the register probe")?;
+    let (h, tid) = (r.a1 as u64, r.a2 as u64);
+    let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
+    ensure_eq!(w.status, 0, "the probe ended");
+    ensure_eq!(sys::thread_info(h).a1 as i64, 3, "the probe's exit code");
+    sys::handle_close(h);
+    let regs: Vec<u64> = SPAWN_REGS
+        .iter()
+        .map(|r| r.load(Ordering::SeqCst))
+        .collect();
+    let sp = regs[2].wrapping_add(256);
+    ensure!(
+        (rt::abi::user::STACK_ARENA_BASE..rt::abi::user::STACK_ARENA_END).contains(&sp)
+            && sp.is_multiple_of(16),
+        "sp at the first instruction is an aligned top of a stack in the arena ({sp:#x})"
+    );
+    let lib = rt::library::base() as u64;
+    ensure!(lib != 0, "the system library's base is known");
+    for (i, &got) in regs.iter().enumerate().skip(1) {
+        let want = match i {
+            2 => continue,
+            4 => 0x1234_5678,
+            10 => 0xfeed,
+            11 => tid,
+            12 => lib,
+            _ => 0,
+        };
+        ensure_eq!(got, want, "x{i} at the first instruction");
+    }
     for a in &SPAWN_SEEN {
         a.store(0, Ordering::SeqCst);
     }
@@ -21783,6 +23211,181 @@ fn thread_spawn_starts_with_the_documented_state() -> Outcome {
         "it ran on the caller's stack ({sp:#x})"
     );
     sys::handle_close(r.a1 as u64);
+    Ok(())
+}
+
+/// Wait until a child's threads have run their start-up and gone to sleep: the process's CPU time stops moving (the child's threads share one start
+/// argument, `rt::start_arg`, so a thread added with another argument must not start before the first has read its own: T243).
+fn child_settled(p: u64) -> Outcome {
+    let (mut last, mut steady) = (0u64, 0u32);
+    for _ in 0..400 {
+        nap(5)?;
+        let now = ok(sys::process_cpu_ns(p), "the child's CPU time")?.a1 as u64;
+        if now > 0 && now == last {
+            steady += 1;
+            if steady >= 2 {
+                return Ok(());
+            }
+        } else {
+            steady = 0;
+        }
+        last = now;
+    }
+    Err(detail("the child never settled"))
+}
+
+/// `thread_spawn` into another process with a stack the kernel provisions (T83 (9)): the stack is in the *target's* arena, the thread starts as documented, and it runs the target's code: a child that blocks for ever ends with the exit code its new thread
+/// chose (crash mode 8: 42).
+fn thread_spawn_into_another_process_provisions_the_stack_there() -> Outcome {
+    let (p, m) = launch(16)?;
+    child_settled(p)?;
+    let rec = rt::SpawnArgs {
+        entry: child_entry(p)?,
+        arg: 8,
+        flags: rt::abi::spawn::SUSPENDED,
+        ..rt::SpawnArgs::default()
+    };
+    let r = ok(sys::thread_spawn(p, &rec), "a thread in the child")?;
+    let (h, tid) = (r.a1 as u64, r.a2 as u64);
+    // (made SUSPENDED: its registers can be read before it runs)
+    let mut regs = [0u64; 32];
+    ok(
+        sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
+        "read its registers",
+    )?;
+    let sp = regs[1];
+    ensure!(
+        (rt::abi::user::STACK_ARENA_BASE..rt::abi::user::STACK_ARENA_END).contains(&sp)
+            && sp.is_multiple_of(16),
+        "it starts on an aligned stack in the arena ({sp:#x})"
+    );
+    let mut info = [0u64; 6];
+    ok(
+        sys::process_map_info(p, sp - 16, info.as_mut_ptr()),
+        "the child's mapping under sp",
+    )?;
+    ensure!(
+        info[0] < sp && info[0] + info[1] == sp && info[2] & 0b11 == 0b11,
+        "the stack is a read-write mapping in the child whose top is sp: {info:x?}"
+    );
+    ensure_eq!(regs[9], 8, "a0 is the argument");
+    ensure_eq!(regs[10], tid, "a1 is the tid");
+    ensure!(regs[11] != 0, "a2 is the child's system library");
+    ensure_eq!(regs[31], rec.entry, "pc is the entry");
+    ok(sys::thread_resume(h), "resume it")?;
+    wait_ended(p, 3000)?;
+    ensure_eq!(
+        sys::process_info(p).a1 as i64,
+        42,
+        "the new thread ran the child's code on its kernel stack and ended the child"
+    );
+    for x in [h, m, p] {
+        sys::handle_close(x);
+    }
+    Ok(())
+}
+
+extern "C" fn spawn_exit(_: u64, _: u64) -> ! {
+    sys::thread_exit(0)
+}
+
+/// The stack arena is the kernel's (OD157 (1), T83 (6) and (8)): a fixed `process_map` that touches it and a `process_unmap` of a stack in it are
+/// INVALID_ARGS and leave the stack where it was; and every stack keeps its own guard clear, whatever guard its neighbour asked for.
+fn the_stack_arena_is_the_kernels() -> Outcome {
+    let me = me()?;
+    const BIG: u64 = 64 * 1024;
+    // two stacks one after the other (the second is placed from just above the first): the first with a 64 KiB guard, the second with the
+    // default page; both SUSPENDED, so they stay mapped while their places are read
+    let mut made = Vec::new();
+    for guard in [BIG, 0] {
+        let rec = rt::SpawnArgs {
+            guard_bytes: guard,
+            flags: rt::abi::spawn::SUSPENDED,
+            ..spawn_rec(spawn_exit)
+        };
+        let r = ok(sys::thread_spawn(me, &rec), "a suspended thread")?;
+        let h = r.a1 as u64;
+        let mut regs = [0u64; 32];
+        ok(
+            sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
+            "its registers",
+        )?;
+        let mut info = [0u64; 6];
+        ok(
+            sys::process_map_info(me, regs[1] - 16, info.as_mut_ptr()),
+            "its stack",
+        )?;
+        made.push((h, info[0], info[0] + info[1]));
+    }
+    let (_, a_start, a_end) = made[0];
+    let (_, b_start, b_end) = made[1];
+    ensure!(
+        b_start >= a_end + BIG || b_end + BIG <= a_start,
+        "a stack [{b_start:#x}, {b_end:#x}) lies inside the 64 KiB guard of [{a_start:#x}, {a_end:#x})"
+    );
+    // nothing else is mapped in the big guard either
+    for (lo, hi) in [(a_start - BIG, a_start), (a_end, a_end + BIG)] {
+        let mut info = [0u64; 6];
+        ok(
+            sys::process_map_info(me, lo, info.as_mut_ptr()),
+            "the guard",
+        )?;
+        ensure!(
+            info[1] == 0 || info[0] >= hi || info[0] + info[1] <= lo,
+            "a mapping in the guard [{lo:#x}, {hi:#x}): {info:x?}"
+        );
+    }
+    // a program cannot map in the arena at a fixed address, nor take a stack away
+    let v = vmo(1)?;
+    let probe = rt::abi::user::STACK_ARENA_BASE + 0x1000;
+    for (what, at) in [
+        ("inside the arena", probe),
+        ("over a stack", a_start),
+        (
+            "across the arena's start",
+            rt::abi::user::STACK_ARENA_BASE - 4096,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::process_map(
+                me,
+                v,
+                at,
+                0,
+                4096 * (1 + u64::from(at < probe - 4096)),
+                PF_R
+            )),
+            Some(S::InvalidArgs),
+            "a fixed mapping {what}"
+        );
+    }
+    sys::handle_close(v);
+    ensure_eq!(
+        st(sys::process_unmap(me, a_start)),
+        Some(S::InvalidArgs),
+        "unmap a stack whole"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, b_start, 4096)),
+        Some(S::InvalidArgs),
+        "unmap a page of a stack"
+    );
+    let mut info = [0u64; 6];
+    ok(
+        sys::process_map_info(me, a_start, info.as_mut_ptr()),
+        "the stack after",
+    )?;
+    ensure_eq!(
+        (info[0], info[0] + info[1]),
+        (a_start, a_end),
+        "the stack is still there"
+    );
+    for (h, _, _) in made {
+        ok(sys::thread_resume(h), "resume")?;
+        let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
+        ensure_eq!(w.status, 0, "it ended");
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -21895,6 +23498,191 @@ fn thread_spawn_error_cases() -> Outcome {
 
 fn abi_nr_spawn() -> usize {
     rt::abi::syscall::THREAD_SPAWN
+}
+
+/// T160 (KT9, T177): the kernel runs out of frames for a kernel stack while a process starts threads, and every start is refused with
+/// NO_MEMORY, with nothing changed and no kernel panic. A job with no limits holds a child that is blocked in a wait; the suite first gives
+/// it suspended threads on a caller stack (none runs or touches memory) until no kernel stack slot is left free (`debug_stat` 220), so the
+/// next thread needs a slot made from fresh frames; then commits VMOs in that job until the kernel has no frame left; then `thread_spawn`
+/// and `process_start` are refused (the second process was made before the drain), and the kernel says a stack slot could not be made
+/// (`debug_stat` 221), so the refusal is the one this test is about. Everything is given back, and the job's use, the
+/// leak oracles of the boot and a retried start show nothing was lost. While the frames are out the suite touches no new page of its own:
+/// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
+/// (each dying thread woke every sibling: quadratic, minutes at four harts).
+fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
+    const MOST: usize = 4200; // (more threads than the system-wide backstop allows at 256 MiB: the loops end on a refusal or a goal)
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
+    let entry = child_entry(p)?;
+    // a second process for `process_start`: one page of code (`jal x0, 0`), made and mapped now, started only when the frames are out
+    let p2 = proc_create_in(j)?;
+    let seg = ok(sys::vmo_create_in(1, j), "segment")?.a1 as u64;
+    ok(
+        sys::vmo_write(seg, 0, 0x0000_006fu32.to_le_bytes().as_ptr(), 4),
+        "write the code",
+    )?;
+    ok(
+        sys::process_map(p2, seg, 0x1_0000, 0, 4096, PF_R | PF_X),
+        "map the code",
+    )?;
+    let (mine2, theirs2) = channel()?;
+    let rec = rt::SpawnArgs {
+        entry,
+        flags: rt::abi::spawn::CALLER_STACK | rt::abi::spawn::SUSPENDED,
+        sp: entry & !0xf,
+        ..rt::SpawnArgs::default()
+    };
+    // (written now: no page of these is touched for the first time while the frames are out)
+    let mut threads = vec![0u64; MOST];
+    // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4) as usize];
+    let (mut nt, mut nv) = (0usize, 0usize);
+    let mut refused: Option<(usize, Option<S>)> = None;
+    let mut started = None;
+    // (what is only judged once the memory is back: a status no drain expects, and the stack refusals before and after step 3)
+    let mut odd: Option<(u64, usize, Option<S>)> = None;
+    let mut stack_refusals = (0u64, 0u64);
+    let mut moved = false;
+    let r = (|| -> Outcome {
+        // 1. every free kernel stack slot taken, while memory is plentiful
+        while sys::debug_stat(220) > 0 && nt < MOST {
+            let t = sys::thread_spawn(p, &rec);
+            ensure_eq!(
+                st(t),
+                Some(S::Ok),
+                "suspended thread {nt} while slots were free"
+            );
+            threads[nt] = t.a1 as u64;
+            nt += 1;
+        }
+        ensure_eq!(sys::debug_stat(220), 0, "no free kernel stack slot is left");
+        // 2. the frames drained: VMOs of 32 MiB committed a megabyte at a time, then a page at a time, until the kernel has none
+        'drain: while nv < vmos.len() {
+            let v = sys::vmo_create_in(8192, j);
+            if st(v) != Some(S::Ok) {
+                break;
+            }
+            vmos[nv] = v.a1 as u64;
+            nv += 1;
+            let mut off = 0;
+            for slice in [256u64, 1] {
+                while off < 8192 {
+                    match st(sys::vmo_commit(vmos[nv - 1], off * 4096, slice * 4096)) {
+                        Some(S::Ok) => off += slice,
+                        Some(S::NoMemory) if slice == 1 => break 'drain,
+                        Some(S::NoMemory) => break,
+                        other => {
+                            odd = Some((off, nv, other));
+                            break 'drain;
+                        }
+                    }
+                }
+            }
+        }
+        if odd.is_some() || nv == vmos.len() {
+            return Ok(()); // (judged below, with the memory back: a failure message needs pages of its own)
+        }
+        stack_refusals.0 = sys::debug_stat(221);
+        // 3. a thread now needs a kernel stack from frames that are not there: NO_MEMORY (a few may still find frames another hart's
+        // cache or a free gave back)
+        for k in 0..64 {
+            let t = sys::thread_spawn(p, &rec);
+            match st(t) {
+                Some(S::Ok) if nt < MOST => {
+                    threads[nt] = t.a1 as u64;
+                    nt += 1;
+                }
+                other => {
+                    refused = Some((k, other));
+                    break;
+                }
+            }
+        }
+        stack_refusals.1 = sys::debug_stat(221);
+        started = Some(st(sys::process_start(
+            p2,
+            0x1_0000,
+            0x1_0000 + 4096,
+            theirs2,
+            0,
+        )));
+        moved = started == Some(Some(S::Ok));
+        Ok(())
+    })();
+    // the memory back before anything else (a failure message needs pages of its own)
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    let checks = r.and_then(|()| -> Outcome {
+        ensure!(odd.is_none(), "a commit while draining: {odd:?}");
+        ensure!(
+            nv < vmos.len(),
+            "{nv} VMOs of 32 MiB and the frames are not out"
+        );
+        ensure!(
+            matches!(refused, Some((_, Some(S::NoMemory)))),
+            "thread_spawn with no frames left: {refused:?}"
+        );
+        ensure!(
+            stack_refusals.1 > stack_refusals.0,
+            "the refusal did not come from the kernel stack (slots refused {stack_refusals:?})"
+        );
+        ensure!(
+            matches!(started, Some(Some(S::NoMemory))),
+            "process_start with no frames left: {started:?}"
+        );
+        // nothing changed: the bootstrap handle is still ours, and with memory back the same start and a thread go through
+        ensure_eq!(
+            st(sys::object_signals(theirs2)),
+            Some(S::Ok),
+            "the bootstrap handle after the refusal"
+        );
+        let t0 = sys::clock_get();
+        loop {
+            // (a large VMO's frames go back in batches: KT9)
+            match st(sys::process_start(
+                p2,
+                0x1_0000,
+                0x1_0000 + 4096,
+                theirs2,
+                0,
+            )) {
+                Some(S::Ok) => {
+                    moved = true;
+                    break;
+                }
+                Some(S::NoMemory) if sys::clock_get() < t0 + 5000 => rt::io::nap(5),
+                other => ensure!(false, "the retried start: {other:?}"),
+            }
+        }
+        let extra = ok(sys::thread_spawn(p, &rec), "a thread once memory is back")?.a1 as u64;
+        sys::handle_close(extra);
+        Ok(())
+    });
+    // (whatever happened: the children end and take their threads with them)
+    for &t in &threads[..nt] {
+        sys::handle_close(t);
+    }
+    for q in [p, p2] {
+        sys::process_kill(q, -3);
+    }
+    // (the code page's VMO is charged to the job while a handle holds it)
+    sys::handle_close(seg);
+    // (a kill of a process with thousands of suspended threads is linear in them: each dying thread used to wake every sibling, and 2000 of
+    // them took minutes, T290; the bound is generous for one hart)
+    let ended = wait_ended(p, 30_000)
+        .and_then(|()| wait_ended(p2, 3000))
+        .and_then(|()| job_use_settles(j, 1, 0, 3000))
+        .and_then(|()| job_use_settles(j, 2, 0, 3000));
+    for h in [p, m, p2, mine2, j, root] {
+        sys::handle_close(h);
+    }
+    if !moved {
+        sys::handle_close(theirs2); // (a start that never went through left the bootstrap end with us)
+    }
+    checks?;
+    ended
 }
 
 /// Stacks come back: after many spawn-and-join rounds (some detached) the root job's page use is where it began.
@@ -22021,8 +23809,7 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
             "thread_spawn: status {} in round {round}",
             r.status
         );
-        let w = sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 500);
-        ensure_eq!(w.status, 0, "a thread ended");
+        wait_signal(r.a1 as u64, sig::TERMINATED, 500, "a thread ended")?;
         sys::handle_close(r.a1 as u64);
         if round % 2000 == 1999 {
             // (the test takes minutes on a slow machine and says nothing otherwise: the harness's no-output limit is 180 s)
@@ -22049,8 +23836,7 @@ fn thousands_of_threads_come_and_go() -> Outcome {
             r.status
         );
         let t = r.a1 as u64;
-        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
-        ensure_eq!(w.status, 0, "a thread ended");
+        wait_signal(t, sig::TERMINATED, 500, "a thread ended")?;
         sys::handle_close(t);
     }
     Ok(())
@@ -22383,6 +24169,8 @@ fn bench_channel_call(name: &str, n: u32, bystanders: u32) -> Result<u64, Detail
 // to the last exit, over the operations of all pairs, is the reported cost (`pair_scaling_<kind>_n<N>`, ns per round trip). The scaling
 // of 5.2 is the cost at N = 1 over the cost at N: how many times more round trips a second N pairs get through (`bench_compare.py`
 // prints it). On a boot with fewer harts than N it shows how little the pairs share, which is the point of running it at both counts.
+// The reported cost is the median of PS_REPS releases of a fifth of the round trips each (T232): one release swung by 30 times with
+// whether the two threads of a pair happened to share a hart (T231), so a single figure compared with a baseline was noise.
 
 const PS_MAX: usize = 32;
 static PS_GO: AtomicU32 = AtomicU32::new(0);
@@ -22446,8 +24234,47 @@ extern "C" fn ps_call_client(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// Run `pairs` pairs of the given kind for `rounds` round trips each; report and return ns per round trip over all pairs.
+/// How many times each `pair_scaling` measurement is released; the median of them is reported.
+const PS_REPS: u32 = 5;
+
+/// Run `pairs` pairs of the given kind for `rounds` round trips in all, as [`PS_REPS`] releases of a fifth each, and report and return the
+/// median cost in ns per round trip over all pairs (`ps:` gives the fastest and slowest release beside it, so a swing shows).
 fn bench_pairs(kind: &str, pairs: usize, rounds: u32) -> Result<u64, Detail> {
+    let each = (rounds / PS_REPS).max(1);
+    let mut cycles_of = Vec::new();
+    let mut stats = [0u64; 4];
+    for _ in 0..PS_REPS {
+        let (c, d) = pairs_once(kind, pairs, each)?;
+        cycles_of.push(c);
+        for (s, x) in stats.iter_mut().zip(d) {
+            *s += x;
+        }
+    }
+    cycles_of.sort_unstable();
+    let median = cycles_of[cycles_of.len() / 2];
+    let name = alloc::format!("pair_scaling_{kind}_n{pairs}");
+    let trips = u64::from(each) * pairs as u64;
+    let ns = bench_line(&name, median, trips);
+    let per = |c: u64| c * 1_000_000_000 / sys::debug_stat(105).max(1) / trips.max(1);
+    println!(
+        "ps: {name} median of {PS_REPS} releases of {each} round trips: {ns} ns (fastest {} ns, slowest {} ns)",
+        per(cycles_of[0]),
+        per(cycles_of[cycles_of.len() - 1])
+    );
+    // (per thousand round trips, so that a rate below one is not rounded away; over every release)
+    let all = trips * u64::from(PS_REPS);
+    for (i, what) in ["ipis", "suspends", "wfis", "idle_ns"].iter().enumerate() {
+        println!(
+            "##BENCH ps_{kind}_n{pairs}_{what} {} per_1000_rt",
+            stats[i] * 1000 / all.max(1)
+        );
+    }
+    Ok(ns)
+}
+
+/// One release of `pairs` pairs doing `rounds` round trips each: the cycles from the release to the last exit, and what the harts did
+/// meanwhile (IPIs received, retentive suspends, `wfi` idles, idle time: `debug_stat` 209 to 212, T213 M2).
+fn pairs_once(kind: &str, pairs: usize, rounds: u32) -> Result<(u64, [u64; 4]), Detail> {
     PS_GO.store(0, Ordering::SeqCst);
     PS_ROUNDS.store(rounds, Ordering::SeqCst);
     let mut threads = Vec::new(); // (handle to wait for, handles to close afterwards)
@@ -22478,32 +24305,14 @@ fn bench_pairs(kind: &str, pairs: usize, rounds: u32) -> Result<u64, Detail> {
     }
     let c = cycles() - t0;
     let stat1 = [209, 210, 211, 212].map(sys::debug_stat);
-    let name = alloc::format!("pair_scaling_{kind}_n{pairs}");
-    let trips = u64::from(rounds) * pairs as u64;
-    let ns = bench_line(&name, c, trips);
-    // (per thousand round trips, so that a rate below one is not rounded away)
-    for (i, (what, unit)) in [
-        ("ipis", "per_1000_rt"),
-        ("suspends", "per_1000_rt"),
-        ("wfis", "per_1000_rt"),
-        ("idle_ns", "per_1000_rt"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let d = stat1[i].saturating_sub(stat0[i]);
-        println!(
-            "##BENCH ps_{kind}_n{pairs}_{what} {} {unit}",
-            d * 1000 / trips.max(1)
-        );
-    }
+    let d: [u64; 4] = core::array::from_fn(|i| stat1[i].saturating_sub(stat0[i]));
     for t in threads {
         sys::handle_close(t);
     }
     for h in closing {
         sys::handle_close(h); // the channel ends make the servers exit; the server handles are closed with them
     }
-    Ok(ns)
+    Ok((c, d))
 }
 
 fn bench_pair_scaling(k: u32) -> Result<u64, Detail> {
@@ -22957,6 +24766,10 @@ pub fn app_main() -> i32 {
         ("blk_round_trip", blk_round_trip),
         ("blk_driver_restart", blk_driver_restart),
         ("blk_driver_killed_mid_write", blk_driver_killed_mid_write),
+        (
+            "blk_reports_read_only_io_errors_and_timeouts",
+            blk_reports_read_only_io_errors_and_timeouts,
+        ),
         (
             "blk_driver_cannot_reach_outside",
             blk_driver_cannot_reach_outside,
@@ -23530,6 +25343,10 @@ pub fn app_main() -> i32 {
             stream_proto::a_kill_storm_on_a_stream_loses_no_range,
         ),
         (
+            "a_kill_storm_on_a_channel_loses_no_message",
+            stream_proto::a_kill_storm_on_a_channel_loses_no_message,
+        ),
+        (
             "a_jobs_region_quota_bounds_its_processes",
             a_jobs_region_quota_bounds_its_processes,
         ),
@@ -23624,6 +25441,11 @@ pub fn app_main() -> i32 {
             "thread_spawn_starts_with_the_documented_state",
             thread_spawn_starts_with_the_documented_state,
         ),
+        (
+            "thread_spawn_into_another_process_provisions_the_stack_there",
+            thread_spawn_into_another_process_provisions_the_stack_there,
+        ),
+        ("the_stack_arena_is_the_kernels", the_stack_arena_is_the_kernels),
         ("thread_spawn_error_cases", thread_spawn_error_cases),
         (
             "thread_spawn_gives_every_stack_back",
@@ -23634,6 +25456,10 @@ pub fn app_main() -> i32 {
             thread_spawn_arena_is_bounded_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "threads_until_the_frames_run_out_get_no_memory",
+            threads_until_the_frames_run_out_get_no_memory,
+        ),
         (
             "ten_thousand_threads_leak_nothing",
             ten_thousand_threads_leak_nothing,
@@ -23665,6 +25491,10 @@ pub fn app_main() -> i32 {
         (
             "volmgr_serves_volumes_by_the_table",
             volmgr_serves_volumes_by_the_table,
+        ),
+        (
+            "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
+            volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes,
         ),
         ("devd_serves_null_and_zero", devd_serves_null_and_zero),
         (

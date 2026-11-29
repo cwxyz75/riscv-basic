@@ -9,3 +9,7 @@
 # cargo-mutants output (a run leaves it in the directory it was started in; the scripts put theirs under target/)
 /mutants.out
 /mutants.out.old
+
+# Python bytecode (the scripts are run in place; a cache is never committed)
+__pycache__/
+*.pyc

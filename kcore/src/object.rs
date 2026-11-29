@@ -181,6 +181,34 @@ enum Phase {
     Freeing,
 }
 
+/// What a teardown does next to have the objects its closed handles left unreachable collected (T265, T278): the sweep that does it
+/// must have **begun after** the handles were drained, so its roots no longer hold them. `mark` is [`Registry::sweep_epoch`] read in the
+/// same critical section that finished the drain; `epoch` and `active` are read now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectStep {
+    /// A sweep that began after the drain has ended: it freed the teardown's garbage, unless it ran short of memory (T177: marking
+    /// incomplete, or freeing abandoned), when the garbage floats to the next sweep, as it did before T265 for a teardown's own sweep.
+    Covered,
+    /// A sweep is running: do a slice of it (one that began after the drain covers this teardown when it ends; an older one must end before
+    /// a new one can begin).
+    Help,
+    /// No sweep runs and none has begun since the drain: begin one.
+    Start,
+}
+
+/// [`CollectStep`] for a teardown whose drain finished at sweep number `mark`, when the last sweep begun is `epoch` and one is running if
+/// `active`. Many teardowns that end at once share the sweeps that begin after their drains, instead of each beginning one of its own
+/// after the others (each a pass over every live object: T278's slow teardowns).
+pub fn collect_step(mark: u64, epoch: u64, active: bool) -> CollectStep {
+    if active {
+        CollectStep::Help
+    } else if epoch > mark {
+        CollectStep::Covered
+    } else {
+        CollectStep::Start
+    }
+}
+
 /// What one slice of a sweep did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepStep {
@@ -810,6 +838,11 @@ impl<T: Object> Registry<T> {
         self.phase != Phase::Idle
     }
 
+    /// The number of the last sweep begun (0 before the first): with [`collect_step`], what lets several teardowns share one sweep.
+    pub fn sweep_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Start a sweep in slices (MM10, KERNEL-V1-SPEC 4.6): mark `roots` (the objects of every handle table, as for `sweep`) and return
     /// true, or false if a sweep is already running. Then call `sweep_step` until it says `Done`. **While a sweep runs, every new handle
     /// to an object must be shaded** (`HandleTable::insert` does it, which is why it takes the registry): a handle moved out of a queued
@@ -894,6 +927,43 @@ impl<T: Object> Registry<T> {
             return SweepStep::Done(0);
         }
         // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
+        let left = self.mark_some(budget);
+        if !self.mark_work.is_empty() || self.roots_pending {
+            return SweepStep::More;
+        }
+        if self.mark_incomplete {
+            // (T177: a reference could not be followed, so an unmarked object may be reachable: free nothing, and sweep again later)
+            self.mark_incomplete = false;
+            self.phase = Phase::Idle;
+            self.swept = 0;
+            return SweepStep::Done(0);
+        }
+        self.phase = Phase::Freeing;
+        // freeing
+        let abandoned = self.free_some(left);
+        self.release_step(RELEASE_UNITS);
+        if abandoned {
+            self.phase = Phase::Idle;
+            return SweepStep::Done(self.swept);
+        }
+        if self.cursor < self.slots.len() {
+            return SweepStep::More;
+        }
+        // Never past the cap (garbage cycles must not be able to fill it), and never so close
+        // to it that every creation sweeps while the objects are all genuinely reachable.
+        self.threshold = SWEEP_MIN.max(self.live * 2).min(self.cap.saturating_sub(4));
+        self.phase = Phase::Idle;
+        SweepStep::Done(self.swept)
+    }
+
+    /// The mark half of `sweep_step`: shade what the objects on the work list hold, up to `budget` of them. The budget left (each half a frame
+    /// of its own: KT13).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::expect_used
+    )] // INVARIANT: as `sweep_step`
+    fn mark_some(&mut self, budget: usize) -> usize {
         let mut left = budget;
         while left > 0 {
             let Some(id) = self.mark_work.pop() else {
@@ -919,18 +989,13 @@ impl<T: Object> Registry<T> {
             }
             self.scan = refs;
         }
-        if !self.mark_work.is_empty() || self.roots_pending {
-            return SweepStep::More;
-        }
-        if self.mark_incomplete {
-            // (T177: a reference could not be followed, so an unmarked object may be reachable: free nothing, and sweep again later)
-            self.mark_incomplete = false;
-            self.phase = Phase::Idle;
-            self.swept = 0;
-            return SweepStep::Done(0);
-        }
-        self.phase = Phase::Freeing;
-        // freeing
+        left
+    }
+
+    /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots, then tell their peers and drop what they
+    /// held. True when it ran out of memory for its lists and abandoned the sweep.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
+    fn free_some(&mut self, left: usize) -> bool {
         let end = self.slots.len().min(self.cursor.saturating_add(left));
         let mut dropped_refs: Vec<ObjId> = Vec::new();
         let mut peers: Vec<ObjId> = Vec::new();
@@ -965,19 +1030,7 @@ impl<T: Object> Registry<T> {
                 self.release_bounded(id, 0);
             }
         }
-        self.release_step(RELEASE_UNITS);
-        if abandoned {
-            self.phase = Phase::Idle;
-            return SweepStep::Done(self.swept);
-        }
-        if self.cursor < self.slots.len() {
-            return SweepStep::More;
-        }
-        // Never past the cap (garbage cycles must not be able to fill it), and never so close
-        // to it that every creation sweeps while the objects are all genuinely reachable.
-        self.threshold = SWEEP_MIN.max(self.live * 2).min(self.cap.saturating_sub(4));
-        self.phase = Phase::Idle;
-        SweepStep::Done(self.swept)
+        abandoned
     }
 
     /// Destroy the object in slot `index` as the sweep does: give its job the credit, free the slot, and collect the references it held

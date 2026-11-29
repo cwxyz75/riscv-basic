@@ -85,7 +85,7 @@ pub fn send_ipi(index: usize, reason: u32) {
 
 /// Find the other harts and start them. Needs `kmem::init` (the kernel table) and the heap.
 /// Returns how many harts run (the boot hart included).
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn start_secondaries(boot_hart_id: usize) -> usize {
     // SAFETY: only this function writes the table, once, before any secondary starts; the stacks
     // are private statics.
@@ -168,6 +168,21 @@ pub fn stack_canaries_intact() -> bool {
     (0..started()).all(|i| unsafe { *((stacks + i * STACK_BYTES) as *const u64) } == CANARY)
 }
 
+/// Hart `index`'s boot stack, `[low, high)`, where it starts and its idle thread runs (T266: the panic trace's bounds). The boot hart's
+/// is the linker's; a secondary's is its slot of `BOOT_STACKS` (whose first word is the canary).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < MAX_HARTS, so the slot is inside BOOT_STACKS
+pub fn boot_stack(index: usize) -> Option<(u64, u64)> {
+    if index == 0 {
+        return Some(kmem::boot_stack());
+    }
+    if index >= MAX_HARTS {
+        return None;
+    }
+    let stacks = core::ptr::addr_of!(BOOT_STACKS) as u64;
+    let low = stacks + (index * STACK_BYTES) as u64;
+    Some((low, low + STACK_BYTES as u64))
+}
+
 /// How many harts were started (the boot hart included).
 pub fn started() -> usize {
     STARTED.load(Ordering::SeqCst)
@@ -192,6 +207,17 @@ pub const WORK_BKL_PROBE: u32 = 2;
 /// read-modify-write, so only mutual exclusion keeps it exact.
 pub static LOCK_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// When the lock-exclusion test's harts may stop (`time` counter cycles; `WORK_BKL_COUNT` and the boot hart's loop both read it;
+/// `u64::MAX` outside the test): the test is bounded in time as well as in count. On a host with fewer cores than emulated harts a
+/// hand-over of the big lock (a FIFO ticket lock) waits until the host runs the hart whose turn it is: the test's 160,000 hand-overs
+/// at eight harts on a four-core runner took more than 180 s, every secondary hart with its interrupts off and nothing printed (the
+/// overnight checked boot of 2026-11-28, run 46098760953).
+pub static BKL_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The increments each hart makes in the exclusion test whatever the time bound says (so a cut-short run still has every hart
+/// contending for the lock at once, and a hart that took its interrupt after the bound still counts).
+pub const BKL_MIN: u64 = 200;
+
 /// Add one to `LOCK_COUNTER` the racy way (a pause between the load and the store).
 pub fn racy_increment() {
     let v = LOCK_COUNTER.load(Ordering::Relaxed);
@@ -199,16 +225,25 @@ pub fn racy_increment() {
     LOCK_COUNTER.store(v + 1, Ordering::Relaxed);
 }
 
+/// Whether the exclusion test's loop is done after `done` of `max` increments (`BKL_MIN` at least, then until `BKL_UNTIL`).
+pub fn bkl_count_done(done: u64, max: u64, until: u64) -> bool {
+    done >= max || (done >= BKL_MIN && timer::now() >= until)
+}
+
 fn do_work(me: &percpu::PerHart) {
     let arg = me.work_arg.load(Ordering::SeqCst);
     match me.work_kind.load(Ordering::SeqCst) {
         WORK_BKL_COUNT => {
-            for _ in 0..arg {
+            // up to `arg` increments, `BKL_MIN` at least and then until `BKL_UNTIL`; the result is how many were made (the test sums them)
+            let until = BKL_UNTIL.load(Ordering::SeqCst);
+            let mut done = 0;
+            while !bkl_count_done(done, arg, until) {
                 crate::bkl::lock();
                 racy_increment();
                 crate::bkl::unlock();
+                done += 1;
             }
-            me.work_result.store(arg, Ordering::SeqCst);
+            me.work_result.store(done, Ordering::SeqCst);
         }
         WORK_BKL_PROBE => {
             // for `arg` timer cycles, try the lock over and over; report successes and failures

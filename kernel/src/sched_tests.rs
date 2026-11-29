@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use kcore::sched2::MS;
 
 type Outcome = Result<(), String>;
 type Test = (&'static str, fn() -> Outcome);
@@ -67,6 +68,92 @@ fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
     )
 }
 
+/// T284, the host-stall injector's self-test, run only when the harness stops the emulator on purpose (`hoststall=<ms>:<period>` on
+/// the kernel line, from `OS_HOST_STALL`; at least 5 ms, so that an ordinary 1 ms sleep cannot pass for one): the guest must see a stall
+/// land. With every hart keeping a deadline near (`pause::watch`), it sleeps 1 ms at a time; a sleep across which the `time` counter
+/// jumped by at least the stall is one the host did not run, and the pause detector must have seen it as a pause (`pause::covering`:
+/// on two harts, at least half the stall late). It gives up after four periods and a second.
+pub fn a_host_stall_is_seen_by_the_guest() -> Outcome {
+    let Some((ms, period)) = stall_arg() else {
+        return Err(String::from(
+            "the kernel line's hoststall= is not <ms>:<period ms> with a stall of at least 5 ms",
+        ));
+    };
+    let stall_ns = ms * 1_000_000;
+    let give_up = thread::now_ns() + (4 * period + 1000) * 1_000_000;
+    let (mut jumps, mut best) = (0u32, kcore::pause::Cover::None);
+    crate::pause::watch((4 * period + 2000) * 1_000_000);
+    let seen = loop {
+        if thread::now_ns() >= give_up {
+            break None;
+        }
+        let start = thread::now_ns();
+        thread::sleep_ns(MS);
+        let end = thread::now_ns();
+        if end - start < stall_ns {
+            continue;
+        }
+        jumps += 1;
+        match crate::pause::covering(start, end, ms * 1000 / 2) {
+            kcore::pause::Cover::Pause { hart, late_us } => break Some((hart, late_us)),
+            other => best = other,
+        }
+    };
+    crate::pause::watch(0);
+    stall_verdict(seen, ms, jumps, best)
+}
+
+/// `hoststall=<ms>:<period>` from the kernel line, with a stall of at least 5 ms.
+#[inline(never)]
+fn stall_arg() -> Option<(u64, u64)> {
+    crate::dtb::boot_arg_value("hoststall=")
+        .and_then(|v| kcore::pause::parse_stall_arg(&v))
+        .filter(|&(ms, _)| ms >= 5)
+}
+
+/// The self-test's verdict (a frame of its own: the 1 KiB budget).
+#[inline(never)]
+fn stall_verdict(
+    seen: Option<(usize, u64)>,
+    ms: u64,
+    jumps: u32,
+    best: kcore::pause::Cover,
+) -> Outcome {
+    match seen {
+        Some((hart, late_us)) => {
+            crate::pause::report("a_host_stall_is_seen_by_the_guest", hart, late_us);
+            Ok(())
+        }
+        None => Err(format!(
+            "no stall of {ms} ms was seen as a pause: {jumps} sleeps of 1 ms took at least {ms} ms, and the detector said {best:?} for the last"
+        )),
+    }
+}
+
+/// Hart 0's scheduler clock starts when the scheduler is built (T168 (3)): the boot thread, the first test's runner, has not been charged for the
+/// boot before `thread::init` (with the clock left at 0 its first charge was everything since the clock's zero), and hart 0's clock is within a
+/// slice of the real one.
+fn the_boot_thread_is_not_charged_for_boot() -> Outcome {
+    let cpu = thread::charge_and_cpu_ns();
+    let now = thread::now_ns();
+    let since = now.saturating_sub(thread::init_ns());
+    ensure(
+        thread::init_ns() > 0,
+        "the boot took no time before the scheduler was built: this check could not fail",
+    )?;
+    if cpu > since {
+        return Err(format!(
+            "the boot thread was charged {cpu} ns, but only {since} ns have passed since the scheduler was built at {} ns",
+            thread::init_ns()
+        ));
+    }
+    let lag = now.saturating_sub(thread::sched_clock_on(0));
+    ensure(
+        lag <= kcore::sched2::TIMESLICE,
+        &format!("hart 0's scheduler clock is {lag} ns behind the real one"),
+    )
+}
+
 fn timer_ticks_advance() -> Outcome {
     let start = thread::ticks();
     let mut spins = 0u64;
@@ -118,7 +205,7 @@ fn sleep_wakes_on_time() -> Outcome {
     // (on the precise clock, AB2: a sleep is a number of milliseconds from the instant it starts, and the tick count of one hart
     // can differ by one from it)
     let t0 = thread::now_ns();
-    thread::sleep_ticks(5);
+    thread::sleep_ns(5 * MS);
     let elapsed_ns = thread::now_ns() - t0;
     ensure(
         (5_000_000..=(6 + LATE_TICKS) * 1_000_000 + 40_000_000).contains(&elapsed_ns), // (a real clock: a host stall adds to it)
@@ -128,45 +215,165 @@ fn sleep_wakes_on_time() -> Outcome {
 
 fn idle_runs_when_nothing_else_does() -> Outcome {
     let before = IDLE_SPINS.load(SeqCst);
-    thread::sleep_ticks(3);
+    thread::sleep_ns(3 * MS);
     ensure(
         IDLE_SPINS.load(SeqCst) > before,
         "the idle thread did not run while everything slept",
     )
 }
 
+static WBB_DONE: AtomicBool = AtomicBool::new(false);
+static WBB_RESCUED: AtomicBool = AtomicBool::new(false);
+static WBB_WOKEN: AtomicBool = AtomicBool::new(false);
+/// How long the rescuer of `wake_before_block_is_not_lost` waits before it wakes a test thread that blocked although a wake had
+/// arrived: a lost wake would otherwise hang the boot (nothing else wakes the test thread) instead of failing the test.
+const WBB_RESCUE_TICKS: u64 = 2_000;
+/// A pause of the host later than this inside the second half's window has the window taken again (its bound is 3 to
+/// `12 + LATE_TICKS` ticks).
+const WBB_PAUSE_US: u64 = 5_000;
+/// The second half's waker found its counted wake lost: the thread stayed blocked for `WBB_RESCUE_TICKS` after it.
+static WBB_LOST: AtomicBool = AtomicBool::new(false);
+
 fn wake_before_block_is_not_lost() -> Outcome {
     let me = thread::current();
+    wbb_prepared_wake_is_kept(me)?;
+    wbb_a_real_block_is_woken(me)
+}
+
+/// The first half of `wake_before_block_is_not_lost` (a frame of its own: the whole test is over the 1 KiB budget).
+#[inline(never)]
+fn wbb_prepared_wake_is_kept(me: kcore::sched::Tid) -> Outcome {
     // a wake that finds nobody waiting is not remembered (SCHED-SMP-SPEC 3.7)
-    thread::wake(me as u64);
+    thread::wake(me);
     ensure(
         thread::park_state(me) == Some(kcore::park::ParkState::Idle),
         "a wake with nobody waiting left something behind",
     )?;
-    // a thread that has prepared to wait does get the wake: its block does not happen (and wakes do not queue)
-    let t0 = thread::ticks();
-    thread::prepare_block();
-    thread::wake(me as u64);
-    thread::wake(me as u64);
-    thread::block(); // consumes the notification
-    ensure(
-        thread::ticks() - t0 <= 1,
-        "block waited although a wake had already arrived",
-    )?;
-    // Nothing is left over: now block for real, woken by a thread that wakes us after 3 ticks.
-    let waker = thread::spawn(
-        "waker",
+    // A thread that has prepared to wait does get the wake: its block does not happen (and wakes do not queue). Judged by what the
+    // call did (`block` says whether it blocked), not by the clock: the old bound, at most one tick from before `prepare_block` to
+    // after `block`, was crossed by a pause of the host with nothing blocked (the release kernel at four harts on CI, run 46085592181;
+    // the host-stall injector crossed it 10 times in 40,000 rounds with `block` blocking in none, and never without the injector). A
+    // lost wake blocks for good, so a rescuer wakes the thread after `WBB_RESCUE_TICKS` and the test fails instead of hanging; its
+    // wake changes nothing when the block did not happen (a wake is never remembered).
+    WBB_DONE.store(false, SeqCst);
+    WBB_RESCUED.store(false, SeqCst);
+    let rescuer = thread::spawn(
+        "rescuer",
         NORMAL,
         |me| {
-            thread::sleep_ticks(3);
+            for _ in 0..WBB_RESCUE_TICKS {
+                if WBB_DONE.load(SeqCst) {
+                    return;
+                }
+                thread::sleep_ns(MS);
+            }
+            WBB_RESCUED.store(true, SeqCst);
             thread::wake(me as u64);
         },
         me as usize,
     );
-    let t1 = thread::ticks();
-    thread::block();
-    let waited = thread::ticks() - t1;
-    thread::join(waker);
+    thread::prepare_block();
+    thread::wake(me);
+    thread::wake(me);
+    let notified = thread::park_state(me);
+    let blocked = thread::block(); // consumes the notification
+    let left = thread::park_state(me);
+    WBB_DONE.store(true, SeqCst);
+    thread::join(rescuer);
+    wbb_judge(blocked, notified, left)
+}
+
+/// The first half's verdict (a frame of its own: its messages and the rest are over the budget together).
+#[inline(never)]
+fn wbb_judge(
+    blocked: bool,
+    notified: Option<kcore::park::ParkState>,
+    left: Option<kcore::park::ParkState>,
+) -> Outcome {
+    // (the messages are made only on a failure: each `format!` in `ensure`'s argument costs the frame whether it fails or not)
+    if blocked {
+        let who = if WBB_RESCUED.load(SeqCst) {
+            "the rescuer woke it"
+        } else {
+            "something else woke it"
+        };
+        return Err(format!(
+            "block waited although a wake had already arrived (the park word said {notified:?} before it; {who})"
+        ));
+    }
+    if notified != Some(kcore::park::ParkState::Notified)
+        || left != Some(kcore::park::ParkState::Idle)
+    {
+        return Err(format!(
+            "the park word said {notified:?} after the wakes and {left:?} after block (wanted Notified, then Idle)"
+        ));
+    }
+    Ok(())
+}
+
+/// The second half of `wake_before_block_is_not_lost`.
+#[inline(never)]
+fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
+    // Nothing is left over: now block for real, woken by a thread that wakes us after 3 ticks. A wake that finds us not yet blocked
+    // (a pause of the host before our `block`) does not count and is not remembered, so the waker repeats it each tick until one
+    // counts; after a counted wake it waits for us to say we are awake, and if we do not within `WBB_RESCUE_TICKS` it records the wake
+    // as lost and wakes us again (a failure, not a hang). The window starts before the waker is made, so every wake comes at least
+    // 3 ticks into it. A window that a pause of the host covered (T284: two harts' timer interrupts more than `WBB_PAUSE_US` late
+    // inside it) is taken again, at most three in a row.
+    crate::pause::watch(10_000 * 1_000_000);
+    WBB_LOST.store(false, SeqCst);
+    let mut rs = kcore::pause::Resampler::new();
+    let waited = loop {
+        WBB_WOKEN.store(false, SeqCst);
+        let n1 = thread::now_ns();
+        let t1 = thread::ticks();
+        let waker = thread::spawn(
+            "waker",
+            NORMAL,
+            |me| {
+                thread::sleep_ns(3 * MS);
+                while !WBB_WOKEN.load(SeqCst) && !thread::wake_counted(me as u64) {
+                    thread::sleep_ns(MS);
+                }
+                for _ in 0..WBB_RESCUE_TICKS {
+                    if WBB_WOKEN.load(SeqCst) {
+                        return;
+                    }
+                    thread::sleep_ns(MS);
+                }
+                WBB_LOST.store(true, SeqCst);
+                while !WBB_WOKEN.load(SeqCst) {
+                    thread::wake(me as u64);
+                    thread::sleep_ns(MS);
+                }
+            },
+            me as usize,
+        );
+        thread::block();
+        let waited = thread::ticks() - t1;
+        let n2 = thread::now_ns();
+        WBB_WOKEN.store(true, SeqCst);
+        thread::join(waker);
+        let pause = match crate::pause::covering(n1, n2, WBB_PAUSE_US) {
+            kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+            _ => None,
+        };
+        match rs.judge(pause, WBB_PAUSE_US) {
+            kcore::pause::Verdict::Keep => break waited,
+            kcore::pause::Verdict::Retake { hart, late_us } => {
+                crate::pause::report("wake_before_block_is_not_lost", hart, late_us)
+            }
+            kcore::pause::Verdict::GiveUp { hart, late_us } => {
+                crate::pause::report("wake_before_block_is_not_lost", hart, late_us);
+                break waited; // (judged as it is: a host that never runs the harts is a failure too)
+            }
+        }
+    };
+    crate::pause::watch(0);
+    ensure(
+        !WBB_LOST.load(SeqCst),
+        "a wake to a blocked thread was lost (it stayed blocked after a wake that counted)",
+    )?;
     ensure(
         (3..=12 + LATE_TICKS).contains(&waited), // (a real clock and one-shot timers: the emulator's interrupt jitter shows)
         &format!("blocked for {waited} ticks, wanted about 3"),
@@ -197,7 +404,7 @@ fn producer_consumer_loses_no_wakeup() -> Outcome {
             ITEMS.fetch_add(1, SeqCst);
             thread::wake_one(q);
             if i % 7 == 0 {
-                thread::sleep_ticks(1); // let the consumer drain and block again
+                thread::sleep_ns(MS); // let the consumer drain and block again
             }
         }
         thread::join(c);
@@ -273,7 +480,7 @@ fn equal_priority_hogs_share_the_cpu() -> Outcome {
         HOG_B.store(0, SeqCst);
         let a = thread::spawn("hog-a", NORMAL, hog, 0);
         let b = thread::spawn("hog-b", NORMAL, hog, 1);
-        thread::sleep_ticks(80); // eight time slices each, give or take
+        thread::sleep_ns(80 * MS); // eight time slices each, give or take
         STOP.store(true, SeqCst);
         thread::join(a);
         thread::join(b);
@@ -289,6 +496,23 @@ fn equal_priority_hogs_share_the_cpu() -> Outcome {
     })
 }
 
+/// Sleep a tick at a time until `ready` holds, for at most `ticks` (T287: a fixed nap assumes the host runs the hart through it; a pause
+/// of the host inside the nap makes the sleeper's own timer overdue, so on resume it preempts the threads it was waiting for before they
+/// ran: `two_waiters_on_one_queue_wake_in_order` "got 1, want 2", `wake_many_makes_every_waiter_runnable_before_any_runs` "the two
+/// waiters did not block", in boots beside other boots and under chaos). Whether it held at the end.
+fn settles(ticks: u64, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..ticks {
+        if ready() {
+            return true;
+        }
+        thread::sleep_ns(MS);
+    }
+    ready()
+}
+
+/// How long `settles` waits for something that takes a wake and a few microseconds of running: far beyond any pause of the host.
+const SETTLE_TICKS: u64 = 2_000;
+
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static DONE_COUNT: AtomicU64 = AtomicU64::new(0);
 static FIRST_DONE: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -301,7 +525,7 @@ fn queue_waiter(id: usize) {
     DONE_COUNT.fetch_add(1, SeqCst);
 }
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
     clean(|| {
         RELEASED.store(0, SeqCst);
@@ -310,9 +534,16 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
         let q = thread::new_queue();
         QUEUE.store(q as u64, SeqCst);
         let a = thread::spawn("waiter-a", NORMAL, queue_waiter, 0);
-        thread::sleep_ticks(2 + LATE_TICKS); // a is queued first
+        // (T287: each step waits until it has happened, not a fixed nap: a waiter is queued once it is blocked)
+        ensure(
+            settles(SETTLE_TICKS, || thread::is_blocked(a)),
+            "waiter a never blocked on the queue",
+        )?; // a is queued first
         let b = thread::spawn("waiter-b", NORMAL, queue_waiter, 1);
-        thread::sleep_ticks(2 + LATE_TICKS);
+        ensure(
+            settles(SETTLE_TICKS, || thread::is_blocked(b)),
+            "waiter b never blocked on the queue",
+        )?;
         ensure_eq(
             DONE_COUNT.load(SeqCst),
             0,
@@ -320,7 +551,11 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
         )?;
         RELEASED.store(1, SeqCst);
         ensure(thread::wake_one(q), "wake_one found nobody waiting")?;
-        thread::sleep_ticks(2 + LATE_TICKS);
+        ensure(
+            settles(SETTLE_TICKS, || DONE_COUNT.load(SeqCst) >= 1),
+            "the waiter one wake_one released never finished",
+        )?;
+        thread::sleep_ns((2 + LATE_TICKS) * MS); // (a second waiter released by the one wake would show by now)
         ensure_eq(
             DONE_COUNT.load(SeqCst),
             1,
@@ -333,7 +568,7 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
         )?;
         RELEASED.store(1, SeqCst);
         thread::wake_all(q);
-        thread::sleep_ticks(2 + LATE_TICKS);
+        settles(SETTLE_TICKS, || DONE_COUNT.load(SeqCst) >= 2);
         ensure_eq(
             DONE_COUNT.load(SeqCst),
             2,
@@ -383,7 +618,7 @@ fn sleeper(_: usize) {
 fn stack_guard_damage_is_detected() -> Outcome {
     clean(|| {
         let t = thread::spawn("sleeper", NORMAL, sleeper, 0);
-        thread::sleep_ticks(2 + LATE_TICKS); // it runs and blocks
+        thread::sleep_ns((2 + LATE_TICKS) * MS); // it runs and blocks
         ensure(thread::stacks_intact(), "guards intact before the damage")?;
         thread::debug_set_guard(t, false);
         ensure(
@@ -395,6 +630,48 @@ fn stack_guard_damage_is_detected() -> Outcome {
         thread::wake(t);
         ensure(thread::join(t), "joining the sleeper")
     })
+}
+
+/// T164: a freed kernel stack that is written (a thread still running on it, or a second owner) is caught when its slot is handed out
+/// again, naming the word; a freed stack nobody wrote is not; and the stack handed out is clean. The catch is armed for the slot so the
+/// report is recorded instead of stopping the kernel (the `fault-early-reap` control shows the stop). A kernel without the poison (the
+/// release build) has nothing to check.
+fn a_freed_stack_that_is_written_is_caught() -> Outcome {
+    if !crate::kstack::POISONS {
+        return Ok(());
+    }
+    const WORD: usize = 100; // (above the guard words, far below anything a thread would have used)
+    for _ in 0..8 {
+        let s = crate::kstack::alloc().ok_or("a kernel stack")?;
+        let slot = s.slot();
+        // a free and a take with nothing written in between: nothing is reported (the free list is last in, first out)
+        crate::kstack::catch_poison(slot);
+        drop(s);
+        let again = crate::kstack::alloc().ok_or("the stack again")?;
+        let clean = crate::kstack::caught_poison();
+        if again.slot() != slot {
+            continue; // (another hart took the slot in between: try again)
+        }
+        ensure_eq(
+            clean,
+            None,
+            "the word reported of a freed stack nobody wrote",
+        )?;
+        crate::kstack::catch_poison(slot);
+        // (freed with one word written after the poison and before the slot is on the free list, so no other hart can be using it)
+        crate::kstack::free_written(again, WORD, 0x1234);
+        let third = crate::kstack::alloc().ok_or("the stack a third time")?;
+        let caught = crate::kstack::caught_poison();
+        if third.slot() != slot && caught.is_none() {
+            continue;
+        }
+        ensure_eq(caught, Some(WORD), "the word the check names")?;
+        return ensure(
+            third.iter().all(|&w| w == 0),
+            "the stack handed out after the catch is zeroed",
+        );
+    }
+    Err("the slot was taken by another hart eight times running".into())
 }
 
 /// A frame the optimiser cannot drop, recursing until the thread's own stack has used `target` bytes: KT13's deliberate deep stack
@@ -509,10 +786,12 @@ mod priority {
                 0,
             );
             H2.store(h2, SeqCst);
-            // main (priority 40) sleeps: both waiters run to their wait and block
-            thread::sleep_ticks(3);
+            // main (priority 40) sleeps: both waiters run to their wait and block (T287: until they have, not a fixed 3 ticks, which
+            // a pause of the host inside the nap cut short: main's overdue timer preempted the waiters before they reached the wait)
             ensure(
-                thread::is_blocked(h1) && thread::is_blocked(h2),
+                settles(SETTLE_TICKS, || {
+                    thread::is_blocked(h1) && thread::is_blocked(h2)
+                }),
                 "the two waiters did not block",
             )?;
             let low = thread::spawn(
@@ -524,7 +803,7 @@ mod priority {
                 },
                 h1 as usize,
             );
-            thread::sleep_ticks(5);
+            settles(SETTLE_TICKS, || RAN.load(SeqCst) >= 2);
             ensure_eq(RAN.load(SeqCst), 2, "waiters that ran after the batch wake")?;
             ensure(
                 !SAW_H2_BLOCKED.load(SeqCst),
@@ -551,7 +830,7 @@ mod priority {
                 },
                 0,
             );
-            thread::sleep_ticks(30);
+            thread::sleep_ns(30 * MS);
             ensure_eq(
                 HOG_B.load(SeqCst),
                 0,
@@ -608,26 +887,124 @@ mod priority {
     static MAX_LATE: AtomicU64 = AtomicU64::new(0);
     static P99_LATE: AtomicU64 = AtomicU64::new(0);
     static LATE_DONE: AtomicBool = AtomicBool::new(false);
+    /// T284: the probe's windows taken again because a pause of the host covered them, the worst such pause
+    /// (`kcore::pause::encode`), and whether three in a row were covered (the probe gave up).
+    static RETAKEN: AtomicU64 = AtomicU64::new(0);
+    static WORST_PAUSE: AtomicU64 = AtomicU64::new(0);
+    static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+    /// The worst lateness seen on one hart only inside a window (not excused: `kcore::pause::Cover::OneHart`), for a failure message.
+    static ONE_HART: AtomicU64 = AtomicU64::new(0);
+    /// Which test the probe is measuring for: its `##PAUSE` lines name it, and a window is covered by a pause later than that test's
+    /// own bound (the real-time bound, 4 ms; the control's, the lateness it must exceed, 6 ms). (Before the heartbeat, the development
+    /// machine's emulator took the 10 ms slice-end interrupt the control waits for about 5 ms late every time, which the real-time bound
+    /// would have called a pause in every window; with the heartbeat no timer is armed that far ahead while the probe measures.)
+    static PROBE_FOR: AtomicUsize = AtomicUsize::new(0);
+    /// The most windows the negative control takes looking for one kept window (T287: about 13 ms each).
+    const CONTROL_WINDOWS: u32 = 200;
+    const PROBES: [(&str, u64); 2] = [
+        ("realtime_thread_stays_responsive_under_load", 4_000),
+        ("the_latency_test_can_fail", 6_000),
+    ];
 
-    /// The latency probe: sleep 3 ticks 50 times, recording how late each wake was.
-    fn probe(_: usize) {
-        let mut late = alloc::vec::Vec::new();
-        for _ in 0..50 {
-            // (nanoseconds on the real clock: there is no tick to round to)
-            let target = thread::now_ns() + 3_000_000;
-            thread::sleep_ticks(3);
-            late.push(thread::now_ns().saturating_sub(target));
+    /// The pause that covered a probe window, if one did (a lateness on one hart alone is kept for the failure message, not excused);
+    /// under `guesttime` the host cannot pause the guest, so a late interrupt there is the kernel's and nothing is excused. (A frame of
+    /// its own: the probe's is near the 1 KiB budget.)
+    #[inline(never)]
+    fn window_pause(start: u64, end: u64, bound_us: u64, guest_time: bool) -> Option<(usize, u64)> {
+        match crate::pause::covering(start, end, bound_us) {
+            _ if guest_time => None,
+            kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+            kcore::pause::Cover::OneHart { hart, late_us } => {
+                if late_us > kcore::pause::decode(ONE_HART.load(SeqCst)).map_or(0, |(_, l)| l) {
+                    ONE_HART.store(kcore::pause::encode(Some((hart, late_us))), SeqCst);
+                }
+                None
+            }
+            kcore::pause::Cover::None => None,
         }
+    }
+
+    /// The latency probe: sleep 3 ticks until 50 wakes are measured, recording how late each was. A sleep that a pause of the host
+    /// covered (T284: a timer interrupt of any hart taken more than the bound late inside it) is taken again, at most three in a row.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+    fn probe(_: usize) {
+        use kcore::pause::{Resampler, Verdict};
+        let mut late = alloc::vec::Vec::new();
+        let mut rs = Resampler::new();
+        let (name, bound_us) = PROBES[PROBE_FOR.load(SeqCst) % PROBES.len()];
+        let guest_time = crate::dtb::boot_arg_present("guesttime");
+        // (T287: the negative control asks only whether one window with the host running shows the equal-priority probe held back by
+        // the hogs' slices: a covered window is no evidence either way, and three covered in a row say only that the host was busy (the
+        // injector at 10 ms every 40 ms gave up every boot), so the control keeps looking, for at most `CONTROL_WINDOWS`, and stops at
+        // the first kept window past its bound. The real-time bound keeps the rule: a host that never runs the hart fails it.)
+        let control = PROBE_FOR.load(SeqCst) == 1;
+        let mut windows = 0;
+        while late.len() < 50 {
+            windows += 1;
+            // (nanoseconds on the real clock: there is no tick to round to)
+            let start = thread::now_ns();
+            let target = start + 3_000_000;
+            thread::sleep_ns(3 * MS);
+            let end = thread::now_ns();
+            match rs.judge(window_pause(start, end, bound_us, guest_time), bound_us) {
+                Verdict::Keep => {
+                    let l = end.saturating_sub(target);
+                    late.push(l);
+                    if control && l > bound_us * 1000 {
+                        break;
+                    }
+                }
+                Verdict::Retake { hart, late_us } => crate::pause::report(name, hart, late_us),
+                Verdict::GiveUp { hart, late_us } if control && windows < CONTROL_WINDOWS => {
+                    crate::pause::report(name, hart, late_us);
+                }
+                Verdict::GiveUp { hart, late_us } => {
+                    crate::pause::report(name, hart, late_us);
+                    GAVE_UP.store(kcore::pause::encode(Some((hart, late_us))), SeqCst);
+                    break;
+                }
+            }
+        }
+        RETAKEN.store(u64::from(rs.retaken), SeqCst);
+        WORST_PAUSE.store(kcore::pause::encode(rs.worst), SeqCst);
         late.sort_unstable();
-        MAX_LATE.store(late[late.len() - 1], SeqCst);
-        P99_LATE.store(late[late.len() * 99 / 100], SeqCst);
+        MAX_LATE.store(late.last().copied().unwrap_or(0), SeqCst);
+        // (the next to worst of the 50: `len * 99 / 100` was index 49, the worst itself, so the "99th" bound was on the worst sample
+        // and one pause of the host failed it, T178; found by T284)
+        P99_LATE.store(
+            late.get(late.len().saturating_sub(2)).copied().unwrap_or(0),
+            SeqCst,
+        );
         LATE_DONE.store(true, SeqCst);
     }
 
-    /// Worst lateness of the probe at `prio` while three hogs run at normal priority.
+    /// What the probe's re-sampling did, for a failure message: "" when no window was taken again.
+    fn pauses_said() -> String {
+        let mut said = match kcore::pause::decode(WORST_PAUSE.load(SeqCst)) {
+            None => String::new(),
+            Some((h, us)) => format!(
+                "; {} windows taken again for a host pause, the worst {us} us on hart {h}",
+                RETAKEN.load(SeqCst)
+            ),
+        };
+        if let Some((h, us)) = kcore::pause::decode(ONE_HART.load(SeqCst)) {
+            said.push_str(&format!(
+                "; a timer interrupt {us} us late on hart {h} alone (not a pause of the host: no other hart saw it)"
+            ));
+        }
+        said
+    }
+
+    /// Worst lateness of the probe at `prio` while three hogs run at normal priority (an error when three windows in a row were
+    /// covered by a pause of the host: a host that does not run the hart is a failure too).
     fn lateness_under_load(prio: u8) -> Result<u64, String> {
         STOP.store(false, SeqCst);
         LATE_DONE.store(false, SeqCst);
+        RETAKEN.store(0, SeqCst);
+        WORST_PAUSE.store(0, SeqCst);
+        GAVE_UP.store(0, SeqCst);
+        ONE_HART.store(0, SeqCst);
+        PROBE_FOR.store(usize::from(prio == NORMAL), SeqCst);
         let hogs: Vec<_> = (0..3)
             .map(|_| {
                 thread::spawn(
@@ -642,14 +1019,32 @@ mod priority {
                 )
             })
             .collect();
+        // (T284: every hart keeps a deadline near while the probe measures, so a pause of the host makes one late wherever it lands)
+        crate::pause::watch(30_000_000_000);
         let p = thread::spawn("probe", prio, probe, 0);
         thread::join(p);
+        crate::pause::watch(0);
         STOP.store(true, SeqCst);
         for h in hogs {
             thread::join(h);
         }
         ensure(LATE_DONE.load(SeqCst), "the probe did not finish")?;
+        if let Some((h, us)) = kcore::pause::decode(GAVE_UP.load(SeqCst)) {
+            return Err(format!(
+                "host pause: three windows in a row were covered by a pause (the last: a timer interrupt {us} us late on hart {h}), so \
+                 the probe could not measure the scheduler"
+            ));
+        }
         Ok(MAX_LATE.load(SeqCst))
+    }
+
+    /// The bound in guest time (T21, T284): every wake within 1 ms. (A frame of its own: the test's closure is near the 1 KiB budget.)
+    #[inline(never)]
+    fn guest_time_bound(late: u64) -> Outcome {
+        ensure(
+            late <= 1_000_000,
+            &format!("a real-time thread woke {late} ns late in guest time with three hogs running (bound: 1 ms, every wake)"),
+        )
     }
 
     pub fn realtime_thread_stays_responsive_under_load() -> Outcome {
@@ -662,14 +1057,22 @@ mod priority {
                 let _ = writeln!(out, "##BENCH rt_latency_p99 {} ns", P99_LATE.load(SeqCst));
                 let _ = writeln!(out, "##BENCH rt_latency_max {late} ns");
             }
+            // T21 (T284): under `-icount` with `sleep=off` (the counts boot, `make os-count`: one hart, `guesttime` on the kernel line) the clock
+            // is the instruction count, the host cannot delay a wake, and the bound is the guest's own: every one of the 50 wakes within
+            // 1 ms (measured: 36 us).
+            if crate::dtb::boot_arg_present("guesttime") {
+                return guest_time_bound(late);
+            }
             ensure(
                 // (the emulator delivers a timer interrupt up to a few milliseconds late on a loaded host: observed 2.2 ms; a thread of the hogs'
                 // own priority is held for whole slices, 10 ms, which is what the negative control checks)
                 // (a pause of the host delays one wake of the 50: the bound is on the 99th, the next to worst, and the worst only has to stay within 30 ms; T178)
                 P99_LATE.load(SeqCst) <= 4_000_000 && late <= 30_000_000,
+                // (T284: a window that a pause of the host covered was taken again, so what is judged here was measured with the host running)
                 &format!(
-                    "a real-time thread woke {late} ns late (99th {} ns) with three hogs running (bound: 4 ms, worst 30 ms)",
-                    P99_LATE.load(SeqCst)
+                    "a real-time thread woke {late} ns late (99th {} ns) with three hogs running (bound: 4 ms, worst 30 ms){}",
+                    P99_LATE.load(SeqCst),
+                    pauses_said()
                 ),
             )
         })
@@ -683,7 +1086,8 @@ mod priority {
             ensure(
                 late > 6_000_000,
                 &format!(
-                    "an equal-priority probe was only {late} ns late: the load is not loading"
+                    "an equal-priority probe was only {late} ns late: the load is not loading{}",
+                    pauses_said()
                 ),
             )
         })
@@ -691,6 +1095,10 @@ mod priority {
 }
 
 pub const TESTS: &[Test] = &[
+    (
+        "the_boot_thread_is_not_charged_for_boot",
+        the_boot_thread_is_not_charged_for_boot,
+    ),
     ("timer_ticks_advance", timer_ticks_advance),
     ("threads_start_run_and_finish", threads_start_run_and_finish),
     ("many_threads_do_not_leak", many_threads_do_not_leak),
@@ -727,6 +1135,10 @@ pub const TESTS: &[Test] = &[
     (
         "stack_guard_damage_is_detected",
         stack_guard_damage_is_detected,
+    ),
+    (
+        "a_freed_stack_that_is_written_is_caught",
+        a_freed_stack_that_is_written_is_caught,
     ),
     (
         "the_stack_budget_check_trips_on_deep_recursion",

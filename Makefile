@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -104,6 +104,7 @@ OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOREPEND_ELF := target/os-fault-repend/$(KERNEL_TARGET)/debug/kernel
 OS_OVERFLOW_ELF := target/os-overflow/$(KERNEL_TARGET)/debug/kernel
+OS_FATAL_ELF := target/os-fatal/$(KERNEL_TARGET)/debug/kernel
 OS_NOUNMASK_ELF := target/os-fault-unmask/$(KERNEL_TARGET)/debug/kernel
 OS_VNOUNMASK_ELF := target/os-fault-vunmask/$(KERNEL_TARGET)/debug/kernel
 OS_VNOREPEND_ELF := target/os-fault-vrepend/$(KERNEL_TARGET)/debug/kernel
@@ -112,6 +113,8 @@ OS_NOFORCED_ELF := target/os-fault-forced/$(KERNEL_TARGET)/debug/kernel
 OS_NOPOKE_ELF  := target/os-fault-poke/$(KERNEL_TARGET)/debug/kernel
 OS_NOPULL_ELF  := target/os-fault-pull/$(KERNEL_TARGET)/debug/kernel
 OS_EARLYREAP_ELF := target/os-fault-earlyreap/$(KERNEL_TARGET)/debug/kernel
+OS_RTLATE_ELF := target/os-fault-rtlate/$(KERNEL_TARGET)/debug/kernel
+OS_RTLATE_IRQOFF_ELF := target/os-fault-rtlate-irqoff/$(KERNEL_TARGET)/debug/kernel
 
 # The OS kernel, plus a build with `fail-demo` (one test fails on purpose) that the
 # boot test uses to prove it can see a failure.
@@ -151,14 +154,15 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --test fp_claim_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
@@ -167,18 +171,41 @@ os-models:
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
-# Only the unit tests and the frame-database model run under Miri: the page-table and
-# address-space model tests take minutes there, and kcore forbids unsafe code, so
-# Miri has little to find in them.
-# Only the unit tests and the frame-database model run under Miri: the page-table and
+# Of kcore, only the unit tests and the frame-database model run under Miri: the page-table and
 # address-space model tests are minutes slow there, and kcore forbids unsafe code,
 # so Miri has little to find in them (the fake memory in the tests is safe code too).
+# `make os-miri` is all of it, one shard after the other (about six hours on a hosted runner). The soak runs it as the
+# shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
+# minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
+# refuses a file in none or in two).
+MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere
+MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
+MIRI_KSYS_3 := shootdown_model
+MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
+MIRI_IOMMU_4 := iopt_model queues ddt_model
+MIRI_IOMMU_5 := iova_props sim_conformance
+MIRI_IOMMU_6 := walkers
+MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:
-	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	$(MAKE) $(MIRI_SHARDS)
+os-miri-1:
+	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
+os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
-	cargo +nightly miri test -p ksys --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+os-miri-3:
+	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +nightly miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
+	cargo +nightly miri test -p ksys --doc --target-dir target/miri
 	cargo +nightly miri test -p klock --target-dir target/miri
-	cargo +nightly miri test -p iommucore --target-dir target/miri
+	cargo +nightly miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
+	cargo +nightly miri test -p iommucore --doc --target-dir target/miri
+os-miri-4:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
+os-miri-5:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
+os-miri-6:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
 
 # Tier 1 (smoke, OD83): the whole suite once, on the default (AIA) machine at four harts. The normal
 # kernel at four harts is also the fastest full run (35 s: waits overlap).
@@ -201,12 +228,13 @@ os-ktest: os-ktest-small os-ktest-4
 # one and two harts, without the tests marked `slow` in init/ktests.txt (the harness check first)
 os-ktest-small: kernel-main
 	OS_SHARD=k python3 scripts/os_boot_test.py --selftest-k
-	OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
+	# HD2: one hart under `aslr=off` (every placement the first fit; random placement runs at two and four harts)
+	OS_BOOT_ARGS="aslr=off" OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
 	# HD3: ten boots, at least six distinct slides and four distinct direct-map bases; `kaslr=off` gives one layout
 	python3 scripts/kaslr_check.py $(OS_ELF)
-	OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
-	# AB3 (CNT1): every counter starts 16 below 2^32, so the whole shard runs across the old 32-bit boundaries
-	OS_BOOT_ARGS="aslr=off ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+	# AB3 (CNT1): two harts with every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
+	# from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849)
+	OS_BOOT_ARGS="ff=tid:0xfffffff0,koid:0xfffffff0,objgen:0xfffffff0,handlegen:0xfffffff0,fptoken:0xfffffff0" OS_SHARD=k OS_KFAST=1 OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # four harts, every Kernel test
 os-ktest-4: kernel-main
@@ -314,7 +342,19 @@ os-boot-test-sched-neg: kernel
 	cd kernel && cargo build --features fault-skip-pull --target-dir ../target/os-fault-pull
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "starved thread" $(OS_NOPULL_ELF)
 	cd kernel && cargo build --features fault-early-reap --target-dir ../target/os-fault-earlyreap
-	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_EARLYREAP_ELF) teardown_with_threads_on_other_harts
+	# (T164: the control frees only the stack, as a premature free would; its poison, overwritten by the frames the thread pushes on its
+	# way out, stops the kernel at the next hand-out of the slot)
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "written after it was freed" $(OS_EARLYREAP_ELF)
+	# T284: a host pause is told from a kernel delay. The planted delay (every real-time wake 5 ms late, the interrupts on time) fails the
+	# latency test with and without the host-stall injector; the normal kernel passes the kernel-only boot with the emulator stopped for
+	# 20 ms about every 200 ms (the windows a pause covers are taken again, and the guest's own self-test shows the stalls land)
+	cd kernel && cargo build --features fault-rt-wake-late --target-dir ../target/os-fault-rtlate
+	OS_NEG_DETAIL="with three hogs running (bound: 4 ms" OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_RTLATE_ELF) realtime_thread_stays_responsive_under_load
+	OS_NEG_DETAIL="with three hogs running (bound: 4 ms" OS_HOST_STALL=20:200 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_RTLATE_ELF) realtime_thread_stays_responsive_under_load
+	# and the planted delay with interrupts off (5 ms on the probe's own hart): one hart late is not a pause, so it too fails on the bound
+	cd kernel && cargo build --features fault-rt-wake-late-irqoff --target-dir ../target/os-fault-rtlate-irqoff
+	OS_NEG_DETAIL="with three hogs running (bound: 4 ms" OS_HOST_STALL=20:200 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_RTLATE_IRQOFF_ELF) realtime_thread_stays_responsive_under_load
+	OS_HOST_STALL=20:200 OS_SHARD=k OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 
 os-boot-test-smp-neg: kernel os-interactive
 	cd kernel && cargo build --features fault-skip-shootdown --target-dir ../target/os-fault-shootdown
@@ -349,6 +389,9 @@ os-boot-test-nodisk: kernel
 os-boot-test-overflow: kernel-main
 	cd kernel && cargo build --features stack-overflow-demo --target-dir ../target/os-overflow
 	python3 scripts/os_boot_test.py --expect-panic "kernel stack overflow" $(OS_OVERFLOW_ELF)
+	# (and a fatal trap, an illegal instruction in kernel mode: its report goes through the panic writer, or it would print nothing, T150)
+	cd kernel && cargo build --features fatal-trap-demo --target-dir ../target/os-fatal
+	python3 scripts/os_boot_test.py --expect-panic "unexpected trap" $(OS_FATAL_ELF)
 
 # Benchmarks (slice B, SCHED-SMP-SPEC 6.1; soak tier): the suite's `##BENCH` lines at full length at one and four
 # harts, compared with the checked-in baseline (a 3x slowdown fails). The numbers are QEMU debug-build costs on whatever
@@ -357,7 +400,7 @@ os-boot-test-overflow: kernel-main
 # (3x on the machine that made the baseline; CI runners are several times slower, so soak.yml sets BENCH_RATIO=30: the futex pair numbers swing by 30 times between runs with where the pair is placed, T231, T232)
 BENCH_RATIO ?= 3
 os-bench: kernel-main
-	rm -f target/bench.tsv
+	python3 scripts/bench_compare.py --provenance > target/bench.tsv
 	OS_BENCH=target/bench.tsv OS_BENCH_FULL=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
 	OS_BENCH=target/bench.tsv OS_BENCH_FULL=1 OS_SMP=4 python3 scripts/os_boot_test.py $(OS_ELF)
 	python3 scripts/bench_compare.py target/bench.tsv bench/baseline.tsv --max-ratio $(BENCH_RATIO) --scaling-floor bench/scaling.tsv
@@ -368,14 +411,15 @@ os-bench: kernel-main
 # No disks (OS_DISK=0): under `sleep=off` guest time does not bound the host's disk I/O, so the block tests cannot be judged there (the
 # harness refuses the combination); the disk path through the IOMMU is the other Kernel boots' (os-ktest-small, os-ktest-4).
 os-count: kernel-main
-	rm -f target/count.tsv
+	python3 scripts/bench_compare.py --provenance > target/count.tsv
 	OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" OS_BENCH=target/count.tsv OS_BENCH_FULL=1 python3 scripts/os_boot_test.py $(OS_ELF)
 	python3 scripts/bench_compare.py target/count.tsv bench/counts.tsv --prefix count_ --max-ratio 1.25
 
 os-count-record: kernel-main
-	rm -f target/count.tsv
+	python3 scripts/bench_compare.py --provenance > target/count.tsv
 	OS_SHARD=k OS_KFAST=1 OS_SMP=1 OS_DISK=0 OS_ICOUNT="shift=0,sleep=off" OS_BENCH=target/count.tsv OS_BENCH_FULL=1 python3 scripts/os_boot_test.py $(OS_ELF)
-	awk -F'\t' '$$2 ~ /^count_/' target/count.tsv > bench/counts.tsv
+	# (the `#@` lines name the machine and the QEMU the counts were measured on, T195: bench_compare says when a run's differ)
+	awk -F'\t' '/^#@ / || $$2 ~ /^count_/' target/count.tsv > bench/counts.tsv
 
 # S9 Q30 (soak tier): the bulk TCP tests (fetch, httpd, echo) with the guest's network behind the lossy relay
 # (scripts/net_lossy_relay.py: loss 2%, duplication 1%, reordering 5%, delay 5 ms on TCP frames) for each seed, at two and four
@@ -397,7 +441,7 @@ OS_LATENCY_ELF := target/os-latency/$(KERNEL_TARGET)/debug/kernel
 # threshold is generous like `os-bench`'s)
 os-latency: kernel-main
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-latency
-	rm -f target/latency.tsv
+	python3 scripts/bench_compare.py --provenance > target/latency.tsv
 	OS_BENCH=target/latency.tsv OS_BENCH_FULL=1 OS_SHOW=latency: OS_SMP=4 python3 scripts/os_boot_test.py $(OS_LATENCY_ELF)
 	python3 scripts/bench_compare.py target/latency.tsv bench/latency.tsv --max-ratio $(BENCH_RATIO) --scaling-floor bench/scaling-latency.tsv
 
@@ -427,7 +471,7 @@ os-interactive: os-user
 
 # Boot the OS to its shell in this terminal (type `basic`; Ctrl-A then X leaves QEMU).
 os-run: os-interactive
-	qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_INTERACTIVE_ELF)
+	python3 scripts/host_cores.py --exec qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_INTERACTIVE_ELF)
 
 # The system as it is meant to be used (T48): optimised kernel and programs, no boot self-tests, no
 # test banners. `make os-release-run` boots it in this terminal; `os-release-smoke` boots it
@@ -439,7 +483,7 @@ os-release:
 	cd kernel && OS_USER_PROFILE=release CARGO_PROFILE_RELEASE_LTO=fat cargo build --release --features release --target-dir ../target/os-release-run
 
 os-release-run: os-release
-	qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_RELEASE_ELF)
+	python3 scripts/host_cores.py --exec qemu-system-riscv64 -machine virt,aia=aplic-imsic,iommu-sys=on -cpu rva23s64 -bios default -m 256M -nographic -serial mon:stdio -monitor none -kernel $(OS_RELEASE_ELF)
 
 os-release-smoke: os-release
 	python3 scripts/release_symbols.py --self-test
@@ -526,6 +570,15 @@ libc-gap: fetch-third-party
 docs-check:
 	python3 scripts/check_docs.py
 	python3 scripts/bench_compare.py --self-test
+	# T195: two boots at once get their own host fixture ports, and the kernel line tells each guest its own
+	python3 scripts/host_fixtures.py --self-test
+	# T284: the host-stall injector stops a process for the time asked, and says so (no emulator)
+	python3 scripts/host_stall.py --self-test
+	# OD183: a boot that would put more harts in flight than the host has cores is refused, and chaos packs its boots to fit (no emulator)
+	python3 scripts/host_cores.py --self-test
+	# T283: the tiers' summary and pieces, and the docs check's own rules for the workflows' dispatch inputs
+	python3 scripts/tier.py --self-test
+	python3 scripts/check_docs.py --self-test
 	# IOMMU-SPEC amendment 2026-11-27 part 2 (L7, OD175): the boot harness refuses a device that reads memory at a physical address
 	python3 scripts/refused_devices.py --self-test
 	python3 -I scripts/net_pcap_check.py net/tests/data/slirp-probe.pcap --self-test
@@ -560,35 +613,57 @@ SMOKE_TARGETS := $(FEATURE_TARGETS) home-boot-test os-boot-test-smoke os-ktest o
 smoke: $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the
-# owner asks for it (OD142): not nightly, not on a label, not by an agent on its own judgement. The boots are independent (each makes its own disk), so they run
-# in parallel (SOAK_JOBS, default 3; the tests follow the host clock, so do not oversubscribe a small machine).
+# owner asks for it (OD142): not nightly, not on a label, not by an agent on its own judgement. The targets run one at a time
+# (SOAK_JOBS, default 1, T195): the boots follow the host's clock, so several at once on one machine report timing failures that are
+# not bugs (the first full soak, 2026-11-21, at three at a time: eight targets failed that passed alone). `make soak` keeps going after a
+# failure and ends with one line per target (PASS or FAIL, its wall time, the log of a failing one under target/tier/).
 SOAK_TARGETS := os-bench os-latency os-boot-test os-boot-test-overflow os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-boot-test-loadaddr os-boot-test-sbi-console os-boot-test-entropy os-boot-test-lossy os-serial-test
-SOAK_JOBS ?= 3
+SOAK_JOBS ?= 1
 soak:
-	$(MAKE) -j$(SOAK_JOBS) $(SOAK_TARGETS)
+	python3 scripts/tier.py run "$(SOAK_JOBS)" "$(MAKE)" $(SOAK_TARGETS)
+
+# One soak target as a piece of at most two hours (STAB0, T283): `make soak-piece PIECE=os-boot-test-smp`. soak.yml's `piece` job runs it
+# when the owner dispatches the workflow with a `target`; a PIECE that is not one of SOAK_PIECES is refused. (SOAK_PIECES: the soak
+# targets, the parts soak.yml runs `os-boot-test` as, and the shards of Miri: `os-miri` itself is six hours, too long for a piece.)
+SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release $(MIRI_SHARDS)
+soak-piece:
+	# (the shell's $$PIECE, from the command line through the environment: never make's text pasted into the script before it is checked)
+	python3 scripts/tier.py piece "$$PIECE" $(SOAK_PIECES)
+	$(MAKE) $(PIECE)
 
 # Tier 3 (overnight): hours-long runs, started ONLY by the owner (OD142, KT6): `overnight.yml` has a manual trigger and nothing else.
 # Each KT item that adds a long run adds its target here, and `overnight.yml` runs it as a job. Never required to merge.
 OVERNIGHT_TARGETS := overnight-repeat-smp os-boot-test-checked os-chaos os-mutants os-coverage os-fuzz-host os-allocfail
-# 20 consecutive boots of the smp suite: the intermittent-failure hunt of OD140 (a red run is a work item the same day).
+# N (20) consecutive kernel-only boots at four harts: the intermittent-failure hunt of OD140 (a red run is a work item the same day). It
+# repeats `os-ktest-4`, the boot the epic gate runs (OD161, Q3 of T266); a piece of two hours is about N=20 on a hosted runner.
 overnight-repeat-smp:
-	$(MAKE) os-repeat TARGET=os-boot-test-smp N=20
+	$(MAKE) os-repeat TARGET=os-ktest-4 N=$(N)
+
+# One overnight target as a piece of at most two hours (STAB0, T283): `make overnight-piece PIECE=os-chaos CHAOS_SEEDS=1..10`,
+# `PIECE=overnight-repeat-smp N=10`, `PIECE=os-mutants PKG=kcore SHARD=3/8`. overnight.yml's `piece` job runs it when the owner
+# dispatches the workflow with a `target`; a PIECE that is not an overnight target, or a malformed variable, is refused.
+overnight-piece:
+	python3 scripts/tier.py piece "$$PIECE" $(OVERNIGHT_TARGETS)
+	$(MAKE) $(PIECE)
 
 # KT12: the release kernel with the debug assertions on, through the whole suite at four harts and the kernel-only shard at one, two and eight.
+# The eight-hart boot runs at min(8, the host's cores) (OD183: no more harts than cores): at eight on a host with eight cores or more (the
+# owner's laptop), at four on a hosted runner, and the log says so (`host_cores.py --cap`).
 OS_KCHK_ELF := target/os-kchecked/$(KERNEL_TARGET)/release-checked/kernel
 os-boot-test-checked:
 	$(MAKE) os-kchecked-build
 	OS_SHARD= OS_SMP=4 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
-	OS_SHARD=k OS_SMP=8 python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
+	smp=$$(python3 scripts/host_cores.py --cap 8 "os-boot-test-checked: the eight-hart kernel-only boot") && OS_SHARD=k OS_SMP=$$smp python3 scripts/os_boot_test.py $(OS_KCHK_ELF)
 os-kchecked-build:
 	cd init && cargo build --release
 	cd kernel && OS_USER_PROFILE=release cargo build --profile release-checked --target-dir ../target/os-kchecked
 
-# KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`SEEDS="1..200"` by default);
-# a failure prints its seed and keeps its log under target/chaos/. Overnight.
-CHAOS_SEEDS ?= 1..200
+# KT7: schedule perturbation. The kernel-only shard on a `chaos` kernel, one boot per seed and hart count (`CHAOS_SEEDS=1..20` by default: about 10 seeds fit a two-hour piece on a 4-core runner (OD183), so 20 fit the 300-minute overnight job; a larger range is run as pieces);
+# a failure prints its seed and keeps its log under target/chaos/. Overnight. The boots run side by side only while their harts fit the host's
+# cores, and the eight-hart ones only on a host of eight cores or more (OD183, `scripts/chaos.py`).
+CHAOS_SEEDS ?= 1..20
 OS_CHAOS_ELF := target/os-chaos/$(KERNEL_TARGET)/debug/kernel
 os-chaos:
 	cd init && cargo build
@@ -628,7 +703,7 @@ os-fuzz-host:
 # runs the first mode only. A failing case replays with `KALLOC_CHILD=<scenario>:<n>[:persist] cargo test -p ksys --test allocfail child_entry -- --exact --nocapture`.
 os-allocfail: os-user
 	KALLOC_PERSIST=1 cargo test --profile release-checked -p ksys --test allocfail every -- --nocapture
-	# the guest half: a kernel whose heap fails the N-th allocation of an armed thread, and the suite's `kernel_allocation_failure_sweep` over six scenarios
+	# the guest half: a kernel whose heap fails the N-th allocation of an armed thread, and the suite's `kernel_allocation_failure_sweep` over its scenarios
 	cd kernel && cargo build --features fault-alloc --target-dir ../target/os-fault-alloc
 	OS_REQUIRE_LINE="alloc sweep: map and touch" OS_BOOT_ARGS="kaslr=off aslr=off" OS_SHARD=k OS_SMP=1 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py target/os-fault-alloc/$(KERNEL_TARGET)/debug/kernel
 

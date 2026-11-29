@@ -10,12 +10,11 @@ monitor (`screendump`, no window needed) must show the picture pixel by pixel:
 a white outline, a red interior, a black background.
 """
 import os
-import socket
 import sys
 import tempfile
 import time
 
-from boot_test import boot, check
+from boot_test import boot, check, monitor_command, monitor_socket
 
 WIDTH, HEIGHT = 640, 480
 WHITE, RED, BLACK = (255, 255, 255), (255, 0, 0), (0, 0, 0)
@@ -29,22 +28,6 @@ LINES = [
     b"setpc 4\r",                  # red
     b"fill\r",
 ]
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def monitor_command(port: int, command: str) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as m:
-        m.settimeout(5)
-        buffer = b""
-        while b"(qemu)" not in buffer:
-            buffer += m.recv(4096)
-        m.sendall(command.encode() + b"\n")
-        time.sleep(1.0)  # screendump writes the file before returning
 
 
 def read_ppm(path: str):
@@ -80,7 +63,7 @@ def main() -> int:
         return 2
     if ctrl_c(sys.argv[1]):
         return 1
-    port = free_port()
+    monitor, monitor_path = monitor_socket()
     shot = os.path.join(tempfile.mkdtemp(), "screen.ppm")
     state = {"grabbed": False}
 
@@ -89,7 +72,7 @@ def main() -> int:
             return False
         if not state["grabbed"]:
             time.sleep(0.5)  # let QEMU's display refresh pick up the pixels
-            monitor_command(port, f"screendump {shot}")
+            monitor_command(monitor_path, f"screendump {shot}")
             state["grabbed"] = True
         return True
 
@@ -101,7 +84,7 @@ def main() -> int:
         menu_choice=b"2",
         timeout=40,
         extra_args=["-device", "ramfb"],
-        monitor=f"tcp:127.0.0.1:{port},server,nowait",
+        monitor=monitor,
         stop_when=[lambda t: state["grabbed"]],
     )
     status = check(

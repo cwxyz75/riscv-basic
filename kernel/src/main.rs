@@ -27,6 +27,7 @@ mod interactive;
 mod kmem;
 mod kstack;
 mod latency;
+mod pause;
 mod percpu;
 mod report;
 #[cfg(not(feature = "release"))]
@@ -82,7 +83,7 @@ impl Tally {
 }
 
 #[no_mangle]
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // First of all: this hart's record in `tp` (the trap entry and the console's lock need it, so a panic in what follows can still print).
     percpu::bind(0, hart_id);
@@ -130,6 +131,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     });
 
     heap::init();
+    dtb::init_chosen(); // (the command line and the seeds' places, found once: the tree is parsed by boot code only, KT13)
     trap::init();
     dtb::init_timebase(); // (the clock's rate: before anything reads the time)
     entropy::init(hart_id); // (HD1: the pool is seeded before any address is chosen)
@@ -188,7 +190,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     user::install_hooks(); // (the address-space locks run on this machine's interrupt state and order checker)
     user::reserve_scratch();
     bkl::enforce();
-    // The other harts join the scheduler (each adopts its boot context as its idle thread).
+    user::init_state(); // (built here, on the boot stack, not by the first thread to touch it: KT13)
+                        // The other harts join the scheduler (each adopts its boot context as its idle thread).
     {
         let deadline = timer::now()
             + timer::cycles_from_ns(2_000_000_000 + 100_000_000 * smp::started() as u64);
@@ -208,6 +211,14 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         &alloc::format!("scheduler_class_is_{}", class.replace('-', "_")),
         Ok(()),
     );
+    // (T284: the injector's self-test, only when the harness stops the emulator on purpose and says so on the kernel line)
+    #[cfg(not(feature = "release"))]
+    if dtb::boot_arg_value("hoststall=").is_some() {
+        match sched_tests::a_host_stall_is_seen_by_the_guest() {
+            Ok(()) => tally.record("a_host_stall_is_seen_by_the_guest", Ok(())),
+            Err(detail) => tally.record("a_host_stall_is_seen_by_the_guest", Err(&detail)),
+        }
+    }
     #[cfg(not(feature = "release"))]
     for (name, test) in sched_tests::TESTS.iter().chain(sched_tests::PRIORITY_TESTS) {
         match test() {
@@ -235,6 +246,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         );
         thread::join(t);
     }
+    #[cfg(feature = "fatal-trap-demo")]
+    arch::illegal_instruction();
     #[cfg(not(feature = "release"))]
     for (name, test) in smp_tests::TESTS.iter() {
         match test() {
@@ -277,35 +290,44 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     finisher::exit(tally.fail == 0)
 }
 
-/// The words on the panicking thread's kernel stack that point into the kernel's code, innermost first: the return addresses of the calls that led here, among a few
-/// stale ones (T233: a panic whose location is the standard library's says nothing of its caller; resolve these with `llvm-addr2line -e <kernel ELF>`). Only a thread
-/// that entered from user mode has a known stack top (`PerHart.kstack_top`); on any other the list is empty. Reads nothing outside `[sp, kstack_top)`.
+/// The words on the panicking code's stack that point into the kernel's code, innermost first: the return addresses of the calls that led here, among a few
+/// stale ones (T233: a panic whose location is the standard library's says nothing of its caller; resolve these with `scripts/resolve_trace.py`). The stack is
+/// found from `sp` (T266, `kcore::stackwalk`): a thread's kernel stack (a user thread's or a kernel thread's) by the slot arithmetic of the stack window, else
+/// this hart's boot stack (its idle loop) or its emergency stack. Reads nothing outside `[sp, top)` of that one stack; on any other `sp` the list is empty.
+/// The addresses are **link** addresses (the image's KASLR slide taken off, as the fatal-trap report and the `leak:` lines print them, HD3), so the tools
+/// resolve them against the ELF directly; the shipped release build prints none (it prints no address at all).
 struct Trace;
 
 impl core::fmt::Display for Trace {
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: addresses below 2^56; the loop stays inside [sp, top) and counts to at most 32
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: addresses below 2^64 - 8; the loop stays inside [sp, top) and counts to at most 32
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let sp = arch::stack_pointer() & !7;
-        let top = percpu::this()
-            .kstack_top
-            .load(core::sync::atomic::Ordering::Relaxed) as usize;
-        let text = kmem::sections().text;
-        // (a kernel stack is one slot: `sp` and `top` must be in the same one, or `top` is another thread's and the walk would cross a guard page, T240)
-        let slot = abi::layout::KSTACK_SLOT_BYTES as usize;
-        if top == 0
-            || top <= sp
-            || top - sp > abi::layout::KSTACK_BYTES as usize
-            || (top - 1) / slot != sp / slot
-        {
+        if cfg!(all(feature = "release", not(feature = "release-suite"))) {
             return Ok(());
         }
+        let here = percpu::this();
+        let index = here.index.load(core::sync::atomic::Ordering::Relaxed);
+        let emergency_top = here
+            .emergency_top
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let emergency = (
+            emergency_top.saturating_sub(percpu::EMERGENCY_BYTES as u64),
+            emergency_top,
+        );
+        let boot = smp::boot_stack(index).unwrap_or((0, 0));
+        let Some((sp, top)) =
+            kcore::stackwalk::live_stack(arch::stack_pointer() as u64, &[boot, emergency])
+        else {
+            return Ok(());
+        };
+        let text = kmem::sections().text;
         write!(f, " [stack")?;
         let (mut at, mut shown) = (sp, 0);
         while at + 8 <= top && shown < 32 {
-            // SAFETY: `at` is 8-aligned and in `[sp, top)`, the live part of this hart's kernel stack, which is mapped and 8-byte readable.
+            // SAFETY: `at` is 8-aligned and in `[sp, top)`, the live part of the stack this code runs on (`kcore::stackwalk::live_stack`: the mapped upper half of
+            // a kernel-stack slot, or this hart's boot or emergency stack, statics of the image), so it is mapped and 8-byte readable.
             let w = unsafe { core::ptr::read_volatile(at as *const u64) };
             if w >= text.0 && w < text.1 {
-                write!(f, " {w:#x}")?;
+                write!(f, " {:#x}", w.wrapping_sub(arch::slide()))?;
                 shown += 1;
             }
             at += 8;

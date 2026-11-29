@@ -1,10 +1,8 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
 use super::*;
+use kcore::sched2::MS;
 
-#[allow(clippy::expect_used)]
-// INVARIANT: the start record was registered by the spawner for this token, and the process of a running thread exists (both under the big lock)
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
 pub(super) fn user_thread_main(token: usize) {
     let top = thread::current_stack_top();
     // Interrupts stay off from here until `enter_user` is in U-mode: a kill that arrives in
@@ -13,37 +11,7 @@ pub(super) fn user_thread_main(token: usize) {
     // jump to user mode (nothing user-visible runs under it).
     let _ = irq::save_and_disable();
     crate::bkl::lock();
-    let (ts, killed) = {
-        with_state(|s| {
-            let ts = s
-                .starts
-                .remove(&token)
-                .expect("a thread start was registered");
-            // (KT9: the spawner registered the thread, with its record, its register image and the donation graph's node, in the section that
-            // made it: all that is left here is what only the thread's own first slice can do)
-            let tid = thread::current();
-            // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
-            if let Some(p) = s.procs.get(&ts.pid) {
-                thread::set_job(tid, thread::job_sched().tag(p.job.index()));
-            }
-            let p = s
-                .procs
-                .get_mut(&ts.pid)
-                .expect("a process lives while one of its threads does");
-            // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
-            // no table yet): clamp it now (PR1; review of task 8).
-            let max = kmem::jobs()
-                .jobs
-                .sched(p.job)
-                .map_or(63, |j| j.max_prio)
-                .max(1);
-            let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
-            if late_clamp {
-                thread::set_priority(thread::current(), max);
-            }
-            (ts, p.killed)
-        })
-    };
+    let (ts, killed) = take_start(token);
     // Killed before it ever ran: it never runs user code.
     if let Some(code) = killed {
         crate::bkl::unlock();
@@ -69,10 +37,72 @@ pub(super) fn user_thread_main(token: usize) {
     // The address space's token is taken last, here, with interrupts off and the lock held and nothing that can sleep or switch between
     // this and `enter_user`: a tag taken earlier could be stale by now (the thread may have slept in a stopped process or been moved to
     // another hart after a generation turned), and the hart's generation flush belongs to the hart that enters (L18).
-    let token = with_state(|s| {
+    let token = enter_token(ts.pid);
+    crate::percpu::this()
+        .active_aspace
+        .store(token, Ordering::SeqCst);
+    crate::percpu::this()
+        .cur_pid
+        .store(ts.pid, Ordering::Relaxed); // (the lock-free calls read it: L14)
+                                           // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
+                                           // (loads from this thread's stack and CSR writes) run before `sret`.
+                                           // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
+                                           // vector state loaded if a write gave it any, in this hart's entry frame
+    let entry_frame = entry_frame_of(&ts);
+    crate::bkl::unlock();
+    user_mode_entered();
+    // SAFETY: the contract of `enter_user_frame`: `entry_frame` is this hart's static entry frame (it does not overlap the stack), `token` was taken under the
+    // object lock above, with no switch point after it, and names the live root of this thread's own process (upper half the kernel's), `top` is the top of this
+    // thread's own kernel stack, interrupts are off and no lock is held (the object lock was dropped just above); the call switches to that space and drops to
+    // U-mode with the image, and never returns (T242).
+    unsafe { crate::arch::enter_user_frame(entry_frame, token, top) }
+}
+
+/// The new thread's start record (taken out of the table) and the kill mark of its process, with its job's CPU account and its priority clamp
+/// set (each step of `user_thread_main` a frame of its own: KT13).
+#[allow(clippy::expect_used)]
+// INVARIANT: the start record was registered by the spawner for this token, and the process of a running thread exists (both under the big lock)
+#[inline(never)]
+fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
+    with_state(|s| {
+        let ts = s
+            .starts
+            .remove(&token)
+            .expect("a thread start was registered");
+        // (KT9: the spawner registered the thread, with its record, its register image and the donation graph's node, in the section that
+        // made it: all that is left here is what only the thread's own first slice can do)
+        let tid = thread::current();
+        // (its CPU time is charged to its process's job from its first slice on: SCHED-SMP-SPEC 4.10)
+        if let Some(p) = s.procs.get(&ts.pid) {
+            thread::set_job(tid, thread::job_sched().tag(p.job.index()));
+        }
+        let p = s
+            .procs
+            .get_mut(&ts.pid)
+            .expect("a process lives while one of its threads does");
+        // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
+        // no table yet): clamp it now (PR1; review of task 8).
+        let max = kmem::jobs()
+            .jobs
+            .sched(p.job)
+            .map_or(63, |j| j.max_prio)
+            .max(1);
+        let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
+        if late_clamp {
+            thread::set_priority(thread::current(), max);
+        }
+        (ts, p.killed)
+    })
+}
+
+/// The address-space token the thread enters user mode with, its process's space and library published for this hart's lock-free paths.
+#[allow(clippy::expect_used)] // INVARIANT: the process of a running thread exists (under the big lock)
+#[inline(never)]
+fn enter_token(pid: u64) -> u64 {
+    with_state(|s| {
         let UserState { asids, procs, .. } = s;
         let p = procs
-            .get_mut(&ts.pid)
+            .get_mut(&pid)
             .expect("a process lives while one of its threads does");
         crate::percpu::this().cur_as.store(
             alloc::sync::Arc::as_ptr(&p.aspace).cast_mut(),
@@ -85,59 +115,57 @@ pub(super) fn user_thread_main(token: usize) {
             .cur_lib_end
             .store(p.libsys.text_end, Ordering::Relaxed);
         install_token_of(asids, p)
+    })
+}
+
+/// This hart's entry frame, written with the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at
+/// registration), with its FP and vector state loaded if a write gave it any (EX1).
+#[inline(never)]
+fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
+    let hart = crate::percpu::this().index.load(Ordering::Relaxed);
+    // SAFETY: the pointer is to this hart's one element, made without a reference to the array (the others' elements may be read by their harts
+    // meanwhile: a hart reads its own in `enter_user_frame`, after it dropped the lock), and the hart index is below the array's length (one element per hart). This hart alone writes it:
+    // the object lock is held and interrupts are off, the hart index was read after the last switch point of this thread, and the element is read
+    // again only by this hart's own `enter_user_frame` (T242), so this is the one reference to it while it lives. (Written in place, not built on the
+    // stack and copied: KT13.)
+    let slot = unsafe {
+        &mut *ENTRY_FRAMES
+            .0
+            .get()
+            .cast::<crate::trap::TrapFrame>()
+            .add(hart)
+    };
+    let written = with_state(|s| {
+        s.thread_mut(thread::current())
+            .and_then(|t| t.initial_regs.take())
     });
-    crate::percpu::this()
-        .active_aspace
-        .store(token, Ordering::SeqCst);
-    crate::percpu::this()
-        .cur_pid
-        .store(ts.pid, Ordering::Relaxed); // (the lock-free calls read it: L14)
-                                           // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
-                                           // (loads from this thread's stack and CSR writes) run before `sret`.
-                                           // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
-                                           // vector state loaded if a write gave it any, in this hart's entry frame
-    let entry_frame = {
-        let image = with_state(|s| {
-            s.thread_mut(thread::current())
-                .and_then(|t| t.initial_regs.take())
-                .map(kcore::fbox::FBox::into_inner)
-        });
-        let image = image.unwrap_or_else(|| {
-            let mut regs = ksys::initial_general(
-                ts.entry,
-                ts.sp,
-                ts.arg,
-                ts.tp,
-                if ts.spawned { thread::current() } else { 0 },
-            );
-            regs[11] = ts.a2;
-            regs
-        });
-        let mut frame = crate::trap::TrapFrame::from_general(&image);
-        crate::fp::mark_present(thread::current(), &mut frame);
-        crate::fp::return_to_user_held(&mut frame);
-        let hart = crate::percpu::this().index.load(Ordering::Relaxed);
-        // SAFETY: the pointer is to this hart's one element, made without a reference to the array (the others' elements may be read by their harts
-        // meanwhile: a hart reads its own in `enter_user_frame`, after it dropped the lock), and the hart index is below the array's length (one element per hart). This hart alone writes it:
-        // the object lock is held and interrupts are off, the hart index was read after the last switch point of this thread, and the element is read
-        // again only by this hart's own `enter_user_frame` (T242).
-        unsafe {
-            let slot = ENTRY_FRAMES
-                .0
-                .get()
-                .cast::<crate::trap::TrapFrame>()
-                .add(hart);
-            *slot = frame;
-            slot as *const crate::trap::TrapFrame
+    let made;
+    let image: &[u64; 32] = match &written {
+        Some(image) => image,
+        None => {
+            made = start_image(ts);
+            &made
         }
     };
-    crate::bkl::unlock();
-    user_mode_entered();
-    // SAFETY: the contract of `enter_user_frame`: `entry_frame` is this hart's static entry frame (it does not overlap the stack), `token` was taken under the
-    // object lock above, with no switch point after it, and names the live root of this thread's own process (upper half the kernel's), `top` is the top of this
-    // thread's own kernel stack, interrupts are off and no lock is held (the object lock was dropped just above); the call switches to that space and drops to
-    // U-mode with the image, and never returns (T242).
-    unsafe { crate::arch::enter_user_frame(entry_frame, token, top) }
+    *slot = crate::trap::TrapFrame::from_general(image);
+    crate::fp::mark_present(thread::current(), slot);
+    crate::fp::return_to_user_held(slot);
+    slot as *const crate::trap::TrapFrame
+}
+
+/// The registers a thread starts from when no image was written for it: its entry, stack, arguments and thread pointer.
+#[allow(clippy::indexing_slicing)] // INVARIANT: a general image has 32 words
+#[inline(never)]
+fn start_image(ts: &ksys::ThreadStart) -> [u64; 32] {
+    let mut regs = ksys::initial_general(
+        ts.entry,
+        ts.sp,
+        ts.arg,
+        ts.tp,
+        if ts.spawned { thread::current() } else { 0 },
+    );
+    regs[11] = ts.a2;
+    regs
 }
 
 /// A hart's frame for the drop to user mode: the register image a new thread starts from is built here (not on the stack the assembly then
@@ -154,7 +182,7 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
     thread::join(tid);
     // Other threads of the process may outlive the first one.
     while locked_state(|s| s.procs.get(&pid).map_or(0, |p| p.threads_alive)) > 0 {
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     teardown(pid)
 }
@@ -173,18 +201,24 @@ pub(super) fn teardown(pid: u64) -> i32 {
         // does the teardown.
         return i32::MIN;
     };
+    dying::note(pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
     let code = process.exit_code.or(process.killed).unwrap_or(i32::MIN);
     // The process is private to this thread now: let the big lock go **completely** for the two long steps. A thread that comes here from a trap holds it at
     // depth 1 (and a nested critical section is at depth 2, which never reaches a switch point), so without this the slices below would be slices of
     // one hold. The slices take it themselves, one at a time (`irq::without` ends in a switch point at depth 1); nothing here holds a borrow of the state.
     let depth = crate::bkl::release_all();
+    crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_objects(&mut process, code);
     // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are detached and emptied now, before its memory
     // goes: the cleanup begins each destruction under the object lock, the drain completes it with no lock held
+    crate::chaos::point(crate::chaos::Point::Teardown);
+    dying::note(pid, dying::Stage::Iommu);
     super::wake::cleanup_dead();
     crate::iommu::drain();
+    dying::note(pid, dying::Stage::Memory);
     teardown_memory(process);
+    dying::done(pid);
     crate::bkl::reacquire(depth);
     kmem::flush_tlb();
     notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
@@ -222,8 +256,9 @@ const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process, code: i32) {
-    // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them
-    loop {
+    // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them.
+    // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
+    let mark = loop {
         let done = locked_state(|s| {
             let done = process.handles.drain_some(&mut s.objs, TEARDOWN_HANDLES);
             if done {
@@ -235,38 +270,38 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
                 }
                 // (the process's handles were drained: a job exception channel it held the user end of is reaped now)
                 ksys::exception::reap_closed_job_channels(s);
+                return Some(s.objs.sweep_epoch());
             }
-            done
+            None
         });
-        if done {
-            break;
+        if let Some(mark) = done {
+            break mark;
         }
         irq::window(); // (T206: interrupts are taken between the slices)
-    }
+    };
     // 2. anything still alive that nothing can reach (reference cycles): the sweep as the state machine of MM10, a slice per critical section. The roots
     // are shaded a process table per slice (T206), the kernel's own table last; a handle made or moved once the sweep has begun marks its object (that is
-    // what the machine's barrier is for). A sweep another
-    // call started (with older roots) is finished first, a slice at a time.
+    // what the machine's barrier is for). Any sweep that began after the drain above collects what this process left, whoever began it: a running sweep
+    // is helped a slice at a time, and one is begun only when none has begun since the drain (T265, T278: many processes ending at once share sweeps
+    // instead of each running a pass over every live object after the others).
     loop {
-        let began = locked_state(|s| {
-            if s.objs.sweep_active() {
-                s.sweep_slice(TEARDOWN_SWEEP);
-                return false;
+        let covered = locked_state(|s| {
+            match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active()) {
+                kcore::object::CollectStep::Covered => true,
+                kcore::object::CollectStep::Help => {
+                    let _ = s.sweep_slice(TEARDOWN_SWEEP);
+                    false
+                }
+                kcore::object::CollectStep::Start => {
+                    // (with no room for the root list no sweep begins, T177: tried again after the window)
+                    let _ = s.sweep_start();
+                    false
+                }
             }
-            s.sweep_start()
         });
-        if began {
+        if covered {
             break;
         }
-        irq::window();
-    }
-    while locked_state(|s| {
-        s.objs.sweep_active()
-            && !matches!(
-                s.sweep_slice(TEARDOWN_SWEEP),
-                kcore::object::SweepStep::Done(_)
-            )
-    }) {
         irq::window();
     }
     // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section)
@@ -292,14 +327,29 @@ const TEARDOWN_CHUNK: u64 = 64;
 /// its space, no call can name it), so what is left is the memory locks, taken for one chunk of at most `TEARDOWN_CHUNK` pages at a time and let go
 /// between chunks, which are switch points even for a caller whose trap left interrupts off, so that no section is proportional to what the process
 /// mapped or owned. Each chunk is shot down before its locks are let go (TLB2).
-#[allow(clippy::large_stack_frames)]
-// KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
 #[inline(never)]
 pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
-    let mut process = process.into_inner();
+    // (the process stays in its box while the teardown works on it: only the end takes its cell out, KT13)
+    let mut process = process;
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
-    let mut cell = process.aspace;
-    let mut aspace = klock::aslock::AsCell::vacate(&mut cell);
+    let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
+    teardown_mappings(aspace);
+    teardown_vmos(&mut process);
+    // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
+    super::calls::drain_dying();
+    // 3. what the process was charged
+    crate::chaos::point(crate::chaos::Point::Teardown);
+    teardown_credits(&process);
+    // (the cell is taken by a reference of its own, and the record is dropped in its box: `into_inner` would copy the whole record onto this
+    // stack, KT13; once the box is gone the pool's cell has this one holder again)
+    let cell = alloc::sync::Arc::clone(&process.aspace);
+    drop(process);
+    any_state(|s| s.return_as_cell(cell));
+}
+
+/// `teardown_memory`, part 1.
+#[inline(never)]
+fn teardown_mappings(mut aspace: kcore::aspace::AddressSpace) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a switch point (X4: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick's switch is taken)
@@ -328,6 +378,11 @@ pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
         }
         irq::restore(was);
     }
+}
+
+/// `teardown_memory`, part 2.
+#[inline(never)]
+fn teardown_vmos(process: &mut Process) {
     // 2. the VMOs the process owned: the pages of one that nothing else holds go back in chunks, then the VMO itself
     // (popped one at a time, from the process's own lists: nothing is collected, so this cannot fail for want of memory: T248)
     loop {
@@ -367,9 +422,11 @@ pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
         let k = kmem::mem();
         let _ = k.vmos.release(k.mm, k.jobs, id);
     }
-    // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
-    super::calls::drain_dying();
-    // 3. what the process was charged
+}
+
+/// `teardown_memory`, part 3: the credits of what the process was charged.
+#[inline(never)]
+fn teardown_credits(process: &Process) {
     let k = kmem::mem();
     let tables: u64 = process.table_charge.values().sum();
     k.jobs.credit(process.job, Resource::Pages, tables);
@@ -380,8 +437,6 @@ pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
     );
     k.jobs.credit(process.job, Resource::Processes, 1);
     k.jobs.release(process.job);
-    drop(k);
-    any_state(|s| s.return_as_cell(cell));
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
@@ -414,63 +469,25 @@ pub(super) fn exit_process(code: i32) -> ! {
 /// and the process ends when the last thread does. The process is torn down by its last thread
 /// (a process started by `process_start`), or by `finish` (one the kernel started).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: threads_alive >= 1 for a thread that is leaving
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
 pub(super) fn leave(code: i32, whole: bool) -> ! {
     if whole {
         LAST_EXIT_CYCLES.store(crate::timer::now(), Ordering::SeqCst);
     }
-    let me = any_state(|s| {
-        let tid = thread::current();
-        crate::fp::thread_gone(tid);
-        // (the thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt)
-        s.waits.retire(tid);
-        let rec = s.unregister_thread(tid);
-        sync_interrupts(s);
-        sync_suspends(s);
-        let rec = rec?;
-        let pid = rec.pid;
-        crate::heap::nofail(|| pi_thread_gone(s, tid, pid)); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23)
-        let UserState { objs, procs, .. } = s;
-        let p = procs.get_mut(&pid)?;
-        p.live_tids.remove(&tid);
-        // A code the process was already given by a kill wins over this thread's own.
-        let code = p.killed.unwrap_or(code);
-        let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
-        let tobj = rec.obj;
-        ipc::thread_cpu_final(objs, tobj, p.obj, cpu);
-        if let Some(o) = tobj {
-            ipc::thread_mark_terminated(objs, o, code);
-        }
-        p.threads_alive -= 1;
-        credit_thread(kmem::jobs().jobs, p.job);
-        if !whole {
-            // (a whole-process exit leaves the stacks to the teardown)
-            free_spawn_stack(p, tid);
-        }
-        if whole {
-            p.exit_code.get_or_insert(code);
-            p.killed.get_or_insert(code);
-            bump_attention();
-            // (siblings spinning in user mode on other harts must be told: with no periodic tick (L13) nothing else would stop them)
-            if !cfg!(feature = "fault-skip-kill-ipi") {
-                crate::smp::kick_others();
-            }
-        } else if p.threads_alive == 0 {
-            p.exit_code.get_or_insert(code);
-        }
-        Some((pid, p.detached, p.threads_alive))
-    });
+    let me = any_state(|s| leave_record(s, code, whole));
     match me {
-        Some((pid, _, alive)) if alive > 0 => {
-            notify(); // waiters on this thread
-                      // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it). A plain `thread_exit`
-                      // changes nothing a sibling waits on, and waking all of them on every exit is quadratic in the thread count: 2047 exits took
-                      // minutes at four harts
-            if whole {
+        Some((pid, _, alive, first)) if alive > 0 => {
+            // (the siblings first: this leave is now the only one that will wake them, so nothing comes between the mark and the wake)
+            if first {
                 wake_threads_of(pid);
             }
+            notify(); // waiters on this thread
+                      // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the
+                      // leave that marked it so. A plain `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill,
+                      // which woke them all as it marked it, or by an earlier whole exit, which did the same) every sibling has been woken and sees the
+                      // mark before it sleeps again. Waking all of them on every exit is quadratic in the thread count: 2047 exits took minutes at
+                      // four harts, and so did a kill of a process with 2000 suspended threads, each of which woke the rest as it died (T290)
         }
-        Some((pid, true, _)) => {
+        Some((pid, true, _, _)) => {
             teardown(pid);
         }
         // the last thread of a kernel-started process: `finish` tears it down, but waiters
@@ -478,6 +495,59 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
         _ => notify(),
     }
     thread::exit()
+}
+
+/// `leave` under the object lock: the thread's record goes, its CPU time and end are recorded, and (with `whole`) its process is marked ending.
+/// Its process's id, whether it is detached, how many of its threads are left, and whether this leave is the one that marked the process ending
+/// (a whole exit of a process no kill or earlier whole exit had marked: its siblings are to be woken); `None` for a thread with no record.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: threads_alive >= 1 for a thread that is leaving
+#[inline(never)]
+fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize, bool)> {
+    let tid = thread::current();
+    let (pid, tobj) = retire_thread(s, tid)?;
+    crate::heap::nofail(|| pi_thread_gone(s, tid, pid)); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23)
+    let UserState { objs, procs, .. } = s;
+    let p = procs.get_mut(&pid)?;
+    p.live_tids.remove(&tid);
+    // A code the process was already given by a kill wins over this thread's own.
+    let code = p.killed.unwrap_or(code);
+    let first = whole && p.killed.is_none();
+    let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
+    ipc::thread_cpu_final(objs, tobj, p.obj, cpu);
+    if let Some(o) = tobj {
+        ipc::thread_mark_terminated(objs, o, code);
+    }
+    p.threads_alive -= 1;
+    credit_thread(kmem::jobs().jobs, p.job);
+    if !whole {
+        // (a whole-process exit leaves the stacks to the teardown)
+        free_spawn_stack(p, tid);
+    }
+    if whole {
+        p.exit_code.get_or_insert(code);
+        p.killed.get_or_insert(code);
+        dying::note(pid, dying::Stage::Ending);
+        bump_attention();
+        // (siblings spinning in user mode on other harts must be told: with no periodic tick (L13) nothing else would stop them)
+        if !cfg!(feature = "fault-skip-kill-ipi") {
+            crate::smp::kick_others();
+        }
+    } else if p.threads_alive == 0 {
+        p.exit_code.get_or_insert(code);
+    }
+    Some((pid, p.detached, p.threads_alive, first))
+}
+
+/// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its
+/// thread object, `None` for a thread with no record.
+#[inline(never)]
+fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
+    crate::fp::thread_gone(tid);
+    s.waits.retire(tid);
+    let rec = s.unregister_thread(tid);
+    sync_interrupts(s);
+    sync_suspends(s);
+    rec.map(|r| (r.pid, r.obj))
 }
 
 /// Whether the calling thread has a pending `thread_interrupt` (for wait conditions; interrupts are off or the lock is held).

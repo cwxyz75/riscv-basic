@@ -254,6 +254,15 @@ pub mod timer {
     pub fn now() -> u64 {
         unimplemented!()
     }
+    pub fn ns_from_cycles(cycles: u64) -> u64 {
+        unimplemented!()
+    }
+    pub fn ns_at(cycles: u64) -> u64 {
+        unimplemented!()
+    }
+    pub fn write_raw(cycles: u64) {
+        unimplemented!()
+    }
     pub fn start() {
         unimplemented!()
     }
@@ -425,6 +434,10 @@ pub mod cpu {
         unimplemented!()
     }
     pub fn seed_csr_read() -> usize {
+        unimplemented!()
+    }
+    #[cfg(feature = "fatal-trap-demo")]
+    pub fn illegal_instruction() {
         unimplemented!()
     }
     pub fn cpu_idle() {

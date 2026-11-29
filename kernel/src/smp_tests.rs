@@ -6,6 +6,7 @@ use crate::{smp, thread};
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::Ordering;
+use kcore::sched2::MS;
 
 type Test = (&'static str, fn() -> Result<(), String>);
 
@@ -48,7 +49,7 @@ fn rt_probe(n: usize) {
 /// SCHED-SMP-SPEC task 11: as many real-time threads as there are harts, all above the thread that starts them, all free to
 /// run anywhere, take every hart at once (each waits for the others to arrive, so one hart running two of them in turn would
 /// time out): the push marks and pulls spread them, and the starting thread is preempted to make room.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn rt_threads_take_the_harts() -> Result<(), String> {
     let n = smp::started();
     RT_ARRIVED.store(0, Ordering::SeqCst);
@@ -107,14 +108,14 @@ fn wake_deltas(n: usize) -> alloc::vec::Vec<u64> {
             + percpu::hart(h).idle_suspend.load(Ordering::Relaxed)
     };
     let before: alloc::vec::Vec<u64> = (0..n).map(entries).collect();
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     (0..n)
         .map(|h| entries(h).saturating_sub(before[h]))
         .collect()
 }
 
 /// PM4 (KERNEL-V1-SPEC 5.6): two light periodic threads on four harts. Under `pack` at most two harts leave idle; under `spread` they sit on separate harts.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn pack_keeps_light_threads_on_few_harts() -> Result<(), String> {
     let n = smp::started();
     if n < 4 {
@@ -157,7 +158,7 @@ fn light_pair_harts(n: usize) -> usize {
             thread::spawn_free("light_b", 20, periodic_light, 0),
         )
     });
-    thread::sleep_ticks(20); // (let them settle in)
+    thread::sleep_ns(20 * MS); // (let them settle in)
     let took = harts_with_wakes(n);
     SLEEPER_STOP.store(true, Ordering::Relaxed);
     thread::join(a);
@@ -194,7 +195,7 @@ fn hart_window_snapshot(n: usize) -> alloc::vec::Vec<[u64; 7]> {
 }
 
 /// The window between two snapshots, per hart: the first five counters as deltas, then running and state as they ended.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB in a test (the formatting's temporaries), run only on a failure, no recursion
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn hart_window_report(a: &[[u64; 7]], b: &[[u64; 7]], elapsed_ns: u64) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();
@@ -220,7 +221,7 @@ fn hart_window_report(a: &[[u64; 7]], b: &[[u64; 7]], elapsed_ns: u64) -> String
 
 /// PM1 (KERNEL-V1-SPEC 5.3): harts go offline and come back in a random order while sleepers keep waking (their timers migrate), the last online hart refuses, and the
 /// offline hart takes no wakes and shows as offline; everything is online again at the end.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn harts_go_offline_and_come_back() -> Result<(), String> {
     use crate::percpu::{HART_OFFLINE, HART_ONLINE};
     let n = smp::started();
@@ -233,7 +234,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
         .collect();
     let state = |h: usize| percpu::hart(h).hart_state.load(Ordering::Acquire);
     let b0 = TICKS.load(Ordering::Relaxed);
-    thread::sleep_ticks(10);
+    thread::sleep_ns(10 * MS);
     let baseline = TICKS.load(Ordering::Relaxed) - b0; // (wakes in 10 ms with every hart online)
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut result = Ok(());
@@ -253,11 +254,32 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
                 + percpu::hart(h).idle_suspend.load(Ordering::Relaxed)
         };
         // (for the failure message, T267 part T49: what every hart did in the window, so a stalled vCPU and a misplaced timer can be told apart)
-        let (s0, n0) = (hart_window_snapshot(n), thread::now_ns());
-        let (t0, e0) = (TICKS.load(Ordering::Relaxed), entries(v));
-        thread::sleep_ticks(10);
-        let t1 = TICKS.load(Ordering::Relaxed);
-        let (s1, n1) = (hart_window_snapshot(n), thread::now_ns());
+        // (T284: a window that a pause of the host covered, two harts' timer interrupts more than 2 ms late inside it, is taken again,
+        // at most three in a row: the injector showed a 20 ms stall inside the 10 ms window leave the sleepers 5 wakes of 26. No
+        // heartbeat here: it would wake the offline hart, which is what the test counts.)
+        let e0 = entries(v);
+        let mut rs = kcore::pause::Resampler::new();
+        let (s0, n0, t0, t1, s1, n1) = loop {
+            let (s0, n0) = (hart_window_snapshot(n), thread::now_ns());
+            let t0 = TICKS.load(Ordering::Relaxed);
+            thread::sleep_ns(10 * MS);
+            let t1 = TICKS.load(Ordering::Relaxed);
+            let (s1, n1) = (hart_window_snapshot(n), thread::now_ns());
+            let pause = match crate::pause::covering(n0, n1, 2_000) {
+                kcore::pause::Cover::Pause { hart, late_us } => Some((hart, late_us)),
+                _ => None,
+            };
+            match rs.judge(pause, 2_000) {
+                kcore::pause::Verdict::Keep => break (s0, n0, t0, t1, s1, n1),
+                kcore::pause::Verdict::Retake { hart, late_us } => {
+                    crate::pause::report("harts_go_offline_and_come_back", hart, late_us)
+                }
+                kcore::pause::Verdict::GiveUp { hart, late_us } => {
+                    crate::pause::report("harts_go_offline_and_come_back", hart, late_us);
+                    break (s0, n0, t0, t1, s1, n1); // (judged as it is: a host that never runs the harts is a failure)
+                }
+            }
+        };
         if state(v) != HART_OFFLINE || percpu::hart(v).online.load(Ordering::Acquire) {
             result = Err(format!(
                 "round {round}: hart {v} is not offline (state {})",
@@ -266,10 +288,18 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
             break;
         }
         if t1 < t0 + (baseline / 4).max(2) {
+            // (T287: where the sleepers' timers sit and what each hart has armed, read as the window is judged, and the pause record of
+            // the window: a stopped vCPU shows deadlines on online harts overdue and not taken, a timer left behind shows a deadline on
+            // the offline hart)
             result = Err(format!(
-                "round {round}: the sleepers made {} wakes in 10 ms with hart {v} offline (baseline {baseline}); {}",
+                "round {round}: the sleepers made {} wakes in 10 ms with hart {v} offline (baseline {baseline}); {}; timers:{} armed \
+                 (us from now):{}; harts late now (us): {:?}; host paused in the window (us, summed): {}",
                 t1 - t0,
-                hart_window_report(&s0, &s1, n1.saturating_sub(n0))
+                hart_window_report(&s0, &s1, n1.saturating_sub(n0)),
+                thread::timer_report(&sleepers),
+                crate::pause::armed_report(),
+                crate::pause::overdue_now(),
+                crate::pause::paused_in(n0, thread::now_ns())
             ));
             break;
         }
@@ -292,7 +322,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
                 result = Err("the last online hart went offline".into());
                 break;
             }
-            thread::sleep_ticks(5);
+            thread::sleep_ns(5 * MS);
             if TICKS.load(Ordering::Relaxed) <= t1 {
                 result = Err("the sleepers stopped with one hart online".into());
                 break;
@@ -349,7 +379,7 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
 /// PM2 (KERNEL-V1-SPEC 5.5): a hart with nothing to do for a long time enters the firmware's retentive suspend, and a hart whose next
 /// event is a hundred microseconds away uses `wfi`. On QEMU the two are equivalent in effect (OpenSBI's default retentive suspend is
 /// a `wfi`); the counters are what tells them apart.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     let n = smp::started();
     if n < 3 {
@@ -360,7 +390,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
         percpu::hart(1).idle_suspend.load(Ordering::Relaxed),
         percpu::hart(1).idle_wfi.load(Ordering::Relaxed),
     );
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     // (one long idle is one entry, begun before the window: the count since boot is what shows it)
     let suspends = percpu::hart(1).idle_suspend.load(Ordering::Relaxed);
     let _ = s0;
@@ -376,10 +406,10 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     let before = thread::DEFAULT_AFFINITY.swap(2, Ordering::SeqCst);
     let t = thread::spawn("short_sleeper", 20, short_sleeper, 0);
     thread::DEFAULT_AFFINITY.store(before, Ordering::SeqCst);
-    thread::sleep_ticks(10); // (let it settle in)
+    thread::sleep_ns(10 * MS); // (let it settle in)
     let s1 = percpu::hart(2).idle_suspend.load(Ordering::Relaxed);
     let w1 = percpu::hart(2).idle_wfi.load(Ordering::Relaxed);
-    thread::sleep_ticks(100);
+    thread::sleep_ns(100 * MS);
     let suspends2 = percpu::hart(2).idle_suspend.load(Ordering::Relaxed) - s1;
     let wfis2 = percpu::hart(2).idle_wfi.load(Ordering::Relaxed) - w1;
     SLEEPER_STOP.store(true, Ordering::Relaxed);
@@ -459,12 +489,12 @@ fn wait_for(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
         if ready() {
             return true;
         }
-        thread::sleep_ticks(1);
+        thread::sleep_ns(MS);
     }
     ready()
 }
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn harts_come_online() -> Result<(), String> {
     let n = smp::started();
     if smp::online() != n {
@@ -516,7 +546,7 @@ fn harts_come_online() -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn ipi_reaches_every_hart() -> Result<(), String> {
     let n = smp::started();
     for i in 1..n {
@@ -554,7 +584,7 @@ fn ipi_reaches_every_hart() -> Result<(), String> {
             )
         })
         .collect();
-    thread::sleep_ticks(30);
+    thread::sleep_ns(30 * MS);
     for (i, &(ipis, ticks)) in after.iter().enumerate().skip(1) {
         let h = percpu::hart(i);
         if h.ipis.load(Ordering::SeqCst) != ipis {
@@ -576,29 +606,41 @@ fn ipi_reaches_every_hart() -> Result<(), String> {
     Ok(())
 }
 
+/// Every hart increments one counter the racy way under the big lock, at most `BKL_M` times each, at least `smp::BKL_MIN` times each,
+/// and beyond that for at most `BKL_BUDGET_MS`: the count must be exact. The time bound (`smp::BKL_UNTIL`) keeps the test's length in
+/// proportion on a host with fewer cores than harts; the floor keeps a cut-short run a test of exclusion (every hart contends at once
+/// for at least `BKL_MIN` hand-overs, so the run has at least `BKL_MIN * harts` of them). A run the bound ended says so on the log with
+/// each hart's share.
 fn bkl_is_exclusive_under_contention() -> Result<(), String> {
     use crate::bkl;
-    const M: u64 = 20_000;
-    let n = smp::started();
+    let n = smp::started().min(percpu::MAX_HARTS);
+    for d in &BKL_DONE {
+        d.store(0, Ordering::SeqCst);
+    }
     smp::LOCK_COUNTER.store(0, Ordering::SeqCst);
-    for i in 1..n {
-        smp::start_work(i, smp::WORK_BKL_COUNT, M);
+    let start = crate::timer::now();
+    let until = start + crate::timer::cycles_from_ns(BKL_BUDGET_MS * 1_000_000);
+    smp::BKL_UNTIL.store(until, Ordering::SeqCst);
+    let unfinished = bkl_run(n, until);
+    // (no other user of the work sees a bound in the past)
+    smp::BKL_UNTIL.store(u64::MAX, Ordering::SeqCst);
+    if let Some(i) = unfinished {
+        return Err(bkl_failure(BklFail::Unfinished(i), n));
     }
-    // the boot hart does the same, through the kernel's critical section
-    for _ in 0..M {
-        crate::irq::without(smp::racy_increment);
-    }
-    for i in 1..n {
-        if smp::wait_work(i, 5 * crate::timer::timebase()) != Some(M) {
-            return Err(format!("hart {i} did not finish its increments"));
-        }
-    }
+    let want: u64 = BKL_DONE.iter().map(|d| d.load(Ordering::SeqCst)).sum();
     let got = smp::LOCK_COUNTER.load(Ordering::SeqCst);
-    if got != M * n as u64 {
-        return Err(format!(
-            "{got} increments counted of {}: the lock did not exclude",
-            M * n as u64
-        ));
+    if got != want {
+        return Err(bkl_failure(BklFail::Count(got), n));
+    }
+    if want < BKL_M * n as u64 {
+        bkl_cut_short(n, crate::timer::now().saturating_sub(start));
+    }
+    if let Some(i) = BKL_DONE
+        .iter()
+        .take(n)
+        .position(|d| d.load(Ordering::SeqCst) < smp::BKL_MIN)
+    {
+        return Err(bkl_failure(BklFail::Idle(i), n));
     }
     // (other harts take the lock for their timer ticks, so "free" is a moment, not a state)
     if !wait_for(100, bkl::is_free) {
@@ -607,50 +649,166 @@ fn bkl_is_exclusive_under_contention() -> Result<(), String> {
     Ok(())
 }
 
-fn lock_order_violations_are_detected() -> Result<(), String> {
-    use crate::bkl::{order_check, Class};
-    // the order is BKL, then HEAP, then UART: taking an earlier class while holding a later one
-    // is flagged, taking a later one while holding an earlier one is not
-    for (held, probe, bad) in [
-        (Class::Heap, Class::Obj, true),
-        (Class::Uart, Class::Obj, true),
-        (Class::Uart, Class::Heap, true),
-        (Class::Obj, Class::Heap, false),
-        (Class::Obj, Class::Uart, false),
-        (Class::Heap, Class::Uart, false),
-        // the planned classes, through the same checker (the pure table is in `klock/tests/order.rs`)
-        (Class::Heap, Class::Frame, true),
-        (Class::Frame, Class::Heap, false),
-        // the memory locks (L16 part b): none may be held when the big lock is taken, nor taken in the wrong order
-        (Class::Vmo, Class::Obj, true),
-        (Class::Jobs, Class::Obj, true),
-        (Class::Frame, Class::Obj, true),
-        (Class::Jobs, Class::Vmo, true),
-        (Class::Frame, Class::Jobs, true),
-        (Class::Vmo, Class::Jobs, false),
-        (Class::Jobs, Class::Frame, false),
-        (Class::Procs, Class::Futex, false),
-        (Class::Futex, Class::Procs, true),
-        // the IOMMU (IOMMU-SPEC 11.1): after OBJ and the memory locks, before FRAME
-        (Class::Obj, Class::Iommu, false),
-        (Class::Iommu, Class::Frame, false),
-        (Class::Frame, Class::Iommu, true),
-        (Class::Iommu, Class::Vmo, true),
-        (Class::Iommu, Class::Obj, true),
-    ] {
-        if order_check(held, probe) != bad {
-            return Err(format!(
-                "holding {held:?}, taking {probe:?}: expected flagged={bad}"
-            ));
+/// The exclusion test's increments: the other harts in their IPI handlers, this one through the kernel's critical section, as
+/// `smp::bkl_count_done` says; each hart's count goes to `BKL_DONE`. Returns the first hart that did not report within
+/// `BKL_WAIT_S` (out of line, KT13).
+#[inline(never)]
+fn bkl_run(n: usize, until: u64) -> Option<usize> {
+    for i in 1..n {
+        smp::start_work(i, smp::WORK_BKL_COUNT, BKL_M);
+    }
+    let mut mine = 0u64;
+    while !smp::bkl_count_done(mine, BKL_M, until) {
+        crate::irq::without(smp::racy_increment);
+        mine += 1;
+    }
+    BKL_DONE[0].store(mine, Ordering::SeqCst);
+    for (i, d) in BKL_DONE.iter().enumerate().take(n).skip(1) {
+        // (a hart stops at `BKL_M`, or at the bound once it has made `BKL_MIN`: on a host short of cores that floor alone can take
+        // seconds)
+        match smp::wait_work(i, BKL_WAIT_S * crate::timer::timebase()) {
+            Some(r) => d.store(r, Ordering::SeqCst),
+            None => return Some(i),
         }
     }
-    if crate::bkl::VIOLATIONS.load(Ordering::SeqCst) != 0 {
-        return Err(format!(
-            "{} lock-order violations in the real run so far",
-            crate::bkl::VIOLATIONS.load(Ordering::SeqCst)
-        ));
+    None
+}
+
+/// The exclusion test's increments per hart, and its bounds.
+const BKL_M: u64 = 20_000;
+const BKL_BUDGET_MS: u64 = 2_000;
+/// How long the boot hart waits for each other hart's report once its own loop is done.
+const BKL_WAIT_S: u64 = 60;
+/// The increments each hart made in the exclusion test (static: the test's frame stays small, KT13).
+static BKL_DONE: [core::sync::atomic::AtomicU64; percpu::MAX_HARTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_HARTS];
+
+/// How the exclusion test failed.
+enum BklFail {
+    /// The hart did not report within `BKL_WAIT_S`.
+    Unfinished(usize),
+    /// The counter's value.
+    Count(u64),
+    /// The hart made fewer than `smp::BKL_MIN` increments.
+    Idle(usize),
+}
+
+/// The increments of the first `n` harts, as a list for a message.
+fn bkl_done(n: usize) -> alloc::vec::Vec<u64> {
+    BKL_DONE
+        .iter()
+        .take(n)
+        .map(|d| d.load(Ordering::SeqCst))
+        .collect()
+}
+
+/// The exclusion test's failure text (out of line, KT13), with each hart's increments so far.
+#[cold]
+#[inline(never)]
+fn bkl_failure(how: BklFail, n: usize) -> String {
+    let done = bkl_done(n);
+    let want: u64 = done.iter().sum();
+    match how {
+        BklFail::Unfinished(i) => format!("hart {i} did not finish its increments (each hart's so far: {done:?})"),
+        BklFail::Count(got) => format!("{got} increments counted of {want} made (each hart's: {done:?}): the lock did not exclude"),
+        BklFail::Idle(i) => format!("hart {i} made fewer than its {} increments (each hart's: {done:?})", smp::BKL_MIN),
+    }
+}
+
+/// The exclusion test's line for a run its time bound ended (out of line, KT13): a host short of cores, or a slow lock, shows here.
+#[cold]
+#[inline(never)]
+fn bkl_cut_short(n: usize, cycles: u64) {
+    use core::fmt::Write as _;
+    let done = bkl_done(n);
+    let _ = writeln!(
+        crate::console::Console,
+        "bkl_is_exclusive_under_contention: the time bound ended the run after {} ms: {} of {} increments (each hart's: {done:?})",
+        cycles / (crate::timer::timebase() / 1000).max(1),
+        done.iter().sum::<u64>(),
+        BKL_M * n as u64
+    );
+}
+
+/// The order test's failure text (out of line: the formatting's temporaries stay out of the loop's frame, KT13).
+#[cold]
+#[inline(never)]
+fn order_mismatch(
+    held: crate::bkl::Class,
+    probe: crate::bkl::Class,
+    instance: u32,
+    legal: bool,
+) -> String {
+    format!(
+        "holding {held:?} 0, taking {probe:?} {instance}: expected flagged={}",
+        !legal
+    )
+}
+
+/// The order test's count line, on the serial log (out of line, as above).
+#[inline(never)]
+fn order_count(probes: u32, classes: u32, flagged: u32) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        crate::console::Console,
+        "lock order: {probes} ordered pairs of {classes} classes probed, {flagged} flagged"
+    );
+}
+
+fn lock_order_violations_are_detected() -> Result<(), String> {
+    use crate::bkl::{order_check, Class};
+    // every ordered pair of the classes (SCHED-SMP-SPEC 3.3, T85 (3)), generated from `Class::ALL`: holding one at instance 0, taking
+    // another at instance 0, and for a class held two at a time a second instance above the first. The expected answer is the table
+    // (a later class, a reentrant class again, a greater instance of a class that allows two); the take goes through the kernel's own
+    // path for OBJ, HEAP and UART and through the checker for the rest (the same pairs are proved on the host, `klock/tests/order.rs`).
+    let mut probes = 0u32;
+    let mut flagged = 0u32;
+    for &held in &Class::ALL {
+        for &probe in &Class::ALL {
+            let instances: &[u32] = if probe == held && probe.allows_two() {
+                &[0, 1]
+            } else {
+                &[0]
+            };
+            for &instance in instances {
+                let legal = probe > held
+                    || (probe == held
+                        && (probe.reentrant() || (probe.allows_two() && instance > 0)));
+                let bad = order_check(held, probe, instance);
+                if bad == legal {
+                    return Err(order_mismatch(held, probe, instance, legal));
+                }
+                probes += 1;
+                flagged += u32::from(bad);
+            }
+        }
+    }
+    let n = Class::ALL.len() as u32;
+    let two = Class::ALL.iter().filter(|c| c.allows_two()).count() as u32;
+    let reentrant = Class::ALL.iter().filter(|c| c.reentrant()).count() as u32;
+    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 105 + 13 of the 15 classes)
+    let want = n * (n - 1) / 2 + (n - reentrant);
+    order_count(probes, n, flagged);
+    if probes != n * n + two || flagged != want {
+        return Err(order_short(probes, flagged, want));
+    }
+    let real = crate::bkl::VIOLATIONS.load(Ordering::SeqCst);
+    if real != 0 {
+        return Err(order_real(real));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn order_short(probes: u32, flagged: u32, want: u32) -> String {
+    format!("{probes} pairs probed, {flagged} flagged; the table flags {want}")
+}
+
+#[cold]
+#[inline(never)]
+fn order_real(real: u32) -> String {
+    format!("{real} lock-order violations in the real run so far")
 }
 
 static STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -675,7 +833,7 @@ fn high_runner(_: usize) {
 /// Low-priority spinners occupy every secondary hart; a higher-priority thread woken from the
 /// boot hart (which is busy with a still higher one) must displace one of them: the hart is
 /// told by a reschedule IPI and the thread runs there.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_wake_preempts_a_lower_priority_hart() -> Result<(), String> {
     let n = smp::started();
     if n < 2 || thread::class_name() != "fixed-priority" {
@@ -764,7 +922,7 @@ fn user_threads_run_in_parallel() -> Result<(), String> {
         a.map_err(|e| format!("{e:?}"))?,
         b.map_err(|e| format!("{e:?}"))?,
     );
-    thread::sleep_ticks(80);
+    thread::sleep_ns(80 * MS);
     let high = user::max_harts_in_user_mode();
     for (pid, tid) in [a, b] {
         user::end_process(pid, -7);
@@ -820,7 +978,7 @@ fn protect_while_siblings_write() -> Result<(), String> {
 /// Processes with sibling threads running on other harts are ended from outside, over and over:
 /// the kernel must tear them down (page tables and frames freed and reused) without any hart
 /// still translating through a dead root, and nothing may leak.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     use crate::user;
     // (AB7: the first process of a boot makes the system library's shared VMOs, which stay: one round first, so that they are not counted as a leak)
@@ -830,7 +988,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     for round in 0..120 {
         let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
-        thread::sleep_ticks(1 + (round % 3));
+        thread::sleep_ns((1 + (round % 3)) * MS);
         user::end_process(pid, -9);
         let code = user::finish(pid, tid);
         if code != -9 {
@@ -867,7 +1025,7 @@ fn user_clock_get_and_yield_take_no_big_lock() -> Result<(), String> {
     no_big_lock_for(82, "a user thread calling futex_wake")
 }
 
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
     use crate::user;
     let n = smp::started();
@@ -876,14 +1034,36 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
     }
     let (pid, tid) = user::start(user::CRASH_ELF, program).map_err(|e| format!("{e:?}"))?;
     let mut host = None;
-    for _ in 0..5000 {
+    let started_ns = thread::now_ns();
+    for i in 0..5000 {
         // (the hart that is running the thread: `in_user` is no test for one that traps all the time; the test thread itself sleeps, so
         // hart 0 is as good a host as any other)
         host = (0..n).find(|&i| percpu::hart(i).running.load(Ordering::Relaxed) == tid);
         if host.is_some() {
             break;
         }
-        thread::sleep_ticks(1);
+        if i == 300 {
+            // T287 (T167): a fresh user thread not running after 300 ticks was seen (0.7 to 2.4 s at two harts on a loaded host): say
+            // where it waits (its state, home and deadline, every hart's running thread, next event and armed timer, the pause record),
+            // and in a debug build the scheduler's queues, so the next occurrence names its cause whether or not the test then fails
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                crate::console::Console,
+                "##SLOW no_big_lock_for {what} (thread {tid}) not running after 300 ticks: state {};{} running {:?}; armed (us from now):{}; \
+                 harts late now (us) {:?}; host paused since its start (us, summed) {}",
+                thread::debug_state(tid),
+                thread::timer_report(&[tid]),
+                (0..n)
+                    .map(|i| percpu::hart(i).running.load(Ordering::Relaxed))
+                    .collect::<alloc::vec::Vec<_>>(),
+                crate::pause::armed_report(),
+                crate::pause::overdue_now(),
+                crate::pause::paused_in(started_ns, thread::now_ns())
+            );
+            #[cfg(debug_assertions)]
+            crate::irq::without(thread::dump_sched);
+        }
+        thread::sleep_ns(MS);
     }
     let result = (|| {
         let h = host.ok_or_else(|| {
@@ -895,12 +1075,12 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
                     .collect::<alloc::vec::Vec<_>>()
             )
         })?;
-        thread::sleep_ticks(20); // the start-up traps settle (the first tick's full path records the epoch)
+        thread::sleep_ns(20 * MS); // the start-up traps settle (the first tick's full path records the epoch)
         let (takes0, ticks0) = (
             percpu::hart(h).bkl_takes.load(Ordering::Relaxed),
             percpu::hart(h).timer_ticks.load(Ordering::Relaxed),
         );
-        thread::sleep_ticks(80);
+        thread::sleep_ns(80 * MS);
         let takes = percpu::hart(h).bkl_takes.load(Ordering::Relaxed) - takes0;
         let ticks = percpu::hart(h).timer_ticks.load(Ordering::Relaxed) - ticks0;
         // (a thread that traps all the time is often between `user_mode_left` and `user_mode_entered`: `in_user` is no test of it)
@@ -931,7 +1111,7 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
 /// IPIs the secondary harts handle between the call and the victim's end (the control build
 /// without the kick sees none), and checks that the end came well within a timer tick (the
 /// tick alone would also do it, so that bound is a sanity check, not the guard).
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn kill_a_spinner_on_another_hart() -> Result<(), String> {
     use crate::user;
     let n = smp::started();
@@ -978,7 +1158,7 @@ fn kill_a_spinner_on_another_hart() -> Result<(), String> {
             user::finish(pid, tid);
             return Err(why);
         }
-        thread::sleep_ticks(2); // let the start-up IPIs settle
+        thread::sleep_ns(2 * MS); // let the start-up IPIs settle
         let (t0, before) = (crate::timer::now(), ipis());
         user::end_process(pid, -3);
         let code = user::finish(pid, tid);
@@ -1012,12 +1192,125 @@ fn churn_thread(_: usize) {
     HI_DONE.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Rounds of [`process_churn`].
+const PROC_CHURN_WANT: u64 = 24;
+/// Rounds [`process_churn`] has finished.
+static PROC_CHURN_ROUNDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The first bad round of [`process_churn`]: `(round + 1) << 40 | mode << 32 | exit code`, 0 while all are good.
+static PROC_CHURN_BAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// T265 (T40's missing process churn): start a `crash` process and end it one of four ways, round after round: it exits (mode 8: 42),
+/// faults (mode 7: a null load), or is killed while it spins (15) or blocks (16), after zero to two ticks, so some kills land before the
+/// process has run. Each round's exit code is checked; the first bad one is kept for the test.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: round < PROC_CHURN_WANT; the packed code fits its fields
+fn process_churn(_: usize) {
+    use crate::user;
+    use abi::arch::fault::{exit_code, PAGE_FAULT};
+    // (at one hart a spinner at a user priority keeps this thread from ever running to kill it: the boot hung there; it is killed while it
+    // blocks instead, as `kill_a_spinner_on_another_hart` skips one hart)
+    let spin = if crate::smp::started() < 2 { 16 } else { 15 };
+    for round in 0..PROC_CHURN_WANT {
+        let (mode, want) = match round % 4 {
+            0 => (8u64, 42),
+            1 => (7, exit_code(PAGE_FAULT)),
+            2 => (spin, -3),
+            _ => (16, -4),
+        };
+        let code = match user::start(user::CRASH_ELF, mode) {
+            Ok((pid, tid)) => {
+                if want < 0 && want > -100 {
+                    thread::sleep_ns((round % 3) * MS);
+                    user::end_process(pid, want);
+                }
+                user::finish(pid, tid)
+            }
+            Err(_) => i32::MIN,
+        };
+        if code != want {
+            // (mode 0xff: the process could not be started at all)
+            let m = if code == i32::MIN { 0xff } else { mode };
+            let _ = PROC_CHURN_BAD.compare_exchange(
+                0,
+                ((round + 1) << 40) | (m << 32) | u64::from(code as u32),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        PROC_CHURN_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Where [`smp_churn_stress`] is: 0 spawning kernel threads, 1 waiting for the process churn, 2 + i finishing churn process i.
+static CHURN_PHASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CHURN_WATCH_STOP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// While [`smp_churn_stress`] runs: every 10 s of clock, a line saying where the test is and how often each hart took the big lock
+/// in those 10 s. The test prints nothing else until it ends, and on a host with fewer cores than harts the big lock's hand-overs (a FIFO
+/// ticket lock waits for the host to run the waiter whose turn it is) slow it from seconds to many minutes: without this line that was a
+/// silent stall the harness could not tell from a hang (2026-11-28, the overnight checked boot and the chaos pieces). The line allocates
+/// nothing (the test counts frames afterwards).
+fn churn_watch(_: usize) {
+    for (h, l) in CHURN_LAST_TAKES.iter().enumerate().take(smp::started()) {
+        l.store(
+            percpu::hart(h).bkl_takes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+    let start = crate::timer::now_ns();
+    let mut last = start;
+    while !CHURN_WATCH_STOP.load(Ordering::SeqCst) {
+        thread::sleep_ns(100 * MS);
+        let now = crate::timer::now_ns();
+        if now.saturating_sub(last) >= 10_000_000_000 {
+            churn_watch_line(
+                now.saturating_sub(start) / 1_000_000_000,
+                now.saturating_sub(last) / 1_000_000_000,
+            );
+            last = now;
+        }
+    }
+}
+
+/// The big-lock takes of each hart at [`churn_watch`]'s last line.
+static CHURN_LAST_TAKES: [core::sync::atomic::AtomicU64; percpu::MAX_HARTS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_HARTS];
+
+/// Each hart's big-lock takes since [`churn_watch`]'s last line, written as one list (and taken as the new mark as it is written).
+struct TakesSince;
+
+impl core::fmt::Display for TakesSince {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (h, l) in CHURN_LAST_TAKES.iter().enumerate().take(smp::started()) {
+            let now = percpu::hart(h).bkl_takes.load(Ordering::Relaxed);
+            write!(f, " {}", now.saturating_sub(l.swap(now, Ordering::Relaxed)))?;
+        }
+        Ok(())
+    }
+}
+
+/// [`churn_watch`]'s line, in one write so no other output lands inside it (out of line, KT13).
+#[cold]
+#[inline(never)]
+fn churn_watch_line(secs: u64, window: u64) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        crate::console::Console,
+        "smp_churn_stress: still running after {secs} s (phase {}: 0 kernel threads, 1 the process churn, 2 + i finishing churn process \
+         i; process churn rounds {}/{PROC_CHURN_WANT}, kernel threads run {}/300); big-lock takes per hart in the last {window} s:{}",
+        CHURN_PHASE.load(Ordering::SeqCst),
+        PROC_CHURN_ROUNDS.load(Ordering::SeqCst),
+        HI_DONE.load(Ordering::SeqCst),
+        TakesSince,
+    );
+}
+
 /// Several processes churn objects, memory, mappings and threads at once on different harts,
 /// while the boot hart spawns and joins free kernel threads; then every leak oracle must be clean.
-#[allow(clippy::large_stack_frames)] // KT13: audited, a frame over 1 KiB; T172 shrinks them (the boot-time high-water budget check bounds the sum)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn smp_churn_stress() -> Result<(), String> {
     use crate::user;
-    thread::sleep_ticks(10); // let earlier tests' exited threads be reaped before counting
+    thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
     let vmos_before = crate::irq::without(|| crate::kmem::get().vmos.count());
@@ -1025,19 +1318,49 @@ fn smp_churn_stress() -> Result<(), String> {
     for seed in 1..=6u64 {
         procs.push(user::start(user::CRASH_ELF, (seed << 8) | 42).map_err(|e| format!("{e:?}"))?);
     }
-    // meanwhile: kernel-thread churn on free threads
+    // meanwhile: process churn from the kernel (T265: processes that exit, fault, or are killed running or before they ran, while the six
+    // churn their own jobs and never-started processes), and kernel-thread churn on free threads
+    PROC_CHURN_ROUNDS.store(0, Ordering::SeqCst);
+    PROC_CHURN_BAD.store(0, Ordering::SeqCst);
+    let churner = thread::spawn_free("proc churn", 5, process_churn, 0);
     HI_DONE.store(0, Ordering::SeqCst);
+    CHURN_PHASE.store(0, Ordering::SeqCst);
+    CHURN_WATCH_STOP.store(false, Ordering::SeqCst);
+    let watch = thread::spawn_free("churn watch", 6, churn_watch, 0);
     let mut spawned = 0;
     for _ in 0..300 {
         let t = thread::spawn_free("churn", 5, churn_thread, 0);
         thread::join(t);
         spawned += 1;
     }
+    CHURN_PHASE.store(1, Ordering::SeqCst);
+    thread::join(churner);
+    // (T251: every process is finished and every code reported, so one bad exit does not leave five processes behind to fail the checks after it)
+    let mut bad = alloc::vec::Vec::new();
     for (i, (pid, tid)) in procs.into_iter().enumerate() {
+        CHURN_PHASE.store(2 + i as u64, Ordering::SeqCst);
         let code = user::finish(pid, tid);
         if code != 0 {
-            return Err(format!("churn process {} ended with {code}", i + 1));
+            bad.push((i + 1, code));
         }
+    }
+    CHURN_WATCH_STOP.store(true, Ordering::SeqCst);
+    thread::join(watch);
+    let churn_bad = PROC_CHURN_BAD.load(Ordering::SeqCst);
+    if !bad.is_empty() || churn_bad != 0 {
+        return Err(format!(
+            "churn processes (number, exit code) {bad:?} ended badly (0 is the only good code; 1100 + s: a map refused with status -s, \
+             1700s: the job churn); the kernel's process churn: {}",
+            if churn_bad == 0 {
+                String::from("all good")
+            } else {
+                let (round, mode, code) = (churn_bad >> 40, (churn_bad >> 32) & 0xff, churn_bad as u32 as i32);
+                format!("round {round} (counted from 1; mode {mode}, 255: the start was refused) ended with {code}")
+            }
+        ));
+    }
+    if PROC_CHURN_ROUNDS.load(Ordering::SeqCst) != PROC_CHURN_WANT {
+        return Err(String::from("the kernel's process churn stopped early"));
     }
     if HI_DONE.load(Ordering::SeqCst) != spawned {
         return Err(String::from("a churn thread was lost"));
@@ -1045,7 +1368,7 @@ fn smp_churn_stress() -> Result<(), String> {
     if !wait_for(3000, || user::process_count() == 0) {
         return Err(String::from("processes are left"));
     }
-    thread::sleep_ticks(5);
+    thread::sleep_ns(5 * MS);
     if user::job_ledger() != (1, 0, 0, 0, 0, 0) {
         return Err(format!("job ledger {:?}", user::job_ledger()));
     }
