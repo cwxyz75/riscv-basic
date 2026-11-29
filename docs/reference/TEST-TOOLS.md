@@ -357,13 +357,13 @@ a laptop's Miri times 2.5 (the ratio of the two on `job_calls`):
 |---|---|---|
 | `os-miri-1` | 60 | `ksys`: `iodomain_calls` (51 alone: `maps_and_unmaps_far_larger_than_a_step` 13, `vmo_create_dma_in_rows` 9), `create_calls`, `exception_calls`, `job_calls`, `pager_calls`, `place_anywhere` |
 | `os-miri-2` | 50 | `ksys`: `fuzz` 14, `proc_calls` 8, `read_commit` 8, `ipc_calls` 4, `spawn_calls`, `start_calls`, `vmo_calls`, `wait_calls`, `allocfail` |
-| `os-miri-3` | 35 | `ksys`'s `shootdown_model` 23 and its unit and doc tests, kcore's unit tests and frame model 2, `klock`, `iommucore`'s `msi_model` 6, `vectors`, `accessors`, `sim_bringup`, `store_order` |
+| `os-miri-3` | 35 | `ksys`'s `shootdown_model` 23 and its unit and doc tests, kcore's unit tests and frame model 2, `klock`, `iommucore`'s unit and doc tests and its `msi_model` 6, `vectors`, `accessors`, `sim_bringup`, `store_order` |
 | `os-miri-4` | 65 | `iommucore`: `iopt_model` 42, `queues` 14, `ddt_model` 7 |
 | `os-miri-5` | 65 | `iommucore`: `iova_props` 39, `sim_conformance` 25 |
 | `os-miri-6` | 65 | `iommucore`: `walkers` 62 |
 
 A new test file goes in a shard with room; one that would take a shard past about 75 minutes gets Miri-sized parameters
-(`cfg!(miri)`, as `fuzz.rs`, `proc_calls.rs`, `shootdown_model.rs`, `iopt_model.rs` and `walkers.rs` have) or a shard of its own.
+(`cfg!(miri)`, as `fuzz.rs`, `proc_calls.rs`, `shootdown_model.rs`, `iopt_model.rs`, `msi_model.rs` and `walkers.rs` have) or a shard of its own.
 With no input a dispatch runs the whole tier as before. The docs check refuses any other trigger, any other input, a piece job without
 its 120-minute limit or its guard, and a whole-tier job that would also run in a piece (`check_docs.py --self-test` plants each).
 
