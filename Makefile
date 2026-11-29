@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -171,18 +171,41 @@ os-models:
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
-# Only the unit tests and the frame-database model run under Miri: the page-table and
-# address-space model tests take minutes there, and kcore forbids unsafe code, so
-# Miri has little to find in them.
-# Only the unit tests and the frame-database model run under Miri: the page-table and
+# Of kcore, only the unit tests and the frame-database model run under Miri: the page-table and
 # address-space model tests are minutes slow there, and kcore forbids unsafe code,
 # so Miri has little to find in them (the fake memory in the tests is safe code too).
+# `make os-miri` is all of it, one shard after the other (about six hours on a hosted runner). The soak runs it as the
+# shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
+# minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
+# refuses a file in none or in two).
+MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere
+MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
+MIRI_KSYS_3 := shootdown_model
+MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
+MIRI_IOMMU_4 := iopt_model queues ddt_model
+MIRI_IOMMU_5 := iova_props sim_conformance
+MIRI_IOMMU_6 := walkers
+MIRI_SHARDS := os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6
 os-miri:
-	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	$(MAKE) $(MIRI_SHARDS)
+os-miri-1:
+	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_1)) --target-dir target/miri
+os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
-	cargo +nightly miri test -p ksys --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+	cargo +nightly miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
+os-miri-3:
+	cargo +nightly miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +nightly miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
+	cargo +nightly miri test -p ksys --doc --target-dir target/miri
 	cargo +nightly miri test -p klock --target-dir target/miri
-	cargo +nightly miri test -p iommucore --target-dir target/miri
+	cargo +nightly miri test -p iommucore --lib $(addprefix --test ,$(MIRI_IOMMU_3)) --target-dir target/miri
+	cargo +nightly miri test -p iommucore --doc --target-dir target/miri
+os-miri-4:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_4)) --target-dir target/miri
+os-miri-5:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_5)) --target-dir target/miri
+os-miri-6:
+	cargo +nightly miri test -p iommucore $(addprefix --test ,$(MIRI_IOMMU_6)) --target-dir target/miri
 
 # Tier 1 (smoke, OD83): the whole suite once, on the default (AIA) machine at four harts. The normal
 # kernel at four harts is also the fastest full run (35 s: waits overlap).
@@ -601,8 +624,8 @@ soak:
 
 # One soak target as a piece of at most two hours (STAB0, T283): `make soak-piece PIECE=os-boot-test-smp`. soak.yml's `piece` job runs it
 # when the owner dispatches the workflow with a `target`; a PIECE that is not one of SOAK_PIECES is refused. (SOAK_PIECES: the soak
-# targets, the parts soak.yml runs `os-boot-test` as, and Miri.)
-SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release os-miri
+# targets, the parts soak.yml runs `os-boot-test` as, and the shards of Miri: `os-miri` itself is six hours, too long for a piece.)
+SOAK_PIECES := $(SOAK_TARGETS) os-boot-test-main os-boot-test-rr os-boot-test-release $(MIRI_SHARDS)
 soak-piece:
 	# (the shell's $$PIECE, from the command line through the environment: never make's text pasted into the script before it is checked)
 	python3 scripts/tier.py piece "$$PIECE" $(SOAK_PIECES)

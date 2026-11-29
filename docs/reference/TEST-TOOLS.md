@@ -191,7 +191,7 @@ test between tiers, and put the numbers in a dated record.
 | `make lint` | clippy with warnings denied: `lint-host` (the host crates) and `lint-target` (the home kernel, the user programs, the OS kernel with its panic-finding deny list) |
 | `make docs-check` | `scripts/check_docs.py` (documents, the decision log, the work queue, the testing tiers, the atomics allow-list, the architecture boundary, the workflows, the syscall-error table) the self-tests of the benchmark comparison and the packet-capture checker, and `scripts/refused_devices.py --self-test` (the boot harness refuses a command line that names a device which reads or reports memory at a physical address, `iommu-testdev`: IOMMU-SPEC amendment 2026-11-27 part 2, L7; the feature gate runs it too), and `scripts/host_cores.py --self-test` (a boot that would put more harts in flight than the host has cores is refused, and `chaos.py` packs its boots to fit: OD183; the feature gate runs it too) |
 | `make build` | the OS kernel (with its user programs) and the home kernel, then `scripts/check_vector_codegen.py` (PL3): the built C code (Lua, the C tests) must hold vector instructions, so a `-march` that lost the V extension cannot pass silently |
-| `make os-miri` | the unit tests and the frame-database model under Miri (nightly toolchain; soak) |
+| `make os-miri` | Miri (nightly toolchain; soak): kcore's unit tests and frame-database model, and every test of `abi`, `ksys`, `klock` and `iommucore`. It is the six shards `make os-miri-1` .. `os-miri-6` one after the other (about six hours on a hosted runner); the soak runs each shard as its own job or piece ("Pieces of two hours") |
 
 **The fuzzer of the syscall layer.** `kfuzz-gen` generates call sequences from a model of what the process holds
 (mostly valid, some near-valid, some garbage). `ksys/tests/fuzz.rs` runs them against the real syscall layer on the fake
@@ -345,6 +345,25 @@ workflows run them in their `piece` job when the owner dispatches with inputs, e
 `gh workflow run soak.yml --ref <branch> -f target=os-boot-test-smp`, `gh workflow run overnight.yml --ref <branch> -f
 target=os-chaos -f chaos_seeds=1..10` (about 10 seeds a piece on a hosted runner, at two and four harts; `chaos.py` ends with the
 seconds a seed took and how many seeds of that size fit 120 minutes on the host it ran on), `-f target=overnight-repeat-smp -f n=20`, `-f target=os-mutants -f pkg=kcore -f shard=3/8`.
+Miri is six pieces, each within the 120 minutes with room: `-f target=os-miri-1` .. `-f target=os-miri-6` (T283; the whole
+tier runs them as the six jobs of soak.yml's `miri` matrix). `make os-miri` runs all six for a local run, and is not a piece. The
+shards are lists of test files in the Makefile, `MIRI_KSYS_n` for `ksys/tests/` and `MIRI_IOMMU_n` for `iommucore/tests/`; the
+docs check refuses a file in no shard or in two, a crate (abi, kcore, klock) no shard runs, a shard that is not a soak piece, and a
+`miri` matrix in soak.yml that is not the Makefile's shards. Their minutes on a hosted runner, at the slow end (the runners vary
+by about two to one): from run 46186730721 (at 92f6c911) and earlier soaks for `ksys`, and for `iommucore` and `shootdown_model`
+a laptop's Miri times 2.5 (the ratio of the two on `job_calls`):
+
+| Shard | Minutes | What |
+|---|---|---|
+| `os-miri-1` | 60 | `ksys`: `iodomain_calls` (51 alone: `maps_and_unmaps_far_larger_than_a_step` 13, `vmo_create_dma_in_rows` 9), `create_calls`, `exception_calls`, `job_calls`, `pager_calls`, `place_anywhere` |
+| `os-miri-2` | 50 | `ksys`: `fuzz` 14, `proc_calls` 8, `read_commit` 8, `ipc_calls` 4, `spawn_calls`, `start_calls`, `vmo_calls`, `wait_calls`, `allocfail` |
+| `os-miri-3` | 35 | `ksys`'s `shootdown_model` 23 and its unit and doc tests, kcore's unit tests and frame model 2, `klock`, `iommucore`'s unit and doc tests and its `msi_model` 6, `vectors`, `accessors`, `sim_bringup`, `store_order` |
+| `os-miri-4` | 65 | `iommucore`: `iopt_model` 42, `queues` 14, `ddt_model` 7 |
+| `os-miri-5` | 65 | `iommucore`: `iova_props` 39, `sim_conformance` 25 |
+| `os-miri-6` | 65 | `iommucore`: `walkers` 62 |
+
+A new test file goes in a shard with room; one that would take a shard past about 75 minutes gets Miri-sized parameters
+(`cfg!(miri)`, as `fuzz.rs`, `proc_calls.rs`, `shootdown_model.rs`, `iopt_model.rs`, `msi_model.rs` and `walkers.rs` have) or a shard of its own.
 With no input a dispatch runs the whole tier as before. The docs check refuses any other trigger, any other input, a piece job without
 its 120-minute limit or its guard, and a whole-tier job that would also run in a piece (`check_docs.py --self-test` plants each).
 
