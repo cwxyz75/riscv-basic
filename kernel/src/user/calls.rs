@@ -24,12 +24,11 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
         | nr::PROCESS_SELF
-        | nr::PROCESS_MAP
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
-        | nr::PROCESS_CLONE_REGION
         | nr::PROCESS_INFO
         | nr::THREAD_INFO => process_table_call(n, a),
+        nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
         nr::VMO_DECOMMIT | nr::VMO_SET_SIZE => vmo_range_call(n, a),
@@ -255,6 +254,208 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
     }
 }
 
+/// `process_map` and `process_clone_region` (T297, X4): a mapping of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built (and charged) a
+/// slice at a time, each under the target's address-space lock and the memory locks with the switch point between two slices; the mapping itself is then
+/// made in one short section, and a failure of the call gives the slices back the same way. A sibling that maps into the range meanwhile adopts the tables
+/// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `process_table_call`.
+#[inline(never)]
+fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
+    for _ in 0..MAP_ATTEMPTS {
+        match map_attempt(n, a) {
+            Attempt::Done(r) => return r,
+            Attempt::Small => return process_table_call(n, a),
+            Attempt::Again => {}
+        }
+    }
+    bad(Status::ShouldWait)
+}
+
+/// How one try of a mapping ended.
+enum Attempt {
+    /// The call's answer.
+    Done(Reply),
+    /// Not a mapping that needs slices: the ordinary call.
+    Small,
+    /// What was built went stale: it is given back, and the call starts again.
+    Again,
+}
+
+/// One try of `process_map_call`: the plan, its slices (a section each), and the mapping.
+#[inline(never)]
+fn map_attempt(n: usize, a: [u64; 6]) -> Attempt {
+    let planned = locked_state(|s| map_plan(s, n, a));
+    let (mut plan, a2) = match planned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Attempt::Small,
+        Err(e) => return Attempt::Done(bad(e)),
+    };
+    if let Err(e) = map_build(&mut plan) {
+        map_undo(&mut plan);
+        return Attempt::Done(bad(e));
+    }
+    let made = locked_state(|s| map_final(s, (n, a2), &plan));
+    map_finish(&mut plan, made)
+}
+
+/// Every slice of `plan`'s tables, each a section of its own with the switch point between. A frame of its own (KT13).
+#[inline(never)]
+fn map_build(plan: &mut ksys::TablePlan) -> Result<(), Status> {
+    loop {
+        if locked_state(|s| map_slice(s, plan, false))? {
+            return Ok(());
+        }
+        irq::without(|| {});
+    }
+}
+
+/// What the final section said, and the slices given back when the call failed or went stale. A frame of its own (KT13).
+#[inline(never)]
+fn map_finish(plan: &mut ksys::TablePlan, made: Option<Reply>) -> Attempt {
+    match made {
+        Some(Ok((first, second))) => Attempt::Done(Ok((plan.placed.or(first), second))),
+        Some(Err(x)) if plan.placed.is_some() && x.0 == Status::InvalidArgs => {
+            // (the place is taken by a sibling since: place again)
+            map_undo(plan);
+            Attempt::Again
+        }
+        Some(Err(x)) => {
+            map_undo(plan);
+            Attempt::Done(Err(x))
+        }
+        None => {
+            map_undo(plan);
+            Attempt::Again
+        }
+    }
+}
+
+/// How many times a large mapping is started again after what it built went stale (see `process_map_call`).
+const MAP_ATTEMPTS: u32 = 8;
+
+/// `process_map_call`'s first part: the plan, and the arguments the final call is made with (an ANYWHERE mapping names its place).
+#[inline(never)]
+fn map_plan(
+    s: &mut UserState,
+    n: usize,
+    a: [u64; 6],
+) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
+    let me = caller_pid(s)?;
+    let mut machine = KernelMachine::default();
+    let _as = AsLocks::all(s)?;
+    map_plan_in(s, me, &mut machine, n, a)
+}
+
+/// `map_plan` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
+#[inline(never)]
+fn map_plan_in(
+    s: &mut UserState,
+    me: u64,
+    machine: &mut KernelMachine,
+    n: usize,
+    a: [u64; 6],
+) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
+    let k = kmem::get();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me,
+        mm: k.mm,
+        vmos: k.vmos,
+        jobs: k.jobs,
+        machine,
+    };
+    let mut a2 = a;
+    Ok(ksys::tables_prepare(&mut ctx, n, &mut a2)?.map(|p| (p, a2)))
+}
+
+/// One slice of the tables of `plan`, built (`undo` false: whether all are built) or given back (`undo` true: whether none is left built).
+#[inline(never)]
+fn map_slice(s: &mut UserState, plan: &mut ksys::TablePlan, undo: bool) -> Result<bool, Status> {
+    let me = caller_pid(s).unwrap_or(0);
+    let mut machine = KernelMachine::default();
+    let _as = AsLocks::one(s, plan.tpid);
+    map_slice_in(s, me, &mut machine, (plan, undo))
+}
+
+/// `map_slice` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
+#[inline(never)]
+fn map_slice_in(
+    s: &mut UserState,
+    me: u64,
+    machine: &mut KernelMachine,
+    (plan, undo): (&mut ksys::TablePlan, bool),
+) -> Result<bool, Status> {
+    let k = kmem::get();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me,
+        mm: k.mm,
+        vmos: k.vmos,
+        jobs: k.jobs,
+        machine,
+    };
+    if undo {
+        Ok(ksys::tables_undo_step(&mut ctx, plan))
+    } else {
+        ksys::tables_step(&mut ctx, plan)
+    }
+}
+
+/// Give back every slice of `plan` (each a section of its own, with the switch point between).
+#[inline(never)]
+fn map_undo(plan: &mut ksys::TablePlan) {
+    while !locked_state(|s| map_slice(s, plan, true)).unwrap_or(true) {
+        irq::without(|| {});
+    }
+}
+
+/// The mapping itself, its tables built; `None` when they are no longer the ones it needs (`ksys::tables_current`).
+#[inline(never)]
+fn map_final(
+    s: &mut UserState,
+    (n, a): (usize, [u64; 6]),
+    plan: &ksys::TablePlan,
+) -> Option<Reply> {
+    let me = match caller_pid(s) {
+        Ok(me) => me,
+        Err(e) => return Some(bad(e)),
+    };
+    let mut machine = KernelMachine::default();
+    let _as = match AsLocks::all(s) {
+        Ok(l) => l,
+        Err(e) => return Some(bad(e)),
+    };
+    map_final_in(s, me, &mut machine, (n, a, plan))
+}
+
+/// `map_final` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
+#[inline(never)]
+fn map_final_in(
+    s: &mut UserState,
+    me: u64,
+    machine: &mut KernelMachine,
+    (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
+) -> Option<Reply> {
+    let k = kmem::get();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me,
+        mm: k.mm,
+        vmos: k.vmos,
+        jobs: k.jobs,
+        machine,
+    };
+    if !ksys::tables_current(&mut ctx, n, &a, plan) {
+        return None;
+    }
+    Some(match ksys::proc_call_prebuilt(n, a, &mut ctx) {
+        Some(r) => r,
+        None => bad(Status::BadSyscall),
+    })
+}
+
 /// `process_unmap` (T207 PR 3b): the regions are marked dying under the locks of the call (every failure is there), then the mappings go a batch at a
 /// time, each batch under the target's address-space lock and the memory locks with a shootdown before they are let go, and the switch point between
 /// two batches. A sibling that touches the range meanwhile takes an exception (a dying region is no region).
@@ -281,6 +482,7 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
         Ok(c) => c,
         Err(e) => return bad(e),
     };
+    let cursor = core::cell::Cell::new(call.start);
     let part = |end: bool| -> Result<bool, Status> {
         locked_state(|s| -> Result<bool, Status> {
             let me = caller_pid(s)?;
@@ -297,12 +499,20 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
                 machine: &mut machine,
             };
             if end {
-                ksys::process_unmap_end(&mut ctx, call);
-                Ok(true)
+                // (the tables go a slice at a time too: `ksys::TABLE_CHUNK_PAGES` of address space, and the switch point between two slices)
+                let mut at = cursor.get();
+                let done = ksys::process_unmap_end_step(&mut ctx, call, &mut at);
+                cursor.set(at);
+                Ok(done)
             } else {
                 ksys::process_unmap_step(&mut ctx, call)
             }
         })
+    };
+    let finish = || {
+        while part(true) == Ok(false) {
+            irq::without(|| {});
+        }
     };
     let mut r = part(false);
     while r == Ok(false) {
@@ -311,10 +521,14 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
     }
     match r {
         Ok(_) => {
-            let _ = part(true);
+            finish();
             Ok((None, None))
         }
-        Err(e) => bad(e),
+        Err(e) => {
+            // (the end runs on every path: what the unmap did not finish is given back, and a target that is gone has nothing to give: T297)
+            finish();
+            bad(e)
+        }
     }
 }
 

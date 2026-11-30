@@ -138,6 +138,17 @@ impl AsCell {
         }
     }
 
+    /// The table frames the space holds for its regions (`AddressSpace::table_pages`), read with no lock, for the frame audit, which holds the memory
+    /// locks and so sees it agree with the tables there are: the count changes only in sections that hold them.
+    pub fn published_tables(&self) -> u64 {
+        // SAFETY: `value_ptr` points to the live space in this cell; `addr_of!` makes no reference to the space (another hart may hold it `&mut`
+        // under the lock), and the one field read is an atomic.
+        unsafe {
+            (*core::ptr::addr_of!((*self.lock.value_ptr()).published_tables))
+                .load(Ordering::Relaxed)
+        }
+    }
+
     /// Take the lock (interrupts off while it is held; the order checker sees it).
     #[track_caller]
     pub fn lock(&self) -> Guard<'_, AddressSpace, HookMachine> {

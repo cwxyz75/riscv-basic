@@ -1998,18 +1998,25 @@ impl Vmos {
     }
 
     /// The pages the hidden node is charged for the frames it takes from `source`, one each: what the child paid at `child_prepare` (`paid`), less a
-    /// surplus given back (nothing changes between the two, so none is expected).
+    /// surplus given back (frames the source lost between the two), or plus a shortfall charged now (frames it gained: an ordinary VMO's commit is
+    /// free). Nothing changes between the two in the kernel, which holds the memory locks across both, so neither is expected there; the node
+    /// is charged for the frames it holds (a shortfall that the job's limit refuses, which cannot happen under that hold, leaves it short by the
+    /// difference in a release kernel and stops a debug one: T297 review).
     #[inline(never)]
     fn settle_frames_paid(&mut self, jobs: &mut Jobs, source: u64, paid: u64) -> u64 {
         let Some(v) = self.vmo(source) else {
             return 0;
         };
         let held = v.committed.len() as u64;
-        debug_assert!(
-            held <= paid,
-            "the source gained frames between prepare and attach"
-        );
-        let held = held.min(paid);
+        if held > paid {
+            // (the node's frames are all charged: the shortfall now, which fits unless the job's limit was reached since the prepare)
+            let extra = held.saturating_sub(paid);
+            if jobs.charge(v.job, Resource::Pages, extra).is_ok() {
+                return held;
+            }
+            debug_assert!(false, "the shortfall of a hidden node's frames was refused");
+            return paid;
+        }
         jobs.credit(v.job, Resource::Pages, paid.saturating_sub(held));
         held
     }
@@ -3508,13 +3515,24 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
     replaced: u64,
     /// Most regions this space may hold: the job's quota as the caller last set it (`set_region_limit`), never above `MAX_REGIONS` (PL8).
-    region_limit: usize,
+    region_limit: u16,
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
     /// past one owner cannot meet it again.
     owner: u64,
     /// The table frames built for this space's regions (T297, OD192: `reserve_tables` builds and charges them when a region is mapped, exactly, and
     /// `release_tables` frees and credits them when it goes). The root is not among them. A touch of a mapped page never needs a frame for a table.
-    tables: u64,
+    /// (atomic, and public, so that the frame audit, which holds the memory locks but not this space's lock, reads it without a race: every change is made
+    /// in a section that holds them, since it builds or frees frames; `table_pages`)
+    pub published_tables: core::sync::atomic::AtomicU64,
+    /// The job whose kernel bytes pay for this space's region records (T297), or `None`: an unmetered space (the kernel's own, the host tests'). A
+    /// metered space is also one whose tables are all charged: a fault that would build one is a kernel bug (`fault_map`).
+    meter: Option<JobId>,
+    /// The region records charged so far (at least `regions.len()`): a call that can make regions first `reserve_regions`, and `settle_regions` gives
+    /// back what it did not use.
+    region_paid: u16,
+    /// Counts the times `release_tables` freed a table: a large mapping that builds its tables in slices with the lock let go between them (`ksys::tables_step`)
+    /// finds out that some may be gone again.
+    prune_gen: u32,
 }
 
 /// The next owner id.
@@ -3537,9 +3555,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS,
+            region_limit: abi::limits::MAX_REGIONS as u16,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            tables: 0,
+            published_tables: core::sync::atomic::AtomicU64::new(0),
+            meter: None,
+            region_paid: 0,
+            prune_gen: 0,
         }
     }
 
@@ -3562,9 +3583,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             regions: crate::fmap::FMap::new(),
             next_gen: 1,
             replaced: 0,
-            region_limit: abi::limits::MAX_REGIONS,
+            region_limit: abi::limits::MAX_REGIONS as u16,
             owner,
-            tables: 0,
+            published_tables: core::sync::atomic::AtomicU64::new(0),
+            meter: None,
+            region_paid: 0,
+            prune_gen: 0,
         }
     }
 
@@ -3583,7 +3607,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// The error for a table at its limit: QUOTA when the limit is the job's (`set_region_limit` lowered it), TooMany when it is the backstop.
     fn region_full(&self) -> RegionError {
-        if self.region_limit < abi::limits::MAX_REGIONS {
+        if (self.region_limit as usize) < abi::limits::MAX_REGIONS {
             RegionError::Quota
         } else {
             RegionError::TooMany
@@ -3593,9 +3617,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Set the most regions this space may hold (the job's quota: `Jobs::region_limit`); the hard backstop `MAX_REGIONS` caps it. A space already over it keeps its
     /// regions and can add none.
     pub fn set_region_limit(&mut self, limit: u64) {
-        self.region_limit = usize::try_from(limit)
-            .unwrap_or(usize::MAX)
-            .min(abi::limits::MAX_REGIONS);
+        self.region_limit = u16::try_from(limit)
+            .unwrap_or(u16::MAX)
+            .min(abi::limits::MAX_REGIONS as u16);
     }
 
     /// How many translations copy-on-write faults replaced since the last call, and forget them: the caller shoots down every hart's TLB
@@ -3636,8 +3660,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
         max_perms: Perms,
     ) -> Result<(), RegionError> {
         let end = Self::map_check(vmos, start, pages, vmo, vmo_page, perms)?;
-        if self.regions.len() >= self.region_limit {
+        if self.regions.len() >= self.region_limit as usize {
             return Err(self.region_full());
+        }
+        if self.region_unpaid() {
+            debug_assert!(false, "a region made with its record not charged");
+            return Err(RegionError::TooMany);
         }
         // (KT9: the room for the entry before anything changes; no memory is `TooMany` as well, and reaches the caller as NO_MEMORY just the same)
         self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
@@ -3801,7 +3829,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         })?;
         match self.table.build_tables(mm, start, pages) {
             Ok(built) => {
-                self.tables = self.tables.saturating_add(built);
+                self.published_tables
+                    .fetch_add(built, core::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             Err(_) => {
@@ -3825,8 +3854,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let n = self.table.prune_tables(mm, start, pages, &|lo, hi| {
             Self::regions_in(regions, lo, hi)
         });
-        self.tables = self.tables.saturating_sub(n);
+        // (saturating: a miscount must not wrap into the audit)
+        // (one writer at a time, under the memory locks: a load and a store)
+        let v = self
+            .published_tables
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.published_tables
+            .store(v.saturating_sub(n), core::sync::atomic::Ordering::Relaxed);
         if n > 0 {
+            self.prune_gen = self.prune_gen.wrapping_add(1);
             jobs.credit(job, Resource::Pages, n);
         }
         n
@@ -3834,7 +3870,81 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// The table frames this space holds for its regions, besides the root (all of them charged to its job).
     pub fn table_pages(&self) -> u64 {
-        self.tables
+        self.published_tables
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Make this space a process's: its region records are charged to `job` as kernel bytes from now on (`reserve_regions`, `settle_regions`), and its
+    /// tables are all charged (`reserve_tables`), which `fault_map` checks in a debug kernel.
+    pub fn set_meter(&mut self, job: JobId) {
+        self.meter = Some(job);
+    }
+
+    /// Region records charged to the job and not yet given back (0 for an unmetered space).
+    pub fn regions_paid(&self) -> u64 {
+        u64::from(self.region_paid)
+    }
+
+    /// How many times a table was freed by `release_tables` (see `prune_gen`).
+    pub fn prune_gen(&self) -> u32 {
+        self.prune_gen
+    }
+
+    /// Room, before anything changes, for `extra` more regions than there are: their records are charged to the space's job (all or nothing). `Quota`:
+    /// the job's limit; `TooMany`: the machine's. Nothing for an unmetered space.
+    pub fn reserve_regions(&mut self, jobs: &mut Jobs, extra: usize) -> Result<(), RegionError> {
+        let Some(job) = self.meter else {
+            return Ok(());
+        };
+        let want = (self.regions.len() as u64).saturating_add(extra as u64);
+        if want <= u64::from(self.region_paid) {
+            return Ok(());
+        }
+        let more = want.saturating_sub(u64::from(self.region_paid));
+        jobs.charge(
+            job,
+            Resource::KernelBytes,
+            more.saturating_mul(crate::job::REGION_RECORD_BYTES),
+        )
+        .map_err(|e| {
+            if e == crate::job::JobError::Exceeded {
+                RegionError::Quota
+            } else {
+                RegionError::TooMany
+            }
+        })?;
+        self.region_paid = u16::try_from(want).unwrap_or(u16::MAX);
+        Ok(())
+    }
+
+    /// Give back the records of regions that are gone (the charge falls to the regions there are). Cannot fail.
+    pub fn settle_regions(&mut self, jobs: &mut Jobs) {
+        let Some(job) = self.meter else {
+            return;
+        };
+        let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
+        if self.region_paid > have {
+            jobs.credit(
+                job,
+                Resource::KernelBytes,
+                u64::from(self.region_paid.saturating_sub(have))
+                    .saturating_mul(crate::job::REGION_RECORD_BYTES),
+            );
+            self.region_paid = have;
+        }
+    }
+
+    /// Whether a region can be made without a charge being made first (never for a metered space that has not reserved).
+    fn region_unpaid(&self) -> bool {
+        self.meter.is_some() && self.regions.len() as u64 >= u64::from(self.region_paid)
+    }
+
+    /// How many more regions an unmap or a protect of `[start, start + len)` would make (the splits at its edges).
+    pub fn splits_for(&self, start: u64, len: u64) -> usize {
+        match Self::range_end(start, len) {
+            Ok(end) => self.splits_needed(start, end),
+            Err(_) => 0,
+        }
     }
 
     /// How many regions splitting at `start` and at `end` would add (0, 1 or 2): the room a range operation needs before it changes anything.
@@ -3879,8 +3989,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if va == start || va >= start + r.pages * PAGE_SIZE {
             return Ok(());
         }
-        if self.regions.len() >= self.region_limit {
+        if self.regions.len() >= self.region_limit as usize {
             return Err(self.region_full());
+        }
+        if self.region_unpaid() {
+            debug_assert!(false, "a region split with its record not charged");
+            return Err(RegionError::TooMany);
         }
         let lower_pages = (va - start) / PAGE_SIZE;
         let (vmo, vmo_page, perms, max_perms, pages, dying) =
@@ -3950,16 +4064,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let end = Self::range_end(start, len)?;
         // (room for the splits this range needs, before anything changes: none at all for a range on region boundaries)
         let splits = self.splits_needed(start, end);
-        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
+        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
             return Err(self.region_full());
         }
-        self.split_at(vmos, start)?;
-        self.split_at(vmos, end)?;
+        // (the records of the halves, charged before anything changes, and the ones that went given back at the end: T297)
+        self.reserve_regions(jobs, splits)?;
+        let split = self
+            .split_at(vmos, start)
+            .and_then(|()| self.split_at(vmos, end));
+        if let Err(e) = split {
+            self.settle_regions(jobs);
+            return Err(e);
+        }
         let n = self.mark_dying(start, end);
         while !self
             .unmap_step(mm, vmos, jobs, start, end, u64::MAX, u64::MAX)
             .0
         {}
+        self.settle_regions(jobs);
         Ok(n)
     }
 
@@ -3974,7 +4096,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
         let splits = self.splits_needed(start, end);
-        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
+        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
             return Err(self.region_full());
         }
         self.split_at(vmos, start)?;
@@ -4152,16 +4274,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(ProtectError::Denied);
         }
         let splits = self.splits_needed(start, end);
-        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit {
+        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
             return Err(match self.region_full() {
                 RegionError::Quota => ProtectError::Quota,
                 _ => ProtectError::TooMany,
             });
         }
-        self.split_at(vmos, start)
-            .map_err(|_| ProtectError::TooMany)?;
-        self.split_at(vmos, end)
-            .map_err(|_| ProtectError::TooMany)?;
+        self.reserve_regions(jobs, splits).map_err(|e| match e {
+            RegionError::Quota => ProtectError::Quota,
+            _ => ProtectError::TooMany,
+        })?;
+        let split = self
+            .split_at(vmos, start)
+            .and_then(|()| self.split_at(vmos, end));
+        if split.is_err() {
+            self.settle_regions(jobs);
+            return Err(ProtectError::TooMany);
+        }
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             from = s.saturating_add(1);
@@ -4177,6 +4306,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             r.gen = gen;
         }
         self.merge_near(mm, vmos, jobs, start, end);
+        self.settle_regions(jobs);
         Ok(())
     }
 
@@ -4341,6 +4471,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             vmos.maps_remove(y.vmo, (self.owner, next));
             let _ = vmos.release(mm, jobs, y.vmo);
+            self.settle_regions(jobs); // (the record of the region that went)
         }
     }
 
@@ -4451,6 +4582,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         // the region's reference on its VMO goes last (the VMO may be freed by it: the frames the mapping held are already dropped)
         let _ = vmos.release(mm, jobs, region.vmo);
+        self.settle_regions(jobs);
         Ok(())
     }
 
@@ -4638,6 +4770,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 .inc(pfn)
                 .map_err(|_| FaultMapError::Fault(FaultError::NoMemory))?;
         }
+        // (T297: a process's tables were all built and charged when its regions were mapped, so a touch builds none; a table built here would be one
+        // no job pays for)
+        debug_assert!(
+            self.meter.is_none() || self.table.tables_missing(mm, page_va, 1) == 0,
+            "a fault in a metered address space would build a page table nobody was charged for"
+        );
         if let Err(e) = self.table.map(mm, page_va, pfn, perms) {
             if managed {
                 let dropped = mm.db.dec(pfn);
@@ -4698,6 +4836,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 if let Some((qpfn, qown)) = vmos.frame_info(vmo, vmo_page0 + qpage) {
                     let perms = own_perms(qown);
                     if self.table.translate(mm, q).is_none() {
+                        debug_assert!(
+                            self.meter.is_none() || self.table.tables_missing(mm, q, 1) == 0,
+                            "a fault-around in a metered address space would build a page table nobody was charged for"
+                        );
                         let qmanaged = mm.db.is_managed(qpfn);
                         if qmanaged && mm.db.inc(qpfn).is_err() {
                             break;
@@ -4748,6 +4890,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.clear_front(mm, vmos, jobs, start, &mut ptes, &mut scan);
         }
         self.regions.is_empty()
+    }
+
+    /// Free up to `budget` of a dying space's page tables (after `destroy_user_chunk` said it is done), and say whether none is left: the tables of a
+    /// huge sparse mapping go in slices, as its pages did (T297, X4). `finish_destroy_user` then frees the root.
+    pub fn destroy_tables_chunk<M: PhysMem>(&mut self, mm: &mut Mm<M>, budget: u64) -> bool {
+        self.table.free_user_tables_step(mm, budget)
     }
 
     /// The end of `destroy_user_chunk`'s work, once it has said it is done: free the tables of a process whose

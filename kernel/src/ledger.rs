@@ -20,9 +20,9 @@
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
 //! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
-//! * **L3, a dying process's tables are exactly its charge**: the table frames a process on its way out still holds are the pages it was charged for them
-//!   (the root and the tables of its regions, counted when it left the process table: T297), until they are freed all at once. A live process's
-//!   tables are read into L2 as they are, so one that holds more or fewer than its job was charged for shows there.
+//! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
+//!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
+//!   starts freeing them in slices, and no more after.
 //! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
 //!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
 //!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
@@ -99,13 +99,18 @@ const DYING: usize = 128;
 static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// 1 once the process's tables are being freed in slices (what they hold is at most what they were charged until they are all gone).
+static D_FREEING: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// The region records it was charged as kernel bytes (credited with its job at `dying_end`).
+static D_REGIONS: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 
 /// Process `pid` leaves the process table (`teardown_take`, under the object lock) with the root of its table and the table frames it was charged.
-pub fn dying_begin(pid: u64, root: u64, charge: u64) {
+pub fn dying_begin(pid: u64, root: u64, (charge, regions): (u64, u64)) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == 0 {
             D_ROOT[i].store(root, Ordering::Release);
             D_CHARGE[i].store(charge, Ordering::Release);
+            D_REGIONS[i].store(regions, Ordering::Release);
             D_PID[i].store(pid, Ordering::Release);
             return;
         }
@@ -114,13 +119,25 @@ pub fn dying_begin(pid: u64, root: u64, charge: u64) {
 }
 
 /// The table frames dying process `pid` was charged (the root and the tables of its regions), until its job is credited.
-pub fn dying_charge(pid: u64) -> u64 {
+pub fn dying_charge(pid: u64) -> (u64, u64) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == pid {
-            return D_CHARGE[i].load(Ordering::Acquire);
+            return (
+                D_CHARGE[i].load(Ordering::Acquire),
+                D_REGIONS[i].load(Ordering::Acquire),
+            );
         }
     }
-    0
+    (0, 0)
+}
+
+/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`): L3 is then "at most the charge" instead of equality (the flag is set before the first frame goes, and it is a hint: the audit that reads it early still sees equality).
+pub fn dying_tables_freeing(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_FREEING[i].store(1, Ordering::Release);
+        }
+    }
 }
 
 /// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
@@ -137,6 +154,8 @@ pub fn dying_end(pid: u64) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == pid {
             D_CHARGE[i].store(0, Ordering::Release);
+            D_REGIONS[i].store(0, Ordering::Release);
+            D_FREEING[i].store(0, Ordering::Release);
             D_ROOT[i].store(0, Ordering::Release);
             D_PID[i].store(0, Ordering::Release);
         }
@@ -148,10 +167,15 @@ pub fn dying_end(pid: u64) {
 fn read_processes(t: &mut Terms, s: &ksys::UserState) {
     for p in s.procs.values() {
         let frames = PageTable::from_root(p.aspace.root()).table_frames(&DirectMap, true);
-        // (a live process's tables are charged exactly, T297: what the root job is charged for them is read as L2's balance, and a process that
-        // holds more or fewer than it was charged shows there)
+        // (a live process's tables are charged exactly, T297: its root, and one frame for each table its regions need, which `reserve_tables` counts as it
+        // builds them. The count is read with no AS lock, and agrees with the tables there are because both change only under the memory locks, which this
+        // reading holds. A process that holds more or fewer than it counts, hence than its job was charged for, is L3 here, and shows in L2 too.)
+        let counted = p.aspace.published_tables().saturating_add(1);
         t.user_tables += frames;
-        t.table_charge += frames;
+        t.table_charge += counted;
+        if frames != counted {
+            t.table_over += frames.abs_diff(counted);
+        }
         t.processes += 1;
     }
 }
@@ -173,7 +197,8 @@ fn read_dying(t: &mut Terms) {
         t.user_tables += frames;
         t.table_charge += charged;
         // (exact: the tables a dying process still has are the tables it was charged for, until they are freed all at once)
-        if root != 0 && frames != charged {
+        let freeing = D_FREEING[i].load(Ordering::Acquire) != 0;
+        if root != 0 && (frames > charged || (!freeing && frames != charged)) {
             t.table_over += frames.abs_diff(charged);
         }
     }

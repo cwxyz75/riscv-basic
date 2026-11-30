@@ -7,17 +7,10 @@ use libsys::page::{self, Page};
 
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libsys.so"));
 
-/// One loadable segment of the library, as a VMO the kernel keeps.
-struct Seg {
-    vmo: u64,
-    /// The first page, relative to the library's base.
-    first: u64,
-    pages: u64,
-    perms: Perms,
-}
-
 pub(super) struct Lib {
-    segs: Vec<Seg>,
+    /// The loadable segments, each a VMO the kernel keeps (`first` is relative to the library's base). Made once, here, so that mapping and unmapping
+    /// allocate nothing (KT9).
+    segs: Vec<ksys::LibSeg>,
     /// The span of address space one mapping needs.
     span: u64,
     text_end: u64,
@@ -91,7 +84,7 @@ fn build_lib(k: &mut kmem::Kmem) {
                 .write(k.mm, k.jobs, id, 0, &page_contents().to_bytes())
                 .expect("memory for the library's data page");
         }
-        segs.push(Seg {
+        segs.push(ksys::LibSeg {
             vmo: id,
             first,
             pages: end - first,
@@ -123,23 +116,8 @@ pub(super) fn map_into(
         lib.span,
     )
     .ok_or(Status::NoMemory)?;
-    for (i, s) in lib.segs.iter().enumerate() {
-        let mapped = map_segment(mm, vmos, jobs, job, aspace, (base + s.first * 4096, s));
-        if let Err(e) = mapped {
-            unmap_segments(
-                mm,
-                vmos,
-                jobs,
-                job,
-                aspace,
-                (base, lib.span, lib.segs.get(..i).unwrap_or_default()),
-            );
-            return Err(match e {
-                kcore::aspace::RegionError::Quota => Status::Quota,
-                _ => Status::NoMemory,
-            });
-        }
-    }
+    // (the segments' records and page tables are charged to the process's job as they are mapped, exactly: T297)
+    ksys::lib_map((mm, vmos, jobs), job, aspace, (base, lib.span, &lib.segs))?;
     Ok((
         ksys::LibRange {
             base,
@@ -148,42 +126,6 @@ pub(super) fn map_into(
         },
         lib.span,
     ))
-}
-
-/// Undo the segments of the library mapped so far: the regions start at known places; their tables go too (T297). A frame of its own (KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `map_into`: the segments lie inside the span placed for the library
-#[inline(never)]
-fn unmap_segments(
-    mm: &mut kcore::Mm<kmem::DirectMap>,
-    vmos: &mut kcore::aspace::Vmos,
-    jobs: &mut kcore::job::Jobs,
-    job: kcore::job::JobId,
-    aspace: &mut AddressSpace,
-    (base, span, done): (u64, u64, &[Seg]),
-) {
-    for d in done {
-        let _ = aspace.unmap_region(mm, vmos, jobs, base + d.first * 4096);
-    }
-    aspace.release_tables(mm, jobs, job, base, span / 4096);
-}
-
-/// One segment of the library: its page tables built and charged to `job`, then the region mapped (T297); on a failure its tables are given back.
-/// A frame of its own (KT13).
-#[inline(never)]
-fn map_segment(
-    mm: &mut kcore::Mm<kmem::DirectMap>,
-    vmos: &mut kcore::aspace::Vmos,
-    jobs: &mut kcore::job::Jobs,
-    job: kcore::job::JobId,
-    aspace: &mut AddressSpace,
-    (at, s): (u64, &Seg),
-) -> Result<(), kcore::aspace::RegionError> {
-    aspace.reserve_tables(mm, jobs, job, at, s.pages)?;
-    aspace
-        .map_region(vmos, at, s.pages, s.vmo, 0, s.perms)
-        .inspect_err(|_| {
-            aspace.release_tables(mm, jobs, job, at, s.pages);
-        })
 }
 
 /// The mapper `process_start` calls (`ksys::StartMap`).
@@ -209,7 +151,14 @@ impl ksys::StartMap for KernelLib<'_> {
         range: ksys::LibRange,
         span: u64,
     ) {
-        let _ = aspace.unmap_range(self.mm, self.vmos, jobs, range.base, span);
-        aspace.release_tables(self.mm, jobs, job, range.base, span / 4096);
+        // (the segments are known: the library's list is rebuilt from the kernel's own)
+        if let Some(lib) = slot().as_ref() {
+            ksys::lib_unmap(
+                (self.mm, self.vmos, jobs),
+                job,
+                aspace,
+                (range.base, span, &lib.segs),
+            );
+        }
     }
 }
