@@ -294,8 +294,7 @@ int posix2_test(void) {
         if (again != MAP_FAILED) munmap(again, 4096);
     }
     {
-        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (three quarters of its parent's: a program of the shell's
-           session is three levels down the 8 MiB pool, about 3.4 MiB); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
+        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
            has memory) and not ENOSPC (a volume has no room). A file holds at most 4 MiB, so a second file is there in case the quota is larger. */
         static char chunk[64 * 1024];
         memset(chunk, 'q', sizeof chunk);

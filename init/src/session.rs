@@ -81,8 +81,8 @@ pub struct Stack {
 }
 
 /// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
-/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): it shares
-/// the pool with the programs' account, which is below it.
+/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): its
+/// sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
 const SHELL_ACCOUNT: svc::Limits = svc::Limits {
     conns: 40,
     held_bytes: 256 * 1024,
