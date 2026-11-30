@@ -58,6 +58,37 @@ impl Backstops {
     }
 }
 
+/// The kernel threads the reserve has stack slots for beyond the boot's (a kernel thread's slot is made whatever the commit says: OD216).
+pub const RESERVE_KERNEL_THREADS: u64 = 16;
+/// What the reserve keeps besides its derived parts: the kernel's own address space's tables (its lazy regions, which the self-tests use),
+/// and room for the page tables a mapping of the kernel's own can need while the commit is full (1 MiB).
+pub const RESERVE_MARGIN_FRAMES: u64 = 256;
+
+/// The kernel's reserve (OD192, OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)): the frames below the commit limit that the commit never
+/// promises, for what the kernel takes that no account charges. Since T255 the heap, the IOMMU's structures and the kernel-stack slots are inside the
+/// commit, so what is left is the kernel table's own growth and the frames the harts' caches hold:
+///
+/// * a hart's frame cache holds up to `fcache::CACHE_MAX` frames that the frame ledger counts as free and no other hart can take (FC1), until the
+///   hart's next safe point flushes it when frames are tight (`FRAMES_TIGHT`): `CACHE_MAX` for every hart;
+/// * the heap window's page tables: one level-1 table and one level-0 table per 2 MiB of heap, and the heap can grow to the commit, at most the
+///   machine's RAM;
+/// * the kernel-stack window's page tables: one level-1 table and one level-0 table per 64 slots, for the slots the user-thread backstop allows
+///   (`stack_slots`) and [`RESERVE_KERNEL_THREADS`] more, whose stacks too (a kernel thread's slot is made past the commit limit);
+/// * [`RESERVE_MARGIN_FRAMES`].
+///
+/// The allocations that must not fail (class N, T177) are served from the heap's byte reserve, inside the heap's charge (T257 moves them to a frame
+/// reserve of their own).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts of a machine's RAM (below 2^52) and small constants
+pub fn kernel_reserve_frames(ram: u64, harts: usize, stack_slots: usize) -> u64 {
+    let ram_frames = ram / PAGE;
+    let caches = crate::fcache::CACHE_MAX as u64 * harts as u64;
+    let heap_tables = 1 + ram_frames.div_ceil(512);
+    let slots = stack_slots as u64 + RESERVE_KERNEL_THREADS;
+    let stack_tables = 1 + slots.div_ceil(64);
+    let kernel_stacks = RESERVE_KERNEL_THREADS * crate::job::STACK_FRAMES;
+    caches + heap_tables + stack_tables + kernel_stacks + RESERVE_MARGIN_FRAMES
+}
+
 /// The device backstops (IOMMU-SPEC 5.3) behind the two job limits of `kcore::job::IoResource`, which have no default: whatever a job's
 /// limits are, a domain maps at most the DMA part of its window (`kcore::iodomain::IO_DMA_PAGES` pages, bounded again by the job's
 /// kernel bytes, which pay for the mapping records and the tables), and a device has at most this many vectors (one MSI page-table

@@ -576,6 +576,12 @@ pub const DOMAIN_BYTES: u64 = charged_bytes(core::mem::size_of::<Domain>() as u6
     + 2 * charged_bytes(IO_WINDOW_PAGES.div_ceil(64) * 8)
     + charged_bytes(IO_VECTOR_PAGES * core::mem::size_of::<VSlot>() as u64);
 
+/// The frames of a domain's charge (T255, OD216): its second-stage root (`ROOT_FRAMES`) and its MSI page table, charged with
+/// `Jobs::charge_io_frames` (kernel bytes and the machine's commit), the rest of `DOMAIN_BYTES` as kernel bytes alone (`DOMAIN_RECORD_BYTES`).
+pub const DOMAIN_FRAMES: u64 = ROOT_FRAMES + 1;
+/// `DOMAIN_BYTES` less its frames: the heap the domain's records hold.
+pub const DOMAIN_RECORD_BYTES: u64 = DOMAIN_BYTES - DOMAIN_FRAMES * PAGE_SIZE;
+
 /// The interrupt file of vector `index` of `dom` (its frame must have been taken).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < 256, so the offset is below a frame
 fn file_of(dom: &Domain, index: u16) -> Option<u64> {
@@ -594,6 +600,11 @@ fn file_group(dom: &Domain, index: u16) -> impl Iterator<Item = &VSlot> {
         .unwrap_or(0)
         .saturating_mul(per);
     dom.vectors.iter().skip(first).take(per)
+}
+
+/// The interrupt-file frames `dom` holds.
+fn file_frames(dom: &Domain) -> u64 {
+    dom.files.iter().filter(|&&f| f != 0).count() as u64
 }
 
 fn free_file_frame<F: TableFrames>(dom: &mut Domain, index: u16, frames: &mut F) {
@@ -965,11 +976,8 @@ impl Released {
     ) {
         let tables = self.rec.chain.free_all(mem, frames);
         jobs.credit_io(self.job, IoResource::MappedPages, self.rec.pages);
-        jobs.credit(
-            self.job,
-            Resource::KernelBytes,
-            MAPPING_BYTES.saturating_add(tables.saturating_mul(PAGE_SIZE)),
-        );
+        jobs.credit(self.job, Resource::KernelBytes, MAPPING_BYTES);
+        jobs.credit_io_frames(self.job, tables);
     }
 }
 
@@ -1026,13 +1034,24 @@ impl Detached {
     /// Free what is left of the page table (call `step` first to keep each call bounded), the root and the MSI page table, credit the
     /// job the domain's kernel bytes and its tables', and drop the domain's use of its job, unless a fence of the domain was abandoned
     /// (the leaked charges stay, and so does the use that keeps the job record: J2). Call after every record was taken. Allocates
-    /// nothing.
+    /// nothing. Returns the stray bits of the vectors' files.
     pub fn finish<M: PhysMem64, F: IoFrames>(
-        mut self,
+        self,
         mem: &M,
         frames: &mut F,
         jobs: &mut Jobs,
     ) -> u64 {
+        self.finish_counted(mem, frames, jobs).0
+    }
+
+    /// [`Detached::finish`], which also says how many interrupt-file frames it freed: they are the kernel's own charge (`Own::Io`, T255,
+    /// OD216), which the caller that charged them credits (`ksys::iodomain`); a leaked vector's group keeps its frame and its charge.
+    pub fn finish_counted<M: PhysMem64, F: IoFrames>(
+        mut self,
+        mem: &M,
+        frames: &mut F,
+        jobs: &mut Jobs,
+    ) -> (u64, u64) {
         debug_assert!(
             self.dom.pending.is_none() && self.dom.live.is_none(),
             "Detached::finish before every record was taken (their holds would be lost)"
@@ -1046,17 +1065,16 @@ impl Detached {
             frames.free_root(iopt.root());
         }
         frames.free(self.dom.msi.root());
+        let files_before = file_frames(&self.dom);
         let strays = finish_vectors(&mut self.dom, mem, frames);
+        let files_freed = files_before.saturating_sub(file_frames(&self.dom));
         let job = self.dom.job;
-        jobs.credit(
-            job,
-            Resource::KernelBytes,
-            DOMAIN_BYTES.saturating_add(self.freed.saturating_mul(PAGE_SIZE)),
-        );
+        jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
+        jobs.credit_io_frames(job, DOMAIN_FRAMES.saturating_add(self.freed));
         if !self.dom.leaks {
             jobs.release(job);
         }
-        strays
+        (strays, files_freed)
     }
 }
 
@@ -2984,13 +3002,18 @@ impl Drop for IoDomains {
 /// only: the kernel's domain object takes its own, held to its last handle and vector object (IOMMU-SPEC 4.5), so a map that read the job
 /// from the object cannot charge a job that a finished destruction let go.
 pub fn charge_create(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
-    jobs.charge(job, Resource::KernelBytes, DOMAIN_BYTES)?;
+    jobs.charge(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES)?;
+    if let Err(e) = jobs.charge_io_frames(job, DOMAIN_FRAMES) {
+        jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
+        return Err(e);
+    }
     jobs.retain(job);
     Ok(())
 }
 
 pub fn uncharge_create(jobs: &mut Jobs, job: JobId) {
-    jobs.credit(job, Resource::KernelBytes, DOMAIN_BYTES);
+    jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
+    jobs.credit_io_frames(job, DOMAIN_FRAMES);
     jobs.release(job);
 }
 
@@ -3036,8 +3059,13 @@ pub struct MapCharge {
 pub fn charge_map(jobs: &mut Jobs, job: JobId, pages: u64) -> Result<MapCharge, JobError> {
     let prepaid = table_prepay(pages);
     jobs.charge_io(job, IoResource::MappedPages, pages)?;
-    let bytes = MAPPING_BYTES.saturating_add(prepaid.saturating_mul(PAGE_SIZE));
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, bytes) {
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, MAPPING_BYTES) {
+        jobs.credit_io(job, IoResource::MappedPages, pages);
+        return Err(e);
+    }
+    // (the table frames take the machine's commit too, T255: a map the commit cannot back is NO_MEMORY before the store is entered)
+    if let Err(e) = jobs.charge_io_frames(job, prepaid) {
+        jobs.credit(job, Resource::KernelBytes, MAPPING_BYTES);
         jobs.credit_io(job, IoResource::MappedPages, pages);
         return Err(e);
     }
@@ -3058,21 +3086,14 @@ impl MapCharge {
         );
         let rest = self.prepaid.saturating_sub(tables);
         if rest > 0 {
-            jobs.credit(
-                self.job,
-                Resource::KernelBytes,
-                rest.saturating_mul(PAGE_SIZE),
-            );
+            jobs.credit_io_frames(self.job, rest);
         }
     }
 
     /// The map was refused before anything was written: give everything back.
     pub fn refund(self, jobs: &mut Jobs) {
         jobs.credit_io(self.job, IoResource::MappedPages, self.pages);
-        jobs.credit(
-            self.job,
-            Resource::KernelBytes,
-            MAPPING_BYTES.saturating_add(self.prepaid.saturating_mul(PAGE_SIZE)),
-        );
+        jobs.credit(self.job, Resource::KernelBytes, MAPPING_BYTES);
+        jobs.credit_io_frames(self.job, self.prepaid);
     }
 }

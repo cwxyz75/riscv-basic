@@ -498,7 +498,7 @@ closing the last handle to a VMO frees it once nothing maps it.
 
 New zero-filled VMO, **charged to a job for its whole size when it is made** (OD192, T297): `job` is
 a job handle with MANAGE, or 0 for the caller's own job. The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 652 bytes, its 64 slots at their size class and its share of the index's chunks), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); any other bit is INVALID_ARGS. The size is in bytes, rounded up to whole pages (`vmo_get_size` returns the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
-above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. The machine's commit limit is its RAM less the kernel's own reserve (an eighth, and at least 16 MiB), which is outside the ledger. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`.
+above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. The machine's commit limit is its RAM less the kernel's own reserve, which is outside the ledger: since T255 (OD216) the kernel's heap, the IOMMU's frames and the kernel-stack slots are charged against the commit as the kernel's own, and the reserve is only what the commit cannot cover (the windows' page tables and the harts' frame caches, sized from RAM and the harts: `debug_stat` 236), so a user's commit can be refused (NO_MEMORY) by the kernel's own use, and the kernel's growth by the users'. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`.
 
 ### vmo_read(vmo, offset, buffer, length) / vmo_write(vmo, offset, buffer, length) -> status
 
@@ -663,8 +663,10 @@ A domain for `device_id`, attached at once (the device leaves the empty director
 with MANAGE. `job`: a job handle with MANAGE, or 0 for the caller's: it pays for everything the domain holds (IOMMU-SPEC 5.3) and the
 domain holds a use of it until its record is freed. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (either handle);
 INVALID_ARGS (`device_id` is not an id the tree's `iommu-map` covers); BAD_STATE (a live domain exists for the id, including one whose
-destruction has not completed); QUOTA (the job's kernel bytes or objects, the handle table); NO_MEMORY (table frames, a soft-context id, a fence
-that did not complete). On failure nothing is left and the device's state is unchanged. The handle has the rights listed under Rights.
+destruction has not completed); QUOTA (the job's kernel bytes or objects, the handle table); NO_MEMORY (the machine's commit: the domain's root and
+MSI table are the job's kernel frames, 4096 bytes each with a frame of commit, and the directory pages the device's context may need are the kernel's
+own charge against the commit, T255; table frames, a soft-context id, a fence that did not complete). On failure nothing is left and the device's
+state is unchanged. The handle has the rights listed under Rights.
 
 ### iodomain_map(domain, vmo, vmo_offset, pages, access) -> status, io_address
 
@@ -675,7 +677,8 @@ is charged. Errors, in order: BAD_HANDLE; WRONG_TYPE (`domain` not a domain, `vm
 `vmo_create_dma_in`); ACCESS_DENIED; INVALID_ARGS (`pages` 0, `vmo_offset` not page aligned, the range not inside
 the VMO, a bit of `access` other than READ and WRITE, or READ missing); BAD_STATE (the domain was destroyed, also when its destruction
 begins while a large map is under way: the map gives way and is rolled back); QUOTA (the job's I/O-mapped pages, its kernel bytes
-for the record or the tables); NO_MEMORY (no free I/O range, a fence that did not complete). A failed map is rolled back as an unmap: nothing is
+for the record or the tables); NO_MEMORY (the machine's commit cannot back the tables the map may need, which are the job's kernel frames with
+their commit, T255, checked before anything is mapped; no free I/O range, a fence that did not complete). A failed map is rolled back as an unmap: nothing is
 left mapped and nothing freed before its fence.
 
 ### iodomain_unmap(domain, io_address, pages) -> status
@@ -710,7 +713,8 @@ the entry's fence has completed. Charged to the domain's job: one vector (`job_s
 of kernel memory, given back when the vector's identities are all free again. Needs IO_GRANT (the supervisor's handle; a driver's
 duplicate with IO_MAP and IO_UNMAP cannot). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`index` 256 or
 more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free
-identity on any online hart, or a fence that did not complete): nothing is granted.
+identity on any online hart, a fence that did not complete, or the first vector of a group of eight when the machine's commit has no room for its
+file's frame, which is the kernel's own charge, T255): nothing is granted.
 
 A vector is **revoked** when the last handle to its object closes (completed before the closing call returns: the enable bit cleared,
 the entry made invalid, invalidated and fenced, then its identity retired by its hart, then the identity, the file and the charge

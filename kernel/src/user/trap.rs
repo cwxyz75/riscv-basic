@@ -498,6 +498,26 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     Ok((Some(debug_stat_value(s, me, a)), None))
 }
 
+/// `debug_stat` 233 to 240 (T255): the kernel's own charge against the commit. 233: the times frames became tight (`kmem::FRAMES_TIGHT`); 234: the
+/// heap's growths the commit refused; 235: the pool's stockings it cut short; 236: the kernel's reserve (frames outside the commit,
+/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's free bytes (both free lists, not the
+/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). A
+/// frame of its own (KT13). Memory locks after the object lock, as every call takes them.
+#[inline(never)]
+fn commit_stat(which: u64) -> Option<u64> {
+    Some(match which {
+        233 => kmem::tight_rises(),
+        234 => crate::heap::refusals().0,
+        235 => crate::heap::refusals().1,
+        236 => crate::ledger::reserve(),
+        237 => kmem::jobs().jobs.own(kcore::job::Own::Heap),
+        238 => crate::heap::free_bytes() as u64,
+        239 => crate::heap::grown_bytes() as u64,
+        240 => crate::heap::reserve() as u64,
+        _ => return None,
+    })
+}
+
 /// `debug_stat`'s counters (the handle was checked).
 #[inline(never)]
 fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
@@ -583,6 +603,9 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // the object lock, as every call takes them.
     if a[1] == 232 {
         return kmem::get().jobs.kernel_frames();
+    }
+    if let Some(v) = commit_stat(a[1]) {
+        return v;
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
     // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)

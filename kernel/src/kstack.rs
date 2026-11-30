@@ -44,6 +44,9 @@ struct Slots {
     /// How many times a slot could not be made for want of memory (`debug_stat` 221, T160: the suite's frame-drain test checks that its
     /// refusal came from here).
     refused: u64,
+    /// Kernel threads' slots made while the commit had no room for them (T255): the reserve has room for `RESERVE_KERNEL_THREADS` of them
+    /// (`kcore::limits::kernel_reserve_frames`), and a debug kernel stops at one more rather than let the frame ledger's L4 fail later.
+    over_commit: u64,
 }
 
 /// Whether this kernel poisons freed stacks (T164): every kernel with debug assertions, and any built with `kstack-poison`.
@@ -65,6 +68,7 @@ static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
         next: 0,
         free: Vec::new(),
         refused: 0,
+        over_commit: 0,
     },
 );
 
@@ -294,13 +298,49 @@ fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
 /// How many kernel stacks are in use (one per thread): the allocator's reserve for the allocations that cannot be refused grows with it (KT9, `heap::reserve`).
 pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// A zeroed kernel stack, or `None` if there is no slot or no memory.
+/// A zeroed kernel stack for a kernel thread, or `None` if there is no slot or no memory. A new slot is made whatever the commit says (a kernel
+/// thread is the kernel's own; the reserve keeps room for a few, `limits::kernel_reserve_frames`).
 pub fn alloc() -> Option<KStack> {
-    let (slot, poisoned) = {
-        let mut s = slots();
-        match s.free.pop() {
-            Some(x) => x,
-            None => (make_slot(&mut s)?, 0),
+    alloc_in(false)
+}
+
+/// A zeroed kernel stack for a user thread (`thread::prepare_user_thread`), or `None` if there is no slot, no memory, or (when a slot must be
+/// made) no room in the machine's commit for its frames: the call that wanted the thread is refused with NO_MEMORY, nothing done (T255).
+pub fn alloc_for_user() -> Option<KStack> {
+    alloc_in(true)
+}
+
+/// The slots' frames are inside the machine's commit (T255, OD216): a user thread pays for its stack while it lives (`ksys::charge_thread`,
+/// `charge_frames`), and the frames of a free slot or of a kernel thread's stack are the kernel's own charge (`Jobs::stack_own`), counted from the
+/// frames the slots hold, which this module tells the job ledger as it makes a slot (`Jobs::set_stack_frames`, under `JOBS`, which is taken before
+/// the slot lock). A free slot is reused with no lock but the slot lock.
+fn alloc_in(metered: bool) -> Option<KStack> {
+    let reused = slots().free.pop();
+    let (slot, poisoned) = match reused {
+        Some(x) => x,
+        None => {
+            let jobs = crate::kmem::jobs();
+            let mut s = slots();
+            match s.free.pop() {
+                Some(x) => x,
+                None => {
+                    if !jobs.jobs.commit_fits(PAGES) {
+                        if metered {
+                            s.refused = s.refused.saturating_add(1);
+                            return None;
+                        }
+                        s.over_commit = s.over_commit.saturating_add(1);
+                        debug_assert!(
+                            s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
+                            "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
+                        );
+                    }
+                    let slot = make_slot(&mut s)?;
+                    jobs.jobs
+                        .set_stack_frames(u64::from(s.next).saturating_mul(PAGES));
+                    (slot, 0)
+                }
+            }
         }
     };
     LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -322,9 +362,12 @@ impl KStack {
 /// page-table entry exists; the slot goes on the free list.
 #[allow(clippy::expect_used)] // INVARIANT: boot code: the first slot must exist for the boot thread to get a stack
 pub fn init() {
+    let jobs = crate::kmem::jobs();
     let mut s = slots();
     let slot = make_slot(&mut s).expect("memory for the first kernel stack slot");
     s.free.push((slot, 0));
+    jobs.jobs
+        .set_stack_frames(u64::from(s.next).saturating_mul(PAGES));
 }
 
 /// The slots whose stacks are free (`debug_stat` 220, T160).

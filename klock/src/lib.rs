@@ -25,10 +25,12 @@
 #![no_std]
 
 pub mod aslock;
+pub mod owner;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use kcore::ticket::{Depth, Ticket};
+pub use owner::{Mirrored, OwnerCell};
 
 /// The lock classes in acquisition order (SCHED-SMP-SPEC 3.3). `Obj` is the object lock (L20: what was the big kernel lock): the object registry, every handle table, the process table, the wait table and the rest of `UserState`; reentrant until its users are all explicit.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

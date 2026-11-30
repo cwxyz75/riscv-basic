@@ -43,3 +43,27 @@ fn a_small_machine_keeps_the_old_figures_and_a_bigger_one_differs() {
 fn threads_never_exceed_the_stack_window() {
     assert!(Backstops::for_ram(64 * GIB, 1000).user_threads <= 1000);
 }
+
+/// T255 (OD216): the kernel's reserve below the commit limit is what the kernel takes outside every account, derived from RAM and the harts: the
+/// harts' caches, the window tables of a heap as large as RAM and of every stack slot, a few kernel threads, a margin. On the test machine (256 MiB,
+/// four harts) it is a few MiB where the old eighth of RAM was 32.
+#[test]
+fn the_kernels_reserve_is_its_tables_and_caches() {
+    use kcore::fcache::CACHE_MAX;
+    use kcore::limits::{kernel_reserve_frames, RESERVE_KERNEL_THREADS, RESERVE_MARGIN_FRAMES};
+    let b = Backstops::for_ram(256 * MIB, 32768);
+    let r = kernel_reserve_frames(256 * MIB, 4, b.user_threads);
+    let want = 4 * CACHE_MAX as u64
+        + 1
+        + 256 * MIB / 4096 / 512
+        + 1
+        + (b.user_threads as u64 + RESERVE_KERNEL_THREADS).div_ceil(64)
+        + RESERVE_KERNEL_THREADS * kcore::job::STACK_FRAMES
+        + RESERVE_MARGIN_FRAMES;
+    assert_eq!(r, want);
+    assert!(r * 4096 < 4 * MIB, "{r} frames");
+    // more harts and more RAM need more; a tiny machine still keeps its margin
+    assert!(kernel_reserve_frames(256 * MIB, 8, b.user_threads) > r);
+    assert!(kernel_reserve_frames(4 * GIB, 4, b.user_threads) > r);
+    assert!(kernel_reserve_frames(48 * MIB, 1, 768) >= RESERVE_MARGIN_FRAMES);
+}

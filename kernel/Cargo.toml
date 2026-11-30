@@ -55,6 +55,9 @@ chaos = []
 # Negative controls for the SMP tests (S5d): each disables one safety mechanism, and the test
 # that guards it must then fail (the harness runs these builds and requires that).
 fault-skip-shootdown = []
+# T255: the heap grows and stocks its pool without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
+# boot (`make os-ktest-exhaust`) must then fail. Run by hand.
+fault-heap-uncharged = []
 # IOMMU5 (IOMMU-SPEC 13): the IOMMU is brought up and then `ddtp` is written Bare (pass-through, no isolation): the forbidden state of IO2.
 # `iommu_is_on_and_denies_by_default` must then fail (`make os-boot-test-iommu-bare`).
 fault-iommu-bare = ["iommucore/fault-iommu-bare"]

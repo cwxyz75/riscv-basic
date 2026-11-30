@@ -489,10 +489,13 @@ fn idle_main(_: usize) {
         // A long idle (the next event more than `SUSPEND_AFTER` away, or none) goes through the firmware's retentive suspend; a short
         // one, or firmware without it, uses `wfi` (PM2, KERNEL-V1-SPEC 5.5). Both return when an interrupt is pending, with interrupts
         // off, which is the point of the protocol above (the architecture resumes on any pending and individually enabled interrupt).
-        if idle_mode() == 0
-            && ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER))
-            && crate::smp::suspend_retentive()
-        {
+        let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
+        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
+        // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
+        if long && me.frame_cache.mirror() != 0 {
+            crate::kmem::flush_frame_cache();
+        }
+        if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
@@ -727,7 +730,7 @@ pub struct PreparedThread(crate::kstack::KStack);
 pub fn prepare_user_thread() -> Option<PreparedThread> {
     // (the donation graph's room for the thread, made now, where a refusal is NO_MEMORY with nothing done: the registration after the spawn takes it)
     pi_reserve_thread().ok()?;
-    crate::kstack::alloc().map(PreparedThread)
+    crate::kstack::alloc_for_user().map(PreparedThread)
 }
 
 /// Spawn a detached thread that may run on any hart, on the stack `prepare_user_thread` made.
@@ -1990,12 +1993,14 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`); CI runs the two as parallel jobs (TESTING.md, OD121)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
         13 => {
             if crate::dtb::boot_arg_present("shard=a") {
                 1
             } else if crate::dtb::boot_arg_present("shard=b") {
                 2
+            } else if crate::dtb::boot_arg_present("shard=x") {
+                5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
             } else if crate::dtb::boot_arg_present("shard=k") {
                 // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
                 if crate::dtb::boot_arg_present("kfast") {
