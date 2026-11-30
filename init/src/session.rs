@@ -704,6 +704,8 @@ pub fn supervise(
 /// The channel to `authd` and the process behind it.
 pub struct Authd {
     pub ch: u64,
+    /// The next request id for a request that changes state (OD208): `authd` remembers the reply to each of the last 16.
+    next_id: core::cell::Cell<u32>,
 }
 
 pub fn start_authd(
@@ -736,7 +738,10 @@ pub fn start_authd(
     };
     let bytes = startup.encode().ok()?;
     rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
-    Some(Authd { ch: mine })
+    Some(Authd {
+        ch: mine,
+        next_id: core::cell::Cell::new(1),
+    })
 }
 
 impl Authd {
@@ -761,6 +766,15 @@ impl Authd {
             return String::from("gone");
         }
         String::from_utf8_lossy(&buf[..r.a1]).into_owned()
+    }
+
+    /// One credential set, `authd`'s only request that changes state: it carries a fresh request id first (OD208), so a repeat of it
+    /// (this client waits for the reply without a timeout and never resends, but the protocol allows it) is answered with the first
+    /// reply and acts once.
+    pub fn set(&self, name: &str, pw: &str) -> String {
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1).max(1));
+        self.ask(&alloc::format!("set {id} {name} {pw}"))
     }
 
     pub fn count(&self) -> usize {
@@ -874,7 +888,7 @@ pub fn choose_profile(
                     let Some(pw) = console.line("password: ", true) else {
                         return Err(47);
                     };
-                    if authd.ask(&alloc::format!("set {name} {pw}")) != "ok" {
+                    if authd.set(&name, &pw) != "ok" {
                         console.say("the credential could not be set\r\n");
                         return Err(48);
                     }
@@ -908,7 +922,7 @@ pub fn choose_profile(
                         return Err(47);
                     };
                     let ok = profiles.iter().any(|l| l.profile.name == who)
-                        && authd.ask(&alloc::format!("set {who} {pw}")) == "ok";
+                        && authd.set(&who, &pw) == "ok";
                     console.say(if ok {
                         "credential reset\r\n"
                     } else {

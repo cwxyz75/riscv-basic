@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod boot;
+pub mod service;
 
 use alloc::string::String;
 use alloc::vec::Vec;

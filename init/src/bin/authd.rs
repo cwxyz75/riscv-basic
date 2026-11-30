@@ -2,10 +2,18 @@
 //! on a private channel, in text, one request and one reply each:
 //!
 //! * `check <name> <password>` -> `ok` or `no`: may this password obtain a session for that profile?
-//! * `set <name> <password>` -> `ok` or `refused`: set a credential. Allowed while the store is empty (the setup session
+//! * `set <id> <name> <password>` -> `ok` or `refused`: set a credential. Allowed while the store is empty (the setup session
 //!   making the first profile's credential, which makes it non-empty: once) and, after that, only when the physical console asked for recovery at this boot.
+//!   **A request that changes state carries a client-chosen request id first** (OD208, USER-VIEW-SPEC's amendment of 2026-11-30): the reply
+//!   to each of the client's last 16 ids is remembered (`svc::Standalone`, the table of `docs/reference/REQUEST-IDS.md`), and a repeated id
+//!   is answered with the first reply without acting again, so a client that stopped waiting and sent the `set` again does not mistake
+//!   its own success for the refusal a second `set` would get. A `set` without an id is refused. The logic is `auth::service`, host-tested;
+//!   this file is the channel loop.
 //! * `reset-allowed` -> `ok` or `no`: would a `set` be honoured now (the manager asks before prompting for a new password).
 //! * `count` -> the number of credentials held.
+//!
+//! `check`, `reset-allowed` and `count` change nothing and carry no id. The session manager (`init/src/session.rs`) waits for each reply
+//! without a timeout (a dead `authd` is the end of the channel), so it never resends; it chooses a new id for each `set` all the same.
 //!
 //! The reply never carries a verifier, a hash or a salt. The seed credentials come from the boot image (`etc/credentials`,
 //! read here, never by the manager) and the cost from the manifest (`etc/boot`, line `cost=test` for development images).
@@ -17,10 +25,9 @@
 
 extern crate alloc;
 
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
-use auth::{Params, Store, Verifier, SALT_LEN};
+use auth::service::Authd;
+use auth::{Params, Store};
 use proto::startup::Role;
 use rt::abi::signals;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -47,66 +54,6 @@ fn entry<'a>(img: &'a [u8], entries: &[proto::bootimg::Entry], name: &[u8]) -> O
 
 fn reply(ch: u64, text: &str) {
     sys::channel_write(ch, text.as_ptr(), text.len(), core::ptr::null(), 0);
-}
-
-struct State {
-    store: Store,
-    params: Params,
-    recovery: bool,
-    salts: u64,
-}
-
-impl State {
-    fn may_set(&self) -> bool {
-        auth::boot::may_reset_credential(self.recovery) || self.store.is_empty()
-    }
-
-    fn salt(&mut self, name: &str) -> [u8; SALT_LEN] {
-        // unique per credential: the clock, a counter and the name, mixed (not secret, not random)
-        self.salts += 1;
-        let mut s = [0u8; SALT_LEN];
-        s[..8].copy_from_slice(&sys::clock_get().to_le_bytes());
-        s[8..].copy_from_slice(&self.salts.to_le_bytes());
-        for (i, b) in name.bytes().enumerate() {
-            s[i % SALT_LEN] = s[i % SALT_LEN].wrapping_mul(31).wrapping_add(b);
-        }
-        s
-    }
-
-    fn handle(&mut self, req: &str) -> String {
-        let mut it = req.splitn(3, ' ');
-        match (it.next(), it.next(), it.next()) {
-            (Some("check"), Some(name), Some(pw)) => {
-                if self.store.check(name, pw.as_bytes()) {
-                    "ok".into()
-                } else {
-                    "no".into()
-                }
-            }
-            (Some("set"), Some(name), Some(pw)) => {
-                if !self.may_set() {
-                    return "refused".into();
-                }
-                let salt = self.salt(name);
-                match Verifier::new(pw.as_bytes(), salt, self.params) {
-                    Ok(v) => {
-                        self.store.set(name, v);
-                        "ok".into()
-                    }
-                    Err(_) => "refused".into(),
-                }
-            }
-            (Some("reset-allowed"), None, None) => {
-                if self.may_set() {
-                    "ok".into()
-                } else {
-                    "no".into()
-                }
-            }
-            (Some("count"), None, None) => format!("{}", self.store.names().count()),
-            _ => "bad request".into(),
-        }
-    }
 }
 
 #[no_mangle]
@@ -146,12 +93,7 @@ pub fn app_main() -> i32 {
             }
         },
     };
-    let mut st = State {
-        store,
-        params,
-        recovery: env.var(b"RECOVERY") == Some(b"1"),
-        salts: 0,
-    };
+    let mut st = Authd::new(store, params, env.var(b"RECOVERY") == Some(b"1"));
     loop {
         let w = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
         if w.status != 0 {
@@ -167,7 +109,7 @@ pub fn app_main() -> i32 {
             return 0;
         }
         let req = core::str::from_utf8(&buf[..r.a1]).unwrap_or("");
-        let out = st.handle(req);
+        let out = st.handle(sys::clock_get(), req);
         reply(ch, &out);
     }
 }
