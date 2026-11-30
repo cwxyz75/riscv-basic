@@ -81,21 +81,25 @@ pub struct Stack {
 }
 
 /// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
-/// transiently a few more (the image it reads to start a program, a directory it makes).
+/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): it shares
+/// the pool with the programs' account, which is below it.
 const SHELL_ACCOUNT: svc::Limits = svc::Limits {
     conns: 40,
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 
 /// The account all the programs' accounts are made under: 150 of the server's 200 connections, so that the two accounts together
-/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB).
+/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB), and 6 MiB of file bytes (of the server's 8 MiB pool, OD197): all
+/// the programs together can never take the room the shell needs for its own files.
 const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
     conns: 150,
     held_bytes: 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: 6 * 1024 * 1024,
 };
 
 /// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
@@ -259,6 +263,7 @@ pub fn start_stack(
         SHELL_ACCOUNT.conns,
         SHELL_ACCOUNT.inflight,
         SHELL_ACCOUNT.held_bytes,
+        SHELL_ACCOUNT.file_bytes_wire(),
         proto::file::rights::ALL,
     ) {
         Ok(r) => r,
@@ -274,6 +279,7 @@ pub fn start_stack(
         PROGRAMS_ACCOUNT.conns,
         PROGRAMS_ACCOUNT.inflight,
         PROGRAMS_ACCOUNT.held_bytes,
+        PROGRAMS_ACCOUNT.file_bytes_wire(),
         proto::file::rights::ALL & !proto::file::rights::PUBLISH,
     ) {
         Ok(r) => r,

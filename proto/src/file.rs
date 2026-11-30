@@ -46,7 +46,10 @@ pub mod op {
     /// readers). Valid on a connection of either kind. The new account's limits may not exceed the
     /// connection's own account's (BAD_REQUEST), and everything it uses is also charged to that account.
     /// The request's rights field names the new root's rights: a subset of the connection's (more is refused as a `CLONE`
-    /// refuses it; OD194). A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
+    /// refuses it; OD194). The payload is empty or the eight bytes of `c`, the account's **file bytes** (little-endian, OD197; see
+    /// [`super::account_file_bytes`]): the most file data the account and every account below it may hold on a server that keeps files, with
+    /// 0 for no limit of its own (held only by the accounts above); more than the connection's own account's is BAD_REQUEST, and a write past
+    /// it is QUOTA. A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
     pub const ACCOUNT: u16 = 8;
     /// Registry (slice SD, SD-SPEC.md): publish a service name; `payload` is the name, the endpoint is the
     /// listener channel the registry will forward connections to. Needs the `PUBLISH` right.
@@ -120,6 +123,16 @@ pub mod op {
                 | SYMLINK
                 | READLINK
         )
+    }
+}
+
+/// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything
+/// else is `None`, and the request is `BAD_REQUEST`.
+pub fn account_file_bytes(payload: &[u8]) -> Option<u64> {
+    match payload.len() {
+        0 => Some(0),
+        8 => Some(u64::from_le_bytes(payload.try_into().ok()?)),
+        _ => None,
     }
 }
 

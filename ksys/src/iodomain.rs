@@ -102,6 +102,23 @@ pub struct DbFrames<'a, P: PhysMem64> {
     pub mem: &'a P,
 }
 
+/// The frames the IOMMU's structures hold that the store took through [`DbFrames`]: domains' roots, page tables, MSI tables and interrupt files,
+/// and the pages of the device directory below its root (T294: the frame ledger's term for them). Changed with the allocation, under `FRAME`.
+static IO_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// [`IO_FRAMES`].
+pub fn io_frames() -> u64 {
+    IO_FRAMES.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn io_frames_add(n: u64) {
+    IO_FRAMES.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+}
+
+fn io_frames_sub(n: u64) {
+    IO_FRAMES.fetch_sub(n, core::sync::atomic::Ordering::AcqRel);
+}
+
 impl<P: PhysMem64> DbFrames<'_, P> {
     fn zero(&self, pa: u64, frames: u64) {
         let mut at = pa;
@@ -117,11 +134,15 @@ impl<P: PhysMem64> TableFrames for DbFrames<'_, P> {
     fn alloc(&mut self) -> Option<u64> {
         let pa = self.db.alloc()?.checked_mul(4096)?;
         self.zero(pa, 1);
+        io_frames_add(1);
         Some(pa)
     }
     fn free(&mut self, pa: u64) {
         let freed = self.db.dec(pa / 4096);
         debug_assert!(freed.is_ok(), "a table frame the store allocated");
+        if freed.is_ok() {
+            io_frames_sub(1);
+        }
     }
 }
 
@@ -132,12 +153,16 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
             .alloc_contiguous(iod::ROOT_FRAMES as usize)?
             .checked_mul(4096)?;
         self.zero(pa, iod::ROOT_FRAMES);
+        io_frames_add(iod::ROOT_FRAMES);
         Some(pa)
     }
     fn free_root(&mut self, pa: u64) {
         for i in 0..iod::ROOT_FRAMES {
             let freed = self.db.dec((pa / 4096).saturating_add(i));
             debug_assert!(freed.is_ok(), "a root the store allocated");
+            if freed.is_ok() {
+                io_frames_sub(1);
+            }
         }
     }
 }

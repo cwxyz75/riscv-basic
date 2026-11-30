@@ -21,6 +21,7 @@ fn limits_for(conns: u32) -> Limits {
         held_bytes: 64 * 1024,
         inflight: 16,
         stream_bytes: limits::STREAM_BYTES_PER_ACCOUNT,
+        file_bytes: u32::MAX,
     }
 }
 

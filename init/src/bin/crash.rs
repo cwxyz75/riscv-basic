@@ -396,6 +396,30 @@ pub fn app_main() -> i32 {
                 rt::sys::thread_yield();
             }
         }
+        109 => {
+            // new page tables for ever: one page mapped and touched in each gigabyte, a yield between (the faults of a live process
+            // allocate its tables with no big lock: T294's audit is taken while this runs)
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create(1);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            let mut i = 0u64;
+            while i < 240 {
+                let at = 0x1_0000_0000u64 + (i << 30);
+                if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
+                    break;
+                }
+                // SAFETY: the page at `at` was just mapped read-write in this process.
+                unsafe { core::ptr::write_volatile(at as *mut u64, i) };
+                rt::sys::thread_yield();
+                i += 1;
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
         108 => {
             // nothing: the baseline a launched child costs
             loop {

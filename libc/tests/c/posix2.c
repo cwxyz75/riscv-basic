@@ -275,8 +275,9 @@ int posix2_test(void) {
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
     {
-        /* OD188: a program's job at one of its limits (here the objects or the regions: every anonymous mapping is a VMO and a region)
-           is QUOTA to the kernel and ENOMEM to C, the same errno as a machine that has no memory to give (NO_MEMORY). */
+        /* OD188: a program's job at one of its limits (here the objects, the regions or the kernel bytes: every anonymous mapping is a VMO,
+           a region and, since T294, the kernel bytes of the VMO's record) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine
+           that has no memory to give (NO_MEMORY); the program is refused, not ended, and has the room back when it gives the mappings up. */
         enum { MANY = 4000 };
         static void *maps[MANY];
         int made = 0;
@@ -288,6 +289,9 @@ int posix2_test(void) {
         }
         CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
         for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+        void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(again != MAP_FAILED, "and the job has its room back once they are unmapped");
+        if (again != MAP_FAILED) munmap(again, 4096);
     }
     {
         /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (three quarters of its parent's: a program of the shell's

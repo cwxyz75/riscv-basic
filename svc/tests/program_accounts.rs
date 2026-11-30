@@ -7,6 +7,7 @@ const POOL: Limits = Limits {
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 
 #[test]
@@ -100,4 +101,72 @@ fn everything_comes_back_when_the_program_ends() {
     assert_eq!(a.count(), 1);
     let again = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     assert_eq!(a.usage(again).unwrap(), (0, 0, 0));
+}
+
+/// OD197: an account's file bytes follow the same rule as its other limits: a child may not exceed its parent's, none of its own is
+/// allowed under any parent (the accounts above hold it), and the room of a child under such an account is the nearest limit above.
+#[test]
+fn file_bytes_may_not_exceed_the_parents_and_none_of_its_own_is_allowed() {
+    let mut a = Accounts::new(POOL);
+    let prog = a
+        .open(
+            ROOT,
+            Limits {
+                file_bytes: 1000,
+                ..DEFAULT_LIMITS
+            },
+        )
+        .unwrap();
+    let over = Limits {
+        file_bytes: 1001,
+        ..DEFAULT_LIMITS
+    };
+    assert_eq!(a.open(prog, over), Err(Refuse::Invalid));
+    let ok = a
+        .open(
+            prog,
+            Limits {
+                file_bytes: 1000,
+                ..DEFAULT_LIMITS
+            },
+        )
+        .unwrap();
+    assert_eq!(a.file_room(ok), 1000);
+    // none of its own: allowed, and held by the accounts above
+    let none = a.open(prog, DEFAULT_LIMITS).unwrap();
+    assert_eq!(a.file_room(none), 1000);
+    // a child of an account with none of its own is held by the nearest limit above
+    assert_eq!(
+        a.open(
+            none,
+            Limits {
+                file_bytes: 1001,
+                ..DEFAULT_LIMITS
+            }
+        ),
+        Err(Refuse::Invalid)
+    );
+    assert!(a
+        .open(
+            none,
+            Limits {
+                file_bytes: 400,
+                ..DEFAULT_LIMITS
+            }
+        )
+        .is_ok());
+}
+
+#[test]
+fn file_bytes_on_the_wire_zero_is_none_and_nothing_larger_than_an_account_holds() {
+    assert_eq!(Limits::file_bytes_from_wire(0), Some(u32::MAX));
+    assert_eq!(Limits::file_bytes_from_wire(4096), Some(4096));
+    assert_eq!(Limits::file_bytes_from_wire(u64::from(u32::MAX)), None);
+    assert_eq!(Limits::file_bytes_from_wire(1 << 40), None);
+    assert_eq!(DEFAULT_LIMITS.file_bytes_wire(), 0);
+    let l = Limits {
+        file_bytes: 4096,
+        ..DEFAULT_LIMITS
+    };
+    assert_eq!(l.file_bytes_wire(), 4096);
 }

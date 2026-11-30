@@ -57,9 +57,12 @@ pub fn app_main() -> i32 {
     };
     // The job the launcher makes each program's job in (T294: it has no other way to give a program a job of its own, so it refuses to run
     // without one): under the root, no limits of its own (each program's job has its own).
-    let Some(root) = own_powers().map(|p| p.root_job) else {
+    // (only the job: `own_powers` would make a resource handle too, which nothing here would close)
+    let root = rt::sys::job_root();
+    if root.status != 0 {
         return 8;
-    };
+    }
+    let root = root.a1 as u64;
     let programs = rt::sys::job_create(root, &rt::sys::NO_LIMITS);
     if programs.status != 0 {
         return 8;

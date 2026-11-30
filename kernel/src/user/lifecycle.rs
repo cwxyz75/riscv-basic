@@ -213,9 +213,11 @@ pub(super) fn teardown(pid: u64) -> i32 {
     super::wake::cleanup_dead();
     crate::iommu::drain();
     dying::note(pid, dying::Stage::Memory);
-    teardown_memory(process);
+    teardown_memory(pid, process);
     dying::done(pid);
     crate::bkl::reacquire(depth);
+    #[cfg(debug_assertions)]
+    crate::ledger::debug_check();
     kmem::flush_tlb();
     notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
     code
@@ -229,6 +231,9 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
         if let Some(p) = process.as_ref() {
+            // (the frame ledger counts it until its job is credited: T294)
+            let charge: u64 = p.table_charge.values().sum();
+            crate::ledger::dying_begin(pid, p.aspace.root(), charge);
             if !p.live_tids.is_empty() {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
@@ -324,18 +329,18 @@ const TEARDOWN_CHUNK: u64 = 64;
 /// between chunks, which are switch points even for a caller whose trap left interrupts off, so that no section is proportional to what the process
 /// mapped or owned. Each chunk is shot down before its locks are let go (TLB2).
 #[inline(never)]
-pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
+pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (the process stays in its box while the teardown works on it: only the end takes its cell out, KT13)
     let mut process = process;
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    teardown_mappings(aspace);
+    teardown_mappings(pid, aspace);
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
     super::calls::drain_dying();
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_credits(&process);
+    teardown_credits(pid, &process);
     // (the cell is taken by a reference of its own, and the record is dropped in its box: `into_inner` would copy the whole record onto this
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
@@ -345,7 +350,7 @@ pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
 
 /// `teardown_memory`, part 1.
 #[inline(never)]
-fn teardown_mappings(mut aspace: kcore::aspace::AddressSpace) {
+fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a switch point (X4: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick's switch is taken)
@@ -370,6 +375,7 @@ fn teardown_mappings(mut aspace: kcore::aspace::AddressSpace) {
         {
             let k = kmem::mem();
             aspace.finish_destroy_user(k.mm, k.jobs);
+            crate::ledger::dying_tables_freed(pid); // (in this section: the audit reads under the same locks)
             crate::smp::shootdown();
         }
         irq::restore(was);
@@ -422,7 +428,7 @@ fn teardown_vmos(process: &mut Process) {
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
-fn teardown_credits(process: &Process) {
+fn teardown_credits(pid: u64, process: &Process) {
     let k = kmem::mem();
     let tables: u64 = process.table_charge.values().sum();
     k.jobs.credit(process.job, Resource::Pages, tables);
@@ -438,6 +444,7 @@ fn teardown_credits(process: &Process) {
     );
     k.jobs.credit(process.job, Resource::Processes, 1);
     k.jobs.release(process.job);
+    crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its

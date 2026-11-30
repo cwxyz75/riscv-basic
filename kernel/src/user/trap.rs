@@ -476,7 +476,7 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     if a[1] == 164 {
         return debug_phys_of(a);
     }
-    // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes that lock itself, for each reading.
+    // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
         return Ok((Some(crate::ledger::stat()), None));

@@ -195,10 +195,12 @@ test between tiers, and put the numbers in a dated record.
 
 **The frame ledger audit (T294).** `kernel/src/ledger.rs` is the kernel's own check that every frame in use has an owner and that every owner is
 charged to a job (INVARIANTS J6). `debug_stat` 230 runs it and answers 0, or the number of the identity that does not hold (1 a frame with no owner, 2
-a frame no job paid for, 3 a process's tables beyond the pages it was charged), printing the reading. The suite's
+a frame no job paid for, 3 a process's tables beyond the pages it was charged), printing the reading. The reading is exact (one take of the object lock, the memory locks and the kernel table's lock, the processes on their way out counted as terms, the IOMMU's frames counted where they are taken) and a debug kernel runs it after every 16th process teardown and panics with the identity. The suite's
 `the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back` takes it with nothing running, with VMOs committed and mapped, with a
 child alive and after everything is given back; `kernel_records_are_charged_for_what_they_hold` measures each kind of kernel record (thread,
-VMO, mapping, process) against what its job was charged, with the heap leak oracle (`debug_stat` 109), so a record kind that is not charged fails.
+VMO, mapping, process) against what its job was charged, with the heap leak oracle (`debug_stat` 109), so a record kind that is not charged fails;
+`the_frame_ledger_is_exact_while_processes_are_torn_down` takes 400 audits while processes are being killed, and
+`the_frame_ledger_balances_with_a_live_iommu_domain` one with a domain live.
 
 **The fuzzer of the syscall layer.** `kfuzz-gen` generates call sequences from a model of what the process holds
 (mostly valid, some near-valid, some garbage). `ksys/tests/fuzz.rs` runs them against the real syscall layer on the fake
