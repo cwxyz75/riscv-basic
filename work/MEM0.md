@@ -7,7 +7,6 @@ horizon: long
 complexity: H
 change_risk: H
 epic: memory-finish
-blocked_by: [Q-MEMFINISH]
 refs: [KERNEL-V1-SPEC, OD152, OD153, OD154, OD159, OD187, OD192, OD199, OD200, OD201, OD203, OD209, OD210, OD211, OD212, TESTING, docs/prompts/memory-finish.md]
 ---
 
@@ -114,3 +113,7 @@ No child adds a boot to smoke (rule 2) except what the owner decides about T255'
 - **T208**: item 1 struck (PL8 and OD201), item 8 struck (T297), items 7, 9, 10 and the stack half of 4 moved to **T306**.
 - **T263**: T29 and T58 (3) to (5) moved to **T307**; T58 (1) struck (OD159), T58 (2) struck (built by T297).
 - **T271**: now also blocked by T304. **T265**: a coordination note; not moved.
+
+## Answers (2026-11-30, OD213)
+
+The owner answered Q-MEMFINISH as recommended, with one tweak to Q9 (a read-only child is not charged its own size, but a SNAPSHOT's hidden node is still charged for the frames it holds). The amendments are made: KERNEL-V1-SPEC and SCHED-SMP-SPEC, amendments of 2026-11-30. Where this item says "waits for Q-MEMFINISH" or "recommended", read the recommended option as decided.
