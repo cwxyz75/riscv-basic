@@ -652,8 +652,9 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     })
 }
 
-/// One step of the unmap: clear a batch of mappings, have every hart drop its translations (the frames the batch freed are not reused before:
-/// the memory locks are held), and say whether the call is done. A target that is gone or ending leaves its dying regions to its teardown.
+/// One step of the unmap: clear a batch of mappings, have every hart drop its translations, then give back the references of the regions that
+/// went (a VMO's last frees its frames: only after the shootdown, TLB2, as the step lets each family's lock and the frame database's go as it
+/// moves on), and say whether the call is done. A target that is gone or ending leaves its dying regions to its teardown.
 pub fn process_unmap_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: UnmapCall,
@@ -668,18 +669,22 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     if target.exit_code.is_some() || target.killed.is_some() {
         return Err(Status::BadState);
     }
+    let mut gone = kcore::aspace::Gone::new();
     let (done, cleared) = target.aspace.held_mut().unmap_step_in(
         mem,
         call.start,
         call.end,
         UNMAP_STEP_PTES,
         UNMAP_STEP_PTES.saturating_mul(kcore::aspace::SCAN_PER_PTE),
+        &mut gone,
     );
     // other harts may still cache the translations of what was just unmapped (also when a step found none mapped: as the one-shot call, it asks
     // once at least)
     let _ = cleared;
     machine.shootdown();
     machine.flush_tlb();
+    // (only now the references of the regions that went: a VMO's last frees its frames, which no hart caches a translation to any more, TLB2)
+    gone.release(*mem);
     Ok(done)
 }
 
@@ -1078,8 +1083,9 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
     call.downgraded |= st.downgraded;
     call.exec_pages = call.exec_pages.saturating_add(st.exec_pages);
     if st.downgraded {
-        // a permission taken away may be cached by every hart, and the locks drop before the next step: a SNAPSHOT's write-protect (COW1) and any
-        // other reader of the table must not see a writable translation the table no longer holds
+        // a permission taken away may be cached by every hart, and the step let each family's lock go as it moved on (T305 B), so the shootdown is
+        // here, before the call returns: a SNAPSHOT's write-protect (COW1) and any other reader of the table must not see a writable translation
+        // the table no longer holds
         if !machine.skip_shootdown(n) {
             machine.shootdown();
         }

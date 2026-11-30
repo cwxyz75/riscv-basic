@@ -308,6 +308,19 @@ fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
                 made[i] = u64::from_le_bytes(buf);
             }
             let info = sys::process_info(p);
+            if r.is_ok() && i == 0 {
+                // (the ledger's audit while the four work: every section publishes its family's totals with FRAME held, so a reading at
+                // any moment balances, not only at rest)
+                let a = sys::debug_stat(230);
+                if a != 0 {
+                    let mut d = Detail::new();
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!("the audit while the family workers ran: {a}"),
+                    );
+                    r = Err(d);
+                }
+            }
             if r.is_ok() && st(info) != Some(S::BadState) {
                 let mut d = Detail::new();
                 let _ = core::fmt::Write::write_fmt(
@@ -341,7 +354,8 @@ fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
 /// round: the lock of none of the four families is ever found taken (`debug_stat` 248, counted by the family's lock itself). Processes, not
 /// threads: the threads of one process take its address-space lock before any family's, which would keep them apart whatever the families
 /// did. The control: the same four processes on one VMO do find its lock taken (required at two harts or more; at one hart a spin lock is
-/// never found taken, as no section is preempted). The ledger's audit balances before, between and after (`debug_stat` 230).
+/// never found taken, as no section is preempted). The ledger's audit balances before, while the workers run, between and after
+/// (`debug_stat` 230), and at the end every family's cell that went is freed (250 meets 249).
 fn unrelated_families_do_not_contend() -> Outcome {
     let harts = job_use(root_job()?, 7)?.0;
     ensure_eq!(sys::debug_stat(230), 0, "the audit before");
@@ -399,6 +413,18 @@ fn unrelated_families_do_not_contend() -> Outcome {
     r?;
     nap(10)?; // (what the closes hand on is released with no lock held)
     ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    // every family that went has its cell freed (`debug_stat` 250, the cells on the heap, meets 249, the families alive, once the last pins
+    // are given back): a pin left behind is a cell kept for ever
+    let until = sys::clock_get() + 5_000;
+    while sys::debug_stat(250) != sys::debug_stat(249) {
+        ensure!(
+            sys::clock_get() < until,
+            "{} family cells on the heap for {} families alive: a cell kept after its family went",
+            sys::debug_stat(250),
+            sys::debug_stat(249)
+        );
+        nap(10)?;
+    }
     Ok(())
 }
 

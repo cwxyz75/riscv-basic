@@ -196,7 +196,7 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
                     .unwrap();
             }
         }
-        let cells = (n * charged_bytes(FAMILY_CELL_BYTES as u64)) as i64;
+        let cells = (n * FAMILY_CELL_BYTES as u64) as i64; // (already as the heap charges it)
         let heap = held() - h0 + cells;
         let paid = kernel_bytes(&jobs) - k0 + (n * VMO_RECORD_BYTES) as i64;
         println!(

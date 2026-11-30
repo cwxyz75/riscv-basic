@@ -143,9 +143,10 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
 }
 
 /// The kernel heap one family holds beyond its VMOs' own records, at most (T305 B): the kernel's cell (the family's store, its lock, the counts it
-/// publishes and its pins: `kernel/src/vmofam.rs` asserts `size_of::<FamCell>()` fits, with room for its three entries in the store's lists).
-/// A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
-pub const FAMILY_CELL_BYTES: usize = 384;
+/// publishes and its pins), as the heap's size class charges it, and its entries in the store's tables, each with room for every family at up to
+/// twice its count (three lists of cells, the tag table's generation and free-list entries). `kernel/src/vmofam.rs` asserts its cell and those
+/// fit. A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
+pub const FAMILY_CELL_BYTES: usize = 640;
 
 /// Bits of a tag that name the slot (`index + 1`); the rest are the slot's generation.
 const TAG_INDEX_BITS: u32 = 20;
@@ -435,7 +436,7 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
             .and_then(|f| f.as_mut())
         {
             Some(f) => {
-                f.set_dma_share(self.fams.dma_cap, room.saturating_add(f.dma_frames()));
+                f.set_dma_share(self.fams.dma_cap, room);
                 f
             }
             None => {
@@ -503,7 +504,7 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         let room = self.dma_room(Some(i));
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room.saturating_add(f.dma_frames()));
+        f.set_dma_share(self.fams.dma_cap, room);
         Some(Sec {
             mm: &mut *self.mm,
             vmos: f,
@@ -525,14 +526,18 @@ pub fn supply<M: PhysMem>(
     count: u64,
     (src, spage): (u64, u64),
 ) -> Result<u64, (u64, VmoError)> {
-    // (a range refused for a page near its end moves nothing: the whole source range is checked under its family first)
+    // (a range refused for a page near its end moves nothing: the whole source range is checked under its family first, and the source is
+    // marked as supplying until the end, so no `commit` fills a hole between the phases and every batch's `supply_out` finds what was checked)
     {
         let s = mem.fam(src);
         s.vmos
-            .supply_src_ready(s.mm, src, spage, count)
+            .supply_begin(s.mm, src, spage, count)
             .map_err(|e| (0, e))?;
     }
-    supply_batches(mem, (dst, dpage), count, (src, spage))
+    let r = supply_batches(mem, (dst, dpage), count, (src, spage));
+    let s = mem.fam(src);
+    s.vmos.supply_end(src);
+    r
 }
 
 /// Pages in one batch of [`supply`]: half a `RANGE_STEP`, so the batch's frames fit the stack budget of the frame that holds them (KT13).

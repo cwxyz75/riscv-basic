@@ -204,6 +204,8 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
         // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
+        // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
+        Err(kcore::aspace::VmoError::Busy) => fail(Status::ShouldWait),
         Err(_) => fail(Status::InvalidArgs),
     }
 }

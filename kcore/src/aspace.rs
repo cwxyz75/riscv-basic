@@ -346,6 +346,62 @@ pub enum VmoKind {
     Dma,
 }
 
+/// The most VMO references one unmap step or teardown chunk holds back for its caller (`Gone`).
+pub const GONE_MAX: usize = 16;
+
+/// The VMO references of regions an unmap step or a teardown chunk removed, held back until the caller has shot down every hart's
+/// translations (T305 B, TLB2): a VMO's last reference frees its frames, and with a lock per family the frame database's lock is let go as a
+/// step moves between families, so a release in the step could free a frame another hart still caches a translation to, and have it handed
+/// out. Each reference is still held, so its VMO, and so its family, is alive until `release` (a region's key stays a valid key meanwhile).
+pub struct Gone {
+    items: [(u64, u64); GONE_MAX],
+    n: usize,
+}
+
+impl Default for Gone {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gone {
+    pub const fn new() -> Gone {
+        Gone {
+            items: [(0, 0); GONE_MAX],
+            n: 0,
+        }
+    }
+
+    /// Whether no reference is held back.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Whether another region's reference has no room (a step stops before it).
+    pub fn is_full(&self) -> bool {
+        self.n >= GONE_MAX
+    }
+
+    /// Hold back the reference of a region on `vmo` (its family's key `fam`). The step checked `is_full` before the region it removed.
+    fn push(&mut self, vmo: u64, fam: u64) {
+        if let Some(slot) = self.items.get_mut(self.n) {
+            *slot = (vmo, fam);
+            self.n = self.n.saturating_add(1);
+        } else {
+            debug_assert!(false, "a step stops before Gone is full");
+        }
+    }
+
+    /// Give every reference held back to its VMO, each in its family's section: **after** the shootdown of the step that removed them.
+    pub fn release<M: PhysMem>(&mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) {
+        for &(vmo, fam) in self.items.get(..self.n).unwrap_or(&[]) {
+            let s = mem.fam_keyed(vmo, fam);
+            let _ = s.vmos.release(s.mm, s.jobs, vmo);
+        }
+        self.n = 0;
+    }
+}
+
 /// Page-table entries a step may look at for each mapping it may clear (T207 PR 3b): a present but empty leaf table costs 512 reads.
 pub const SCAN_PER_PTE: u64 = 32;
 
@@ -410,6 +466,10 @@ struct Vmo {
     /// A chunked `decommit` or shrink is under way (T207 PR 3a): the pages from `.0` to `.1` are still to go. The VMO is refused to another such call,
     /// to a child, to a supply and to a foreign mapping until it ends (`Vmos::range_end`).
     busy: Option<(u64, u64)>,
+    /// The source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families' sections
+    /// with the family's lock let go between them, so a `commit` (the one call the supply's locks do not exclude) is refused (`Busy`) until
+    /// `supply_end`.
+    supplying: bool,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
     restore: Option<(u64, u64)>,
 }
@@ -1409,6 +1469,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
@@ -1438,6 +1499,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
@@ -1846,6 +1908,9 @@ impl Vmos {
         count: u64,
     ) -> Result<(), VmoError> {
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        if s.busy.is_some() || s.supplying {
+            return Err(VmoError::Busy);
+        }
         let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
         if send > s.pages {
             return Err(VmoError::OutOfRange);
@@ -1857,6 +1922,29 @@ impl Vmos {
             }
         }
         Ok(())
+    }
+
+    /// `supply_src_ready`, and the source marked as supplying until `supply_end` (T305 B): from here no `commit` fills the holes the supply's
+    /// batches leave between their phases, so what the source holds when a batch settles is what the batch left.
+    pub fn supply_begin<M: PhysMem>(
+        &mut self,
+        mm: &Mm<M>,
+        src: u64,
+        spage: u64,
+        count: u64,
+    ) -> Result<(), VmoError> {
+        self.supply_src_ready(mm, src, spage, count)?;
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            v.supplying = true;
+        }
+        Ok(())
+    }
+
+    /// The end of a supply `supply_begin` started (on every path).
+    pub fn supply_end(&mut self, src: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            v.supplying = false;
+        }
     }
 
     /// `pager_supply`'s first phase (T305 B, two families: the source's and the pager VMO's), under the source's family: pages `spage ..
@@ -2301,6 +2389,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
@@ -3202,6 +3291,9 @@ impl Vmos {
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
+        }
+        if vmo.supplying {
+            return Err(VmoError::Busy);
         }
         let end = first.checked_add(pages).ok_or(VmoError::OutOfRange)?;
         if end > vmo.pages {
@@ -4630,7 +4722,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(e);
         }
         let n = self.mark_dying(start, end);
-        while !self.unmap_step_in(mem, start, end, u64::MAX, u64::MAX).0 {}
+        // (the references of regions that went are given back after each step, with no shootdown between, which is the caller's: so only for a
+        // space no hart runs in, or a `MemAccess` that holds its locks throughout, as `Single` does: TLB2)
+        let mut gone = Gone::new();
+        loop {
+            let done = self
+                .unmap_step_in(mem, start, end, u64::MAX, u64::MAX, &mut gone)
+                .0;
+            gone.release(mem);
+            if done {
+                break;
+            }
+        }
         self.settle_regions(mem.jobs());
         Ok(n)
     }
@@ -4713,17 +4816,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
         ptes: u64,
         scan: u64,
     ) -> (bool, u64) {
-        self.unmap_step_in(
-            &mut crate::vmofam::Single::new(mm, vmos, jobs),
-            start,
-            end,
-            ptes,
-            scan,
-        )
+        let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
+        let mut gone = Gone::new();
+        let r = self.unmap_step_in(&mut mem, start, end, ptes, scan, &mut gone);
+        gone.release(&mut mem); // (one store, its locks the caller's throughout: as before T305 B)
+        r
     }
 
     /// `unmap_step` with each region's VMO reached through its family (T305 B): the page tables under the frame database alone, a region's
-    /// list entry and reference under its family's section.
+    /// list entry under its family's section. A region's reference on its VMO is not given back here but put in `gone`, which the caller gives
+    /// back (`Gone::release`) **after its shootdown**: a VMO's last reference frees its frames, and the step lets the frame database's lock go
+    /// as it moves between families, so a frame freed here could be handed out while another hart still caches a translation to it (TLB2). The
+    /// step stops, not done, when `gone` is full.
     pub fn unmap_step_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
@@ -4731,6 +4835,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         end: u64,
         mut ptes: u64,
         mut scan: u64,
+        gone: &mut Gone,
     ) -> (bool, u64) {
         let budget = ptes;
         loop {
@@ -4742,15 +4847,16 @@ impl<F: PageTableFormat> AddressSpace<F> {
             else {
                 return (true, budget.saturating_sub(ptes));
             };
-            if ptes == 0 || scan == 0 {
+            if ptes == 0 || scan == 0 || gone.is_full() {
                 return (false, budget.saturating_sub(ptes));
             }
-            self.clear_front(mem, s, &mut ptes, &mut scan);
+            self.clear_front(mem, s, &mut ptes, &mut scan, gone);
         }
     }
 
     /// Clear the mappings of the region at `start` from its front while the budgets last; the region is removed when nothing is left of it
-    /// (its VMO reference goes last), else cut so that it starts where the clearing stopped. Returns whether the region is gone.
+    /// (its VMO reference put in `gone`, which has room for it), else cut so that it starts where the clearing stopped. Returns whether the
+    /// region is gone.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the region's range was checked when it was inserted; stop <= end_va
     fn clear_front<M: PhysMem>(
         &mut self,
@@ -4758,6 +4864,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         start: u64,
         ptes: &mut u64,
         scan: &mut u64,
+        gone: &mut Gone,
     ) -> bool {
         let Some(r) = self.regions.get(&start) else {
             return true;
@@ -4784,20 +4891,26 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
         };
         if stop >= end_va {
-            self.front_gone(mem, start);
+            self.front_gone(mem, start, gone);
             return true;
         }
         self.front_cut(mem, start, stop);
         false
     }
 
-    /// `clear_front`'s end of a region it cleared whole: the region goes, then its VMO reference (a frame of its own: KT13).
+    /// `clear_front`'s end of a region it cleared whole: the region goes, and its VMO's list entry; its reference is put in `gone`, for the
+    /// caller to give back after its shootdown (a frame of its own: KT13).
     #[inline(never)]
-    fn front_gone<M: PhysMem>(&mut self, mem: &mut dyn crate::vmofam::MemAccess<M>, start: u64) {
+    fn front_gone<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        gone: &mut Gone,
+    ) {
         if let Some(region) = self.regions.remove(&start) {
             let s = mem.fam_keyed(region.vmo, region.fam);
             s.vmos.maps_remove(region.vmo, (self.owner, start));
-            let _ = s.vmos.release(s.mm, s.jobs, region.vmo);
+            gone.push(region.vmo, region.fam);
         }
     }
 
@@ -5587,21 +5700,27 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut Jobs,
         budget: u64,
     ) -> bool {
-        self.destroy_user_chunk_in(&mut crate::vmofam::Single::new(mm, vmos, jobs), budget)
+        let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
+        let mut gone = Gone::new();
+        let done = self.destroy_user_chunk_in(&mut mem, budget, &mut gone);
+        gone.release(&mut mem); // (one store, its locks the caller's throughout: as before T305 B)
+        done
     }
 
-    /// `destroy_user_chunk` with each VMO reached through its family (T305 B).
+    /// `destroy_user_chunk` with each VMO reached through its family (T305 B). The references of the regions that went are put in `gone`, for
+    /// the caller to give back after its shootdown (TLB2, as `unmap_step_in`); the chunk stops when `gone` is full.
     pub fn destroy_user_chunk_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         budget: u64,
+        gone: &mut Gone,
     ) -> bool {
         let (mut ptes, mut scan) = (budget, budget.saturating_mul(SCAN_PER_PTE));
-        while ptes > 0 && scan > 0 {
+        while ptes > 0 && scan > 0 && !gone.is_full() {
             let Some((&start, _)) = self.regions.iter().next() else {
                 return true;
             };
-            self.clear_front(mem, start, &mut ptes, &mut scan);
+            self.clear_front(mem, start, &mut ptes, &mut scan, gone);
         }
         self.regions.is_empty()
     }

@@ -52,10 +52,14 @@ pub struct FamCell {
     dead: AtomicBool,
 }
 
-// A family's heap beyond its VMOs' records (the cell, and its entry in each of the store's three lists, which keep room for every family at up to
-// twice its count) is no more than what a VMO's record pays for it (`kcore::vmofam::FAMILY_CELL_BYTES`, `kcore/tests/record_bytes.rs`).
+// A family's heap beyond its VMOs' records is no more than what a VMO's record pays for it (`kcore::vmofam::FAMILY_CELL_BYTES`,
+// `kcore/tests/record_bytes.rs`): the cell, as the heap's size class charges it, and its entries in the store's tables, each of which keeps room
+// for every family at up to twice its count (the three lists of cells, and the tag table's generation and free-list entries).
 const _: () = assert!(
-    core::mem::size_of::<FamCell>() + 3 * 2 * core::mem::size_of::<CellPtr>()
+    kcore::job::charged_bytes(core::mem::size_of::<[FamCell; 1]>() as u64) as usize
+        + 2 * (3 * core::mem::size_of::<CellPtr>()
+            + core::mem::size_of::<(u32, bool)>()
+            + core::mem::size_of::<u32>())
         <= kcore::vmofam::FAMILY_CELL_BYTES
 );
 
@@ -134,6 +138,9 @@ static DMA_CAP: AtomicU64 = AtomicU64::new(abi::limits::MAX_DMA_TOTAL_PAGES);
 static TRANSIT: AtomicI64 = AtomicI64::new(0);
 /// Waits for a family's lock, over every family (`debug_stat` 247).
 static FAMILY_SPINS: AtomicU64 = AtomicU64::new(0);
+/// Family cells on the heap: made and not yet freed (`debug_stat` 250; at rest it equals the families alive, 249, as a dead family's cell goes with
+/// its last pin).
+static CELLS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(clippy::expect_used)] // INVARIANT: `init` fills the store at boot, before any session
 fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) -> &'a mut Store {
@@ -173,9 +180,17 @@ fn new_family() -> Result<CellPtr, Status> {
         room(&mut st.copies).map_err(|_| Status::NoMemory)?;
         room(&mut st.drains).map_err(|_| Status::NoMemory)?;
         st.cells.try_reserve(1).map_err(|_| Status::NoMemory)?;
-        (st.tags.alloc(), st.zero)
+        let tag = st.tags.alloc();
+        // (the tag's place in the table, made in this section with the room just reserved: at most one slot is new, and a second creator's
+        // section cannot take that room first)
+        if let Some(i) = st.tags.index_of(tag) {
+            while st.cells.len() <= i {
+                st.cells.push(CellPtr::NONE);
+            }
+        }
+        (tag, st.zero)
     };
-    // (the cell is made with no lock held: the heap is not taken under `VMOSTORE`, a leaf)
+    // (the cell, the one allocation that is not room in the store's lists, is made with no lock held)
     let made = make_cell(tag, zero);
     let mut g = STORE.lock();
     let st = store(&mut g);
@@ -183,14 +198,10 @@ fn new_family() -> Result<CellPtr, Status> {
         st.tags.free(tag);
         return Err(Status::NoMemory);
     };
-    if let Some(i) = st.tags.index_of(tag) {
-        while st.cells.len() <= i {
-            st.cells.push(CellPtr::NONE); // (room was reserved: at most one slot is new)
-        }
-        if let Some(c) = st.cells.get_mut(i) {
-            *c = cell;
-        }
+    if let Some(c) = st.tags.index_of(tag).and_then(|i| st.cells.get_mut(i)) {
+        *c = cell;
     }
+    CELLS.fetch_add(1, Ordering::Relaxed);
     Ok(cell)
 }
 
@@ -239,6 +250,7 @@ fn unpin(cell: CellPtr) {
         // SAFETY: the cell was made by `new_family` as a leaked one-element box; it is dead (out of the table: no lookup finds it), no pin is
         // left, and no region names it (a family with a region is not empty, so not dead): nothing else reaches it, and its lock is free.
         drop(unsafe { Box::from_raw(cell.0 as *mut [FamCell; 1]) });
+        CELLS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -375,11 +387,9 @@ impl Session {
                 let mine = unsafe { cell.cell() }.dma.load(Ordering::Acquire);
                 DMA_TOTAL.load(Ordering::Acquire).saturating_sub(mine)
             };
+            // (the share is what this family's VMOs may hold together: `dma_begin` takes off what they hold)
             let cap = DMA_CAP.load(Ordering::Relaxed);
-            v.set_dma_share(
-                cap,
-                cap.saturating_sub(others).saturating_add(v.dma_frames()),
-            );
+            v.set_dma_share(cap, cap.saturating_sub(others));
         }
         self.open = Some(Open {
             cell,
@@ -432,12 +442,15 @@ impl Session {
         if !self.call && need.is_some() {
             self.need = need;
         }
-        let mut pinned = open.pinned;
-        if copies || dying || empty || to_slot.is_some() {
-            pinned |= tell_store(open.cell, (copies, dying, empty), to_slot);
-        }
+        // (the family that went is pinned by `tell_store` as well, so its cell outlives its own lock's release: a pin for the session's own,
+        // if it had one, and that one, each given back)
+        let gone = (copies || dying || empty || to_slot.is_some())
+            && tell_store(open.cell, (copies, dying, empty), to_slot);
         drop(open.guard);
-        if pinned {
+        if open.pinned {
+            unpin(open.cell);
+        }
+        if gone {
             unpin(open.cell);
         }
     }
@@ -467,12 +480,14 @@ fn tell_store(
     let cell = unsafe { at.cell() };
     let mut g = STORE.lock();
     let st = store(&mut g);
-    if copies {
+    // (whether a family is on a list is decided here, under the store's lock, where the pops clear it: each list holds a family at most once,
+    // which is the room it keeps)
+    if copies && !cell.queued_copy.load(Ordering::Acquire) {
         st.copies.push(at); // (room for every live family: no allocation)
         cell.queued_copy.store(true, Ordering::Release);
         kcore::aspace::COPY_PENDING.store(true, Ordering::Release);
     }
-    if dying {
+    if dying && !cell.queued_drain.load(Ordering::Acquire) {
         st.drains.push(at);
         cell.queued_drain.store(true, Ordering::Release);
         kcore::aspace::DRAIN_PENDING.store(true, Ordering::Release);
@@ -481,7 +496,12 @@ fn tell_store(
         st.need = Some(n);
         kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
     }
-    if empty && at != st.kernel {
+    // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
+    // section emptied it since): the list holds its address, so it stays alive until the pop that takes it off opens a section, whose end
+    // retires it then. So a family on a list is never dead, and a pop never finds a cell that was freed.
+    let queued =
+        cell.queued_copy.load(Ordering::Acquire) || cell.queued_drain.load(Ordering::Acquire);
+    if empty && at != st.kernel && !queued {
         // the family has gone: its tag is never valid again (CNT1)
         if let Some(i) = st.tags.index_of(cell.tag) {
             if let Some(c) = st.cells.get_mut(i) {
@@ -567,7 +587,8 @@ impl MemAccess<DirectMap> for Session {
             let st = store(&mut g);
             match st.copies.pop() {
                 Some(c) => {
-                    // SAFETY: on the list, so not empty (its copy log has entries), so alive; pinned here, under the store's lock.
+                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
+                    // store's lock.
                     let cell = unsafe { c.cell() };
                     cell.queued_copy.store(false, Ordering::Release);
                     cell.pins.fetch_add(1, Ordering::Relaxed);
@@ -592,7 +613,8 @@ pub fn drain_step(budget: usize) -> bool {
         let st = store(&mut g);
         match st.drains.pop() {
             Some(c) => {
-                // SAFETY: on the list, so not empty (it has dying VMOs), so alive; pinned here.
+                // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the store's
+                // lock.
                 let cell = unsafe { c.cell() };
                 cell.queued_drain.store(false, Ordering::Release);
                 cell.pins.fetch_add(1, Ordering::Relaxed);
@@ -671,6 +693,11 @@ pub fn family_count() -> usize {
     store(&mut g).tags.live()
 }
 
+/// Family cells on the heap (`debug_stat` 250).
+pub fn cell_count() -> u64 {
+    CELLS.load(Ordering::Relaxed)
+}
+
 /// Waits for a family's lock since boot, over every family (`debug_stat` 247).
 pub fn family_spins() -> u64 {
     FAMILY_SPINS.load(Ordering::Relaxed)
@@ -693,26 +720,23 @@ pub fn each_family(mut f: impl FnMut(&Vmos)) {
         let c = {
             let mut g = STORE.lock();
             let st = store(&mut g);
-            let Some(&c) = st
+            let Some((at, &c)) = st
                 .cells
-                .get(i..)
-                .and_then(|r| r.iter().find(|&&c| c != CellPtr::NONE))
+                .iter()
+                .enumerate()
+                .skip(i)
+                .find(|&(_, &c)| c != CellPtr::NONE)
             else {
                 return;
             };
-            i = st
-                .cells
-                .iter()
-                .position(|&x| x == c)
-                .unwrap_or(i)
-                .saturating_add(1);
+            i = at.saturating_add(1);
             // SAFETY: in the table under `VMOSTORE`: alive; pinned here.
             unsafe { c.cell() }.pins.fetch_add(1, Ordering::Relaxed);
             c
         };
         {
-            // SAFETY: pinned above.
-            let g = unsafe { c.cell() }.lock();
+            // SAFETY: pinned above. (the lock itself, not `FamCell::lock`: a debug walk is not a wait the acceptance test counts)
+            let g = unsafe { c.cell() }.store.lock();
             if let Some(v) = g.as_ref() {
                 f(v);
             }
@@ -731,6 +755,7 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<u64, Statu
     };
     let mut mem = Session::call();
     let k = mem.fresh()?;
+    k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
     let id = k.vmos.create_in(k.jobs, pages, job).map_err(status)?;
     if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, bytes) {

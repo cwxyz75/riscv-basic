@@ -426,8 +426,11 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         let was = irq::save_and_disable();
         let done = {
             let mut mem = crate::vmofam::Session::call();
-            let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK);
+            let mut gone = kcore::aspace::Gone::new();
+            let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, &mut gone);
             crate::smp::shootdown();
+            // (the references of the regions that went, after the shootdown: a VMO's last frees its frames, TLB2)
+            gone.release(&mut mem);
             done
         };
         irq::restore(was);

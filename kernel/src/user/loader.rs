@@ -57,6 +57,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             let (first, end) = (first + base / 4096, end + base / 4096);
             // (each segment a family of its own, T305 B)
             let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
+            k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
             let id = k
                 .vmos
                 .create_in(k.jobs, end - first, JobId::ROOT)
@@ -87,6 +88,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .map_err(|_| LoadError::NoMemory)?;
         }
         let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
+        k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
         let stack = k
             .vmos
             .create_in(k.jobs, STACK_PAGES, JobId::ROOT)

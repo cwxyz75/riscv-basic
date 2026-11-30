@@ -525,6 +525,7 @@ fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
         249 => crate::vmofam::family_count() as u64,
+        250 => crate::vmofam::cell_count(),
         _ => return None,
     })
 }

@@ -74,6 +74,7 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
         let (first, end) = seg.pages();
         // (each segment a family of its own, T305 B)
         let k = mem.fresh().expect("memory for the library's VMOs");
+        k.vmos.reserve_one().expect("memory for the library's VMOs"); // (KT9: the slot's room first)
         let id = k.vmos.create(k.jobs, end - first);
         if seg.perms.exec {
             let bytes = &IMAGE[seg.offset as usize..(seg.offset + seg.filesz) as usize];
