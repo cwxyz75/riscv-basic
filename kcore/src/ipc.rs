@@ -2216,8 +2216,8 @@ pub fn job_object_create(
 /// process is made in `job` (`process_create`, the kernel's loader) and after the last credit of the teardown of a process of `job` (while the
 /// job's record still lives: the teardown lets its use of the job go after this), with the object lock held. The job and everything below it
 /// have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a process's count moves only those
-/// jobs; a teardown credits the process last, in the same section as the rest of its credits, so the signal never rises before what the process
-/// was charged is back. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
+/// jobs; a teardown credits the process's own count last, after the rest of its credits, in one section with this sync and the release of its
+/// use of the job, so the signal never rises before what the process was charged is back or while a job record it held lives on. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
 /// job and the job objects on that line (each found in the ordered list), not to all job objects (SCHED-SMP X4).
 pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
     let mut cur = Some(job);

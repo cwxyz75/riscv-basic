@@ -229,12 +229,14 @@ pub(super) fn teardown(pid: u64) -> i32 {
 /// teardown is done (`teardown_credits`, the dying-VMO drain before it, the cleanup of the objects its handles held before that), so its object
 /// raises TERMINATED now, the job objects of its job and its ancestors bring NO_PROCESSES up to date, and the kernel's waiter for teardowns (the
 /// boot thread after init) is woken. The big lock is held.
-/// The process's use of its job goes here too, after the signals of the job's line are brought up to date (the sync needs the job's record, which
-/// that use may be the last to hold) and before TERMINATED (letting the record go credits its parent's job count).
+/// The process's own count is credited here, last, in one section with the sync of the signals of the job's line and the release of its use of
+/// the job (the sync needs the job's record, which that use may be the last to hold; letting the record go credits its parent's job count), so a
+/// count of 0 is never seen while a job record a process held lives on; TERMINATED follows in the same section.
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
         let jobs = kmem::jobs();
+        jobs.jobs.credit(job, Resource::Processes, 1);
         ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
         jobs.jobs.release(job);
         if let Some(obj) = obj {
@@ -531,8 +533,8 @@ fn teardown_credits(pid: u64, process: &Process) {
         Resource::KernelBytes,
         kcore::job::PROCESS_RECORD_BYTES,
     );
-    k.jobs.credit(process.job, Resource::Processes, 1);
-    // (the process's use of its job goes in `teardown_end`, after the job's signals are brought up to date)
+    // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
+    // a process count of 0 then means every job record a process held is let go too)
     crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
 }
 

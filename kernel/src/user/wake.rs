@@ -196,7 +196,9 @@ fn cleanup_dead_held() {
 #[inline(never)]
 fn run_deferred_teardowns() {
     let me = thread::current();
-    if !with_state(|s| s.deferred_runners.try_insert(me).unwrap_or(true)) {
+    if !with_state(|s| {
+        !s.deferred_runners.contains(&me) && s.deferred_runners.try_insert(me).unwrap_or(true)
+    }) {
         return; // (this thread runs the list further up; its loop takes what was added)
     }
     loop {
