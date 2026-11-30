@@ -26,7 +26,7 @@ use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
 use kcore::job::{JobId, Jobs, Own};
 use kcore::msiid::MsiIds;
 use kcore::pagetable::PhysMem;
-use kcore::Mm;
+use kcore::vmofam::MemAccess;
 
 /// What the `OBJ` phase of a call sees: the caller's handles and the memory locks inside the object lock.
 pub struct IoObj<'a, M: PhysMem> {
@@ -34,9 +34,8 @@ pub struct IoObj<'a, M: PhysMem> {
     pub handles: &'a mut HandleTable,
     /// The caller's job (pays for the caller's handles and objects).
     pub job: JobId,
-    pub mm: &'a mut Mm<M>,
-    pub vmos: &'a mut Vmos,
-    pub jobs: &'a mut Jobs,
+    /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
+    pub mem: &'a mut dyn MemAccess<M>,
 }
 
 /// What the interrupt side of a call sees under `OBJ` (IOMMU7, IOMMU-SPEC 11.1 and 11.2): the objects, the caller's handles and job
@@ -66,11 +65,8 @@ pub trait IoEnv {
         &mut self,
         f: impl FnOnce(&mut Kobjs, &HandleTable, &mut IoDomains, &Self::P, &mut Self::R) -> T,
     ) -> Option<T>;
-    /// `VMO`, `JOBS` and `FRAME`.
-    fn mem<T>(
-        &mut self,
-        f: impl FnOnce(&mut Mm<Self::M>, &mut Vmos, &mut Jobs, &Self::P) -> T,
-    ) -> T;
+    /// The memory locks (a VMO family's, `JOBS` and `FRAME`, as `f` reaches them: T305 B).
+    fn mem<T>(&mut self, f: impl FnOnce(&mut dyn MemAccess<Self::M>, &Self::P) -> T) -> T;
     /// `FRAME` only.
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut Self::M, &Self::P) -> T) -> T;
     /// `IOMMU`, then `FRAME` inside it (table frames).
@@ -333,17 +329,23 @@ fn wait<E: IoEnv>(e: &mut E, w: &mut Waiter) -> bool {
     }
 }
 
+/// Frames `mark` reads per hold of the memory locks: half a `RANGE_STEP`, so its buffer fits the frame's stack budget (KT13).
+#[cfg(debug_assertions)]
+const MARK_STEP: u64 = RANGE_STEP / 2;
+
 /// Mark (or unmark) the frames of `pages` pages of `vmo` from `first` as named by a device mapping (debug builds: the frame database's
-/// `dec` asserts that a marked frame is never freed, IO3), `RANGE_STEP` frames per hold of the memory locks.
+/// `dec` asserts that a marked frame is never freed, IO3), `MARK_STEP` frames per hold of the memory locks.
 #[allow(unused_variables)]
 fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
     #[cfg(debug_assertions)]
     {
         let mut done = 0u64;
         while done < pages {
-            let n = (pages.saturating_sub(done)).min(RANGE_STEP);
-            e.mem(|mm, vmos, _, _| {
-                let mut buf = [0 as Pfn; RANGE_STEP as usize];
+            let n = (pages.saturating_sub(done)).min(MARK_STEP);
+            e.mem(|m, _| {
+                let f = m.fam(vmo);
+                let (mm, vmos) = (f.mm, f.vmos);
+                let mut buf = [0 as Pfn; MARK_STEP as usize];
                 let Some(out) = buf.get_mut(..usize::try_from(n).unwrap_or(0)) else {
                     return;
                 };
@@ -369,23 +371,24 @@ fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
 /// frames freed and its charges credited. Allocates nothing.
 fn release<E: IoEnv>(e: &mut E, rel: Released) {
     mark(e, rel.vmo(), rel.vmo_page(), rel.pages(), false);
-    e.mem(|mm, vmos, jobs, p| {
-        let released = vmos.release(mm, jobs, rel.vmo());
+    e.mem(|m, p| {
+        let f = m.fam(rel.vmo());
+        let released = f.vmos.release(f.mm, f.jobs, rel.vmo());
         debug_assert!(released.is_ok(), "a mapping holds its VMO");
         rel.settle(
             p,
             &mut DbFrames {
-                db: &mut mm.db,
+                db: &mut f.mm.db,
                 mem: p,
             },
-            jobs,
+            f.jobs,
         );
     });
 }
 
 /// Drop the call's own use of a job (taken so that the job outlives the call's charges).
 fn release_job<E: IoEnv>(e: &mut E, job: JobId) {
-    e.mem(|_, _, jobs, _| jobs.release(job));
+    e.mem(|m, _| m.jobs().release(job));
 }
 
 /// 6.3 steps 2 to 4 for a destruction whose step 1 is done: the fence waited for with no lock held, then the domain out of the store
@@ -426,7 +429,8 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     while !e.frame(|db, _, p| det.step(p, &mut DbFrames { db, mem: p })) {
         e.relax();
     }
-    let strays = e.mem(|mm, _, jobs, p| {
+    let strays = e.mem(|m, p| {
+        let (jobs, mm) = m.jobs_mm();
         let (strays, files) = det.finish_counted(
             p,
             &mut DbFrames {
@@ -508,7 +512,7 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         if !device_ok {
             return Err(Status::InvalidArgs);
         }
-        o.jobs.retain(job);
+        o.mem.jobs().retain(job);
         Ok(job)
     });
     let job = match job.unwrap_or(Err(Status::BadState)) {
@@ -527,7 +531,8 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
     if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
         return err(Status::BadState);
     }
-    if let Err(x) = e.mem(|_, _, jobs, _| {
+    if let Err(x) = e.mem(|m, _| {
+        let jobs = m.jobs();
         iod::charge_create(jobs, job)?;
         // (the directory pages the context's write may link: the kernel's own, kept for good once linked, T255)
         if let Err(x) = jobs.charge_own(Own::Io, DIR_PREPAY) {
@@ -546,11 +551,11 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
     });
     // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
     let msi = i64::from(made.is_ok());
-    e.mem(|_, _, jobs, _| settle_own_io(jobs, DIR_PREPAY, net.saturating_sub(msi)));
+    e.mem(|m, _| settle_own_io(m.jobs(), DIR_PREPAY, net.saturating_sub(msi)));
     let (d, t) = match made {
         Ok(x) => x,
         Err(x) => {
-            e.mem(|_, _, jobs, _| iod::uncharge_create(jobs, job));
+            e.mem(|m, _| iod::uncharge_create(m.jobs(), job));
             return err(io_status(x));
         }
     };
@@ -566,7 +571,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
             d.raw(),
             job,
             &mut Quota {
-                jobs: o.jobs,
+                jobs: o.mem.jobs(),
                 job: Some(o.job),
             },
         )
@@ -616,8 +621,20 @@ fn map_resolve<M: PhysMem>(
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(DomainId, JobId, u64, iod::MapCharge), Status> {
+    let (d, vmo) = map_targets(o.objs, o.handles, &mut *o.mem, a, writes)?;
+    let f = o.mem.fam(vmo);
+    let (first, pages) = map_window(f.vmos, vmo, a)?;
+    if d.destroyed {
+        return Err(Status::BadState);
+    }
+    let charge = map_hold(f.jobs, f.vmos, d.job, (vmo, first, pages))?;
+    Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
+}
+
+/// `iodomain_map`'s offset, page count and access, checked against the VMO: its first page and its count. A frame of its own (KT13).
+#[inline(never)]
+fn map_window(vmos: &Vmos, vmo: u64, a: &[u64; 6]) -> Result<(u64, u64), Status> {
     let (offset, pages, access) = (a[2], a[3], a[4]);
-    let (d, vmo) = map_targets(o.objs, o.handles, o.vmos, a, writes)?;
     if pages == 0
         || offset % 4096 != 0
         || access & !(io::READ | io::WRITE) != 0
@@ -628,15 +645,11 @@ fn map_resolve<M: PhysMem>(
     let first = offset / 4096;
     if first
         .checked_add(pages)
-        .is_none_or(|end| o.vmos.pages(vmo).is_none_or(|n| end > n))
+        .is_none_or(|end| vmos.pages(vmo).is_none_or(|n| end > n))
     {
         return Err(Status::InvalidArgs);
     }
-    if d.destroyed {
-        return Err(Status::BadState);
-    }
-    let charge = map_hold(o.jobs, o.vmos, d.job, (vmo, first, pages))?;
-    Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
+    Ok((first, pages))
 }
 
 /// `map_resolve`'s charge (the map's tables and pages, to the domain's job) and hold on the VMO's pages; then the call's own use of the job (the
@@ -664,15 +677,15 @@ fn map_hold(
 
 /// The domain and the VMO `iodomain_map` names (their errors in the order of 4.3).
 #[inline(never)]
-fn map_targets(
+fn map_targets<M: PhysMem>(
     objs: &Kobjs,
     handles: &HandleTable,
-    vmos: &Vmos,
+    mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(ipc::IoDomainRef, u64), Status> {
     let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::IO_MAP);
-    let v = dma_vmo(objs, handles, vmos, a[1], writes);
+    let v = dma_vmo(objs, handles, mem, a[1], writes);
     if let Some(s) = first_error(&[d.err(), v.err()]) {
         return Err(s);
     }
@@ -684,10 +697,10 @@ fn map_targets(
 
 /// The VMO `iodomain_map` names: a DMA VMO (WRONG_TYPE otherwise) whose handle carries DMA, READ, and WRITE for a writable mapping (IO4).
 #[inline(never)]
-fn dma_vmo(
+fn dma_vmo<M: PhysMem>(
     objs: &Kobjs,
     handles: &HandleTable,
-    vmos: &Vmos,
+    mem: &mut dyn MemAccess<M>,
     h: u64,
     writes: bool,
 ) -> Result<u64, Status> {
@@ -697,7 +710,7 @@ fn dma_vmo(
         Some(_) => return Err(Status::WrongType),
         None => return Err(Status::BadHandle),
     };
-    if vmos.kind(id) != Some(VmoKind::Dma) {
+    if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
     let mut need = Rights(Rights::DMA.0 | Rights::READ.0);
@@ -764,9 +777,10 @@ fn map_run<E: IoEnv>(e: &mut E, vmo: u64, mut cur: iod::MapCursor) -> MapStep {
 #[inline(never)]
 fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: iod::MapCharge) {
     mark(e, vmo, first, pages, false);
-    e.mem(|mm, vmos, jobs, _| {
-        charge.refund(jobs);
-        let released = vmos.release(mm, jobs, vmo);
+    e.mem(|m, _| {
+        let f = m.fam(vmo);
+        charge.refund(f.jobs);
+        let released = f.vmos.release(f.mm, f.jobs, vmo);
         debug_assert!(released.is_ok(), "the map's hold");
     });
 }
@@ -794,7 +808,7 @@ fn next_frames<E: IoEnv>(
     };
     let n = usize::try_from(k).unwrap_or(0).min(buf.len());
     let out = buf.get_mut(..n).unwrap_or(&mut []);
-    if !e.mem(|_, vmos, _, _| vmos.io_frames(vmo, at, out)) {
+    if !e.mem(|m, _| m.fam(vmo).vmos.io_frames(vmo, at, out)) {
         return 0; // (not reached: the hold keeps the VMO and its frames)
     }
     n
@@ -811,7 +825,7 @@ fn map_end<E: IoEnv>(
 ) -> Reply {
     match step {
         MapStep::Done(m) => {
-            e.mem(|_, _, jobs, _| charge.settle(jobs, m.tables));
+            e.mem(|x, _| charge.settle(x.jobs(), m.tables));
             let iova = m.iova;
             if wait(e, &mut Waiter::Map(d, m)) {
                 return Ok((Some(iova), None));
@@ -826,17 +840,17 @@ fn map_end<E: IoEnv>(
             tables,
             error,
         }) => {
-            e.mem(|_, _, jobs, _| charge.settle(jobs, tables));
+            e.mem(|m, _| charge.settle(m.jobs(), tables));
             settle_pending(e, pending);
             err(io_status(error))
         }
         MapStep::Failed(MapFailed::Dropped { released, tables }) => {
-            e.mem(|_, _, jobs, _| charge.settle(jobs, tables));
+            e.mem(|m, _| charge.settle(m.jobs(), tables));
             release(e, released);
             err(Status::BadState)
         }
         MapStep::Failed(MapFailed::Leaked { tables }) => {
-            e.mem(|_, _, jobs, _| charge.settle(jobs, tables));
+            e.mem(|m, _| charge.settle(m.jobs(), tables));
             err(Status::BadState)
         }
         MapStep::Failed(MapFailed::Refused(x, _)) => {
@@ -987,7 +1001,10 @@ pub fn vmo_create_dma_in<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     // (the caller's process went while the frames were taken: what was built is given back)
     let r = r.unwrap_or_else(|| {
         if let Some(b) = slot.take() {
-            e.mem(|mm, vmos, jobs, _| vmos.dma_abort(mm, jobs, b));
+            e.mem(|m, _| {
+                let f = m.fam(b.family_id());
+                f.vmos.dma_abort(f.mm, f.jobs, b)
+            });
         }
         err(Status::BadState)
     });
@@ -1019,24 +1036,37 @@ fn dma_resolve<M: PhysMem>(
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<JobId, Status> {
     let pages = a[1];
-    let r = ipc::resource_of(o.objs, o.handles, Handle(a[0])).err();
-    let j = if a[2] == 0 {
-        Ok(o.job)
-    } else {
-        ipc::job_of(o.objs, o.handles, Handle(a[2]), Rights::MANAGE)
-    };
-    if let Some(s) = first_error(&[r, j.err()]) {
-        return Err(s);
-    }
-    let job = j.map_err(|_| Status::BadHandle)?;
-    match o.vmos.dma_begin(o.jobs, pages, job) {
+    let job = dma_job(o.objs, o.handles, o.job, a)?;
+    // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
+    let f = o.mem.fresh()?;
+    match f.vmos.dma_begin(f.jobs, pages, job) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
         Err(VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
     }
-    o.jobs.retain(job);
+    o.mem.jobs().retain(job);
     Ok(job)
+}
+
+/// `vmo_create_dma_in`'s resource and job (errors in the order of 4.7): the job the VMO is charged to. A frame of its own (KT13).
+#[inline(never)]
+fn dma_job(
+    objs: &Kobjs,
+    handles: &HandleTable,
+    caller: JobId,
+    a: &[u64; 6],
+) -> Result<JobId, Status> {
+    let r = ipc::resource_of(objs, handles, Handle(a[0])).err();
+    let j = if a[2] == 0 {
+        Ok(caller)
+    } else {
+        ipc::job_of(objs, handles, Handle(a[2]), Rights::MANAGE)
+    };
+    if let Some(s) = first_error(&[r, j.err()]) {
+        return Err(s);
+    }
+    j.map_err(|_| Status::BadHandle)
 }
 
 /// `vmo_create_dma_in`'s last section: the build finished (or, `built` false, given back: NO_MEMORY), the VMO's object and the caller's handle to
@@ -1050,11 +1080,12 @@ fn dma_publish<M: PhysMem>(
     let Some(b) = slot.take() else {
         return err(Status::BadState);
     };
+    let f = o.mem.fam(b.family_id());
     if !built {
-        o.vmos.dma_abort(o.mm, o.jobs, b);
+        f.vmos.dma_abort(f.mm, f.jobs, b);
         return err(Status::NoMemory);
     }
-    let Ok(id) = o.vmos.dma_finish(o.mm, o.jobs, b) else {
+    let Ok(id) = f.vmos.dma_finish(f.mm, f.jobs, b) else {
         return err(Status::NoMemory);
     };
     dma_handle(o, id)
@@ -1070,13 +1101,14 @@ fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64) -> Reply {
         id,
         rights,
         &mut Quota {
-            jobs: o.jobs,
+            jobs: o.mem.jobs(),
             job: Some(o.job),
         },
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(s) => {
-            let _ = o.vmos.release(o.mm, o.jobs, id);
+            let f = o.mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id);
             err(s)
         }
     }

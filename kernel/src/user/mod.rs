@@ -32,7 +32,8 @@ use kcore::ipc::{self, ReadError};
 use kcore::job::{JobId, Resource};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::sched::Tid;
-use kcore::usercopy::copy_from_user;
+use kcore::usercopy::copy_from_user_in;
+use kcore::vmofam::MemAccess;
 use ksys::{charge_thread, credit_thread, new_start};
 use ksys::{ProcState, Process, UserState};
 
@@ -253,7 +254,10 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
     any_state(|s| {
         ipc::settle(&mut s.objs, kmem::jobs().jobs());
         // (the memory locks before the job ledger's: the lock order)
-        let index = kmem::vmos().vmos().index_bytes_of_job(JobId::ROOT);
+        let mut index = 0u64;
+        crate::vmofam::each_family(|v| {
+            index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
+        });
         let mut jobs_g = kmem::jobs();
         let jobs = jobs_g.jobs();
         let u = jobs.usage(JobId::ROOT).unwrap_or_default();

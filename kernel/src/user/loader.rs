@@ -28,11 +28,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         return Err(LoadError::KernelHalfChanged);
     }
     // (the caller took the big kernel lock: the closures below run under it, and must not take it again after the memory locks `k` holds)
-    let mut k_g = kmem::get();
-    let mut k = k_g.parts();
-    super::syslib::ensure(&mut k);
-    let table =
-        PageTable::new_with_kernel_half(k.mm, &kmem::kernel_table()).ok_or(LoadError::NoMemory)?;
+    let mut mem = crate::vmofam::Session::call();
+    super::syslib::ensure(&mut mem);
+    let table = PageTable::new_with_kernel_half(mem.mm(), &kmem::kernel_table())
+        .ok_or(LoadError::NoMemory)?;
     let mut aspace = AddressSpace::new(table);
     aspace.set_meter(JobId::ROOT); // (T297: its regions' records and tables are charged, to the root job)
     let mut vmo_ids: Vec<u64> = Vec::new();
@@ -56,6 +55,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
             let (first, end) = (first + base / 4096, end + base / 4096);
+            // (each segment a family of its own, T305 B)
+            let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
+            k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
             let id = k
                 .vmos
                 .create_in(k.jobs, end - first, JobId::ROOT)
@@ -85,6 +87,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .map_region(k.vmos, first * 4096, end - first, id, 0, seg.perms)
                 .map_err(|_| LoadError::NoMemory)?;
         }
+        let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
+        k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
         let stack = k
             .vmos
             .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
@@ -113,9 +117,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             )
             .map_err(|_| LoadError::NoMemory)?;
         // AB7: the system library, at a random place of its own
-        let (range, _span) =
-            super::syslib::map_into(k.mm, k.vmos, k.jobs, JobId::ROOT, &mut aspace)
-                .map_err(|_| LoadError::NoMemory)?;
+        let (range, _span) = super::syslib::map_into(&mut mem, JobId::ROOT, &mut aspace)
+            .map_err(|_| LoadError::NoMemory)?;
         lib = range;
         Ok(())
     })();
@@ -132,13 +135,14 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let built = built.and_then(|()| pid.map(|_| ()).ok_or(LoadError::NoMemory));
     let pid = pid.unwrap_or(0);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
-    aspace.set_owner(k.vmos, pid);
+    aspace.set_owner_in(&mut mem, pid);
     if let Err(e) = built {
         // (the tables it was charged for go with it)
-        k.jobs.credit_frames(JobId::ROOT, aspace.table_pages());
-        aspace.destroy_user(k.mm, k.vmos, k.jobs);
+        mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
+        aspace.destroy_user_in(&mut mem);
         for id in vmo_ids {
-            let _ = k.vmos.release(k.mm, k.jobs, id);
+            let f = mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id);
         }
         return Err(e);
     }
@@ -176,7 +180,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             &mut s.objs,
             &mut s.ktable,
             &mut ipc::Quota {
-                jobs: &mut *k.jobs,
+                jobs: mem.jobs(),
                 job: Some(JobId::ROOT),
             },
         ) else {
@@ -202,16 +206,17 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     });
     if !made {
         let aspace = klock::aslock::AsCell::take(process.aspace);
-        k.jobs.credit_frames(JobId::ROOT, aspace.table_pages());
-        aspace.destroy_user(k.mm, k.vmos, k.jobs);
+        mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
+        aspace.destroy_user_in(&mut mem);
         for id in process.vmos {
-            let _ = k.vmos.release(k.mm, k.jobs, id);
+            let f = mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id);
         }
         return Err(LoadError::NoMemory);
     }
     // (the thread's stack comes from the same locks)
     // (the root job has no limits: these charges only keep its usage honest)
-    let jobs = &mut *k.jobs;
+    let jobs = mem.jobs();
     let _ = jobs.charge(JobId::ROOT, Resource::Processes, 1);
     let _ = jobs.charge(
         JobId::ROOT,
@@ -228,7 +233,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    drop(k_g);
+    drop(mem);
     // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by
     // default) and registered, as `thread_spawn` does (its first act is to take the object lock). Boot: running out of memory here is a failure to start.
     let tid = with_state(|s| {

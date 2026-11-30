@@ -157,6 +157,62 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
     );
 }
 
+/// T305 B: a VMO made is a family made (`vmo_create`'s `fresh`), so its record pays for the family too: its store's first chunk of slots and
+/// the kernel's cell (`vmofam::FAMILY_CELL_BYTES`, added for each family: the host keeps the stores in a vector, which the count holds as
+/// well, so the bound is the looser). VMOs each in a family of their own, committed and mapped twice, as above.
+#[test]
+fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
+    use kcore::vmofam::{Families, MemAccess, FAMILY_CELL_BYTES};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut short = Vec::new();
+    for n in [8u64, 64, 300] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut fams = Families::new();
+        let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        space.set_meter(JobId::ROOT);
+        {
+            // (the space's map of regions before the count, as above)
+            let mut acc = fams.access(&mut mm, &mut jobs);
+            let f = acc.fresh().unwrap();
+            f.vmos.reserve_one().unwrap();
+            let warm = f.vmos.create(f.jobs, 1);
+            space.reserve_regions(f.jobs, 1).unwrap();
+            space
+                .map_region(f.vmos, 0x10_0000, 1, warm, 0, READ)
+                .unwrap();
+        }
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        for i in 0..n {
+            let mut acc = fams.access(&mut mm, &mut jobs);
+            let f = acc.fresh().unwrap();
+            f.vmos.reserve_one().unwrap();
+            let id = f.vmos.create(f.jobs, 1);
+            f.vmos.commit(f.mm, f.jobs, id, 0, 1).unwrap();
+            for k in 0..2 {
+                space.reserve_regions(f.jobs, 1).unwrap();
+                space
+                    .map_region(f.vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .unwrap();
+            }
+        }
+        let cells = (n * FAMILY_CELL_BYTES as u64) as i64; // (already as the heap charges it)
+        let heap = held() - h0 + cells;
+        let paid = kernel_bytes(&jobs) - k0 + (n * VMO_RECORD_BYTES) as i64;
+        println!(
+            "{n} one-page VMOs, each a family: heap {heap} with the cells, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        if heap > paid {
+            short.push(format!("{n} VMOs, each a family, hold {heap} heap bytes with their cells and are charged {paid}"));
+        }
+    }
+    assert!(
+        short.is_empty(),
+        "{short:?} (VMO_RECORD_BYTES {VMO_RECORD_BYTES}, FAMILY_CELL_BYTES {FAMILY_CELL_BYTES})"
+    );
+}
+
 /// Regions of one space, each of its own VMO or many of one VMO: the space's map of regions and the VMOs' lists of mappings hold at most the
 /// records the regions are charged (`REGION_RECORD_BYTES`), once the space has its first region (the map's own first chunk is the process's).
 #[test]

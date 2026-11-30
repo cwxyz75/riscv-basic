@@ -138,9 +138,7 @@ fn cleanup_dead_held() {
         for obj in dead.drain(..) {
             match obj {
                 // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
-                ipc::KObj::Vmo(id) => kmem::with_mem(|k| {
-                    let _ = k.vmos.release(k.mm, k.jobs, id);
-                }),
+                ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
                 ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => {
                     crate::heap::nofail(|| request_kill(p.pid, -2000))
                 }

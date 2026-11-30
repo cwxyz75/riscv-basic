@@ -526,6 +526,61 @@ pub fn app_main() -> i32 {
                 rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
             }
         }
+        112 => {
+            // T305 B: a family worker (the suite's `unrelated_families_do_not_contend`). It is sent a VMO of 8 pages on the bootstrap
+            // channel, maps it, and until it is killed faults in fresh pages of it by touching each, writes a page into it and reads it
+            // back from a buffer on its own stack, and decommits it; every 16 rounds it reports the rounds made (a full channel drops the
+            // report). Exits 1 without its VMO, 2 when the map is refused, and as below when a call is.
+            const PAGES: u64 = 8;
+            if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0
+            {
+                return 1;
+            }
+            let (mut b, mut got) = ([0u8; 4], [0u64; 1]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 4, got.as_mut_ptr(), 1);
+            if r.status != 0 || r.a2 != 1 {
+                return 1;
+            }
+            let v = got[0];
+            let me = rt::sys::process_self().a1 as u64;
+            let m = rt::sys::process_map_anywhere(me, v, 0, PAGES * 4096, 3);
+            if m.status != 0 {
+                return 2;
+            }
+            let base = m.a1 as u64;
+            let mut buf = [0x5au8; 4096];
+            let mut n: u64 = 0;
+            loop {
+                for p in 0..PAGES {
+                    // SAFETY: the page is inside the read-write mapping of the VMO just made, which this process never unmaps.
+                    unsafe { core::ptr::write_volatile((base + p * 4096) as *mut u8, 1) };
+                }
+                // (the exit code names the call refused: 10 + its status's magnitude for the write, 40 + for the read, 70 + for the decommit)
+                let w = rt::sys::vmo_write(v, 0, buf.as_ptr(), buf.len()).status;
+                if w != 0 {
+                    return 10 + w.unsigned_abs() as i32;
+                }
+                let rd = rt::sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len()).status;
+                if rd != 0 {
+                    return 40 + rd.unsigned_abs() as i32;
+                }
+                // (SHOULD_WAIT: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
+                let d = rt::sys::vmo_decommit(v, 0, PAGES * 4096).status;
+                if d != 0 && d != rt::abi::status::Status::ShouldWait as i32 {
+                    return 70 + d.unsigned_abs() as i32;
+                }
+                n = n.wrapping_add(1);
+                if n.is_multiple_of(16) {
+                    rt::sys::channel_write(
+                        rt::BOOTSTRAP,
+                        n.to_le_bytes().as_ptr(),
+                        8,
+                        core::ptr::null(),
+                        0,
+                    );
+                }
+            }
+        }
         108 => {
             // nothing: the baseline a launched child costs
             loop {

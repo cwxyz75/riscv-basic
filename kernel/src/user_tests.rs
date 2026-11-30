@@ -252,7 +252,7 @@ pub fn run_all() -> Report {
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::irq::without(|| kmem::vmos().vmos().count());
+    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -352,7 +352,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && user::pager_leftovers() == 0
             && crate::fp::entry_count() == 0
-            && crate::irq::without(|| kmem::vmos().vmos().count()) == vmos_before
+            && crate::irq::without(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -370,7 +370,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers; (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
                 user::process_count(),
-                crate::irq::without(|| kmem::vmos().vmos().count()),
+                crate::irq::without(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 user::pager_leftovers(),
                 user::job_ledger(),

@@ -17,7 +17,7 @@ pub fn direct_base() -> u64 {
 
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, Vmos};
+use kcore::aspace::AddressSpace;
 use kcore::buddy::{Meta, META_BYTES};
 use kcore::frame::{FrameDb, PAGE_SIZE};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -96,14 +96,26 @@ impl kcore::pifutex::Word for PhysWord {
     }
 }
 
-/// The kernel's memory state, in three locks of their own (L16): the VMO store (`VMO`), the job ledger (`JOBS`) and the frame database
-/// (`FRAME`), nested in that order inside the big kernel lock (which still protects everything else, and the kernel's own address space).
+/// The kernel's memory state in locks of their own (L16, T305 B): the VMO families (`VMO`, one per family, and `VMOSTORE`: `crate::vmofam`), the
+/// job ledger (`JOBS`) and the frame database (`FRAME`), nested in that order after the object lock.
 type Cell<T> = klock::Spin<Option<T>, crate::bkl::Machine>;
-type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
+pub(crate) type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
 
 /// The guard of `FRAME`: as it is released, `FRAMES_TIGHT` is brought up to date with the database's free count (T255, FC1), so the flag changes
 /// only under `FRAME` and after every change of the count.
-struct FrameHeld(Held<'static, Mm<DirectMap>>);
+pub(crate) struct FrameHeld(Held<'static, Mm<DirectMap>>);
+
+impl FrameHeld {
+    /// Take `FRAME`.
+    pub(crate) fn take() -> FrameHeld {
+        FrameHeld(FRAMES.lock())
+    }
+    /// The frame database and the physical memory, borrowed from the guard.
+    #[allow(clippy::expect_used)] // INVARIANT: `init` fills the cell before anything takes it (boot order)
+    pub(crate) fn mm(&mut self) -> &mut Mm<DirectMap> {
+        self.0.as_mut().expect("kmem::init was not called")
+    }
+}
 
 impl Drop for FrameHeld {
     fn drop(&mut self) {
@@ -163,12 +175,11 @@ pub fn cache_wants_flush() -> bool {
     frames_tight() && crate::percpu::this().frame_cache.mirror() != 0
 }
 
-static VMOS: Cell<Vmos> = klock::Spin::new(klock::Class::Vmo, 0, None);
-static JOBS: Cell<kcore::job::Jobs> = klock::Spin::new(klock::Class::Jobs, 0, None);
+pub(crate) static JOBS: Cell<kcore::job::Jobs> = klock::Spin::new(klock::Class::Jobs, 0, None);
 static FRAMES: Cell<Mm<DirectMap>> = klock::Spin::new(klock::Class::Frame, 0, None);
 /// The kernel's own address space object (regions the kernel maps lazily, which only the self-tests use, and its page table): under its own lock (class
 /// `KSTACK`, instance 2), between `JOBS` and `FRAME` (`get_as`).
-static KASPACE: Cell<AddressSpace> = klock::Spin::new(klock::Class::Kstack, 2, None);
+pub(crate) static KASPACE: Cell<AddressSpace> = klock::Spin::new(klock::Class::Kstack, 2, None);
 
 /// The kernel's root page table (a frame number), set once at boot. The top-level entries never change after boot (OD41); the second level and below of the
 /// heap window and the stack window are edited under `KPT`.
@@ -182,133 +193,6 @@ pub static KPT: klock::Spin<(), crate::bkl::Machine> =
 /// A view of the kernel's page table (for the creation of a process, which copies its upper half, and for the edits made under `KPT`). Do not `destroy` it.
 pub fn kernel_table() -> PageTable {
     PageTable::from_root(KERNEL_ROOT.load(core::sync::atomic::Ordering::Relaxed))
-}
-
-/// Everything the fault handler and the self-tests share: the three locks held (taken in class order, released in reverse), and the
-/// kernel's address space (under the big kernel lock). Not `Send`; callers must not keep it across a context switch or across an access
-/// that can fault (the handler takes the same locks).
-///
-/// The guards hand out no reference that can outlive them (T304; T199 (2), T253 (3), T225; KERNEL-V1-SPEC 6, "shared state is reachable
-/// only through a lock guard"): the fields are private, and every way in ([`Kmem::parts`], [`Kmem::mm`], ...) borrows the guard, so the
-/// compiler refuses a reference kept past its drop. The same holds for [`KmemAs`], [`KmemAudit`], [`Mem`], [`Frames`] and [`JobsRef`].
-pub struct Kmem {
-    mm: &'static mut Mm<DirectMap>,
-    vmos: &'static mut Vmos,
-    /// The job ledger (L16): not part of the VMO store.
-    jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: FrameHeld,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// The three memory states a guard of the three locks holds, borrowed from the guard (`parts`): they live no longer than it.
-pub struct MemParts<'g> {
-    pub mm: &'g mut Mm<DirectMap>,
-    pub vmos: &'g mut Vmos,
-    pub jobs: &'g mut kcore::job::Jobs,
-}
-
-/// The accessors of a guard that holds `VMO`, `JOBS` and `FRAME` (each borrows the guard).
-macro_rules! mem_guard {
-    ($t:ty) => {
-        #[allow(dead_code)] // (the same accessors on every guard of the three locks; not every guard uses each)
-        impl $t {
-            /// The three states at once, borrowed from the guard.
-            pub fn parts(&mut self) -> MemParts<'_> {
-                MemParts {
-                    mm: &mut *self.mm,
-                    vmos: &mut *self.vmos,
-                    jobs: &mut *self.jobs,
-                }
-            }
-            /// The frame database and the physical memory.
-            pub fn mm(&mut self) -> &mut Mm<DirectMap> {
-                &mut *self.mm
-            }
-            /// The VMO store.
-            pub fn vmos(&mut self) -> &mut Vmos {
-                &mut *self.vmos
-            }
-            /// The job ledger.
-            pub fn jobs(&mut self) -> &mut kcore::job::Jobs {
-                &mut *self.jobs
-            }
-        }
-    };
-}
-mem_guard!(Kmem);
-mem_guard!(Mem);
-mem_guard!(KmemAudit);
-mem_guard!(KmemAs);
-
-/// [`KmemAs`]'s states, with the kernel's address space, borrowed from the guard.
-pub struct MemAsParts<'g> {
-    pub mm: &'g mut Mm<DirectMap>,
-    pub vmos: &'g mut Vmos,
-    pub jobs: &'g mut kcore::job::Jobs,
-    pub aspace: &'g mut AddressSpace,
-}
-
-impl KmemAs {
-    /// The four states at once, borrowed from the guard.
-    pub fn parts_as(&mut self) -> MemAsParts<'_> {
-        MemAsParts {
-            mm: &mut *self.mm,
-            vmos: &mut *self.vmos,
-            jobs: &mut *self.jobs,
-            aspace: &mut *self.aspace,
-        }
-    }
-}
-
-/// `Kmem` and the kernel's own address space: takes `VMO`, `JOBS`, the kernel address space and `FRAME`, in that order (for the kernel's page-fault handler and the
-/// self-tests, which map and fault in the kernel's lazy regions).
-pub struct KmemAs {
-    mm: &'static mut Mm<DirectMap>,
-    vmos: &'static mut Vmos,
-    jobs: &'static mut kcore::job::Jobs,
-    aspace: &'static mut AddressSpace,
-    // (dropped in this order: FRAME, then the address space, then JOBS, then VMO)
-    _frame: FrameHeld,
-    _kas: Held<'static, AddressSpace>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// The locks the frame ledger's audit reads under (T294): `VMO`, `JOBS`, the kernel page table's lock (`KPT`) and `FRAME`, in that order. With
-/// `KPT` held no stack slot is being made and the heap window is not growing, so the kernel's table frames, the stack slots and the heap's
-/// grown pages agree with the frames the database has handed out.
-pub struct KmemAudit {
-    mm: &'static mut Mm<DirectMap>,
-    vmos: &'static mut Vmos,
-    jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then KPT, then JOBS, then VMO)
-    _frame: FrameHeld,
-    _kpt: klock::Guard<'static, (), crate::bkl::Machine>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// Take the locks of [`KmemAudit`].
-#[track_caller]
-pub fn audit_locks() -> KmemAudit {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let kpt = KPT.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: as in `get`: every reference points into the storage of the lock whose guard is stored in the same struct, declared after the references.
-    unsafe {
-        KmemAudit {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: FrameHeld(frame),
-            _kpt: kpt,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
 }
 
 /// The shared side of the per-hart frame caches: each call is one take of `FRAME`.
@@ -480,34 +364,6 @@ pub fn jobs() -> JobsRef {
     }
 }
 
-/// The VMO store alone (`VMO`), for the code that reads or edits only the store (a count, a pager's pending need).
-pub struct VmosRef {
-    vmos: &'static mut Vmos,
-    _vmos: Held<'static, Vmos>,
-}
-
-impl VmosRef {
-    /// The store, borrowed from the guard.
-    pub fn vmos(&mut self) -> &mut Vmos {
-        &mut *self.vmos
-    }
-}
-
-/// Take `VMO` alone (T304: for a site that needs only the store; not inside `get`'s locks, and not after `JOBS` or `FRAME`, which come after it
-/// in the order).
-#[track_caller]
-pub fn vmos() -> VmosRef {
-    let mut g = VMOS.lock();
-    // SAFETY: as in `jobs`: the reference points into the storage of the lock whose guard is stored in the same struct, declared after it; the
-    // field is private and the accessor borrows the guard, so it cannot outlive the lock.
-    unsafe {
-        VmosRef {
-            vmos: inside(&mut g),
-            _vmos: g,
-        }
-    }
-}
-
 /// The value inside a held lock, as a reference that lives as long as the guard does (the owner keeps the guard next to it).
 ///
 /// SAFETY (callers): the reference must not outlive the guard it came from; `Kmem` and `Frames` store both and drop the guard last.
@@ -516,95 +372,6 @@ unsafe fn inside<T>(g: &mut Held<'static, T>) -> &'static mut T {
     let p: *mut T = g.as_mut().expect("kmem::init was not called");
     // SAFETY: the pointer is to the lock's own storage (a static), valid for 'static; the guard held by the caller keeps others out.
     unsafe { &mut *p }
-}
-
-/// The kernel memory state: takes `VMO`, `JOBS` and `FRAME` in that order (the order checker sees them). Needs the big kernel lock
-/// (asserted once it is enforced). Callers must not keep it across an access that can fault or across a context switch.
-#[track_caller]
-pub fn get() -> Kmem {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
-    // cannot move a reference out and past the guard's drop.
-    unsafe {
-        Kmem {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: FrameHeld(frame),
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
-/// Run `f` on the three memory states under `get`'s locks (taken here, released when `f` returns): the guard lives in this frame, not the
-/// caller's (KT13), and nothing `f` is given outlives it.
-#[track_caller]
-pub fn with_mem<R>(f: impl FnOnce(MemParts<'_>) -> R) -> R {
-    f(get().parts())
-}
-
-#[track_caller]
-pub fn get_as() -> KmemAs {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut kas = KASPACE.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
-    // cannot move a reference out and past the guard's drop.
-    unsafe {
-        KmemAs {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            aspace: inside(&mut kas),
-            _frame: FrameHeld(frame),
-            _kas: kas,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
-/// The three memory locks and nothing else (L17 part c: the page-fault path without the big kernel lock): the same `VMO`, `JOBS`, `FRAME`
-/// as `get`, in the same order, but not the kernel's address space, which only the big lock protects.
-pub struct Mem {
-    mm: &'static mut Mm<DirectMap>,
-    vmos: &'static mut Vmos,
-    jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: FrameHeld,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// Take `VMO`, `JOBS` and `FRAME`. No big kernel lock is needed for the locks themselves; the caller must hold the address-space lock
-/// of the space it works on (`AS` is before them in the order).
-#[track_caller]
-pub fn mem() -> Mem {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
-    // cannot move a reference out and past the guard's drop.
-    unsafe {
-        Mem {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: FrameHeld(frame),
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
 }
 
 /// The frame database alone: takes only `FRAME`. No big kernel lock is needed for the lock itself.
@@ -884,19 +651,20 @@ pub fn init() {
     *KASPACE.lock() = Some(AddressSpace::new(PageTable::from_root(root)));
     KERNEL_ROOT.store(root, core::sync::atomic::Ordering::Relaxed);
     // (the shared zero frame is made now, so that a count of free frames taken later has it in its baseline)
-    let mut vmos = Vmos::new();
-    vmos.ensure_zero(&mut mm);
+    let zero = mm.db.alloc();
+    if let Some(pfn) = zero {
+        mm.mem.zero_frame(pfn);
+    }
     // (PL8) the DMA backstop is derived from RAM, like the others
-    vmos.set_dma_total_cap(
-        kcore::limits::Backstops::for_ram(
-            (memory_frames as u64).saturating_mul(PAGE_SIZE),
-            crate::kstack::MAX_SLOTS as usize,
-        )
-        .dma_total_pages,
-    );
-    *VMOS.lock() = Some(vmos);
+    let dma_cap = kcore::limits::Backstops::for_ram(
+        (memory_frames as u64).saturating_mul(PAGE_SIZE),
+        crate::kstack::MAX_SLOTS as usize,
+    )
+    .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());
     *FRAMES.lock() = Some(mm);
+    // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
+    crate::vmofam::init(zero, dma_cap);
     let token = crate::arch::aspace_token(root);
     KERNEL_ASPACE.store(token, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: the new table maps everything the kernel is executing from and

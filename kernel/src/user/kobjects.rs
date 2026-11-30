@@ -76,36 +76,22 @@ impl KernelEnd {
     /// with the default VMO rights). Used to hand a program image to a launcher.
     pub fn write_with_vmo(&self, data: &[u8], image: &[u8]) -> Result<(), Status> {
         let r = locked_state(|s| {
-            let mut k_g = kmem::get();
-            let k = k_g.parts();
-            let pages = (image.len() as u64).div_ceil(4096).max(1);
             // (charged to the root job whole, now: a machine with no commit left refuses it)
-            let id = k
-                .vmos
-                .create_in(k.jobs, pages, JobId::ROOT)
-                .map_err(|e| match e {
-                    kcore::aspace::VmoError::Quota => Status::Quota,
-                    _ => Status::NoMemory,
-                })?;
-            if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, image) {
-                let _ = k.vmos.release(k.mm, k.jobs, id);
-                return Err(match e {
-                    kcore::aspace::VmoError::Quota => Status::Quota,
-                    _ => Status::NoMemory,
-                });
-            }
+            let id = crate::vmofam::vmo_with_bytes(image, JobId::ROOT)?;
+            let mut jobs_g = kmem::jobs();
             let h = match ipc::vmo_object_create_in(
                 &mut s.objs,
                 &mut s.ktable,
                 id,
                 &mut ipc::Quota {
-                    jobs: &mut *k.jobs,
+                    jobs: jobs_g.jobs(),
                     job: Some(JobId::ROOT),
                 },
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = k.vmos.release(k.mm, k.jobs, id);
+                    drop(jobs_g);
+                    crate::vmofam::release_vmo(id);
                     return Err(e);
                 }
             };
@@ -115,7 +101,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 &[h],
-                &mut *k.jobs,
+                jobs_g.jobs(),
             );
             if r.is_err() {
                 let _ = s.ktable.close(&mut s.objs, h);
@@ -226,35 +212,20 @@ pub fn ktable_close(h: Handle) {
 
 pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
     locked_state(|s| {
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
-        let pages = (bytes.len() as u64).div_ceil(4096).max(1);
-        let id = k
-            .vmos
-            .create_in(k.jobs, pages, JobId::ROOT)
-            .map_err(|e| match e {
-                kcore::aspace::VmoError::Quota => Status::Quota,
-                _ => Status::NoMemory,
-            })?;
-        if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, bytes) {
-            let _ = k.vmos.release(k.mm, k.jobs, id);
-            return Err(match e {
-                kcore::aspace::VmoError::Quota => Status::Quota,
-                _ => Status::NoMemory,
-            });
-        }
-        let h = match ipc::vmo_object_create_in(
+        let id = crate::vmofam::vmo_with_bytes(bytes, JobId::ROOT)?;
+        let made = ipc::vmo_object_create_in(
             &mut s.objs,
             &mut s.ktable,
             id,
             &mut ipc::Quota {
-                jobs: &mut *k.jobs,
+                jobs: kmem::jobs().jobs(),
                 job: Some(JobId::ROOT),
             },
-        ) {
+        );
+        let h = match made {
             Ok(h) => h,
             Err(e) => {
-                let _ = k.vmos.release(k.mm, k.jobs, id);
+                crate::vmofam::release_vmo(id);
                 return Err(e);
             }
         };

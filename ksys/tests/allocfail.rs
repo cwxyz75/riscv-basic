@@ -694,9 +694,7 @@ impl PW {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut tlb,
         };
         ksys::proc_call(n, a, &mut c).expect("a handled call")
@@ -973,8 +971,14 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, bh| {
                         let a = [w.ph, CODE, CODE + 0x10_000, bh, 99, 0];
-                        ksys::process_start(&mut w.us, &mut w.jobs, &mut ksys::NoMap, 1, a)
-                            .map(|_| ())
+                        ksys::process_start(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut ksys::NoMap,
+                            1,
+                            a,
+                        )
+                        .map(|_| ())
                     },
                     bh,
                 )
@@ -1014,8 +1018,14 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let a = [w.ph, REC, 0, 0, 0, 0];
-                        ksys::thread_spawn(&mut w.us, &mut w.mm, &mut w.vmos, &mut w.jobs, 1, 10, a)
-                            .map(|_| ())
+                        ksys::thread_spawn(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            1,
+                            10,
+                            a,
+                        )
+                        .map(|_| ())
                     },
                     0,
                 )

@@ -260,6 +260,174 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
     Ok(())
 }
 
+/// The waits for the lock of the family of VMO `v` since it was made (`debug_stat` 248; all ones for a handle that is not a VMO's).
+fn family_spins_of(v: u64) -> u64 {
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 248, v as usize, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// Four family workers (`crash` mode 112, a process each, so no two share an address-space lock), worker `i` on `vmos[i]`, until each has
+/// reported `rounds` rounds or 30 s passed; then they are killed. `Err` when one could not be started, ended by itself (it was refused a call)
+/// or made no progress.
+fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
+    let mut kids: Vec<(u64, u64)> = Vec::new();
+    let mut r = Ok(());
+    for &v in &vmos {
+        let sent = launch(112).and_then(|(p, ch)| {
+            kids.push((p, ch));
+            let d = ok(
+                sys::handle_duplicate(v, Rights::SAME.0),
+                "duplicate the VMO",
+            )?
+            .a1 as u64;
+            ensure_eq!(
+                st(sys::channel_write(ch, b"vmo!".as_ptr(), 4, &d, 1)),
+                Some(S::Ok),
+                "send a worker its VMO"
+            );
+            Ok(())
+        });
+        if let Err(e) = sent {
+            r = Err(e);
+            break;
+        }
+    }
+    let mut made = [0u64; 4];
+    let until = sys::clock_get() + 30_000;
+    while r.is_ok() && made.iter().any(|&m| m < rounds) && sys::clock_get() < until {
+        for (i, &(p, ch)) in kids.iter().enumerate() {
+            let mut buf = [0u8; 8];
+            while sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0).status == 0 {
+                made[i] = u64::from_le_bytes(buf);
+            }
+            let info = sys::process_info(p);
+            if r.is_ok() && i == 0 {
+                // (the ledger's audit while the four work: every section publishes its family's totals with FRAME held, so a reading at
+                // any moment balances, not only at rest)
+                let a = sys::debug_stat(230);
+                if a != 0 {
+                    let mut d = Detail::new();
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!("the audit while the family workers ran: {a}"),
+                    );
+                    r = Err(d);
+                }
+            }
+            if r.is_ok() && st(info) != Some(S::BadState) {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "family worker {i} ended by itself with {} (crash mode 112's codes) after {} rounds",
+                        info.a1 as i64, made[i]
+                    ),
+                );
+                r = Err(d);
+            }
+        }
+        nap_ticks(5);
+    }
+    for (p, ch) in kids {
+        let _ = sys::process_kill(p, 9);
+        let _ = wait_ended(p, 2000);
+        sys::handle_close(ch);
+        sys::handle_close(p);
+    }
+    r?;
+    ensure!(
+        made.iter().all(|&m| m >= rounds),
+        "the family workers made {made:?} rounds in 30 s, not {rounds} each"
+    );
+    Ok(())
+}
+
+/// T305 B (KERNEL-V1-SPEC 4.3): one lock per VMO family, so unrelated VMOs do not contend. Four processes (one per hart at four harts), each on
+/// a VMO of its own, fault in fresh pages of it, write and read a page of it from a buffer on their own stacks, and decommit it, round after
+/// round: the lock of none of the four families is ever found taken (`debug_stat` 248, counted by the family's lock itself). Processes, not
+/// threads: the threads of one process take its address-space lock before any family's, which would keep them apart whatever the families
+/// did. The control: the same four processes on one VMO do find its lock taken (required at two harts or more; at one hart a spin lock is
+/// never found taken, as no section is preempted). The ledger's audit balances before, while the workers run, between and after
+/// (`debug_stat` 230), and at the end every family's cell that went is freed (250 meets 249).
+fn unrelated_families_do_not_contend() -> Outcome {
+    let harts = job_use(root_job()?, 7)?.0;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let families = sys::debug_stat(249);
+    let mut vmos = [0u64; 4];
+    let mut r = Ok(());
+    for v in &mut vmos {
+        match vmo(8) {
+            Ok(h) => *v = h,
+            Err(e) => {
+                r = Err(e);
+                break;
+            }
+        }
+    }
+    let r = r.and_then(|()| {
+        ensure!(
+            sys::debug_stat(249) >= families + 4,
+            "four VMOs made {} families, not four",
+            sys::debug_stat(249).wrapping_sub(families)
+        );
+        run_family_workers(vmos, 64)?;
+        let spins = vmos.map(family_spins_of);
+        ensure_eq!(
+            spins,
+            [0; 4],
+            "waits for the four unrelated families' locks"
+        );
+        ensure_eq!(sys::debug_stat(230), 0, "the audit between");
+        // the control: the four on one VMO (its family's waits were 0 above)
+        let shared = [vmos[0]; 4];
+        if harts >= 2 {
+            let until = sys::clock_get() + 60_000;
+            while family_spins_of(vmos[0]) == 0 {
+                ensure!(
+                    sys::clock_get() < until,
+                    "four processes on one VMO at {harts} harts never found its family's lock taken: the count would not see contention"
+                );
+                run_family_workers(shared, 64)?;
+            }
+            println!(
+                "families: the control found its family's lock taken {} times",
+                family_spins_of(vmos[0])
+            );
+        } else {
+            run_family_workers(shared, 16)?;
+        }
+        Ok(())
+    });
+    for v in vmos {
+        if v != 0 {
+            sys::handle_close(v);
+        }
+    }
+    r?;
+    nap(10)?; // (what the closes hand on is released with no lock held)
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    // every family that went has its cell freed (`debug_stat` 250, the cells on the heap, meets 249, the families alive, once the last pins
+    // are given back): a pin left behind is a cell kept for ever
+    let until = sys::clock_get() + 5_000;
+    while sys::debug_stat(250) != sys::debug_stat(249) {
+        ensure!(
+            sys::clock_get() < until,
+            "{} family cells on the heap for {} families alive: a cell kept after its family went",
+            sys::debug_stat(250),
+            sys::debug_stat(249)
+        );
+        nap(10)?;
+    }
+    Ok(())
+}
+
 /// T304: `channel_create` takes `JOBS` (its objects are charged to the caller's job) and neither `VMO` nor `FRAME`; closing the two ends takes
 /// none of them.
 fn channel_create_takes_only_the_job_ledger() -> Outcome {
@@ -24525,8 +24693,9 @@ fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
 /// mapped, after which touching it is free and safe.
 fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 6)?; // six pages
-                                               // (an ordinary VMO is charged its whole size when it is made, OD192: eight pages are refused at the call, and nothing is charged)
+    // six pages, and kernel bytes of their own for the VMO's record (the derived 3 KiB is less than a VMO's record and object since T305 B)
+    let j = job_kb(root, u64::MAX, u64::MAX, 6, 64 * 1024)?;
+    // (an ordinary VMO is charged its whole size when it is made, OD192: eight pages are refused at the call, and nothing is charged)
     ensure_eq!(
         st(sys::vmo_create_in(8, j)),
         Some(S::Quota),
@@ -27031,6 +27200,10 @@ pub fn app_main() -> i32 {
         ("child_faults_are_contained", child_faults_are_contained),
         ("parent_and_child_talk", parent_and_child_talk),
         ("kill_a_spinning_child", kill_a_spinning_child),
+        (
+            "unrelated_families_do_not_contend",
+            unrelated_families_do_not_contend,
+        ),
         (
             "process_suspend_stops_a_spinner_and_resume_restarts_it",
             process_suspend_stops_a_spinner_and_resume_restarts_it,

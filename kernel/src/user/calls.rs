@@ -1,6 +1,7 @@
 //! The process, thread and job syscalls that need the scheduler (what the pure half in `ksys` decides, the kernel carries out).
 
 use super::*;
+use kcore::vmofam::MemAccess;
 
 // ---------------------------------------------------------------------------
 // Process syscalls (S3c-2a). They touch two processes (the caller and a target), so they
@@ -187,15 +188,12 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
                 Some(pid) => AsLocks::one(s, pid),
                 None => AsLocks::none(),
             };
-            let mut k_g = kmem::get();
-            let k = k_g.parts();
+            let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
                 me,
-                mm: k.mm,
-                vmos: k.vmos,
-                jobs: k.jobs,
+                mem: &mut mem,
                 machine: &mut machine,
             };
             Ok(f(&mut ctx))
@@ -246,9 +244,9 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
     })();
     let ok = r.is_ok();
     locked_state(|_| {
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
-        k.vmos.range_end(k.mm, k.jobs, call.id, ok)
+        let mut mem = crate::vmofam::Session::call();
+        let f = mem.fam(call.id);
+        f.vmos.range_end(f.mm, f.jobs, call.id, ok)
     });
     match r {
         Ok(()) => Ok((None, None)),
@@ -356,15 +354,12 @@ fn map_plan_in(
     n: usize,
     a: [u64; 6],
 ) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
         me,
-        mm: k.mm,
-        vmos: k.vmos,
-        jobs: k.jobs,
+        mem: &mut mem,
         machine,
     };
     let mut a2 = a;
@@ -388,15 +383,12 @@ fn map_slice_in(
     machine: &mut KernelMachine,
     (plan, undo): (&mut ksys::TablePlan, bool),
 ) -> Result<bool, Status> {
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
         me,
-        mm: k.mm,
-        vmos: k.vmos,
-        jobs: k.jobs,
+        mem: &mut mem,
         machine,
     };
     if undo {
@@ -441,15 +433,12 @@ fn map_final_in(
     machine: &mut KernelMachine,
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
 ) -> Option<Reply> {
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
         me,
-        mm: k.mm,
-        vmos: k.vmos,
-        jobs: k.jobs,
+        mem: &mut mem,
         machine,
     };
     if !ksys::tables_current(&mut ctx, n, &a, plan) {
@@ -471,15 +460,12 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let mut machine = KernelMachine::default();
         let _as = AsLocks::all(s)?;
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
+        let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
             me,
-            mm: k.mm,
-            vmos: k.vmos,
-            jobs: k.jobs,
+            mem: &mut mem,
             machine: &mut machine,
         };
         ksys::process_unmap_begin(&mut ctx, a)
@@ -494,15 +480,12 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
             let _as = AsLocks::one(s, call.tpid);
-            let mut k_g = kmem::get();
-            let k = k_g.parts();
+            let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
                 me,
-                mm: k.mm,
-                vmos: k.vmos,
-                jobs: k.jobs,
+                mem: &mut mem,
                 machine: &mut machine,
             };
             if end {
@@ -548,15 +531,12 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let mut machine = KernelMachine::default();
         let _as = AsLocks::all(s)?;
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
+        let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
             me,
-            mm: k.mm,
-            vmos: k.vmos,
-            jobs: k.jobs,
+            mem: &mut mem,
             machine: &mut machine,
         };
         ksys::process_protect_begin(&mut ctx, a)
@@ -570,15 +550,12 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
             let _as = AsLocks::one(s, call.tpid);
-            let mut k_g = kmem::get();
-            let k = k_g.parts();
+            let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
                 me,
-                mm: k.mm,
-                vmos: k.vmos,
-                jobs: k.jobs,
+                mem: &mut mem,
                 machine: &mut machine,
             };
             if end {
@@ -653,15 +630,12 @@ fn proc_call_in(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
         me,
-        mm: k.mm,
-        vmos: k.vmos,
-        jobs: k.jobs,
+        mem: &mut mem,
         machine,
     };
     match ksys::proc_call(n, a, &mut ctx) {
@@ -688,11 +662,7 @@ pub(crate) fn cow_sync() {
 pub(crate) fn drain_dying() {
     loop {
         let was = irq::save_and_disable();
-        let more = {
-            let mut k_g = kmem::mem();
-            let k = k_g.parts();
-            k.vmos.drain_dying(k.mm, k.jobs, kcore::aspace::RANGE_STEP)
-        };
+        let more = crate::vmofam::drain_step(kcore::aspace::RANGE_STEP);
         irq::restore(was);
         // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next call, which finds DRAIN_PENDING still set)
         if !more || crate::bkl::holds() {
@@ -724,9 +694,8 @@ fn cow_sync_held() {
         let Ok(_as) = AsLocks::all(s) else {
             return;
         };
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
-        ksys::cow_sync(&mut s.procs, k.mm, k.vmos, &mut KernelMachine::default());
+        let mut mem = crate::vmofam::Session::call();
+        ksys::cow_sync(&mut s.procs, &mut mem, &mut KernelMachine::default());
     });
 }
 
@@ -739,12 +708,12 @@ pub(super) fn process_create(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
-        let mut k_g = kmem::get();
-        let k = k_g.parts();
+        let mut mem = crate::vmofam::Session::call();
+        let (jobs, mm) = mem.jobs_mm();
         let handle = ksys::process_create(
             s,
-            k.mm,
-            k.jobs,
+            mm,
+            jobs,
             &kmem::kernel_table(),
             kernel_half_ok,
             me,
@@ -798,14 +767,9 @@ fn process_start_steps(
 /// `ksys::process_start` with the system library mapped from this machine's memory (the memory locks are held only in this frame).
 #[inline(never)]
 fn start_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::Spawn, Status> {
-    let mut k_g = kmem::get();
-    let mut k = k_g.parts();
-    super::syslib::ensure(&mut k);
-    let mut lib = super::syslib::KernelLib {
-        mm: &mut *k.mm,
-        vmos: &mut *k.vmos,
-    };
-    ksys::process_start(s, k.jobs, &mut lib, me, a)
+    let mut mem = crate::vmofam::Session::call();
+    super::syslib::ensure(&mut mem);
+    ksys::process_start(s, &mut mem, &mut super::syslib::KernelLib, me, a)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -934,9 +898,8 @@ fn spawn_in(
     creator: kcore::sched::Prio,
     a: [u64; 6],
 ) -> Result<ksys::Spawn, Status> {
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
-    ksys::thread_spawn(s, k.mm, k.vmos, k.jobs, me, creator, a)
+    let mut mem = crate::vmofam::Session::call();
+    ksys::thread_spawn(s, &mut mem, me, creator, a)
 }
 
 /// `thread_interrupt(thread)` (T56, SCHED-SMP-SPEC task 26): set the thread's interrupt flag and wake it. The next blocking
@@ -990,17 +953,8 @@ pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
 fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
     let me = caller_pid(s)?;
     let _as = AsLocks::all(s)?;
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
-    ksys::pager::pager_supply(
-        s,
-        k.mm,
-        k.vmos,
-        k.jobs,
-        &mut KernelMachine::default(),
-        me,
-        a,
-    )
+    let mut mem = crate::vmofam::Session::call();
+    ksys::pager::pager_supply(s, &mut mem, &mut KernelMachine::default(), me, a)
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9).
@@ -1008,7 +962,8 @@ fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
 pub(super) fn pager_fail_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::pager::pager_fail(s, kmem::vmos().vmos(), me, a).map_err(|e| (e, None, None))?;
+        ksys::pager::pager_fail(s, &mut crate::vmofam::Session::call(), me, a)
+            .map_err(|e| (e, None, None))?;
         Ok((None, None))
     });
     super::waits::wake_pager_waiters();
@@ -1225,10 +1180,9 @@ fn copy_state_in(
     len: usize,
 ) -> Result<alloc::vec::Vec<u8>, Status> {
     let _as = AsLocks::one(s, me);
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let caller = s.procs.get_mut(&me).ok_or(Status::BadState)?;
-    kcore::usercopy::copy_from_user(caller.aspace.held_mut(), k.mm, k.vmos, k.jobs, buf, len)
+    kcore::usercopy::copy_from_user_in(caller.aspace.held_mut(), &mut mem, buf, len)
 }
 
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
@@ -1336,10 +1290,9 @@ fn fp_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
 #[inline(never)]
 fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
     let _as = AsLocks::one(s, me);
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
+    let mut mem = crate::vmofam::Session::call();
     let caller = s.procs.get_mut(&me).ok_or((Status::BadState, None, None))?;
-    kcore::usercopy::copy_to_user(caller.aspace.held_mut(), k.mm, k.vmos, k.jobs, buf, bytes)
+    kcore::usercopy::copy_to_user_in(caller.aspace.held_mut(), &mut mem, buf, bytes)
         .map_err(|e| (e, None, None))?;
     Ok((None, None))
 }

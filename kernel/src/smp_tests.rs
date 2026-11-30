@@ -790,7 +790,7 @@ fn lock_order_violations_are_detected() -> Result<(), String> {
     let n = Class::ALL.len() as u32;
     let two = Class::ALL.iter().filter(|c| c.allows_two()).count() as u32;
     let reentrant = Class::ALL.iter().filter(|c| c.reentrant()).count() as u32;
-    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 105 + 13 of the 15 classes)
+    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 120 + 14 of the 16 classes)
     let want = n * (n - 1) / 2 + (n - reentrant);
     order_count(probes, n, flagged);
     if probes != n * n + two || flagged != want {
@@ -1423,7 +1423,7 @@ fn smp_churn_stress() -> Result<(), String> {
     thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
-    let vmos_before = crate::irq::without(|| crate::kmem::vmos().vmos().count());
+    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
         procs.push(user::start(user::CRASH_ELF, (seed << 8) | 42).map_err(|e| format!("{e:?}"))?);
@@ -1488,7 +1488,7 @@ fn smp_churn_stress() -> Result<(), String> {
             thread::thread_count()
         ));
     }
-    let vmos_after = crate::irq::without(|| crate::kmem::vmos().vmos().count());
+    let vmos_after = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     if vmos_after != vmos_before {
         return Err(format!("VMOs {vmos_before} -> {vmos_after}"));
     }

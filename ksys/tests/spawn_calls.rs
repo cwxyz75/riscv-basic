@@ -121,11 +121,9 @@ impl W {
     fn record(&mut self, w: [u64; 8]) {
         let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = self.us.procs.get_mut(&1).unwrap();
-        kcore::usercopy::copy_to_user(
+        kcore::usercopy::copy_to_user_in(
             p.aspace.held_mut(),
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             REC,
             &bytes,
         )
@@ -136,9 +134,7 @@ impl W {
         self.record(rec);
         ksys::thread_spawn(
             &mut self.us,
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             1,
             10,
             [self.ph, REC, 0, 0, 0, 0],
@@ -230,9 +226,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [0x999, 0x10, 0, 0, 0, 0]
@@ -242,9 +236,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [0x999, REC, 0, 0, 0, 0]
@@ -262,9 +254,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [weak.0, REC, 0, 0, 0, 0]
@@ -404,9 +394,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
         w.record(rec);
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             creator,
             [w.ph, REC, 0, 0, 0, 0],

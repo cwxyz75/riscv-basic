@@ -170,9 +170,7 @@ impl World {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut self.harts,
         };
         proc_call(n, a, &mut c)

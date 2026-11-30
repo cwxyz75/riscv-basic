@@ -49,6 +49,7 @@
 use crate::kmem::{self, DirectMap};
 use crate::user;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use kcore::aspace::VmoTotals;
 use kcore::job::{JobId, Resource};
 use kcore::pagetable::PageTable;
 
@@ -239,29 +240,42 @@ fn read_dying(t: &mut Terms) {
 /// locks and the kernel table's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms, s: &ksys::UserState) {
-    let mut k_g = kmem::audit_locks();
-    let k = k_g.parts();
+    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`: no family is made or freed, no stack slot made, the heap window not grown, and no family's section
+    // half-published, T305 B)
+    crate::vmofam::audit(|families| read_locked(t, s, families));
+}
+
+#[inline(never)]
+fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTotals, i64)) {
+    let mut j_g = kmem::jobs();
+    let _kpt = kmem::KPT.lock();
+    let mut f_g = kmem::frames();
+    let jobs = j_g.jobs();
+    let mm = f_g.mm();
     // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
     read_processes(t, s);
     read_dying(t);
     t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
     t.kstack = crate::kstack::leaf_frames_held() as u64;
     t.heap = crate::heap::grown_frames() as u64;
-    let total = k.mm.db.total() as u64;
-    let free = k.mm.db.free_count() as u64;
-    t.vmo = k.vmos.frames_held();
-    t.dma = k.vmos.dma_frames();
-    t.charged = k.vmos.charged_pages();
-    let u = k.jobs.usage(JobId::ROOT).unwrap_or_default();
+    let total = mm.db.total() as u64;
+    let free = mm.db.free_count() as u64;
+    // (every family's published totals, and the frames between two families: `pager_supply` took them out of one and has not put them in the
+    // other; they are still the VMOs' frames)
+    let (v, transit) = families();
+    t.vmo = v.frames.saturating_add_signed(transit);
+    t.dma = v.dma;
+    t.charged = v.charged;
+    let u = jobs.usage(JobId::ROOT).unwrap_or_default();
     t.pages_used = u.get(Resource::Pages);
     t.threads = u.get(Resource::Threads);
     t.kernel_bytes = u.get(Resource::KernelBytes);
-    t.kernel_frames = k.jobs.kernel_frames();
-    t.committed = k.jobs.committed();
-    t.heap_charge = k.jobs.own(kcore::job::Own::Heap);
-    t.own_io = k.jobs.own(kcore::job::Own::Io);
-    t.io_frames = k.jobs.io_frames();
-    t.stack_frames = k.jobs.stack_frames();
+    t.kernel_frames = jobs.kernel_frames();
+    t.committed = jobs.committed();
+    t.heap_charge = jobs.own(kcore::job::Own::Heap);
+    t.own_io = jobs.own(kcore::job::Own::Io);
+    t.io_frames = jobs.io_frames();
+    t.stack_frames = jobs.stack_frames();
     t.in_use = total - free - kmem::cached_frames() as u64;
     t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();

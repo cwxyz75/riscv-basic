@@ -297,9 +297,7 @@ fn futex_wait_compares_polls_and_enqueues() {
         ksys::futex_wait_check(
             &mut w.us,
             &w.futexes,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             who,
             [addr, expected, deadline, 0, 0, 0],
@@ -373,9 +371,7 @@ fn futex_wake_checks_the_address_and_counts() {
             ksys::futex_wait_check(
                 &mut w.us,
                 &w.futexes,
-                &mut w.mm,
-                &mut w.vmos,
-                &mut w.jobs,
+                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 1,
                 who,
                 [MEM, 5, 9, 0, 0, 0]
@@ -420,9 +416,7 @@ fn call_record(w: &mut W, ch: u64, nbytes: u32, deadline: u64) -> [u64; 6] {
 fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status> {
     ksys::channel_call_send(
         &mut w.us,
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         1,
         7,
         a,
@@ -488,9 +482,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     assert!(ksys::channel_call_ready(&w.us, 1, &call, false));
     let r = ksys::channel_call_reply(
         &mut w.us,
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         1,
         &call,
         |_, _| false,
@@ -556,9 +548,7 @@ fn the_reply_half_reports_by_what_is_there() {
     assert_eq!(
         ksys::channel_call_reply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             &call,
             |_, _| false
@@ -568,9 +558,7 @@ fn the_reply_half_reports_by_what_is_there() {
     assert_eq!(
         ksys::channel_call_reply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             &call,
             |_, _| true
@@ -592,9 +580,7 @@ fn the_reply_half_reports_by_what_is_there() {
     assert_eq!(
         ksys::channel_call_reply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             &call,
             |_, _| false
@@ -610,9 +596,7 @@ fn the_reply_half_reports_by_what_is_there() {
     assert_eq!(
         ksys::channel_call_reply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             &c2,
             |_, _| false
@@ -623,9 +607,7 @@ fn the_reply_half_reports_by_what_is_there() {
     assert_eq!(
         ksys::channel_call_reply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             &c2,
             |_, _| false
@@ -656,9 +638,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     };
     let call = ksys::channel_call_send_staged(
         &mut w.us,
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         1,
         7,
         a,
@@ -688,9 +668,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     let mut deferred = None;
     let r = ksys::channel_call_reply_deferred(
         &mut w.us,
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         1,
         &big,
         &mut deferred,
@@ -723,9 +701,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         let p = procs.get_mut(&1).unwrap();
         ksys::deferred_copy(
             p.aspace.held_mut(),
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &d,
             0,
             d.data.len(),
@@ -737,9 +713,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             objs,
             &mut p.handles,
             p.aspace.held_mut(),
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &d,
         );
         assert!(matches!(

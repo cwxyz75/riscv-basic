@@ -206,9 +206,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         for _ in 0..n {
             let mut s = ksys::thread_spawn(
                 &mut us,
-                &mut mm,
-                &mut vmos,
-                &mut jobs,
+                &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
                 1,
                 10,
                 [h.0, REC, 0, 0, 0, 0],

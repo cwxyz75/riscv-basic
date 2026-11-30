@@ -27,6 +27,7 @@ TEST_FILE = re.compile(r"(_tests|selftest)\.rs$")
 BOOT = {
     ("kernel/src/main.rs", "kmain"),
     ("kernel/src/kmem.rs", "init"),
+    ("kernel/src/vmofam.rs", "init"),
     ("kernel/src/thread.rs", "init"),
     ("kernel/src/thread.rs", "timer_report"),
     ("kernel/src/thread.rs", "report_threads"),

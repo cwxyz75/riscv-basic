@@ -335,7 +335,7 @@ fn count_mem_take(class: Class) {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
         let i = match class {
-            Class::Vmo => 0,
+            Class::Vmo | Class::VmoStore => 0,
             Class::Jobs => 1,
             Class::Frame => 2,
             _ => return,

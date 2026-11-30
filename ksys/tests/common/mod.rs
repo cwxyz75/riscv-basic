@@ -156,9 +156,7 @@ impl World {
             let n = (16 * 1024).min(d.data.len() - at);
             ksys::deferred_copy(
                 &mut self.aspace,
-                &mut self.mm,
-                &mut self.vmos,
-                &mut self.jobs,
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 d,
                 at,
                 n,
@@ -173,9 +171,7 @@ impl World {
             &mut self.objs,
             &mut self.handles,
             &mut self.aspace,
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
         ) {
             ksys::Committed::Done(r) => Some(r),
@@ -210,9 +206,7 @@ impl World {
             handles: &mut self.handles,
             job: self.job,
             aspace: &mut self.aspace,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             faults: self.faults,
             harts_online: 4,
             job_sched: &self.job_sched,

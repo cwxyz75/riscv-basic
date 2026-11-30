@@ -3,6 +3,7 @@
 //! The first thread gets the base in `a2`; the process records the base and the text range.
 
 use super::*;
+use kcore::vmofam::MemAccess;
 use libsys::page::{self, Page};
 
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libsys.so"));
@@ -46,9 +47,9 @@ fn page_contents() -> Page {
 }
 
 /// Make the library's VMOs, once (the first process start, which is the boot loader's start of `init`).
-pub(super) fn ensure(k: &mut kmem::MemParts<'_>) {
+pub(super) fn ensure(mem: &mut dyn MemAccess<kmem::DirectMap>) {
     if slot().is_none() {
-        build_lib(k);
+        build_lib(mem);
     }
 }
 
@@ -65,12 +66,15 @@ pub(super) fn ensure(k: &mut kmem::MemParts<'_>) {
 // KT13: boot or test only, on a stack nothing else is under (the ELF parse, once, at the boot loader's first start)
 #[cold]
 #[inline(never)]
-fn build_lib(k: &mut kmem::MemParts<'_>) {
+fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
     let parsed = elf::parse(IMAGE).expect("libsys.so is a valid ELF object");
     let mut segs = Vec::new();
     let mut text_end = 0;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
+        // (each segment a family of its own, T305 B)
+        let k = mem.fresh().expect("memory for the library's VMOs");
+        k.vmos.reserve_one().expect("memory for the library's VMOs"); // (KT9: the slot's room first)
         let id = k.vmos.create(k.jobs, end - first);
         if seg.perms.exec {
             let bytes = &IMAGE[seg.offset as usize..(seg.offset + seg.filesz) as usize];
@@ -103,9 +107,7 @@ fn build_lib(k: &mut kmem::MemParts<'_>) {
 #[allow(clippy::arithmetic_side_effects)]
 // INVARIANT: `base` was placed with room for `lib.span`, which covers every segment (`parse` computed it from them), so the sums stay inside the arena and the user half
 pub(super) fn map_into(
-    mm: &mut kcore::Mm<kmem::DirectMap>,
-    vmos: &mut kcore::aspace::Vmos,
-    jobs: &mut kcore::job::Jobs,
+    mem: &mut dyn MemAccess<kmem::DirectMap>,
     job: kcore::job::JobId,
     aspace: &mut AddressSpace,
 ) -> Result<(ksys::LibRange, u64), Status> {
@@ -117,7 +119,7 @@ pub(super) fn map_into(
     )
     .ok_or(Status::NoMemory)?;
     // (the segments' records and page tables are charged to the process's job as they are mapped, exactly: T297)
-    ksys::lib_map((mm, vmos, jobs), job, aspace, (base, lib.span, &lib.segs))?;
+    ksys::lib_map(mem, job, aspace, (base, lib.span, &lib.segs))?;
     Ok((
         ksys::LibRange {
             base,
@@ -129,36 +131,28 @@ pub(super) fn map_into(
 }
 
 /// The mapper `process_start` calls (`ksys::StartMap`).
-pub(super) struct KernelLib<'a> {
-    pub mm: &'a mut kcore::Mm<kmem::DirectMap>,
-    pub vmos: &'a mut kcore::aspace::Vmos,
-}
+pub(super) struct KernelLib;
 
-impl ksys::StartMap for KernelLib<'_> {
+impl ksys::StartMap<kmem::DirectMap> for KernelLib {
     fn map(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn MemAccess<kmem::DirectMap>,
         job: kcore::job::JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
-        map_into(self.mm, self.vmos, jobs, job, aspace)
+        map_into(mem, job, aspace)
     }
     fn unmap(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn MemAccess<kmem::DirectMap>,
         job: kcore::job::JobId,
         range: ksys::LibRange,
         span: u64,
     ) {
         // (the segments are known: the library's list is rebuilt from the kernel's own)
         if let Some(lib) = slot().as_ref() {
-            ksys::lib_unmap(
-                (self.mm, self.vmos, jobs),
-                job,
-                aspace,
-                (range.base, span, &lib.segs),
-            );
+            ksys::lib_unmap(mem, job, aspace, (range.base, span, &lib.segs));
         }
     }
 }
