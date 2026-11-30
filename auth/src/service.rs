@@ -99,8 +99,15 @@ impl Authd {
     }
 
     fn set(&mut self, now: u64, id: u32, name: &str, pw: &str) -> String {
-        // the id is the whole request id: a repeated id is a repeat of the request, whatever follows it
-        match self.ids.begin(id, 0, true) {
+        // (the fingerprint is the arguments: an id reused with others is a new request, not a repeat)
+        let fp = name
+            .bytes()
+            .chain(core::iter::once(0))
+            .chain(pw.bytes())
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+        match self.ids.begin(id, fp, true) {
             Begin::Replay(bytes) => return String::from_utf8_lossy(&bytes).into_owned(),
             // (a request is served to the end before the next is read: nothing is in flight)
             Begin::InFlight => return "refused".into(),

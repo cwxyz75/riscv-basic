@@ -98,6 +98,7 @@ def self_test():
         ("a status missing from the document", DOC, "| -117 | `NO_SPACE`", "| -117 | `NO_SPACE_X`", "NO_SPACE"),
         ("a wrong number", DOC, "| -105 | `NAME_TOO_LONG`", "| -999 | `NAME_TOO_LONG`", "listed as -999"),
         ("a status the crate lacks", DOC, "## Notes", "| -150 | `GHOST` | x. | `EIO` 5 | fsd |\n\n## Notes", "no such status"),
+        ("an errno name that is not its number", DOC, "`ENOSPC` 28", "`ENOENT` 28", "is not number"),
         ("a wrong errno", DOC, "`ENOSPC` 28", "`ENOMEM` 12", "errno 12"),
         ("a wrong server list", DOC, "| `EEXIST` 17 | fsd, memfsd, registryd |", "| `EEXIST` 17 | fsd, memfsd |", "lists the servers"),
         ("a libc mapping that moved", LIBC, "ps::NO_SPACE => 28", "ps::NO_SPACE => 27", "libc's errno_of gives 27"),

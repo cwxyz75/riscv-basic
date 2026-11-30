@@ -8,6 +8,8 @@ where the two differ this one is right (S4-SPEC, amendment of 2026-11-30). `make
 the crate does not have is an error, the errno of a row is the one `errno_of` gives (`EIO` for a status it has no arm for), and the
 servers of a row are exactly the servers of `init/src/bin` that speak the file protocol and name the constant.
 
+The "Returned by" column lists the servers of the file protocol; `consoled` and the shell's spawn channel also send some of these values on their own protocols and are deliberately not listed.
+
 A status a library produces for itself (libc's `LOOP`, a path that climbs above its root) is not a status of the protocol and is not
 listed. `rt::fs` passes a server's status through unchanged; the shell maps a few of them for its own messages.
 
@@ -30,13 +32,13 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -114 | `IO_ERROR` | The storage under the server failed or a block did not verify; the server never retries it. | `EIO` 5 | devd, fsd |
 | -115 | `SYMLINK` | A walk met a symlink: `a` is the components consumed, the payload the target; the client resolves and retries. | `ELOOP` 40 | fsd, memfsd |
 | -116 | `BAD_NAME` | A name that is not UTF-8 or has a control character (FS-SPEC F6). | `EILSEQ` 84 | fsd, memfsd |
-| -117 | `NO_SPACE` | The volume or store has no room left; `QUOTA` stays for an account's or a job's limit. | `ENOSPC` 28 | fsd |
+| -117 | `NO_SPACE` | The volume has no room left (memfsd's full store is `QUOTA`); `QUOTA` stays for an account's or a job's limit. | `ENOSPC` 28 | fsd |
 
 ## Notes
 
 - **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
   never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
 - **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`
-  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`; the rest is `EIO`.
+  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`; the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM`; the rest is `EIO`.
 - **`EIO` for the last group** (`BAD_ELF`, `UNAVAILABLE`, the attribute and index statuses, `IO_ERROR`) is the library's fall-through:
   libc has no attribute or index interface, and `rt::fs` callers see the status itself.

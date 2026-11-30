@@ -3382,7 +3382,7 @@ pub fn net_stream_cookies() -> Outcome {
     };
     let quiet = |ch: u64| -> Outcome {
         loop {
-            let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 30);
+            let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 200);
             if w.status != 0 {
                 return Ok(());
             }
