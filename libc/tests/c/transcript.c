@@ -773,6 +773,10 @@ int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
 int memlimit_test(void);
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
+int guard_test(void);
+#define RUN_GUARD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "guard") == 0)
+int trim_test(void);
+#define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -784,6 +788,10 @@ static int posix2_test(void) { return 0; }
 #define RUN_POSIX2(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 #define RUN_MEMLIMIT(argc, argv) 0
+static int guard_test(void) { return 0; }
+#define RUN_GUARD(argc, argv) 0
+static int trim_test(void) { return 0; }
+#define RUN_TRIM(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -838,6 +846,8 @@ int main(int argc, char **argv) {
     if (RUN_SIGNALS(argc, argv)) return signals_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
+    if (RUN_GUARD(argc, argv)) return guard_test();
+    if (RUN_TRIM(argc, argv)) return trim_test();
     atexit(tail);
     printf("argc %d\n", argc);
     formats();

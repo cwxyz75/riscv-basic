@@ -94,8 +94,32 @@ impl Perms {
         user: false,
     };
 
+    /// No access at all (T306, NT's `PAGE_NOACCESS`): a region may have it (a guard page), a page-table entry never does (an entry with R, W and X
+    /// clear and V set is a pointer to the next level on RISC-V, so a page of such a region has no valid entry).
+    pub const NONE: Perms = Perms {
+        read: false,
+        write: false,
+        exec: false,
+        user: false,
+    };
+
     pub const fn user(self) -> Perms {
         Perms { user: true, ..self }
+    }
+
+    /// Does this allow no access at all (read, write and execute all clear)?
+    pub const fn is_none(self) -> bool {
+        !self.read && !self.write && !self.exec
+    }
+
+    /// The check of a region's permissions (T306): no access at all is allowed (a guard page), anything else must be valid for an entry
+    /// (`validate`: never write with execute, M2).
+    pub fn validate_region(self) -> Result<(), MapError> {
+        if self.is_none() {
+            Ok(())
+        } else {
+            self.validate()
+        }
     }
 
     /// W^X (INVARIANTS.md M2) and the hardware's reserved combinations.
@@ -753,6 +777,12 @@ impl<F: PageTableFormat> PageTable<F> {
     /// permission it took away may still be cached under, on every hart.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot is a table frame plus index * 8 with index < 512, as in `translate`
     pub fn protect<M: PhysMem>(&mut self, mm: &mut Mm<M>, va: u64, perms: Perms) -> Option<Perms> {
+        // (T306: no access, or write without read, is not a leaf: an entry with R, W and X clear and V set is a pointer to the next level. A page
+        // that may not be touched has no valid entry at all, `unmap_keep`; this never writes one)
+        if perms.validate().is_err() {
+            debug_assert!(false, "protect to permissions no entry can hold: {perms:?}");
+            return None;
+        }
         if !va.is_multiple_of(PAGE_SIZE) || !F::is_canonical(va) {
             return None;
         }

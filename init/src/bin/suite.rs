@@ -24340,6 +24340,253 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+// ---- T306: no access, REPLACE, a partial munmap, a split thread stack ----
+
+/// Where `guard_writer` stores.
+static GUARD_AT: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn guard_writer(_arg: usize) -> ! {
+    // SAFETY: the page at GUARD_AT is mapped with no permissions by the test, so this store faults; the handler gives it access and retries.
+    unsafe { core::ptr::write_volatile(GUARD_AT.load(Ordering::SeqCst) as *mut u32, 0x6a6a) };
+    sys::thread_exit(43)
+}
+
+/// T306 (NT's `PAGE_NOACCESS`): a range mapped with no permissions is a guard. A store to it is an exception that a handler sees, at its
+/// address, and costs no page: a child in a job with room for a few pages of its own maps 16 MiB of a RESERVE VMO with no permissions and
+/// stores into it, and its handler (us) sees the fault, the job's pages unmoved. Then in our own process: the handler commits the page, gives it
+/// access and retries, and the store goes through.
+fn prot_none_is_a_guard_page() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, child_footprint()? + 16, 1 << 20)?;
+    let ch = core::cell::Cell::new(0u64);
+    let (p, _mine) = launch_image_with(IMAGE.load(Ordering::Relaxed), 143, j, &|p| {
+        ch.set(ok(sys::process_exception_channel(p), "the child's channel")?.a1 as u64);
+        Ok(())
+    })?;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch.get())?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::PAGE_FAULT),
+        "a page fault"
+    );
+    ensure_eq!(
+        addr,
+        0x560_0000 + 7 * 4096,
+        "at the guard page it stored to"
+    );
+    let pages = job_use(j, 2)?.0;
+    ensure!(
+        pages <= child_footprint()? + 16,
+        "the 4096-page guard range cost the job no page ({pages} pages charged)"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::KILL)),
+        Some(S::Ok),
+        "KILL"
+    );
+    wait_ended(p, 500)?;
+    ensure_eq!(sys::process_info(p).a1 as i64, -1001, "a page fault's code");
+    for h in [th, eh, ch.get(), p] {
+        sys::handle_close(h);
+    }
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    // our own: the handler commits, gives access and retries
+    let me = me()?;
+    let at = next_fixed(4096)?;
+    let v = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESERVE),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(me, v, at, 0, 4096, 0)),
+        Some(S::Ok),
+        "map with no permissions"
+    );
+    let mut rec = [0u64; 6];
+    ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?;
+    ensure_eq!((rec[0], rec[2]), (at, 0), "a region with no permissions");
+    GUARD_AT.store(at, Ordering::SeqCst);
+    let ch = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
+    let top = own_stack()?;
+    let r = ok(
+        sys::thread_on_stack(me, guard_writer as *const () as usize as u64, top, 0),
+        "the storing thread",
+    )?;
+    let t = r.a1 as u64;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch)?;
+    ensure_eq!(
+        (kind, addr),
+        (u64::from(rt::abi::arch::fault::PAGE_FAULT), at),
+        "a page fault at the guard"
+    );
+    ok(sys::vmo_commit(v, 0, 4096), "commit the page")?;
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, PF_R | PF_W)),
+        Some(S::Ok),
+        "give it access"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the thread goes on and ends"
+    );
+    ensure_eq!(sys::thread_info(t).a1, 43, "its store went through");
+    // SAFETY: the page is readable now and was written by the retried store.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(at as *const u32) },
+        0x6a6a,
+        "the value is there"
+    );
+    // (the channel goes: a later accidental fault in the suite ends it with a code instead of waiting for a handler nobody runs)
+    for h in [eh, th, ch, t] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, at)), Some(S::Ok), "unmap");
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T306 (KERNEL-V1-SPEC 3.5 as amended 2026-11-30): `process_map` with REPLACE swaps a mapping while two sibling threads read it (crash mode
+/// 142): every read is the old contents or the new, never a hole (a fault would end the child) or a frame the old mapping gave back.
+fn map_fixed_replace_is_atomic() -> Outcome {
+    let (p, _m) = launch(142)?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    ensure_eq!(
+        code,
+        0,
+        "the replacing child exits 0 (-1001: a reader faulted in a hole; a round number: a reader saw a word of no mapping; 9xx: the protocol)"
+    );
+    Ok(())
+}
+
+/// T306 (OD211, NT's `MEM_DECOMMIT`): through the C library, a partial `munmap` gives the pages it took back to the job (`ctest trim`, in a job
+/// of 2048 pages beyond its own): 1200 more pages fit only once 1000 of the first 1200 are trimmed, and a refused `MAP_FIXED` leaves the old pages.
+fn partial_munmap_gives_the_pages_back() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(&image)? + 2048)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"trim".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest trim exits 0 (1: no first mapping, 2: a second fit at once, 3: a MAP_FIXED the job cannot pay for was not ENOMEM, 4: it lost the old \
+         pages, 5: munmap failed, 6: the trim lost the pages it kept, 7: the trimmed pages were not given back, 8: a MAP_FIXED that fits, 9: the \
+         last munmaps; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.
+static SPLIT_STACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A spawned thread that protects the lowest page of its own stack to no access (a guard page of its own, which splits the stack's region in
+/// two), records the stack, and ends.
+extern "C" fn split_stack_probe(me: u64, _tid: u64) -> ! {
+    let sp: u64;
+    // SAFETY: reads one register.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let mut rec = [0u64; 6];
+    if sys::process_map_info(me, sp, rec.as_mut_ptr()).status == 0
+        && rec[0] <= sp
+        && sp < rec[0] + rec[1]
+    {
+        SPLIT_STACK[0].store(rec[0], Ordering::SeqCst);
+        SPLIT_STACK[1].store(rec[1], Ordering::SeqCst);
+        if sys::process_protect(me, rec[0], 4096, 0).status == 0 {
+            SPLIT_STACK[2].store(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(5)
+}
+
+/// T306 item 4: a thread's stack is freed by its VMO, not by the region at its base: a thread that splits its own stack (a guard page at the
+/// bottom) leaves nothing of it mapped when it ends, and the job's pages come back.
+fn a_split_thread_stack_is_freed() -> Outcome {
+    let me = me()?;
+    let root = root_job()?;
+    let base = job_use(root, 2)?.0;
+    for s in &SPLIT_STACK {
+        s.store(0, Ordering::SeqCst);
+    }
+    let rec = rt::SpawnArgs {
+        arg: me,
+        ..spawn_rec(split_stack_probe)
+    };
+    let r = ok(sys::thread_spawn(me, &rec), "thread_spawn")?;
+    let h = r.a1 as u64;
+    ensure_eq!(
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000).status,
+        0,
+        "the thread ended"
+    );
+    ensure_eq!(sys::thread_info(h).a1 as i64, 5, "its exit code");
+    sys::handle_close(h);
+    let (lo, len) = (
+        SPLIT_STACK[0].load(Ordering::SeqCst),
+        SPLIT_STACK[1].load(Ordering::SeqCst),
+    );
+    ensure!(
+        len > 4096 && SPLIT_STACK[2].load(Ordering::SeqCst) == 1,
+        "the thread found its stack ({lo:#x}, {len:#x}) and split it"
+    );
+    // (the stack goes with the thread's teardown, which may finish a moment after TERMINATED: poll)
+    let mut left = 0u64;
+    for _ in 0..100 {
+        let mut rec = [0u64; 6];
+        ok(sys::process_map_info(me, lo, rec.as_mut_ptr()), "map_info")?;
+        // (the region at or after `lo`: none of it may be in the stack's range)
+        left = if rec[1] != 0 && rec[0] < lo + len {
+            rec[0]
+        } else {
+            0
+        };
+        if left == 0 {
+            break;
+        }
+        nap(10)?;
+    }
+    ensure_eq!(
+        left,
+        0,
+        "nothing of the split stack [{lo:#x}, +{len:#x}) is mapped after the thread ended"
+    );
+    // (T308: the root job's count moves with the rest of the system; it settles back)
+    usage_settles(root, 2, base, 1000)?;
+    sys::handle_close(root);
+    Ok(())
+}
+
 fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let root = root_job()?;
     // the child's own image and its stack count against its job's pages too, and are charged whole when they are made (T297; its page tables and
@@ -27816,6 +28063,13 @@ pub fn app_main() -> i32 {
             "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher",
             a_touch_of_an_uncommitted_reserve_page_ends_the_toucher,
         ),
+        ("prot_none_is_a_guard_page", prot_none_is_a_guard_page),
+        ("map_fixed_replace_is_atomic", map_fixed_replace_is_atomic),
+        (
+            "partial_munmap_gives_the_pages_back",
+            partial_munmap_gives_the_pages_back,
+        ),
+        ("a_split_thread_stack_is_freed", a_split_thread_stack_is_freed),
         (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
             a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,
