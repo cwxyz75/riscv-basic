@@ -3506,6 +3506,9 @@ struct Region {
     dying: bool,
 }
 
+/// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`).
+pub type TableCount = alloc::sync::Arc<core::sync::atomic::AtomicU64>;
+
 /// A page table plus the regions that say what its holes mean.
 pub struct AddressSpace<F: PageTableFormat = Sv39> {
     table: PageTable<F>,
@@ -3521,9 +3524,10 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     owner: u64,
     /// The table frames built for this space's regions (T297, OD192: `reserve_tables` builds and charges them when a region is mapped, exactly, and
     /// `release_tables` frees and credits them when it goes). The root is not among them. A touch of a mapped page never needs a frame for a table.
-    /// (atomic, and public, so that the frame audit, which holds the memory locks but not this space's lock, reads it without a race: every change is made
-    /// in a section that holds them, since it builds or frees frames; `table_pages`)
-    pub published_tables: core::sync::atomic::AtomicU64,
+    /// (an atomic the space shares with the `AsCell` it lives in, which the frame audit reads without taking the space's lock, holding the memory locks:
+    /// every change to it is made in a section that holds them, since it builds or frees frames. It is outside the locked value, so that no `&mut
+    /// AddressSpace` aliases that read: `table_pages`, `TableCount`)
+    tables: TableCount,
     /// The job whose kernel bytes pay for this space's region records (T297), or `None`: an unmetered space (the kernel's own, the host tests'). A
     /// metered space is also one whose tables are all charged: a fault that would build one is a kernel bug (`fault_map`).
     meter: Option<JobId>,
@@ -3549,7 +3553,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
         AddressSpace::new(PageTable::vacant())
     }
 
+    /// `vacant` with the table counter given (the cell's own: a space vacated allocates nothing).
+    pub fn vacant_in(tables: TableCount) -> AddressSpace<F> {
+        AddressSpace::new_in(PageTable::vacant(), tables)
+    }
+
     pub fn new(table: PageTable<F>) -> AddressSpace<F> {
+        AddressSpace::new_in(table, TableCount::default())
+    }
+
+    /// `new` with the table counter given (a pooled `AsCell`'s, so that making a process allocates nothing: `AsCell::counter`).
+    pub fn new_in(table: PageTable<F>, tables: TableCount) -> AddressSpace<F> {
+        tables.store(0, core::sync::atomic::Ordering::Relaxed);
         AddressSpace {
             table,
             regions: crate::fmap::FMap::new(),
@@ -3557,7 +3572,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             replaced: 0,
             region_limit: abi::limits::MAX_REGIONS as u16,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            published_tables: core::sync::atomic::AtomicU64::new(0),
+            tables,
             meter: None,
             region_paid: 0,
             prune_gen: 0,
@@ -3577,7 +3592,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// A space whose owner id is the process id from the start (a process being created): built in one expression, so that a debug build does not
     /// keep a second copy of the space on the stack of `process_create` (KT13: the deepest path in the system).
-    pub fn new_owned(table: PageTable<F>, owner: u64) -> AddressSpace<F> {
+    pub fn new_owned_in(table: PageTable<F>, owner: u64, tables: TableCount) -> AddressSpace<F> {
+        tables.store(0, core::sync::atomic::Ordering::Relaxed);
         AddressSpace {
             table,
             regions: crate::fmap::FMap::new(),
@@ -3585,7 +3601,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             replaced: 0,
             region_limit: abi::limits::MAX_REGIONS as u16,
             owner,
-            published_tables: core::sync::atomic::AtomicU64::new(0),
+            tables,
             meter: None,
             region_paid: 0,
             prune_gen: 0,
@@ -3626,6 +3642,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// when it is not 0 (a fault taken inside a kernel copy to user memory cannot do it itself).
     pub fn take_replaced(&mut self) -> u64 {
         core::mem::take(&mut self.replaced)
+    }
+
+    /// The table counter (shared with the cell that holds the space, `TableCount`).
+    pub fn table_counter(&self) -> TableCount {
+        self.tables.clone()
     }
 
     pub fn table(&self) -> &PageTable<F> {
@@ -3829,7 +3850,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         })?;
         match self.table.build_tables(mm, start, pages) {
             Ok(built) => {
-                self.published_tables
+                self.tables
                     .fetch_add(built, core::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
@@ -3856,10 +3877,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         });
         // (saturating: a miscount must not wrap into the audit)
         // (one writer at a time, under the memory locks: a load and a store)
-        let v = self
-            .published_tables
-            .load(core::sync::atomic::Ordering::Relaxed);
-        self.published_tables
+        let v = self.tables.load(core::sync::atomic::Ordering::Relaxed);
+        self.tables
             .store(v.saturating_sub(n), core::sync::atomic::Ordering::Relaxed);
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
@@ -3870,8 +3889,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// The table frames this space holds for its regions, besides the root (all of them charged to its job).
     pub fn table_pages(&self) -> u64 {
-        self.published_tables
-            .load(core::sync::atomic::Ordering::Relaxed)
+        self.tables.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Make this space a process's: its region records are charged to `job` as kernel bytes from now on (`reserve_regions`, `settle_regions`), and its

@@ -40,7 +40,7 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
             .unwrap();
         let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
         a.set_meter(job);
-        let v = vmos.create(&mut jobs, 8);
+        let v = vmos.create(&mut jobs, PAGES);
         let perms = |w: bool| Perms {
             read: true,
             write: w,
@@ -49,15 +49,20 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
         };
         for step in 0..300 {
             let before = (used(&jobs, job), a.region_count(), a.regions_paid());
-            match rng.below(4) {
+            match rng.below(5) {
                 0 | 1 => {
                     let first = rng.below(PAGES);
                     let n = 1 + rng.below(6).min(PAGES - first - 1);
                     let at = LO + first * 4096;
                     let r = a.reserve_regions(&mut jobs, 1).and_then(|()| {
-                        a.map_region(&mut vmos, at, n, v, 0, perms(rng.below(2) == 0))
+                        // (the page offset is the page index, so that neighbours with the same permissions are contiguous and merge)
+                        a.map_region(&mut vmos, at, n, v, first, perms(rng.below(2) == 0))
                             .inspect_err(|_| a.settle_regions(&mut jobs))
                     });
+                    if r.is_ok() {
+                        // (what `process_map` does next: a mapping that touches one of the same VMO and permissions becomes part of it)
+                        a.merge_near(&mut mm, &mut vmos, &mut jobs, at, at + n * 4096);
+                    }
                     match r {
                         Ok(()) => {}
                         Err(RegionError::Quota) => {
@@ -86,6 +91,27 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
                             (used(&jobs, job), a.region_count(), a.regions_paid()),
                             before,
                             "seed {seed} step {step}: a refused split changes nothing"
+                        );
+                    }
+                }
+                4 => {
+                    // a protect: splits at the edges (records reserved first), and merges what now agrees
+                    let first = rng.below(PAGES);
+                    let n = 1 + rng.below(8).min(PAGES - first - 1);
+                    let r = a.protect_begin(
+                        &mut mm,
+                        &mut vmos,
+                        &mut jobs,
+                        LO + first * 4096,
+                        n * 4096,
+                        perms(rng.below(2) == 0),
+                    );
+                    if matches!(r, Err(kcore::aspace::ProtectError::Quota)) {
+                        refused += 1;
+                        assert_eq!(
+                            (used(&jobs, job), a.region_count(), a.regions_paid()),
+                            before,
+                            "seed {seed} step {step}: a refused protect changes nothing"
                         );
                     }
                 }
@@ -180,4 +206,82 @@ fn a_dying_spaces_tables_go_in_bounded_slices() {
     );
     a.finish_destroy_user(&mut mm);
     assert_eq!(mm.db.free_count(), all);
+}
+
+/// T297 round 2: the credit of a dying process's region records (`teardown_credits`) is what the space had paid when it left the process table, once:
+/// tearing the space down region by region (`destroy_user_chunk`) gives nothing back by itself, so crediting `regions_paid()` afterwards leaves the job
+/// with nothing charged and no record credited twice.
+#[test]
+fn a_teardown_credits_the_records_the_space_had_paid_exactly_once() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 300),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let base = used(&jobs, job);
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.set_meter(job);
+    let v = vmos.create(&mut jobs, 4);
+    for i in 0..10u64 {
+        a.reserve_regions(&mut jobs, 1).unwrap();
+        // (alternating permissions: nothing merges, ten records)
+        let w = i % 2 == 0;
+        a.map_region(
+            &mut vmos,
+            LO + i * 8192,
+            1,
+            v,
+            0,
+            Perms {
+                read: true,
+                write: w,
+                exec: false,
+                user: true,
+            },
+        )
+        .unwrap();
+    }
+    let paid = a.regions_paid();
+    assert_eq!(paid, 10);
+    assert_eq!(used(&jobs, job) - base, 10 * REGION_RECORD_BYTES);
+    // (what `teardown_take` captures under the AS hold, then the slices of the teardown)
+    while !a.destroy_user_chunk(&mut mm, &mut vmos, &mut jobs, 3) {}
+    assert_eq!(
+        used(&jobs, job) - base,
+        10 * REGION_RECORD_BYTES,
+        "the teardown's own slices credit no record"
+    );
+    assert_eq!(a.regions_paid(), paid);
+    jobs.credit(job, Resource::KernelBytes, paid * REGION_RECORD_BYTES);
+    assert_eq!(used(&jobs, job), base, "credited once, nothing left");
+}
+
+/// T297: a fault in a metered space whose region has no tables built (a kernel bug: every mapping builds and charges its tables) is stopped in a debug
+/// kernel, not served with a table nobody paid for.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "would build a page table nobody was charged for")]
+fn a_fault_that_would_build_an_uncharged_table_stops_a_debug_kernel() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 300),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.set_meter(JobId::ROOT);
+    let v = vmos.create(&mut jobs, 1);
+    a.reserve_regions(&mut jobs, 1).unwrap();
+    a.map_region(&mut vmos, LO, 1, v, 0, Perms::RW.user())
+        .unwrap();
+    // (no `reserve_tables`: the mapping is as a buggy caller leaves it)
+    let _ = a.handle_fault(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        LO,
+        kcore::aspace::Access::Read,
+    );
 }
