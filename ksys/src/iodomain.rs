@@ -102,6 +102,23 @@ pub struct DbFrames<'a, P: PhysMem64> {
     pub mem: &'a P,
 }
 
+/// The frames the IOMMU's structures hold that the store took through [`DbFrames`]: domains' roots, page tables, MSI tables and interrupt files,
+/// and the pages of the device directory below its root (T294: the frame ledger's term for them). Changed with the allocation, under `FRAME`.
+static IO_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// [`IO_FRAMES`].
+pub fn io_frames() -> u64 {
+    IO_FRAMES.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn io_frames_add(n: u64) {
+    IO_FRAMES.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+}
+
+fn io_frames_sub(n: u64) {
+    IO_FRAMES.fetch_sub(n, core::sync::atomic::Ordering::AcqRel);
+}
+
 impl<P: PhysMem64> DbFrames<'_, P> {
     fn zero(&self, pa: u64, frames: u64) {
         let mut at = pa;
@@ -117,11 +134,15 @@ impl<P: PhysMem64> TableFrames for DbFrames<'_, P> {
     fn alloc(&mut self) -> Option<u64> {
         let pa = self.db.alloc()?.checked_mul(4096)?;
         self.zero(pa, 1);
+        io_frames_add(1);
         Some(pa)
     }
     fn free(&mut self, pa: u64) {
         let freed = self.db.dec(pa / 4096);
         debug_assert!(freed.is_ok(), "a table frame the store allocated");
+        if freed.is_ok() {
+            io_frames_sub(1);
+        }
     }
 }
 
@@ -132,12 +153,16 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
             .alloc_contiguous(iod::ROOT_FRAMES as usize)?
             .checked_mul(4096)?;
         self.zero(pa, iod::ROOT_FRAMES);
+        io_frames_add(iod::ROOT_FRAMES);
         Some(pa)
     }
     fn free_root(&mut self, pa: u64) {
         for i in 0..iod::ROOT_FRAMES {
             let freed = self.db.dec((pa / 4096).saturating_add(i));
             debug_assert!(freed.is_ok(), "a root the store allocated");
+            if freed.is_ok() {
+                io_frames_sub(1);
+            }
         }
     }
 }
@@ -427,10 +452,8 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
     if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
         return err(Status::BadState);
     }
-    if e.mem(|_, _, jobs, _| iod::charge_create(jobs, job))
-        .is_err()
-    {
-        return err(Status::NoMemory);
+    if let Err(x) = e.mem(|_, _, jobs, _| iod::charge_create(jobs, job)) {
+        return err(x.status());
     }
     let made =
         e.iommu(|s, mem, regs, db| s.create(mem, regs, &mut DbFrames { db, mem }, device, job));
@@ -535,7 +558,7 @@ fn map_hold(
     job: JobId,
     (vmo, first, pages): (u64, u64, u64),
 ) -> Result<iod::MapCharge, Status> {
-    let charge = iod::charge_map(jobs, job, pages).map_err(|_| Status::NoMemory)?;
+    let charge = iod::charge_map(jobs, job, pages).map_err(|e| e.status())?;
     if let Err(x) = vmos.hold_for_io(vmo, first, pages) {
         charge.refund(jobs);
         return Err(match x {
@@ -919,6 +942,7 @@ fn dma_resolve<M: PhysMem>(
     match o.vmos.dma_begin(o.jobs, pages, job) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
+        Err(VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
     }
     o.jobs.retain(job);
@@ -1012,7 +1036,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             if d.destroyed || s.vector_state(dom, k) != Some(iod::VectorState::Free) {
                 return Err(Status::BadState);
             }
-            iod::charge_vector(c.jobs, d.job).map_err(|_| Status::NoMemory)?;
+            iod::charge_vector(c.jobs, d.job).map_err(|e| e.status())?;
             match c.vecs.grant_begin(c.ids, c.harts, dom, k, d.job) {
                 Ok(v) => Ok((v, dom, k)),
                 Err(_) => {

@@ -304,7 +304,7 @@ fn a_full_handle_table_is_an_error() {
             }
         }
     }
-    assert_eq!(failed, Some(Status::NoMemory));
+    assert_eq!(failed, Some(Status::Quota));
     assert_eq!(seen.len(), 64);
 }
 
@@ -509,7 +509,7 @@ fn channel_read_rights_handle_room_and_error_ordering() {
     }
     assert_eq!(
         w.err(nr::CHANNEL_READ, [y, BASE + 0x200, 64, BASE + 0x300, 4, 0]),
-        Status::NoMemory
+        Status::Quota
     );
     w.ok(nr::HANDLE_CLOSE, [fill[0], 0, 0, 0, 0, 0]);
     assert_eq!(
@@ -575,7 +575,7 @@ fn handle_duplicate_with_a_full_table() {
     w.ok(nr::HANDLE_DUPLICATE, [ev, SAME, 0, 0, 0, 0]);
     assert_eq!(
         w.err(nr::HANDLE_DUPLICATE, [ev, SAME, 0, 0, 0, 0]),
-        Status::NoMemory
+        Status::Quota
     );
 }
 
@@ -789,7 +789,7 @@ fn ports_bind_rearm_unbind_rows() {
 }
 
 #[test]
-fn job_quota_refuses_creation_with_no_memory() {
+fn job_quota_refuses_creation_with_quota() {
     let mut w = world();
     let job = w
         .jobs
@@ -804,10 +804,10 @@ fn job_quota_refuses_creation_with_no_memory() {
     w.job = job;
     // a channel is two objects: it fits once
     w.pair(nr::CHANNEL_CREATE);
-    assert_eq!(w.err(nr::CHANNEL_CREATE, [0; 6]), Status::NoMemory);
-    assert_eq!(w.err(nr::SOCKET_CREATE, [0; 6]), Status::NoMemory);
-    assert_eq!(w.err(nr::PORT_CREATE, [0; 6]), Status::NoMemory);
-    assert_eq!(w.err(nr::EVENT_CREATE, [0; 6]), Status::NoMemory);
+    assert_eq!(w.err(nr::CHANNEL_CREATE, [0; 6]), Status::Quota);
+    assert_eq!(w.err(nr::SOCKET_CREATE, [0; 6]), Status::Quota);
+    assert_eq!(w.err(nr::PORT_CREATE, [0; 6]), Status::Quota);
+    assert_eq!(w.err(nr::EVENT_CREATE, [0; 6]), Status::Quota);
     // the root job is not limited
     w.job = JobId::ROOT;
     w.ok(nr::EVENT_CREATE, [0; 6]);
@@ -838,7 +838,7 @@ fn queued_bytes_are_charged_to_the_job() {
             break;
         }
     }
-    assert_eq!(st, Status::NoMemory, "a job's queued bytes are bounded");
+    assert_eq!(st, Status::Quota, "a job's queued bytes are bounded");
 }
 
 #[test]

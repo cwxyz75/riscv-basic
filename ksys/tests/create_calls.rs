@@ -68,8 +68,6 @@ fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process 
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: Default::default(),
-        charge_end: Default::default(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -132,12 +130,48 @@ fn a_process_is_made_in_the_created_state_and_charged() {
         (ProcState::Created, true, None, 0, JobId::ROOT)
     );
     assert_eq!(
-        p.table_charge.get(&u64::MAX),
-        Some(&1),
-        "the root page table is charged as one page"
+        p.aspace.held_ref().table_pages(),
+        0,
+        "a new process holds no table but its root, charged as one page"
     );
     assert_eq!(w.used(JobId::ROOT, Resource::Processes), procs + 1);
     assert_eq!(w.used(JobId::ROOT, Resource::Pages), pages + 1);
+}
+
+/// T294: the kernel's record of a process is charged to its job as kernel bytes, with the process, and given back with it (`PROCESS_RECORD_BYTES`,
+/// beside the bytes of the process object); a job with too little kernel memory refuses the process and keeps nothing of it.
+#[test]
+fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
+    let mut w = world(400);
+    let kb = w.used(JobId::ROOT, Resource::KernelBytes);
+    w.create(true, [0; 6]).unwrap();
+    assert_eq!(
+        w.used(JobId::ROOT, Resource::KernelBytes) - kb,
+        kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES,
+        "the record and the object body"
+    );
+    // one page of memory is 512 bytes of kernel memory: not room for the record
+    let tiny = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let th = w.job_handle(tiny, Rights::JOB);
+    assert_eq!(w.create(true, [th, 0, 0, 0, 0, 0]), Err(Status::Quota));
+    assert_eq!(
+        (
+            w.used(tiny, Resource::Processes),
+            w.used(tiny, Resource::Pages),
+            w.used(tiny, Resource::KernelBytes)
+        ),
+        (0, 0, 0),
+        "a refusal keeps nothing"
+    );
 }
 
 #[test]
@@ -228,7 +262,7 @@ fn every_failure_gives_back_what_it_took() {
         .unwrap();
     let ph = w.job_handle(procs, Rights::JOB);
     let before2 = snapshot(&w);
-    assert_eq!(w.create(true, [ph, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [ph, 0, 0, 0, 0, 0]), Err(Status::Quota));
     let pages = w
         .jobs
         .create(
@@ -240,7 +274,7 @@ fn every_failure_gives_back_what_it_took() {
         )
         .unwrap();
     let pgh = w.job_handle(pages, Rights::JOB);
-    assert_eq!(w.create(true, [pgh, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [pgh, 0, 0, 0, 0, 0]), Err(Status::Quota));
     assert_eq!(
         (
             w.used(procs, Resource::Processes),
@@ -261,7 +295,7 @@ fn every_failure_gives_back_what_it_took() {
         )
         .unwrap();
     let nh = w.job_handle(none, Rights::JOB);
-    assert_eq!(w.create(true, [nh, 0, 0, 0, 0, 0]), Err(Status::NoMemory));
+    assert_eq!(w.create(true, [nh, 0, 0, 0, 0, 0]), Err(Status::Quota));
     assert_eq!(
         (
             w.used(none, Resource::Processes),

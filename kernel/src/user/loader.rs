@@ -33,6 +33,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let table =
         PageTable::new_with_kernel_half(k.mm, &kmem::kernel_table()).ok_or(LoadError::NoMemory)?;
     let mut aspace = AddressSpace::new(table);
+    aspace.set_meter(JobId::ROOT); // (T297: its regions' records and tables are charged, to the root job)
     let mut vmo_ids: Vec<u64> = Vec::new();
     // HD2: a static-PIE is placed at a random base in the mapping arena (the span reserved by the first fit among random tries), its stack at a random
     // place in the stack arena (a guard page below and above), and its relocations applied to the copy of each segment before it is mapped. An `ET_EXEC` image
@@ -54,7 +55,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
             let (first, end) = (first + base / 4096, end + base / 4096);
-            let id = k.vmos.create(k.jobs, end - first);
+            let id = k
+                .vmos
+                .create_in(k.jobs, end - first, JobId::ROOT)
+                .map_err(|_| LoadError::NoMemory)?;
             vmo_ids.push(id);
             let bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
             let relocated;
@@ -69,12 +73,34 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             k.vmos
                 .write(k.mm, k.jobs, id, seg.vaddr % 4096, bytes)
                 .map_err(|_| LoadError::NoMemory)?;
+            // (the page tables are built and charged to the root job as `process_map` does it, exactly: T297)
+            aspace
+                .reserve_regions(k.jobs, 1)
+                .map_err(|_| LoadError::NoMemory)?;
+            aspace
+                .reserve_tables(k.mm, k.jobs, JobId::ROOT, first * 4096, end - first)
+                .map_err(|_| LoadError::NoMemory)?;
             aspace
                 .map_region(k.vmos, first * 4096, end - first, id, 0, seg.perms)
                 .map_err(|_| LoadError::NoMemory)?;
         }
-        let stack = k.vmos.create(k.jobs, STACK_PAGES);
+        let stack = k
+            .vmos
+            .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
+            .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
+        aspace
+            .reserve_regions(k.jobs, 1)
+            .map_err(|_| LoadError::NoMemory)?;
+        aspace
+            .reserve_tables(
+                k.mm,
+                k.jobs,
+                JobId::ROOT,
+                stack_top - STACK_PAGES * 4096,
+                STACK_PAGES,
+            )
+            .map_err(|_| LoadError::NoMemory)?;
         aspace
             .map_region(
                 k.vmos,
@@ -86,8 +112,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             )
             .map_err(|_| LoadError::NoMemory)?;
         // AB7: the system library, at a random place of its own
-        let (range, _) = super::syslib::map_into(k.mm, k.vmos, k.jobs, &mut aspace)
-            .map_err(|_| LoadError::NoMemory)?;
+        let (range, _span) =
+            super::syslib::map_into(k.mm, k.vmos, k.jobs, JobId::ROOT, &mut aspace)
+                .map_err(|_| LoadError::NoMemory)?;
         lib = range;
         Ok(())
     })();
@@ -106,6 +133,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner(k.vmos, pid);
     if let Err(e) = built {
+        // (the tables it was charged for go with it)
+        k.jobs
+            .credit(JobId::ROOT, Resource::Pages, aspace.table_pages());
         aspace.destroy_user(k.mm, k.vmos, k.jobs);
         for id in vmo_ids {
             let _ = k.vmos.release(k.mm, k.jobs, id);
@@ -134,8 +164,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         stopped: false,
         threads_alive: 1,
         job: JobId::ROOT,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: kcore::fmap::FMap::new(),
         stack_hint: super::calls::random_stack_hint(),
         privileged: true,
@@ -173,7 +201,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         true
     });
     if !made {
-        klock::aslock::AsCell::take(process.aspace).destroy_user(k.mm, k.vmos, k.jobs);
+        let aspace = klock::aslock::AsCell::take(process.aspace);
+        k.jobs
+            .credit(JobId::ROOT, Resource::Pages, aspace.table_pages());
+        aspace.destroy_user(k.mm, k.vmos, k.jobs);
         for id in process.vmos {
             let _ = k.vmos.release(k.mm, k.jobs, id);
         }
@@ -183,6 +214,13 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (the root job has no limits: these charges only keep its usage honest)
     let jobs = &mut *k.jobs;
     let _ = jobs.charge(JobId::ROOT, Resource::Processes, 1);
+    let _ = jobs.charge(
+        JobId::ROOT,
+        Resource::KernelBytes,
+        kcore::job::PROCESS_RECORD_BYTES,
+    );
+    // (the table's root: its tables were charged as they were built)
+    let _ = jobs.charge(JobId::ROOT, Resource::Pages, 1);
     let _ = charge_thread(jobs, JobId::ROOT);
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     drop(k);

@@ -161,7 +161,7 @@ impl HandleTable {
 
     /// Settle the table's growth with its job (MM5): `charge(n)` asks the ledger for `n` more bytes and says whether it was granted. A
     /// refusal keeps the table from growing further (its handle limit drops to the slots it has: the free slots stay usable, a new one
-    /// is NO_MEMORY) until a later call is granted; the growth that already happened stays pending, so the overshoot is bounded by one
+    /// is QUOTA) until a later call is granted; the growth that already happened stays pending, so the overshoot is bounded by one
     /// call's insertions (per thread: threads of one process that each have an unsettled call add up, bounded by the thread limit). Called after the calls that can insert, never in the middle of one.
     pub fn settle_growth(&mut self, charge: impl FnOnce(u64) -> bool) {
         let have = self.slot_bytes();
@@ -238,7 +238,7 @@ impl HandleTable {
         rights: Rights,
     ) -> Result<Handle, Status> {
         if self.live >= self.limit {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         reg.shade(obj);
         let entry = Some(Entry { obj, rights });
@@ -250,7 +250,7 @@ impl HandleTable {
             None => {
                 // (retired slots stay in the vector, so the slot numbers must still fit)
                 if self.slots.len() >= self.slot_cap {
-                    return Err(Status::NoMemory);
+                    return Err(Status::Quota);
                 }
                 self.reserve(1)?;
                 GROWTH_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -332,7 +332,7 @@ impl HandleTable {
         }
         let rights = Self::resolve_rights(entry.rights, rights)?;
         if self.room() == 0 {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         // (the room in memory before the reference is taken, so a failure leaves nothing to undo: KT9)
         self.reserve(1)?;
@@ -361,7 +361,7 @@ impl HandleTable {
         // Removing may retire this slot (its last generation); then the new handle needs another
         // one, and if there is none the replace must fail with the old handle untouched.
         if self.slots[slot].gen + 1 >= GENERATIONS && self.slots_left() == 0 {
-            return Err(Status::NoMemory);
+            return Err(Status::Quota);
         }
         // (the room in memory first: the new handle goes into the slot the old one frees, or into a new slot if that one retires)
         self.reserve(1)?;
@@ -519,19 +519,15 @@ mod tests {
         assert_eq!(t.room(), 1, "one usable slot, far below the limit");
         let h = event_create(&mut reg, &mut t).unwrap();
         assert_eq!(t.room(), 0, "no slot left");
-        assert_eq!(
-            event_create(&mut reg, &mut t),
-            Err(Status::NoMemory),
-            "create"
-        );
+        assert_eq!(event_create(&mut reg, &mut t), Err(Status::Quota), "create");
         assert_eq!(
             t.duplicate(&mut reg, h, Rights::SAME),
-            Err(Status::NoMemory),
+            Err(Status::Quota),
             "duplicate"
         );
         assert_eq!(
             t.replace(&mut reg, h, Rights::SAME),
-            Err(Status::NoMemory),
+            Err(Status::Quota),
             "replace would retire the slot with nowhere to go"
         );
         assert!(t.get(h).is_ok(), "the handle survived the failed replace");

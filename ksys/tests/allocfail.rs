@@ -632,8 +632,6 @@ fn pprocess(
         stopped: false,
         threads_alive: 0,
         job: kcore::job::JobId::ROOT,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -679,7 +677,8 @@ impl PW {
         .unwrap();
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT);
+            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT)
+            .unwrap();
         let vh = kcore::ipc::vmo_object_create_in(
             &mut self.objs,
             &mut p.handles,

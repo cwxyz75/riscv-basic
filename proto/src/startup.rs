@@ -124,6 +124,11 @@ pub enum Role {
     DeviceDomain = 53,
     /// A block driver's queue memory: the DMA VMO its virtqueue lives in (one page, the DMA right), mapped by the driver like `BlkDma`.
     BlkQueueDma = 54,
+    /// A connection to the memory filesystem's root with every right, in an account of its own (T293, OD191): what the shell mints
+    /// each program's account from. On `memfsd` every node but `/tmp` is read-only whatever the connection's rights, so it lets
+    /// the holder do no more than the shell's own connections do; it is the source from which the shell derives the program's
+    /// connections to that server, so that all of them are in one account.
+    FsRoot = 55,
 }
 
 /// The queues a driver's startup message can name an interrupt for.
@@ -210,6 +215,7 @@ impl Role {
             52 => Role::DeviceIrqQueue7,
             53 => Role::DeviceDomain,
             54 => Role::BlkQueueDma,
+            55 => Role::FsRoot,
             _ => return None,
         })
     }

@@ -952,6 +952,7 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         "sync is valid on either kind of connection"
     );
     assert_eq!(file::status::IO_ERROR, -114);
+    assert_eq!(file::status::NO_SPACE, -117);
     assert_eq!(op::handles(29), None, "29 is not defined");
     assert_eq!(
         [
@@ -1390,6 +1391,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     );
     assert_eq!(Role::from_u32(53), Some(Role::DeviceDomain));
     assert_eq!(Role::from_u32(54), Some(Role::BlkQueueDma));
+    assert_eq!(Role::from_u32(55), Some(Role::FsRoot));
     assert_eq!(
         Role::from_u32(13),
         None,
@@ -1417,4 +1419,14 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         "an error reply"
     );
     assert_eq!(decode_claim_arg(b""), None);
+}
+
+/// OD197: the `c` of an Account request is its payload: empty, or eight little-endian bytes; nothing else.
+#[test]
+fn account_file_bytes_payload_is_empty_or_eight_bytes() {
+    use proto::file::account_file_bytes as c;
+    assert_eq!(c(&[]), Some(0));
+    assert_eq!(c(&4096u64.to_le_bytes()), Some(4096));
+    assert_eq!(c(&[1; 7]), None);
+    assert_eq!(c(&[1; 9]), None);
 }

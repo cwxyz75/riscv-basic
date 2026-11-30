@@ -15,6 +15,32 @@ pub struct Limits {
     pub inflight: u32,
     /// Bytes of stream buffers reserved (S9; a server with no streams sets 0 and never charges it).
     pub stream_bytes: u32,
+    /// Bytes of file data the account and every account below it may hold on a server that keeps files, counted as that server counts its
+    /// own memory for them (OD197; the `c` of the Account request, where 0 is `u32::MAX`: no limit of its own, so held only by the
+    /// accounts above). A server that holds no file data checks it against the parent's and otherwise ignores it.
+    pub file_bytes: u32,
+}
+
+impl Limits {
+    /// The file-bytes limit as the Account request carries it: `c`, with 0 for none of its own.
+    pub const fn file_bytes_wire(&self) -> u64 {
+        if self.file_bytes == u32::MAX {
+            0
+        } else {
+            self.file_bytes as u64
+        }
+    }
+
+    /// The limit a request's `c` names: 0 is none of its own, and a `c` no account could hold is `None` (the request is `BAD_REQUEST`).
+    pub const fn file_bytes_from_wire(c: u64) -> Option<u32> {
+        if c == 0 {
+            Some(u32::MAX)
+        } else if c >= u32::MAX as u64 {
+            None
+        } else {
+            Some(c as u32)
+        }
+    }
 }
 
 /// The default for a program that does not ask for something else (R-SPEC.md section 4, question 1): 16
@@ -25,6 +51,7 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     held_bytes: 64 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 
 /// The most accounts a server keeps at once (accounts cost memory too).
@@ -97,6 +124,8 @@ impl Accounts {
             || limits.held_bytes > p.limits.held_bytes
             || limits.inflight > p.limits.inflight
             || limits.stream_bytes > p.limits.stream_bytes
+            // (none of its own is allowed under any parent: the accounts above hold it)
+            || (limits.file_bytes != u32::MAX && limits.file_bytes > self.file_room(parent))
         {
             return Err(Refuse::Invalid);
         }
@@ -127,6 +156,20 @@ impl Accounts {
         };
         self.v[parent.0 as usize].children += 1;
         Ok(AccountId(id))
+    }
+
+    /// The file bytes an account may hold at most: its own limit or the least of its ancestors' (a limit of none is `u32::MAX`).
+    pub fn file_room(&self, id: AccountId) -> u32 {
+        let mut room = u32::MAX;
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            let Ok(a) = self.rec(c) else {
+                return 0;
+            };
+            room = room.min(a.limits.file_bytes);
+            cur = a.parent;
+        }
+        room
     }
 
     /// Close an account with no connections and no children.

@@ -1,6 +1,7 @@
 //! The file protocol (S4-SPEC section 7): framing of requests and replies, operation and
 //! status numbers, rights, and path validation. The server logic lives in `memfs`.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
@@ -45,7 +46,11 @@ pub mod op {
     /// (`a`: connections in the low 32 bits and requests in flight in the high 32; `b`: bytes held for slow
     /// readers). Valid on a connection of either kind. The new account's limits may not exceed the
     /// connection's own account's (BAD_REQUEST), and everything it uses is also charged to that account.
-    /// A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
+    /// The request's rights field names the new root's rights: a subset of the connection's (more is refused as a `CLONE`
+    /// refuses it; OD194). The payload is empty or the eight bytes of `c`, the account's **file bytes** (little-endian, OD197; see
+    /// [`super::account_file_bytes`]): the most file data the account and every account below it may hold on a server that keeps files, with
+    /// 0 for no limit of its own (held only by the accounts above); more than the connection's own account's is BAD_REQUEST, and a write past
+    /// it, to a file the account made, is QUOTA. A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
     pub const ACCOUNT: u16 = 8;
     /// Registry (slice SD, SD-SPEC.md): publish a service name; `payload` is the name, the endpoint is the
     /// listener channel the registry will forward connections to. Needs the `PUBLISH` right.
@@ -122,6 +127,57 @@ pub mod op {
     }
 }
 
+/// Every request of the file protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
+/// `docs/reference/REQUEST-IDS.md`, which a test holds this table to).
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("file::OPEN", op::OPEN, Retry::Id),
+    ("file::CLONE", op::CLONE, Retry::Id),
+    ("file::ACCOUNT", op::ACCOUNT, Retry::Id),
+    ("file::PUBLISH", op::PUBLISH, Retry::Id),
+    ("file::UNPUBLISH", op::UNPUBLISH, Retry::Id),
+    ("file::VIEW", op::VIEW, Retry::Id),
+    ("file::READDIR", op::READDIR, Retry::ReadOnly),
+    ("file::MKDIR", op::MKDIR, Retry::Id),
+    ("file::UNLINK", op::UNLINK, Retry::Id),
+    ("file::RENAME", op::RENAME, Retry::Id),
+    ("file::STAT", op::STAT, Retry::ReadOnly),
+    ("file::READ", op::READ, Retry::ReadOnly),
+    ("file::WRITE", op::WRITE, Retry::Id),
+    ("file::GETSIZE", op::GETSIZE, Retry::ReadOnly),
+    ("file::SETSIZE", op::SETSIZE, Retry::Id),
+    ("file::FSTAT", op::FSTAT, Retry::ReadOnly),
+    ("file::GETVMO", op::GETVMO, Retry::ReadOnly),
+    ("file::ATTR_SET", op::ATTR_SET, Retry::Id),
+    ("file::ATTR_GET", op::ATTR_GET, Retry::ReadOnly),
+    ("file::ATTR_REMOVE", op::ATTR_REMOVE, Retry::Id),
+    ("file::ATTR_LIST", op::ATTR_LIST, Retry::ReadOnly),
+    ("file::MAKE_INDEX", op::MAKE_INDEX, Retry::Id),
+    ("file::QUERY", op::QUERY, Retry::ReadOnly),
+    ("file::SYMLINK", op::SYMLINK, Retry::Id),
+    ("file::READLINK", op::READLINK, Retry::ReadOnly),
+    ("file::SYNC", op::SYNC, Retry::Idempotent),
+];
+
+/// How `op` is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
+}
+
+/// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything
+/// else is `None`, and the request is `BAD_REQUEST`.
+pub fn account_file_bytes(payload: &[u8]) -> Option<u64> {
+    match payload.len() {
+        0 => Some(0),
+        8 => Some(u64::from_le_bytes(payload.try_into().ok()?)),
+        _ => None,
+    }
+}
+
 /// Protocol statuses beyond the kernel's (SYSCALLS.md): negative `i32`.
 pub mod status {
     pub const NOT_FOUND: i32 = -100;
@@ -153,6 +209,9 @@ pub mod status {
     pub const SYMLINK: i32 = -115;
     /// A name that is not valid UTF-8 or has a control character (FS-SPEC F6): the library says `EILSEQ`.
     pub const BAD_NAME: i32 = -116;
+    /// The volume or store under the server has no room left (a full disk): the library says `ENOSPC`. `QUOTA` stays for an
+    /// account's or a job's limit (`EDQUOT`).
+    pub const NO_SPACE: i32 = -117;
 }
 
 /// A request, borrowing its payload.

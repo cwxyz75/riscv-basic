@@ -44,8 +44,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -179,7 +177,10 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
     );
     let t = &w.us.procs[&2];
     assert_eq!(t.threads_alive, 1);
-    assert!(t.table_charge.contains_key(&stack.region));
+    assert!(
+        t.aspace.held_ref().table_pages() > 0,
+        "the stack's page tables were built and charged"
+    );
     assert_eq!(t.stack_hint, stack.region + sp::DEFAULT_STACK);
     // the guard below the stack and the guard above are not mapped: the next stack is not flush
     assert!(t
@@ -339,7 +340,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = tight;
-    assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     assert_eq!(
         (w.threads_charged(tight), w.pages_used(tight)),
         (0, 0),
@@ -358,7 +359,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         )
         .unwrap();
     w.us.procs.get_mut(&1).unwrap().job = none;
-    assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     w.us.procs.get_mut(&1).unwrap().job = JobId::ROOT;
     assert_eq!(
         (w.threads_charged(JobId::ROOT), w.pages_used(JobId::ROOT)),
@@ -366,13 +367,21 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     );
     assert_eq!(w.us.procs[&2].threads_alive, 0);
     assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
+    // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
+    let few = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.jobs.set_region_limit(few, 0).unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = few;
+    assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
+    assert_eq!((w.threads_charged(few), w.pages_used(few)), (0, 0));
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    assert!(w.us.procs[&2].stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
     w.us.procs.get_mut(&2).unwrap().threads_alive = w.us.backstops.user_threads;
     assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
 }
 
 #[test]
-fn the_priority_is_inherited_clamped_to_the_job_and_at_least_one() {
+fn the_priority_is_inherited_and_clamped_to_the_job() {
     // (moved from the retired `thread_create` tests, AB5: with priority 0 in the record the thread takes its creator's base priority)
     let mut w = world();
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -403,7 +412,7 @@ fn the_priority_is_inherited_clamped_to_the_job_and_at_least_one() {
     };
     assert_eq!(prio_of(10), 4, "clamped to the job's maximum");
     assert_eq!(prio_of(2), 2, "inherited below the maximum");
-    assert_eq!(prio_of(0), 1, "never the idle priority");
+    // (a job's maximum is at least 1, OD185, so no clamp reaches 0, the idle priority: `clamp_prio` asserts it)
     assert_eq!(
         ksys::clamp_prio(&w.jobs, JobId::ROOT, 200),
         63.min(w.jobs.sched(JobId::ROOT).unwrap().max_prio)
@@ -411,7 +420,7 @@ fn the_priority_is_inherited_clamped_to_the_job_and_at_least_one() {
 }
 
 #[test]
-fn a_full_handle_table_refuses_with_no_memory_and_charges_nothing() {
+fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     // (AB1: a process's table has no fixed size any more, so the guest cannot fill it: the host table has a limit of 64)
     let mut w = world();
     let mut held = Vec::new();
@@ -424,7 +433,7 @@ fn a_full_handle_table_refuses_with_no_memory_and_charges_nothing() {
         assert!(held.len() >= 50, "the table filled up");
     }
     let plain = w.plain();
-    assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::NoMemory));
+    assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::Quota));
     assert_eq!(w.us.procs[&2].threads_alive, 0, "nothing was started");
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
     let ksys::UserState { objs, procs, .. } = &mut w.us;
@@ -565,7 +574,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         let mut jobs = Jobs::new();
         let parent = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let j = jobs.create(parent, Limits::UNLIMITED).unwrap();
-        let (pages, threads) = (next(10_000), next(50));
+        let (pages, threads) = (8 + next(10_000), next(50)); // (kernel bytes come from pages: room for the thread's record)
         jobs.charge(j, Resource::Pages, pages).unwrap();
         jobs.charge(j, Resource::Threads, threads).unwrap();
         // (the parent holds some of its own, so its use is not the child's)
@@ -626,6 +635,44 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
             "round {round}: the credit puts it all back"
         );
     }
+}
+
+/// T294: a thread's record is charged as kernel bytes with the thread and given back with it (`THREAD_RECORD_BYTES`); a job with room for the slot and the
+/// stack but not the record refuses the thread and moves nothing.
+#[test]
+fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
+    use kcore::job::{Jobs, THREAD_RECORD_BYTES};
+    let mut jobs = Jobs::new();
+    // pages for the stack, kernel bytes (512 a page) for less than the record
+    let pages = THREAD_RECORD_BYTES / 512 - 1;
+    assert!(pages >= ksys::KSTACK_PAGES);
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert!(
+        ksys::charge_thread(&mut jobs, j).is_err(),
+        "not room for the record"
+    );
+    let u = jobs.usage(j).unwrap();
+    assert_eq!(
+        (u.threads, u.pages, u.get(Resource::KernelBytes)),
+        (0, 0, 0),
+        "nothing moved"
+    );
+    jobs.set_limits(j, Limits::UNLIMITED).unwrap();
+    ksys::charge_thread(&mut jobs, j).unwrap();
+    assert_eq!(
+        jobs.usage(j).unwrap().get(Resource::KernelBytes),
+        THREAD_RECORD_BYTES
+    );
+    ksys::credit_thread(&mut jobs, j);
+    assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);
 }
 
 /// Every live spawned stack of process 2, registered (as the kernel's spawner does in the same section), with its guard: (start, end, guard).

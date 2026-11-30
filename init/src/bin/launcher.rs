@@ -1,15 +1,18 @@
 //! The launcher service (S4b, S4-SPEC section 6): builds and starts processes for its client. It
-//! holds no filesystem authority; the caller supplies the program as a VMO extent. One client
+//! holds no filesystem authority of its own (the caller supplies the program as a VMO extent, and it only re-roots the directory
+//! connections it is forwarded, each in an account of its own on its server). One client
 //! channel (role `SERVICE_LAUNCH`); one request at a time.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use proto::file::status;
 use proto::launch::{self, LaunchError};
 use proto::startup::{Role, Startup};
 use rt::abi;
+use rt::fs::Fs;
 use rt::service::{self, Core, Service};
 use rt::spawn::{self, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -36,6 +39,33 @@ const PROGRAM_IPC_BYTES: u64 = 192 * 1024;
 const MAX_REQ_BYTES: usize = launch::HEADER + proto::startup::MAX_BYTES;
 const MAX_REQ_HANDLES: usize = launch::MAX_HANDLES;
 
+/// What each program's account on a file server may use: R-SPEC's default (16 connections, 64 KiB held, 16 requests in
+/// flight). A connection that is itself in a tighter account has this refused as "looser" (`BAD_REQUEST`), which ends the spawn (T297).
+const PROGRAM_ACCOUNT: svc::Limits = svc::DEFAULT_LIMITS;
+
+/// Replace each namespace entry's connection with the root of a new account on the same node (`Account`, op 8). A server
+/// that does not serve accounts leaves the connection as it was (today's behaviour for that server).
+/// `Err` is a status for the spawn reply: a server that did not answer in time (its late reply would be taken for the
+/// program's own), has no room for the account (`QUOTA`, no memory), or found the limits wrong (`BAD_REQUEST`: a request looser than the
+/// connection's own account, or a file-bytes limit it cannot hold), which ends the spawn as it ends the shell's start
+/// (`shell_core::mint_outcome`): the program is never run outside the account that was meant for it (a hung server makes spawns fail after its
+/// reply timeout); the caller closes every handle in `fwd`.
+fn account_namespace(startup: &Startup, fwd: &mut [u64]) -> Result<(), i32> {
+    for &(_, idx) in &startup.namespace {
+        let slot = &mut fwd[idx as usize];
+        let mut dir = Fs::new(*slot);
+        match shell_core::mint_outcome(dir.account_same_rights(&PROGRAM_ACCOUNT)) {
+            shell_core::Mint::Made(accounted) => {
+                dir.close();
+                *slot = accounted.ch;
+            }
+            shell_core::Mint::Ends(e) => return Err(e),
+            shell_core::Mint::Kept => {}
+        }
+    }
+    Ok(())
+}
+
 fn close_all(hs: &[u64]) {
     for &h in hs {
         sys::handle_close(h);
@@ -48,13 +78,15 @@ const POOL: svc::Limits = svc::Limits {
     held_bytes: 64 * 1024,
     inflight: 4,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 
 struct Launcher {
     core: Core<()>,
-    jobs: Option<u64>,
+    /// The job each program's job is made under.
+    jobs: u64,
 }
 
 impl Service for Launcher {
@@ -62,6 +94,11 @@ impl Service for Launcher {
 
     fn core(&mut self) -> &mut Core<()> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::launch::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
@@ -95,51 +132,59 @@ impl Launcher {
         };
         // Element 0 is the image VMO; the rest are forwarded and must all be named by the
         // startup message (an unnamed handle would be authority handed over by mistake).
-        if hs.is_empty() || Startup::decode(req.startup, hs.len() - 1).is_err() {
-            close_all(hs);
-            return self.reply(key, txid, status::BAD_REQUEST, None);
-        }
+        let startup = match (!hs.is_empty())
+            .then(|| Startup::decode(req.startup, hs.len() - 1))
+            .and_then(Result::ok)
+        {
+            Some(s) => s,
+            None => {
+                close_all(hs);
+                return self.reply(key, txid, status::BAD_REQUEST, None);
+            }
+        };
         let image_vmo = hs[0];
-        let forwarded = &hs[1..];
+        let mut fwd: Vec<u64> = hs[1..].to_vec();
         let Some(image) = spawn::read_image(image_vmo, req.image_offset, req.image_len) else {
             close_all(hs);
             return self.reply(key, txid, status::BAD_REQUEST, None);
         };
         sys::handle_close(image_vmo);
+        // Every directory connection the program is given becomes the root of an account of its own on its file server (OD186,
+        // R-SPEC section 3): what the program opens or clones is charged to that account and stops at its limit.
+        if let Err(st) = account_namespace(&startup, &mut fwd) {
+            close_all(&fwd);
+            drop(image);
+            return self.reply(key, txid, st, None);
+        }
+        let forwarded = &fwd[..];
         // Every program gets a job of its own under the launcher's (S4.5): it can make no other
         // process, only a few threads, and a bounded amount of memory, whatever it does.
-        let result = match self.jobs {
-            None => spawn::spawn_exact(&image, req.startup, forwarded),
-            Some(parent) => {
-                let j = sys::job_create(
-                    parent,
-                    &[
-                        PROGRAM_PROCESSES,
-                        PROGRAM_THREADS,
-                        PROGRAM_PAGES,
-                        0,
-                        PROGRAM_OBJECTS,
-                        PROGRAM_IPC_BYTES,
-                    ],
-                );
-                if j.status != 0 {
-                    close_all(forwarded);
-                    drop(image);
-                    return self.reply(key, txid, j.status, None);
-                }
-                let job = j.a1 as u64;
-                // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
-                // real-time budget. (Without this every job inherits the root's 63.)
-                let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-                // (PL8: the regions of its address space are a quota too, no constant)
-                let _ = sys::job_set_region_limit(job, PROGRAM_REGIONS);
-                let r = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
-                // (the process holds the job now; ours is not needed, and must not be kept: a
-                // handle to its own job's MANAGE would let the launcher outlive nothing useful)
-                sys::handle_close(job);
-                r
-            }
-        };
+        let j = sys::job_create(
+            self.jobs,
+            &[
+                PROGRAM_PROCESSES,
+                PROGRAM_THREADS,
+                PROGRAM_PAGES,
+                0,
+                PROGRAM_OBJECTS,
+                PROGRAM_IPC_BYTES,
+            ],
+        );
+        if j.status != 0 {
+            close_all(forwarded);
+            drop(image);
+            return self.reply(key, txid, j.status, None);
+        }
+        let job = j.a1 as u64;
+        // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
+        // real-time budget. (Without this every job inherits the root's 63.)
+        let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
+        // (PL8: the regions of its address space are a quota too, no constant)
+        let _ = sys::job_set_region_limit(job, PROGRAM_REGIONS);
+        let result = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
+        // (the process holds the job now; ours is not needed, and must not be kept: a
+        // handle to its own job's MANAGE would let the launcher outlive nothing useful)
+        sys::handle_close(job);
         drop(image);
         match result {
             // (the runtime owns the process handle from here: it closes it if the reply cannot go)
@@ -167,7 +212,11 @@ pub fn app_main() -> i32 {
     let Some(ch) = env.handle(Role::ServiceLaunch) else {
         return 3;
     };
-    let jobs = env.handle(Role::Job);
+    // (T294: every program runs in a job of its own, made under this one; a launcher without it would run programs in its own job, charged to
+    // whatever the launcher is charged to and bounded by nothing of theirs)
+    let Some(jobs) = env.handle(Role::Job) else {
+        return 4;
+    };
     let p = sys::port_create();
     if p.status != 0 {
         return 7;

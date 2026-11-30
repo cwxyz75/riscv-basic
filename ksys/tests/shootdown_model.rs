@@ -106,8 +106,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         stopped: false,
         threads_alive: 0,
         job: JobId::ROOT,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -150,7 +148,10 @@ fn world(skip_remote: bool) -> (World, u64) {
 
 impl World {
     fn vmo(&mut self, pages: u64) -> u64 {
-        let id = self.vmos.create_in(&mut self.jobs, pages, JobId::ROOT);
+        let id = self
+            .vmos
+            .create_in(&mut self.jobs, pages, JobId::ROOT)
+            .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs,

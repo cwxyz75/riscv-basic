@@ -46,7 +46,10 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights) -> Reply
 /// MANAGE), or 0 for the caller's own.
 #[inline(never)]
 fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if a[0] == 0 || a[0] > abi::user::TOP || a[2] & !abi::vmo_flags::RESIZABLE != 0 {
+    if a[0] == 0
+        || a[0] > abi::user::TOP
+        || a[2] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::RESERVE) != 0
+    {
         return fail(Status::InvalidArgs);
     }
     let pages = a[0].div_ceil(4096);
@@ -61,7 +64,14 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if let Err(e) = c.vmos.reserve_one() {
         return fail(e);
     }
-    let id = c.vmos.create_in(c.jobs, pages, job);
+    // (OD192) an ordinary VMO is charged its whole size now, and fails with QUOTA (a job's limit) or NO_MEMORY (the machine's commit limit),
+    // changing nothing; a RESERVE one is charged nothing until `vmo_commit`
+    let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
+    let id = match c.vmos.create_with(c.jobs, pages, job, reserve) {
+        Ok(id) => id,
+        Err(kcore::aspace::VmoError::Quota) => return fail(Status::Quota),
+        Err(_) => return fail(Status::NoMemory),
+    };
     if a[2] & abi::vmo_flags::RESIZABLE != 0 {
         c.vmos.set_resizable(id);
     }
@@ -174,6 +184,9 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Ok(()) => Ok((None, None)),
         Err(kcore::aspace::VmoError::Gone) => fail(Status::BadHandle),
         Err(kcore::aspace::VmoError::NoMemory) => fail(Status::NoMemory),
+        Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
+        // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
+        Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
         // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
         Err(_) => fail(Status::InvalidArgs),
@@ -232,6 +245,8 @@ fn vmo_rw_in<M: PhysMem>(
         vmos.write(mm, jobs, id, offset, &data)
             .map_err(|e| match e {
                 kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+                kcore::aspace::VmoError::Quota => Status::Quota,
+                kcore::aspace::VmoError::NotCommitted => Status::BadState,
                 _ => Status::NoMemory,
             })
     } else {

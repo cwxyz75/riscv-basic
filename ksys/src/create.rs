@@ -11,7 +11,7 @@ use kcore::fbox::FBox;
 use kcore::handle::HandleTable;
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, Quota};
-use kcore::job::{Jobs, Resource};
+use kcore::job::{Jobs, Resource, PROCESS_RECORD_BYTES};
 use kcore::pagetable::{PageTable, PhysMem};
 use kcore::Mm;
 use klock::aslock::AsCell;
@@ -80,6 +80,12 @@ fn charge_create(
         jobs.credit(job, Resource::Processes, 1);
         return Err(crate::job_status(e));
     }
+    // and the kernel's record of the process (T294)
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
+        jobs.credit(job, Resource::Pages, 1);
+        jobs.credit(job, Resource::Processes, 1);
+        return Err(crate::job_status(e));
+    }
     jobs.retain(job);
     Ok(job)
 }
@@ -87,6 +93,7 @@ fn charge_create(
 /// What `charge_create` charged, given back.
 fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
     jobs.credit(job, Resource::Pages, 1);
+    jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
     jobs.credit(job, Resource::Processes, 1);
     jobs.release(job);
 }
@@ -136,12 +143,20 @@ fn publish<M: PhysMem>(
             return Err(e);
         }
     };
-    // (a pooled cell is held by the pool alone, so arming cannot fail)
-    let armed = AsCell::arm(&mut record.aspace, pid, AddressSpace::new_owned(table, pid));
-    debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
+    arm_space(&mut record, table, (pid, job));
     record.obj = Some(obj);
     procs.insert_reserved(pid, record);
     Ok(handle.0)
+}
+
+/// The record's pooled cell armed with the process's address space, metered to its job (its regions' records and tables are charged to it: T297). A pooled
+/// cell is held by the pool alone, so arming cannot fail. A frame of its own (KT13).
+#[inline(never)]
+fn arm_space(record: &mut FBox<Process>, table: PageTable, (pid, job): (u64, kcore::job::JobId)) {
+    let mut aspace = AddressSpace::new_owned_in(table, pid, record.aspace.counter());
+    aspace.set_meter(job);
+    let armed = AsCell::arm(&mut record.aspace, pid, aspace);
+    debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
 }
 
 /// `process_create`'s allocations, before the object exists (KT9, T177): room in the table, a pooled address-space cell, the root table's charge
@@ -155,11 +170,6 @@ fn make_record(
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    let mut table_charge = kcore::fmap::FMap::new();
-    if table_charge.try_insert(u64::MAX, 1).is_err() {
-        us.as_pool.push(cell);
-        return Err(Status::NoMemory);
-    }
     let Ok(handles) = FBox::try_new(HandleTable::new(MAX_HANDLES)) else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
@@ -188,8 +198,6 @@ fn make_record(
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge,
-        charge_end: kcore::fmap::FMap::new(),
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
         privileged: false,

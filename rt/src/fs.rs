@@ -128,14 +128,37 @@ impl Fs {
             }
             return Err(w.status);
         }
-        self.read_reply()
+        // A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no reply in
+        // half the time is sent again, once, with the same id and the retry mark and without its
+        // handle (which went with the first and cannot go twice): the server answers a request it already did with the first
+        // outcome and does nothing twice (OD189). A reply to the first that was only late is read as the answer; the second one,
+        // if the server sends it, is discarded as stale by the next call.
+        match self.read_reply_within(REPLY_TIMEOUT / 2) {
+            Err(e)
+                if e == abi::status::Status::TimedOut.code()
+                    && proto::file::request_key(&req).is_some_and(|k| k.track) =>
+            {
+                let again = proto::retry::marked(&req);
+                let w =
+                    sys::channel_write(self.ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                if w.status != 0 {
+                    return Err(w.status);
+                }
+                self.read_reply_within(REPLY_TIMEOUT / 2)
+            }
+            r => r,
+        }
     }
 
     /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after
     /// its call had given up) is discarded, with any handle it carried, instead of being taken for
     /// this one's answer.
     pub fn read_reply(&mut self) -> Result<Answer, i32> {
-        let deadline = sys::clock_get() + REPLY_TIMEOUT;
+        self.read_reply_within(REPLY_TIMEOUT)
+    }
+
+    fn read_reply_within(&mut self, ticks: u64) -> Result<Answer, i32> {
+        let deadline = sys::clock_get() + ticks;
         loop {
             let a = self.read_reply_any(deadline)?;
             if a.txid == self.txid {
@@ -272,12 +295,15 @@ impl Fs {
 
     /// A new connection to the same node that is the root of a **new account** with these limits (slice R):
     /// everything opened or cloned from it is charged to it, and to this connection's own account above it.
-    /// The limits may not exceed this connection's account's (BAD_REQUEST).
+    /// The limits may not exceed this connection's account's (BAD_REQUEST), and the rights may not exceed this connection's
+    /// (refused as `clone_conn` is). `file_bytes` is the most file data it and everything below it may hold at a server that keeps
+    /// files (OD197): 0 for no limit of its own, more than the connection's account's is BAD_REQUEST, and a write past it is QUOTA.
     pub fn account(
         &mut self,
         conns: u32,
         inflight: u32,
         held_bytes: u32,
+        file_bytes: u64,
         rights: u32,
     ) -> Result<Fs, i32> {
         let c = sys::channel_create();
@@ -286,25 +312,69 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         let a = u64::from(conns) | (u64::from(inflight) << 32);
+        let c = file_bytes.to_le_bytes();
         match self.call(
             file::op::ACCOUNT,
             0,
             rights,
             a,
             u64::from(held_bytes),
-            &[],
+            if file_bytes == 0 { &[] } else { &c },
             Some(theirs),
         ) {
-            Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
-                sys::handle_close(mine);
-                Err(r.status)
+                // (a reply carries no handle; one that does is a misbehaving server's, and ours to close)
+                if let Some(h) = r.handle {
+                    sys::handle_close(h);
+                }
+                if r.status == 0 {
+                    Ok(Fs::new(mine))
+                } else {
+                    sys::handle_close(mine);
+                    Err(r.status)
+                }
             }
             Err(e) => {
                 sys::handle_close(mine);
                 Err(e)
             }
         }
+    }
+
+    /// Like [`Fs::account`], with this connection's own rights, which the caller does not know (the launcher gets directory
+    /// connections it did not make): everything first, and if that is denied, each right alone (refused with `AccessDenied` before
+    /// anything changes; a probe that succeeds is closed again and the server gives its account back), then all that were allowed.
+    /// A server that does not serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
+    /// rights: both are `Err` and the caller keeps what it has (the shell, which knows its servers serve accounts, takes a `BAD_REQUEST` as a refusal of the limits instead).
+    pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
+        let denied = abi::status::Status::AccessDenied.code();
+        let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
+        let file = limits.file_bytes_wire();
+        match self.account(conns, inflight, held, file, file::rights::ALL) {
+            Err(e) if e == denied => {}
+            other => return other,
+        }
+        let mut mask = 0;
+        for bit in [
+            file::rights::READ,
+            file::rights::WRITE,
+            file::rights::ENUMERATE,
+            file::rights::CREATE,
+            file::rights::PUBLISH,
+        ] {
+            match self.account(conns, inflight, held, file, bit) {
+                Ok(probe) => {
+                    probe.close();
+                    mask |= bit;
+                }
+                Err(e) if e == denied => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if mask == 0 {
+            return Err(denied);
+        }
+        self.account(conns, inflight, held, file, mask)
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens

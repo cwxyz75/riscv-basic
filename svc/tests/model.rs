@@ -64,6 +64,7 @@ fn random_walk_against_the_reference() {
             held_bytes: 4096,
             inflight: 8,
             stream_bytes: 0,
+            file_bytes: u32::MAX,
         };
         let mut acc = Accounts::new(pool);
         let mut table: ConnTable<u32> = ConnTable::new();
@@ -84,6 +85,7 @@ fn random_walk_against_the_reference() {
                         held_bytes: rng.below(u64::from(pl.held_bytes) + 1) as u32,
                         inflight: rng.below(u64::from(pl.inflight) + 1) as u32,
                         stream_bytes: 0,
+                        file_bytes: u32::MAX,
                     };
                     let r = acc.open(AccountId(parent), lim);
                     if lim.conns > pl.conns {
@@ -221,6 +223,7 @@ fn inflight_and_violations_and_keys() {
         held_bytes: 100,
         inflight: 2,
         stream_bytes: 0,
+        file_bytes: u32::MAX,
     });
     let child = acc
         .open(
@@ -230,6 +233,7 @@ fn inflight_and_violations_and_keys() {
                 held_bytes: 50,
                 inflight: 1,
                 stream_bytes: 0,
+                file_bytes: u32::MAX,
             },
         )
         .unwrap();
@@ -271,6 +275,7 @@ fn inflight_and_violations_and_keys() {
                 held_bytes: 1,
                 inflight: 1,
                 stream_bytes: 0,
+                file_bytes: u32::MAX,
             }
         ),
         Err(Refuse::Invalid)
@@ -283,6 +288,7 @@ fn inflight_and_violations_and_keys() {
                 held_bytes: 1,
                 inflight: 1,
                 stream_bytes: 0,
+                file_bytes: u32::MAX,
             }
         ),
         Err(Refuse::NoSuchAccount)

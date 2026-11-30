@@ -479,7 +479,7 @@ ATOMICS = {
     "kcore/src/sync.rs": (15, "the re-export of the atomics (core's, loom's or shuttle's): the layer itself"),
     "kcore/src/ticket.rs": (13, "the ticket lock protocol, modelled under loom and shuttle"),
     "kcore/src/handle.rs": (6, "two process-wide counters of the handle tables: slot growth events and clamped tables (MM5), read by the kernel so a syscall that grew nothing skips the charging pass; and the next table identity, the counter a port binding names the table it was made through by (L21c)"),
-    "kcore/src/aspace.rs": (8, "`DRAIN_PENDING` (T207 PR 3c: set when a VMO is dying, read after every call and fault so the common case costs one load; the list itself is under the VMO lock), `NEXT_OWNER` (T207: the counter of address-space owner ids, one fetch_add per space made, never reused), `PAGER_NEED_PENDING` (MM9: set when a pager page was missing, read after every call so the common case takes no lock), `COPY_PENDING`: set when the VMO store logged a page that makes translations stale (MM8), read by the kernel after every call and fault so the common case costs one load; the log itself is under the VMO lock"),
+    "kcore/src/aspace.rs": (11, "`DRAIN_PENDING` (T207 PR 3c: set when a VMO is dying, read after every call and fault so the common case costs one load; the list itself is under the VMO lock), `NEXT_OWNER` (T207: the counter of address-space owner ids, one fetch_add per space made, never reused), `PAGER_NEED_PENDING` (MM9: set when a pager page was missing, read after every call so the common case takes no lock), `COPY_PENDING`: set when the VMO store logged a page that makes translations stale (MM8), read by the kernel after every call and fault so the common case costs one load; the log itself is under the VMO lock), the shared table counter `TableCount` (T297: the tables built for a space's regions, read by the frame audit through the AsCell with no AS lock while it holds the memory locks)"),
     "kcore/src/jobsched.rs": (9, "per-job CPU and real-time accounting (SCHED-SMP-SPEC 4.10, L8): each hart charges the running thread's job with no lock, one atomic for the CPU total and one that packs the real-time window with its used time so a boundary is one compare-and-swap; tested under real threads in `kcore/tests/jobsched.rs`"),
     "kcore/src/asid.rs": (3, "the allocator's current generation, published for a return to user mode that holds no big lock (L19): written under the big lock when the generation turns, read with acquire"),
     "kcore/src/park.rs": (4, "the park word of the block/wake protocol (PK1), modelled under loom and shuttle"),
@@ -491,6 +491,7 @@ ATOMICS = {
     "kcore/src/sched_smp.rs": (40, "the scheduler's shared state: marks, pokes, hints, transit slots, counters (L11b, shuttle model `rq_concurrency`; the hint's `key` is read and written only under the hart's run-queue lock), and the three global masks, hints published at the release of a run-queue lock (SC2), and the placement policy, one byte read at each wake (PM4)"),
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
+    "kernel/src/ledger.rs": (18, "the frame ledger audit (T294): the baseline of frames boot left that no term counts and the flag that it is taken, the debug check's teardown count, and the table of processes on their way out (a pid, a table root, a charge, the region records it paid and whether its tables are being freed in slices for each, T297, written under the object lock or the memory locks and read by the audit under both)"),
     "kernel/src/percpu.rs": (105, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
@@ -508,9 +509,9 @@ ATOMICS = {
     "kernel/src/user/mod.rs": (7, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the user-state slot); `STATE_OPEN` (debug builds: the open-closure flag of T239); `USER_READY`: the user state exists, read by the commit-on-drop of `irq::without` before it touches the state (L20)"),
     "kernel/src/user/trap.rs": (8, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the attention epoch); the pointer to the allocator's published generation (L19), set once at boot; the count of `clock_get` calls the kernel answers (AB7: a test reads it to see that the library's clock does not enter the kernel)"),
     "kernel/src/arch/riscv64/trap.rs": (14, "the expected-fault test hook and its log words, and the per-hart stale-page retry word (T241), and the count of interrupts taken inside a syscall window (T206, a statistic)"),
-    "kernel/src/kstack.rs": (4, "the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9); the poison self-test's catch (T164: test kernels only, armed by that one test)"),
+    "kernel/src/kstack.rs": (6, "the slot count's mirror for the frame ledger's audit (T294: set under the kernel table lock, read by the audit under the same lock) and the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9); the poison self-test's catch (T164: test kernels only, armed by that one test)"),
     "kernel/src/heap.rs": (34, "heap statistics, the growth guard, the frame pool's readiness, size mirror, starvation flag and refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only), and the reserve's switch (RESERVE_ON, KT9), and the pool's frame in hand and its finished moves (IN_TRANSIT, POOL_MOVES: the leak oracle's quiet reading, T227)"),
-    "kernel/src/kmem.rs": (6, "the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224)"),
+    "kernel/src/kmem.rs": (8, "the count of hart frame-cache flushes, odd while one is under way, which the frame ledger's audit waits out (T294), and the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224)"),
     "kernel/src/user/waits.rs": (2, "the flag that says a PI futex has had a waiter, so a thread's exit looks for owned PI futexes only then (L23)"),
     "kernel/src/dtb.rs": (17, "the device tree's address and length, set once at boot (PL4a), the boot-argument and device-tree flags, and where the /chosen properties the kernel reads after boot lie in the blob, found once at boot (T289)"),
     "kernel/src/arch/riscv64/fp.rs": (2, "the vector register length, read once on the boot hart (PL2)"),
@@ -690,6 +691,14 @@ def check_syscall_tests():
     return [l for l in buf.getvalue().splitlines() if l.strip()]
 
 
+def check_request_ids():
+    """T296 (OD189, OD193): every request of every protocol of `proto` is in docs/reference/REQUEST-IDS.md with how it is made safe to repeat
+    after a timeout, and the document says what the protocol modules' `REQUESTS` tables say."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import request_ids
+    return request_ids.problems()
+
+
 def md_files(paths):
     for p in paths:
         full = os.path.join(ROOT, p)
@@ -802,7 +811,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_request_ids() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:

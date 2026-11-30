@@ -22,6 +22,7 @@ const POOL: Limits = Limits {
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,11 @@ impl Service for Devd {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {

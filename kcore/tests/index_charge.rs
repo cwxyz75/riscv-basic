@@ -27,18 +27,55 @@ fn kb(jobs: &Jobs, job: JobId) -> u64 {
 }
 
 #[test]
-fn a_sparse_write_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_nothing() {
+fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_nothing_more() {
+    let (mut mm, mut vmos, mut jobs) = world();
+    let mut lim = Limits::UNLIMITED;
+    lim.pages = 1400;
+    let job = jobs.create(JobId::ROOT, lim).unwrap();
+    // the whole index the VMO can need (one leaf for every 64 pages) is charged by the call that makes it (OD192): a touch never meets a refusal
+    let id = vmos.create_in(&mut jobs, 64 * 20, job).unwrap();
+    assert_eq!(kb(&jobs, job), 20 * LEAF_BYTES);
+    for k in 0..20u64 {
+        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+            .unwrap();
+        assert_eq!(
+            kb(&jobs, job),
+            20 * LEAF_BYTES,
+            "leaf {k}: already paid for"
+        );
+    }
+    assert_eq!(vmos.committed_pages(id), Some(20));
+    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    assert_eq!(kb(&jobs, job), 0, "release credits every leaf");
+    // a job whose kernel-byte allowance cannot pay the leaves refuses the VMO, and keeps nothing
+    let one = Limits {
+        pages: 1,
+        ..Limits::UNLIMITED
+    };
+    let one = jobs.create(JobId::ROOT, one).unwrap();
+    // (a leaf costs 528 bytes and a one-page job has 512)
+    let free = mm.db.free_count();
+    assert_eq!(vmos.create_in(&mut jobs, 1, one), Err(VmoError::Quota));
+    assert_eq!(jobs.usage(one).unwrap().get(Resource::Pages), 0);
+    assert_eq!((kb(&jobs, one), mm.db.free_count()), (0, free));
+}
+
+#[test]
+fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_nothing() {
     let (mut mm, mut vmos, mut jobs) = world();
     let mut lim = Limits::UNLIMITED;
     lim.pages = 16; // 16 x 512 kernel bytes: fifteen leaves of 528 fit, the sixteenth does not
     let job = jobs.create(JobId::ROOT, lim).unwrap();
-    let id = vmos.create_in(&mut jobs, 64 * 20, job);
+    // a RESERVE VMO charges nothing when it is made: its leaves are paid for as `vmo_commit` makes them
+    let id = vmos.create_with(&mut jobs, 64 * 20, job, true).unwrap();
+    assert_eq!(kb(&jobs, job), 0);
+    assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
     let mut done = 0;
     for k in 0..16u64 {
-        match vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1]) {
+        match vmos.commit(&mut mm, &mut jobs, id, k * 64, 1) {
             Ok(()) => done += 1,
             Err(e) => {
-                assert_eq!(e, VmoError::NoMemory);
+                assert_eq!(e, VmoError::Quota);
                 break;
             }
         }
@@ -49,9 +86,10 @@ fn a_sparse_write_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_no
         jobs.usage(job).unwrap().get(Resource::Pages),
         mm.db.free_count(),
     );
+    assert_eq!(pages, 15, "the commit is charged page by page");
     assert_eq!(
-        vmos.write(&mut mm, &mut jobs, id, 15 * 64 * PAGE, &[1]),
-        Err(VmoError::NoMemory)
+        vmos.commit(&mut mm, &mut jobs, id, 15 * 64, 1),
+        Err(VmoError::Quota)
     );
     assert_eq!(
         (
@@ -61,36 +99,14 @@ fn a_sparse_write_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_no
             vmos.committed_pages(id)
         ),
         (pages, 15 * LEAF_BYTES, free, Some(15)),
-        "a refused write changed nothing"
+        "a refused commit changed nothing"
     );
-    // a page in a leaf that exists needs no new one
-    vmos.write(&mut mm, &mut jobs, id, PAGE, &[2]).unwrap();
+    // a page in a leaf that exists needs no new leaf
+    vmos.commit(&mut mm, &mut jobs, id, 1, 1).unwrap();
     assert_eq!(kb(&jobs, job), 15 * LEAF_BYTES);
     vmos.release(&mut mm, &mut jobs, id).unwrap();
     assert_eq!(kb(&jobs, job), 0, "release credits every leaf");
-}
-
-#[test]
-fn a_commit_refused_on_a_leaf_leaves_the_ledger_equal_to_the_leaves_held() {
-    let (mut mm, mut vmos, mut jobs) = world();
-    let mut lim = Limits::UNLIMITED;
-    lim.pages = 40; // 20480 kernel bytes: 38 leaves
-    let job = jobs.create(JobId::ROOT, lim).unwrap();
-    let id = vmos.create_in(&mut jobs, 64 * 50, job);
-    // commit one page in each of 45 leaves: the job pays 38 of them
-    let mut failed = false;
-    for k in 0..45u64 {
-        if vmos.commit(&mut mm, &mut jobs, id, k * 64, 1).is_err() {
-            failed = true;
-            break;
-        }
-    }
-    assert!(failed);
-    // the failing call left its own page and leaf out
-    let committed = vmos.committed_pages(id).unwrap();
-    assert_eq!(kb(&jobs, job), committed * LEAF_BYTES);
-    vmos.release(&mut mm, &mut jobs, id).unwrap();
-    assert_eq!(kb(&jobs, job), 0);
+    assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
 
 #[test]
@@ -100,40 +116,45 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     let mut lim = Limits::UNLIMITED;
     lim.pages = 1; // 512 kernel bytes: not even one leaf
     let poor = jobs.create(JobId::ROOT, lim).unwrap();
-    let src = vmos.create_in(&mut jobs, 4, rich);
+    let src = vmos.create_with(&mut jobs, 4, rich, true).unwrap();
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
     assert_eq!(kb(&jobs, rich), LEAF_BYTES);
+    assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 2);
     let pv = vmos.create_pager_in(&mut jobs, 4, poor, 7, 1);
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv, 0, 1, src, 0),
-        Err((0, VmoError::NoMemory))
+        Err((0, VmoError::Quota))
     );
     assert_eq!(vmos.committed_pages(src), Some(2), "the source is whole");
+    assert_eq!((kb(&jobs, rich), kb(&jobs, poor)), (LEAF_BYTES, 0));
     assert_eq!(
-        (kb(&jobs, rich), kb(&jobs, poor)),
-        (LEAF_BYTES, 0),
-        "no charge moved"
+        (
+            jobs.usage(rich).unwrap().get(Resource::Pages),
+            jobs.usage(poor).unwrap().get(Resource::Pages)
+        ),
+        (2, 0),
+        "no page was charged for the supply that failed"
     );
-    // a pager of the rich job: the destination's job pays its leaf, the source's job is credited for its own
     let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, 8, 2);
     assert_eq!(vmos.supply(&mut mm, &mut jobs, pv2, 0, 2, src, 0), Ok(2));
     assert_eq!(vmos.committed_pages(src), Some(0));
     assert_eq!(
-        kb(&jobs, rich),
-        LEAF_BYTES,
-        "one leaf moved from the source to the pager VMO"
+        jobs.usage(rich).unwrap().get(Resource::Pages),
+        2,
+        "the pages are the pager VMO's now (OD192 point 5)"
     );
     vmos.release(&mut mm, &mut jobs, pv2).unwrap();
     vmos.release(&mut mm, &mut jobs, pv).unwrap();
     vmos.release(&mut mm, &mut jobs, src).unwrap();
     assert_eq!((kb(&jobs, rich), kb(&jobs, poor)), (0, 0));
+    assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 0);
 }
 
 #[test]
 fn a_family_with_holes_gives_every_leaf_back() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 200, job);
+    let src = vmos.create_in(&mut jobs, 200, job).unwrap();
     for p in [0u64, 70, 130, 199] {
         vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[p as u8 + 1])
             .unwrap();
@@ -159,7 +180,7 @@ fn a_family_with_holes_gives_every_leaf_back() {
 fn a_shrink_drops_the_holes_past_the_end_with_their_leaves() {
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 200, job);
+    let src = vmos.create_in(&mut jobs, 200, job).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 0, &[1]).unwrap();
     let c = vmos
         .child_prepare(&mut jobs, src, 0, 200, job, ChildMode::Private)
@@ -194,7 +215,7 @@ fn a_dma_run_pays_for_its_leaves_with_its_pages() {
     let free = mm.db.free_count();
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 1, poor),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(
         (

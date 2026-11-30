@@ -4,6 +4,7 @@
 //! drains (the runtime polls on a timer, not by WRITABLE, T28); the held bytes are charged to the
 //! connection's account; and a hold older than the timeout ends the connection.
 
+use crate::ids::{Begin, IdTable};
 use crate::{AccountId, Accounts, Refuse};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -22,6 +23,8 @@ struct Conn<C> {
     state: C,
     account: AccountId,
     held: Option<Held>,
+    /// The recent outcomes of the connection's requests that need an id (OD189).
+    ids: IdTable,
 }
 
 /// The connections of one server, keyed by the number the port binding reports.
@@ -69,6 +72,7 @@ impl<C> ConnTable<C> {
                 state,
                 account,
                 held: None,
+                ids: IdTable::new(),
             },
         );
         Ok(key)
@@ -76,12 +80,43 @@ impl<C> ConnTable<C> {
 
     /// Remove a connection, releasing its connection charge and anything it was holding.
     pub fn remove(&mut self, accounts: &mut Accounts, key: u64) -> Option<C> {
-        let c = self.map.remove(&key)?;
+        let mut c = self.map.remove(&key)?;
+        c.ids.release_all(accounts, c.account);
         if let Some(h) = &c.held {
             accounts.release_held(c.account, h.bytes.len() as u32);
         }
         accounts.release_conn(c.account);
         Some(c.state)
+    }
+
+    /// A request that needs an id has arrived on the connection (see [`IdTable::begin`]). `None`: no such connection.
+    pub fn begin_request(
+        &mut self,
+        accounts: &mut Accounts,
+        key: u64,
+        id: u32,
+        fp: u64,
+        retry: bool,
+    ) -> Option<Begin> {
+        let c = self.map.get_mut(&key)?;
+        Some(c.ids.begin(accounts, c.account, id, fp, retry))
+    }
+
+    /// The reply to request `id` is about to be sent: remember it (see [`IdTable::record`]).
+    pub fn record_outcome(
+        &mut self,
+        accounts: &mut Accounts,
+        key: u64,
+        id: u32,
+        reply: &[u8],
+    ) -> Result<(), Refuse> {
+        let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
+        c.ids.record(accounts, c.account, id, reply)
+    }
+
+    /// How many request outcomes the connection remembers, and what they are charged.
+    pub fn ids_held(&self, key: u64) -> Option<(usize, u32)> {
+        self.map.get(&key).map(|c| (c.ids.len(), c.ids.charged()))
     }
 
     pub fn get(&self, key: u64) -> Option<&C> {

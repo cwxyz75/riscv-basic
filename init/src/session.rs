@@ -80,6 +80,40 @@ pub struct Stack {
     pub term: Option<u64>,
 }
 
+/// What the shell's own account on memfsd may use (OD191): see where it is made. The shell holds a handful of connections and
+/// transiently a few more (the image it reads to start a program, a directory it makes). No file-bytes limit of its own (OD197): its
+/// sibling, the programs' account, is limited to 6 MiB so the shell always has the rest of the pool.
+const SHELL_ACCOUNT: svc::Limits = svc::Limits {
+    conns: 40,
+    held_bytes: 256 * 1024,
+    inflight: 16,
+    stream_bytes: 0,
+    file_bytes: u32::MAX,
+};
+
+/// The account all the programs' accounts are made under: 150 of the server's 200 connections, so that the two accounts together
+/// fit its pool, 16 requests in flight, 1 MiB of held replies (of 2 MiB), and 6 MiB of file bytes (of the server's 8 MiB pool, OD197): all
+/// the programs together can never take the room the shell needs for its own files.
+const PROGRAMS_ACCOUNT: svc::Limits = svc::Limits {
+    conns: 150,
+    held_bytes: 1024 * 1024,
+    inflight: 16,
+    stream_bytes: 0,
+    file_bytes: 6 * 1024 * 1024,
+};
+
+/// The handles the session holds for its shell until the shell is started: an error that ends the start closes what is left in
+/// it (a connection to memfsd or a channel left open would keep the server and the account behind it alive).
+struct Pending(Vec<u64>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        for &h in &self.0 {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
 pub fn kill_close(h: u64) {
     rt::sys::process_kill(h, -1);
     rt::sys::handle_close(h);
@@ -139,6 +173,15 @@ pub fn start_stack(
         return Err(38);
     }
     let apps = apps.a1 as u64;
+    // The file server's own job under the session's, with limits (T294): the file data it keeps for the session's clients (8 MiB at most, with its
+    // names and its own heap), is charged to it and bounded, not to the session job at large.
+    let memfsd_job = sys::job_create(session, &[1, 8, 8192, 0, u64::MAX, u64::MAX]);
+    if memfsd_job.status != 0 {
+        sys::handle_close(apps);
+        sys::handle_close(session);
+        return Err(38);
+    }
+    let memfsd_job = memfsd_job.a1 as u64;
     let start_env = |name: &[u8],
                      roles: Vec<(Role, u32)>,
                      handles: &[u64],
@@ -162,7 +205,12 @@ pub fn start_stack(
             return Err(32);
         };
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
-        rt::spawn::spawn_in_exact(image, &bytes, handles, session).map_err(|e| {
+        let job = if name == b"memfsd" {
+            memfsd_job
+        } else {
+            session
+        };
+        rt::spawn::spawn_in_exact(image, &bytes, handles, job).map_err(|e| {
             sys::debug_write(
                 alloc::format!(
                     "sessiond: could not start {}: {e:?}\n",
@@ -178,6 +226,7 @@ pub fn start_stack(
     };
     // the launcher: its only client is the shell
     let (launch_sh, launch_theirs) = chan()?;
+    let mut pending = Pending(alloc::vec![launch_sh]);
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
     let apps_for_launcher = sys::handle_duplicate(apps, Rights::MANAGE.0 | Rights::TRANSFER.0);
     sys::handle_close(apps);
@@ -201,17 +250,62 @@ pub fn start_stack(
         &[fs_theirs, image_dup.a1 as u64],
         // the profile's home is `/home` in this session
         alloc::vec![[&b"HOME_SRC="[..], who.profile.home.as_bytes()].concat()],
-    )?;
-    let mut root = rt::fs::Fs::new(fs_mine);
+    );
+    // (the process holds its job now; ours is not needed)
+    sys::handle_close(memfsd_job);
+    let memfsd = memfsd?;
+    // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool of 200 connections: one for what the shell holds
+    // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
+    // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs
+    // together stay. Only the connection used to make them is in the root account, and it is closed here.
+    let mut boot_root = rt::fs::Fs::new(fs_mine);
+    let mut root = match boot_root.account(
+        SHELL_ACCOUNT.conns,
+        SHELL_ACCOUNT.inflight,
+        SHELL_ACCOUNT.held_bytes,
+        SHELL_ACCOUNT.file_bytes_wire(),
+        proto::file::rights::ALL,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            sys::debug_write(
+                alloc::format!("sessiond: the shell's account on memfsd failed: {e}\n").as_bytes(),
+            );
+            boot_root.close();
+            return Err(35);
+        }
+    };
+    let programs_root = match boot_root.account(
+        PROGRAMS_ACCOUNT.conns,
+        PROGRAMS_ACCOUNT.inflight,
+        PROGRAMS_ACCOUNT.held_bytes,
+        PROGRAMS_ACCOUNT.file_bytes_wire(),
+        proto::file::rights::ALL & !proto::file::rights::PUBLISH,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            sys::debug_write(
+                alloc::format!("sessiond: the programs' account on memfsd failed: {e}\n")
+                    .as_bytes(),
+            );
+            root.close();
+            boot_root.close();
+            return Err(35);
+        }
+    };
+    boot_root.close();
+    pending.0.push(programs_root.ch);
     let sh_fs = match root.clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE) {
         Ok(f) => f,
         Err(e) => {
             sys::debug_write(
                 alloc::format!("sessiond: clone of the root failed: {e}\n").as_bytes(),
             );
-            return Err(35);
+            root.close();
+            return Err(35); // (`pending` closes `programs_root`)
         }
     };
+    pending.0.push(sh_fs.ch);
     // `/tmp`: a writable connection for the shell, which makes each program a private directory in it (UV2)
     let tmp_conn = root.open(
         b"tmp",
@@ -222,6 +316,9 @@ pub fn start_stack(
             | proto::file::rights::ENUMERATE,
     );
     root.close();
+    if let Ok(t) = &tmp_conn {
+        pending.0.push(t.ch);
+    }
     // `/dev`: the device directory server, one connection for the shell (best effort)
     let dev_conn = (|| -> Option<rt::fs::Fs> {
         let (dev_mine, dev_theirs) = chan().ok()?;
@@ -237,6 +334,9 @@ pub fn start_stack(
         d.close();
         c
     })();
+    if let Some(d) = &dev_conn {
+        pending.0.push(d.ch);
+    }
     // `/proc`: the process directory server (UV6). It gets the session job (to inspect, nothing else) and a control channel on
     // which the shell tells it about the programs it starts; the shell gets one connection to its root.
     let proc_conn = (|| -> Option<(rt::fs::Fs, u64)> {
@@ -259,6 +359,10 @@ pub fn start_stack(
         d.close();
         Some((c?, ctl_mine))
     })();
+    if let Some((c, ctl)) = &proc_conn {
+        pending.0.push(c.ch);
+        pending.0.push(*ctl);
+    }
     // the console server: the serial line, the terminal socket, the control channel (a session with a terminal socket of its
     // own has none: its shell reads a script from the socket)
     let mut term_init: Option<u64> = None;
@@ -269,7 +373,9 @@ pub fn start_stack(
                 return Err(36);
             }
             let (tty_console, tty_sh) = (tty.a1 as u64, tty.a2 as u64);
+            pending.0.push(tty_sh);
             let (ctl_console, ctl_sh) = chan()?;
+            pending.0.push(ctl_sh);
             let serial_dup = sys::handle_duplicate(serial, Rights::SAME.0);
             if serial_dup.status != 0 {
                 return Err(37);
@@ -379,6 +485,9 @@ pub fn start_stack(
         Some((r, s)) => (Some(r), Some(s)),
         None => (None, None),
     };
+    if let Some(r) = &sh_registry {
+        pending.0.push(r.ch);
+    }
     let mut sh_roles = alloc::vec![
         (Role::Tty, 0),
         (Role::ServiceFs, 1),
@@ -388,6 +497,7 @@ pub fn start_stack(
     let mut halt_init = None;
     if let Some(ctl_sh) = ctl_sh {
         let (hi, halt_sh) = chan()?;
+        pending.0.push(halt_sh);
         halt_init = Some(hi);
         sh_roles.push((Role::ServiceConsole, 3));
         sh_roles.push((Role::ServiceInit, 4));
@@ -402,6 +512,8 @@ pub fn start_stack(
         sh_roles.push((Role::TmpDir, sh_handles.len() as u32));
         sh_handles.push(t.ch);
     }
+    sh_roles.push((Role::FsRoot, sh_handles.len() as u32));
+    sh_handles.push(programs_root.ch);
     if let Some(d) = dev_conn {
         sh_roles.push((Role::DevDir, sh_handles.len() as u32));
         sh_handles.push(d.ch);
@@ -412,6 +524,7 @@ pub fn start_stack(
         sh_roles.push((Role::ServiceProc, sh_handles.len() as u32));
         sh_handles.push(ctl);
     }
+    pending.0.clear(); // (the shell's startup message takes them)
     let sh = start_env(
         who.profile.shell.as_bytes(),
         sh_roles,

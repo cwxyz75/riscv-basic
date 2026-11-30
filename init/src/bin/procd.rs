@@ -38,6 +38,7 @@ const POOL: Limits = Limits {
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 const CTL_KEY: u64 = 1 << 63;
 const PAGE_KB: u64 = 4;
@@ -347,6 +348,11 @@ impl Service for Procd {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
     }
 
     fn other_event(&mut self, key: u64, observed: u32) {

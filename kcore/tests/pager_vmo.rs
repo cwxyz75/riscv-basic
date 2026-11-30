@@ -72,7 +72,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
 
     // the pager's source: two pages with a pattern, in a job of its own
     let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 2, other);
+    let src = vmos.create_in(&mut jobs, 2, other).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 0, &[0x5a; 4096])
         .unwrap();
     vmos.write(&mut mm, &mut jobs, src, 4096, &[0xa5; 4096])
@@ -93,7 +93,8 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     assert_eq!(vmos.committed_pages(src), Some(0));
     assert_eq!(
         jobs.usage(other).unwrap().get(Resource::Pages),
-        before.0 - 2
+        before.0,
+        "an ordinary source keeps the charge of its whole size (OD192)"
     );
     assert_eq!(
         jobs.usage(mine).unwrap().get(Resource::Pages),

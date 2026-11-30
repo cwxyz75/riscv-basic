@@ -87,12 +87,17 @@ pub struct AsCell {
     lock: Spin<AddressSpace, HookMachine>,
     /// The page-table root (it never changes while the space lives): the context switch reads it with no lock.
     root: u64,
+    /// The table frames the space holds for its regions (`AddressSpace::table_pages`), shared with the space: read with no lock by the frame audit, which
+    /// holds the memory locks, and so sees it agree with the tables there are (the count changes only in sections that hold them). Outside the locked
+    /// value, so that no `&mut AddressSpace` aliases the read.
+    tables: kcore::aspace::TableCount,
 }
 
 impl AsCell {
     pub fn new(pid: u64, aspace: AddressSpace) -> AsCell {
         AsCell {
             root: aspace.table().root(),
+            tables: aspace.table_counter(),
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -100,6 +105,16 @@ impl AsCell {
     /// A cell with no space in it, for the pool (KT9, T177: `Arc::new` cannot fail politely, so the cells are made at boot and armed when a process is made).
     pub fn vacant() -> AsCell {
         AsCell::new(0, AddressSpace::vacant())
+    }
+
+    /// The table counter of this cell, for the space that will be put in it (`AddressSpace::new_owned_in`): making a process allocates nothing.
+    pub fn counter(&self) -> kcore::aspace::TableCount {
+        self.tables.clone()
+    }
+
+    /// The table frames the space in this cell holds for its regions, read with no lock (see `tables`).
+    pub fn published_tables(&self) -> u64 {
+        self.tables.get()
     }
 
     /// Put `aspace` in a pooled cell nobody else holds (the pool's own reference is the only one), as process `pid`'s. Gives the space back if the cell is
@@ -119,7 +134,11 @@ impl AsCell {
     #[allow(clippy::panic)] // INVARIANT: as `take`
     pub fn vacate(this: &mut Arc<AsCell>) -> AddressSpace {
         match Arc::get_mut(this) {
-            Some(cell) => core::mem::replace(cell, AsCell::vacant()).lock.into_inner(),
+            Some(cell) => {
+                // (the vacated cell keeps its counter: nothing is allocated)
+                let vacant = AsCell::new(0, AddressSpace::vacant_in(cell.tables.clone()));
+                core::mem::replace(cell, vacant).lock.into_inner()
+            }
             None => panic!("an address space torn down while another holder has it"),
         }
     }

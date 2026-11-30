@@ -26,7 +26,7 @@ fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
     let live = reg.live();
     assert_eq!(
         vmo_object_create_with(&mut reg, &mut t, 3, Rights::READ, &mut q),
-        Err(Status::NoMemory)
+        Err(Status::Quota)
     );
     assert_eq!(reg.live(), live, "a refusal makes nothing");
 }
@@ -48,7 +48,7 @@ fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() 
     let live = reg.live();
     assert_eq!(
         thread_object_create_in(&mut reg, &mut t, 7, &mut q).err(),
-        Some(Status::NoMemory)
+        Some(Status::Quota)
     );
     assert_eq!(reg.live(), live, "a refusal makes nothing");
 }
@@ -102,5 +102,56 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
         vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q),
         Err(Status::NoMemory),
         "the set cap, not the old constant, refuses"
+    );
+}
+
+/// T294: a VMO object holds a record (its slot and page index) besides its body, and is charged for both as kernel bytes; destroying it credits both,
+/// and a job with room for the body but not the record refuses it and keeps nothing.
+#[test]
+fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
+    use kcore::ipc::{settle, OBJECT_BYTES};
+    use kcore::job::{Limits, Resource, VMO_RECORD_BYTES};
+    let mut reg = Kobjs::new();
+    let mut t = HandleTable::new(4);
+    let mut jobs = Jobs::new();
+    let j = jobs
+        .create(kcore::job::JobId::ROOT, Limits::UNLIMITED)
+        .unwrap();
+    let kb = |jobs: &Jobs| jobs.usage(j).unwrap().get(Resource::KernelBytes);
+    let h = {
+        let mut q = Quota {
+            jobs: &mut jobs,
+            job: Some(j),
+        };
+        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).unwrap()
+    };
+    assert_eq!(kb(&jobs), OBJECT_BYTES + VMO_RECORD_BYTES);
+    t.close(&mut reg, h).unwrap();
+    settle(&mut reg, &mut jobs);
+    assert_eq!(kb(&jobs), 0, "the credit is the same as the charge");
+    // room for the body and not the record: one page of limit is 512 bytes of kernel memory
+    let small = jobs
+        .create(
+            kcore::job::JobId::ROOT,
+            Limits {
+                pages: 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    const { assert!(OBJECT_BYTES <= 512 && OBJECT_BYTES + VMO_RECORD_BYTES > 512) };
+    let mut q = Quota {
+        jobs: &mut jobs,
+        job: Some(small),
+    };
+    assert_eq!(
+        vmo_object_create_with(&mut reg, &mut t, 2, Rights::READ, &mut q),
+        Err(Status::Quota)
+    );
+    assert_eq!(reg.live(), 0);
+    let u = jobs.usage(small).unwrap();
+    assert_eq!(
+        (u.get(Resource::Objects), u.get(Resource::KernelBytes)),
+        (0, 0)
     );
 }

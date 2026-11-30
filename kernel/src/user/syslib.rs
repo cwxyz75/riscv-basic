@@ -7,17 +7,10 @@ use libsys::page::{self, Page};
 
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libsys.so"));
 
-/// One loadable segment of the library, as a VMO the kernel keeps.
-struct Seg {
-    vmo: u64,
-    /// The first page, relative to the library's base.
-    first: u64,
-    pages: u64,
-    perms: Perms,
-}
-
 pub(super) struct Lib {
-    segs: Vec<Seg>,
+    /// The loadable segments, each a VMO the kernel keeps (`first` is relative to the library's base). Made once, here, so that mapping and unmapping
+    /// allocate nothing (KT9).
+    segs: Vec<ksys::LibSeg>,
     /// The span of address space one mapping needs.
     span: u64,
     text_end: u64,
@@ -91,7 +84,7 @@ fn build_lib(k: &mut kmem::Kmem) {
                 .write(k.mm, k.jobs, id, 0, &page_contents().to_bytes())
                 .expect("memory for the library's data page");
         }
-        segs.push(Seg {
+        segs.push(ksys::LibSeg {
             vmo: id,
             first,
             pages: end - first,
@@ -113,6 +106,7 @@ pub(super) fn map_into(
     mm: &mut kcore::Mm<kmem::DirectMap>,
     vmos: &mut kcore::aspace::Vmos,
     jobs: &mut kcore::job::Jobs,
+    job: kcore::job::JobId,
     aspace: &mut AddressSpace,
 ) -> Result<(ksys::LibRange, u64), Status> {
     let lib = slot().as_ref().ok_or(Status::BadState)?;
@@ -122,18 +116,8 @@ pub(super) fn map_into(
         lib.span,
     )
     .ok_or(Status::NoMemory)?;
-    for (i, s) in lib.segs.iter().enumerate() {
-        if aspace
-            .map_region(vmos, base + s.first * 4096, s.pages, s.vmo, 0, s.perms)
-            .is_err()
-        {
-            // undo what is mapped: the regions start at known places
-            for done in lib.segs.iter().take(i) {
-                let _ = aspace.unmap_region(mm, vmos, jobs, base + done.first * 4096);
-            }
-            return Err(Status::NoMemory);
-        }
-    }
+    // (the segments' records and page tables are charged to the process's job as they are mapped, exactly: T297)
+    ksys::lib_map((mm, vmos, jobs), job, aspace, (base, lib.span, &lib.segs))?;
     Ok((
         ksys::LibRange {
             base,
@@ -155,16 +139,26 @@ impl ksys::StartMap for KernelLib<'_> {
         &mut self,
         aspace: &mut AddressSpace,
         jobs: &mut kcore::job::Jobs,
+        job: kcore::job::JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
-        map_into(self.mm, self.vmos, jobs, aspace)
+        map_into(self.mm, self.vmos, jobs, job, aspace)
     }
     fn unmap(
         &mut self,
         aspace: &mut AddressSpace,
         jobs: &mut kcore::job::Jobs,
+        job: kcore::job::JobId,
         range: ksys::LibRange,
         span: u64,
     ) {
-        let _ = aspace.unmap_range(self.mm, self.vmos, jobs, range.base, span);
+        // (the segments are known: the library's list is rebuilt from the kernel's own)
+        if let Some(lib) = slot().as_ref() {
+            ksys::lib_unmap(
+                (self.mm, self.vmos, jobs),
+                job,
+                aspace,
+                (range.base, span, &lib.segs),
+            );
+        }
     }
 }

@@ -781,6 +781,7 @@ const POOL: svc::Limits = svc::Limits {
     held_bytes: 64 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -813,6 +814,11 @@ impl Service for DevMgr {
 
     fn core(&mut self) -> &mut Core<u64> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::devmgr::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {

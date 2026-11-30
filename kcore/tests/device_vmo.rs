@@ -197,7 +197,7 @@ fn the_jobs_page_charge_follows_dma_exactly() {
     let used = |j: &kcore::job::Jobs| j.usage(job).unwrap().get(Resource::Pages);
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 7, job),
-        Err(VmoError::NoMemory),
+        Err(VmoError::Quota),
         "over the job limit"
     );
     assert_eq!(used(&jobs), 0, "a refused creation charges nothing");
@@ -206,7 +206,7 @@ fn the_jobs_page_charge_follows_dma_exactly() {
     assert_eq!(used(&jobs), 4);
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 3, job),
-        Err(VmoError::NoMemory)
+        Err(VmoError::Quota)
     );
     assert_eq!(used(&jobs), 4);
     vmos.release(&mut mm, &mut jobs, a).unwrap();
@@ -338,8 +338,12 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
             a.unmap_region(&mut mm, &mut vmos, &mut jobs, va).unwrap();
         }
         vmos.drain_all(&mut mm, &mut jobs);
-        // everything but the address space's own tables is back
-        assert!(mm.db.free_count() >= after_root, "seed {seed}: frames lost");
+        // everything but the address space's own tables is back (the tables stay while the space lives: T297; faults built them, nobody charged them)
+        let tables = a.table().table_frames(&mm.mem, false) - 1;
+        assert!(
+            mm.db.free_count() as u64 + tables >= after_root as u64,
+            "seed {seed}: frames lost"
+        );
         a.destroy(&mut mm, &mut vmos, &mut jobs);
         assert_eq!(mm.db.free_count(), base_free, "seed {seed}: exact");
         assert_eq!(vmos.count(), 0);
@@ -430,7 +434,7 @@ fn a_dma_in_vmo_is_zeroed_charged_fixed_and_not_promised_contiguous() {
         .unwrap();
     assert_eq!(
         vmos.create_dma_in(&mut mm, &mut jobs, 6, small),
-        Err(VmoError::NoMemory),
+        Err(VmoError::Quota),
         "the job's limit"
     );
     assert_eq!(jobs.usage(small).unwrap().get(Resource::Pages), 0);

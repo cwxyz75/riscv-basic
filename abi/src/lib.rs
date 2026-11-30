@@ -51,6 +51,9 @@ pub mod status {
         /// Reserved (slice T, T56): a blocking call that was told to stop by `thread_interrupt`. Nothing
         /// returns it yet; callers should treat it like a retry.
         Interrupted = -14,
+        /// A call refused because the caller's job, or a job above it, is at one of its limits (OD188, KERNEL-V1-SPEC 4.7): the caller can
+        /// free its own memory or ask for a larger limit. A machine with no memory to give (RAM, a system-wide backstop) is `NoMemory`.
+        Quota = -15,
     }
 
     impl Status {
@@ -75,6 +78,7 @@ pub mod status {
                 -12 => Status::TimedOut,
                 -13 => Status::BadSyscall,
                 -14 => Status::Interrupted,
+                -15 => Status::Quota,
                 _ => return None,
             })
         }
@@ -232,6 +236,9 @@ pub mod rights {
 pub mod vmo_flags {
     /// The VMO's size may change (`vmo_set_size`).
     pub const RESIZABLE: u64 = 1;
+    /// Charge nothing at creation (OD192 point 3): the VMO's pages are committed, and charged, by `vmo_commit`, and a touch of a page that is not
+    /// committed ends the process. An ordinary VMO is charged its whole size when it is made.
+    pub const RESERVE: u64 = 2;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one.

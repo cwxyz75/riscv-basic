@@ -21,6 +21,18 @@ pub const MAX_JOBS: usize = 256;
 /// "No limit" for any resource.
 pub const UNLIMITED: u64 = u64::MAX;
 
+/// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start state, wait and handle bookkeeping), charged to the
+/// thread's job as `KernelBytes` for as long as the thread lives (T294). Measured by the suite's `kernel_records_are_charged_for_what_they_hold`, which fails when this is
+/// too low.
+pub const THREAD_RECORD_BYTES: u64 = 4096;
+/// The same for one process record (its address space, tables, handle and region bookkeeping), charged with the process.
+pub const PROCESS_RECORD_BYTES: u64 = 1024;
+/// The same for one VMO record (the slot and its page index), charged with the VMO object.
+pub const VMO_RECORD_BYTES: u64 = 512;
+/// The same for one region of an address space (its entry in the region map and its entry in the VMO's list of mappings: about 200 bytes measured), charged
+/// to the process's job while the region exists (T297).
+pub const REGION_RECORD_BYTES: u64 = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JobId(u32);
 
@@ -165,6 +177,21 @@ pub enum JobError {
     Exceeded,
     /// `MAX_JOBS` jobs exist.
     TooManyJobs,
+    /// The charge is within every job's limit but would take the machine's committed pages past its commit limit (RAM less the kernel's
+    /// reserve, OD192): the machine has no memory to give.
+    NoCommit,
+}
+
+impl JobError {
+    /// The status a refusal reports (OD188, KERNEL-V1-SPEC 4.7): a limit of the job or of an ancestor is QUOTA; the system-wide backstop
+    /// on the number of jobs is NO_MEMORY (the machine has no more to give); a job that is gone is BAD_STATE.
+    pub const fn status(self) -> abi::status::Status {
+        match self {
+            JobError::Exceeded => abi::status::Status::Quota,
+            JobError::TooManyJobs | JobError::NoCommit => abi::status::Status::NoMemory,
+            JobError::NoSuchJob => abi::status::Status::BadState,
+        }
+    }
 }
 
 /// What a job may do with priority (SCHED-SMP-SPEC 4.9). Invariants (PR1, PR2): a job's values never exceed its
@@ -197,7 +224,7 @@ pub enum SchedError {
     NoSuchJob,
     /// A value above the parent's (PR2).
     AboveParent,
-    /// `max_prio` above 63 or `cpu_weight` outside 1 to 65536.
+    /// `max_prio` 0 or above 63, or `cpu_weight` outside 1 to 65536.
     Invalid,
 }
 
@@ -222,6 +249,9 @@ pub struct Jobs {
     recs: Vec<Option<Rec>>,
     free: Vec<u32>,
     live: usize,
+    /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
+    /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it.
+    commit_limit: u64,
 }
 
 impl Default for Jobs {
@@ -249,6 +279,31 @@ impl Jobs {
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: Vec::with_capacity(MAX_JOBS),
             live: 1,
+            commit_limit: UNLIMITED,
+        }
+    }
+
+    /// The machine's commit limit in pages.
+    pub fn commit_limit(&self) -> u64 {
+        self.commit_limit
+    }
+
+    /// Set the machine's commit limit (at boot: RAM frames less the kernel's reserve). Usage above a new limit is not an error: later charges fail
+    /// until usage is back under it.
+    pub fn set_commit_limit(&mut self, pages: u64) {
+        self.commit_limit = pages;
+    }
+
+    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1).
+    pub fn committed(&self) -> u64 {
+        self.rec(JobId::ROOT).map_or(0, |r| r.usage.pages)
+    }
+
+    /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
+    pub fn commit_room(&self) -> u64 {
+        match self.commit_limit {
+            UNLIMITED => UNLIMITED,
+            l => l.saturating_sub(self.committed()),
         }
     }
 
@@ -424,7 +479,10 @@ impl Jobs {
         let parent = self.rec(id).ok_or(SchedError::NoSuchJob)?.parent;
         // (an RT budget is a share of a 100 ms window: more than the window is meaningless, and without this the
         // root, which has no parent to bound it, could be given anything)
-        if s.max_prio > 63 || !(1..=65536).contains(&s.cpu_weight) || s.rt_budget > RT_WINDOW_NS {
+        if !(1..=63).contains(&s.max_prio)
+            || !(1..=65536).contains(&s.cpu_weight)
+            || s.rt_budget > RT_WINDOW_NS
+        {
             return Err(SchedError::Invalid);
         }
         if let Some(p) = parent.and_then(|p| self.rec(p)) {
@@ -469,6 +527,10 @@ impl Jobs {
             }
             cur = rec.parent;
         }
+        // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
+        if r == Resource::Pages && n > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
         let mut cur = Some(id);
         while let Some(c) = cur {
             let rec = self.rec_mut(c).expect("checked above");
@@ -482,6 +544,9 @@ impl Jobs {
     /// chain (`u64::MAX` if nothing limits it).
     pub fn room(&self, id: JobId, r: Resource) -> u64 {
         let mut room = UNLIMITED;
+        if r == Resource::Pages {
+            room = self.commit_room();
+        }
         let mut cur = Some(id);
         while let Some(c) = cur {
             let Some(rec) = self.rec(c) else { return 0 };

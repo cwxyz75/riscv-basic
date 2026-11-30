@@ -21,12 +21,14 @@ use svc::Limits as Limits2;
 /// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
 /// replies held for clients that have no room (all connections together). With the file quota (8 MiB), the
 /// name budget (2 MiB) and this, the worst case fits the heap; a connection that would push the total over is
-/// dropped. (Per-account limits come with the `Account` op; every connection is in the root account for now.)
+/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
 const POOL: Limits2 = Limits2 {
     conns: 200,
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    // the file quota below, counted as this server counts it (whole chunks, OD197)
+    file_bytes: 8 * 1024 * 1024,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -51,6 +53,10 @@ struct Conn {
     node: NodeId,
     rights: u32,
     is_dir: bool,
+    /// Who pays for the file bytes this connection's requests create (T294): the owner of its account, held while the connection lives. An
+    /// `Account` request makes a new one under it (with the `c` of the request, or none of its own), so one client cannot fill the file memory the others need
+    /// and a write past the limit is answered `QUOTA`. (A file is charged to the owner that made it, so the limit binds the files an account creates, until that account is gone: they then pass to the nearest living one above, OD198.)
+    owner: memfs::OwnerId,
 }
 
 struct Server {
@@ -97,6 +103,11 @@ impl Service for Server {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
         // (the runtime reads at most one handle: more is a protocol violation it has already ended)
         self.handle_request(key, msg, handles.first().copied());
@@ -104,6 +115,7 @@ impl Service for Server {
 
     fn closed(&mut self, conn: Conn) {
         self.fs.release(conn.node);
+        self.fs.owner_release(conn.owner);
     }
 }
 
@@ -146,6 +158,7 @@ impl Server {
     fn add_conn(
         &mut self,
         account: svc::AccountId,
+        owner: memfs::OwnerId,
         ch: u64,
         node: NodeId,
         rights: u32,
@@ -158,9 +171,11 @@ impl Server {
                 node,
                 rights,
                 is_dir,
+                owner,
             },
         )?;
         let _ = self.fs.retain(node);
+        self.fs.owner_hold(owner);
         Some(key)
     }
 
@@ -173,6 +188,7 @@ impl Server {
     fn release_closed(&mut self) {
         for c in self.core.drain_closed() {
             self.fs.release(c.node);
+            self.fs.owner_release(c.owner);
         }
     }
 
@@ -221,13 +237,15 @@ impl Server {
             self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
             return;
         }
-        let (is_dir, conn_rights, node) = {
+        let (is_dir, conn_rights, node, owner) = {
             let c = self
                 .core
                 .conn(key)
                 .expect("a request came from a live connection");
-            (c.is_dir, c.rights, c.node)
+            (c.is_dir, c.rights, c.node, c.owner)
         };
+        // (what this request creates belongs to the connection's owner)
+        self.fs.set_actor(owner);
         if req.op != op::CLONE
             && req.op != op::ACCOUNT
             && req.op != op::SYNC
@@ -259,11 +277,13 @@ impl Server {
                     .expect("a live connection has an account");
                 let st = self.open(
                     account,
+                    owner,
                     node,
                     conn_rights,
                     path,
                     req.flags,
                     req.rights,
+                    false,
                     endpoint.unwrap(),
                 );
                 match st {
@@ -276,7 +296,10 @@ impl Server {
             }
             op::ACCOUNT => {
                 // A clone that is the root of a new account (R-SPEC.md section 3): `a` is the connection
-                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers.
+                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers. The rights field names the new
+                // root's rights, which may not exceed this connection's (refused as a `Clone` is; OD194). They are the connection's
+                // nominal rights (the open skips the node's own restrictions, which the data layer enforces whatever a connection
+                // says: a root with every right on a read-only node writes nothing there).
                 if req.rights & !conn_rights != 0 {
                     close_ep(endpoint);
                     self.send(key, txid, denied, 0, &[], None);
@@ -287,16 +310,31 @@ impl Server {
                     self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
+                // `c`, the file bytes (OD197): the payload, empty for none of its own
+                let Some(file_bytes) =
+                    file::account_file_bytes(req.payload).and_then(Limits2::file_bytes_from_wire)
+                else {
+                    close_ep(endpoint);
+                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return;
+                };
                 let limits = Limits2 {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
                     stream_bytes: 0,
+                    file_bytes,
                 };
                 let parent = self
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
+                // (the account's file bytes: an owner of its own under this connection's)
+                let cap = if file_bytes == u32::MAX {
+                    0
+                } else {
+                    file_bytes as usize
+                };
                 let account = match self.core.accounts().open(parent, limits) {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
@@ -311,15 +349,26 @@ impl Server {
                         return;
                     }
                 };
-                match self.open(
+                let Ok(new_owner) = self.fs.owner_open(owner, cap) else {
+                    let _ = self.core.accounts().close(account);
+                    close_ep(endpoint);
+                    self.send(key, txid, status::QUOTA, 0, &[], None);
+                    return;
+                };
+                let opened = self.open(
                     account,
+                    new_owner,
                     node,
                     conn_rights,
                     &[],
                     0,
                     req.rights,
+                    true,
                     endpoint.unwrap(),
-                ) {
+                );
+                // (the connection holds the owner now, or there is none)
+                self.fs.owner_release(new_owner);
+                match opened {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
                         let _ = self.core.accounts().close(account);
@@ -607,11 +656,13 @@ impl Server {
     fn open(
         &mut self,
         account: svc::AccountId,
+        owner: memfs::OwnerId,
         dir: NodeId,
         dir_rights: u32,
         path: &[u8],
         fl: u16,
         want: u32,
+        same_rights: bool,
         endpoint: u64,
     ) -> Result<u8, i32> {
         let denied = Status::AccessDenied.code();
@@ -676,16 +727,16 @@ impl Server {
         // Asking to write something read-only is refused (rights only shrink, and a read-only
         // node never grants WRITE or CREATE).
         let readonly = self.fs.is_readonly(target).unwrap_or(true);
-        if readonly && want & (pr::WRITE | pr::CREATE) != 0 {
+        if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
             return undo(self, denied);
         }
-        if !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
+        if !same_rights && !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
             return undo(self, status::BAD_REQUEST);
         }
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
             return undo(self, status::BAD_REQUEST);
         }
-        let Some(key) = self.add_conn(account, endpoint, target, want, is_dir) else {
+        let Some(key) = self.add_conn(account, owner, endpoint, target, want, is_dir) else {
             // not something the port can watch (an event or a VMO passed as the "endpoint")
             return undo(self, status::BAD_REQUEST);
         };
@@ -810,6 +861,8 @@ pub fn app_main() -> i32 {
     };
     drop(prefix);
     let mut fs = Fs::new(Limits::default());
+    // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
+    fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)
     let home_src = env.var(b"HOME_SRC").unwrap_or(b"home").to_vec();
     if build_tree(&mut fs, &entries, &home_src).is_none() {
@@ -827,7 +880,7 @@ pub fn app_main() -> i32 {
     };
     // The service channel is the root directory connection with every right.
     if server
-        .add_conn(svc::ROOT, root_ch, ROOT, pr::ALL, true)
+        .add_conn(svc::ROOT, memfs::ROOT_OWNER, root_ch, ROOT, pr::ALL, true)
         .is_none()
     {
         return 9;

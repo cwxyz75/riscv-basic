@@ -1,8 +1,8 @@
 //! The user heap (S4-SPEC section 9): a `#[global_allocator]` over `linked_list_allocator` that grows by mapping **arenas**, each its own
 //! VMO and its own `Heap`, into one reserved range, and gives an arena back (`process_unmap`, which frees its pages and credits the job) when
-//! nothing in it is live any more (T207 PR 5, MM6). Memory is committed when an arena is made, so exhaustion (the job's page limit, the frames, the
-//! cap) is a null return from the allocator and never a fault on first touch; and what a trim gave back is simply made again by the next growth,
-//! committed before it is handed out. The arena that empties last is kept (up to [`KEEP_MAX`] bytes) so that a loop of allocate and free does not
+//! nothing in it is live any more (T207 PR 5, MM6). Memory is charged when an arena is made (`vmo_create` charges the whole size, OD192), so exhaustion (the job's page limit, the
+//! machine's commit limit, the cap) is a null return from the allocator and never a fault on first touch; and what a trim gave back is simply made
+//! again by the next growth. The arena that empties last is kept (up to [`KEEP_MAX`] bytes) so that a loop of allocate and free does not
 //! make and unmake a VMO every time. Growth is capped at [`HEAP_LIMIT`], and failure is a null return (the caller sees an allocation error),
 //! never a hang.
 
@@ -16,10 +16,10 @@ use linked_list_allocator::Heap;
 
 /// Start of the reserved range (below `STACK_TOP`, away from the program image).
 pub const HEAP_BASE: u64 = 0x08_0000_0000;
-/// Largest heap: 128 MiB of address space (the arenas are committed when made, and charged to the job). Lua's
+/// Largest heap: 128 MiB of address space (the arenas are charged to the job when made). Lua's
 /// stack-overflow test alone needs about 70 MiB here (S7e).
 pub const HEAP_LIMIT: usize = 128 * 1024 * 1024;
-/// Smallest arena: 256 KiB (64 pages, committed when it is made).
+/// Smallest arena: 256 KiB (64 pages, charged when it is made).
 const CHUNK: usize = 256 * 1024;
 
 const PROT_RW: u64 = 1 | 2;
@@ -139,7 +139,7 @@ impl State {
             .min()
     }
 
-    /// Make an arena of at least `want` bytes; false if the limit is reached or the kernel refuses. Its pages are committed before it is used.
+    /// Make an arena of at least `want` bytes; false if the limit is reached or the kernel refuses. It is charged whole when made, so using it cannot fail.
     fn grow(&mut self, want: usize) -> bool {
         let by = want.max(CHUNK).div_ceil(4096) * 4096;
         let Some(slot) = self.arenas.iter().position(|a| a.is_none()) else {
@@ -160,19 +160,8 @@ impl State {
             return false;
         }
         let vmo = v.a1 as u64;
-        // Commit the arena now, so that exhaustion (the job's page limit, or the frames) is a failed
-        // allocation here and not a fault on first touch that ends the program (slice V).
-        // (in slices: one call commits at most MAX_COMMIT_PAGES pages)
-        let slice = abi::limits::MAX_COMMIT_PAGES * 4096;
-        let mut done = 0u64;
-        while done < by as u64 {
-            let n = slice.min(by as u64 - done);
-            if sys::vmo_commit(vmo, done, n).status != 0 {
-                sys::handle_close(vmo); // (destroying it gives back what was committed)
-                return false;
-            }
-            done += n;
-        }
+        // (the arena was charged whole by `vmo_create` (OD192): exhaustion, the job's page limit or the machine's commit limit, is a refusal there and
+        // so a failed allocation here, and a touch of its pages never fails for want of a frame)
         if self.base == 0 {
             self.base = pick_base();
         }

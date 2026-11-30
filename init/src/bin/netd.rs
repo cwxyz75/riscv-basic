@@ -1568,7 +1568,7 @@ impl Netd {
                         self.arm_wr(key);
                         break;
                     }
-                    Some(Sys::NoMemory) => {
+                    Some(Sys::NoMemory | Sys::Quota) => {
                         // the client's own quota is spent: WRITABLE stays set, so wait on a timer (20 ms doubling to 500 ms)
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                             st.retry_at = Some(now + st.retry_delay);
@@ -1669,6 +1669,15 @@ impl Service for Netd {
         &mut self.core
     }
 
+    /// Only a service connection's requests have replies and ids (OD189): the endpoint channels carry datagrams, and a listener
+    /// connection carries the registry's forwarded opens.
+    fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        match self.core.conn(key) {
+            Some(Conn::Service { .. }) => pn::request_key(msg),
+            _ => None,
+        }
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         enum K {
             Listener(Class),
@@ -1702,6 +1711,7 @@ impl Service for Netd {
                     held_bytes: 64 * 1024,
                     inflight: 16,
                     stream_bytes: pn::limits::STREAM_BYTES_PER_ACCOUNT,
+                    file_bytes: u32::MAX,
                 };
                 let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
                     sys::handle_close(hs[0]);
@@ -1825,6 +1835,7 @@ pub fn app_main() -> i32 {
         held_bytes: 256 * 1024,
         inflight: 64,
         stream_bytes: pn::limits::POOL_STREAM_BYTES,
+        file_bytes: u32::MAX,
     };
     let mut d = Netd {
         core: Core::new(
@@ -1937,6 +1948,9 @@ fn loop_with_sup(d: &mut Netd, sup: u64) -> i32 {
         type Conn = Conn;
         fn core(&mut self) -> &mut Core<Conn> {
             self.d.core()
+        }
+        fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+            self.d.request_key(key, msg)
         }
         fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
             self.d.request(key, msg, hs)

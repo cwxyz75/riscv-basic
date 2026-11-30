@@ -7,7 +7,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::Vmos;
 use kcore::ipc::{self, Quota};
-use kcore::job::{JobError, JobId, Jobs, Resource};
+use kcore::job::{JobError, JobId, Jobs, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::usercopy::copy_from_user;
@@ -89,19 +89,27 @@ pub fn charge_thread(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
         jobs.credit(job, Resource::Threads, 1);
         return Err(e);
     }
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
+        jobs.credit(job, Resource::Threads, 1);
+        jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+        return Err(e);
+    }
     Ok(())
 }
 
 pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
     jobs.credit(job, Resource::Threads, 1);
     jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+    jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
 }
 
-/// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio` (and at least 1: a user thread is
-/// never the idle priority).
+/// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:
+/// `job_set_sched` refuses 0), so no clamp reaches 0, the idle thread's priority.
 pub fn clamp_prio(jobs: &Jobs, job: JobId, want: u8) -> u8 {
     let max = jobs.sched(job).map_or(10, |s| s.max_prio);
-    want.min(max).max(1)
+    let p = want.min(max);
+    debug_assert!(p != 0, "a user thread's priority is never 0");
+    p
 }
 
 /// Register a thread start and return its token.
@@ -482,16 +490,12 @@ fn spawn_stack<M: PhysMem>(
 ) -> Result<crate::SpawnStack, Status> {
     let (tpid, tjob, stack_len) = (args.tpid, args.tjob, args.stack_len);
     let UserState { objs, procs, .. } = us;
-    let tables = stack_len / 4096 / 512 + 4;
-    if let Err((e, charged)) = stack_room(procs, vmos, jobs, (tpid, tjob), tables) {
+    if let Err(e) = vmos.reserve_one() {
         undo_spawn(made, procs, objs, jobs, (me, tjob));
-        if charged {
-            jobs.credit(tjob, Resource::Pages, tables);
-        }
         return Err(e);
     }
     let t = procs.get_mut(&tpid).expect("target exists");
-    match stack_map(t, (mm, vmos, jobs), (region, stack_len, tables)) {
+    match stack_map(t, (mm, vmos, jobs), (region, stack_len)) {
         Ok(vmo) => Ok(crate::SpawnStack {
             region,
             len: stack_len,
@@ -499,33 +503,10 @@ fn spawn_stack<M: PhysMem>(
             vmo,
         }),
         Err(e) => {
-            jobs.credit(tjob, Resource::Pages, tables);
             undo_spawn(made, procs, objs, jobs, (me, tjob));
             Err(e)
         }
     }
-}
-
-/// `spawn_stack`'s room, before the VMO exists: the page-table charge (`tables` pages), a VMO slot, and the charge's record (KT9). On `Err`,
-/// whether the charge was made (the caller credits it).
-#[allow(clippy::expect_used)] // INVARIANT: the target process was looked up under the same lock
-#[inline(never)]
-fn stack_room(
-    procs: &mut crate::ProcTable,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
-    (tpid, tjob): (u64, JobId),
-    tables: u64,
-) -> Result<(), (Status, bool)> {
-    jobs.charge(tjob, Resource::Pages, tables)
-        .map_err(|e| (crate::job_status(e), false))?;
-    vmos.reserve_one().map_err(|e| (e, true))?;
-    procs
-        .get_mut(&tpid)
-        .expect("target exists")
-        .table_charge
-        .reserve(1)
-        .map_err(|_| (Status::NoMemory, true))
 }
 
 /// Undo `thread_spawn`'s handle to the thread's object (if it made one) and the thread's charge.
@@ -552,9 +533,15 @@ fn undo_spawn(
 fn stack_map<M: PhysMem>(
     t: &mut crate::Process,
     (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
-    (region, stack_len, tables): (u64, u64, u64),
+    (region, stack_len): (u64, u64),
 ) -> Result<u64, Status> {
-    let vmo = vmos.create_in(jobs, stack_len / 4096, t.job);
+    // (the stack is charged whole, now: a thread that has a stack never meets an exhausted machine touching it, OD192)
+    let vmo = vmos
+        .create_in(jobs, stack_len / 4096, t.job)
+        .map_err(|e| match e {
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })?;
     let perms = Perms {
         read: true,
         write: true,
@@ -564,18 +551,36 @@ fn stack_map<M: PhysMem>(
     t.aspace
         .held_mut()
         .set_region_limit(jobs.region_limit(t.job));
-    if let Err(e) = t
+    let job = t.job;
+    // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
+    // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)
+    let pages = stack_len / 4096;
+    let made = t
         .aspace
         .held_mut()
-        .map_region(vmos, region, stack_len / 4096, vmo, 0, perms)
-    {
+        .reserve_regions(jobs, 1)
+        .and_then(|()| {
+            t.aspace
+                .held_mut()
+                .map_region(vmos, region, pages, vmo, 0, perms)
+                .inspect_err(|_| t.aspace.held_mut().settle_regions(jobs))
+        })
+        .and_then(|()| {
+            t.aspace
+                .held_mut()
+                .reserve_tables(mm, jobs, job, region, pages)
+                .inspect_err(|_| {
+                    let _ = t.aspace.held_mut().unmap_region(mm, vmos, jobs, region);
+                })
+        });
+    if let Err(e) = made {
         let _ = vmos.release(mm, jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
     }
-    t.table_charge.insert_reserved(region, tables);
     t.stack_hint = region + stack_len;
     Ok(vmo)
 }
@@ -692,8 +697,8 @@ fn start_rest(
     a: &[u64; 6],
     image: kcore::fbox::FBox<[u64; 32]>,
 ) -> Result<Spawn, Status> {
-    let (lib, span, tables) = start_lib(us, jobs, map, (tpid, tjob))?;
-    start_commit(us, jobs, map, (me, tpid, tjob), a, (lib, span, tables))?;
+    let (lib, span) = start_lib(us, jobs, map, (tpid, tjob))?;
+    start_commit(us, jobs, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(start_register(us, jobs, (tpid, tjob), a, lib, image))
 }
 
@@ -760,10 +765,9 @@ fn start_entry(us: &UserState, tpid: u64, a: &[u64; 6]) -> Result<JobId, Status>
     Ok(target.job)
 }
 
-/// `process_start`'s room in the target's table (in memory: the handle is moved only when its arrival cannot fail) and, KT9, the records of the
-/// library's page-table charge; then the system library mapped (AB7: now, while an error can still undo it) and its page tables charged as the
-/// mappings of `process_map` are (its span's worth: a leaf table per 512 pages and four more). On `Err` the thread's charge is credited and the
-/// library unmapped. (The library, its span, and the tables charged.) A frame of its own (KT13).
+/// `process_start`'s room in the target's table (in memory: the handle is moved only when its arrival cannot fail); then the system library mapped
+/// (AB7: now, while an error can still undo it), its page tables built and charged to the job exactly as `process_map`'s are (T297). On `Err` the thread's
+/// charge is credited and the library unmapped. (The library and its span.) A frame of its own (KT13).
 #[allow(clippy::expect_used)] // INVARIANT: the target was looked up under the same lock
 #[inline(never)]
 fn start_lib(
@@ -771,32 +775,19 @@ fn start_lib(
     jobs: &mut Jobs,
     map: &mut dyn crate::StartMap,
     (tpid, tjob): (u64, JobId),
-) -> Result<(crate::LibRange, u64, u64), Status> {
+) -> Result<(crate::LibRange, u64), Status> {
     let t = us.procs.get_mut(&tpid).expect("target exists");
-    if let Err(e) = t.handles.reserve(1).and_then(|()| t.reserve_charge()) {
+    if let Err(e) = t.handles.reserve(1) {
         credit_thread(jobs, tjob);
         return Err(e);
     }
-    let (lib, span) = match map.map(t.aspace.held_mut(), jobs) {
-        Ok(x) => x,
+    match map.map(t.aspace.held_mut(), jobs, tjob) {
+        Ok(x) => Ok(x),
         Err(e) => {
             credit_thread(jobs, tjob);
-            return Err(e);
-        }
-    };
-    let tables = if span == 0 {
-        0
-    } else {
-        (span / 4096 / 512).saturating_add(4)
-    };
-    if tables > 0 {
-        if let Err(x) = jobs.charge(tjob, Resource::Pages, tables) {
-            map.unmap(t.aspace.held_mut(), jobs, lib, span);
-            credit_thread(jobs, tjob);
-            return Err(crate::job_status(x));
+            Err(e)
         }
     }
-    Ok((lib, span, tables))
 }
 
 /// `process_start`'s commit: the channel end moves into the new process as its handle 1 (a failure to take it from the caller undoes the
@@ -810,7 +801,7 @@ fn start_commit(
     map: &mut dyn crate::StartMap,
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
-    (lib, span, tables): (crate::LibRange, u64, u64),
+    (lib, span): (crate::LibRange, u64),
 ) -> Result<(), Status> {
     let bh = Handle(a[3]);
     let first_gen = us.first_handle_gen;
@@ -820,45 +811,37 @@ fn start_commit(
         Ok(m) => m,
         Err(e) => {
             let t = procs.get_mut(&tpid).expect("target exists");
-            undo_lib(t, jobs, map, tjob, (lib, span, tables));
+            undo_lib(t, jobs, map, tjob, (lib, span));
             return Err(e);
         }
     };
     let target = procs.get_mut(&tpid).expect("target exists");
     insert_bootstrap(target, objs, moved, first_gen);
-    started(target, a, (lib, span, tables));
+    started(target, a, lib);
     Ok(())
 }
 
-/// The started process's record: its entry, argument, stack pointer and library (with the library's page-table charge), Running with one thread.
+/// The started process's record: its entry, argument, stack pointer and library, Running with one thread.
 #[inline(never)]
-fn started(
-    target: &mut crate::Process,
-    a: &[u64; 6],
-    (lib, span, tables): (crate::LibRange, u64, u64),
-) {
+fn started(target: &mut crate::Process, a: &[u64; 6], lib: crate::LibRange) {
     target.entry = a[1];
     target.arg = a[4];
     target.start_sp = a[2];
     target.libsys = lib;
-    if tables > 0 {
-        target.add_charge(lib.base, tables, lib.base.saturating_add(span));
-    }
     target.state = crate::ProcState::Running;
     target.threads_alive = 1;
 }
 
-/// Undo `start_lib`: the library unmapped, its page-table charge and the thread's credited.
+/// Undo `start_lib`: the library unmapped (and its tables), the thread's charge credited.
 #[inline(never)]
 fn undo_lib(
     t: &mut crate::Process,
     jobs: &mut Jobs,
     map: &mut dyn crate::StartMap,
     tjob: JobId,
-    (lib, span, tables): (crate::LibRange, u64, u64),
+    (lib, span): (crate::LibRange, u64),
 ) {
-    map.unmap(t.aspace.held_mut(), jobs, lib, span);
-    jobs.credit(tjob, Resource::Pages, tables);
+    map.unmap(t.aspace.held_mut(), jobs, tjob, lib, span);
     credit_thread(jobs, tjob);
 }
 

@@ -301,10 +301,12 @@ fn build_and_start(
     Ok(())
 }
 
-/// Where the kernel would put `bytes` of address space in `proc`: map a lazy VMO ANYWHERE and note the address; the caller unmaps it (the reservation stands
-/// until then). Only for a process that has not started (nobody else maps into it between this and the mappings that follow).
+/// Where the kernel would put `bytes` of address space in `proc`: map a RESERVE VMO ANYWHERE and note the address; the caller unmaps it (the reservation
+/// stands until then). A RESERVE VMO is charged nothing until it is committed and this one never is (OD192: an ordinary VMO would be charged its whole size
+/// to `job` for as long as the reservation stands). Only for a process that has not started (nobody else maps into it between this and the mappings that
+/// follow).
 fn reserve(proc: u64, bytes: u64, job: u64) -> Result<u64, ()> {
-    let v = sys::vmo_create_in(bytes / 4096, job);
+    let v = sys::vmo_create_flags(bytes / 4096, job, abi::vmo_flags::RESERVE);
     if v.status != 0 {
         return Err(());
     }

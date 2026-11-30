@@ -1,0 +1,457 @@
+//! The frame ledger (T294, OD187, OD192, KERNEL-V1-SPEC 4.7): every frame in use has an owner, and every owner is charged to a job or is
+//! the kernel's own reserve. This module reads both sides and says whether they agree.
+//!
+//! **The physical side** (`in_use`): the frames the database has handed out and not been given back, less the ones in the harts'
+//! frame caches (free). They are held by the VMOs (plain, hidden, dying, detached, and DMA), the page tables of the processes and the
+//! kernel's own table, the kernel stacks' pages, the heap (grown pages, slabs, pool) and the IOMMU's structures; one more term, the
+//! `baseline`, is what boot left that none of those count (read once, before the first process runs).
+//!
+//! **The charged side** (the root job's usage, which holds every job's): `Pages` is the pages the VMOs are charged (an ordinary VMO its whole size
+//! from the call that made it, a RESERVE VMO the pages `vmo_commit` committed, a pager's VMO the pages supplied: OD192, T297; a frame is taken when a
+//! page is touched, with nothing more charged, so a frame may not be there yet), the DMA VMOs' pages, the page tables each process holds
+//! (charged exactly when a region is mapped, T297: the root and the tables its regions need), and four pages for each user thread (its kernel stack). The machine commits no more than
+//! its commit limit (RAM less the kernel's reserve, `init`), so every page charged can be backed.
+//!
+//! Four identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
+//! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
+//! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
+//! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
+//! waited out (`heap::pool_moves`):
+//!
+//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
+//! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
+//! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
+//!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
+//!   starts freeing them in slices, and no more after.
+//! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
+//!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
+//!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
+//!
+//! The kernel's heap is in bytes, not frames, and its high-water and retained capacity make an absolute bound meaningless; what each kind of
+//! record holds is charged (`kcore::job::THREAD_RECORD_BYTES` and the like) and the suite's `kernel_records_are_charged_for_what_they_hold`
+//! measures each kind against its charge.
+#![allow(dead_code)]
+
+use crate::kmem::{self, DirectMap};
+use crate::user;
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use kcore::job::{JobId, Resource};
+use kcore::pagetable::PageTable;
+
+/// What one reading found.
+#[derive(Clone, Copy)]
+pub struct Terms {
+    pub in_use: u64,
+    pub vmo: u64,
+    pub dma: u64,
+    pub user_tables: u64,
+    pub kernel_tables: u64,
+    pub kstack: u64,
+    pub heap: u64,
+    pub iommu: u64,
+    pub pages_used: u64,
+    /// The pages the VMOs are charged for (`Vmos::charged_pages`).
+    pub charged: u64,
+    pub table_charge: u64,
+    /// Frames free (in the database or in a hart's cache).
+    pub free: u64,
+    pub threads: u64,
+    pub kernel_bytes: u64,
+    pub processes: u64,
+    /// The frames of dying processes' tables that differ from what they were charged for (L3), in all.
+    pub table_over: u64,
+}
+
+impl Terms {
+    const ZERO: Terms = Terms {
+        in_use: 0,
+        vmo: 0,
+        dma: 0,
+        user_tables: 0,
+        kernel_tables: 0,
+        kstack: 0,
+        heap: 0,
+        iommu: 0,
+        pages_used: 0,
+        charged: 0,
+        table_charge: 0,
+        free: 0,
+        threads: 0,
+        kernel_bytes: 0,
+        processes: 0,
+        table_over: 0,
+    };
+}
+
+/// The frames boot left that no term counts (set once by [`init`]).
+static BASELINE_FRAMES: AtomicI64 = AtomicI64::new(0);
+
+/// The baseline is taken: the debug check has something to compare with.
+static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// How many processes can be between `teardown_take` and the credit of their job at once (the address-space pool bounds the processes alive).
+const DYING: usize = 128;
+
+/// The processes on their way out of the books (the teardown has taken them out of the process table, and their memory and their charges are
+/// still counted): each slot is a pid (0: free), the root of the process's table (0: its tables are freed) and the table frames it was charged.
+/// A slot is written under the object lock (`dying_begin`) or under the memory locks (the other two), and the audit reads them with all of
+/// those held, so no reading falls between a process leaving the table and its charges and frames leaving the books (T294).
+static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// 1 once the process's tables are being freed in slices (what they hold is at most what they were charged until they are all gone).
+static D_FREEING: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// The region records it was charged as kernel bytes (credited with its job at `dying_end`).
+static D_REGIONS: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+
+/// Process `pid` leaves the process table (`teardown_take`, under the object lock) with the root of its table and the table frames it was charged.
+pub fn dying_begin(pid: u64, root: u64, (charge, regions): (u64, u64)) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == 0 {
+            D_ROOT[i].store(root, Ordering::Release);
+            D_CHARGE[i].store(charge, Ordering::Release);
+            D_REGIONS[i].store(regions, Ordering::Release);
+            D_PID[i].store(pid, Ordering::Release);
+            return;
+        }
+    }
+    panic!("more processes ending than the frame ledger records");
+}
+
+/// The table frames dying process `pid` was charged (the root and the tables of its regions), until its job is credited.
+pub fn dying_charge(pid: u64) -> (u64, u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            return (
+                D_CHARGE[i].load(Ordering::Acquire),
+                D_REGIONS[i].load(Ordering::Acquire),
+            );
+        }
+    }
+    (0, 0)
+}
+
+/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`): L3 is then "at most the charge" instead of equality (the flag is set before the first frame goes, and it is a hint: the audit that reads it early still sees equality).
+pub fn dying_tables_freeing(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_FREEING[i].store(1, Ordering::Release);
+        }
+    }
+}
+
+/// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
+pub fn dying_tables_freed(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_ROOT[i].store(0, Ordering::Release);
+        }
+    }
+}
+
+/// The job of dying process `pid` is credited (`teardown_credits`, under the memory locks, in the same section): it leaves the books.
+pub fn dying_end(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_CHARGE[i].store(0, Ordering::Release);
+            D_REGIONS[i].store(0, Ordering::Release);
+            D_FREEING[i].store(0, Ordering::Release);
+            D_ROOT[i].store(0, Ordering::Release);
+            D_PID[i].store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Read the processes' side of the books.
+#[inline(never)]
+fn read_processes(t: &mut Terms, s: &ksys::UserState) {
+    for p in s.procs.values() {
+        let frames = PageTable::from_root(p.aspace.root()).table_frames(&DirectMap, true);
+        // (a live process's tables are charged exactly, T297: its root, and one frame for each table its regions need, which `reserve_tables` counts as it
+        // builds them. The count is read with no AS lock, and agrees with the tables there are because both change only under the memory locks, which this
+        // reading holds. A process that holds more or fewer than it counts, hence than its job was charged for, is L3 here, and shows in L2 too.)
+        let counted = p.aspace.published_tables().saturating_add(1);
+        t.user_tables += frames;
+        t.table_charge += counted;
+        if frames != counted {
+            t.table_over += frames.abs_diff(counted);
+        }
+        t.processes += 1;
+    }
+}
+
+/// The processes on their way out: their table frames (while they have any) and what they were charged for them. The memory locks are held.
+#[inline(never)]
+fn read_dying(t: &mut Terms) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let root = D_ROOT[i].load(Ordering::Acquire);
+        let charged = D_CHARGE[i].load(Ordering::Acquire);
+        let frames = if root == 0 {
+            0
+        } else {
+            PageTable::from_root(root).table_frames(&DirectMap, true)
+        };
+        t.user_tables += frames;
+        t.table_charge += charged;
+        // (exact: the tables a dying process still has are the tables it was charged for, until they are freed all at once)
+        let freeing = D_FREEING[i].load(Ordering::Acquire) != 0;
+        if root != 0 && (frames > charged || (!freeing && frames != charged)) {
+            t.table_over += frames.abs_diff(charged);
+        }
+    }
+}
+
+/// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap window, under the memory
+/// locks and the kernel table's lock.
+#[inline(never)]
+fn read_books(t: &mut Terms, s: &ksys::UserState) {
+    let k = kmem::audit_locks();
+    // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
+    read_processes(t, s);
+    read_dying(t);
+    t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
+    t.kstack = crate::kstack::leaf_frames_held() as u64;
+    t.heap = crate::heap::grown_frames() as u64;
+    let total = k.mm.db.total() as u64;
+    let free = k.mm.db.free_count() as u64;
+    t.vmo = k.vmos.frames_held();
+    t.dma = k.vmos.dma_frames();
+    t.charged = k.vmos.charged_pages();
+    let u = k.jobs.usage(JobId::ROOT).unwrap_or_default();
+    t.pages_used = u.get(Resource::Pages);
+    t.threads = u.get(Resource::Threads);
+    t.kernel_bytes = u.get(Resource::KernelBytes);
+    t.in_use = total - free - kmem::cached_frames() as u64;
+    t.free = total - t.in_use;
+    t.iommu = ksys::iodomain::io_frames();
+}
+
+/// Read every term once, with the heap's frame moves between its pool and a hart's cache checked to have stood still across the reading
+/// (`heap::pool_moves`: a frame in hand is in neither count, and the read has no lock the move takes). `None`: one was in hand or moved.
+pub fn read() -> Option<Terms> {
+    let before = (crate::heap::pool_moves(), kmem::cache_flushes());
+    if before.0 .1 != 0 || before.1 & 1 != 0 {
+        return None;
+    }
+    let mut t = Terms::ZERO;
+    user::any_state(|s| {
+        read_books(&mut t, s);
+    });
+    // (the slabs' and the pool's frames are under the heap's own lock, which is not taken inside the memory locks: the frames moving between the
+    // pool and a hart's cache are the moves `pool_moves` is checked against)
+    t.heap += crate::heap::pool_frames() as u64;
+    ((crate::heap::pool_moves(), kmem::cache_flushes()) == before).then_some(t)
+}
+
+/// Take the baselines: what boot left that no term counts. Called once, on the boot hart, after the kernel's own tests and before the first
+/// process is made.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
+pub fn init() {
+    let t = loop {
+        if let Some(t) = read() {
+            break t;
+        }
+    };
+    BASELINE_FRAMES.store(t.in_use as i64 - owned(&t), Ordering::Relaxed);
+    set_commit_limit(&t);
+    READY.store(true, Ordering::Release);
+}
+
+/// The kernel's own reserve, outside the commit (OD192): an eighth of RAM, and at least this many frames. The heap, the kernel's table, the IOMMU's
+/// structures and what boot left live in it; L4 says when it is not enough.
+const RESERVE_MIN_FRAMES: u64 = 4096;
+const RESERVE_DIVISOR: u64 = 8;
+
+/// The machine's commit limit, from the books at the end of boot (KERNEL-V1-SPEC 4.7, OD192): what is charged now, and every free frame no charge is
+/// waiting for, less the kernel's reserve. A page charged after this can be backed, and a call that would pass it is refused (NO_MEMORY).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40
+fn set_commit_limit(t: &Terms) {
+    let total = t.in_use + t.free;
+    let reserve = (total / RESERVE_DIVISOR).max(RESERVE_MIN_FRAMES);
+    let backed = t.vmo + t.dma + t.user_tables + t.kstack;
+    let unbacked = t.pages_used.saturating_sub(backed);
+    let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
+    kmem::get().jobs.set_commit_limit(t.pages_used + room);
+}
+
+/// Frames the terms account for (everything but the baseline).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: sums of frame counts below 2^40
+fn owned(t: &Terms) -> i64 {
+    (t.vmo + t.dma + t.user_tables + t.kernel_tables + t.kstack + t.heap + t.iommu) as i64
+}
+
+/// The identities of the module comment against one reading: `Ok`, or the number of the one that does not hold.
+pub fn check(t: &Terms) -> Result<(), u64> {
+    if l1(t) != 0 {
+        return Err(1);
+    }
+    if l2(t) != 0 {
+        return Err(2);
+    }
+    if t.table_over != 0 {
+        return Err(3);
+    }
+    if l4(t) > 0 {
+        return Err(5);
+    }
+    Ok(())
+}
+
+/// Frames in use with no owner (a negative number is owners with no frame).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
+fn l1(t: &Terms) -> i64 {
+    t.in_use as i64 - owned(t) - BASELINE_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Pages the root job is charged that the books do not explain.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
+fn l2(t: &Terms) -> i64 {
+    t.pages_used as i64
+        - (t.charged + t.dma + t.table_charge + t.threads * ksys::KSTACK_PAGES) as i64
+}
+
+/// Pages charged with no frame yet, beyond the frames free (a positive number is a commit that could not be backed), and frames VMOs hold beyond what
+/// they are charged (also positive when it is wrong): the larger of the two.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
+fn l4(t: &Terms) -> i64 {
+    let backed = t.vmo + t.dma + t.user_tables + t.kstack;
+    let unbacked = t.pages_used as i64 - backed as i64;
+    (unbacked - t.free as i64).max(t.vmo as i64 - t.charged as i64)
+}
+
+/// Say what one reading found, to the console (a function for each identity, so that no frame of this module is large).
+fn report(t: &Terms, code: u64) {
+    match code {
+        1 => report_l1(t),
+        2 => report_l2(t),
+        5 => report_l4(t),
+        _ => report_l3(t),
+    }
+}
+
+#[inline(never)]
+fn report_l1(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let base = BASELINE_FRAMES.load(Ordering::Relaxed);
+    let _ = writeln!(
+        c,
+        "ledger: L1: {} frames in use, {} owned, {base} left by boot: {:+} with no owner",
+        t.in_use,
+        owned(t),
+        l1(t)
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   VMOs {}, DMA {}, process tables {}, kernel tables {}",
+        t.vmo, t.dma, t.user_tables, t.kernel_tables
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   kernel stacks {}, heap {}, IOMMU {}",
+        t.kstack, t.heap, t.iommu
+    );
+}
+
+#[inline(never)]
+fn report_l2(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let _ = writeln!(
+        c,
+        "ledger: L2: the root job is charged {} pages: {:+} unexplained",
+        t.pages_used,
+        l2(t)
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   VMOs charged {} (they hold {} frames), DMA {}",
+        t.charged, t.vmo, t.dma
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   page tables {}, {} threads of {} pages",
+        t.table_charge,
+        t.threads,
+        ksys::KSTACK_PAGES
+    );
+}
+
+#[inline(never)]
+fn report_l4(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let _ = writeln!(
+        c,
+        "ledger: L4: {} pages charged against {} frames held by VMOs, DMA, tables and stacks, {} frames free: {:+} beyond",
+        t.pages_used,
+        t.vmo + t.dma + t.user_tables + t.kstack,
+        t.free,
+        l4(t)
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   VMOs charged {} and hold {} frames",
+        t.charged, t.vmo
+    );
+}
+
+#[inline(never)]
+fn report_l3(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let _ = writeln!(
+        c,
+        "ledger: L3: {} process table frames beyond the pages the processes were charged for them",
+        t.table_over
+    );
+}
+
+/// Audit: read the books and check the three identities; 0 when they balance, else the number of the one that does not (the reading goes
+/// to the console). Exact: a reading is taken under the object lock and the memory locks with the processes on their way out among its terms,
+/// and kept only if no frame was in hand between the heap's pool and a hart's cache (a move that takes no lock of its own, and that the
+/// reading waits out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
+pub fn audit() -> Result<(), u64> {
+    let mut tries = 0u32;
+    let t = loop {
+        if let Some(t) = read() {
+            break t;
+        }
+        tries += 1;
+        if tries >= 10_000_000 {
+            return Err(4); // (no still moment: not an identity that fails)
+        }
+        core::hint::spin_loop();
+    };
+    match check(&t) {
+        Ok(()) => Ok(()),
+        Err(code) => {
+            report(&t, code);
+            Err(code)
+        }
+    }
+}
+
+/// `debug_stat` 230: audit the ledger; 0 when it balances, else the number of the identity that does not.
+pub fn stat() -> u64 {
+    audit().err().unwrap_or(0)
+}
+
+/// The debug build's own check (T294): every `CHECK_EVERY`th process teardown ends with an audit, and a book that does not balance stops the
+/// kernel with the identity that fails (the reading is on the console). Release kernels do not run it. The caller holds the big kernel lock
+/// and not the object state.
+#[cfg(debug_assertions)]
+pub fn debug_check() {
+    const CHECK_EVERY: u64 = 16;
+    static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
+    if READY.load(Ordering::Acquire)
+        && TEARDOWNS.fetch_add(1, Ordering::Relaxed) % CHECK_EVERY == CHECK_EVERY - 1
+    {
+        if let Err(code) = audit() {
+            panic!("frame ledger: identity L{code} does not hold after a process teardown");
+        }
+    }
+}

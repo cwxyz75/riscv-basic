@@ -34,7 +34,7 @@ fn fill(
 ) -> Vec<u64> {
     let mut ids = Vec::new();
     for i in 0..2u64 {
-        let id = vmos.create_in(jobs, 300, job);
+        let id = vmos.create_in(jobs, 300, job).unwrap();
         let at = BASE + i * 301 * PAGE;
         a.map_region(vmos, at, 300, id, 0, Perms::RW).unwrap();
         for p in 0..300 {
@@ -66,7 +66,7 @@ fn dying_regions_are_no_regions_to_faults_maps_and_protects_and_the_list_holds()
     )
     .unwrap();
     // a map over it is in the way
-    let other = vmos.create_in(&mut jobs, 4, job);
+    let other = vmos.create_in(&mut jobs, 4, job).unwrap();
     assert_eq!(
         a.map_region(&mut vmos, BASE + 10 * PAGE, 4, other, 0, Perms::RW),
         Err(RegionError::Overlap)
@@ -150,7 +150,7 @@ fn a_protect_over_a_dying_region_finds_it_unmapped_and_a_second_unmap_shares_the
 fn a_scan_budget_stops_a_walk_over_empty_tables_and_the_walk_goes_on() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     // one page touched in a 300-page region: the rest has no table
-    let id = vmos.create_in(&mut jobs, 300, job);
+    let id = vmos.create_in(&mut jobs, 300, job).unwrap();
     a.map_region(&mut vmos, BASE, 300, id, 0, Perms::RW)
         .unwrap();
     a.handle_fault(
@@ -283,7 +283,7 @@ fn a_snapshot_write_protect_in_the_window_of_a_stepped_protect_reaches_the_entri
 fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     let (mut mm, mut vmos, mut jobs, mut a, job) = world();
     let other_job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 50, job);
+    let id = vmos.create_in(&mut jobs, 50, job).unwrap();
     a.set_owner_fresh(7);
     a.map_region(&mut vmos, BASE, 50, id, 0, Perms::RW).unwrap();
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());

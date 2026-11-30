@@ -43,7 +43,7 @@ fn random_operations_agree_with_the_model() {
                     // create an event: the table inserts with the event's default rights
                     let result = event_create(&mut reg, &mut table);
                     if live.len() >= limit {
-                        assert_eq!(result, Err(Status::NoMemory), "{ctx}");
+                        assert_eq!(result, Err(Status::Quota), "{ctx}");
                     } else {
                         let h = result.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
                         assert!(h.0 != 0, "{ctx}: zero handle");
@@ -80,7 +80,7 @@ fn random_operations_agree_with_the_model() {
                         };
                         match new {
                             None => Err(Status::AccessDenied),
-                            Some(_) if live.len() >= limit => Err(Status::NoMemory),
+                            Some(_) if live.len() >= limit => Err(Status::Quota),
                             Some(r) => Ok(r),
                         }
                     };
@@ -250,16 +250,13 @@ fn the_table_limit_is_enforced_and_changes_nothing() {
     let mut t = HandleTable::new(2);
     let a = event_create(&mut reg, &mut t).unwrap();
     let _b = event_create(&mut reg, &mut t).unwrap();
-    assert_eq!(event_create(&mut reg, &mut t), Err(Status::NoMemory));
+    assert_eq!(event_create(&mut reg, &mut t), Err(Status::Quota));
     assert_eq!(
         reg.live(),
         2,
         "a refused create must not leave an object behind"
     );
-    assert_eq!(
-        t.duplicate(&mut reg, a, Rights::SAME),
-        Err(Status::NoMemory)
-    );
+    assert_eq!(t.duplicate(&mut reg, a, Rights::SAME), Err(Status::Quota));
     assert_eq!(
         reg.refs(t.get(a).unwrap().obj),
         Some(1),

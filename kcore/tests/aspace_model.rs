@@ -4,12 +4,13 @@
 //! which VMO pages have been touched, and the rule "a fault inside a region whose
 //! permissions allow the access succeeds and maps that page; anything else is
 //! refused". Frame accounting is checked independently by formula:
-//! frames in use = table frames + committed VMO pages + mapped pages that outlive
+//! frames in use = table frames (the tables of every page of every region, built when the region is mapped, T297) + committed VMO pages + mapped pages that outlive
 //! their VMO (the mapping holds its own reference).
 mod common;
 use common::{FakeMem, Rng, TestFmt48, SEEDS, STEPS};
 use kcore::aspace::{Access, AddressSpace, FaultError, Vmos};
 use kcore::frame::FrameDb;
+use kcore::job::JobId;
 use kcore::pagetable::{PageTable, PageTableFormat, Perms, Sv39};
 use kcore::Mm;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,10 +113,26 @@ fn random_model<F: PageTableFormat>() {
                     let perms =
                         [Perms::R, Perms::RW, Perms::RX, Perms::RW.user()][rng.below(4) as usize];
                     let fits = vmo_page + pages <= vpages;
+                    // (T297: a region's tables are built when it is mapped, and given back when a failed map is undone or the region goes)
+                    let slot_taken = model_regions.contains_key(&slot);
+                    if !slot_taken {
+                        aspace
+                            .reserve_tables(&mut mm, &mut jobs, JobId::ROOT, slot_va(slot), pages)
+                            .unwrap();
+                    }
                     let result =
                         aspace.map_region(&mut vmos, slot_va(slot), pages, vmo, vmo_page, perms);
                     if model_regions.contains_key(&slot) || !fits {
                         assert!(result.is_err(), "{ctx}: bad map_region accepted");
+                        if !slot_taken {
+                            aspace.release_tables(
+                                &mut mm,
+                                &mut jobs,
+                                JobId::ROOT,
+                                slot_va(slot),
+                                pages,
+                            );
+                        }
                     } else {
                         assert_eq!(result, Ok(()), "{ctx}");
                         let holders = u32::from(creator.contains(&vmo))
@@ -209,6 +226,13 @@ fn random_model<F: PageTableFormat>() {
                     match model_regions.remove(&slot) {
                         Some(r) => {
                             assert_eq!(result, Ok(()), "{ctx}");
+                            aspace.release_tables(
+                                &mut mm,
+                                &mut jobs,
+                                JobId::ROOT,
+                                slot_va(slot),
+                                r.pages,
+                            );
                             for p in 0..r.pages {
                                 let va = slot_va(slot) + p * 4096;
                                 mapped.remove(&va);
@@ -255,13 +279,20 @@ fn random_model<F: PageTableFormat>() {
             let mut below_root = 0;
             for j in 1..F::LEVELS {
                 let mask = (1u64 << (9 * (F::LEVELS - j))) - 1;
-                let prefixes: BTreeSet<u64> = mapped
-                    .keys()
+                // (the tables of every page of every region: they are built when the region is, whether a page is touched or not)
+                let prefixes: BTreeSet<u64> = model_regions
+                    .iter()
+                    .flat_map(|(&slot, r)| (0..r.pages).map(move |p| slot_va(slot) + p * 4096))
                     .map(|va| (va >> (12 + 9 * j)) & mask)
                     .collect();
                 below_root += prefixes.len();
             }
             let tables = 1 + below_root;
+            assert_eq!(
+                aspace.table_pages() as usize,
+                below_root,
+                "{ctx}: the tables charged are the tables built"
+            );
             // Frames referenced by both a VMO and a mapping count once, so count distinct frames.
             let mut data_frames = BTreeSet::new();
             for &(v, p) in &committed {
@@ -573,8 +604,9 @@ fn running_out_of_frames_changes_nothing_and_leaks_nothing() {
 }
 
 #[test]
-fn committed_pages_are_charged_to_the_vmos_job_and_credited_back() {
-    use kcore::job::{JobId, Limits, Resource, UNLIMITED};
+fn a_vmo_is_charged_whole_when_made_and_credited_back_when_it_goes() {
+    use kcore::aspace::VmoError;
+    use kcore::job::{JobId, Limits, UNLIMITED};
     let (mut mm, mut vmos, mut aspace) = setup(200);
     let mut jobs = kcore::job::Jobs::new();
     let job = jobs
@@ -583,19 +615,33 @@ fn committed_pages_are_charged_to_the_vmos_job_and_credited_back() {
             Limits {
                 processes: UNLIMITED,
                 threads: UNLIMITED,
-                pages: 3,
+                pages: 8,
                 jobs: UNLIMITED,
                 ..Limits::UNLIMITED
             },
         )
         .unwrap();
-    let id = vmos.create_in(&mut jobs, 8, job);
+    // five pages fit: the charge is made by the call that makes the VMO, and the root sees the same total
+    let id = vmos.create_in(&mut jobs, 5, job).unwrap();
+    assert_eq!(jobs.usage(job).unwrap().pages, 5);
+    assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 5);
+    // a second one that would pass the limit is refused with QUOTA and changes nothing
+    assert_eq!(vmos.create_in(&mut jobs, 4, job), Err(VmoError::Quota));
+    assert_eq!(jobs.usage(job).unwrap().pages, 5);
+    // another that fits, in the same job: the allowance is shared; one in the root job is not held to the limit
+    let other = vmos.create_in(&mut jobs, 3, job).unwrap();
+    assert_eq!(jobs.usage(job).unwrap().pages, 8);
+    let free_root = vmos.create(&mut jobs, 1);
+    assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 9);
     aspace
-        .map_region(&mut vmos, BASE, 8, id, 0, Perms::RW)
+        .map_region(&mut vmos, BASE, 5, id, 0, Perms::RW)
+        .unwrap();
+    aspace
+        .map_region(&mut vmos, BASE + 16 * 4096, 3, other, 0, Perms::RW)
         .unwrap();
     let free_before = mm.db.free_count();
-    // three pages fit; the fourth fault is refused, allocates nothing and charges nothing
-    for page in 0..3 {
+    // every page of both can be touched, with nothing more charged
+    for page in 0..5 {
         aspace
             .handle_fault(
                 &mut mm,
@@ -606,128 +652,128 @@ fn committed_pages_are_charged_to_the_vmos_job_and_credited_back() {
             )
             .unwrap();
     }
-    assert_eq!(jobs.usage(job).unwrap().pages, 3);
-    let free_full = mm.db.free_count();
-    assert_eq!(
-        aspace.handle_fault(
-            &mut mm,
-            &mut vmos,
-            &mut jobs,
-            BASE + 3 * 4096,
-            Access::Write
-        ),
-        Err(FaultError::NoMemory)
-    );
-    assert_eq!(jobs.usage(job).unwrap().pages, 3);
-    assert_eq!(mm.db.free_count(), free_full);
-    // a page that is already committed is not charged again, and the root sees the same total
-    aspace
-        .handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 8, Access::Read)
-        .unwrap();
-    assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 3);
-    // another VMO in the same job shares the allowance; one in the root job does not
-    let other = vmos.create_in(&mut jobs, 2, job);
-    aspace
-        .map_region(&mut vmos, BASE + 16 * 4096, 2, other, 0, Perms::RW)
-        .unwrap();
-    assert_eq!(
-        aspace.handle_fault(
-            &mut mm,
-            &mut vmos,
-            &mut jobs,
-            BASE + 16 * 4096,
-            Access::Write
-        ),
-        Err(FaultError::NoMemory)
-    );
-    let free_root = vmos.create(&mut jobs, 1);
-    aspace
-        .map_region(&mut vmos, BASE + 32 * 4096, 1, free_root, 0, Perms::RW)
-        .unwrap();
-    aspace
-        .handle_fault(
-            &mut mm,
-            &mut vmos,
-            &mut jobs,
-            BASE + 32 * 4096,
-            Access::Write,
-        )
-        .unwrap();
-    // a VMO is freed, crediting what it committed and letting go of the job, when its last holder goes: the creator, and (L15) the region that
+    for page in 0..3 {
+        aspace
+            .handle_fault(
+                &mut mm,
+                &mut vmos,
+                &mut jobs,
+                BASE + (16 + page) * 4096,
+                Access::Write,
+            )
+            .unwrap();
+    }
+    assert_eq!(jobs.usage(job).unwrap().pages, 8, "a touch charges nothing");
+    assert!(mm.db.free_count() < free_before, "the touches took frames");
+    // a VMO is freed, crediting what it was charged and letting go of the job, when its last holder goes: the creator, and (L15) the region that
     // maps it
     vmos.release(&mut mm, &mut jobs, id).unwrap();
     assert_eq!(
         jobs.usage(job).unwrap().pages,
-        3,
+        8,
         "the creator let go, the region still holds the VMO"
     );
     aspace
         .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE)
         .unwrap();
-    assert_eq!(jobs.usage(job).unwrap().pages, 0);
-    // (the root job has no limit: the address space prepaid a batch from it, which counts as usage until it is released)
+    assert_eq!(jobs.usage(job).unwrap().pages, 3);
     assert_eq!(
-        jobs.usage(JobId::ROOT).unwrap().pages,
-        1 + aspace.reserved_pages()
+        vmos.create_in(&mut jobs, 6, job),
+        Err(VmoError::Quota),
+        "still not room for six"
     );
+    let again = vmos.create_in(&mut jobs, 5, job).unwrap();
     assert_eq!(
-        aspace.handle_fault(
-            &mut mm,
-            &mut vmos,
-            &mut jobs,
-            BASE + 16 * 4096,
-            Access::Write
-        ),
-        Ok(()),
+        jobs.usage(job).unwrap().pages,
+        8,
         "room again after the first VMO went"
     );
-    let _ = (free_before, Resource::Pages);
+    vmos.release(&mut mm, &mut jobs, again).unwrap();
     aspace
         .unmap_region(&mut mm, &mut vmos, &mut jobs, BASE + 16 * 4096)
-        .unwrap(); // (the region held `other` too)
+        .unwrap();
     vmos.release(&mut mm, &mut jobs, other).unwrap();
+    vmos.release(&mut mm, &mut jobs, free_root).unwrap();
+    assert_eq!(jobs.usage(job).unwrap().pages, 0);
     jobs.release(job);
     assert!(!jobs.exists(job), "the last use was the creator's");
 }
 
 #[test]
-fn running_out_of_frames_gives_the_page_charge_back() {
-    use kcore::job::{JobId, Limits};
-    let (mut mm, mut vmos, mut aspace) = setup(7); // enough for the tables, almost nothing else
+fn the_machines_commit_limit_refuses_with_no_memory_and_a_job_limit_with_quota() {
+    use kcore::aspace::VmoError;
+    use kcore::job::{JobId, Limits, UNLIMITED};
     let mut jobs = kcore::job::Jobs::new();
-    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let id = vmos.create_in(&mut jobs, 64, job);
-    aspace
-        .map_region(&mut vmos, BASE, 64, id, 0, Perms::RW)
+    let mut vmos = Vmos::new();
+    jobs.set_commit_limit(10);
+    let job = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 6,
+                ..Limits::UNLIMITED
+            },
+        )
         .unwrap();
-    let mut ok = 0;
-    for page in 0..64 {
-        match aspace.handle_fault(
-            &mut mm,
-            &mut vmos,
-            &mut jobs,
-            BASE + page * 4096,
-            Access::Write,
-        ) {
-            Ok(()) => ok += 1,
-            Err(e) => {
-                assert_eq!(e, FaultError::NoMemory);
-                break;
-            }
-        }
+    // the job's limit is QUOTA whatever the machine has
+    assert_eq!(vmos.create_in(&mut jobs, 7, job), Err(VmoError::Quota));
+    let a = vmos.create_in(&mut jobs, 6, job).unwrap();
+    // 4 pages are left in the machine: 5 is the machine's refusal, NO_MEMORY, from a job with no limit of its own
+    let free = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    assert_eq!(vmos.create_in(&mut jobs, 5, free), Err(VmoError::NoMemory));
+    assert_eq!(
+        jobs.usage(JobId::ROOT).unwrap().pages,
+        6,
+        "a refusal changes nothing"
+    );
+    let b = vmos.create_in(&mut jobs, 4, free).unwrap();
+    assert_eq!(jobs.usage(JobId::ROOT).unwrap().pages, 10);
+    assert_eq!(vmos.create_in(&mut jobs, 1, free), Err(VmoError::NoMemory));
+    let _ = UNLIMITED;
+    let (mut mm, mut vmos2) = (
+        Mm {
+            db: FrameDb::new(2000, 3),
+            mem: FakeMem::default(),
+        },
+        vmos,
+    );
+    vmos2.release(&mut mm, &mut jobs, a).unwrap();
+    vmos2.release(&mut mm, &mut jobs, b).unwrap();
+    assert_eq!(jobs.committed(), 0);
+}
+
+/// A touch of a page of a committed VMO finds its frame when the machine's every other frame is gone: the commit limit is the frames the machine has
+/// (OD192), so what was charged can be backed (the check the old charge-at-touch could not make: it failed with NoMemory here).
+#[test]
+fn running_out_of_frames_cannot_happen_to_committed_memory() {
+    use kcore::job::{JobId, Limits};
+    // 7 frames: the table, and what a mapping of one VMO needs; the VMO is 3 pages
+    let (mut mm, mut vmos, mut aspace) = setup(7);
+    let mut jobs = kcore::job::Jobs::new();
+    // (what the table of a 3-page mapping takes is not committed here: the commit limit is the frames the pages can have)
+    jobs.set_commit_limit(3);
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let id = vmos.create_in(&mut jobs, 3, job).unwrap();
+    assert_eq!(
+        vmos.create_in(&mut jobs, 1, job),
+        Err(kcore::aspace::VmoError::NoMemory),
+        "the machine's commit is spent"
+    );
+    aspace
+        .map_region(&mut vmos, BASE, 3, id, 0, Perms::RW)
+        .unwrap();
+    for page in 0..3 {
+        aspace
+            .handle_fault(
+                &mut mm,
+                &mut vmos,
+                &mut jobs,
+                BASE + page * 4096,
+                Access::Write,
+            )
+            .unwrap_or_else(|e| panic!("page {page} of committed memory: {e:?}"));
     }
-    assert!(ok < 64, "the frames ran out");
-    assert_eq!(
-        jobs.usage(job).unwrap().pages,
-        ok + aspace.reserved_pages(),
-        "a refused page is not charged: the committed pages and the prepaid ones are all there is"
-    );
-    aspace.release_reservation(&mut jobs);
-    assert_eq!(
-        jobs.usage(job).unwrap().pages,
-        ok,
-        "and the prepaid remainder goes back"
-    );
+    assert_eq!(jobs.usage(job).unwrap().pages, 3);
 }
 
 /// MM1: touching committed pages in order takes at most one fault per 64 KiB window (fault-around maps the committed neighbours),

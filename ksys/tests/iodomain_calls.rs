@@ -104,7 +104,7 @@ fn iodomain_create_rows() {
     let poor = h.child_job([NONE, NONE, 1, NONE, NONE, NONE]);
     let pj = h.job_of(poor);
     let before = h.kernel_bytes(pj);
-    assert_eq!(h.err(c, [res, 2, poor, 0, 0, 0]), Status::NoMemory);
+    assert_eq!(h.err(c, [res, 2, poor, 0, 0, 0]), Status::Quota);
     assert_eq!(h.kernel_bytes(pj), before);
     assert!(h.blocked(2, 0x10_0000, 1));
     h.domain(res, 2);
@@ -214,12 +214,12 @@ fn iodomain_map_rows() {
     h.ok(nr::JOB_SET_IO_LIMITS, [job, 3, NONE, 0, 0, 0]);
     let jd = h.ok(nr::IODOMAIN_CREATE, [res, 4, job, 0, 0, 0]).0.unwrap();
     let kb = h.kernel_bytes(j);
-    assert_eq!(h.err(m, [jd, v, 0, 4, RW, 0]), Status::NoMemory);
+    assert_eq!(h.err(m, [jd, v, 0, 4, RW, 0]), Status::Quota);
     assert_eq!((h.io_used(j), h.kernel_bytes(j)), (0, kb));
     let a = h.map(jd, v, 0, 3, RW);
     assert_eq!(
         h.err(m, [jd, v, 0, 1, RW, 0]),
-        Status::NoMemory,
+        Status::Quota,
         "the limit is reached"
     );
     h.ok(nr::IODOMAIN_UNMAP, [jd, a, 3, 0, 0, 0]);
@@ -482,7 +482,7 @@ fn vmo_create_dma_in_rows() {
     let poor = h.child_job([NONE, NONE, 10, NONE, NONE, NONE]);
     let pj = h.job_of(poor);
     let used = h.w.jobs.usage(pj).unwrap();
-    assert_eq!(h.err(c, [res, 11, poor, 0, 0, 0]), Status::NoMemory);
+    assert_eq!(h.err(c, [res, 11, poor, 0, 0, 0]), Status::Quota);
     assert_eq!(h.w.jobs.usage(pj).unwrap(), used);
     // NO_MEMORY: the frames run out part way (more than a step's worth in); every frame taken is given back. (Under Miri the pool is
     // first cut to a step's worth and a few, held here and given back after: zeroing the host's two thousand frames word by word through the
@@ -581,10 +581,7 @@ fn job_set_io_limits_and_job_info() {
         .0
         .unwrap();
     let v = h.dma(res, 9);
-    assert_eq!(
-        h.err(nr::IODOMAIN_MAP, [d, v, 0, 9, RW, 0]),
-        Status::NoMemory
-    );
+    assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 9, RW, 0]), Status::Quota);
     h.map(d, v, 0, 5, RW);
     assert_eq!(
         h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
@@ -597,10 +594,7 @@ fn job_set_io_limits_and_job_info() {
     );
     // a new limit below the usage is not an error; later charges fail
     h.ok(s, [parent, 2, 3, 0, 0, 0]);
-    assert_eq!(
-        h.err(nr::IODOMAIN_MAP, [d, v, 0, 1, RW, 0]),
-        Status::NoMemory
-    );
+    assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 1, RW, 0]), Status::Quota);
     assert_eq!(
         h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
         (Some(5), Some(2))
@@ -1043,7 +1037,7 @@ fn the_vector_limit_is_hierarchical_and_a_refusal_charges_nothing() {
     let used = h.ids.free_total();
     assert_eq!(
         h.err(nr::IODOMAIN_GRANT_VECTOR, [a, 1, 0, 0, 0, 0]),
-        Status::NoMemory
+        Status::Quota
     );
     assert_eq!(vector_usage(&mut h, child).0, Some(1), "nothing charged");
     assert_eq!(h.ids.free_total(), used, "no identity taken");

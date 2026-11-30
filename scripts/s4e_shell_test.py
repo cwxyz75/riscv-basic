@@ -70,7 +70,12 @@ class Session(base.Session):
     def step(self, send, want, what):
         if self.wait_for_prompt:
             self.prompt()
-        return super().step(send, want, what)
+        t0 = time.time()
+        r = super().step(send, want, what)
+        # (the shell test has a 7-minute budget in CI: a step that takes long says so, to find where the time goes)
+        if time.time() - t0 >= 3:
+            print(f"slow step ({time.time() - t0:.1f} s): {what}", flush=True)
+        return r
 
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
@@ -90,9 +95,10 @@ def make_volume():
     if subprocess.run(["cargo", "build", "-q", "-p", "doofs-tools"], cwd=here).returncode != 0:
         print("s4e shell test FAILED: could not build the host tools")
         sys.exit(1)
+    # (1 MiB: the C mount test fills the volume to see ENOSPC, and the fill is most of its time; the rest of the test keeps a few KiB there)
     img = tempfile.NamedTemporaryFile(prefix="s4e-vol-", suffix=".img", delete=False).name
     r = subprocess.run([os.path.join(here, "target", "debug", "mkfs-doofs"), "--uuid", UUID, "--label", "shelltest",
-                        "--size-mib", "4", img], capture_output=True, text=True)
+                        "--size-mib", "1", img], capture_output=True, text=True)
     if r.returncode != 0:
         print(f"s4e shell test FAILED: mkfs-doofs: {r.stderr}")
         sys.exit(1)
@@ -185,6 +191,7 @@ def main():
           b"ok: `..` above the root stays at the root", b"ok: the empty path names nothing",
           b"ok: write to /dev/null", b"ok: read zeros from /dev/zero", b"ok: write a file in the private /tmp",
           b"ok: a new file has the default mode 0644", b"ok: one link, its size and a modification time", b"ok: chmod, then stat shows the mode", b"ok: access sees the execute bit", b"ok: and sees it cleared", b"ok: chown sets the advisory owner and group", b"ok: fchmod and fstat on a descriptor", b"ok: mkdir applies the umask", b"ok: make a symlink", b"ok: lstat describes the link itself", b"ok: stat follows it", b"ok: readlink gives the target text", b"ok: symlinkat and readlinkat", b"ok: an absolute link target is refused", b"ok: hard links are refused", b"ok: a UTF-8 name works on the volume and is listed as it was written", b"ok: a name that is not UTF-8 is refused with EILSEQ on the volume", b"ok: and in /tmp", b"ok: a control character in a name is refused (mkdir)", b"ok: a UTF-8 name works in /tmp",
+          b"ok: writing past the end of the volume is ENOSPC", b"ok: the file goes", b"ok: and the space comes back when it does",
           b"ok: leave a file for the next session",
           b"mount: 0 failures"],
          "a C program makes, reads, renames and removes files in the granted volume")
@@ -201,7 +208,7 @@ def main():
          "a pipeline with a volume path")
     # a program that is not named in /etc/trusted gets no volume, and nothing named by the table leaks to it
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -5"],
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
          "probe has no volume")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
     step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
@@ -301,12 +308,44 @@ def main():
     # confinement: `probe` has only a read-only working directory
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108",
                       b"write ./f: -3", b"clone: ok", b"clone all: -3", b"root: absent",
-                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -5"],
+                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
          "probe: nothing outside the working directory")
+
+    # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
+    # account of 16 connections, so after cloning one entry until refused the other gets nothing; a program's child is charged to the
+    # program's account, so what it can take is what is left of the parent's
+    def line_with(send, echo, what):
+        s.prompt()
+        s.p.stdin.write(send)
+        s.p.stdin.flush()
+        got = s.next_line(what)
+        if got != echo:
+            fail(s, f"{what}: expected {echo!r}, got {got!r}")
+
+    line_with(b"probe accounts once\n", b"$ probe accounts once", "probe accounts once")
+    m = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("probe accounts once"))
+    if not m or not 5 <= int(m.group(1)) <= 15 or int(m.group(2)) != 0:
+        fail(s, f"one account for a program's connections to a server: got {m and m.group(0)!r}, want clones 5..15 tmp 0")
+    # a spawn request whose reply was lost is sent again with the same id (T296, OD189): the shell answers with the first reply and
+    # starts nothing, so the child's line is printed once and the retry draws the same reply and no other
+    line_with(b"probe retry\n", b"$ probe retry", "probe retry")
+    if not re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child ran once")):
+        fail(s, "probe retry: the child's line")
+    got = s.next_line("the retry's line")
+    if got != b"retry: status 0 same reply yes extra reply no":
+        fail(s, f"probe retry: the retry must get the first reply and start nothing: {got!r}")
+    got = s.next_line("the signal's line")
+    if got != b"signal: status 0 same reply yes delivered 1":
+        fail(s, f"probe retry: a signal sent twice with one id is delivered once: {got!r}")
+    line_with(b"probe accounts child\n", b"$ probe accounts child", "probe accounts child")
+    child = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child's line"))
+    parent = re.fullmatch(rb"parent clones (\d+) tmp (\d+) child status 0", s.next_line("the parent's line"))
+    if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
+        fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
     # limits (S4.5): a program is the only process of its job, runs at most four threads, and
     # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -5", b"bomb: threads: 31 then -5"],
+    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -15", b"bomb: threads: 31 then -15"],
          "a process and thread bomb is refused")
     # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
     s.prompt()
@@ -396,7 +435,7 @@ def main():
     s.wait_for_prompt = True
     step(b"echo after kilo\n", [b"$ echo after kilo", b"after kilo"], "the terminal is cooked again after the editor")
     # the POSIX additions of the libc gap survey (LIBC-GAPS.md): the *at family, error, execlp, strings.h, creat, ...
-    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: named semaphores are not supported", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is EINVAL", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a file mapping is not supported", b"ok: PROT_NONE is not supported", b"ok: a zero length is EINVAL", b"posix2: 0 failures"], "the POSIX additions")
+    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: named semaphores are not supported", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is EINVAL", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a file mapping is not supported", b"ok: PROT_NONE is not supported", b"ok: a zero length is EINVAL", b"ok: a mapping refused at the job's limit is ENOMEM", b"ok: and the job has its room back once they are unmapped", b"ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT", b"ok: the files go", b"ok: and the bytes are the account's again", b"posix2: 0 failures"], "the POSIX additions")
     # SQLite, unmodified: the same SQL through ours and the host's sqlite3 (the oracle); then a database file that two processes use
     # (a journal, fsync, truncate, rename on the memory file system) and one on the disk volume (the file system under test)
     import subprocess as sp
@@ -768,7 +807,7 @@ def main():
     step(b"busybox env /bin/ls /\n", [b"$ busybox env /bin/ls /", b"/bin/ls: /: not found", b"[exit 1]"], "a trusted program started by an untrusted one gets no root")
     step(b"busybox env /bin/ls /mnt/store\n", [b"$ busybox env /bin/ls /mnt/store", b"/bin/ls: /mnt/store: not found", b"[exit 1]"], "... and no volume")
     step(b"busybox env /bin/probe\n", [b"$ busybox env /bin/probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -5"],
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
          "a child started by a program sees what a program started by the shell sees")
     # Ctrl-C ends the whole chain, not only the program the shell started
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")

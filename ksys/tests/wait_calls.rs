@@ -66,8 +66,6 @@ fn world() -> W {
         stopped: false,
         threads_alive: 0,
         job: JobId::ROOT,
-        table_charge: Default::default(),
-        charge_end: Default::default(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,

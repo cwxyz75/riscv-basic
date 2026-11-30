@@ -274,6 +274,93 @@ int posix2_test(void) {
         CHECK(mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOSYS, "PROT_NONE is not supported");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
+    {
+        /* OD188: a program's job at one of its limits (here the objects, the regions or the kernel bytes: every anonymous mapping is a VMO,
+           a region and, since T294, the kernel bytes of the VMO's record) is QUOTA to the kernel and ENOMEM to C, the same errno as a machine
+           that has no memory to give (NO_MEMORY); the program is refused, not ended, and has the room back when it gives the mappings up. */
+        enum { MANY = 4000 };
+        static void *maps[MANY];
+        int made = 0;
+        errno = 0;
+        for (; made < MANY; made++) {
+            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) break;
+            maps[made] = p;
+        }
+        CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
+        for (int i = 0; i < made; i++) munmap(maps[i], 4096);
+        void *again = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(again != MAP_FAILED, "and the job has its room back once they are unmapped");
+        if (again != MAP_FAILED) munmap(again, 4096);
+    }
+    {
+        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
+           has memory) and not ENOSPC (a volume has no room). */
+        static char chunk[64 * 1024];
+        memset(chunk, 'q', sizeof chunk);
+        /* Four files of 1.5 MiB (24 writes each: under the 4 MiB a file may hold) so the quota is reached in the middle of the third, not at the
+           end of a file: what stops the writer is the account's 4 MiB, and nothing about a file's own maximum. */
+        int fd[4];
+        char name[4][16];
+        long total = 0;
+        int err = 0, opened = 0;
+        for (int f = 0; f < 4; f++) {
+            snprintf(name[f], sizeof name[f], "/tmp/quota-%d", f);
+            fd[f] = open(name[f], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd[f] >= 0) opened++;
+        }
+        for (int f = 0; f < 4 && !err; f++) {
+            for (int i = 0; i < 24 && !err; i++) {
+                ssize_t n = write(fd[f], chunk, sizeof chunk);
+                if (n < 0) err = errno;
+                else total += n;
+            }
+        }
+        CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+        int gone = 1;
+        for (int f = 0; f < 4; f++) {
+            close(fd[f]);
+            if (unlink(name[f]) != 0) gone = 0;
+        }
+        CHECK(gone, "the files go");
+        int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
+        close(fc);
+        unlink("/tmp/quota-c");
+    }
     printf("posix2: %d failures\n", failures);
     return failures;
+}
+
+/* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a
+ * fault on a page that the job could not pay for: the heap's memory is charged when it is made (an arena is a VMO, charged whole), so a block
+ * that `malloc` returned is there, end to end. Run by the suite in a job of a few megabytes (`ctest memlimit`); the return value says which
+ * check failed (0: none), and a fault would end the program with the kernel's fault code instead. */
+int memlimit_test(void) {
+    enum { MAX = 8192, BLOCK = 64 * 1024 };
+    static void *blocks[MAX];
+    int n = 0;
+    errno = 0;
+    for (; n < MAX; n++) {
+        void *p = malloc(BLOCK);
+        if (!p) break;
+        blocks[n] = p;
+    }
+    if (n == 0) return 1;     /* not even one block */
+    if (n == MAX) return 2;   /* never refused: the job's limit did not apply */
+    if (errno != ENOMEM) return 3;
+    /* every page of every block is there to be written (an uncharged page would be a fault here) */
+    for (int i = 0; i < n; i++)
+        for (long off = 0; off < BLOCK; off += 4096) ((volatile unsigned char *)blocks[i])[off] = (unsigned char)i;
+    for (int i = 0; i < n; i++)
+        if (((volatile unsigned char *)blocks[i])[0] != (unsigned char)i) return 4;
+    errno = 0;
+    if (calloc(1, BLOCK) != NULL || errno != ENOMEM) return 5;
+    errno = 0;
+    if (realloc(blocks[0], 4 * 1024 * 1024) != NULL || errno != ENOMEM) return 6;
+    for (int i = 0; i < n; i++) free(blocks[i]);
+    void *again = malloc(BLOCK);
+    if (!again) return 7;     /* the memory is the heap's again */
+    free(again);
+    return 0;
 }

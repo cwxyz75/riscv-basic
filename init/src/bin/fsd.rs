@@ -34,12 +34,13 @@ use svc::Limits as Limits2;
 /// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
 /// replies held for clients that have no room (all connections together). With the file quota (8 MiB), the
 /// name budget (2 MiB) and this, the worst case fits the heap; a connection that would push the total over is
-/// dropped. (Per-account limits come with the `Account` op; every connection is in the root account for now.)
+/// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
 const POOL: Limits2 = Limits2 {
     conns: 200,
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -112,12 +113,13 @@ fn err_status(e: Error, name_len: usize) -> i32 {
     }
 }
 
-/// The status for a failure of any kind: the filesystem's own errors as `memfsd` reports them, a full volume as `QUOTA`, a
+/// The status for a failure of any kind: the filesystem's own errors as `memfsd` reports them, a full volume as `NO_SPACE`, a
 /// failed or damaged disk as `IO_ERROR`.
 fn fstat(e: FsError, name_len: usize) -> i32 {
     match e {
+        FsError::Fs(Error::Quota) => status::NO_SPACE, // the volume-wide caps (nodes, metadata, bytes): the volume is full
         FsError::Fs(e) => err_status(e, name_len),
-        FsError::NoSpace => status::QUOTA,
+        FsError::NoSpace => status::NO_SPACE,
         FsError::Corrupt | FsError::Io => status::IO_ERROR,
     }
 }
@@ -135,6 +137,11 @@ impl Service for Server {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
     }
 
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
@@ -181,6 +188,7 @@ impl Server {
             held_bytes: 256 * 1024,
             inflight: 16,
             stream_bytes: 0,
+            file_bytes: u32::MAX,
         };
         let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
             sys::handle_close(hs[0]);
@@ -403,6 +411,7 @@ impl Server {
                     path,
                     req.flags,
                     req.rights,
+                    false,
                     endpoint.unwrap(),
                 );
                 match st {
@@ -415,7 +424,10 @@ impl Server {
             }
             op::ACCOUNT => {
                 // A clone that is the root of a new account (R-SPEC.md section 3): `a` is the connection
-                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers.
+                // limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes held for slow readers. The rights field names the new
+                // root's rights, which may not exceed this connection's (refused as a `Clone` is; OD194). They are the connection's
+                // nominal rights (the open skips the node's own restrictions, which the data layer enforces whatever a connection
+                // says: a root with every right on a read-only node writes nothing there).
                 if req.rights & !conn_rights != 0 {
                     close_ep(endpoint);
                     self.send(key, txid, denied, 0, &[], None);
@@ -426,11 +438,20 @@ impl Server {
                     self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
+                // `c`, the file bytes (OD197): this server holds none, so it is checked against the account's and otherwise ignored
+                let Some(file_bytes) = proto::file::account_file_bytes(req.payload)
+                    .and_then(Limits2::file_bytes_from_wire)
+                else {
+                    close_ep(endpoint);
+                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return;
+                };
                 let limits = Limits2 {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
                     stream_bytes: 0,
+                    file_bytes,
                 };
                 let parent = self
                     .core
@@ -457,6 +478,7 @@ impl Server {
                     &[],
                     0,
                     req.rights,
+                    true,
                     endpoint.unwrap(),
                 ) {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
@@ -828,6 +850,7 @@ impl Server {
         path: &[u8],
         fl: u16,
         want: u32,
+        same_rights: bool,
         endpoint: u64,
     ) -> Result<u8, i32> {
         let denied = Status::AccessDenied.code();
@@ -893,10 +916,10 @@ impl Server {
         // Asking to write something read-only is refused (rights only shrink, and a read-only
         // node never grants WRITE or CREATE).
         let readonly = self.fs.is_readonly(target).unwrap_or(true);
-        if readonly && want & (pr::WRITE | pr::CREATE) != 0 {
+        if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
             return undo(self, denied);
         }
-        if !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
+        if !same_rights && !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
             return undo(self, status::BAD_REQUEST);
         }
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {

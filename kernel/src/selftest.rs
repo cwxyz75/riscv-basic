@@ -444,11 +444,18 @@ fn frame_database_is_sane() -> Outcome {
 fn region(va: u64, pages: u64, perms: Perms) -> u64 {
     let k = kmem::get_as();
     let id = k.vmos.create(k.jobs, pages);
+    // (the region's page tables are built and charged to the root job when it is mapped, as `process_map` does it: T297)
+    k.aspace
+        .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, va, pages)
+        .expect("reserve_tables");
     k.aspace
         .map_region(k.vmos, va, pages, id, 0, perms)
         .expect("map_region");
     id
 }
+
+/// The most pages any region of these tests has: `teardown` gives back the tables of that many pages from each start.
+const REGION_PAGES_MAX: u64 = 8;
 
 fn teardown(vmo: u64, starts: &[u64]) {
     let k = kmem::get_as();
@@ -456,6 +463,8 @@ fn teardown(vmo: u64, starts: &[u64]) {
         k.aspace
             .unmap_region(k.mm, k.vmos, k.jobs, s)
             .expect("unmap_region");
+        k.aspace
+            .release_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, s, REGION_PAGES_MAX);
     }
     trap::flush_tlb();
     k.vmos.release(k.mm, k.jobs, vmo).expect("destroy vmo");
@@ -469,10 +478,18 @@ fn lazy_commit_on_read() -> Outcome {
     balanced(|| {
         let before = free();
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
-        ensure_eq(free(), before, "creating a region allocates nothing")?;
+        // the level-1 and level-0 tables under an empty slot are built with the region (T297), and no data page
+        ensure_eq(
+            before - free(),
+            2,
+            "creating a region builds its tables and allocates nothing else",
+        )?;
         ensure_eq(read(LAZY_TEST_BASE + 8), 0, "a fresh page reads as zero")?;
-        // one data page, plus the level-1 and level-0 tables under an empty slot
-        ensure_eq(before - free(), 3, "frames taken by the first fault")?;
+        ensure_eq(
+            before - free(),
+            3,
+            "the first fault takes one data page and no table",
+        )?;
         teardown(vmo, &[LAZY_TEST_BASE]);
         Ok(())
     })
@@ -567,6 +584,9 @@ fn shared_vmo_is_one_memory() -> Outcome {
         let vmo = region(a, 2, Perms::RW);
         {
             let k = kmem::get_as();
+            k.aspace
+                .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, b, 2)
+                .map_err(|e| format!("reserve_tables b: {e:?}"))?;
             k.aspace
                 .map_region(k.vmos, b, 2, vmo, 0, Perms::R)
                 .map_err(|e| format!("map_region b: {e:?}"))?;

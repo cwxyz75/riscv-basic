@@ -277,6 +277,28 @@ pub fn app_main() -> i32 {
             unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
             return 0;
         }
+        111 => {
+            // T297: a RESERVE VMO: a page the process committed is there to be written, and a page nobody committed is not: a clean fault ends the
+            // process (exit code -1001), at the second write; a failure before it is a different code.
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESERVE);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            const BASE: usize = 0x560_0000;
+            if rt::sys::process_map(me, v, BASE as u64, 0, 4 * 4096, 3).status != 0 {
+                return -2;
+            }
+            if rt::sys::vmo_commit(v, 0, 4096).status != 0 {
+                return -3;
+            }
+            // SAFETY: the first page is mapped read-write in this process, and committed.
+            unsafe { core::ptr::write_volatile(BASE as *mut u8, 1) };
+            // SAFETY: deliberately a write to a page nobody committed: the kernel must refuse and end this process.
+            unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
+            return 0;
+        }
         110 => {
             // MM9: a reader of a pager's VMO. The parent sends the VMO; map it and read a byte of page 3 (which waits for the pager), and
             // exit with that byte.
@@ -344,21 +366,120 @@ pub fn app_main() -> i32 {
                 rt::sys::thread_yield();
             }
         }
+        // T294: the kernel memory one kind of record costs. Make threads (104), VMOs (105) or mappings (106) until the job says no, then stay
+        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (`job_info` 8).
+        104 => {
+            extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                loop {
+                    rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+                }
+            }
+            let me = rt::sys::process_self().a1 as u64;
+            loop {
+                let rec = rt::SpawnArgs {
+                    entry: sleeper as *const () as usize as u64,
+                    flags: rt::abi::spawn::DETACHED,
+                    ..Default::default()
+                };
+                if rt::sys::thread_spawn(me, &rec).status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        105 => {
+            loop {
+                if rt::sys::vmo_create(1).status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        106 => {
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create(1);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            let mut at = 0x1_0000_0000u64;
+            loop {
+                if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
+                    break;
+                }
+                // (two pages apart, so that none merges and they share their page tables: each mapping is a region record, charged to the job as kernel
+                // bytes, which end the loop, not the page limit: T297 round 2)
+                at += 8192;
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        109 => {
+            // new page tables for ever: one page mapped and touched in each gigabyte, a yield between (the faults of a live process
+            // allocate its tables with no big lock: T294's audit is taken while this runs)
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create(1);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            let mut i = 0u64;
+            while i < 240 {
+                let at = 0x1_0000_0000u64 + (i << 30);
+                if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
+                    break;
+                }
+                // SAFETY: the page at `at` was just mapped read-write in this process.
+                unsafe { core::ptr::write_volatile(at as *mut u64, i) };
+                rt::sys::thread_yield();
+                i += 1;
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        108 => {
+            // nothing: the baseline a launched child costs
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        107 => {
+            // processes (created, never started) until the job says no
+            loop {
+                if rt::sys::process_create().status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
         30 => {
-            // S4.5: a memory hog. Write one page after another (new VMOs as needed) until the
-            // job's page limit says no; the exit code is how many pages it got.
+            // S4.5: a memory hog. Commit and write one page after another (new RESERVE VMOs as needed: an ordinary one is charged its whole
+            // size when it is made, T297) until the job's page limit says no; the exit code is how many pages it got.
             let mut pages = 0i32;
             loop {
-                let v = rt::sys::vmo_create(256);
+                let v = rt::sys::vmo_create_flags(256, 0, rt::abi::vmo_flags::RESERVE);
                 if v.status != 0 {
-                    return if v.status == -5 { pages } else { -1 };
+                    return if v.status == -15 { pages } else { -1 };
                 }
                 let vmo = v.a1 as u64;
                 let buf = [1u8; 4096];
                 for page in 0..256u64 {
+                    let c = rt::sys::vmo_commit(vmo, page * 4096, 4096).status;
+                    if c != 0 {
+                        return if c == -15 { pages } else { -2 };
+                    }
                     let w = rt::sys::vmo_write(vmo, page * 4096, buf.as_ptr(), 4096);
                     if w.status != 0 {
-                        return if w.status == -5 { pages } else { -2 };
+                        return if w.status == -15 { pages } else { -3 };
                     }
                     pages += 1;
                 }
@@ -381,7 +502,7 @@ pub fn app_main() -> i32 {
             {
                 code |= 2;
             }
-            if rt::sys::process_create().status == -5 {
+            if rt::sys::process_create().status == -15 {
                 code |= 4;
             }
             return code;
@@ -422,7 +543,7 @@ pub fn app_main() -> i32 {
             loop {
                 let r = rt::sys::process_create();
                 if r.status != 0 {
-                    return if r.status == -5 { made } else { -1 };
+                    return if r.status == -15 { made } else { -1 };
                 }
                 made += 1;
             }
@@ -440,7 +561,7 @@ pub fn app_main() -> i32 {
             if first.status == 0 {
                 code |= 1;
             }
-            if second.status == -5 {
+            if second.status == -15 {
                 code |= 2;
             }
             return code;
@@ -453,7 +574,7 @@ pub fn app_main() -> i32 {
             loop {
                 let pair = rt::sys::socket_create();
                 if pair.status != 0 {
-                    return if pair.status == -5 {
+                    return if pair.status == -15 {
                         (queued / 1024) as i32
                     } else {
                         -1
@@ -462,7 +583,7 @@ pub fn app_main() -> i32 {
                 for _ in 0..32 {
                     let w = rt::sys::socket_write(pair.a1 as u64, block.as_ptr(), block.len());
                     if w.status != 0 {
-                        return if w.status == -5 {
+                        return if w.status == -15 {
                             (queued / 1024) as i32
                         } else {
                             -2
@@ -479,7 +600,7 @@ pub fn app_main() -> i32 {
             loop {
                 let e = rt::sys::event_create();
                 if e.status != 0 {
-                    return if e.status == -5 { made } else { -1 };
+                    return if e.status == -15 { made } else { -1 };
                 }
                 made += 1;
             }
@@ -2152,7 +2273,9 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
             return true;
         }
         use rt::abi::status::Status as St;
-        let waitable = w.status == St::ShouldWait as i32 || w.status == St::NoMemory as i32;
+        let waitable = w.status == St::ShouldWait as i32
+            || w.status == St::NoMemory as i32
+            || w.status == St::Quota as i32;
         if !waitable || rt::sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0 {
             rt::sys::handle_close(hs[0]);
             rt::sys::handle_close(hs[1]);

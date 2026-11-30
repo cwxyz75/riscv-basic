@@ -55,6 +55,19 @@ pub fn app_main() -> i32 {
     let Ok(entries) = proto::bootimg::parse(&img) else {
         return 5;
     };
+    // The job the launcher makes each program's job in (T294: it has no other way to give a program a job of its own, so it refuses to run
+    // without one): under the root, no limits of its own (each program's job has its own).
+    // (only the job: `own_powers` would make a resource handle too, which nothing here would close)
+    let root = rt::sys::job_root();
+    if root.status != 0 {
+        return 8;
+    }
+    let root = root.a1 as u64;
+    let programs = rt::sys::job_create(root, &rt::sys::NO_LIMITS);
+    if programs.status != 0 {
+        return 8;
+    }
+    let programs = programs.a1 as u64;
     // Start the launcher with `rt::spawn` (the first services cannot use one).
     let Some(launcher_entry) = entries.iter().find(|e| e.name == b"bin/launcher") else {
         return 9;
@@ -70,13 +83,14 @@ pub fn app_main() -> i32 {
     };
     let launcher_startup = proto::startup::Startup {
         args: alloc::vec![b"launcher".to_vec()],
-        roles: alloc::vec![(Role::ServiceLaunch, 0)],
+        roles: alloc::vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
         ..proto::startup::Startup::default()
     };
     let Ok(lbytes) = launcher_startup.encode() else {
         return 11;
     };
-    let Ok(_launcher_proc) = rt::spawn::spawn(launcher_img, &lbytes, &[launcher_end]) else {
+    let Ok(_launcher_proc) = rt::spawn::spawn(launcher_img, &lbytes, &[launcher_end, programs])
+    else {
         return 12;
     };
     // Start the filesystem server the same way: it gets its root channel and the boot image.
@@ -360,7 +374,8 @@ fn fs_error(what: &str, path: &[u8], status: i32) -> String {
         st::IS_DIRECTORY => "is a directory",
         st::NOT_DIRECTORY => "not a directory",
         -3 => "access denied",
-        st::QUOTA => "no space",
+        st::NO_SPACE => "no space",
+        st::QUOTA => "over quota",
         _ => "error",
     };
     alloc::format!("{what}: {}: {why}\n", String::from_utf8_lossy(path))
@@ -1071,6 +1086,10 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
 /// Start the session manager and wait for it (T128). `init` keeps the kernel's first-process authority and gives `sessiond`
 /// handles to the root job, the root resource, the boot image and the serial line, and nothing else: it never holds a profile
 /// text, a password or a verifier. `sessiond` ends the system by exiting 0 (a `halt`); any other code is a failure.
+/// What the root services may hold together (processes, threads, pages, jobs, objects, queued bytes): the session manager and the
+/// authentication service, 64 MiB of memory between them.
+const SERVICES_LIMITS: [u64; 6] = [8, 64, 16384, 64, 4000, 1536 * 1024];
+
 fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     use rt::abi::rights::Rights;
     use rt::sys;
@@ -1131,7 +1150,16 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     let Ok(bytes) = startup.encode() else {
         return 53;
     };
-    let Ok(p) = rt::spawn::spawn(&bin, &bytes, &[image, ser, j, r]) else {
+    // The root services (the session manager and the authentication service it starts) run in a job of their own, with limits (T294): what
+    // they hold is charged to it and bounded, not an unlimited share of the root job. (Each session's job is made under the root, not under
+    // this one: the sessions are bounded by their own limits.)
+    let services = sys::job_create(job.a1 as u64, &SERVICES_LIMITS);
+    if services.status != 0 {
+        return 56;
+    }
+    let spawned = rt::spawn::spawn_in(&bin, &bytes, &[image, ser, j, r], services.a1 as u64);
+    sys::handle_close(services.a1 as u64);
+    let Ok(p) = spawned else {
         return 54;
     };
     let w = sys::object_wait(p, rt::abi::signals::TERMINATED, u64::MAX);

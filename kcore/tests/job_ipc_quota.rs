@@ -73,7 +73,7 @@ fn objects_are_counted_refused_at_the_limit_and_credited_when_destroyed() {
     let (a, b) = w.channel(j).unwrap();
     let (_c, _d) = w.channel(j).unwrap();
     assert_eq!(w.used(j, Resource::Objects), 4);
-    assert_eq!(w.channel(j).err(), Some(Status::NoMemory), "a fifth object");
+    assert_eq!(w.channel(j).err(), Some(Status::Quota), "a fifth object");
     assert_eq!(w.used(j, Resource::Objects), 4, "a refusal charges nothing");
     assert_eq!(
         w.used(JobId::ROOT, Resource::Objects),
@@ -83,7 +83,7 @@ fn objects_are_counted_refused_at_the_limit_and_credited_when_destroyed() {
     // one end closed: that object dies, its credit is applied by the next charging call, but one
     // object of room is not enough for a pair
     w.table.close(&mut w.reg, a).unwrap();
-    assert_eq!(w.channel(j).err(), Some(Status::NoMemory));
+    assert_eq!(w.channel(j).err(), Some(Status::Quota));
     w.table.close(&mut w.reg, b).unwrap();
     assert!(
         w.channel(j).is_ok(),
@@ -128,7 +128,7 @@ fn queued_channel_bytes_are_charged_to_the_endpoint_job_and_credited_on_read() {
         sent += 1;
         assert!(sent < 20, "the job's budget never applied");
     }
-    assert_eq!(w.send(tx, 100), Err(Status::NoMemory));
+    assert_eq!(w.send(tx, 100), Err(Status::Quota));
     assert!(w.used(j, Resource::IpcBytes) <= 1000);
     assert_eq!(sent as u64, 1000 / one, "as many as the budget holds");
     // reading gives each message's cost back, and then there is room again
@@ -181,7 +181,7 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
     };
     assert_eq!(wr(&mut w, 600), Ok(600));
     assert_eq!(wr(&mut w, 600), Ok(400), "clipped to the room left");
-    assert_eq!(wr(&mut w, 1), Err(Status::NoMemory));
+    assert_eq!(wr(&mut w, 1), Err(Status::Quota));
     assert_eq!(w.used(j, Resource::IpcBytes), 1000);
     let got = ipc::socket_read_in(&mut w.reg, &w.table, b, 500, &mut w.jobs).unwrap();
     assert_eq!(got.len(), 500);

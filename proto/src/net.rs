@@ -5,6 +5,7 @@
 //! messages with transaction ids; an **endpoint channel** carries the datagram messages. Authority is which name a program's
 //! view contains, not an identity: the class of a connection decides which operations and flags it may use.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
@@ -119,6 +120,38 @@ pub mod limits {
     pub const STREAM_RCV_BUF_MAX: u32 = 65_535;
     /// Posted accepts one listener may hold.
     pub const POSTED_ACCEPTS_MAX: usize = 16;
+}
+
+/// Every request of the network protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
+/// `docs/reference/REQUEST-IDS.md`). The service connection's requests come first; the endpoint channel's messages (`ep`) are
+/// datagrams with no reply.
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("net::INFO", op::INFO, Retry::ReadOnly),
+    ("net::OPEN", op::OPEN, Retry::Id),
+    ("net::SET_CONFIG", op::SET_CONFIG, Retry::Id),
+    ("net::CLEAR_CONFIG", op::CLEAR_CONFIG, Retry::Id),
+    ("net::GET_ARP", op::GET_ARP, Retry::ReadOnly),
+    ("net::GET_STATS", op::GET_STATS, Retry::ReadOnly),
+];
+
+/// The endpoint channel's client-to-stack messages (`net::ep::...`): no reply, so nothing waits and nothing times out.
+pub const EP_REQUESTS: &[(&str, u8, Retry)] = &[
+    ("net::ep::SEND_UDP", ep::SEND_UDP, Retry::NoReply),
+    ("net::ep::SEND_ECHO", ep::SEND_ECHO, Retry::NoReply),
+    ("net::ep::CONNECT", ep::CONNECT, Retry::NoReply),
+    ("net::ep::ABORT", ep::ABORT, Retry::NoReply),
+    ("net::ep::SET_OPTION", ep::SET_OPTION, Retry::NoReply),
+    ("net::ep::ACCEPT", ep::ACCEPT, Retry::NoReply),
+];
+
+/// How `op` of a service connection is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a service request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
 }
 
 pub const REQUEST_HEADER: usize = 8;

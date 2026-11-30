@@ -138,6 +138,8 @@ pub fn why(status: i32) -> &'static str {
         st::NOT_DIRECTORY => "not a directory",
         st::BAD_REQUEST | st::NAME_TOO_LONG => "bad path",
         -3 => "access denied",
+        st::NO_SPACE => "no space left",
+        st::QUOTA => "over quota",
         _ => "error",
     }
 }

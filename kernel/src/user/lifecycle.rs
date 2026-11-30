@@ -82,11 +82,7 @@ fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
             .expect("a process lives while one of its threads does");
         // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
         // no table yet): clamp it now (PR1; review of task 8).
-        let max = kmem::jobs()
-            .jobs
-            .sched(p.job)
-            .map_or(63, |j| j.max_prio)
-            .max(1);
+        let max = kmem::jobs().jobs.sched(p.job).map_or(63, |j| j.max_prio);
         let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
         if late_clamp {
             thread::set_priority(thread::current(), max);
@@ -217,9 +213,11 @@ pub(super) fn teardown(pid: u64) -> i32 {
     super::wake::cleanup_dead();
     crate::iommu::drain();
     dying::note(pid, dying::Stage::Memory);
-    teardown_memory(process);
+    teardown_memory(pid, process);
     dying::done(pid);
     crate::bkl::reacquire(depth);
+    #[cfg(debug_assertions)]
+    crate::ledger::debug_check();
     kmem::flush_tlb();
     notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
     code
@@ -233,6 +231,15 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
         if let Some(p) = process.as_ref() {
+            // (the frame ledger counts it until its job is credited: T294)
+            // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
+            // touch builds no table)
+            let (charge, regions) = {
+                let _as = klock::aslock::AsCell::hold(&p.aspace);
+                let a = p.aspace.held_ref();
+                (a.table_pages().saturating_add(1), a.regions_paid())
+            };
+            crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
             if !p.live_tids.is_empty() {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
@@ -256,6 +263,15 @@ const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process, code: i32) {
+    // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
+    // leave nothing unreachable for the sweep to collect, and a process of that kind costs no pass over every live object: a program that makes processes
+    // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
+    // the program, which is credited last, came back that much later)
+    let leaves_nothing = process.state == ProcState::Created
+        && process.handles.is_empty()
+        && process.kernel_end.is_none()
+        && process.exc_channel.is_none()
+        && process.live_tids.is_empty();
     // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them.
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
@@ -284,25 +300,28 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
     // what the machine's barrier is for). Any sweep that began after the drain above collects what this process left, whoever began it: a running sweep
     // is helped a slice at a time, and one is begun only when none has begun since the drain (T265, T278: many processes ending at once share sweeps
     // instead of each running a pass over every live object after the others).
-    loop {
-        let covered = locked_state(|s| {
-            match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active()) {
-                kcore::object::CollectStep::Covered => true,
-                kcore::object::CollectStep::Help => {
-                    let _ = s.sweep_slice(TEARDOWN_SWEEP);
-                    false
+    if !leaves_nothing {
+        loop {
+            let covered = locked_state(|s| {
+                match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active())
+                {
+                    kcore::object::CollectStep::Covered => true,
+                    kcore::object::CollectStep::Help => {
+                        let _ = s.sweep_slice(TEARDOWN_SWEEP);
+                        false
+                    }
+                    kcore::object::CollectStep::Start => {
+                        // (with no room for the root list no sweep begins, T177: tried again after the window)
+                        let _ = s.sweep_start();
+                        false
+                    }
                 }
-                kcore::object::CollectStep::Start => {
-                    // (with no room for the root list no sweep begins, T177: tried again after the window)
-                    let _ = s.sweep_start();
-                    false
-                }
+            });
+            if covered {
+                break;
             }
-        });
-        if covered {
-            break;
+            irq::window();
         }
-        irq::window();
     }
     // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section)
     while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
@@ -322,24 +341,26 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
 const TEARDOWN_CHUNK: u64 = 64;
+/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4).
+const TEARDOWN_TABLES: u64 = 64;
 
 /// Free the memory of a process that is gone from the table (L19). **No big kernel lock**: the process is private to this thread (nothing can fault in
 /// its space, no call can name it), so what is left is the memory locks, taken for one chunk of at most `TEARDOWN_CHUNK` pages at a time and let go
 /// between chunks, which are switch points even for a caller whose trap left interrupts off, so that no section is proportional to what the process
 /// mapped or owned. Each chunk is shot down before its locks are let go (TLB2).
 #[inline(never)]
-pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
+pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (the process stays in its box while the teardown works on it: only the end takes its cell out, KT13)
     let mut process = process;
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    teardown_mappings(aspace);
+    teardown_mappings(pid, aspace);
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
     super::calls::drain_dying();
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_credits(&process);
+    teardown_credits(pid, &process);
     // (the cell is taken by a reference of its own, and the record is dropped in its box: `into_inner` would copy the whole record onto this
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
@@ -349,7 +370,7 @@ pub(super) fn teardown_memory(process: kcore::fbox::FBox<Process>) {
 
 /// `teardown_memory`, part 1.
 #[inline(never)]
-fn teardown_mappings(mut aspace: kcore::aspace::AddressSpace) {
+fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a switch point (X4: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick's switch is taken)
@@ -368,12 +389,30 @@ fn teardown_mappings(mut aspace: kcore::aspace::AddressSpace) {
         }
         irq::window();
     }
+    crate::ledger::dying_tables_freeing(pid);
+    loop {
+        // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
+        let was = irq::save_and_disable();
+        let done = {
+            let k = kmem::mem();
+            let done = aspace.destroy_tables_chunk(k.mm, TEARDOWN_TABLES);
+            crate::smp::shootdown();
+            done
+        };
+        irq::restore(was);
+        irq::without(|| {});
+        if done {
+            break;
+        }
+        irq::window();
+    }
     {
-        // the tables go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
+        // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         {
             let k = kmem::mem();
-            aspace.finish_destroy_user(k.mm, k.jobs);
+            aspace.finish_destroy_user(k.mm);
+            crate::ledger::dying_tables_freed(pid); // (in this section: the audit reads under the same locks)
             crate::smp::shootdown();
         }
         irq::restore(was);
@@ -426,17 +465,30 @@ fn teardown_vmos(process: &mut Process) {
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
-fn teardown_credits(process: &Process) {
+fn teardown_credits(pid: u64, process: &Process) {
     let k = kmem::mem();
-    let tables: u64 = process.table_charge.values().sum();
-    k.jobs.credit(process.job, Resource::Pages, tables);
+    // (the root and the tables of its regions, as `teardown_take` counted them)
+    let (pages, regions) = crate::ledger::dying_charge(pid);
+    k.jobs.credit(process.job, Resource::Pages, pages);
+    // (the records of the regions it still had: T297)
+    k.jobs.credit(
+        process.job,
+        Resource::KernelBytes,
+        regions.saturating_mul(kcore::job::REGION_RECORD_BYTES),
+    );
     k.jobs.credit(
         process.job,
         Resource::KernelBytes,
         process.handles.charged(),
     );
+    k.jobs.credit(
+        process.job,
+        Resource::KernelBytes,
+        kcore::job::PROCESS_RECORD_BYTES,
+    );
     k.jobs.credit(process.job, Resource::Processes, 1);
     k.jobs.release(process.job);
+    crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
@@ -451,9 +503,10 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
         .aspace
         .held_mut()
         .unmap_region(k.mm, k.vmos, k.jobs, st.region);
-    if let Some(tables) = p.table_charge.remove(&st.region) {
-        k.jobs.credit(p.job, Resource::Pages, tables);
-    }
+    let job = p.job;
+    p.aspace
+        .held_mut()
+        .release_tables(k.mm, k.jobs, job, st.region, st.len / 4096);
     // other harts may cache translations of the stack: they go before the frames can be reused
     crate::smp::shootdown();
     kmem::flush_tlb();
@@ -579,7 +632,7 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
 }
 
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
-/// leaves the table unable to grow, so the calls that insert handles say NO_MEMORY.
+/// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
 pub(super) fn settle_handle_table(growth_at_entry: u64) {
     // (the usual syscall grew no table anywhere while it ran: two loads and out, before the big lock is touched. `growth_at_entry` is the
     // count when this call began, kept by the call itself, so a thread that was switched to another hart meanwhile still compares its own)

@@ -245,6 +245,7 @@ fn make_slot(s: &mut Slots) -> Option<u32> {
     // (a hart that cached the entry while it was invalid and is handed the memory later takes a fault the kernel's trap handler answers with a local flush: T241)
     crate::arch::tlb_flush_all();
     s.next += 1;
+    NEXT_SLOT.store(s.next, core::sync::atomic::Ordering::Release);
     Some(slot)
 }
 
@@ -359,6 +360,16 @@ pub fn free_written(stack: KStack, word: usize, value: u64) {
 pub fn frames_held() -> usize {
     formula(slots().next as usize)
 }
+
+/// The stack pages the made slots hold, without the page-table frames under the window (those are counted with the kernel's table: the frame
+/// ledger's audit, T294).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot count is far below the window's, and a handful of pages each
+pub fn leaf_frames_held() -> usize {
+    NEXT_SLOT.load(core::sync::atomic::Ordering::Acquire) as usize * (PAGES as usize)
+}
+
+/// The slots made, mirrored for the frame ledger's audit, which reads it under `KPT` (a slot is made, and this set, with `KPT` held).
+static NEXT_SLOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The frames `made` slots hold: the stack pages, plus the page-table frames under them: one level-1 table for the window and one level-0
 /// table per 64 slots (2 MiB of window). The arithmetic is `kcore::kwindow::stack_window`, proved by Kani against a page-by-page count.

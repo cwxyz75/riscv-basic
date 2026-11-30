@@ -51,7 +51,7 @@ fn resolve<M: PhysMem>(
 
 /// The status a user copy reports for a fault the walk could not resolve (OD161; SYSCALLS.md, "Copying from and to user memory", whose
 /// table `kcore/tests/usercopy_status.rs` checks this against). A bad address is the status the caller would have met touching the memory
-/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion, SHOULD_WAIT only a page a pager owes. Every arm is
+/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), SHOULD_WAIT only a page a pager owes. Every arm is
 /// named: a new kind of fault must be given its status here, deliberately.
 pub fn fault_status(e: &FaultError) -> Status {
     match e {
@@ -65,8 +65,12 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::MapFailed(_) => Status::InvalidArgs,
         // (T233) a commit or copy that found no memory is real exhaustion, not the caller's bad address
         FaultError::NoMemory => Status::NoMemory,
+        // (OD188) the VMO's job, or one above it, is at its page or kernel-byte limit
+        FaultError::Quota => Status::Quota,
         // (MM9) the page is not supplied yet: the kernel asks the pager, waits, and the call answers "try again"
         FaultError::NeedPager(_) => Status::ShouldWait,
+        // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
+        FaultError::Uncommitted => Status::InvalidArgs,
     }
 }
 

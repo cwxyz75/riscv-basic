@@ -13,6 +13,7 @@
 //! job that pays (carried with the request, or, for `ClaimRng`, the job the connection is bound to), its reply names no address, and
 //! bus mastering comes on only after it, announced by a second message.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
@@ -93,6 +94,29 @@ pub const OP_CLAIM_PCI: u16 = 7;
 /// claimant holds across driver lifetimes, are made once by the first claim and must not be made again, and the claim must not be
 /// lost to another client between the drop and the new claim.)
 pub const OP_RECLAIM_NET: u16 = 8;
+/// Every request of the device manager's protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
+/// `docs/reference/REQUEST-IDS.md`).
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("devmgr::OP_OPEN_BLOCK", OP_OPEN_BLOCK, Retry::Id),
+    ("devmgr::OP_CONNECT", OP_CONNECT, Retry::Id),
+    ("devmgr::OP_CLAIM_NET", OP_CLAIM_NET, Retry::Id),
+    ("devmgr::OP_CLAIM_RNG", OP_CLAIM_RNG, Retry::Id),
+    ("devmgr::OP_CLAIM_RTC", OP_CLAIM_RTC, Retry::ReadOnly),
+    ("devmgr::OP_LIST_PCI", OP_LIST_PCI, Retry::ReadOnly),
+    ("devmgr::OP_CLAIM_PCI", OP_CLAIM_PCI, Retry::Id),
+    ("devmgr::OP_RECLAIM_NET", OP_RECLAIM_NET, Retry::Id),
+];
+
+/// How `op` is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
+}
+
 pub const REQUEST_LEN: usize = 8;
 pub const REPLY_LEN: usize = 8;
 

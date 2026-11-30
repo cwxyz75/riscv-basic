@@ -26,6 +26,7 @@ const POOL: svc::Limits = svc::Limits {
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 const HOLD_TIMEOUT: u64 = 30_000;
 /// Port keys with this bit set are listeners the registry watches (the runtime's connection keys count up
@@ -84,6 +85,11 @@ impl Service for Registry {
 
     fn core(&mut self) -> &mut Core<Conn> {
         &mut self.core
+    }
+
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
     }
 
     fn closed(&mut self, _conn: Conn) {}

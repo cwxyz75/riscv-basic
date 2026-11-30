@@ -537,6 +537,19 @@ pub fn frames_held() -> usize {
     grown + with_heaps(|h| h.slab.frames() + h.pool_count)
 }
 
+/// The pages of the grown heap, without the page-table frames under its window (those are counted with the kernel's table: the frame ledger's
+/// audit, T294), read under `KPT`, which `grow` holds while it maps and sets the size.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant
+pub fn grown_frames() -> usize {
+    GROWN_BYTES.load(Ordering::Relaxed) / PAGE_SIZE as usize
+}
+
+/// The slabs' frames and the pool's (the other frames the heap holds as memory).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts of the heap's pool and slabs
+pub fn pool_frames() -> usize {
+    with_heaps(|h| h.slab.frames() + h.pool_count)
+}
+
 /// The frames a grown heap of `bytes` holds in its window: its pages, plus the page-table frames under them (one level-1 table for the
 /// window and one level-0 table per 2 MiB). The arithmetic is `kcore::kwindow::heap_window`, proved by Kani against a page-by-page count.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant

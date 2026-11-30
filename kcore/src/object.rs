@@ -89,6 +89,11 @@ pub trait Object {
     fn charged_bytes(&self) -> usize {
         0
     }
+    /// The kernel heap the object's kind holds beyond its body and queued data (a VMO's slot and page index), charged to the job as `KernelBytes` with the
+    /// object and credited with it (T294).
+    fn record_bytes(&self) -> u64 {
+        0
+    }
 }
 
 struct Slot<T> {
@@ -132,7 +137,7 @@ pub struct Registry<T: Object> {
     ipc_cap: usize,
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
-    credits: Vec<(JobId, usize)>,
+    credits: Vec<(JobId, usize, u64)>,
     /// Objects whose signals or liveness may have changed since the last `take_dirty`, with a
     /// *forced* flag (a handle to the object was removed: waiters must re-validate). Slice W step 1;
     /// nothing consumes it yet.
@@ -586,12 +591,12 @@ impl<T: Object> Registry<T> {
     }
 
     /// The credits still owed, without applying them (an audit reads them: a job's usage minus these is what live objects hold).
-    pub fn pending_credits(&self) -> &[(JobId, usize)] {
+    pub fn pending_credits(&self) -> &[(JobId, usize, u64)] {
         &self.credits
     }
 
     /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
-    pub fn drain_credits(&mut self) -> alloc::vec::Drain<'_, (JobId, usize)> {
+    pub fn drain_credits(&mut self) -> alloc::vec::Drain<'_, (JobId, usize, u64)> {
         self.credits.drain(..)
     }
 
@@ -706,7 +711,8 @@ impl<T: Object> Registry<T> {
             slot.gen = slot.gen.saturating_add(1);
             self.log(id, false);
             if let Some(job) = charged {
-                self.credits.push((job, obj.charged_bytes()));
+                self.credits
+                    .push((job, obj.charged_bytes(), obj.record_bytes()));
             }
             if !retire {
                 self.free.push(id.index);
@@ -1050,7 +1056,8 @@ impl<T: Object> Registry<T> {
         self.dirty_log_doomed(id);
         let slot = &mut self.slots[index as usize];
         if let Some(job) = slot.job.take() {
-            self.credits.push((job, obj.charged_bytes()));
+            self.credits
+                .push((job, obj.charged_bytes(), obj.record_bytes()));
         }
         slot.refs = 0;
         let retire = slot.gen == u64::MAX;

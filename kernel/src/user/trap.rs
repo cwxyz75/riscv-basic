@@ -476,6 +476,11 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     if a[1] == 164 {
         return debug_phys_of(a);
     }
+    // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
+    if a[1] == 230 {
+        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
+        return Ok((Some(crate::ledger::stat()), None));
+    }
     locked_state(|s| debug_stat_locked(s, a))
 }
 
@@ -562,6 +567,14 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         } else {
             crate::kstack::slots_refused()
         };
+        #[cfg(all(feature = "release", not(feature = "release-suite")))]
+        return 0;
+    }
+    // 231 (T297 fixer; test kernels and the release-suite kernel, like 219 to 221; a release kernel answers 0): the number of the last reachability sweep begun
+    // (`ObjectTable::sweep_epoch`), so a test can say how many sweeps a stretch of teardowns ran
+    if a[1] == 231 {
+        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+        return s.objs.sweep_epoch();
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
@@ -1633,8 +1646,9 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
     else {
         return fail(Status::NotSupported);
     };
-    let Some(id) = dtb_vmo(blob, p.job) else {
-        return fail(Status::NoMemory);
+    let id = match dtb_vmo(blob, p.job) {
+        Ok(id) => id,
+        Err(e) => return fail(e),
     };
     let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let k = kmem::get();
@@ -1658,19 +1672,25 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 }
 
 /// The VMO of `resource_dtb`, charged to `job`: the tree's bytes with the firmware's seeds zeroed (HD1: they are the kernel's), scrubbed in a heap copy
-/// first so that no frame of the VMO ever holds them. `None`: no memory.
+/// first so that no frame of the VMO ever holds them. NO_MEMORY: no memory; QUOTA: the job is at a limit.
 #[inline(never)]
-fn dtb_vmo(blob: &[u8], job: JobId) -> Option<u64> {
+fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
     let pages = (blob.len() as u64).div_ceil(4096);
-    let copy = scrubbed_dtb(blob)?; // (first: a refusal leaves nothing to undo)
+    let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?; // (first: a refusal leaves nothing to undo)
     let k = kmem::get();
-    k.vmos.reserve_one().ok()?;
-    let id = k.vmos.create_in(k.jobs, pages, job);
-    if k.vmos.write(k.mm, k.jobs, id, 0, &copy).is_err() {
+    k.vmos.reserve_one()?;
+    let id = k.vmos.create_in(k.jobs, pages, job).map_err(|e| match e {
+        kcore::aspace::VmoError::Quota => Status::Quota,
+        _ => Status::NoMemory,
+    })?;
+    if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, &copy) {
         let _ = k.vmos.release(k.mm, k.jobs, id);
-        return None;
+        return Err(match e {
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        });
     }
-    Some(id)
+    Ok(id)
 }
 
 /// A heap copy of the device tree with the firmware's seeds zeroed (HD1). `None`: no memory for it (a call-driven allocation of the tree's size, class
