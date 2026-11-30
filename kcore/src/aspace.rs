@@ -620,8 +620,9 @@ struct SlotTable {
 /// Slots in a chunk of a `SlotTable`.
 const SLOT_CHUNK: usize = 64;
 
-/// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for, whatever the number of VMOs (OD203, T305 A;
-/// `kcore/tests/vmo_table_alloc.rs` holds it).
+/// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for (OD203, T305 A; `kcore/tests/vmo_table_alloc.rs`
+/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, so it stays below a chunk up to about 65,000 VMOs and grows past it
+/// slowly (48 KiB at 2,048 chunks).
 pub const VMO_SLOT_CHUNK_BYTES: usize = SLOT_CHUNK * core::mem::size_of::<VmoSlot>();
 
 impl SlotTable {
@@ -914,7 +915,13 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free_head - 1 is a slot of the table (a free slot is never removed from it)
     fn pop_free(&mut self) -> Option<usize> {
         let i = (self.free_head as usize).checked_sub(1)?;
-        let slot = self.slots.get_mut(i)?;
+        let slot = self.slots.get_mut(i);
+        debug_assert!(
+            slot.as_ref()
+                .is_some_and(|s| s.vmo.is_none() && s.dying.is_none()),
+            "the free list's head is an empty slot of the table"
+        );
+        let slot = slot?;
         self.free_head = core::mem::replace(&mut slot.free_next, 0);
         Some(i)
     }
