@@ -524,6 +524,14 @@ pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles
                 sys::handle_close(h);
             }
         }
+        // the account has no room for the entry, or the first outcome could not be kept: nothing was done for this request, so the
+        // connection ends (the client sees it end and knows) rather than answer wrongly or act twice
+        Begin::Quota | Begin::Lost => {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            service.core().close_conn(key);
+        }
     }
 }
 

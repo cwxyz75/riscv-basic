@@ -27,6 +27,9 @@ MODULES = {
     "clock": ("proto/src/clock.rs", None),
     "random": ("proto/src/random.rs", None),
 }
+# Modules of `proto` that define no request: the startup message, the boot image layout, the line discipline, the retry helpers.
+NON_REQUEST = {"lib", "startup", "bootimg", "tty", "retry"}
+MISMATCH = []
 CLASSES = {"read-only", "idempotent", "id", "no reply"}
 
 
@@ -84,8 +87,11 @@ def rust_tables():
     word = {"ReadOnly": "read-only", "Idempotent": "idempotent", "Id": "id", "NoReply": "no reply"}
     for mod, (path, _) in MODULES.items():
         src = read(path)
-        for m in re.finditer(r'\(\s*"([a-z:]+::[A-Z_0-9]+)",\s*[A-Za-z_:0-9]+,\s*Retry::(\w+),?\s*\)', src):
-            out[m.group(1)] = word[m.group(2)]
+        for m in re.finditer(r'\(\s*"([a-z:]+::[A-Z_0-9]+)",\s*([A-Za-z_:0-9]+),\s*Retry::(\w+),?\s*\)', src):
+            out[m.group(1)] = word[m.group(3)]
+            tok = m.group(2).split("::")[-1]
+            if tok != m.group(1).split("::")[-1]:
+                MISMATCH.append(f"proto: the REQUESTS row {m.group(1)} names the constant {m.group(2)}")
     return out
 
 
@@ -93,9 +99,14 @@ def problems():
     if not os.path.exists(os.path.join(ROOT, DOC)):
         return [f"{DOC} is missing (T296)"]
     errs = []
+    for f in sorted(os.listdir(os.path.join(ROOT, "proto/src"))):
+        stem = f[:-3] if f.endswith(".rs") else None
+        if stem and stem not in MODULES and stem not in NON_REQUEST:
+            errs.append(f"proto/src/{f}: a module of proto that is neither in scripts/request_ids.py MODULES nor in NON_REQUEST (T296)")
     src = source_requests()
     rows = doc_rows()
     tables = rust_tables()
+    errs.extend(MISMATCH)
     for name in sorted(src):
         if name not in rows:
             errs.append(f"{DOC}: the request {name} of proto is not in the inventory (T296)")

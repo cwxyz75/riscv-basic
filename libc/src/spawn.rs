@@ -406,24 +406,10 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
         return Err(25);
     }
-    // (unanswered at the half of the time: sent again once with the same id and the retry mark; OD189)
-    let start = sys::clock_get();
-    let deadline = start + 30_000;
-    let mut wait_until = start + 15_000;
-    let mut retried = false;
+    // (a terminal request is repeatable: the shell does it again, so it is not sent twice)
+    let deadline = sys::clock_get() + 30_000;
     loop {
-        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until).status != 0 {
-            if !retried {
-                retried = true;
-                wait_until = deadline;
-                let again = proto::retry::marked(&req);
-                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
-                    != 0
-                {
-                    return Err(25);
-                }
-                continue;
-            }
+        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline).status != 0 {
             return Err(110);
         }
         let mut buf = [0u8; 16];

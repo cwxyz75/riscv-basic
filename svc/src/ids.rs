@@ -18,12 +18,17 @@ pub const MAX_IDS: usize = 16;
 pub const ENTRY_BYTES: u32 = 32;
 /// The largest reply a table keeps. No request that needs an id has a larger one; a reply above it is not remembered.
 pub const MAX_OUTCOME: usize = 2048;
+/// What a request reserves when it begins, for its reply: most replies fit in it, so the charge that can fail comes **before** the
+/// server acts, and a request is refused (`Quota`) rather than answered and then forgotten.
+pub const RESERVE: u32 = 64;
 
 #[derive(Debug)]
 enum State {
     /// The request is being served: no reply yet (a retry waits for the one reply, which carries the same id).
     Pending,
     Done(Vec<u8>),
+    /// The reply was larger than the reserve and the account had no room for the rest: it was sent and is not kept.
+    Lost,
 }
 
 #[derive(Debug)]
@@ -44,6 +49,11 @@ pub enum Begin {
     Replay(Vec<u8>),
     /// A retry of a request still being served: do nothing, its one reply carries the same id.
     InFlight,
+    /// The account has no room for the entry: refuse the request (`QUOTA`) **without acting**.
+    Quota,
+    /// A retry of a request whose large reply could not be kept: the first outcome is unknown to the table (the runtime ends the
+    /// connection rather than act twice or answer wrongly).
+    Lost,
 }
 
 /// One connection's recent request outcomes.
@@ -100,6 +110,7 @@ impl IdTable {
                 return match &e.state {
                     State::Done(bytes) => Begin::Replay(bytes.clone()),
                     State::Pending => Begin::InFlight,
+                    State::Lost => Begin::Lost,
                 };
             }
             // a different request that reuses the id: the old outcome is no longer the one this id names
@@ -108,19 +119,31 @@ impl IdTable {
         while self.entries.len() >= MAX_IDS {
             self.drop_entry(accounts, account, 0);
         }
+        // the entry's own cost and the reserve for its reply, charged now: from here on the reply can be kept
+        let need = ENTRY_BYTES + RESERVE;
+        while accounts.charge_held(account, need).is_err() {
+            match self
+                .entries
+                .iter()
+                .position(|v| !matches!(v.state, State::Pending))
+            {
+                Some(v) => self.drop_entry(accounts, account, v),
+                None => return Begin::Quota,
+            }
+        }
         self.entries.push_back(Entry {
             id,
             fp,
             state: State::Pending,
-            charged: 0,
+            charged: need,
         });
         Begin::New
     }
 
     /// The reply to request `id` has been sent: remember it (a reply for an id with no pending entry, which is a request that needed
-    /// none or was forgotten meanwhile, is ignored). The bytes are charged to `account`; if it has no room the connection's older
-    /// answered entries go first, and if it still has none the request is not remembered and `Quota` says so (the runtime ends the
-    /// connection, as for a reply it cannot hold).
+    /// none or was forgotten meanwhile, is ignored). A reply that fits the reserve is kept with nothing more to charge; a larger one
+    /// is charged the rest, the connection's older answered entries going first if the account has no room, and if it still has
+    /// none the entry becomes `Lost` (the reply was sent; a retry of it ends the connection). Never fails: the server has acted.
     pub fn record(
         &mut self,
         accounts: &mut Accounts,
@@ -135,25 +158,27 @@ impl IdTable {
             return Ok(());
         }
         if reply.len() > MAX_OUTCOME {
-            self.drop_entry(accounts, account, i);
+            self.entries[i].state = State::Lost;
             return Ok(());
         }
-        let need = ENTRY_BYTES + reply.len() as u32;
-        loop {
-            match accounts.charge_held(account, need) {
-                Ok(()) => break,
-                Err(e) => {
-                    // make room from the oldest answered entry (never the one being recorded)
-                    let victim = self
-                        .entries
-                        .iter()
-                        .position(|v| v.id != id && matches!(v.state, State::Done(_)));
-                    match victim {
-                        Some(v) => self.drop_entry(accounts, account, v),
-                        None => {
-                            let at = self.position(id).unwrap_or(0);
-                            self.drop_entry(accounts, account, at);
-                            return Err(e);
+        let extra = (reply.len() as u32).saturating_sub(RESERVE);
+        if extra != 0 {
+            loop {
+                match accounts.charge_held(account, extra) {
+                    Ok(()) => break,
+                    Err(_) => {
+                        let victim = self
+                            .entries
+                            .iter()
+                            .position(|v| v.id != id && matches!(v.state, State::Done(_)));
+                        match victim {
+                            Some(v) => self.drop_entry(accounts, account, v),
+                            None => {
+                                if let Some(i) = self.position(id) {
+                                    self.entries[i].state = State::Lost;
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -161,19 +186,22 @@ impl IdTable {
         }
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(reply.len()).is_err() {
-            accounts.release_held(account, need);
-            let at = self.position(id).unwrap_or(0);
-            self.drop_entry(accounts, account, at);
-            return Err(Refuse::Quota);
+            if extra != 0 {
+                accounts.release_held(account, extra);
+            }
+            if let Some(i) = self.position(id) {
+                self.entries[i].state = State::Lost;
+            }
+            return Ok(());
         }
         bytes.extend_from_slice(reply);
         // the victim search above may have moved the entry
         if let Some(i) = self.position(id) {
             let e = &mut self.entries[i];
             e.state = State::Done(bytes);
-            e.charged = need;
-        } else {
-            accounts.release_held(account, need);
+            e.charged += extra;
+        } else if extra != 0 {
+            accounts.release_held(account, extra);
         }
         Ok(())
     }

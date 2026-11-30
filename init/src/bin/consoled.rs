@@ -374,7 +374,7 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return;
                     }
-                    svc::Begin::InFlight => {
+                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
                         for &h in hs {
                             sys::handle_close(h);
                         }
@@ -411,6 +411,9 @@ impl Console {
             Ok((txid, Control::SetSize { cols, rows })) => {
                 self.tty.set_size(cols, rows);
                 self.reply(ch, txid, 0);
+                if id.is_some() {
+                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                }
             }
             Ok((txid, Control::GetSize)) => {
                 let (cols, rows) = self.tty.size();
@@ -477,7 +480,7 @@ impl Console {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return true;
                     }
-                    svc::Begin::InFlight => {
+                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
                         for &h in &handles[..nh] {
                             sys::handle_close(h);
                         }
@@ -517,6 +520,10 @@ impl Console {
                 }
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
+                if id.is_some() {
+                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let _ = self.term_ids.record(txid, &reply);
+                }
                 true
             }
         }

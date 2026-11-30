@@ -26,7 +26,7 @@ pub const REQUESTS: &[(&str, u16, Retry)] = &[
     ),
     ("console::OP_SET_MODE", OP_SET_MODE, Retry::Idempotent),
     ("console::OP_GET_MODE", OP_GET_MODE, Retry::ReadOnly),
-    ("console::OP_SET_SIZE", OP_SET_SIZE, Retry::Idempotent),
+    ("console::OP_SET_SIZE", OP_SET_SIZE, Retry::Id),
     ("console::OP_GET_SIZE", OP_GET_SIZE, Retry::ReadOnly),
     ("console::OP_QUERY_SIZE", OP_QUERY_SIZE, Retry::Idempotent),
     (

@@ -5,7 +5,7 @@
 //! `New`, and record the reply it sends. Its `acts` counter is the effect.
 
 use std::collections::BTreeMap;
-use svc::ids::{Begin, ENTRY_BYTES, MAX_IDS, MAX_OUTCOME};
+use svc::ids::{Begin, ENTRY_BYTES, MAX_IDS, MAX_OUTCOME, RESERVE};
 use svc::{Accounts, ConnTable, Limits, ROOT};
 
 const POOL: Limits = Limits {
@@ -54,7 +54,7 @@ impl Toy {
         };
         match begin {
             Begin::Replay(bytes) => Some(bytes),
-            Begin::InFlight => None,
+            Begin::InFlight | Begin::Quota | Begin::Lost => None,
             Begin::New => {
                 *self.acts.entry(id).or_default() += 1;
                 self.next_outcome = self.next_outcome.wrapping_add(1);
@@ -182,7 +182,7 @@ fn outcomes_are_charged_to_the_account_and_released() {
     for id in 1..=3u32 {
         s.request(k, id, id as u64, false).unwrap();
     }
-    let per = ENTRY_BYTES + 8;
+    let per = ENTRY_BYTES + RESERVE;
     assert_eq!(s.conns.ids_held(k).unwrap(), (3, 3 * per));
     assert_eq!(s.accounts.usage(acct).unwrap().1, 3 * per, "the account");
     assert_eq!(
@@ -208,7 +208,7 @@ fn outcomes_are_charged_to_the_account_and_released() {
 #[test]
 fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     // room for exactly two outcomes
-    let per = ENTRY_BYTES + 8;
+    let per = ENTRY_BYTES + RESERVE;
     let tight = Limits {
         held_bytes: 2 * per,
         ..POOL
@@ -222,14 +222,14 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
     assert_eq!(s.accounts.usage(acct).unwrap().1, 2 * per);
     let again = s.request(k, 1, 1, true).unwrap();
     assert_ne!(again, r1, "the oldest was forgotten for room");
-    // a reply the account cannot hold even with the table empty is refused
+    // an account that cannot hold even one entry refuses the request before the server acts: nothing is done, nothing is charged
     let mut s = Toy::new(POOL);
     let acct = s
         .accounts
         .open(
             ROOT,
             Limits {
-                held_bytes: ENTRY_BYTES + 3,
+                held_bytes: ENTRY_BYTES,
                 ..POOL
             },
         )
@@ -239,18 +239,88 @@ fn an_account_with_no_room_makes_room_from_its_oldest_outcome_then_refuses() {
         s.conns
             .begin_request(&mut s.accounts, k, 1, 1, false)
             .unwrap(),
-        Begin::New
+        Begin::Quota
     );
-    assert!(s
-        .conns
-        .record_outcome(&mut s.accounts, k, 1, &[0; 8])
-        .is_err());
-    assert_eq!(
-        s.accounts.usage(acct).unwrap().1,
-        0,
-        "nothing is left charged"
-    );
+    assert!(s.request(k, 2, 2, false).is_none());
+    assert!(s.acts.is_empty(), "the server did not act");
+    assert_eq!(s.accounts.usage(acct).unwrap().1, 0);
     assert_eq!(s.conns.ids_held(k).unwrap(), (0, 0));
+    // requests being served are never forgotten for room: with two pending, a third is refused
+    let mut s = Toy::new(POOL);
+    let acct = s
+        .accounts
+        .open(
+            ROOT,
+            Limits {
+                held_bytes: 2 * per,
+                ..POOL
+            },
+        )
+        .unwrap();
+    let k = s.connect(acct);
+    for id in 1..=2 {
+        assert_eq!(
+            s.conns
+                .begin_request(&mut s.accounts, k, id, 1, false)
+                .unwrap(),
+            Begin::New
+        );
+    }
+    assert_eq!(
+        s.conns
+            .begin_request(&mut s.accounts, k, 3, 1, false)
+            .unwrap(),
+        Begin::Quota
+    );
+}
+
+#[test]
+fn a_reply_larger_than_the_reserve_is_charged_the_rest_or_the_entry_is_lost_without_ending_anything(
+) {
+    let mut s = Toy::new(POOL);
+    let k = s.connect(ROOT);
+    let big = vec![7u8; 1000];
+    s.conns
+        .begin_request(&mut s.accounts, k, 1, 1, false)
+        .unwrap();
+    s.conns.record_outcome(&mut s.accounts, k, 1, &big).unwrap();
+    assert_eq!(
+        s.conns.ids_held(k).unwrap(),
+        (1, ENTRY_BYTES + 1000),
+        "the reserve and the rest"
+    );
+    assert_eq!(
+        s.conns
+            .begin_request(&mut s.accounts, k, 1, 1, true)
+            .unwrap(),
+        Begin::Replay(big)
+    );
+    // no room for the rest: the reply is sent regardless (record does not fail), the entry is Lost, and a retry says so
+    let mut s = Toy::new(POOL);
+    let acct = s
+        .accounts
+        .open(
+            ROOT,
+            Limits {
+                held_bytes: ENTRY_BYTES + RESERVE,
+                ..POOL
+            },
+        )
+        .unwrap();
+    let k = s.connect(acct);
+    s.conns
+        .begin_request(&mut s.accounts, k, 1, 1, false)
+        .unwrap();
+    s.conns
+        .record_outcome(&mut s.accounts, k, 1, &[0; 1000])
+        .unwrap();
+    assert_eq!(
+        s.conns
+            .begin_request(&mut s.accounts, k, 1, 1, true)
+            .unwrap(),
+        Begin::Lost
+    );
+    assert_eq!(s.accounts.usage(acct).unwrap().1, ENTRY_BYTES + RESERVE);
 }
 
 #[test]
@@ -262,13 +332,18 @@ fn a_reply_with_no_pending_entry_is_ignored_and_a_large_one_is_not_kept() {
         .record_outcome(&mut s.accounts, k, 5, &[1, 2])
         .unwrap();
     assert_eq!(s.conns.ids_held(k).unwrap(), (0, 0));
-    // a reply above the cap is not remembered (and nothing is charged)
+    // a reply above the cap is not remembered (the entry is Lost, and holds only its reserve)
     s.conns
         .begin_request(&mut s.accounts, k, 6, 6, false)
         .unwrap();
     s.conns
         .record_outcome(&mut s.accounts, k, 6, &vec![0; MAX_OUTCOME + 1])
         .unwrap();
-    assert_eq!(s.conns.ids_held(k).unwrap(), (0, 0));
-    assert_eq!(s.accounts.usage(ROOT).unwrap().1, 0);
+    assert_eq!(s.conns.ids_held(k).unwrap(), (1, ENTRY_BYTES + RESERVE));
+    assert_eq!(
+        s.conns
+            .begin_request(&mut s.accounts, k, 6, 6, true)
+            .unwrap(),
+        Begin::Lost
+    );
 }

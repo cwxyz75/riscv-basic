@@ -305,14 +305,14 @@ pub fn request_ids_registry() -> Outcome {
 
 /// The outcomes are charged to the connection's account, and the account's room bounds them (R-SPEC section 3; the held bytes).
 pub fn request_ids_are_charged_to_the_account() -> Outcome {
-    use svc::ids::ENTRY_BYTES;
+    use svc::ids::{ENTRY_BYTES, RESERVE};
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut id = Ids(3000);
-    // a mkdir's reply is the 20 bytes of a file reply: an account that can hold one outcome, and no more
-    let one = ENTRY_BYTES + proto::file::REPLY_HEADER as u32;
+    // a mkdir's reply fits the reserve: an account that can hold one entry, and no more
+    let one = ENTRY_BYTES + RESERVE;
     let small = tmp
         .clone_conn(RW_DIR)
         .and_then(|mut c| c.account(8, 8, one + 4, 0, RW_DIR))
@@ -336,7 +336,8 @@ pub fn request_ids_are_charged_to_the_account() -> Outcome {
         pst::EXISTS,
         "the oldest outcome went to make room: a retry of it is a request again"
     );
-    // an account that cannot hold even one outcome: the connection ends, as for a reply it cannot hold
+    // an account that cannot hold even one entry: the request is refused before the server acts (the connection ends, and
+    // nothing was made)
     let tiny = tmp
         .clone_conn(RW_DIR)
         .and_then(|mut c| c.account(8, 8, ENTRY_BYTES, 0, RW_DIR))
@@ -346,7 +347,12 @@ pub fn request_ids_are_charged_to_the_account() -> Outcome {
     ensure_eq!(
         reply_status(tiny.ch)?,
         i32::MIN,
-        "the connection ends: its account cannot hold the outcome"
+        "the connection ends: its account cannot hold the entry"
+    );
+    ensure_eq!(
+        code(tmp.stat(b"c")),
+        Some(pst::NOT_FOUND),
+        "the server did not act before ending the connection"
     );
     small.close();
     Ok(())
@@ -573,7 +579,7 @@ pub fn request_ids_fsd() -> Outcome {
         let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
         fsfmt::mkfs(&mut dev, FSD_UUID, "fsdids").map_err(|_| msg_at(line!()))?;
     }
-    let (p1, root) = spawn_fsd(blk)?;
+    let (p1, mut root) = spawn_fsd(blk)?;
     servers.0.push(p1);
     let r = (|| -> Outcome {
         let mut id = Ids(4000);
@@ -621,6 +627,73 @@ pub fn request_ids_fsd() -> Outcome {
             pst::EXISTS,
             "control: made again"
         );
+        // Unlink: a second one is NOT_FOUND
+        let req = frame(id.next(), pop::UNLINK, 0, 0, 0, 0, b"d");
+        retried(root.ch, &req, &[], 0)?;
+        let again = frame(id.next(), pop::UNLINK, 0, 0, 0, 0, b"d");
+        ensure_eq!(
+            fresh(root.ch, &again, &[])?,
+            pst::NOT_FOUND,
+            "control: removed again"
+        );
+        // Open (create, exclusive): the endpoint travels once; a second would be EXISTS
+        let rw = prt::READ | prt::WRITE;
+        let (mine, theirs) = channel()?;
+        let req = frame(
+            id.next(),
+            pop::OPEN,
+            pfl::CREATE | pfl::EXCLUSIVE,
+            rw,
+            0,
+            0,
+            b"f",
+        );
+        retried(root.ch, &req, &[theirs], 0)?;
+        let f = Fs::new(mine);
+        let (_m2, t2) = channel()?;
+        let again = frame(
+            id.next(),
+            pop::OPEN,
+            pfl::CREATE | pfl::EXCLUSIVE,
+            rw,
+            0,
+            0,
+            b"f",
+        );
+        ensure_eq!(
+            fresh(root.ch, &again, &[t2])?,
+            pst::EXISTS,
+            "control: created again"
+        );
+        // Write and SetSize with another client acting in between: the retry must not put the first one's state back
+        let mut g = root.open(b"f", 0, rw).map_err(|e| msg_e(e, line!()))?;
+        let req = frame(id.next(), pop::WRITE, 0, 0, 0, 0, b"AAAAA");
+        retried_between(f.ch, &req, &[], 0, || {
+            ensure_eq!(g.write(0, b"BBBBB"), Ok(5), "the other client's write");
+            Ok(())
+        })?;
+        ensure_eq!(g.read(0, 5), Ok(b"BBBBB".to_vec()), "one effect: write");
+        let req = frame(id.next(), pop::SETSIZE, 0, 0, 2, 0, &[]);
+        retried_between(f.ch, &req, &[], 0, || {
+            ensure_eq!(g.set_size(9), Ok(()), "the other client's resize");
+            Ok(())
+        })?;
+        ensure_eq!(g.size(), Ok(9), "one effect: set size");
+        // Rename: a second one is NOT_FOUND
+        let r1 = root
+            .open(b"r1", pfl::CREATE, rw)
+            .map_err(|e| msg_e(e, line!()))?;
+        r1.close();
+        let req = frame(id.next(), pop::RENAME, 0, 0, 2, 0, b"r1r2");
+        retried(root.ch, &req, &[], 0)?;
+        let again = frame(id.next(), pop::RENAME, 0, 0, 2, 0, b"r1r2");
+        ensure_eq!(
+            fresh(root.ch, &again, &[])?,
+            pst::NOT_FOUND,
+            "control: renamed again"
+        );
+        g.close();
+        f.close();
         Ok(())
     })();
     root.close();

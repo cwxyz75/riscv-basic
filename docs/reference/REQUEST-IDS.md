@@ -11,12 +11,15 @@ error (`scripts/request_ids.py`).
 ## The mechanism
 
 - **The id is the transaction id.** Every protocol that has replies starts a request with `txid: u32`, chosen by the client and
-  unique among the requests it has outstanding on a connection (the client libraries count up from 1 per connection). That is the
+  unique among the requests it has outstanding on a connection (the client libraries count up from 1 per connection; a view that shares a connection, such as libc's, takes its own range, and a client must keep the ids it has outstanding distinct, which is all the table relies on). That is the
   request id; no protocol grew a field.
 - **A retry is the same request again, byte for byte, with bit 15 of its operation field set** (`proto::retry::RETRY`: bytes 4 and 5
   of every request header; no operation number is above 0x7fff). The retry carries **no handles**: the handles of the first
   request went with it, a handle travels once. A client library sends the retry once, at the middle of the time it is willing to
-  wait (`rt::fs`, `rt::net`, `rt::launch`, `libc` spawn, signal and terminal requests, the shell's console control).
+  wait, and **only for a request that needs an id** (`rt::fs`, `rt::net`, `rt::launch`, `libc` spawn and signal requests, the
+  shell's console control): repeating a read or an idempotent request would only make the server do it twice. On a runtime server a
+  connection's requests are served in order and its replies are held rather than dropped, so the retry mostly guards the channels
+  where a reply can be lost (the shell's and the console server's, whose replies are dropped if the client's channel is full).
 - **The server's table** (`svc::IdTable`, one per connection; `rt::service::dispatch` for every server on the runtime, and
   `svc::Standalone` for the two servers outside it, the shell's spawn channels and the console server's channels). A request of a
   class `id` gets an entry when it arrives (pending) and its reply is recorded when the server sends it. A retry whose id the table
@@ -29,18 +32,22 @@ error (`scripts/request_ids.py`).
   requests of the same connection have come since the one it repeats.** The client libraries retry at once (they have one request
   outstanding), so they are far inside it. A reply above 2 KiB (`MAX_OUTCOME`) is not remembered; no request that needs an id has a
   reply that large.
-- **The charge.** An answered entry costs its account `ENTRY_BYTES` (32) plus the length of the reply, as **held bytes** of the
-  connection's account (all or nothing along the chain of accounts, as every charge); a forgotten or ended entry is credited. An
-  account with no room first forgets its connection's oldest answered entry; if it still has none, the connection ends, as for a reply
-  the account cannot hold. The default 64 KiB of an account holds the table of eight connections at the largest replies; with the
-  usual 12 to 24 byte replies of these requests sixteen entries cost under 1 KiB.
+- **The charge.** An entry costs its account `ENTRY_BYTES` (32) plus a reserve for its reply (`RESERVE`, 64 bytes), as **held bytes**
+  of the connection's account (all or nothing along the chain of accounts, as every charge), **charged when the request arrives,
+  before the server acts**; a reply larger than the reserve is charged the rest when it is sent; a forgotten or ended entry is
+  credited. An account with no room first forgets its connection's oldest answered entry; if it still has none the request is
+  refused without being acted on (the connection ends, and the client knows nothing was done). A reply too large to keep (the
+  rest does not fit, or above `MAX_OUTCOME`) is sent and its entry is marked lost: a retry of it ends the connection rather than act
+  twice. The usual 12 to 24 byte replies fit the reserve, so sixteen entries cost 1.5 KiB.
 - **Handles in outcomes.** The outcome kept is the reply's bytes. A handle that travelled with the first reply travelled once: the
   replay carries none. A client that reads the first reply, which a retry by the libraries always does (a channel keeps its messages
   in order, and the first reply comes before the replay), has the handle. A replay without a handle after a reply that carried one
-  means the client lost the first reply; the client libraries report it as a failed request and the object the first request made
-  (a connection, a process, a claim) is the client's to close or kill.
-- **Read-only and idempotent requests** are simply done again. The retry bit is accepted on every operation of every protocol (a
-  server on the runtime clears it before the decoder runs), so a library may retry any of them.
+  means the client lost the first reply; the client libraries report it as a failed request. The object the first request made
+  (a connection, a claim) is closed with the connection; a process the launcher or the shell started with the lost reply has no
+  handle held by anyone, and ends with its job (the process is not leaked: it is the child of a job that bounds it).
+- **Read-only and idempotent requests** are simply done again. A server wired to the table (`request_key`) clears the retry bit on
+  every operation of its protocol before the decoder runs; `blkd`, `clockd` and `rngd` are not (their requests are read-only or
+  idempotent and no library retries them), and answer a marked request as a malformed one.
 
 What "idempotent" means in the tables: doing it twice, or doing it again after other clients have acted, leaves the state the first
 one left. A request that sets a value in a shared object (a file's bytes or size, an attribute, the network's address) is not
@@ -138,7 +145,7 @@ to say.
 |---|---|---|
 | `spawn::OP_SPAWN` | id | Starts a program; its three standard handles go with the request, and the process handle comes back with the first reply only. |
 | `spawn::OP_SIGNAL` | id | Delivers a signal; twice would deliver two. |
-| `spawn::OP_TERM` | idempotent | `TERM_GET_MODE` and `TERM_GET_SIZE` read; `TERM_SET_MODE` sets the mode of the terminal the foreground job owns, to a value, and only that job may. |
+| `spawn::OP_TERM` | id | `TERM_GET_MODE` and `TERM_GET_SIZE` read; `TERM_SET_MODE` sets the mode of the terminal the foreground job owns, which every program of a pipeline shares, so a late repeat of one program's set could undo another's newer one. The operation is tracked as a whole. |
 
 ## The console control protocol (S4-SPEC section 8): consoled, for the shell that owns the terminal
 
@@ -148,7 +155,7 @@ to say.
 | `console::OP_CLEAR_FOREGROUND` | idempotent | Empties the set. |
 | `console::OP_SET_MODE` | idempotent | Sets the mode to a value; the one owner is the only one who sets it. |
 | `console::OP_GET_MODE` | read-only | Reads the mode. |
-| `console::OP_SET_SIZE` | idempotent | Sets the size to a value. |
+| `console::OP_SET_SIZE` | id | Sets the size to a value; the console server may learn a newer size from the host terminal between the request and its repeat, which a late repeat would undo. |
 | `console::OP_GET_SIZE` | read-only | Reads the size. |
 | `console::OP_QUERY_SIZE` | idempotent | Asks the host terminal for its size; a second query while one is pending is the same query. |
 | `console::OP_HOLD_FOREGROUND` | idempotent | Declares a foreground job with an empty kill list. |
@@ -168,6 +175,14 @@ to say.
 `startup` (the one message a program is started with), `bootimg` (the layout of the boot image) and `tty` (the line discipline, a
 state machine in the console server) have no requests and no replies.
 
+## Protocols outside `proto`
+
+These are not request protocols of the table and are **not covered by it**: authd's text protocol (USER-VIEW-SPEC 10.1: a `set` is a
+state change and a repeat of it is answered `refused`), procd's control channel (`A<pid>` and `D<pid>`), the supervisor and driver
+control channels of `netsup`, `netd` and `netdrv`, the file server's ready byte and the signal channel's bytes. Giving them an id
+changes the wire format their specifications define, which is the owner's to decide (see the report of T296); the check script
+lists the modules of `proto` it covers and fails for a new one it has not been told about.
+
 ## What is tested
 
 - `svc/tests/ids.rs` (host): a retry after a dropped reply acts once and returns the first outcome; a server that ignores the table
@@ -175,8 +190,12 @@ state machine in the console server) have no requests and no replies.
   still being served waits; the bound; the charge to the account and its release; the account with no room.
 - `proto` (host): every request of every protocol is classified, and the retry mark round-trips.
 - `scripts/request_ids.py`, in `make docs-check`: this inventory is complete and says what the code says.
-- The suite (`init/src/bin/suite.rs`, `request_ids_*`): for each request that needs an id, on the live server, the reply is dropped,
-  the request is sent again with the same id, and the one effect and the first outcome are seen.
+- The suite (`init/src/bin/suite.rs`, `request_ids_*`): for the requests that need an id, on the live server, the reply is dropped,
+  the request is sent again with the same id, and the one effect and the first outcome are seen. Servers share the one runtime path
+  (`rt::service::dispatch`) and each protocol's table is checked on the host, so the live tests take each distinct kind of effect (a
+  made object, a value changed under another client, a handle that travels once, a refusal) on each server rather than every
+  operation on every server; the claims of `devmgr` (`CLAIM_*`, `RECLAIM_NET`) and a retry that arrives while the first request is
+  still being served are checked by the host tests of the table only.
   `request_ids_memfsd`, `request_ids_registry`, `request_ids_fsd` (needs the scratch disk), `request_ids_are_charged_to_the_account`
   (the file protocol), `request_ids_launcher`, `request_ids_devmgr`, `request_ids_consoled` (control and terminal channels) and
   `net_request_ids` (the stack's configuration and `Open`; in shard b). The shell's spawn and signal are driven by `probe retry` from

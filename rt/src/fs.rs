@@ -128,12 +128,16 @@ impl Fs {
             }
             return Err(w.status);
         }
-        // A request that gets no reply in half the time is sent again, once, with the same id and the retry mark and without its
+        // A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no reply in
+        // half the time is sent again, once, with the same id and the retry mark and without its
         // handle (which went with the first and cannot go twice): the server answers a request it already did with the first
         // outcome and does nothing twice (OD189). A reply to the first that was only late is read as the answer; the second one,
         // if the server sends it, is discarded as stale by the next call.
         match self.read_reply_within(REPLY_TIMEOUT / 2) {
-            Err(e) if e == abi::status::Status::TimedOut.code() => {
+            Err(e)
+                if e == abi::status::Status::TimedOut.code()
+                    && proto::file::request_key(&req).is_some_and(|k| k.track) =>
+            {
                 let again = proto::retry::marked(&req);
                 let w =
                     sys::channel_write(self.ch, again.as_ptr(), again.len(), core::ptr::null(), 0);

@@ -131,7 +131,10 @@ impl Net {
                 wait_until,
             );
             if wait.status != 0 {
-                if !retried && wait_until < deadline {
+                if !retried
+                    && wait_until < deadline
+                    && pn::request_key(&req).is_some_and(|k| k.track)
+                {
                     retried = true;
                     wait_until = deadline;
                     let again = proto::retry::marked(&req);

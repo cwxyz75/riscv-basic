@@ -25,12 +25,13 @@ pub const TERM_BYTES: usize = 16;
 pub const TERM_GET_MODE: u16 = 1;
 pub const TERM_GET_SIZE: u16 = 2;
 pub const TERM_SET_MODE: u16 = 3;
-/// Every request of the spawn protocol and how it is made safe to repeat after a timeout (OD189, OD193). `OP_TERM` is read-only for
-/// `TERM_GET_MODE` and `TERM_GET_SIZE` and idempotent for `TERM_SET_MODE` (the foreground job sets it for its own terminal).
+/// Every request of the spawn protocol and how it is made safe to repeat after a timeout (OD189, OD193). `OP_TERM` needs an id: it
+/// reads (`TERM_GET_MODE`, `TERM_GET_SIZE`) or sets the terminal's mode, which every program of a pipeline shares, so a late repeat of
+/// a set could undo a newer one.
 pub const REQUESTS: &[(&str, u16, Retry)] = &[
     ("spawn::OP_SPAWN", OP_SPAWN, Retry::Id),
     ("spawn::OP_SIGNAL", OP_SIGNAL, Retry::Id),
-    ("spawn::OP_TERM", OP_TERM, Retry::Idempotent),
+    ("spawn::OP_TERM", OP_TERM, Retry::Id),
 ];
 
 /// How `op` is made safe to repeat (`None`: not an operation).

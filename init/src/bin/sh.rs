@@ -1018,7 +1018,7 @@ impl Os {
                         sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
                         return true;
                     }
-                    svc::Begin::InFlight => {
+                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
                         close_all(hs);
                         return true;
                     }
