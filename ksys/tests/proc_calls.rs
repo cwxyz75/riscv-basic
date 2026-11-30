@@ -2061,3 +2061,125 @@ fn a_large_mapping_refused_at_the_end_gives_every_slice_back_and_keeps_what_was_
     );
     assert!(w.procs[&2].aspace.held_ref().region_perms_at(mid).is_some());
 }
+
+#[test]
+fn a_large_mapping_whose_tables_were_pruned_between_slices_is_found_stale_and_rebuilt() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let before = w.held(JobId::ROOT);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("planned");
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    assert!(ksys::tables_current(
+        &mut pctx!(w),
+        nr::PROCESS_MAP,
+        &a,
+        &plan
+    ));
+    // between two slices another thread unmaps a range inside (it holds no region: a hole), and the tables built so far are freed with it
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA, ksys::TABLE_CHUNK_PAGES * 2 * 4096, 0, 0, 0],
+    );
+    assert_eq!(
+        w.held(JobId::ROOT).2,
+        0,
+        "the unmap freed what was built (no region needed it)"
+    );
+    assert!(
+        !ksys::tables_current(&mut pctx!(w), nr::PROCESS_MAP, &a, &plan),
+        "the final section would have made a region with no tables"
+    );
+    // answer one: give the slices back
+    while !ksys::tables_undo_step(&mut pctx!(w), &mut plan) {}
+    assert_eq!(w.held(JobId::ROOT), before);
+    // answer two: the slices begin again where they stood, and the mapping then finds its tables
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("planned");
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA, ksys::TABLE_CHUNK_PAGES * 4096, 0, 0, 0],
+    );
+    while !ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() {}
+    assert!(ksys::tables_current(
+        &mut pctx!(w),
+        nr::PROCESS_MAP,
+        &a,
+        &plan
+    ));
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+        .expect("handled")
+        .expect("mapped");
+    let end = w.held(JobId::ROOT);
+    assert_eq!(
+        end.2,
+        end.0 - before.0,
+        "every table is there and charged once"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    assert_eq!(w.held(JobId::ROOT), before);
+}
+
+#[test]
+fn a_large_anywhere_mapping_is_placed_and_given_back() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 5;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let before = w.held(JobId::ROOT);
+    let (at, _) = w.ok(nr::PROCESS_MAP, [ph, v, 0, 0, pages * 4096, R | W | ANY]);
+    let at = at.expect("the place");
+    assert!(w.procs[&2].aspace.held_ref().region_perms_at(at).is_some());
+    let mid = w.held(JobId::ROOT);
+    assert_eq!(mid.2, mid.0 - before.0);
+    w.ok(nr::PROCESS_UNMAP, [ph, at, 0, 0, 0, 0]);
+    assert_eq!(w.held(JobId::ROOT), before);
+}
+
+#[test]
+fn a_large_clone_is_planned_and_found_stale_when_its_source_changed() {
+    let (mut w, ph) = world_with(4000);
+    let ph1 = w.handle_to(1);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 7;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, pages * 4096, R | W]);
+    let before = w.held(JobId::ROOT);
+    // the whole call
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    let mid = w.held(JobId::ROOT);
+    assert_eq!(mid.2, mid.0 - before.0);
+    assert_eq!(mid.4 - before.4, 1);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    assert_eq!(w.held(JobId::ROOT), before);
+    // by hand: the plan is made from the region as it is, and a shorter source makes it stale
+    let mut a = [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_CLONE_REGION, &mut a)
+        .unwrap()
+        .expect("a large clone is planned");
+    while !ksys::tables_step(&mut pctx!(w), &mut plan).unwrap() {}
+    assert!(ksys::tables_current(
+        &mut pctx!(w),
+        nr::PROCESS_CLONE_REGION,
+        &a,
+        &plan
+    ));
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph1, VA + (pages - 10) * 4096, 10 * 4096, 0, 0, 0],
+    );
+    assert!(
+        !ksys::tables_current(&mut pctx!(w), nr::PROCESS_CLONE_REGION, &a, &plan),
+        "the region the clone would map is not the one planned"
+    );
+    while !ksys::tables_undo_step(&mut pctx!(w), &mut plan) {}
+    assert_eq!(w.held(JobId::ROOT).2, before.2);
+}

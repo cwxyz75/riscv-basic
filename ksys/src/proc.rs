@@ -724,6 +724,9 @@ pub struct TablePlan {
     pub done: u64,
     /// For an ANYWHERE mapping: where it was placed (the call now names the address).
     pub placed: Option<u64>,
+    /// The target space's `prune_gen` when the slices were last known to be whole: a table freed since (by an unmap or the undo of another plan, while
+    /// the lock was let go) may have been one of this plan's.
+    pub gen: u32,
 }
 
 /// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
@@ -741,6 +744,7 @@ fn clone_plan<M: PhysMem, X: Machine>(
             pages: cl.region.pages,
             done: 0,
             placed: None,
+            gen: 0,
         }),
         _ => None,
     }
@@ -807,6 +811,7 @@ fn map_plan<M: PhysMem, X: Machine>(
         pages,
         done: 0,
         placed: anywhere.then_some(start),
+        gen: 0,
     }))
 }
 
@@ -821,6 +826,13 @@ pub fn tables_step<M: PhysMem, X: Machine>(
         procs, jobs, mm, ..
     } = c;
     let target = procs.get_mut(&plan.tpid).ok_or(Status::BadState)?;
+    // (a table freed since the last slice, by an unmap or another plan's undo while the lock was let go, may be one built here: begin again, which builds
+    // the missing ones and finds the rest there)
+    let now = target.aspace.held_ref().prune_gen();
+    if plan.done == 0 || now != plan.gen {
+        plan.done = 0;
+        plan.gen = now;
+    }
     let take = (plan.pages - plan.done).min(TABLE_CHUNK_PAGES);
     target
         .aspace
@@ -829,6 +841,31 @@ pub fn tables_step<M: PhysMem, X: Machine>(
         .map_err(region_status)?;
     plan.done += take;
     Ok(plan.done >= plan.pages)
+}
+
+/// Whether the tables `plan` built are all still there and are the ones the final section needs, checked in the section that makes the mapping (`n` and `a`
+/// are the call's, as `tables_prepare` was given them): `false` if a table may have been freed since, or the region a clone maps is not the one planned. The
+/// caller then gives the slices back (`tables_undo_step`) and starts the call again.
+pub fn tables_current<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    n: usize,
+    a: &[u64; 6],
+    plan: &TablePlan,
+) -> bool {
+    let Some(target) = c.procs.get(&plan.tpid) else {
+        return true; // (the final section says BadState)
+    };
+    if target.aspace.held_ref().prune_gen() != plan.gen {
+        return false;
+    }
+    if n == nr::PROCESS_CLONE_REGION {
+        let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
+        // (an Err is the call's to report; the region read now is the one `clone_do` maps)
+        if let Ok(cl) = clone_check(c.objs, c.procs, c.vmos, c.jobs, c.me, a, snapshot) {
+            return cl.region.pages == plan.pages && cl.vaddr == plan.start;
+        }
+    }
+    true
 }
 
 /// Undo the last built slice of `plan` (the tables no region needs are freed and credited; the pages of what a concurrent mapping adopted stay with it):

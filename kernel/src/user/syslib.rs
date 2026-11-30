@@ -7,35 +7,13 @@ use libsys::page::{self, Page};
 
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libsys.so"));
 
-/// One loadable segment of the library, as a VMO the kernel keeps.
-struct Seg {
-    vmo: u64,
-    /// The first page, relative to the library's base.
-    first: u64,
-    pages: u64,
-    perms: Perms,
-}
-
 pub(super) struct Lib {
-    segs: Vec<Seg>,
+    /// The loadable segments, each a VMO the kernel keeps (`first` is relative to the library's base). Made once, here, so that mapping and unmapping
+    /// allocate nothing (KT9).
+    segs: Vec<ksys::LibSeg>,
     /// The span of address space one mapping needs.
     span: u64,
     text_end: u64,
-}
-
-impl Lib {
-    /// The segments as `ksys` maps them.
-    fn lib_segs(&self) -> Vec<ksys::LibSeg> {
-        self.segs
-            .iter()
-            .map(|s| ksys::LibSeg {
-                vmo: s.vmo,
-                first: s.first,
-                pages: s.pages,
-                perms: s.perms,
-            })
-            .collect()
-    }
 }
 
 // (guarded by the big kernel lock, like the user state)
@@ -106,7 +84,7 @@ fn build_lib(k: &mut kmem::Kmem) {
                 .write(k.mm, k.jobs, id, 0, &page_contents().to_bytes())
                 .expect("memory for the library's data page");
         }
-        segs.push(Seg {
+        segs.push(ksys::LibSeg {
             vmo: id,
             first,
             pages: end - first,
@@ -139,8 +117,7 @@ pub(super) fn map_into(
     )
     .ok_or(Status::NoMemory)?;
     // (the segments' records and page tables are charged to the process's job as they are mapped, exactly: T297)
-    let segs = lib.lib_segs();
-    ksys::lib_map((mm, vmos, jobs), job, aspace, (base, lib.span, &segs))?;
+    ksys::lib_map((mm, vmos, jobs), job, aspace, (base, lib.span, &lib.segs))?;
     Ok((
         ksys::LibRange {
             base,
@@ -176,12 +153,11 @@ impl ksys::StartMap for KernelLib<'_> {
     ) {
         // (the segments are known: the library's list is rebuilt from the kernel's own)
         if let Some(lib) = slot().as_ref() {
-            let segs = lib.lib_segs();
             ksys::lib_unmap(
                 (self.mm, self.vmos, jobs),
                 job,
                 aspace,
-                (range.base, span, &segs),
+                (range.base, span, &lib.segs),
             );
         }
     }

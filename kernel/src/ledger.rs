@@ -131,7 +131,7 @@ pub fn dying_charge(pid: u64) -> (u64, u64) {
     (0, 0)
 }
 
-/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`, under the memory locks).
+/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`): L3 is then "at most the charge" instead of equality (the flag is set before the first frame goes, and it is a hint: the audit that reads it early still sees equality).
 pub fn dying_tables_freeing(pid: u64) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == pid {
