@@ -699,6 +699,17 @@ def check_request_ids():
     return request_ids.problems()
 
 
+def check_file_status():
+    """T298 (OD206): every status of `proto::file::status` is in docs/reference/FILE-STATUS.md with its number, its libc errno and its
+    servers; the check's own self-test plants each fault."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import file_status
+    errs = file_status.problems()
+    if not errs and file_status.self_test():
+        errs.append("scripts/file_status.py --self-test fails")
+    return errs
+
+
 def md_files(paths):
     for p in paths:
         full = os.path.join(ROOT, p)
@@ -811,7 +822,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_request_ids() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:
