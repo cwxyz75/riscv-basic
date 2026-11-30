@@ -26,6 +26,7 @@ fn job(jobs: &mut kcore::job::Jobs, pages: u64) -> JobId {
             jobs: 8,
             objects: 64,
             ipc_bytes: 1 << 20,
+            kernel_bytes: 0,
         },
     )
     .unwrap()

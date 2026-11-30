@@ -53,7 +53,8 @@ fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_noth
         ..Limits::UNLIMITED
     };
     let one = jobs.create(JobId::ROOT, one).unwrap();
-    // (a leaf costs 528 bytes and a one-page job has 512)
+    // (a leaf costs more than the 512 bytes a one-page job has)
+    const _: () = assert!(LEAF_BYTES > 512);
     let free = mm.db.free_count();
     assert_eq!(vmos.create_in(&mut jobs, 1, one), Err(VmoError::Quota));
     assert_eq!(jobs.usage(one).unwrap().get(Resource::Pages), 0);
@@ -64,8 +65,13 @@ fn an_ordinary_vmos_leaves_are_paid_for_when_it_is_made_and_a_touch_charges_noth
 fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_changes_nothing() {
     let (mut mm, mut vmos, mut jobs) = world();
     let mut lim = Limits::UNLIMITED;
-    lim.pages = 16; // 16 x 512 kernel bytes: fifteen leaves of 528 fit, the sixteenth does not
+    lim.pages = 16; // 16 x 512 kernel bytes: as many whole leaves as fit, and the next does not
     let job = jobs.create(JobId::ROOT, lim).unwrap();
+    let fit = 16 * 512 / LEAF_BYTES;
+    assert!(
+        fit < 16,
+        "the job runs out of kernel bytes before it runs out of pages"
+    );
     // a RESERVE VMO charges nothing when it is made: its leaves are paid for as `vmo_commit` makes them
     let id = vmos.create_with(&mut jobs, 64 * 20, job, true).unwrap();
     assert_eq!(kb(&jobs, job), 0);
@@ -81,14 +87,14 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
         }
         assert_eq!(kb(&jobs, job), done * LEAF_BYTES);
     }
-    assert_eq!(done, 15, "fifteen leaves fit in 8192 bytes");
+    assert_eq!(done, fit, "the leaves that fit in 8192 bytes");
     let (pages, free) = (
         jobs.usage(job).unwrap().get(Resource::Pages),
         mm.db.free_count(),
     );
-    assert_eq!(pages, 15, "the commit is charged page by page");
+    assert_eq!(pages, fit, "the commit is charged page by page");
     assert_eq!(
-        vmos.commit(&mut mm, &mut jobs, id, 15 * 64, 1),
+        vmos.commit(&mut mm, &mut jobs, id, fit * 64, 1),
         Err(VmoError::Quota)
     );
     assert_eq!(
@@ -98,12 +104,12 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
             mm.db.free_count(),
             vmos.committed_pages(id)
         ),
-        (pages, 15 * LEAF_BYTES, free, Some(15)),
+        (pages, fit * LEAF_BYTES, free, Some(fit)),
         "a refused commit changed nothing"
     );
     // a page in a leaf that exists needs no new leaf
     vmos.commit(&mut mm, &mut jobs, id, 1, 1).unwrap();
-    assert_eq!(kb(&jobs, job), 15 * LEAF_BYTES);
+    assert_eq!(kb(&jobs, job), fit * LEAF_BYTES);
     vmos.release(&mut mm, &mut jobs, id).unwrap();
     assert_eq!(kb(&jobs, job), 0, "release credits every leaf");
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);

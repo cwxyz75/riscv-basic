@@ -2,7 +2,8 @@
 //!
 //! The model is a set of mapped pages. The tables there must be are, by formula, one per distinct prefix of a mapped page at each level below the
 //! root (the same formula as `aspace_model.rs` uses for frames). After every step: the aspace's count is that formula, the tables the walk finds are
-//! one more (the root), the job is charged for exactly that many, and a touch of any mapped page builds nothing.
+//! one more (the root), the job is charged for exactly that many in kernel bytes (a page each) and none in pages, the machine's kernel frames are
+//! exactly those (T254: `Jobs::charge_frames`), and a touch of any mapped page builds nothing.
 mod common;
 use common::{FakeMem, Rng, TestFmt48, SEEDS, STEPS};
 use kcore::aspace::{Access, AddressSpace, RegionError, Vmos};
@@ -142,10 +143,21 @@ fn random_model<F: PageTableFormat>() {
                 1 + tables,
                 "{ctx}: and the walk finds exactly those and the root"
             );
+            let walked = a.table().table_frames(&mm.mem, false) - 1;
+            assert_eq!(
+                jobs.usage(job).unwrap().get(Resource::KernelBytes),
+                walked * 4096,
+                "{ctx}: the job is charged exactly for them, in kernel bytes"
+            );
             assert_eq!(
                 jobs.usage(job).unwrap().get(Resource::Pages),
-                tables,
-                "{ctx}: the job is charged exactly for them"
+                0,
+                "{ctx}: and not in pages"
+            );
+            assert_eq!(
+                jobs.kernel_frames(),
+                walked,
+                "{ctx}: the machine counts them as kernel frames"
             );
         }
         for (start, n) in regions {
@@ -155,8 +167,11 @@ fn random_model<F: PageTableFormat>() {
         }
         assert_eq!(a.table_pages(), 0, "seed {seed}");
         assert_eq!(
-            jobs.usage(job).unwrap().get(Resource::Pages),
-            0,
+            (
+                jobs.usage(job).unwrap().get(Resource::KernelBytes),
+                jobs.kernel_frames()
+            ),
+            (0, 0),
             "seed {seed}: all credited"
         );
         assert_eq!(
@@ -184,28 +199,66 @@ fn tables_are_built_and_charged_exactly_and_a_touch_builds_none_testfmt48() {
     random_model::<TestFmt48>();
 }
 
-/// A refused reservation changes nothing: QUOTA at the job's page limit, TooMany (NO_MEMORY) at the machine's commit limit or with no frame.
+/// A refused reservation changes nothing: QUOTA at the job's kernel-bytes limit (T254: tables are kernel bytes, whatever the page limit),
+/// TooMany (NO_MEMORY) at the machine's commit limit or with no frame.
 #[test]
 fn a_refused_reservation_changes_nothing() {
     let mut mm = mm(400);
     let mut jobs = Jobs::new();
+    // room for one table (a page at BASE needs two below the root), and no limit on pages
     let tight = jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: 4096,
                 ..Limits::UNLIMITED
             },
         )
         .unwrap();
     let mut a = AddressSpace::new(PageTable::<Sv39>::create(&mut mm).unwrap());
+    let mut c = AddressSpace::new(PageTable::<Sv39>::create(&mut mm).unwrap());
     let free = mm.db.free_count();
     assert_eq!(
         a.reserve_tables(&mut mm, &mut jobs, tight, BASE, 4),
         Err(RegionError::Quota)
     );
     assert_eq!((a.table_pages(), mm.db.free_count()), (0, free));
-    assert_eq!(jobs.usage(tight).unwrap().get(Resource::Pages), 0);
+    assert_eq!(
+        (
+            jobs.usage(tight).unwrap().get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (0, 0)
+    );
+    // the reverse: no room for a page, room in kernel bytes: the tables are built
+    let no_pages = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 0,
+                kernel_bytes: 8192,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    c.reserve_tables(&mut mm, &mut jobs, no_pages, BASE, 4)
+        .unwrap();
+    assert_eq!(
+        (
+            c.table_pages(),
+            jobs.usage(no_pages).unwrap().get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (2, 8192, 2)
+    );
+    c.release_tables(&mut mm, &mut jobs, no_pages, BASE, 4);
+    assert_eq!(
+        (
+            jobs.usage(no_pages).unwrap().get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (0, 0)
+    );
 
     // the machine's commit limit
     let open = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();

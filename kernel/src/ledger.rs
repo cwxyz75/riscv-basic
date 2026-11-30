@@ -6,25 +6,29 @@
 //! kernel's own table, the kernel stacks' pages, the heap (grown pages, slabs, pool) and the IOMMU's structures; one more term, the
 //! `baseline`, is what boot left that none of those count (read once, before the first process runs).
 //!
-//! **The charged side** (the root job's usage, which holds every job's): `Pages` is the pages the VMOs are charged (an ordinary VMO its whole size
-//! from the call that made it, a RESERVE VMO the pages `vmo_commit` committed, a pager's VMO the pages supplied: OD192, T297; a frame is taken when a
-//! page is touched, with nothing more charged, so a frame may not be there yet), the DMA VMOs' pages, the page tables each process holds
-//! (charged exactly when a region is mapped, T297: the root and the tables its regions need), and four pages for each user thread (its kernel stack). The machine commits no more than
-//! its commit limit (RAM less the kernel's reserve, `init`), so every page charged can be backed.
+//! **The charged side** (the root job's usage, which holds every job's, and the ledger's own account of kernel frames): `Pages` is the pages the VMOs
+//! are charged (an ordinary VMO its whole size from the call that made it, a RESERVE VMO the pages `vmo_commit` committed, a pager's VMO the pages
+//! supplied: OD192, T297; a frame is taken when a page is touched, with nothing more charged, so a frame may not be there yet) and the DMA VMOs'
+//! pages. The page tables each process holds (charged exactly when a region is mapped, T297: the root and the tables its regions need) and the kernel
+//! stack of each user thread are kernel memory: their jobs pay for them in kernel bytes, and their frames are the ledger's `kernel_frames`, inside
+//! the commit (`Jobs::charge_frames`, OD152, T254). The machine commits no more than its commit limit (RAM less the kernel's reserve, `init`), pages
+//! and kernel frames together, so every page charged can be backed.
 //!
-//! Four identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
+//! Five identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
 //! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
 //! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
 //! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
 //! waited out (`heap::pool_moves`):
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
-//! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
+//! * **L2, no frame without a payer**: `pages_used == charged + dma`.
+//! * **L6, the kernel frames jobs pay for are their stacks and tables** (T254): `kernel_frames == table_charge + 4 * threads`, which is to say the
+//!   kernel bytes charged for stacks and tables are exactly their frames (each is `FRAME_BYTES` of kernel bytes with its frame of commit).
 //! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
 //!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
 //!   starts freeing them in slices, and no more after.
-//! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
-//!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
+//! * **L4, every committed page can be backed**: the pages committed and not yet backed by a frame (`pages_used` and `kernel_frames`, less the frames
+//!   VMOs, DMA VMOs, tables and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
 //!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
 //!
 //! The kernel's heap is in bytes, not frames, and its high-water and retained capacity make an absolute bound meaningless; what each kind of
@@ -57,6 +61,8 @@ pub struct Terms {
     pub free: u64,
     pub threads: u64,
     pub kernel_bytes: u64,
+    /// The frames of kernel stacks and page tables jobs pay for in kernel bytes, inside the commit (`Jobs::kernel_frames`).
+    pub kernel_frames: u64,
     pub processes: u64,
     /// The frames of dying processes' tables that differ from what they were charged for (L3), in all.
     pub table_over: u64,
@@ -78,6 +84,7 @@ impl Terms {
         free: 0,
         threads: 0,
         kernel_bytes: 0,
+        kernel_frames: 0,
         processes: 0,
         table_over: 0,
     };
@@ -224,6 +231,7 @@ fn read_books(t: &mut Terms, s: &ksys::UserState) {
     t.pages_used = u.get(Resource::Pages);
     t.threads = u.get(Resource::Threads);
     t.kernel_bytes = u.get(Resource::KernelBytes);
+    t.kernel_frames = k.jobs.kernel_frames();
     t.in_use = total - free - kmem::cached_frames() as u64;
     t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();
@@ -272,9 +280,10 @@ fn set_commit_limit(t: &Terms) {
     let total = t.in_use + t.free;
     let reserve = (total / RESERVE_DIVISOR).max(RESERVE_MIN_FRAMES);
     let backed = t.vmo + t.dma + t.user_tables + t.kstack;
-    let unbacked = t.pages_used.saturating_sub(backed);
+    let committed = t.pages_used + t.kernel_frames;
+    let unbacked = committed.saturating_sub(backed);
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
-    kmem::get().jobs.set_commit_limit(t.pages_used + room);
+    kmem::get().jobs.set_commit_limit(committed + room);
 }
 
 /// Frames the terms account for (everything but the baseline).
@@ -290,6 +299,9 @@ pub fn check(t: &Terms) -> Result<(), u64> {
     }
     if l2(t) != 0 {
         return Err(2);
+    }
+    if l6(t) != 0 {
+        return Err(6);
     }
     if t.table_over != 0 {
         return Err(3);
@@ -309,8 +321,13 @@ fn l1(t: &Terms) -> i64 {
 /// Pages the root job is charged that the books do not explain.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
 fn l2(t: &Terms) -> i64 {
-    t.pages_used as i64
-        - (t.charged + t.dma + t.table_charge + t.threads * ksys::KSTACK_PAGES) as i64
+    t.pages_used as i64 - (t.charged + t.dma) as i64
+}
+
+/// Kernel frames charged (in kernel bytes and commit) that the stacks of the user threads and the tables of the processes do not explain (T254).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
+fn l6(t: &Terms) -> i64 {
+    t.kernel_frames as i64 - (t.table_charge + t.threads * ksys::KSTACK_PAGES) as i64
 }
 
 /// Pages charged with no frame yet, beyond the frames free (a positive number is a commit that could not be backed), and frames VMOs hold beyond what
@@ -318,7 +335,7 @@ fn l2(t: &Terms) -> i64 {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
 fn l4(t: &Terms) -> i64 {
     let backed = t.vmo + t.dma + t.user_tables + t.kstack;
-    let unbacked = t.pages_used as i64 - backed as i64;
+    let unbacked = (t.pages_used + t.kernel_frames) as i64 - backed as i64;
     (unbacked - t.free as i64).max(t.vmo as i64 - t.charged as i64)
 }
 
@@ -327,6 +344,7 @@ fn report(t: &Terms, code: u64) {
     match code {
         1 => report_l1(t),
         2 => report_l2(t),
+        6 => report_l6(t),
         5 => report_l4(t),
         _ => report_l3(t),
     }
@@ -373,10 +391,32 @@ fn report_l2(t: &Terms) {
     );
     let _ = writeln!(
         c,
-        "ledger:   page tables {}, {} threads of {} pages",
+        "ledger:   kernel frames {} (page tables {}, {} threads of {} pages)",
+        t.kernel_frames,
         t.table_charge,
         t.threads,
         ksys::KSTACK_PAGES
+    );
+}
+
+#[inline(never)]
+fn report_l6(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let _ = writeln!(
+        c,
+        "ledger: L6: {} kernel frames charged (kernel bytes {}): {:+} unexplained",
+        t.kernel_frames,
+        t.kernel_bytes,
+        l6(t)
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   page tables {}, {} threads of {} pages, root job pages {}",
+        t.table_charge,
+        t.threads,
+        ksys::KSTACK_PAGES,
+        t.pages_used
     );
 }
 
@@ -386,8 +426,9 @@ fn report_l4(t: &Terms) {
     let mut c = crate::console::Console;
     let _ = writeln!(
         c,
-        "ledger: L4: {} pages charged against {} frames held by VMOs, DMA, tables and stacks, {} frames free: {:+} beyond",
+        "ledger: L4: {} pages and {} kernel frames charged against {} frames held by VMOs, DMA, tables and stacks, {} frames free: {:+} beyond",
         t.pages_used,
+        t.kernel_frames,
         t.vmo + t.dma + t.user_tables + t.kstack,
         t.free,
         l4(t)
@@ -410,7 +451,7 @@ fn report_l3(t: &Terms) {
     );
 }
 
-/// Audit: read the books and check the three identities; 0 when they balance, else the number of the one that does not (the reading goes
+/// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
 /// to the console). Exact: a reading is taken under the object lock and the memory locks with the processes on their way out among its terms,
 /// and kept only if no frame was in hand between the heap's pool and a hart's cache (a move that takes no lock of its own, and that the
 /// reading waits out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.

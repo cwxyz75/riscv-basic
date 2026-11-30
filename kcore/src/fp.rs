@@ -157,6 +157,23 @@ pub type FpThread = UnitThread<FpRegs>;
 /// The vector state of a thread.
 pub type VecThread = UnitThread<VecRegs>;
 
+/// The kernel heap one thread's FP state holds, charged to its job as kernel bytes at its first use of the unit (MM5; T254 by the allocator's
+/// classes): its registers in a box, its entry in the kernel's map of FP states (`BTreeMap<tid, FpThread>`) and its entry in the map of what was
+/// charged for it (`BTreeMap<tid, (JobId, u64)>`). `kcore/tests/record_bytes.rs` builds the maps with a counting allocator.
+pub const FP_STATE_BYTES: u64 = crate::job::charged_bytes(core::mem::size_of::<FpRegs>() as u64)
+    + crate::job::btree_entry_bytes(8, core::mem::size_of::<FpThread>())
+    + crate::job::btree_entry_bytes(8, core::mem::size_of::<(crate::job::JobId, u64)>());
+
+/// The same for a thread's vector state on a machine whose vector registers are `vlenb` bytes: the boxed `VecRegs`, the block of its 32 registers,
+/// and the two map entries.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `vlenb` is the machine's vector register length (at most 8 KiB by the ISA); the sum of four charges of compile-time sizes
+pub const fn vec_state_bytes(vlenb: usize) -> u64 {
+    crate::job::charged_bytes(core::mem::size_of::<VecRegs>() as u64)
+        + crate::job::charged_bytes((vlenb * 32) as u64)
+        + crate::job::btree_entry_bytes(8, core::mem::size_of::<VecThread>())
+        + crate::job::btree_entry_bytes(8, core::mem::size_of::<(crate::job::JobId, u64)>())
+}
+
 impl<R> UnitThread<R> {
     pub fn new() -> UnitThread<R> {
         UnitThread::default()

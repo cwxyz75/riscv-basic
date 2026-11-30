@@ -455,7 +455,11 @@ impl Vmo {
 
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
-    fn credit_leaves(&self, jobs: &mut Jobs, before: usize) {
+    fn credit_leaves(&mut self, jobs: &mut Jobs, before: usize) {
+        if self.committed.leaf_count() < before {
+            // (a leaf went: the room its map's vectors kept goes too, T254)
+            self.committed.trim();
+        }
         // (the floor stays charged: only leaves above it go back)
         let freed = (before as u64)
             .max(self.leaf_floor)
@@ -913,6 +917,8 @@ impl Vmos {
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.remove(&key);
+            // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
+            v.maps.trim();
         }
     }
 
@@ -3576,6 +3582,13 @@ pub struct MappedPages {
 /// Fault-around works inside a window of this many pages (64 KiB), aligned (KERNEL-V1-SPEC 4.5): at most 15 neighbours.
 pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 
+/// What one region holds in the two maps that list it (`job::REGION_RECORD_BYTES`): its entry in its space's map of regions and its entry in
+/// its VMO's list of mappings, each at most `fmap::entry_bytes` of its type.
+pub const REGION_ENTRIES_BYTES: u64 =
+    crate::fmap::entry_bytes(core::mem::size_of::<(u64, Region)>()).saturating_add(
+        crate::fmap::entry_bytes(core::mem::size_of::<((u64, u64), MapRef)>()),
+    );
+
 struct Region {
     pages: u64,
     vmo: u64,
@@ -3946,7 +3959,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         regions.range(lo..hi).next().is_some()
     }
 
-    /// Build the page tables the pages `[start, start + pages)` will need, and charge them to `job`, exactly (T297, OD192): a region is mapped with the
+    /// Build the page tables the pages `[start, start + pages)` will need, and charge them to `job`, exactly (T297, OD192), in kernel bytes that also
+    /// take the machine's commit (`Jobs::charge_frames`, OD152): a region is mapped with the
     /// tables its pages are touched through already there, so that a touch cannot fail for want of a frame for one. Nothing changes on `Err`:
     /// `Quota` (the job's limit), `TooMany` (the machine's commit limit, or no frame: NO_MEMORY). The tables stay until `release_tables`.
     pub fn reserve_tables<M: PhysMem>(
@@ -3961,7 +3975,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if n == 0 {
             return Ok(());
         }
-        jobs.charge(job, Resource::Pages, n).map_err(|e| {
+        // (kernel bytes to the job, and frames of the machine's commit: OD152)
+        jobs.charge_frames(job, n).map_err(|e| {
             if e == crate::job::JobError::Exceeded {
                 RegionError::Quota
             } else {
@@ -3974,7 +3989,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 Ok(())
             }
             Err(_) => {
-                jobs.credit(job, Resource::Pages, n);
+                jobs.credit_frames(job, n);
                 Err(RegionError::TooMany)
             }
         }
@@ -3999,7 +4014,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.tables.set(self.tables.get().saturating_sub(n));
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
-            jobs.credit(job, Resource::Pages, n);
+            jobs.credit_frames(job, n);
         }
         n
     }
@@ -4059,6 +4074,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         };
         let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
         if self.region_paid > have {
+            // (the room the map's vectors kept for the regions that went goes with their records, T254)
+            self.regions.trim();
             jobs.credit(
                 job,
                 Resource::KernelBytes,

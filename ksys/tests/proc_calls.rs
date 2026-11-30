@@ -217,15 +217,25 @@ fn calls_that_are_not_these_are_left_to_the_kernel() {
 fn process_map_maps_into_the_target_and_charges_its_tables() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
-    let pages_before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let (pages_before, kb_before, frames_before) = (
+        w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        w.jobs.kernel_frames(),
+    );
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, W | R]);
-    let used = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
     let built = w.procs[&2].aspace.held_ref().table_pages();
     assert!(built >= 1, "the region's tables were built");
     assert_eq!(
-        used - pages_before,
-        built,
-        "exactly the tables built are charged to the target's job (T297)"
+        (
+            w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages) - pages_before,
+            w.jobs.usage(JobId::ROOT).unwrap().get(Resource::KernelBytes) - kb_before,
+            w.jobs.kernel_frames() - frames_before
+        ),
+        (0, built * 4096 + kcore::job::REGION_RECORD_BYTES, built),
+        "exactly the tables built are charged to the target's job (T297), in kernel bytes, as kernel frames (T254), beside the region's record"
     );
     // the target's memory shows it, the caller's does not
     let t = w.procs.get_mut(&2).unwrap();
@@ -388,26 +398,33 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
 }
 
 #[test]
-fn process_map_over_the_page_limit_charges_nothing() {
+fn process_map_over_the_kernel_bytes_limit_charges_nothing() {
     let (mut w, ph) = world();
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: 4096,
                 ..Limits::UNLIMITED
             },
         )
         .unwrap();
     w.procs.get_mut(&2).unwrap().job = tight;
     let v = w.vmo(1, JobId::ROOT);
+    let frames = w.jobs.kernel_frames();
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
         Status::Quota,
-        "the page tables of the region (two) do not fit in one"
+        "the page tables of the region (two) do not fit in one page of kernel bytes (T254)"
     );
-    assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
+    assert_eq!(
+        (
+            w.jobs.usage(tight).unwrap().get(Resource::KernelBytes),
+            w.jobs.kernel_frames()
+        ),
+        (0, frames)
+    );
     assert_eq!(
         w.procs[&2].aspace.held_ref().table_pages(),
         0,
@@ -419,7 +436,13 @@ fn process_map_over_the_page_limit_charges_nothing() {
 fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     let (mut w, ph) = world();
     let v = w.vmo(2, JobId::ROOT);
-    let before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let before = (
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        w.jobs.kernel_frames(),
+    );
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
     assert_eq!(
         w.err(nr::PROCESS_UNMAP, [ph, VA + 4096, 0, 0, 0, 0]),
@@ -435,7 +458,13 @@ fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     // (one for the pages, one more for the tables the unmap freed: a table can be reused at once, TLB2)
     assert_eq!((w.tlb.shootdowns, w.tlb.flushes), (2, 2));
     assert_eq!(
-        w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
+        (
+            w.jobs
+                .usage(JobId::ROOT)
+                .unwrap()
+                .get(Resource::KernelBytes),
+            w.jobs.kernel_frames()
+        ),
         before,
         "the table charge came back"
     );
@@ -1281,7 +1310,8 @@ fn map_info_walks_the_regions_and_a_protect_splits_and_merges_them() {
 fn the_tables_of_a_split_mapping_stay_charged_until_no_region_is_left_in_their_span() {
     let (mut w, ph) = world();
     let v = w.vmo(2, JobId::ROOT);
-    let pages = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    // (the tables are kernel bytes and the machine's kernel frames, T254)
+    let pages = |w: &W| w.jobs.kernel_frames();
     let base = pages(&w);
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R | W]);
     let charged = pages(&w) - base;
@@ -1818,11 +1848,12 @@ impl W {
     fn used(&self, job: JobId, r: Resource) -> u64 {
         self.jobs.usage(job).unwrap().get(r)
     }
-    /// (pages, kernel bytes, tables, records paid, regions, free frames) of process 2 and its job.
+    /// (the machine's kernel frames, kernel bytes, tables, records paid, regions, free frames) of process 2 and its job. (The tables are kernel
+    /// frames, in kernel bytes, T254; these worlds run no thread, so the kernel frames are the tables of their spaces.)
     fn held(&self, job: JobId) -> (u64, u64, u64, u64, usize, usize) {
         let a = self.procs[&2].aspace.held_ref();
         (
-            self.used(job, Resource::Pages),
+            self.jobs.kernel_frames(),
             self.used(job, Resource::KernelBytes),
             a.table_pages(),
             a.regions_paid(),
@@ -1845,7 +1876,11 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     let before = w.held(JobId::ROOT);
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
     let one = w.held(JobId::ROOT);
-    assert_eq!(one.1 - before.1, kcore::job::REGION_RECORD_BYTES);
+    assert_eq!(
+        one.1 - before.1,
+        kcore::job::REGION_RECORD_BYTES + (one.2 - before.2) * 4096,
+        "the record, and the tables in kernel bytes (T254)"
+    );
     assert_eq!((one.3 - before.3, one.4 - before.4), (1, 1));
     // a second mapping (other permissions: it does not merge) is a second record; unmapping a middle page splits it into two
     w.ok(nr::PROCESS_MAP, [ph, v, VA + 0x10_000, 0, 4 * 4096, R | W]);
@@ -1855,8 +1890,8 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     assert_eq!(three.3 - before.3, 3, "a record is paid for each region");
     assert_eq!(
         three.1 - before.1,
-        3 * kcore::job::REGION_RECORD_BYTES,
-        "and charged"
+        3 * kcore::job::REGION_RECORD_BYTES + (three.2 - before.2) * 4096,
+        "and charged, beside the tables"
     );
     w.ok(nr::PROCESS_UNMAP, [ph, VA + 0x10_000, 0, 0, 0, 0]);
     w.ok(
@@ -1865,20 +1900,20 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     );
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
     let end = w.held(JobId::ROOT);
-    assert_eq!(end.1, before.1, "every record came back");
+    assert_eq!(end.1, before.1, "every record and table came back");
     assert_eq!((end.3, end.4), (before.3, before.4));
 }
 
 #[test]
 fn the_kernel_bytes_limit_stops_a_dense_mapper_and_a_refusal_changes_nothing() {
     let (mut w, ph) = world();
-    // the kernel-bytes limit is an eighth of the page limit in bytes: room for a few records, and the page limit has pages to spare
+    // a kernel-bytes limit of its own: room for the shared tables (two) and four records, and no limit on pages
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 8,
+                kernel_bytes: 2 * 4096 + 4 * kcore::job::REGION_RECORD_BYTES + 100,
                 ..Limits::UNLIMITED
             },
         )
@@ -1905,10 +1940,11 @@ fn the_kernel_bytes_limit_stops_a_dense_mapper_and_a_refusal_changes_nothing() {
         Some(Status::Quota),
         "stopped by the kernel-bytes limit"
     );
-    assert!((1..64).contains(&made), "{made} records fit");
-    assert!(
-        w.used(tight, Resource::Pages) < 8,
-        "the page limit was not what stopped it"
+    assert_eq!(made, 4, "{made} records fit");
+    assert_eq!(
+        w.used(tight, Resource::Pages),
+        0,
+        "the pages were not what stopped it"
     );
 }
 
@@ -1920,7 +1956,7 @@ fn a_region_made_and_then_refused_its_tables_is_unmade_with_its_record() {
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: kcore::job::REGION_RECORD_BYTES + 4096,
                 ..Limits::UNLIMITED
             },
         )
@@ -1929,7 +1965,7 @@ fn a_region_made_and_then_refused_its_tables_is_unmade_with_its_record() {
     let v = w.vmo(1, JobId::ROOT);
     let before = w.held(tight);
     let tlb = (w.tlb.shootdowns, w.tlb.flushes);
-    // the record fits (the kernel-bytes limit is 512 bytes, the record 256), the region is made, its tables (two pages) do not fit in one page
+    // the record fits, the region is made, its tables (two pages) do not fit in the one page of kernel bytes left
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
         Status::Quota
@@ -1989,9 +2025,9 @@ fn a_large_mapping_builds_its_tables_in_bounded_slices_and_is_charged_exactly() 
     );
     let mid = w.held(JobId::ROOT);
     assert_eq!(
-        mid.2,
-        mid.0 - before.0,
-        "every table built is charged, and nothing else is"
+        (mid.2, mid.1 - before.1),
+        (mid.0 - before.0, mid.2 * 4096),
+        "every table built is charged, in kernel bytes, and nothing else is"
     );
     assert_eq!(mid.4, before.4, "no region yet: the mapping is made after");
     // the final call finds the tables built, and builds none
@@ -2028,8 +2064,8 @@ fn a_large_mapping_refused_part_way_gives_every_slice_back() {
         .create(
             JobId::ROOT,
             Limits {
-                // room for about one and a half slices of tables
-                pages: ksys::TABLE_CHUNK_PAGES / 512 * 3 / 2 + 2,
+                // room for about one and a half slices of tables, in kernel bytes (T254)
+                kernel_bytes: (ksys::TABLE_CHUNK_PAGES / 512 * 3 / 2 + 2) * 4096,
                 ..Limits::UNLIMITED
             },
         )

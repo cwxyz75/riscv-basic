@@ -22,7 +22,7 @@ use rt::sys;
 /// is the only process, it may run up to 128 threads (a looper per connection, SCHED-SMP-SPEC Q5), and its memory (image, stack, heap) is capped.
 const PROGRAM_PROCESSES: u64 = 1;
 const PROGRAM_THREADS: u64 = 128;
-// 136 MiB: the runtime heap cap (128 MiB) plus the image, stacks and page tables, so the heap
+// 136 MiB: the runtime heap cap (128 MiB) plus the image and user stacks (kernel stacks and page tables are kernel bytes, T254), so the heap
 // refuses first and exhaustion is a failed allocation, not a fault
 const PROGRAM_PAGES: u64 = 34816;
 /// Kernel objects the program may hold alive (handles are bounded separately), and bytes it may
@@ -168,6 +168,7 @@ impl Launcher {
                 0,
                 PROGRAM_OBJECTS,
                 PROGRAM_IPC_BYTES,
+                0,
             ],
         );
         if j.status != 0 {

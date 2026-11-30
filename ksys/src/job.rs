@@ -17,15 +17,23 @@ pub fn job_status(e: JobError) -> Status {
     e.status()
 }
 
-/// Read six limits (processes, threads, pages, jobs, objects, ipc_bytes: `u64::MAX` means none) from the 48 bytes of user memory at
-/// `ptr`.
+/// Read the seven limits (processes, threads, pages, jobs, objects, ipc bytes: `u64::MAX` means none; kernel bytes: `u64::MAX` none, 0 the default
+/// of an eighth of the page limit, OD213 (8)) from the `abi::JOB_LIMITS_WORDS` words of user memory at `ptr`.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
-)] // INVARIANT: the record is six words (48 bytes, copied in whole), read at word indices 0 to 5, so the slices are inside it and `try_into` of eight bytes cannot fail
+)] // INVARIANT: the record is seven words (56 bytes, copied in whole), read at word indices 0 to 6, so the slices are inside it and `try_into` of eight bytes cannot fail
 fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Status> {
-    let raw = copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, ptr, 48)?;
+    const _: () = assert!(abi::JOB_LIMITS_WORDS == 7);
+    let raw = copy_from_user(
+        c.aspace,
+        c.mm,
+        c.vmos,
+        c.jobs,
+        ptr,
+        abi::JOB_LIMITS_WORDS * 8,
+    )?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     Ok(Limits {
         processes: w(0),
@@ -34,6 +42,7 @@ fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Statu
         jobs: w(3),
         objects: w(4),
         ipc_bytes: w(5),
+        kernel_bytes: w(6),
     })
 }
 
@@ -51,7 +60,7 @@ pub fn job_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
     Some(r.map_err(|s| (s, None, None)))
 }
 
-/// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the six limits at `limits_ptr`. The child can
+/// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the seven limits at `limits_ptr`. The child can
 /// never use more than any ancestor allows, whatever its own limits say.
 #[inline(never)]
 fn job_create<M: PhysMem>(
@@ -86,7 +95,7 @@ fn job_create<M: PhysMem>(
 
 /// The calls that set a job's limits; each needs SET_LIMITS (not MANAGE), and usage above a new limit is not undone (later charges fail until it is
 /// back under).
-/// - `job_set_limits(job, limits_ptr)`: the six limits at `limits_ptr`.
+/// - `job_set_limits(job, limits_ptr)`: the seven limits at `limits_ptr`.
 /// - `job_set_region_limit(job, limit)`: the most regions one address space of a process of the job may hold (PL8); the smallest value along the
 ///   job's ancestors applies. A space already above a lowered limit keeps its regions and can add none.
 /// - `job_set_io_limits(job, io_pages, vectors)` (IOMMU-SPEC 5.3): the job's limits on I/O-mapped pages and on interrupt vectors (`u64::MAX`: none
@@ -123,23 +132,35 @@ fn job_info<M: PhysMem>(
         3 => Resource::Jobs,
         4 => Resource::Objects,
         5 => Resource::IpcBytes,
-        // 8: kernel memory in bytes (MM5), its limit an eighth of the page limit
+        // 8: kernel memory in bytes (MM5), its limit the job's own or an eighth of the page limit (OD213 (8))
         8 => Resource::KernelBytes,
         _ => return job_info_other(a[1], job, c),
     };
-    let jobs = &c.jobs;
+    let (used, limit) = reading(c.jobs, job, res)?;
+    Ok((Some(used), Some(limit)))
+}
+
+/// A ledger resource's use and limit for `job_info` (a frame of its own: the usage and limits records are copied out, KT13).
+#[inline(never)]
+fn reading(
+    jobs: &kcore::job::Jobs,
+    job: kcore::job::JobId,
+    res: Resource,
+) -> Result<(u64, u64), Status> {
     let used = jobs.usage(job).ok_or(Status::BadState)?.get(res);
     let limits = jobs.limits(job).ok_or(Status::BadState)?;
-    let limit = match res {
-        Resource::Processes => limits.processes,
-        Resource::Threads => limits.threads,
-        Resource::Pages => limits.pages,
-        Resource::Jobs => limits.jobs,
-        Resource::Objects => limits.objects,
-        Resource::IpcBytes => limits.ipc_bytes,
-        Resource::KernelBytes => limits.effective(Resource::KernelBytes),
-    };
-    Ok((Some(used), Some(limit)))
+    Ok((
+        used,
+        match res {
+            Resource::Processes => limits.processes,
+            Resource::Threads => limits.threads,
+            Resource::Pages => limits.pages,
+            Resource::Jobs => limits.jobs,
+            Resource::Objects => limits.objects,
+            Resource::IpcBytes => limits.ipc_bytes,
+            Resource::KernelBytes => limits.effective(Resource::KernelBytes),
+        },
+    ))
 }
 
 /// `job_info`'s answers that are not a ledger resource (`which` 6, 7 and 9 to 13; anything else is INVALID_ARGS).
