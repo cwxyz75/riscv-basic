@@ -20,9 +20,9 @@
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
 //! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
-//! * **L3, a dying process's tables are exactly its charge**: the table frames a process on its way out still holds are the pages it was charged for them
-//!   (the root and the tables of its regions, counted when it left the process table: T297), until they are freed all at once. A live process's
-//!   tables are read into L2 as they are, so one that holds more or fewer than its job was charged for shows there.
+//! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
+//!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
+//!   starts freeing them in slices, and no more after.
 //! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
 //!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
 //!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
@@ -167,10 +167,15 @@ pub fn dying_end(pid: u64) {
 fn read_processes(t: &mut Terms, s: &ksys::UserState) {
     for p in s.procs.values() {
         let frames = PageTable::from_root(p.aspace.root()).table_frames(&DirectMap, true);
-        // (a live process's tables are charged exactly, T297: what the root job is charged for them is read as L2's balance, and a process that
-        // holds more or fewer than it was charged shows there)
+        // (a live process's tables are charged exactly, T297: its root, and one frame for each table its regions need, which `reserve_tables` counts as it
+        // builds them. The count is read with no AS lock, and agrees with the tables there are because both change only under the memory locks, which this
+        // reading holds. A process that holds more or fewer than it counts, hence than its job was charged for, is L3 here, and shows in L2 too.)
+        let counted = p.aspace.published_tables().saturating_add(1);
         t.user_tables += frames;
-        t.table_charge += frames;
+        t.table_charge += counted;
+        if frames != counted {
+            t.table_over += frames.abs_diff(counted);
+        }
         t.processes += 1;
     }
 }

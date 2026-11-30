@@ -159,6 +159,67 @@ pub trait StartMap {
     );
 }
 
+/// One loadable segment of the system library, as the mapper sees it: a VMO, placed `first` pages after the library's base.
+pub struct LibSeg {
+    pub vmo: u64,
+    pub first: u64,
+    pub pages: u64,
+    pub perms: Perms,
+}
+
+/// Map the segments `segs` of a library at `base` (spanning `span` bytes) into `aspace`, a process's that has not run (T297): the region records are
+/// charged first, each segment is mapped and then its page tables built and charged, exactly. On an error every segment is unmapped again, its tables
+/// and records given back, and nothing is left charged. The process has not run, so no hart has a walk through anything freed here (TLB2).
+#[inline(never)]
+pub fn lib_map<M: PhysMem>(
+    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    job: JobId,
+    aspace: &mut AddressSpace,
+    (base, span, segs): (u64, u64, &[LibSeg]),
+) -> Result<(), Status> {
+    aspace
+        .reserve_regions(jobs, segs.len())
+        .map_err(region_status)?;
+    for (i, s) in segs.iter().enumerate() {
+        let at = base.saturating_add(s.first.saturating_mul(4096));
+        let made = aspace
+            .map_region(vmos, at, s.pages, s.vmo, 0, s.perms)
+            .and_then(|()| {
+                aspace
+                    .reserve_tables(mm, jobs, job, at, s.pages)
+                    .inspect_err(|_| {
+                        let _ = aspace.unmap_region(mm, vmos, jobs, at);
+                    })
+            });
+        if let Err(e) = made {
+            lib_unmap(
+                (mm, vmos, jobs),
+                job,
+                aspace,
+                (base, span, segs.get(..i).unwrap_or_default()),
+            );
+            aspace.settle_regions(jobs);
+            return Err(region_status(e));
+        }
+    }
+    Ok(())
+}
+
+/// Take back what `lib_map` mapped (the segments `done`): the regions, their records, and the tables.
+#[inline(never)]
+pub fn lib_unmap<M: PhysMem>(
+    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    job: JobId,
+    aspace: &mut AddressSpace,
+    (base, span, done): (u64, u64, &[LibSeg]),
+) {
+    for d in done {
+        let at = base.saturating_add(d.first.saturating_mul(4096));
+        let _ = aspace.unmap_region(mm, vmos, jobs, at);
+    }
+    aspace.release_tables(mm, jobs, job, base, span / 4096);
+}
+
 /// Maps nothing.
 pub struct NoMap;
 
@@ -504,6 +565,30 @@ fn ready_target(procs: &mut ProcTable, jobs: &Jobs, tpid: u64) -> Result<(), Sta
     Ok(())
 }
 
+/// The marking of `[start, start + len)` dying (`process_unmap`'s range form), the records of the halves a split makes charged before anything changes
+/// (T297); nothing changes on an error. A frame of its own (KT13).
+#[inline(never)]
+fn unmap_range_begin(
+    aspace: &mut AddressSpace,
+    (vmos, jobs): (&mut Vmos, &mut Jobs),
+    start: u64,
+    len: u64,
+) -> Result<(), Status> {
+    let splits = aspace.splits_for(start, len);
+    aspace
+        .reserve_regions(jobs, splits)
+        .map_err(region_status)?;
+    if let Err(x) = aspace.unmap_begin(vmos, start, len) {
+        aspace.settle_regions(jobs);
+        return Err(match x {
+            kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
+            _ => Status::InvalidArgs,
+        });
+    }
+    Ok(())
+}
+
 /// `process_unmap`, first part: resolve and check the arguments, split the regions at the edges and mark the ones inside dying. Every failure is
 /// here, before the first page goes.
 pub fn process_unmap_begin<M: PhysMem, X: Machine>(
@@ -536,20 +621,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     if !in_user_range(a[1], a[2]) || in_stack_arena(a[1], a[2]) {
         return Err(Status::InvalidArgs);
     }
-    // (the records of the halves a split makes are charged before anything changes: T297)
-    let aspace = target.aspace.held_mut();
-    let splits = aspace.splits_for(a[1], a[2]);
-    aspace
-        .reserve_regions(jobs, splits)
-        .map_err(region_status)?;
-    if let Err(x) = aspace.unmap_begin(vmos, a[1], a[2]) {
-        aspace.settle_regions(jobs);
-        return Err(match x {
-            kcore::aspace::RegionError::TooMany => Status::NoMemory,
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            _ => Status::InvalidArgs,
-        });
-    }
+    unmap_range_begin(target.aspace.held_mut(), (vmos, jobs), a[1], a[2])?;
     Ok(UnmapCall {
         tpid,
         start: a[1],
@@ -592,10 +664,19 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     Ok(done)
 }
 
-/// The end of the unmap: the page tables of the range that hold nothing and that no region needs are freed and credited to the process's job (T297: a
-/// region's tables are built and charged when it is mapped, and stay while a region needs them, a mapping that was split keeping the tables of what
-/// stays). A target that is gone has nothing to credit.
-pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: UnmapCall) {
+/// How many pages of address space one slice of building or freeing page tables covers (64 leaf tables, 128 MiB): a huge sparse mapping's tables are
+/// built and freed in slices with the locks let go between them, so that no section is proportional to what the process mapped (X4, T297).
+pub const TABLE_CHUNK_PAGES: u64 = 512 * 64;
+
+/// The end of the unmap, one slice at a time: the page tables of the range that hold nothing and that no region needs are freed and credited to the
+/// process's job (T297: a region's tables are built and charged when it is mapped, and stay while a region needs them, a mapping that was split
+/// keeping the tables of what stays). `cursor` starts at `call.start`; the range is done when it reaches `call.end` (returns true). The records of
+/// regions that went are given back at the first slice. A target that is gone has nothing to credit.
+pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    call: UnmapCall,
+    cursor: &mut u64,
+) -> bool {
     let PCtx {
         procs,
         jobs,
@@ -603,20 +684,242 @@ pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: U
         machine,
         ..
     } = c;
-    if let Some(target) = procs.get_mut(&call.tpid) {
-        let pages = call.end.saturating_sub(call.start) / 4096;
-        let job = target.job;
+    let Some(target) = procs.get_mut(&call.tpid) else {
+        return true;
+    };
+    let job = target.job;
+    if *cursor <= call.start {
         target.aspace.held_mut().settle_regions(jobs);
-        let freed = target
-            .aspace
-            .held_mut()
-            .release_tables(mm, jobs, job, call.start, pages);
+    }
+    let from = (*cursor).max(call.start);
+    let left = call.end.saturating_sub(from) / 4096;
+    let take = left.min(TABLE_CHUNK_PAGES);
+    let freed = target
+        .aspace
+        .held_mut()
+        .release_tables(mm, jobs, job, from, take);
+    if freed > 0 {
+        // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it)
+        machine.shootdown();
+        machine.flush_tlb();
+    }
+    *cursor = from.saturating_add(take.saturating_mul(4096));
+    *cursor >= call.end
+}
+
+/// `process_unmap_end_step` run to the end (the host tests, and a call that has no switch point to take).
+pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: UnmapCall) {
+    let mut cursor = call.start;
+    while !process_unmap_end_step(c, call, &mut cursor) {}
+}
+
+/// A mapping whose page tables are built in slices before the mapping is made (`tables_prepare`, `tables_step`, `tables_undo_step`).
+#[derive(Clone, Copy, Debug)]
+pub struct TablePlan {
+    pub tpid: u64,
+    pub job: JobId,
+    pub start: u64,
+    pub pages: u64,
+    /// Pages from `start` whose tables are built.
+    pub done: u64,
+    /// For an ANYWHERE mapping: where it was placed (the call now names the address).
+    pub placed: Option<u64>,
+}
+
+/// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
+#[inline(never)]
+fn clone_plan<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    a: &[u64; 6],
+    snapshot: bool,
+) -> Option<TablePlan> {
+    match clone_check(c.objs, c.procs, c.vmos, c.jobs, c.me, a, snapshot) {
+        Ok(cl) if cl.region.pages > TABLE_CHUNK_PAGES => Some(TablePlan {
+            tpid: cl.tpid,
+            job: cl.target_job,
+            start: cl.vaddr,
+            pages: cl.region.pages,
+            done: 0,
+            placed: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `process_map` or `process_clone_region` (`n`, with arguments `a`) maps more than `TABLE_CHUNK_PAGES` pages, so that its page tables are built
+/// in slices: the plan, and for an ANYWHERE mapping `a` is rewritten to name the place chosen. `None`: a small call, or one that will be refused (the
+/// call itself says why). Changes nothing else.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the lengths were checked against the user limit by the checks run here
+#[inline(never)]
+pub fn tables_prepare<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    n: usize,
+    a: &mut [u64; 6],
+) -> Result<Option<TablePlan>, Status> {
+    if n == nr::PROCESS_CLONE_REGION {
+        let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
+        if (a[3] != abi::clone_mode::SHARE && !snapshot) || !a[2].is_multiple_of(4096) {
+            return Ok(None);
+        }
+        return Ok(clone_plan(c, a, snapshot));
+    }
+    if n != nr::PROCESS_MAP {
+        return Ok(None);
+    }
+    map_plan(c, a)
+}
+
+/// `tables_prepare` for `process_map`. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `tables_prepare`
+#[inline(never)]
+fn map_plan<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    a: &mut [u64; 6],
+) -> Result<Option<TablePlan>, Status> {
+    let Ok((tpid, vid, _, _)) = map_handles(c.objs, c.procs, c.me, a) else {
+        return Ok(None);
+    };
+    if ready_target(c.procs, c.jobs, tpid).is_err() {
+        return Ok(None);
+    }
+    let Ok((anywhere, _)) = map_flags(c.vmos, vid, a) else {
+        return Ok(None);
+    };
+    let pages = a[4] / 4096;
+    if pages <= TABLE_CHUNK_PAGES {
+        return Ok(None);
+    }
+    let PCtx { procs, machine, .. } = c;
+    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
+    let start = if anywhere {
+        map_place(target, &mut **machine, a[4])?
+    } else {
+        a[2]
+    };
+    if anywhere {
+        a[2] = start;
+        a[5] &= !abi::map_flags::ANYWHERE;
+    }
+    Ok(Some(TablePlan {
+        tpid,
+        job: target.job,
+        start,
+        pages,
+        done: 0,
+        placed: anywhere.then_some(start),
+    }))
+}
+
+/// Build the next slice of `plan`'s page tables (charged to its job as they are built): whether all are built. `Err`: the job's limit (QUOTA), the machine's
+/// (NO_MEMORY), or the target is gone; the caller undoes what is built with `tables_undo_step`.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= pages, and the range was checked against the user limit
+pub fn tables_step<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    plan: &mut TablePlan,
+) -> Result<bool, Status> {
+    let PCtx {
+        procs, jobs, mm, ..
+    } = c;
+    let target = procs.get_mut(&plan.tpid).ok_or(Status::BadState)?;
+    let take = (plan.pages - plan.done).min(TABLE_CHUNK_PAGES);
+    target
+        .aspace
+        .held_mut()
+        .reserve_tables(mm, jobs, plan.job, plan.start + plan.done * 4096, take)
+        .map_err(region_status)?;
+    plan.done += take;
+    Ok(plan.done >= plan.pages)
+}
+
+/// Undo the last built slice of `plan` (the tables no region needs are freed and credited; the pages of what a concurrent mapping adopted stay with it):
+/// whether nothing is left built.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= pages
+pub fn tables_undo_step<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    plan: &mut TablePlan,
+) -> bool {
+    if plan.done == 0 {
+        return true;
+    }
+    let PCtx {
+        procs,
+        jobs,
+        mm,
+        machine,
+        ..
+    } = c;
+    let rem = plan.done % TABLE_CHUNK_PAGES;
+    let take = if rem == 0 { TABLE_CHUNK_PAGES } else { rem };
+    plan.done -= take;
+    if let Some(target) = procs.get_mut(&plan.tpid) {
+        // (a target that is gone has its tables credited by its teardown)
+        let freed = target.aspace.held_mut().release_tables(
+            mm,
+            jobs,
+            plan.job,
+            plan.start + plan.done * 4096,
+            take,
+        );
         if freed > 0 {
-            // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it)
+            // (TLB2: a hart that touched the range meanwhile may have cached a walk through the tables, and a freed frame is reused at once)
             machine.shootdown();
             machine.flush_tlb();
         }
     }
+    plan.done == 0
+}
+
+/// `PROCESS_MAP` and `PROCESS_CLONE_REGION` without a switch point between the slices (the host tests).
+#[inline(never)]
+fn map_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u64; 6]) -> Reply {
+    let mut a = a;
+    match tables_prepare(c, n, &mut a) {
+        Err(x) => Err(e(x)),
+        Ok(None) => proc_call_in(n, &a, c, false).unwrap_or(Err(e(Status::BadSyscall))),
+        Ok(Some(plan)) => map_planned(c, n, &a, plan),
+    }
+}
+
+/// `map_all` of a large mapping: its tables in slices, then the mapping itself. A frame of its own (KT13).
+#[inline(never)]
+fn map_planned<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    n: usize,
+    a: &[u64; 6],
+    mut plan: TablePlan,
+) -> Reply {
+    build_all(c, &mut plan).map_err(e)?;
+    match proc_call_in(n, a, c, true).unwrap_or(Err(e(Status::BadSyscall))) {
+        Ok((first, second)) => Ok((plan.placed.or(first), second)),
+        Err(x) => {
+            undo_all(c, &mut plan);
+            Err(x)
+        }
+    }
+}
+
+/// Every slice of `plan`'s tables, built; on an error the ones built are given back. A frame of its own (KT13).
+#[inline(never)]
+fn build_all<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    plan: &mut TablePlan,
+) -> Result<(), Status> {
+    loop {
+        match tables_step(c, plan) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(x) => {
+                undo_all(c, plan);
+                return Err(x);
+            }
+        }
+    }
+}
+
+/// Every slice of `plan`'s tables built so far, given back. A frame of its own (KT13).
+#[inline(never)]
+fn undo_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, plan: &mut TablePlan) {
+    while !tables_undo_step(c, plan) {}
 }
 
 /// `process_unmap` without a switch point between the steps (the host tests).
@@ -918,11 +1221,29 @@ pub fn proc_call<M: PhysMem, X: Machine>(
     if n == nr::PROCESS_PROTECT {
         return Some(process_protect_all(c, n, a));
     }
+    if n == nr::PROCESS_MAP || n == nr::PROCESS_CLONE_REGION {
+        // (a mapping of more than `TABLE_CHUNK_PAGES` has its page tables built in slices first, as the kernel does it with a switch point between them)
+        return Some(map_all(c, n, a));
+    }
     if n == nr::VMO_DECOMMIT || n == nr::VMO_SET_SIZE {
         // (the steps the kernel runs with a switch point between them, run here one after another)
         return Some(vmo_range_all(c, n, a));
     }
-    proc_call_in(n, &a, c)
+    proc_call_in(n, &a, c, false)
+}
+
+/// `proc_call` for `PROCESS_MAP` and `PROCESS_CLONE_REGION` whose page tables `tables_step` has already built (the kernel runs the slices with a
+/// switch point between them, then this): the mapping itself, in one section. `None`: `n` is not one of these.
+pub fn proc_call_prebuilt<M: PhysMem, X: Machine>(
+    n: usize,
+    a: [u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Option<Reply> {
+    if n == nr::PROCESS_MAP || n == nr::PROCESS_CLONE_REGION {
+        proc_call_in(n, &a, c, true)
+    } else {
+        None
+    }
 }
 
 /// `proc_call`'s calls that run in one section (a frame of its own: KT13).
@@ -931,11 +1252,12 @@ fn proc_call_in<M: PhysMem, X: Machine>(
     n: usize,
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
+    prebuilt: bool,
 ) -> Option<Reply> {
     let r = match n {
-        nr::PROCESS_MAP => process_map(a, c),
+        nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
-        nr::PROCESS_CLONE_REGION => process_clone_region(a, c),
+        nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         // `process_info(process, which)`: 0 the exit code of an ended process (BAD_STATE while it runs), 1 the CPU nanoseconds its threads have
         // run, ended and live (needs INSPECT, works while it runs; AB6)
@@ -968,6 +1290,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
 fn process_map<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
+    prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (tpid, vid, max_perms, caller_job) = map_handles(c.objs, c.procs, c.me, a)?;
     ready_target(c.procs, c.jobs, tpid)?;
@@ -994,7 +1317,7 @@ fn process_map<M: PhysMem, X: Machine>(
         jobs,
         caller_job,
         (vid, vaddr, a[3], length),
-        (perms, max_perms),
+        (perms, max_perms, prebuilt),
     )?;
     Ok((anywhere.then_some(vaddr), None))
 }
@@ -1088,7 +1411,7 @@ fn map_commit<M: PhysMem>(
     jobs: &mut Jobs,
     caller_job: JobId,
     (vid, vaddr, offset, length): (u64, u64, u64, u64),
-    (perms, max_perms): (Perms, Perms),
+    (perms, max_perms, prebuilt): (Perms, Perms, bool),
 ) -> Result<(), Status> {
     // A VMO charged to a job that is neither the caller's nor the address space owner's must already be committed over the
     // range (slice V, INVARIANTS V1): its pages are paid for, so a touch can neither fail nor charge a stranger, and a
@@ -1105,22 +1428,16 @@ fn map_commit<M: PhysMem>(
     if vmo_job != Some(target.job) && vmos.is_busy(vid) {
         return Err(Status::ShouldWait);
     }
-    // The page tables the region's pages are touched through are built and charged now, exactly (T297, OD192): a touch needs no frame for one.
+    // The region's record is charged as kernel bytes, the region made, and only then the page tables its pages are touched through are built and
+    // charged, exactly (T297, OD192: a touch needs no frame for one). The order matters: nothing can fail after a table is built, so a table that was
+    // never reachable is never freed, and no hart can have cached a walk through it (TLB2). A large mapping's tables were built in slices before this
+    // call, and are undone (with a shootdown) in slices if it fails: `tables_step`.
     let job = target.job;
-    // (and its region's record, charged as kernel bytes: T297)
     target
         .aspace
         .held_mut()
         .reserve_regions(jobs, 1)
         .map_err(region_status)?;
-    if let Err(x) = target
-        .aspace
-        .held_mut()
-        .reserve_tables(mm, jobs, job, vaddr, length / 4096)
-    {
-        target.aspace.held_mut().settle_regions(jobs);
-        return Err(region_status(x));
-    }
     if let Err(x) = target.aspace.held_mut().map_region_max(
         vmos,
         vaddr,
@@ -1130,17 +1447,23 @@ fn map_commit<M: PhysMem>(
         perms,
         max_perms,
     ) {
-        target
-            .aspace
-            .held_mut()
-            // (no shootdown: the tables were built under this AS lock and nothing could walk them before it is let go, so no hart caches them)
-            .release_tables(mm, jobs, job, vaddr, length / 4096);
         target.aspace.held_mut().settle_regions(jobs);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
+    }
+    if !prebuilt {
+        if let Err(x) = target
+            .aspace
+            .held_mut()
+            .reserve_tables(mm, jobs, job, vaddr, length / 4096)
+        {
+            // (the region was just made: no page of it is mapped, and unmapping it gives back its record)
+            let _ = target.aspace.held_mut().unmap_region(mm, vmos, jobs, vaddr);
+            return Err(region_status(x));
+        }
     }
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     target
@@ -1276,6 +1599,7 @@ fn child_source(
 fn process_clone_region<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
+    prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (vaddr, mode) = (a[2], a[3]);
     if (mode != abi::clone_mode::SHARE && mode != abi::clone_mode::SNAPSHOT)
@@ -1285,7 +1609,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
     }
     let snapshot = mode == abi::clone_mode::SNAPSHOT;
     let cl = clone_check(c.objs, c.procs, c.vmos, c.jobs, c.me, a, snapshot)?;
-    clone_do(c, &cl)?;
+    clone_do(c, &cl, prebuilt)?;
     Ok((None, None))
 }
 
@@ -1304,14 +1628,18 @@ struct CloneCall {
 /// child's attach (`clone_attach`). A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page-table estimate is pages / 512 + 4
 #[inline(never)]
-fn clone_do<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, cl: &CloneCall) -> Result<(), Status> {
+fn clone_do<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    cl: &CloneCall,
+    prebuilt: bool,
+) -> Result<(), Status> {
     let (map_vmo, map_page, child) =
         clone_source(c.vmos, c.jobs, &cl.region, cl.vmo_job, cl.snapshot)?;
     clone_map(
         c,
         cl.tpid,
         &cl.region,
-        (cl.vaddr, cl.end, cl.target_job),
+        (cl.vaddr, cl.end, cl.target_job, prebuilt),
         (map_vmo, map_page, child),
     )?;
     if let Some(ch) = child {
@@ -1516,22 +1844,20 @@ fn clone_source(
     }
 }
 
-/// The page tables of `pages` pages at `vaddr` in `target`, built and charged to `job` (T297). A frame of its own (KT13).
+/// The record of the region about to be made in `target`, charged to its job (T297): the tables come after the mapping, in `clone_place`.
+/// A frame of its own (KT13).
 #[inline(never)]
 fn clone_tables<M: PhysMem>(
     target: &mut Process,
-    mm: &mut Mm<M>,
+    _mm: &mut Mm<M>,
     jobs: &mut Jobs,
-    (vaddr, pages, job): (u64, u64, JobId),
+    _: (u64, u64, JobId, bool),
 ) -> Result<(), Status> {
-    let aspace = target.aspace.held_mut();
-    aspace.reserve_regions(jobs, 1).map_err(region_status)?;
-    aspace
-        .reserve_tables(mm, jobs, job, vaddr, pages)
-        .map_err(|x| {
-            aspace.settle_regions(jobs);
-            region_status(x)
-        })
+    target
+        .aspace
+        .held_mut()
+        .reserve_regions(jobs, 1)
+        .map_err(region_status)
 }
 
 /// The status a refused charge of a region or its tables is: QUOTA for the job's limit, NO_MEMORY for the machine's.
@@ -1542,15 +1868,17 @@ fn region_status(x: kcore::aspace::RegionError) -> Status {
     }
 }
 
-/// The region mapped in `target` at `vaddr`; on an error its page tables are given back (T297). A frame of its own (KT13).
+/// The region mapped in `target` at `vaddr`, and then its page tables built and charged (T297: nothing can fail after a table is built, so none that was
+/// reachable is ever freed again, and no walk of one is cached by a hart). On an error nothing is left. A frame of its own (KT13).
 #[inline(never)]
 fn clone_place<M: PhysMem>(
     target: &mut Process,
     (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
     region: &kcore::aspace::RegionInfo,
-    (vaddr, job, map_vmo, map_page): (u64, JobId, u64, u64),
+    (vaddr, job, map_vmo, map_page, prebuilt): (u64, JobId, u64, u64, bool),
 ) -> Result<(), Status> {
-    if let Err(x) = target.aspace.held_mut().map_region_max(
+    let aspace = target.aspace.held_mut();
+    if let Err(x) = aspace.map_region_max(
         vmos,
         vaddr,
         region.pages,
@@ -1559,16 +1887,18 @@ fn clone_place<M: PhysMem>(
         region.perms,
         region.max_perms,
     ) {
-        target
-            .aspace
-            .held_mut()
-            .release_tables(mm, jobs, job, vaddr, region.pages);
-        target.aspace.held_mut().settle_regions(jobs);
+        aspace.settle_regions(jobs);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
+    }
+    if !prebuilt {
+        if let Err(x) = aspace.reserve_tables(mm, jobs, job, vaddr, region.pages) {
+            let _ = aspace.unmap_region(mm, vmos, jobs, vaddr);
+            return Err(region_status(x));
+        }
     }
     Ok(())
 }
@@ -1580,7 +1910,7 @@ fn clone_map<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     tpid: u64,
     region: &kcore::aspace::RegionInfo,
-    (vaddr, end, target_job): (u64, u64, JobId),
+    (vaddr, end, target_job, prebuilt): (u64, u64, JobId, bool),
     (map_vmo, map_page, child): (u64, u64, Option<u64>),
 ) -> Result<(), Status> {
     let PCtx {
@@ -1601,7 +1931,12 @@ fn clone_map<M: PhysMem, X: Machine>(
         }
     };
     // (the region's record and its page tables, charged to the target's job now: T297)
-    if let Err(x) = clone_tables(target, mm, jobs, (vaddr, region.pages, target_job)) {
+    if let Err(x) = clone_tables(
+        target,
+        mm,
+        jobs,
+        (vaddr, region.pages, target_job, prebuilt),
+    ) {
         undo(mm, vmos, jobs);
         return Err(x);
     }
@@ -1609,7 +1944,7 @@ fn clone_map<M: PhysMem, X: Machine>(
         target,
         (mm, vmos, jobs),
         region,
-        (vaddr, target_job, map_vmo, map_page),
+        (vaddr, target_job, map_vmo, map_page, prebuilt),
     ) {
         undo(mm, vmos, jobs);
         return Err(x);

@@ -479,3 +479,65 @@ fn a_reserve_vmo_shrunk_after_a_snapshot_gives_back_the_pages_it_lost() {
     );
     assert_eq!(w.usage(0), 1 + child_pays);
 }
+
+/// T297 round 2 (PR1 finding 6): the hidden node of a SNAPSHOT is charged for exactly the frames it holds, whatever happened to the source's frames
+/// between `child_prepare` (which charges the child for the frames it expects to take over) and `child_attach` (which cannot fail). In the kernel the
+/// two run in one hold of the memory locks, so nothing happens between; here it does, to pin both directions. A surplus is credited, a shortfall is
+/// charged, and after everything is closed no page is charged and no frame held.
+#[test]
+fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_prepare_and_attach() {
+    for (committed, after) in [(6u64, 3u64), (2, 5), (4, 4)] {
+        let mut w = World::new();
+        let src = w
+            .vmos
+            .create_in(&mut w.jobs, 8, w.job_ids[0])
+            .expect("an ordinary VMO");
+        w.vmos
+            .commit(&mut w.mm, &mut w.jobs, src, 0, committed)
+            .unwrap();
+        assert_eq!(w.usage(0), 8, "an ordinary VMO is charged whole");
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+            .unwrap();
+        let paid = w.usage(0) - 8;
+        assert_eq!(
+            paid,
+            8 + committed,
+            "the child's pages, a page for each frame the hidden node will take over"
+        );
+        // the source's frames change in the window (an ordinary VMO's commit and decommit cost no pages)
+        if after < committed {
+            assert_eq!(
+                w.vmos
+                    .decommit(&mut w.mm, &mut w.jobs, src, after, committed - after),
+                Ok(committed - after)
+            );
+        } else if after > committed {
+            w.vmos
+                .commit(&mut w.mm, &mut w.jobs, src, committed, after - committed)
+                .unwrap();
+        }
+        let held = w.vmos.committed_pages(src).unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c, src, 0, 8, ChildMode::Snapshot);
+        assert_eq!(
+            w.usage(0),
+            8 + 8 + held,
+            "the source, the child, and the node: exactly one page for each frame it holds ({committed} then {after})"
+        );
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src), Ok(()));
+        assert_eq!(
+            w.usage(0),
+            0,
+            "nothing is left charged ({committed} then {after})"
+        );
+        assert_eq!(
+            w.mm.db.free_count(),
+            LIMIT as usize + 12,
+            "and no frame is held"
+        );
+    }
+}

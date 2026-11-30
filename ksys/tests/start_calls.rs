@@ -52,6 +52,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
 struct W {
     us: UserState,
     jobs: kcore::job::Jobs,
+    mm: Mm<FakeMem>,
+    vmos: Vmos,
     /// A handle in process 1 to process 2, with every right.
     ph: u64,
 }
@@ -97,7 +99,28 @@ fn world() -> W {
     )
     .unwrap();
     us.procs.get_mut(&2).unwrap().state = ProcState::Created;
-    W { us, jobs, ph: h.0 }
+    // (process 2's region records are charged to its job from now on, as a real process's are: T297)
+    us.procs
+        .get_mut(&2)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .set_meter(JobId::ROOT);
+    // (and the two regions already there are paid for, so the tests below see only their own charges)
+    us.procs
+        .get_mut(&2)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .reserve_regions(&mut jobs, 0)
+        .unwrap();
+    W {
+        us,
+        jobs,
+        mm,
+        vmos,
+        ph: h.0,
+    }
 }
 
 impl W {
@@ -264,55 +287,118 @@ fn every_refusal_changes_nothing() {
     w.start(w.ph, CODE, SP, bh, 0).unwrap();
 }
 
-/// AB7: a stand-in for the kernel's mapper of the system library.
-struct FakeLib {
+/// AB7: a stand-in for the kernel's mapper of the system library: it maps a text and a data segment for real (`ksys::lib_map`, the code the kernel's
+/// mapper is made of), so the records and tables the mapping charges, and what a failure gives back, are tested here (T297).
+struct FakeLib<'a> {
+    mm: &'a mut Mm<FakeMem>,
+    vmos: &'a mut Vmos,
+    segs: Vec<ksys::LibSeg>,
     maps: u32,
     unmaps: u32,
     fail: Option<Status>,
 }
 
-impl ksys::StartMap for FakeLib {
+const LIB_BASE: u64 = 0x4_0000_0000;
+/// (the data page is a gigabyte after the text, so that the two need tables of their own)
+const LIB_SPAN: u64 = (0x4_0000 + 1) * 4096;
+
+fn lib_segs(vmos: &mut Vmos, jobs: &mut kcore::job::Jobs) -> Vec<ksys::LibSeg> {
+    vec![
+        ksys::LibSeg {
+            vmo: vmos.create(jobs, 3),
+            first: 0,
+            pages: 3,
+            perms: Perms::RX.user(),
+        },
+        ksys::LibSeg {
+            vmo: vmos.create(jobs, 1),
+            first: 0x4_0000,
+            pages: 1,
+            perms: Perms::R.user(),
+        },
+    ]
+}
+
+impl ksys::StartMap for FakeLib<'_> {
     fn map(
         &mut self,
-        _: &mut kcore::aspace::AddressSpace,
-        _: &mut kcore::job::Jobs,
-        _: kcore::job::JobId,
+        aspace: &mut AddressSpace,
+        jobs: &mut kcore::job::Jobs,
+        job: JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
         if let Some(e) = self.fail {
             return Err(e);
         }
+        ksys::lib_map(
+            (self.mm, self.vmos, jobs),
+            job,
+            aspace,
+            (LIB_BASE, LIB_SPAN, &self.segs),
+        )?;
         self.maps += 1;
         Ok((
             ksys::LibRange {
-                base: 0x4_0000_0000,
-                text_start: 0x4_0000_0000,
-                text_end: 0x4_0000_3000,
+                base: LIB_BASE,
+                text_start: LIB_BASE,
+                text_end: LIB_BASE + 0x3000,
             },
-            0x5000,
+            LIB_SPAN,
         ))
     }
     fn unmap(
         &mut self,
-        _: &mut kcore::aspace::AddressSpace,
-        _: &mut kcore::job::Jobs,
-        _: kcore::job::JobId,
-        _: ksys::LibRange,
-        _: u64,
+        aspace: &mut AddressSpace,
+        jobs: &mut kcore::job::Jobs,
+        job: JobId,
+        range: ksys::LibRange,
+        span: u64,
     ) {
+        ksys::lib_unmap(
+            (self.mm, self.vmos, jobs),
+            job,
+            aspace,
+            (range.base, span, &self.segs),
+        );
         self.unmaps += 1;
     }
+}
+
+impl W {
+    /// What the job and the space of process 2 hold: (pages, kernel bytes, tables, records paid, regions, free frames).
+    fn held(&self, job: JobId) -> (u64, u64, u64, u64, usize, usize) {
+        let a = self.us.procs[&2].aspace.held_ref();
+        (
+            self.jobs.usage(job).unwrap().get(Resource::Pages),
+            self.jobs.usage(job).unwrap().get(Resource::KernelBytes),
+            a.table_pages(),
+            a.regions_paid(),
+            a.region_count(),
+            self.mm.db.free_count(),
+        )
+    }
+}
+
+/// A `FakeLib` over the world's own memory and a fresh pair of library segments.
+macro_rules! fake_lib {
+    ($w:expr, $segs:expr, $fail:expr) => {{
+        FakeLib {
+            segs: $segs,
+            mm: &mut $w.mm,
+            vmos: &mut $w.vmos,
+            maps: 0,
+            unmaps: 0,
+            fail: $fail,
+        }
+    }};
 }
 
 #[test]
 fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let mut w = world();
     let bh = w.channel();
-    let pages_before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
-    let mut lib = FakeLib {
-        maps: 0,
-        unmaps: 0,
-        fail: None,
-    };
+    let segs = lib_segs(&mut w.vmos, &mut w.jobs);
+    let before = w.held(JobId::ROOT);
+    let mut lib = fake_lib!(w, segs, None);
     let token = ksys::process_start(
         &mut w.us,
         &mut w.jobs,
@@ -330,10 +416,33 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
         w.us.starts[&token].a2, 0x4_0000_0000,
         "the first thread gets the base in a2"
     );
-    // (the fake library maps nothing, so no page table is built or charged: the real one's tables are charged exactly, T297)
+    // two regions, and the tables of two walks: the text's and the data page's (a leaf, a middle and the top-level slot's table each, the root's being
+    // the process's own); each page of tables and each record is charged to the job, exactly (T297)
+    let after = w.held(JobId::ROOT);
+    let tables = after.2 - before.2;
+    assert_eq!(tables, 4, "{tables} tables for two far-apart segments");
+    assert_eq!(after.3 - before.3, 2, "two records paid");
+    assert_eq!(after.4 - before.4, 2, "two regions");
     assert_eq!(
-        w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
-        pages_before + ksys::KSTACK_PAGES
+        after.0 - before.0,
+        ksys::KSTACK_PAGES + tables,
+        "pages: the kernel stack and the tables"
+    );
+    // (the same start with no library, in a world of its own, says what the thread alone costs in kernel bytes)
+    let mut bare = world();
+    let bbh = bare.channel();
+    let b0 = bare.held(JobId::ROOT);
+    bare.start(bare.ph, CODE, SP, bbh, 0).unwrap();
+    let b1 = bare.held(JobId::ROOT);
+    assert_eq!(
+        (after.1 - before.1) - (b1.1 - b0.1),
+        2 * kcore::job::REGION_RECORD_BYTES,
+        "kernel bytes: the two records, and nothing else but what a start costs"
+    );
+    assert_eq!(
+        before.5 - after.5,
+        usize::try_from(tables).unwrap(),
+        "and the frames the tables took"
     );
 }
 
@@ -341,11 +450,9 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
 fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     let mut w = world();
     let bh = w.channel();
-    let mut lib = FakeLib {
-        maps: 0,
-        unmaps: 0,
-        fail: Some(Status::NoMemory),
-    };
+    let segs = lib_segs(&mut w.vmos, &mut w.jobs);
+    let before = w.held(JobId::ROOT);
+    let mut lib = fake_lib!(w, segs, Some(Status::NoMemory));
     let r = ksys::process_start(
         &mut w.us,
         &mut w.jobs,
@@ -360,4 +467,107 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
         "the caller still holds the end"
     );
     assert_eq!(w.threads(JobId::ROOT), 0, "no thread is charged");
+    assert_eq!(w.held(JobId::ROOT), before);
+}
+
+/// T297: the records of a library's segments are charged, the first segment is mapped and its tables built, and then the second segment's tables are
+/// refused (the job's page limit): the first segment is unmapped, its tables and both records given back, and nothing is left charged or built.
+#[test]
+fn a_library_whose_second_segment_is_refused_gives_everything_back() {
+    let mut w = world();
+    let bh = w.channel();
+    // a job with room for the stack, the first segment's tables and no more
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: ksys::KSTACK_PAGES + 3,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = tight;
+    w.us.procs
+        .get_mut(&2)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .set_meter(tight);
+    let segs = lib_segs(&mut w.vmos, &mut w.jobs);
+    let before = w.held(tight);
+    let mut lib = fake_lib!(w, segs, None);
+    let r = ksys::process_start(
+        &mut w.us,
+        &mut w.jobs,
+        &mut lib,
+        1,
+        [w.ph, CODE, SP, bh, 0, 0],
+    );
+    assert_eq!(r.err(), Some(Status::Quota));
+    assert_eq!((lib.maps, lib.unmaps), (0, 0));
+    assert_eq!(
+        w.held(tight),
+        before,
+        "no record, table or frame is left charged or built, and no region is left"
+    );
+    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert!(w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok());
+    assert_eq!(w.threads(tight), 0);
+}
+
+/// T297: `lib_map` then `lib_unmap` (what `undo_lib` does when the start fails after the library is mapped) leaves the space and the job as they were, and
+/// the tables freed were never reachable from a hart's walk: the process has not run, and the space's own count and the frames agree.
+#[test]
+fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
+    let mut w = world();
+    let segs = lib_segs(&mut w.vmos, &mut w.jobs);
+    let before = w.held(JobId::ROOT);
+    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    ksys::lib_map(
+        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        JobId::ROOT,
+        aspace,
+        (LIB_BASE, LIB_SPAN, &segs),
+    )
+    .unwrap();
+    assert_ne!(w.held(JobId::ROOT), before);
+    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    ksys::lib_unmap(
+        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        JobId::ROOT,
+        aspace,
+        (LIB_BASE, LIB_SPAN, &segs),
+    );
+    assert_eq!(w.held(JobId::ROOT), before);
+}
+
+/// T297: the first segment's place is taken (its region cannot be made, which is not a refusal of tables): nothing was mapped, and the records reserved
+/// for both segments are all given back.
+#[test]
+fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
+    let mut w = world();
+    let bh = w.channel();
+    let segs = lib_segs(&mut w.vmos, &mut w.jobs);
+    let squat = w.vmos.create(&mut w.jobs, 1);
+    let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    aspace.reserve_regions(&mut w.jobs, 1).unwrap();
+    aspace
+        .map_region(&mut w.vmos, LIB_BASE + 4096, 1, squat, 0, Perms::R.user())
+        .unwrap();
+    let before = w.held(JobId::ROOT);
+    let mut lib = fake_lib!(w, segs, None);
+    let r = ksys::process_start(
+        &mut w.us,
+        &mut w.jobs,
+        &mut lib,
+        1,
+        [w.ph, CODE, SP, bh, 0, 0],
+    );
+    assert!(r.is_err());
+    assert_eq!(
+        w.held(JobId::ROOT),
+        before,
+        "no record, table or frame of the library is left, and the squatter's own are as they were"
+    );
 }

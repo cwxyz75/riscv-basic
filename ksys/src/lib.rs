@@ -39,11 +39,13 @@ pub use lifecycle::{
     thread_set_sched_target, thread_target,
 };
 pub use proc::{
-    cow_sync, place_anywhere, proc_call, process_protect_begin, process_protect_end,
-    process_protect_step, process_unmap_begin, process_unmap_end, process_unmap_step, put_process,
-    vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
-    LibRange, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
-    RangeCall, SpawnStack, StartMap, UnmapCall,
+    cow_sync, lib_map, lib_unmap, place_anywhere, proc_call, proc_call_prebuilt,
+    process_protect_begin, process_protect_end, process_protect_step, process_unmap_begin,
+    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_prepare,
+    tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish, vmo_range_next_owner,
+    vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine, NoMap, PCtx, ProcState,
+    ProcTable, Process, ProtectCall, RangeBatch, RangeCall, SpawnStack, StartMap, TablePlan,
+    UnmapCall, TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
 pub use thread::{

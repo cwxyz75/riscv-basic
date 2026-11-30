@@ -143,14 +143,20 @@ fn publish<M: PhysMem>(
             return Err(e);
         }
     };
-    // (a pooled cell is held by the pool alone, so arming cannot fail)
-    let mut aspace = AddressSpace::new_owned(table, pid);
-    aspace.set_meter(job); // (its regions' records and tables are charged to the process's job: T297)
-    let armed = AsCell::arm(&mut record.aspace, pid, aspace);
-    debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
+    arm_space(&mut record, table, (pid, job));
     record.obj = Some(obj);
     procs.insert_reserved(pid, record);
     Ok(handle.0)
+}
+
+/// The record's pooled cell armed with the process's address space, metered to its job (its regions' records and tables are charged to it: T297). A pooled
+/// cell is held by the pool alone, so arming cannot fail. A frame of its own (KT13).
+#[inline(never)]
+fn arm_space(record: &mut FBox<Process>, table: PageTable, (pid, job): (u64, kcore::job::JobId)) {
+    let mut aspace = AddressSpace::new_owned(table, pid);
+    aspace.set_meter(job);
+    let armed = AsCell::arm(&mut record.aspace, pid, aspace);
+    debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
 }
 
 /// `process_create`'s allocations, before the object exists (KT9, T177): room in the table, a pooled address-space cell, the root table's charge

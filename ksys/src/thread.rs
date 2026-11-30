@@ -552,29 +552,28 @@ fn stack_map<M: PhysMem>(
         .held_mut()
         .set_region_limit(jobs.region_limit(t.job));
     let job = t.job;
-    // (the stack's region record and page tables, built and charged now, exactly: T297)
-    let charged = t.aspace.held_mut().reserve_regions(jobs, 1).and_then(|()| {
-        t.aspace
-            .held_mut()
-            .reserve_tables(mm, jobs, job, region, stack_len / 4096)
-            .inspect_err(|_| t.aspace.held_mut().settle_regions(jobs))
-    });
-    if let Err(e) = charged {
-        let _ = vmos.release(mm, jobs, vmo);
-        return Err(match e {
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            _ => Status::NoMemory,
-        });
-    }
-    if let Err(e) = t
+    // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
+    // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)
+    let pages = stack_len / 4096;
+    let made = t
         .aspace
         .held_mut()
-        .map_region(vmos, region, stack_len / 4096, vmo, 0, perms)
-    {
-        t.aspace
-            .held_mut()
-            .release_tables(mm, jobs, job, region, stack_len / 4096);
-        t.aspace.held_mut().settle_regions(jobs);
+        .reserve_regions(jobs, 1)
+        .and_then(|()| {
+            t.aspace
+                .held_mut()
+                .map_region(vmos, region, pages, vmo, 0, perms)
+                .inspect_err(|_| t.aspace.held_mut().settle_regions(jobs))
+        })
+        .and_then(|()| {
+            t.aspace
+                .held_mut()
+                .reserve_tables(mm, jobs, job, region, pages)
+                .inspect_err(|_| {
+                    let _ = t.aspace.held_mut().unmap_region(mm, vmos, jobs, region);
+                })
+        });
+    if let Err(e) = made {
         let _ = vmos.release(mm, jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,

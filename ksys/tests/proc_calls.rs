@@ -66,6 +66,7 @@ struct W {
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Process {
     let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
     space.set_owner_fresh(pid); // (the lists of mappings name processes)
+    space.set_meter(job); // (a process's region records are charged as kernel bytes: T297)
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
@@ -96,8 +97,13 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
 
 /// Process 1 is the caller, process 2 the target; the caller holds a MANAGE handle to the target (`ph`).
 fn world() -> (W, u64) {
+    world_with(400)
+}
+
+/// `world`, with `frames` frames of memory.
+fn world_with(frames: usize) -> (W, u64) {
     let mut mm = Mm {
-        db: FrameDb::new(3000, 400),
+        db: FrameDb::new(3000, frames),
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
@@ -1753,6 +1759,13 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
         .unwrap()
         .aspace
         .held_mut()
+        .reserve_regions(&mut w.jobs, 1)
+        .unwrap();
+    w.procs
+        .get_mut(&2)
+        .unwrap()
+        .aspace
+        .held_mut()
         .map_region(
             &mut w.vmos,
             at,
@@ -1791,4 +1804,260 @@ fn the_stack_arena_refuses_process_map_and_process_unmap() {
     // and the neighbours can go
     w.ok(nr::PROCESS_UNMAP, [ph, LO - pg, 0, 0, 0, 0]);
     w.ok(nr::PROCESS_UNMAP, [ph, HI, pg, 0, 0, 0]);
+}
+
+// ---- T297 round 2: region records are kernel bytes; a large mapping's tables are built in slices ----
+
+impl W {
+    fn used(&self, job: JobId, r: Resource) -> u64 {
+        self.jobs.usage(job).unwrap().get(r)
+    }
+    /// (pages, kernel bytes, tables, records paid, regions, free frames) of process 2 and its job.
+    fn held(&self, job: JobId) -> (u64, u64, u64, u64, usize, usize) {
+        let a = self.procs[&2].aspace.held_ref();
+        (
+            self.used(job, Resource::Pages),
+            self.used(job, Resource::KernelBytes),
+            a.table_pages(),
+            a.regions_paid(),
+            a.region_count(),
+            self.mm.db.free_count(),
+        )
+    }
+    /// Process 2 belongs to `job` from now on, and its region records are charged to it.
+    fn move_target(&mut self, job: JobId) {
+        let t = self.procs.get_mut(&2).unwrap();
+        t.job = job;
+        t.aspace.held_mut().set_meter(job);
+    }
+}
+
+#[test]
+fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goes() {
+    let (mut w, ph) = world();
+    let v = w.vmo(4, JobId::ROOT);
+    let before = w.held(JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    let one = w.held(JobId::ROOT);
+    assert_eq!(one.1 - before.1, kcore::job::REGION_RECORD_BYTES);
+    assert_eq!((one.3 - before.3, one.4 - before.4), (1, 1));
+    // a second mapping (other permissions: it does not merge) is a second record; unmapping a middle page splits it into two
+    w.ok(nr::PROCESS_MAP, [ph, v, VA + 0x10_000, 0, 4 * 4096, R | W]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA + 0x10_000 + 4096, 4096, 0, 0, 0]);
+    let three = w.held(JobId::ROOT);
+    assert_eq!(three.4 - before.4, 3, "two regions and a split");
+    assert_eq!(three.3 - before.3, 3, "a record is paid for each region");
+    assert_eq!(
+        three.1 - before.1,
+        3 * kcore::job::REGION_RECORD_BYTES,
+        "and charged"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph, VA + 0x10_000, 0, 0, 0, 0]);
+    w.ok(
+        nr::PROCESS_UNMAP,
+        [ph, VA + 0x10_000 + 2 * 4096, 0, 0, 0, 0],
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    let end = w.held(JobId::ROOT);
+    assert_eq!(end.1, before.1, "every record came back");
+    assert_eq!((end.3, end.4), (before.3, before.4));
+}
+
+#[test]
+fn the_kernel_bytes_limit_stops_a_dense_mapper_and_a_refusal_changes_nothing() {
+    let (mut w, ph) = world();
+    // the kernel-bytes limit is an eighth of the page limit in bytes: room for a few records, and the page limit has pages to spare
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 8,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.move_target(tight);
+    let v = w.vmo(1, JobId::ROOT);
+    let mut made = 0u64;
+    let mut stopped = None;
+    for i in 0..64u64 {
+        // (a page apart, alternating permissions: nothing merges, so each is a record; they share their page tables)
+        let perms = if i % 2 == 0 { R } else { R | W };
+        let before = w.held(tight);
+        match w.call(nr::PROCESS_MAP, [ph, v, VA + i * 4096, 0, 4096, perms]) {
+            Ok(_) => made += 1,
+            Err((e, _, _)) => {
+                assert_eq!(w.held(tight), before, "the refusal changed nothing");
+                stopped = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        stopped,
+        Some(Status::Quota),
+        "stopped by the kernel-bytes limit"
+    );
+    assert!((1..64).contains(&made), "{made} records fit");
+    assert!(
+        w.used(tight, Resource::Pages) < 8,
+        "the page limit was not what stopped it"
+    );
+}
+
+#[test]
+fn a_region_made_and_then_refused_its_tables_is_unmade_with_its_record() {
+    let (mut w, ph) = world();
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.move_target(tight);
+    let v = w.vmo(1, JobId::ROOT);
+    let before = w.held(tight);
+    let tlb = (w.tlb.shootdowns, w.tlb.flushes);
+    // the record fits (the kernel-bytes limit is 512 bytes, the record 256), the region is made, its tables (two pages) do not fit in one page
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
+        Status::Quota
+    );
+    // (T297 review, finding 1: no table was built, so none that a hart could have walked was freed, and nothing was shot down for one)
+    assert_eq!((w.tlb.shootdowns, w.tlb.flushes), tlb);
+    assert_eq!(
+        w.held(tight),
+        before,
+        "the region, its record and its tables are all gone"
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().region_perms_at(VA), None);
+}
+
+/// The most tables one slice of a large mapping builds or prunes: 64 leaf tables and the upper ones.
+const SLICE_TABLES: u64 = 64 + 4;
+
+macro_rules! pctx {
+    ($w:expr) => {
+        PCtx {
+            objs: &mut $w.objs,
+            procs: &mut $w.procs,
+            me: 1,
+            mm: &mut $w.mm,
+            vmos: &mut $w.vmos,
+            jobs: &mut $w.jobs,
+            machine: &mut $w.tlb,
+        }
+    };
+}
+
+#[test]
+fn a_large_mapping_builds_its_tables_in_bounded_slices_and_is_charged_exactly() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3 + 100;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let before = w.held(JobId::ROOT);
+    // by hand: the plan and its slices (what the kernel's call does with the lock let go between two)
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("a large mapping is planned");
+    let mut steps = 0;
+    loop {
+        let t0 = w.procs[&2].aspace.held_ref().table_pages();
+        let done = ksys::tables_step(&mut pctx!(w), &mut plan).unwrap();
+        let built = w.procs[&2].aspace.held_ref().table_pages() - t0;
+        assert!(built <= SLICE_TABLES, "a slice built {built} tables");
+        steps += 1;
+        if done {
+            break;
+        }
+    }
+    assert!(
+        steps >= 4,
+        "{steps} slices for four chunks of address space"
+    );
+    let mid = w.held(JobId::ROOT);
+    assert_eq!(
+        mid.2,
+        mid.0 - before.0,
+        "every table built is charged, and nothing else is"
+    );
+    assert_eq!(mid.4, before.4, "no region yet: the mapping is made after");
+    // the final call finds the tables built, and builds none
+    ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, &mut pctx!(w))
+        .expect("handled")
+        .expect("the mapping is made");
+    let after = w.held(JobId::ROOT);
+    assert_eq!(
+        (after.0, after.2),
+        (mid.0, mid.2),
+        "no table was built again"
+    );
+    assert_eq!(after.4 - before.4, 1);
+    // the unmap goes in slices too, and gives everything back
+    let sd = w.tlb.shootdowns;
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    assert!(w.tlb.shootdowns > sd, "freed tables are shot down");
+    assert_eq!(
+        w.held(JobId::ROOT),
+        before,
+        "the unmap gave every table, record and frame back"
+    );
+    // and the whole call, with the host's own slicing, ends in the same state
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, pages * 4096, R | W]);
+    assert_eq!(w.held(JobId::ROOT), after, "the same through `proc_call`");
+}
+
+#[test]
+fn a_large_mapping_refused_part_way_gives_every_slice_back() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3;
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                // room for about one and a half slices of tables
+                pages: 64 + 32 + 8,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.move_target(tight);
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let before = w.held(tight);
+    let sd = w.tlb.shootdowns;
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA, 0, pages * 4096, R | W]),
+        Status::Quota
+    );
+    assert_eq!(w.held(tight), before, "every slice built was given back");
+    assert!(w.tlb.shootdowns > sd, "the slices freed were shot down");
+}
+
+#[test]
+fn a_large_mapping_refused_at_the_end_gives_every_slice_back_and_keeps_what_was_there() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 10;
+    // a small region inside the range the large mapping wants: the final section finds the overlap, after every slice was built
+    let small = w.vmo(1, JobId::ROOT);
+    let mid = VA + ksys::TABLE_CHUNK_PAGES * 4096 + 3 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph, small, mid, 0, 4096, R]);
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let before = w.held(JobId::ROOT);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA, 0, pages * 4096, R | W]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.held(JobId::ROOT),
+        before,
+        "the slices are given back, and the small region's own tables, record and frames are as they were"
+    );
+    assert!(w.procs[&2].aspace.held_ref().region_perms_at(mid).is_some());
 }
