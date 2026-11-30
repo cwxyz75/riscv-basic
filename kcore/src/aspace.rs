@@ -3512,6 +3512,9 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// The id the VMOs' lists of mappings know this space by (T207 ML1): unique among spaces, never reused (a counter), so a walker that has gone
     /// past one owner cannot meet it again.
     owner: u64,
+    /// The table frames built for this space's regions (T297, OD192: `reserve_tables` builds and charges them when a region is mapped, exactly, and
+    /// `release_tables` frees and credits them when it goes). The root is not among them. A touch of a mapped page never needs a frame for a table.
+    tables: u64,
 }
 
 /// The next owner id.
@@ -3536,6 +3539,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             replaced: 0,
             region_limit: abi::limits::MAX_REGIONS,
             owner: NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            tables: 0,
         }
     }
 
@@ -3560,6 +3564,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             replaced: 0,
             region_limit: abi::limits::MAX_REGIONS,
             owner,
+            tables: 0,
         }
     }
 
@@ -3757,14 +3762,79 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Does any region overlap `[lo, hi)`?
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     pub fn has_region_in(&self, lo: u64, hi: u64) -> bool {
-        if let Some((&s, r)) = self.regions.range(..lo).next_back() {
+        Self::regions_in(&self.regions, lo, hi)
+    }
+
+    /// `has_region_in` over the regions alone (so that the table can be edited while it is asked).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    fn regions_in(regions: &crate::fmap::FMap<u64, Region>, lo: u64, hi: u64) -> bool {
+        if let Some((&s, r)) = regions.range(..lo).next_back() {
             if s + r.pages * PAGE_SIZE > lo {
                 return true;
             }
         }
-        self.regions.range(lo..hi).next().is_some()
+        regions.range(lo..hi).next().is_some()
+    }
+
+    /// Build the page tables the pages `[start, start + pages)` will need, and charge them to `job`, exactly (T297, OD192): a region is mapped with the
+    /// tables its pages are touched through already there, so that a touch cannot fail for want of a frame for one. Nothing changes on `Err`:
+    /// `Quota` (the job's limit), `TooMany` (the machine's commit limit, or no frame: NO_MEMORY). The tables stay until `release_tables`.
+    pub fn reserve_tables<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        job: JobId,
+        start: u64,
+        pages: u64,
+    ) -> Result<(), RegionError> {
+        let n = self.table.tables_missing(mm, start, pages);
+        if n == 0 {
+            return Ok(());
+        }
+        jobs.charge(job, Resource::Pages, n).map_err(|e| {
+            if e == crate::job::JobError::Exceeded {
+                RegionError::Quota
+            } else {
+                RegionError::TooMany
+            }
+        })?;
+        match self.table.build_tables(mm, start, pages) {
+            Ok(built) => {
+                self.tables = self.tables.saturating_add(built);
+                Ok(())
+            }
+            Err(_) => {
+                jobs.credit(job, Resource::Pages, n);
+                Err(RegionError::TooMany)
+            }
+        }
+    }
+
+    /// Free the tables on the walks of `[start, start + pages)` that hold nothing and that no region needs, and credit `job` for them. Called when a region
+    /// has gone (its pages are unmapped), with the range it covered. Allocates nothing. Returns how many tables went.
+    pub fn release_tables<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        job: JobId,
+        start: u64,
+        pages: u64,
+    ) -> u64 {
+        let regions = &self.regions;
+        let n = self.table.prune_tables(mm, start, pages, &|lo, hi| {
+            Self::regions_in(regions, lo, hi)
+        });
+        self.tables = self.tables.saturating_sub(n);
+        if n > 0 {
+            jobs.credit(job, Resource::Pages, n);
+        }
+        n
+    }
+
+    /// The table frames this space holds for its regions, besides the root (all of them charged to its job).
+    pub fn table_pages(&self) -> u64 {
+        self.tables
     }
 
     /// How many regions splitting at `start` and at `end` would add (0, 1 or 2): the room a range operation needs before it changes anything.
@@ -3994,7 +4064,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             match self.table.next_mapped_budgeted(mm, va, end_va, scan) {
                 Ok(Some(at)) => {
-                    if let Some((pfn, _)) = self.table.unmap(mm, at) {
+                    if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
                         if mm.db.is_managed(pfn) {
                             let _ = mm.db.dec(pfn);
                         }
@@ -4342,7 +4412,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             // (only what is mapped: the walk skips the spans whose tables are absent)
             let mut va = first_va;
             while let Some(at) = self.table.next_mapped(mm, va, end_va) {
-                if let Some((pfn, _)) = self.table.unmap(mm, at) {
+                if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
                     if mm.db.is_managed(pfn) {
                         let _ = mm.db.dec(pfn);
                     }
@@ -4368,7 +4438,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let region = self.regions.remove(&start).ok_or(RegionError::NoRegion)?;
         vmos.maps_remove(region.vmo, (self.owner, start));
         for p in 0..region.pages {
-            if let Some((pfn, _)) = self.table.unmap(mm, start + p * PAGE_SIZE) {
+            if let Some((pfn, _)) = self.table.unmap_keep(mm, start + p * PAGE_SIZE) {
                 if !mm.db.is_managed(pfn) {
                     continue; // device memory: the mapping holds no reference
                 }

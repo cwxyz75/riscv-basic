@@ -106,8 +106,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         stopped: false,
         threads_alive: 0,
         job: JobId::ROOT,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,

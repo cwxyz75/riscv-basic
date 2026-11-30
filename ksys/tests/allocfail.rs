@@ -632,8 +632,6 @@ fn pprocess(
         stopped: false,
         threads_alive: 0,
         job: kcore::job::JobId::ROOT,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,

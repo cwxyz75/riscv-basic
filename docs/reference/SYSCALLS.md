@@ -807,7 +807,7 @@ process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
 VMO; overlap with an existing mapping; a fixed range that touches the **stack arena**, `abi::user::STACK_ARENA_BASE` (`0x30_0000_0000`) to
 `STACK_ARENA_END` (`0x38_0000_0000`), whose regions are the kernel's: the stacks `thread_spawn` provisions and a static-PIE's main stack, OD157 (1),
-`the_stack_arena_is_the_kernels`); QUOTA (the job's pages for the page tables, or its region limit); NO_MEMORY. Mapping into a running process takes effect at once.
+`the_stack_arena_is_the_kernels`); QUOTA (the job's pages for the page tables, built and charged exactly now, or its region limit); NO_MEMORY (the machine's commit limit, or no frame for a table). Mapping into a running process takes effect at once.
 
 **ANYWHERE (MM7):** the flag `ANYWHERE` (8; `vaddr` must be 0, else INVALID_ARGS) asks the kernel to choose (every argument error is found first, so a call refused for its arguments draws nothing from the entropy pool; one that fails later, for V1 or for want of memory, has drawn up to nine values): a page-aligned place in the mapping arena (`0x9_0000_0000`, above the runtime heap's range, up to the stack arena), picked at random (the kernel entropy pool: HD1): eight random positions are tried, then the first fit from a random start, wrapping once; the address comes back in `a1`. NO_MEMORY when nothing fits. A mapping that touches another of the same VMO at the next offset with the same permissions becomes part of it. The mapping remembers what it may later be raised to (`process_protect`): read, write if the VMO handle had WRITE, execute if it had EXECUTE. Nothing the kernel places (an ANYWHERE mapping, a static-PIE image, the system library, a main or `thread_spawn` stack) lands above the stack arena, from `abi::user::STACK_ARENA_END` (`0x38_0000_0000`) to the top of the user half: a program that needs a fixed address it knows to be free uses that range (T272).
 Tests: `process_map_*` in `init`.
@@ -880,10 +880,12 @@ started. A limit reached is QUOTA (a refusal because of the machine, not the job
 
 What is charged: a process from `process_create` to its teardown; a thread from the moment it is
 created (`process_start` or `thread_spawn`) until it ends; a VMO page from the moment it is first
-committed (a write, a read through a mapping, a fault) until the VMO is freed; **page tables** as
-a worst-case estimate: one page for a process's root table and, per mapped region, one page per
-512 pages it spans plus four, charged to the process's job when the region is mapped and credited
-when it is unmapped or the process ends (the kernel's own objects are bounded by the global caps,
+committed (a write, a read through a mapping, a fault) until the VMO is freed; **page tables** exactly
+(T297, OD192): one page for a process's root table and one for every table below it that the
+process's regions need, each charged to the process's job when the region that needs it is mapped
+(the tables are built then, so that a touch never needs a frame for one) and credited when the last
+region that needs it is unmapped, or the process ends. A table two regions share is charged once, and a
+mapping that was split keeps the tables of what stays (the kernel's own objects are bounded by the global caps,
 not charged). **Objects** are charged to the job they are created for: the creating process's job, except that a
 process object and a VMO made with a job handle (`process_create(job)`, `vmo_create(bytes, job)`)
 are charged to that job (a channel or socket pair counts two) and credited when they are destroyed. **Queued data** is charged to the job
@@ -1341,7 +1343,7 @@ On error nothing changes. Locks: legacy until task 19.
 anything there are INVALID_ARGS, OD157 (1)); the kernel looks for the lowest gap that holds the guard, the stack and a guard above it at or after
 a per-process hint (just above the last stack it gave), wrapping once, that also leaves every live spawned stack's **own** guard clear below and
 above it (a stack that asked for a small guard never sits inside a neighbour's larger one: T83 (8), `ksys/tests/spawn_calls.rs`), and maps an anonymous VMO (charged to the
-target's job as it is touched, with the page-table estimate charged at once like `process_map`) read-write above the
+target's job whole, the stack's page tables charged and built at once exactly as `process_map` does it) read-write above the
 guard. A priority above the job's maximum is ACCESS_DENIED, one above 63 is INVALID_ARGS. When the thread ends the
 region is unmapped, other harts' translations are shot down and the VMO is freed before the frames can be reused; a
 whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) still applies. **A joinable thread holds a handle** in the

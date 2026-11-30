@@ -338,8 +338,12 @@ fn random_creation_mapping_and_destruction_balance_the_frames() {
             a.unmap_region(&mut mm, &mut vmos, &mut jobs, va).unwrap();
         }
         vmos.drain_all(&mut mm, &mut jobs);
-        // everything but the address space's own tables is back
-        assert!(mm.db.free_count() >= after_root, "seed {seed}: frames lost");
+        // everything but the address space's own tables is back (the tables stay while the space lives: T297; faults built them, nobody charged them)
+        let tables = a.table().table_frames(&mm.mem, false) - 1;
+        assert!(
+            mm.db.free_count() as u64 + tables >= after_root as u64,
+            "seed {seed}: frames lost"
+        );
         a.destroy(&mut mm, &mut vmos, &mut jobs);
         assert_eq!(mm.db.free_count(), base_free, "seed {seed}: exact");
         assert_eq!(vmos.count(), 0);

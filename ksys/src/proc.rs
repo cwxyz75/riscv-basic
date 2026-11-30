@@ -12,7 +12,7 @@ use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs};
-use kcore::job::{JobId, Jobs, Resource};
+use kcore::job::{JobId, Jobs};
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::sched::Tid;
 use kcore::Mm;
@@ -119,15 +119,6 @@ pub struct Process {
     /// The job this process is charged to (it holds one use of it): its process, its threads
     /// and, through the VMOs made for it, its memory.
     pub job: JobId,
-    /// Pages charged to `job` for the page-table frames this process's mappings can need (a
-    /// worst-case estimate per mapped region, plus the root table), by region start; credited
-    /// when the region goes or the process ends. Table frames are not VMO pages, so without this
-    /// a program could spend memory the page limit never sees.
-    pub table_charge: kcore::fmap::FMap<u64, u64>,
-    /// Where each `process_map` charge in `table_charge` ends (its key is where it starts): the charge is credited when no region is left in
-    /// that span, not when the region that started there goes (a range unmap or a protect can split a mapping: the tables of what stays
-    /// must stay charged, MM7).
-    pub charge_end: kcore::fmap::FMap<u64, u64>,
     /// The stacks `thread_spawn` provisioned, by thread: freed when the thread ends (or with the process). Entered at the spawn with room `reserve_thread` made.
     pub stacks: kcore::fmap::FMap<Tid, SpawnStack>,
     /// Where the next stack search in the arena starts (just above the last stack handed out).
@@ -137,32 +128,6 @@ pub struct Process {
     pub privileged: bool,
     /// Where the system library (AB7) is mapped in this process: its base and its text range (all zero when it is not).
     pub libsys: LibRange,
-}
-
-impl Process {
-    /// Room, before anything changes, for one more `table_charge` and `charge_end` entry (KT9: the entries are made by `add_charge` after the mapping
-    /// they account for has succeeded, and that step allocates nothing).
-    pub fn reserve_charge(&mut self) -> Result<(), Status> {
-        self.table_charge.reserve(1).map_err(|_| Status::NoMemory)?;
-        self.charge_end.reserve(1).map_err(|_| Status::NoMemory)
-    }
-
-    /// Record `tables` pages charged for a mapping that starts at `vaddr` and ends at `end` (a key that is there already is a mapping that was split and
-    /// whose start has been mapped again: its charge stays, and this one adds). Uses the room `reserve_charge` made.
-    pub fn add_charge(&mut self, vaddr: u64, tables: u64, end: u64) {
-        match self.table_charge.get_mut(&vaddr) {
-            Some(c) => *c = c.saturating_add(tables),
-            None => {
-                self.table_charge.insert_reserved(vaddr, tables);
-            }
-        }
-        match self.charge_end.get_mut(&vaddr) {
-            Some(x) => *x = (*x).max(end),
-            None => {
-                self.charge_end.insert_reserved(vaddr, end);
-            }
-        }
-    }
 }
 
 /// Where the system library lies in a process: the base the kernel chose, and the text range (the only place `ecall` is allowed from, AB8).
@@ -175,24 +140,38 @@ pub struct LibRange {
 
 /// What `process_start` maps into the new process before it runs (AB7: the system library). The kernel provides it; the host tests use [`NoMap`].
 pub trait StartMap {
-    /// Map into `aspace`; returns where, and how many bytes of address space the mapping spans (page-table frames are charged for them).
+    /// Map into `aspace` (of a process of `job`); returns where, and how many bytes of address space the mapping spans. The page tables are built and
+    /// charged to `job` here, exactly (T297).
     fn map(
         &mut self,
         aspace: &mut AddressSpace,
         jobs: &mut Jobs,
+        job: JobId,
     ) -> Result<(LibRange, u64), Status>;
-    /// Take back what `map` mapped (the process has not run).
-    fn unmap(&mut self, aspace: &mut AddressSpace, jobs: &mut Jobs, range: LibRange, span: u64);
+    /// Take back what `map` mapped, tables included (the process has not run).
+    fn unmap(
+        &mut self,
+        aspace: &mut AddressSpace,
+        jobs: &mut Jobs,
+        job: JobId,
+        range: LibRange,
+        span: u64,
+    );
 }
 
 /// Maps nothing.
 pub struct NoMap;
 
 impl StartMap for NoMap {
-    fn map(&mut self, _: &mut AddressSpace, _: &mut Jobs) -> Result<(LibRange, u64), Status> {
+    fn map(
+        &mut self,
+        _: &mut AddressSpace,
+        _: &mut Jobs,
+        _: JobId,
+    ) -> Result<(LibRange, u64), Status> {
         Ok((LibRange::default(), 0))
     }
-    fn unmap(&mut self, _: &mut AddressSpace, _: &mut Jobs, _: LibRange, _: u64) {}
+    fn unmap(&mut self, _: &mut AddressSpace, _: &mut Jobs, _: JobId, _: LibRange, _: u64) {}
 }
 
 /// The stack a `thread_spawn` provisioned: its region in the address space, its length, the guard it asked for (kept clear on both sides of it
@@ -606,24 +585,28 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     Ok(done)
 }
 
-/// The end of the unmap: the page-table charge of a `process_map` is credited when no region is left in the span it covered (a mapping that was
-/// split keeps the charge for what stays: its tables are still there). A target that is gone has nothing to credit.
+/// The end of the unmap: the page tables of the range that hold nothing and that no region needs are freed and credited to the process's job (T297: a
+/// region's tables are built and charged when it is mapped, and stay while a region needs them, a mapping that was split keeping the tables of what
+/// stays). A target that is gone has nothing to credit.
 pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: UnmapCall) {
-    let PCtx { procs, jobs, .. } = c;
+    let PCtx {
+        procs,
+        jobs,
+        mm,
+        machine,
+        ..
+    } = c;
     if let Some(target) = procs.get_mut(&call.tpid) {
-        // (a cursor over the keys, not a list of them: nothing is allocated, so the call cannot fail after the unmap has been done: KT9)
-        let mut from = 0u64;
-        while let Some(k) = target
-            .charge_end
-            .range(from..)
-            .find(|&(&k, &end)| !target.aspace.held_ref().has_region_in(k, end))
-            .map(|(&k, _)| k)
-        {
-            from = k.saturating_add(1);
-            target.charge_end.remove(&k);
-            if let Some(tables) = target.table_charge.remove(&k) {
-                jobs.credit(target.job, Resource::Pages, tables);
-            }
+        let pages = call.end.saturating_sub(call.start) / 4096;
+        let job = target.job;
+        let freed = target
+            .aspace
+            .held_mut()
+            .release_tables(mm, jobs, job, call.start, pages);
+        if freed > 0 {
+            // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it)
+            machine.shootdown();
+            machine.flush_tlb();
         }
     }
 }
@@ -972,7 +955,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_map<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1088,7 +1071,7 @@ fn map_flags(vmos: &Vmos, vid: u64, a: &[u64; 6]) -> Result<(bool, Perms), Statu
 /// `process_map`'s mapping of `length` bytes of VMO `vid` from `offset` at `vaddr` in `target`, with the page-table charge, after its last checks
 /// (V1: a stranger's VMO is committed and not being shrunk). A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)]
-// INVARIANT: vaddr + length and offset + length were checked against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4
+// INVARIANT: vaddr + length and offset + length were checked against the user limit and the VMO's size
 #[inline(never)]
 fn map_commit<M: PhysMem>(
     target: &mut Process,
@@ -1114,13 +1097,16 @@ fn map_commit<M: PhysMem>(
     if vmo_job != Some(target.job) && vmos.is_busy(vid) {
         return Err(Status::ShouldWait);
     }
-    // Page tables for this region, worst case: one leaf table per 512 pages it spans (plus one for each end not aligned to
-    // them) and two interior ones.
-    let tables = length / 4096 / 512 + 4;
-    // (KT9: the room for the charge's records before anything is charged or mapped)
-    target.reserve_charge()?;
-    jobs.charge(target.job, Resource::Pages, tables)
-        .map_err(crate::job_status)?;
+    // The page tables the region's pages are touched through are built and charged now, exactly (T297, OD192): a touch needs no frame for one.
+    let job = target.job;
+    target
+        .aspace
+        .held_mut()
+        .reserve_tables(mm, jobs, job, vaddr, length / 4096)
+        .map_err(|x| match x {
+            kcore::aspace::RegionError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })?;
     if let Err(x) = target.aspace.held_mut().map_region_max(
         vmos,
         vaddr,
@@ -1130,16 +1116,17 @@ fn map_commit<M: PhysMem>(
         perms,
         max_perms,
     ) {
-        jobs.credit(target.job, Resource::Pages, tables);
+        target
+            .aspace
+            .held_mut()
+            // (no shootdown: the tables were built under this AS lock and nothing could walk them before it is let go, so no hart caches them)
+            .release_tables(mm, jobs, job, vaddr, length / 4096);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
         });
     }
-    // (a key that is already there is a mapping that was split and whose start has been mapped again: its charge stays, and this one adds)
-    let end = vaddr + length;
-    target.add_charge(vaddr, tables, end);
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     target
         .aspace
@@ -1150,7 +1137,7 @@ fn map_commit<M: PhysMem>(
 
 /// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn vmo_create_child<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1269,7 +1256,7 @@ fn child_source(
 
 /// `proc_call`'s `nr::PROCESS_CLONE_REGION` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_clone_region<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1303,23 +1290,13 @@ struct CloneCall {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the page-table estimate is pages / 512 + 4
 #[inline(never)]
 fn clone_do<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, cl: &CloneCall) -> Result<(), Status> {
-    let tables = cl.region.pages / 512 + 4;
-    c.jobs
-        .charge(cl.target_job, Resource::Pages, tables)
-        .map_err(crate::job_status)?;
     let (map_vmo, map_page, child) =
-        match clone_source(c.vmos, c.jobs, &cl.region, cl.vmo_job, cl.snapshot) {
-            Ok(x) => x,
-            Err(x) => {
-                c.jobs.credit(cl.target_job, Resource::Pages, tables);
-                return Err(x);
-            }
-        };
+        clone_source(c.vmos, c.jobs, &cl.region, cl.vmo_job, cl.snapshot)?;
     clone_map(
         c,
         cl.tpid,
         &cl.region,
-        (cl.vaddr, cl.end, tables, cl.target_job),
+        (cl.vaddr, cl.end, cl.target_job),
         (map_vmo, map_page, child),
     )?;
     if let Some(ch) = child {
@@ -1524,6 +1501,54 @@ fn clone_source(
     }
 }
 
+/// The page tables of `pages` pages at `vaddr` in `target`, built and charged to `job` (T297). A frame of its own (KT13).
+#[inline(never)]
+fn clone_tables<M: PhysMem>(
+    target: &mut Process,
+    mm: &mut Mm<M>,
+    jobs: &mut Jobs,
+    (vaddr, pages, job): (u64, u64, JobId),
+) -> Result<(), Status> {
+    target
+        .aspace
+        .held_mut()
+        .reserve_tables(mm, jobs, job, vaddr, pages)
+        .map_err(|x| match x {
+            kcore::aspace::RegionError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })
+}
+
+/// The region mapped in `target` at `vaddr`; on an error its page tables are given back (T297). A frame of its own (KT13).
+#[inline(never)]
+fn clone_place<M: PhysMem>(
+    target: &mut Process,
+    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    region: &kcore::aspace::RegionInfo,
+    (vaddr, job, map_vmo, map_page): (u64, JobId, u64, u64),
+) -> Result<(), Status> {
+    if let Err(x) = target.aspace.held_mut().map_region_max(
+        vmos,
+        vaddr,
+        region.pages,
+        map_vmo,
+        map_page,
+        region.perms,
+        region.max_perms,
+    ) {
+        target
+            .aspace
+            .held_mut()
+            .release_tables(mm, jobs, job, vaddr, region.pages);
+        return Err(match x {
+            kcore::aspace::RegionError::TooMany => Status::NoMemory,
+            kcore::aspace::RegionError::Quota => Status::Quota,
+            _ => Status::InvalidArgs,
+        });
+    }
+    Ok(())
+}
+
 /// `process_clone_region`'s mapping in the target, with the page-table charge's records (KT9: their room before the mapping); on a failure the
 /// child (if any) goes and the charge is credited. A frame of its own (KT13).
 #[inline(never)]
@@ -1531,7 +1556,7 @@ fn clone_map<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     tpid: u64,
     region: &kcore::aspace::RegionInfo,
-    (vaddr, end, tables, target_job): (u64, u64, u64, JobId),
+    (vaddr, end, target_job): (u64, u64, JobId),
     (map_vmo, map_page, child): (u64, u64, Option<u64>),
 ) -> Result<(), Status> {
     let PCtx {
@@ -1550,29 +1575,21 @@ fn clone_map<M: PhysMem, X: Machine>(
         if let Some(c) = child {
             let _ = vmos.release(mm, jobs, c);
         }
-        jobs.credit(target_job, Resource::Pages, tables);
     };
-    if let Err(x) = target.reserve_charge() {
+    // (the page tables of the region, built and charged to the target's job now: T297)
+    if let Err(x) = clone_tables(target, mm, jobs, (vaddr, region.pages, target_job)) {
         undo(mm, vmos, jobs);
         return Err(x);
     }
-    if let Err(x) = target.aspace.held_mut().map_region_max(
-        vmos,
-        vaddr,
-        region.pages,
-        map_vmo,
-        map_page,
-        region.perms,
-        region.max_perms,
+    if let Err(x) = clone_place(
+        target,
+        (mm, vmos, jobs),
+        region,
+        (vaddr, target_job, map_vmo, map_page),
     ) {
         undo(mm, vmos, jobs);
-        return Err(match x {
-            kcore::aspace::RegionError::TooMany => Status::NoMemory,
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            _ => Status::InvalidArgs,
-        });
+        return Err(x);
     }
-    target.add_charge(vaddr, tables, end);
     target
         .aspace
         .held_mut()
@@ -1582,7 +1599,7 @@ fn clone_map<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_MAP_INFO` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_map_info<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1644,7 +1661,7 @@ fn map_record(aspace: &AddressSpace, vaddr: u64, bytes: &mut [u8; 48]) -> u64 {
 
 /// `proc_call`'s `nr::PROCESS_INFO if a[1] == 1` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_cpu<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1675,7 +1692,7 @@ fn process_cpu<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_INFO` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_info<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1696,7 +1713,7 @@ fn process_info<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::THREAD_INFO if a[1] == 1` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn thread_cpu<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1726,7 +1743,7 @@ fn thread_cpu<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::THREAD_INFO` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn thread_info<M: PhysMem, X: Machine>(
     a: &[u64; 6],
@@ -1746,7 +1763,7 @@ fn thread_info<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::RESOURCE_ROOT` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn resource_root<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
@@ -1779,7 +1796,7 @@ fn resource_root<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::DEBUG_ROOT` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn debug_root<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
@@ -1812,7 +1829,7 @@ fn debug_root<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::JOB_ROOT` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn job_root<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
@@ -1851,7 +1868,7 @@ fn job_root<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_SELF` (a frame of its own: KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; the page-table estimate is length / 4096 / 512 + 4; room in the handle table was checked before the insert of another view of the process
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn process_self<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,

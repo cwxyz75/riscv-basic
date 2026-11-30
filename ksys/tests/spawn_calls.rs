@@ -44,8 +44,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -179,7 +177,10 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
     );
     let t = &w.us.procs[&2];
     assert_eq!(t.threads_alive, 1);
-    assert!(t.table_charge.contains_key(&stack.region));
+    assert!(
+        t.aspace.held_ref().table_pages() > 0,
+        "the stack's page tables were built and charged"
+    );
     assert_eq!(t.stack_hint, stack.region + sp::DEFAULT_STACK);
     // the guard below the stack and the guard above are not mapped: the next stack is not flush
     assert!(t

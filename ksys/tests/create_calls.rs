@@ -68,8 +68,6 @@ fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process 
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: Default::default(),
-        charge_end: Default::default(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -132,9 +130,9 @@ fn a_process_is_made_in_the_created_state_and_charged() {
         (ProcState::Created, true, None, 0, JobId::ROOT)
     );
     assert_eq!(
-        p.table_charge.get(&u64::MAX),
-        Some(&1),
-        "the root page table is charged as one page"
+        p.aspace.held_ref().table_pages(),
+        0,
+        "a new process holds no table but its root, charged as one page"
     );
     assert_eq!(w.used(JobId::ROOT, Resource::Processes), procs + 1);
     assert_eq!(w.used(JobId::ROOT, Resource::Pages), pages + 1);

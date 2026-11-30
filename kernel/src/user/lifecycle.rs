@@ -232,7 +232,12 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         let process = s.procs.remove(&pid);
         if let Some(p) = process.as_ref() {
             // (the frame ledger counts it until its job is credited: T294)
-            let charge: u64 = p.table_charge.values().sum();
+            // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
+            // touch builds no table)
+            let charge = {
+                let _as = klock::aslock::AsCell::hold(&p.aspace);
+                p.aspace.held_ref().table_pages().saturating_add(1)
+            };
             crate::ledger::dying_begin(pid, p.aspace.root(), charge);
             if !p.live_tids.is_empty() {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
@@ -430,8 +435,12 @@ fn teardown_vmos(process: &mut Process) {
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
     let k = kmem::mem();
-    let tables: u64 = process.table_charge.values().sum();
-    k.jobs.credit(process.job, Resource::Pages, tables);
+    // (the root and the tables of its regions, as `teardown_take` counted them)
+    k.jobs.credit(
+        process.job,
+        Resource::Pages,
+        crate::ledger::dying_charge(pid),
+    );
     k.jobs.credit(
         process.job,
         Resource::KernelBytes,
@@ -459,9 +468,10 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
         .aspace
         .held_mut()
         .unmap_region(k.mm, k.vmos, k.jobs, st.region);
-    if let Some(tables) = p.table_charge.remove(&st.region) {
-        k.jobs.credit(p.job, Resource::Pages, tables);
-    }
+    let job = p.job;
+    p.aspace
+        .held_mut()
+        .release_tables(k.mm, k.jobs, job, st.region, st.len / 4096);
     // other harts may cache translations of the stack: they go before the frames can be reused
     crate::smp::shootdown();
     kmem::flush_tlb();

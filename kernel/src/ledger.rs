@@ -8,8 +8,8 @@
 //!
 //! **The charged side** (the root job's usage, which holds every job's): `Pages` is the pages the VMOs are charged (an ordinary VMO its whole size
 //! from the call that made it, a RESERVE VMO the pages `vmo_commit` committed, a pager's VMO the pages supplied: OD192, T297; a frame is taken when a
-//! page is touched, with nothing more charged, so a frame may not be there yet), the DMA VMOs' pages, the page-table estimate each process was
-//! charged (an upper bound of the tables it holds), and four pages for each user thread (its kernel stack). The machine commits no more than
+//! page is touched, with nothing more charged, so a frame may not be there yet), the DMA VMOs' pages, the page tables each process holds
+//! (charged exactly when a region is mapped, T297: the root and the tables its regions need), and four pages for each user thread (its kernel stack). The machine commits no more than
 //! its commit limit (RAM less the kernel's reserve, `init`), so every page charged can be backed.
 //!
 //! Four identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
@@ -20,7 +20,9 @@
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
 //! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
-//! * **L3, a table is never bigger than its charge**: for each process, the table frames it holds are at most the pages it was charged for them.
+//! * **L3, a dying process's tables are exactly its charge**: the table frames a process on its way out still holds are the pages it was charged for them
+//!   (the root and the tables of its regions, counted when it left the process table: T297), until they are freed all at once. A live process's
+//!   tables are read into L2 as they are, so one that holds more or fewer than its job was charged for shows there.
 //! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
 //!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
 //!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
@@ -56,7 +58,7 @@ pub struct Terms {
     pub threads: u64,
     pub kernel_bytes: u64,
     pub processes: u64,
-    /// Processes whose tables are bigger than what they were charged for (L3), and by how many frames in all.
+    /// The frames of dying processes' tables that differ from what they were charged for (L3), in all.
     pub table_over: u64,
 }
 
@@ -111,6 +113,16 @@ pub fn dying_begin(pid: u64, root: u64, charge: u64) {
     panic!("more processes ending than the frame ledger records");
 }
 
+/// The table frames dying process `pid` was charged (the root and the tables of its regions), until its job is credited.
+pub fn dying_charge(pid: u64) -> u64 {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            return D_CHARGE[i].load(Ordering::Acquire);
+        }
+    }
+    0
+}
+
 /// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
 pub fn dying_tables_freed(pid: u64) {
     for i in 0..DYING {
@@ -136,12 +148,10 @@ pub fn dying_end(pid: u64) {
 fn read_processes(t: &mut Terms, s: &ksys::UserState) {
     for p in s.procs.values() {
         let frames = PageTable::from_root(p.aspace.root()).table_frames(&DirectMap, true);
-        let charged: u64 = p.table_charge.values().sum();
+        // (a live process's tables are charged exactly, T297: what the root job is charged for them is read as L2's balance, and a process that
+        // holds more or fewer than it was charged shows there)
         t.user_tables += frames;
-        t.table_charge += charged;
-        if frames > charged {
-            t.table_over += frames - charged;
-        }
+        t.table_charge += frames;
         t.processes += 1;
     }
 }
@@ -162,8 +172,9 @@ fn read_dying(t: &mut Terms) {
         };
         t.user_tables += frames;
         t.table_charge += charged;
-        if frames > charged {
-            t.table_over += frames - charged;
+        // (exact: the tables a dying process still has are the tables it was charged for, until they are freed all at once)
+        if root != 0 && frames != charged {
+            t.table_over += frames.abs_diff(charged);
         }
     }
 }
@@ -337,7 +348,7 @@ fn report_l2(t: &Terms) {
     );
     let _ = writeln!(
         c,
-        "ledger:   table estimates {}, {} threads of {} pages",
+        "ledger:   page tables {}, {} threads of {} pages",
         t.table_charge,
         t.threads,
         ksys::KSTACK_PAGES
