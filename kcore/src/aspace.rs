@@ -3563,8 +3563,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// `new` with the table counter given (a pooled `AsCell`'s, so that making a process allocates nothing: `AsCell::counter`).
+    /// The count is not reset: a vacant space shares the counter with the space just taken out of the cell (`AsCell::vacate`), whose count stays readable.
     pub fn new_in(table: PageTable<F>, tables: TableCount) -> AddressSpace<F> {
-        tables.store(0, core::sync::atomic::Ordering::Relaxed);
         AddressSpace {
             table,
             regions: crate::fmap::FMap::new(),
@@ -3592,7 +3592,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// A space whose owner id is the process id from the start (a process being created): built in one expression, so that a debug build does not
     /// keep a second copy of the space on the stack of `process_create` (KT13: the deepest path in the system).
+    ///
+    /// `tables` is a pooled cell's counter (`AsCell::counter`), nobody else's: it starts again from 0 with the new space.
     pub fn new_owned_in(table: PageTable<F>, owner: u64, tables: TableCount) -> AddressSpace<F> {
+        debug_assert!(
+            alloc::sync::Arc::strong_count(&tables) <= 3,
+            "a table counter is held by its cell, the space in it (vacant) and the caller"
+        );
         tables.store(0, core::sync::atomic::Ordering::Relaxed);
         AddressSpace {
             table,

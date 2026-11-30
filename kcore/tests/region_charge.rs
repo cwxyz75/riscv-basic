@@ -20,6 +20,7 @@ fn used(jobs: &Jobs, job: JobId) -> u64 {
 #[test]
 fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
     let mut refused = 0u64;
+    let (mut protect_refused, mut merged) = (0u64, 0u64);
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
         let mut mm = Mm {
@@ -60,8 +61,10 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
                             .inspect_err(|_| a.settle_regions(&mut jobs))
                     });
                     if r.is_ok() {
+                        let regions = a.region_count();
                         // (what `process_map` does next: a mapping that touches one of the same VMO and permissions becomes part of it)
                         a.merge_near(&mut mm, &mut vmos, &mut jobs, at, at + n * 4096);
+                        merged += u64::from(a.region_count() < regions);
                     }
                     match r {
                         Ok(()) => {}
@@ -107,7 +110,7 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
                         perms(rng.below(2) == 0),
                     );
                     if matches!(r, Err(kcore::aspace::ProtectError::Quota)) {
-                        refused += 1;
+                        protect_refused += 1;
                         assert_eq!(
                             (used(&jobs, job), a.region_count(), a.regions_paid()),
                             before,
@@ -139,6 +142,8 @@ fn region_records_are_charged_exactly_and_a_refusal_changes_nothing() {
         assert_eq!(a.regions_paid(), 0);
     }
     assert!(refused > 0, "the limit was reached");
+    assert!(protect_refused > 0, "a protect was refused at the limit");
+    assert!(merged > 0, "a mapping merged with its neighbour");
 }
 
 #[test]
