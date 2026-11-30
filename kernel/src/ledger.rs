@@ -10,7 +10,7 @@
 //! the address spaces have prepaid (no frame yet), the page-table estimate each process was charged (an upper bound of the tables it
 //! holds: charging them exactly, at `process_map`, is T297's item 6), and four pages for each user thread (its kernel stack).
 //!
-//! Three identities, each exact (no retry of readings until some agree): a reading is taken under the object lock and the three memory locks,
+//! Three identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
 //! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
 //! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
 //! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
@@ -79,7 +79,7 @@ static BASELINE_FRAMES: AtomicI64 = AtomicI64::new(0);
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// How many processes can be between `teardown_take` and the credit of their job at once (the address-space pool bounds the processes alive).
-const DYING: usize = 1024;
+const DYING: usize = 128;
 
 /// The processes on their way out of the books (the teardown has taken them out of the process table, and their memory and their charges are
 /// still counted): each slot is a pid (0: free), the root of the process's table (0: its tables are freed) and the table frames it was charged.
@@ -162,8 +162,10 @@ fn read_dying(t: &mut Terms) {
 /// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap window, under the memory
 /// locks and the kernel table's lock.
 #[inline(never)]
-fn read_books(t: &mut Terms) {
+fn read_books(t: &mut Terms, s: &ksys::UserState) {
     let k = kmem::audit_locks();
+    // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
+    read_processes(t, s);
     read_dying(t);
     t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
     t.kstack = crate::kstack::leaf_frames_held() as u64;
@@ -184,19 +186,18 @@ fn read_books(t: &mut Terms) {
 /// Read every term once, with the heap's frame moves between its pool and a hart's cache checked to have stood still across the reading
 /// (`heap::pool_moves`: a frame in hand is in neither count, and the read has no lock the move takes). `None`: one was in hand or moved.
 pub fn read() -> Option<Terms> {
-    let before = crate::heap::pool_moves();
-    if before.1 != 0 {
+    let before = (crate::heap::pool_moves(), kmem::cache_flushes());
+    if before.0 .1 != 0 || before.1 & 1 != 0 {
         return None;
     }
     let mut t = Terms::ZERO;
     user::any_state(|s| {
-        read_processes(&mut t, s);
-        read_books(&mut t);
+        read_books(&mut t, s);
     });
     // (the slabs' and the pool's frames are under the heap's own lock, which is not taken inside the memory locks: the frames moving between the
     // pool and a hart's cache are the moves `pool_moves` is checked against)
     t.heap += crate::heap::pool_frames() as u64;
-    (crate::heap::pool_moves() == before).then_some(t)
+    ((crate::heap::pool_moves(), kmem::cache_flushes()) == before).then_some(t)
 }
 
 /// Take the baselines: what boot left that no term counts. Called once, on the boot hart, after the kernel's own tests and before the first
@@ -316,7 +317,7 @@ fn report_l3(t: &Terms) {
 /// Audit: read the books and check the three identities; 0 when they balance, else the number of the one that does not (the reading goes
 /// to the console). Exact: a reading is taken under the object lock and the memory locks with the processes on their way out among its terms,
 /// and kept only if no frame was in hand between the heap's pool and a hart's cache (a move that takes no lock of its own, and that the
-/// reading waits out rather than averages away). Takes the object lock, so it is not called with that lock held.
+/// reading waits out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {
@@ -324,10 +325,9 @@ pub fn audit() -> Result<(), u64> {
             break t;
         }
         tries += 1;
-        assert!(
-            tries < 10_000_000,
-            "the frame ledger found no still moment to read in"
-        );
+        if tries >= 10_000_000 {
+            return Err(4); // (no still moment: not an identity that fails)
+        }
         core::hint::spin_loop();
     };
     match check(&t) {

@@ -230,7 +230,7 @@ fn the_table_of_owners_is_bounded_and_a_gone_owner_has_no_room() {
             }
         }
     }
-    assert_eq!(made, memfs::MAX_OWNERS - 1, "the root is one of them");
+    assert_eq!(made, fs.owner_cap() - 1, "the root is one of them");
     // an actor that is gone owns what it makes and has no room to write it
     fs.set_actor(u32::MAX - 7);
     let f = fs.create_file(ROOT, b"f").unwrap();

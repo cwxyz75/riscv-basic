@@ -211,9 +211,19 @@ pub fn frame_alloc() -> Option<u64> {
     r
 }
 
+/// Flushes of a hart's frame cache begun and ended, twice each (odd while one is under way): the cache's length is mirrored after the database has
+/// the frames back, a moment the frame ledger's audit must not read in (T294).
+static CACHE_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// [`CACHE_FLUSHES`].
+pub fn cache_flushes() -> u64 {
+    CACHE_FLUSHES.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Give every frame in this hart's cache back to the database (a hart going offline, PM1).
 pub fn flush_frame_cache() {
     crate::bkl::check_use(klock::Class::Frame);
+    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     unsafe {
@@ -222,6 +232,7 @@ pub fn flush_frame_cache() {
             .with(|c| c.flush(&mut SharedFrames))
     };
     crate::irq::restore(was);
+    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
 
 /// Give a frame back to this hart's cache; the caller holds its only reference (a kernel-owned frame: a slab, the pool, a stack).

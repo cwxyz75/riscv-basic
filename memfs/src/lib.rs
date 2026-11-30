@@ -200,8 +200,9 @@ struct Blob {
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
-/// The most owners alive at once (client accounts, programs' accounts: the server's accounts are fewer than this, and an owner is a few words).
-pub const MAX_OWNERS: usize = 4096;
+/// Owners alive at once beyond the node limit (each node pins at most one owner, and connections hold the rest): the table of owners is
+/// `max_nodes` plus this, so no number of empty files can fill it before the nodes are gone.
+pub const OWNER_SPARE: usize = 1024;
 
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
 const NO_OWNER: OwnerId = OwnerId::MAX;
@@ -401,7 +402,7 @@ impl Fs {
         // (an owner id is never reused, so a file's owner is never mistaken for a later one)
         let next = id.checked_add(1).ok_or(Error::Quota)?;
         // (ids only grow, so the table stays sorted by pushing; the room for the record is asked for, so no memory is not an abort)
-        if self.owners.len() >= MAX_OWNERS {
+        if self.owners.len() >= self.owner_cap() {
             return Err(Error::Quota);
         }
         self.owners.try_reserve(1).map_err(|_| Error::Quota)?;
@@ -419,6 +420,11 @@ impl Fs {
             p.holds += 1;
         }
         Ok(id)
+    }
+
+    /// The most owners alive at once.
+    pub fn owner_cap(&self) -> usize {
+        self.limits.max_nodes.saturating_add(OWNER_SPARE)
     }
 
     fn ow(&self, id: OwnerId) -> Option<&Owner> {

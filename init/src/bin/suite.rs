@@ -23238,8 +23238,8 @@ fn the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back() -
 }
 
 /// T294: the audit is exact, not a retry of readings that may agree. While children that hold many VMOs are torn down (a process on its way
-/// out is out of the process table with its tables and its charges still on the books, in chunks with switch points between), every one of 400
-/// audits balances. A reading that left the dying out of the books would fail on the first audit that falls in a window.
+/// out is out of the process table with its tables and its charges still on the books, in chunks with switch points between) and two others
+/// build page tables as they run (their faults allocate tables with no big lock), every one of 400 audits balances. A reading that left the dying out of the books would fail on the first audit that falls in a window.
 fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
     let root = root_job()?;
     let mut procs = alloc::vec::Vec::new();
@@ -23252,8 +23252,15 @@ fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
             let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 105, j)?;
             procs.push(p);
         }
+        // two that build page tables as they run (faults with no big lock), audited meanwhile
+        for _ in 0..2 {
+            let j = job(root, u64::MAX, u64::MAX, 4096)?;
+            jobs.push(j);
+            let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 109, j)?;
+            procs.push(p);
+        }
         nap(100)?;
-        for &p in &procs {
+        for &p in procs.iter().take(6) {
             sys::process_kill(p, 1);
         }
         for i in 0..400 {
