@@ -220,8 +220,11 @@ pub enum KObj {
 }
 
 impl Object for KObj {
-    fn tracked(&self) -> bool {
-        matches!(self, KObj::Job(_))
+    fn track_key(&self) -> Option<u64> {
+        match self {
+            KObj::Job(j) => Some(u64::from(j.id.index())),
+            _ => None,
+        }
     }
 
     fn for_each_watched(&self, f: &mut dyn FnMut(ObjId)) {
@@ -2202,34 +2205,36 @@ pub fn job_object_create(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
+    reg.reserve_tracked()?;
     q.objects(reg, 1)?;
     let no_processes = q.jobs.usage(id).is_none_or(|u| u.processes == 0);
     let obj = reg.create_charged(KObj::Job(JobObj { id, no_processes }), q.job);
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
-/// Bring every job object's NO_PROCESSES up to date with the ledger (T308): called by the owner after a process is made (`process_create`) and
-/// after a teardown's last credit, with the object lock held. The job and everything below it have no process exactly when its process count,
-/// which counts the job and its descendants (J1), is 0; a teardown credits the process last, in the same section as the rest of its credits, so
-/// the signal never rises before what the process was charged is back. Only objects whose signal changes are touched (their waiters are woken
-/// by the commit). Proportional to the live job objects, not to all objects.
-#[allow(clippy::indexing_slicing)] // INVARIANT: i < the list's length, which this loop does not change
-pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs) {
-    for i in 0..reg.tracked().len() {
-        let id = reg.tracked()[i];
-        let change = match reg.get(id) {
-            Some(KObj::Job(j)) => {
-                let want = jobs.usage(j.id).is_none_or(|u| u.processes == 0);
-                (want != j.no_processes).then_some(want)
-            }
-            _ => None,
-        };
-        if let Some(want) = change {
-            // (`get_mut` logs the object as touched: the wait table looks at it at the next commit)
-            if let Some(KObj::Job(j)) = reg.get_mut(id) {
-                j.no_processes = want;
+/// Bring the NO_PROCESSES of the job objects of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a
+/// process is made in `job` (`process_create`, the kernel's loader) and after the last credit of the teardown of a process of `job` (while the
+/// job's record still lives: the teardown lets its use of the job go after this), with the object lock held. The job and everything below it
+/// have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a process's count moves only those
+/// jobs; a teardown credits the process last, in the same section as the rest of its credits, so the signal never rises before what the process
+/// was charged is back. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
+/// job and the job objects on that line (each found in the ordered list), not to all job objects (SCHED-SMP X4).
+pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
+    let mut cur = Some(job);
+    while let Some(id) = cur {
+        let want = jobs.usage(id).is_none_or(|u| u.processes == 0);
+        let key = u64::from(id.index());
+        let mut after = None;
+        while let Some(o) = reg.tracked_next(key, after) {
+            after = Some(o);
+            if matches!(reg.get(o), Some(KObj::Job(j)) if j.no_processes != want) {
+                // (`get_mut` logs the object as touched: the wait table looks at it at the next commit)
+                if let Some(KObj::Job(j)) = reg.get_mut(o) {
+                    j.no_processes = want;
+                }
             }
         }
+        cur = jobs.parent(id);
     }
 }
 

@@ -57,7 +57,7 @@ pub fn process_create<M: PhysMem>(
     };
     let h = publish(us, mm, jobs, (me, pid, job), table, record)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
-    ipc::sync_job_signals(&mut us.objs, jobs);
+    ipc::sync_job_signals(&mut us.objs, jobs, job);
     Ok(h)
 }
 

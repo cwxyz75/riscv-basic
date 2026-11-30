@@ -200,7 +200,7 @@ pub(super) fn teardown(pid: u64) -> i32 {
     dying::note(pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
     let code = process.exit_code.or(process.killed).unwrap_or(i32::MIN);
-    let obj = process.obj;
+    let (obj, job) = (process.obj, process.job);
     // The process is private to this thread now: let the big lock go **completely** for the two long steps. A thread that comes here from a trap holds it at
     // depth 1 (and a nested critical section is at depth 2, which never reaches a switch point), so without this the slices below would be slices of
     // one hold. The slices take it themselves, one at a time (`irq::without` ends in a switch point at depth 1); nothing here holds a borrow of the state.
@@ -220,7 +220,7 @@ pub(super) fn teardown(pid: u64) -> i32 {
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
-    teardown_end(obj, code);
+    teardown_end(obj, code, job);
     notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
     code
 }
@@ -229,13 +229,17 @@ pub(super) fn teardown(pid: u64) -> i32 {
 /// teardown is done (`teardown_credits`, the dying-VMO drain before it, the cleanup of the objects its handles held before that), so its object
 /// raises TERMINATED now, the job objects of its job and its ancestors bring NO_PROCESSES up to date, and the kernel's waiter for teardowns (the
 /// boot thread after init) is woken. The big lock is held.
+/// The process's use of its job goes here too, after the signals of the job's line are brought up to date (the sync needs the job's record, which
+/// that use may be the last to hold) and before TERMINATED (letting the record go credits its parent's job count).
 #[inline(never)]
-fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32) {
+fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
+        let jobs = kmem::jobs();
+        ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
+        jobs.jobs.release(job);
         if let Some(obj) = obj {
             ipc::process_mark_terminated(&mut s.objs, obj, code);
         }
-        ipc::sync_job_signals(&mut s.objs, kmem::jobs().jobs);
     });
     teardown_settled();
 }
@@ -528,7 +532,7 @@ fn teardown_credits(pid: u64, process: &Process) {
         kcore::job::PROCESS_RECORD_BYTES,
     );
     k.jobs.credit(process.job, Resource::Processes, 1);
-    k.jobs.release(process.job);
+    // (the process's use of its job goes in `teardown_end`, after the job's signals are brought up to date)
     crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
 }
 

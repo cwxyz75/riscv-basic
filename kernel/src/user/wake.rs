@@ -186,16 +186,29 @@ fn cleanup_dead_held() {
     }
 }
 
-/// The teardowns `request_kill` left to the cleaner (T308). A frame of its own, not the cleanup's (KT13). The list is taken whole: each teardown
-/// ends in a cleanup of its own, which comes back here, and popping one at a time would nest the next teardown inside the last (a thousand
-/// never-started processes of one dying parent overflowed the kernel stack). Taken whole, a teardown nests only inside the one whose objects
-/// killed it, as it did when the kill tore it down at once.
+/// The teardowns `request_kill` left to the cleaner (T308). A frame of its own, not the cleanup's (KT13). Each teardown ends in a cleanup of its
+/// own, which comes back here: a thread already running the list further up its stack returns at once and leaves what it added to the outer
+/// loop, which takes the list whole until it is empty. So a teardown run from here nests at most one level, whatever the chain of processes
+/// whose objects kill the next (a thousand never-started processes of one dying parent, popped one at a time, overflowed the kernel stack; a
+/// chain of processes each holding the last handle to the next, through an exception channel's queue, nested one level per link). The price:
+/// a process killed by the cleanup of a teardown run from here is torn down after that teardown's TERMINATED (J8 says so). If the thread's
+/// mark cannot be made (no memory), the list is run here, nested, as a kill did before T308.
 #[inline(never)]
 fn run_deferred_teardowns() {
-    let pids = with_state(|s| core::mem::take(&mut s.deferred_teardowns));
-    for &pid in &pids {
-        teardown(pid);
+    let me = thread::current();
+    if !with_state(|s| s.deferred_runners.try_insert(me).unwrap_or(true)) {
+        return; // (this thread runs the list further up; its loop takes what was added)
     }
+    loop {
+        let pids = with_state(|s| core::mem::take(&mut s.deferred_teardowns));
+        if pids.is_empty() {
+            break;
+        }
+        for &pid in &pids {
+            teardown(pid);
+        }
+    }
+    with_state(|s| s.deferred_runners.remove(&me));
 }
 
 /// End process `pid` with `code`, from any other thread: a process with no thread yet is

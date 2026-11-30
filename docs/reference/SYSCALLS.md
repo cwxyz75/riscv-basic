@@ -488,7 +488,8 @@ processes. Rights: DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP. A **process**
 is a handle to an address space, a handle table and (once started) a thread. Rights:
 DUPLICATE, TRANSFER, MANAGE (map, start, create threads), KILL, INSPECT (exit code), WAIT. A process raises
 the signal **TERMINATED** (bit 3) when it has ended: after its last thread has gone, its handles are closed (and what they alone held is released), its memory
-is freed and its job has been credited for all of it (T308), so a reading of the job (`job_info`) taken once TERMINATED is seen is exact. **Closing the last handle to a process
+is freed and its job has been credited for all of it (T308), so a reading of the job (`job_info`) taken once TERMINATED is seen is exact, but
+for the process object itself (its object count and kernel bytes), which a handle to it keeps until that handle is closed. **Closing the last handle to a process
 kills it** (so a creator that drops its handle cannot leave an unmanageable process behind);
 closing the last handle to a VMO frees it once nothing maps it.
 

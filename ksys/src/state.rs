@@ -102,6 +102,11 @@ pub struct UserState {
     /// teardown's own cleanup is not skipped as a recursion and the process's objects are released before its job is credited and it is
     /// TERMINATED.
     pub deferred_teardowns: Vec<u64>,
+    /// The threads running `deferred_teardowns` (T308): a teardown's own cleanup on such a thread leaves what it adds to that thread's loop, so
+    /// teardowns run from the list never nest more than one deep. The list is one for all threads: a cleanup loop takes the big lock for each
+    /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
+    /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
+    pub deferred_runners: kcore::fmap::FSet<Tid>,
     /// How many threads have `suspend`, `interrupt` and `pending_regs` set (the lock-free probes read these counts).
     pub n_suspended: usize,
     pub n_interrupts: usize,
@@ -253,6 +258,7 @@ impl UserState {
             threads: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
+            deferred_runners: kcore::fmap::FSet::new(),
             n_suspended: 0,
             n_interrupts: 0,
             n_pending_regs: 0,

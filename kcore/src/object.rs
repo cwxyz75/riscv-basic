@@ -94,11 +94,11 @@ pub trait Object {
     fn record_bytes(&self) -> u64 {
         0
     }
-    /// Are this object's signals kept by its owner from state outside the registry (a job's NO_PROCESSES, T308)? Such objects are listed
-    /// ([`Registry::tracked`]) while they live, so the owner can bring their signals up to date when that state changes without a walk of
-    /// every object.
-    fn tracked(&self) -> bool {
-        false
+    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a job
+    /// object's NO_PROCESSES, keyed by its job, T308): the owner finds the objects of one key ([`Registry::tracked_next`]) when that state
+    /// changes, without a walk of every object.
+    fn track_key(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -174,8 +174,8 @@ pub struct Registry<T: Object> {
     mark_work: Vec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
-    /// The live objects that are `tracked` (T308): added when made, removed when destroyed. Room for each is made by `reserve_for`.
-    tracked: Vec<ObjId>,
+    /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
+    tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
     scan: Vec<ObjId>,
     /// Objects the current sweep has freed so far.
@@ -292,7 +292,7 @@ impl<T: Object> Registry<T> {
             epoch: 0,
             mark_work: Vec::with_capacity(PREALLOC_SLOTS),
             cursor: 0,
-            tracked: Vec::new(),
+            tracked: crate::fmap::FMap::new(),
             scan: Vec::with_capacity(64),
             swept: 0,
             roots_pending: false,
@@ -536,11 +536,11 @@ impl<T: Object> Registry<T> {
         // (a u64 counter from 1: 2^64 creations is 584 years at a billion a second; saturating keeps the arithmetic total)
         let koid = self.next_koid;
         self.next_koid = self.next_koid.saturating_add(1);
-        let tracked = obj.tracked();
+        let key = obj.track_key();
         let id = self.place(obj, job, koid, born_mark);
-        // (the room was made by `reserve_for`; without it the object is not listed, and its signals are not kept up to date: never a failure)
-        if tracked && self.tracked.try_reserve(1).is_ok() {
-            self.tracked.push(id);
+        // (the room was made by `reserve_tracked`: the insert does not allocate)
+        if let Some(key) = key {
+            self.tracked.insert_reserved((key, id), ());
         }
         id
     }
@@ -770,18 +770,37 @@ impl<T: Object> Registry<T> {
         self.last_units
     }
 
-    /// A destroyed object leaves the list of tracked ones.
+    /// A destroyed object leaves the list of tracked ones (a removal never allocates).
     fn untrack(&mut self, obj: &T, id: ObjId) {
-        if obj.tracked() {
-            if let Some(i) = self.tracked.iter().position(|&t| t == id) {
-                self.tracked.swap_remove(i);
-            }
+        if let Some(key) = obj.track_key() {
+            self.tracked.remove(&(key, id));
         }
     }
 
-    /// The live objects whose signals their owner keeps from state outside the registry (`Object::tracked`).
-    pub fn tracked(&self) -> &[ObjId] {
-        &self.tracked
+    /// Make room to list one object with a `track_key`; the caller creates it next (`job_object_create`).
+    pub fn reserve_tracked(&mut self) -> Result<(), abi::status::Status> {
+        self.tracked
+            .reserve(1)
+            .map_err(|_| abi::status::Status::NoMemory)
+    }
+
+    /// The live object listed under `key` after `after` (from the first when `None`), in id order: a walk of one key's objects that holds no
+    /// borrow between steps, so the caller may change each object it finds.
+    pub fn tracked_next(&self, key: u64, after: Option<ObjId>) -> Option<ObjId> {
+        use core::ops::Bound::{Excluded, Included, Unbounded};
+        let lower = match after {
+            Some(a) => Excluded((key, a)),
+            None => Included((key, ObjId { index: 0, gen: 0 })),
+        };
+        self.tracked
+            .range((lower, Unbounded))
+            .next()
+            .and_then(|(&(k, id), _)| (k == key).then_some(id))
+    }
+
+    /// Every listed object (`track_key`), in key order.
+    pub fn tracked(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.tracked.keys().map(|&(_, id)| id)
     }
 
     /// Hand a destroyed object that needs cleanup to the graveyard. The room was made by `reserve_one` (the graveyard holds at least one slot
@@ -813,8 +832,6 @@ impl<T: Object> Registry<T> {
         reserve_to(&mut self.mark_work, want)?;
         reserve_to(&mut self.graveyard, want)?;
         reserve_to(&mut self.spare, want)?;
-        let tracked = self.tracked.len().saturating_add(n);
-        reserve_to(&mut self.tracked, tracked)?;
         Ok(())
     }
 

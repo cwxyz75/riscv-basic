@@ -2133,18 +2133,33 @@ fn launch_image_with(
     } else {
         ok(sys::process_create_in(job), "process_create_in")?.a1 as u64
     };
-    let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
-        d
-    })?;
-    before_start(proc)?;
-    let (mine, theirs) = channel()?;
-    ok(
-        sys::process_start(proc, entry, stack_top, theirs, arg),
-        "start",
-    )?;
-    Ok((proc, mine))
+    // (a launch that fails after the process is made closes it, so that the never-started process is torn down and its job is not left holding
+    // it: T308, a job's NO_PROCESSES)
+    let started = (|| {
+        let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
+            d
+        })?;
+        before_start(proc)?;
+        let (mine, theirs) = channel()?;
+        if let Err(d) = ok(
+            sys::process_start(proc, entry, stack_top, theirs, arg),
+            "start",
+        ) {
+            sys::handle_close(mine);
+            sys::handle_close(theirs);
+            return Err(d);
+        }
+        Ok(mine)
+    })();
+    match started {
+        Ok(mine) => Ok((proc, mine)),
+        Err(d) => {
+            sys::handle_close(proc);
+            Err(d)
+        }
+    }
 }
 
 /// The service processes a test starts through the `start_*` helpers (`track`), with the object id each had when it was started:
@@ -12790,9 +12805,10 @@ fn blk_driver_restart() -> Outcome {
     released?;
     domains_at_baseline(doms)?;
     vectors_at_baseline(live, ids)?;
-    // both drivers' processes, threads and memory are gone: the rig's job is back to nothing
+    // both drivers' processes, threads and memory are gone: the rig's job is back to nothing (T308: the processes at its NO_PROCESSES; the
+    // domains' DMA pages are the manager's to give back, in its own time, which has no kernel event)
     job_settled(rig.job, 0, 0)?;
-    job_settled(rig.job, 2, 0)?;
+    usage_settles(rig.job, 2, 0, 3000)?;
     Ok(())
 }
 
@@ -13107,9 +13123,12 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
     .map(|r| r.a1 as u64);
     let released = rig.release(d);
     let dj = dj?;
+    // (T308: the driver's own credits are done at the job's NO_PROCESSES; its domain, DMA pages and channels are the manager's to give back, in
+    // its own time, which has no kernel event)
     let settled = released.and_then(|_| {
-        job_settled(dj, 4, 0)?;
-        job_settled(dj, 2, 0)
+        job_quiet(dj)?;
+        usage_settles(dj, 4, 0, 3000)?;
+        usage_settles(dj, 2, 0, 3000)
     });
     sys::handle_close(dj);
     settled?;
@@ -23636,8 +23655,9 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     );
     ok(sys::process_kill(q, -1), "end the spinner")?;
     wait_ended(q, 500)?;
-    // (T308: read at the spinner's TERMINATED, not the job's NO_PROCESSES: the refused launch left its never-started process in the job)
-    job_is(j, 1, 0)?;
+    // (T308: the refused launch closed its never-started process, so the job's NO_PROCESSES rises)
+    job_settled(j, 1, 0)?;
+    job_is(j, 0, 0)?;
     for h in [p, q, j, root] {
         sys::handle_close(h);
     }
@@ -23791,6 +23811,41 @@ fn a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done() -
     for h in [mine, mq, jc, j, root] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// T308 review: a chain of never-started processes, each holding the only handle to the next (queued in its exception channel, whose kernel end
+/// goes with it). Closing the first ends them all, one killing the next from its teardown's cleanup; the kernel runs the kills from one loop, so
+/// the chain does not nest teardowns on the kernel stack (one level per link overflowed it), and the job's NO_PROCESSES rises when the last is
+/// gone.
+fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome {
+    const LINKS: usize = 100;
+    let root = root_job()?;
+    let j = job(root, LINKS as u64, u64::MAX, u64::MAX)?;
+    let mut chain = Vec::with_capacity(LINKS);
+    for _ in 0..LINKS {
+        chain.push(proc_create_in(j)?);
+    }
+    ensure_eq!(job_use(j, 0)?.0, LINKS as u64, "the chain's processes");
+    // link i holds link i + 1: its only handle moves into link i's exception channel, whose user end is then closed
+    for w in chain.windows(2) {
+        let ch = ok(
+            sys::process_exception_channel(w[0]),
+            "a link's exception channel",
+        )?
+        .a1 as u64;
+        let r = st(sys::channel_write(ch, b"n".as_ptr(), 1, &w[1], 1));
+        sys::handle_close(ch);
+        ensure_eq!(r, Some(S::Ok), "move the next link into the channel");
+    }
+    ensure_eq!(job_use(j, 0)?.0, LINKS as u64, "the chain still lives");
+    // the first link's last handle: the whole chain goes
+    sys::handle_close(chain[0]);
+    job_quiet(j)?;
+    job_is(j, 0, 0)?;
+    job_is(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -27088,6 +27143,10 @@ pub fn app_main() -> i32 {
         (
             "a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done",
             a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done,
+        ),
+        (
+            "a_chain_of_processes_each_holding_the_next_ends_without_nesting",
+            a_chain_of_processes_each_holding_the_next_ends_without_nesting,
         ),
         (
             "a_confined_program_cannot_hold_much_uncharged_kernel_memory",
