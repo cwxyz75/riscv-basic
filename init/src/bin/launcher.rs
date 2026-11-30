@@ -79,6 +79,7 @@ const POOL: svc::Limits = svc::Limits {
     held_bytes: 64 * 1024,
     inflight: 4,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;

@@ -22,6 +22,7 @@ const POOL: Limits = Limits {
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -27,6 +27,8 @@ const POOL: Limits2 = Limits2 {
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    // the file quota below, counted as this server counts it (whole chunks, OD197)
+    file_bytes: 8 * 1024 * 1024,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -303,18 +305,32 @@ impl Server {
                     self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
+                // `c`, the file bytes (OD197): the payload, empty for none of its own
+                let Some(file_bytes) =
+                    file::account_file_bytes(req.payload).and_then(Limits2::file_bytes_from_wire)
+                else {
+                    close_ep(endpoint);
+                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return;
+                };
                 let limits = Limits2 {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
                     stream_bytes: 0,
+                    file_bytes,
                 };
                 let parent = self
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
                 // (the account's file bytes: an owner of its own under this connection's)
-                let Ok(new_owner) = self.fs.owner_open(owner) else {
+                let cap = if file_bytes == u32::MAX {
+                    0
+                } else {
+                    file_bytes as usize
+                };
+                let Ok(new_owner) = self.fs.owner_open(owner, cap) else {
                     close_ep(endpoint);
                     self.send(key, txid, status::QUOTA, 0, &[], None);
                     return;
@@ -841,6 +857,8 @@ pub fn app_main() -> i32 {
     };
     drop(prefix);
     let mut fs = Fs::new(Limits::default());
+    // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
+    fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)
     let home_src = env.var(b"HOME_SRC").unwrap_or(b"home").to_vec();
     if build_tree(&mut fs, &entries, &home_src).is_none() {

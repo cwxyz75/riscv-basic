@@ -40,6 +40,7 @@ const POOL: Limits2 = Limits2 {
     held_bytes: 2 * 1024 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
@@ -182,6 +183,7 @@ impl Server {
             held_bytes: 256 * 1024,
             inflight: 16,
             stream_bytes: 0,
+            file_bytes: u32::MAX,
         };
         let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
             sys::handle_close(hs[0]);
@@ -431,11 +433,20 @@ impl Server {
                     self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                     return;
                 };
+                // `c`, the file bytes (OD197): this server holds none, so it is checked against the account's and otherwise ignored
+                let Some(file_bytes) = proto::file::account_file_bytes(req.payload)
+                    .and_then(Limits2::file_bytes_from_wire)
+                else {
+                    close_ep(endpoint);
+                    self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
+                    return;
+                };
                 let limits = Limits2 {
                     conns: req.a as u32,
                     held_bytes,
                     inflight: (req.a >> 32) as u32,
                     stream_bytes: 0,
+                    file_bytes,
                 };
                 let parent = self
                     .core

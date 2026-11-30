@@ -105,6 +105,7 @@ impl Service for Clockd {
                 held_bytes: 4 * 1024,
                 inflight: 4,
                 stream_bytes: 0,
+                file_bytes: u32::MAX,
             };
             let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
@@ -206,6 +207,7 @@ pub fn app_main() -> i32 {
         held_bytes: 32 * 1024,
         inflight: 32,
         stream_bytes: 0,
+        file_bytes: u32::MAX,
     };
     let mut d = Clockd {
         core: Core::new(

@@ -182,21 +182,42 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
     }
 }
 
+/// File bytes a program may hold at a file server unless it is known to write more.
+pub const FILE_BYTES_DEFAULT: u32 = 1024 * 1024;
+/// File bytes of the programs that write files (`busybox`, `ctest`, `sqlite3`).
+pub const FILE_BYTES_WRITER: u32 = 4 * 1024 * 1024;
+
 /// The limits the shell sets on a program's account at each file server (T293, OD191, R-SPEC section 4): R-SPEC's default of 16
 /// connections, 64 KiB held and 16 requests in flight, and a larger account for the few programs that are known to open many
 /// files at once. `cap` is the account of the program that starts this one (a program started by a program), the outer cap: nothing
 /// in it is more than the starter's, so what all a program starts holds together stays within the program's own limit.
+///
+/// Every program also gets an explicit file-bytes limit (OD197, the `c` of the Account request): 1 MiB by default, 2 MiB for `lua`, 4 MiB
+/// for the programs that write files (`busybox`, `ctest`, `sqlite3`). It is never none, so a program is always below its starter in
+/// the file server's pool, and the starter keeps room to write after it.
 pub fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
     let mut l = svc::DEFAULT_LIMITS;
+    l.file_bytes = FILE_BYTES_DEFAULT;
     match prog {
-        b"busybox" | b"ctest" => l.conns = 64,
-        b"sqlite3" | b"lua" => l.conns = 32,
+        b"busybox" | b"ctest" => {
+            l.conns = 64;
+            l.file_bytes = FILE_BYTES_WRITER;
+        }
+        b"sqlite3" => {
+            l.conns = 32;
+            l.file_bytes = FILE_BYTES_WRITER;
+        }
+        b"lua" => {
+            l.conns = 32;
+            l.file_bytes = 2 * 1024 * 1024;
+        }
         _ => {}
     }
     if let Some(c) = cap {
         l.conns = l.conns.min(c.conns);
         l.held_bytes = l.held_bytes.min(c.held_bytes);
         l.inflight = l.inflight.min(c.inflight);
+        l.file_bytes = l.file_bytes.min(c.file_bytes);
     }
     l
 }
@@ -229,7 +250,10 @@ mod tests {
 
     #[test]
     fn program_limits_are_the_default_but_for_the_programs_known_to_need_more() {
-        let d = svc::DEFAULT_LIMITS;
+        let d = svc::Limits {
+            file_bytes: FILE_BYTES_DEFAULT,
+            ..svc::DEFAULT_LIMITS
+        };
         assert_eq!(program_limits(b"ls", None), d);
         assert_eq!(program_limits(b"probe", None), d);
         // the larger accounts of the programs that open many files at once
@@ -249,6 +273,7 @@ mod tests {
             held_bytes: 32 * 1024,
             inflight: 8,
             stream_bytes: 0,
+            file_bytes: u32::MAX,
         };
         let l = program_limits(b"busybox", Some(starter));
         assert_eq!((l.conns, l.held_bytes, l.inflight), (16, 32 * 1024, 8));
@@ -258,8 +283,56 @@ mod tests {
             held_bytes: 1 << 20,
             inflight: 64,
             stream_bytes: 0,
+            file_bytes: u32::MAX,
         };
-        assert_eq!(program_limits(b"ls", Some(big)), svc::DEFAULT_LIMITS);
+        assert_eq!(
+            program_limits(b"ls", Some(big)),
+            svc::Limits {
+                file_bytes: FILE_BYTES_DEFAULT,
+                ..svc::DEFAULT_LIMITS
+            }
+        );
+    }
+
+    #[test]
+    fn every_program_has_an_explicit_file_bytes_limit_and_the_writers_have_more() {
+        for prog in [
+            &b"ls"[..],
+            b"probe",
+            b"cat",
+            b"busybox",
+            b"ctest",
+            b"sqlite3",
+            b"lua",
+        ] {
+            let l = program_limits(prog, None);
+            assert_ne!(l.file_bytes, u32::MAX, "{prog:?} has a limit of its own");
+            assert_ne!(l.file_bytes_wire(), 0);
+        }
+        let d = program_limits(b"ls", None).file_bytes;
+        assert_eq!(d, FILE_BYTES_DEFAULT);
+        for w in [&b"busybox"[..], b"ctest", b"sqlite3"] {
+            assert!(program_limits(w, None).file_bytes > d, "{w:?} writes files");
+        }
+        assert_eq!(
+            program_limits(b"sqlite3", None).file_bytes,
+            FILE_BYTES_WRITER
+        );
+    }
+
+    #[test]
+    fn a_started_programs_file_bytes_are_never_more_than_its_starters() {
+        let mut starter = svc::DEFAULT_LIMITS;
+        starter.file_bytes = 256 * 1024;
+        for prog in [&b"ls"[..], b"busybox", b"sqlite3"] {
+            assert_eq!(program_limits(prog, Some(starter)).file_bytes, 256 * 1024);
+        }
+        // a starter with none of its own does not loosen the child's
+        starter.file_bytes = u32::MAX;
+        assert_eq!(
+            program_limits(b"busybox", Some(starter)).file_bytes,
+            FILE_BYTES_WRITER
+        );
     }
 
     #[test]

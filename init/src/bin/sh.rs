@@ -191,7 +191,13 @@ fn refuses_room(e: i32) -> bool {
 fn mint_account(src: &mut Fs, l: &svc::Limits, wait: bool) -> Result<Fs, i32> {
     let deadline = sys::clock_get() + 1000;
     loop {
-        let r = match src.account(l.conns, l.inflight, l.held_bytes, PROGRAM_RIGHTS) {
+        let r = match src.account(
+            l.conns,
+            l.inflight,
+            l.held_bytes,
+            l.file_bytes_wire(),
+            PROGRAM_RIGHTS,
+        ) {
             Err(e) if e == Status::AccessDenied.code() => src.account_same_rights(l),
             other => other,
         };

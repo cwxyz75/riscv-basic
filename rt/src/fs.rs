@@ -273,12 +273,14 @@ impl Fs {
     /// A new connection to the same node that is the root of a **new account** with these limits (slice R):
     /// everything opened or cloned from it is charged to it, and to this connection's own account above it.
     /// The limits may not exceed this connection's account's (BAD_REQUEST), and the rights may not exceed this connection's
-    /// (refused as `clone_conn` is).
+    /// (refused as `clone_conn` is). `file_bytes` is the most file data it and everything below it may hold at a server that keeps
+    /// files (OD197): 0 for no limit of its own, more than the connection's account's is BAD_REQUEST, and a write past it is QUOTA.
     pub fn account(
         &mut self,
         conns: u32,
         inflight: u32,
         held_bytes: u32,
+        file_bytes: u64,
         rights: u32,
     ) -> Result<Fs, i32> {
         let c = sys::channel_create();
@@ -287,13 +289,14 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         let a = u64::from(conns) | (u64::from(inflight) << 32);
+        let c = file_bytes.to_le_bytes();
         match self.call(
             file::op::ACCOUNT,
             0,
             rights,
             a,
             u64::from(held_bytes),
-            &[],
+            if file_bytes == 0 { &[] } else { &c },
             Some(theirs),
         ) {
             Ok(r) => {
@@ -323,7 +326,8 @@ impl Fs {
     pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
         let denied = abi::status::Status::AccessDenied.code();
         let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);
-        match self.account(conns, inflight, held, file::rights::ALL) {
+        let file = limits.file_bytes_wire();
+        match self.account(conns, inflight, held, file, file::rights::ALL) {
             Err(e) if e == denied => {}
             other => return other,
         }
@@ -335,7 +339,7 @@ impl Fs {
             file::rights::CREATE,
             file::rights::PUBLISH,
         ] {
-            match self.account(conns, inflight, held, bit) {
+            match self.account(conns, inflight, held, file, bit) {
                 Ok(probe) => {
                     probe.close();
                     mask |= bit;
@@ -347,7 +351,7 @@ impl Fs {
         if mask == 0 {
             return Err(denied);
         }
-        self.account(conns, inflight, held, mask)
+        self.account(conns, inflight, held, file, mask)
     }
 
     /// Registry: publish `name`, handing the registry `listener` (the end of a channel the service listens

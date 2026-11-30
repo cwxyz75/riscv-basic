@@ -10192,7 +10192,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     let all = prt::READ | prt::ENUMERATE;
     // an account of 3 connections (itself, and two more)
     let mut a = root
-        .account(3, 8, 64 * 1024, all)
+        .account(3, 8, 64 * 1024, 0, all)
         .map_err(|e| msg_e(e, line!()))?;
     // The rights field names the new root's rights (OD194): the same as the connection's, narrower, never wider (refused as a Clone
     // is). An account on the writable /tmp with every right can write there; one asked for read rights only cannot, though the
@@ -10201,7 +10201,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut tmp_acct = tmp
-        .account(2, 4, 1024, RW_DIR)
+        .account(2, 4, 1024, 0, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut note = tmp_acct
         .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
@@ -10214,7 +10214,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     note.close();
     tmp_acct.close();
     let mut ro_acct = tmp
-        .account(2, 4, 1024, RO_DIR)
+        .account(2, 4, 1024, 0, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         code(ro_acct.open(b"nope", pfl::CREATE, prt::READ | prt::WRITE)),
@@ -10229,7 +10229,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     ro_acct.close();
     let mut tmp_ro = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        code(tmp_ro.account(2, 4, 1024, RW_DIR)),
+        code(tmp_ro.account(2, 4, 1024, 0, RW_DIR)),
         Some(S::AccessDenied.code()),
         "an account cannot ask for more rights than its connection has"
     );
@@ -10241,6 +10241,7 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
         held_bytes: 1024,
         inflight: 4,
         stream_bytes: 0,
+        file_bytes: u32::MAX,
     };
     let mut same_ro = tmp_ro
         .account_same_rights(&lim)
@@ -10286,17 +10287,19 @@ fn memfsd_accounts_confine_a_client() -> Outcome {
     );
     // another account, and the root, are not affected
     let mut b = root
-        .account(3, 8, 64 * 1024, all)
+        .account(3, 8, 64 * 1024, 0, all)
         .map_err(|e| msg_e(e, line!()))?;
     let _b1 = b.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     let _r1 = root.clone_conn(all).map_err(|e| msg_e(e, line!()))?;
     // a child account may only be tighter than its parent, and uses the parent's room too
     ensure_eq!(
-        code(b.account(5, 8, 64 * 1024, all)),
+        code(b.account(5, 8, 64 * 1024, 0, all)),
         Some(pst::BAD_REQUEST),
         "a looser child"
     );
-    let mut c = b.account(2, 4, 1024, all).map_err(|e| msg_e(e, line!()))?;
+    let mut c = b
+        .account(2, 4, 1024, 0, all)
+        .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         code(c.clone_conn(all)),
         Some(pst::QUOTA),
@@ -10508,7 +10511,7 @@ fn launcher_gives_each_program_its_own_account_on_memfsd() -> Outcome {
 fn launcher_program_accounts_nest_under_the_account_they_were_made_from() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut outer = root
-        .account(24, 16, 64 * 1024, RO_DIR)
+        .account(24, 16, 64 * 1024, 0, RO_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (_lp, lch, bi) = start_launcher()?;
     let a = start_account_probe(lch, bi, 1, &mut outer)?;
@@ -10655,19 +10658,19 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     Ok(())
 }
 
-/// T294: memfsd holds each client account to a quota of file bytes, and its own memory is charged to a job of its own. One client account fills its
-/// share of the file memory and is answered `QUOTA` (three quarters of the pool: 6 of the 8 MiB); a second account of the same server can still write;
-/// what the first deletes is credited, and the server's job is charged for the file data it holds.
+/// T294: memfsd holds each client account to the quota of file bytes it was made with (OD197), and its own memory is charged to a job of its own.
+/// One client account made with 6 MiB fills them and is answered `QUOTA`; a second account (no limit of its own) of the same server can still
+/// write; what the first deletes is credited, and the server's job is charged for the file data it holds.
 fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
     let rootj = root_job()?;
     let mj = job(rootj, 1, 16, 8192)?; // 32 MiB: the file data, the names and the server's own heap
     let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
-    let acct = |root: &mut Fs| {
-        root.account(16, 16, 64 * 1024, RW_DIR)
+    let acct = |root: &mut Fs, file_bytes: u64| {
+        root.account(16, 16, 64 * 1024, file_bytes, RW_DIR)
             .map_err(|e| msg_e(e, line!()))
     };
-    let mut a_root = acct(&mut root)?;
-    let mut b_root = acct(&mut root)?;
+    let mut a_root = acct(&mut root, 6 * 1024 * 1024)?;
+    let mut b_root = acct(&mut root, 0)?;
     let mut a_tmp = a_root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -10700,7 +10703,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
         Some(pst::QUOTA),
         "the account is refused with QUOTA"
     );
-    ensure_eq!(held, 6 * 1024 * 1024, "at three quarters of the 8 MiB pool");
+    ensure_eq!(held, 6 * 1024 * 1024, "at the account's own 6 MiB");
     // account B is not held back by A's share
     let mut b = b_tmp
         .open(b"b", pfl::CREATE, prt::READ | prt::WRITE)
@@ -10747,6 +10750,191 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
     }
     sys::handle_close(mj);
     sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T294, OD197: an account made with a small file-bytes limit is answered `QUOTA` at it, while the account it was made under (its starter)
+/// can still write, and what is written below counts against the starter too; a child with no limit of its own (`c = 0`) can fill all the room of
+/// the account above it, shared with it.
+fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut starter = root
+        .account(16, 16, 64 * 1024, 256 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut st_tmp = starter
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = alloc::vec![0x5au8; 16 * 1024];
+    // a program the starter starts, with 64 KiB of file bytes (four chunks)
+    let mut prog = st_tmp
+        .account(4, 8, 32 * 1024, 64 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (the account's root is the starter's directory: `/tmp`)
+    let mut pr_tmp = prog.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut f = pr_tmp
+        .open(b"prog-file", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..4u64 {
+        ensure_eq!(
+            f.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "the program writes within its limit: chunk {i}"
+        );
+    }
+    ensure_eq!(
+        code(f.write(4 * 16 * 1024, &chunk)),
+        Some(pst::QUOTA),
+        "the program is answered QUOTA at its limit"
+    );
+    // a second file of the program is refused too, and one byte holds a whole chunk
+    let mut g = pr_tmp
+        .open(b"prog-file2", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(code(g.write(0, b"x")), Some(pst::QUOTA), "even for a byte");
+    // the starter, whose own limit is 256 KiB with 64 KiB used by its program, can still write, to the rest of its own
+    let mut mine = st_tmp
+        .open(b"mine", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..12u64 {
+        ensure_eq!(
+            mine.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "the starter writes: chunk {i}"
+        );
+    }
+    ensure_eq!(
+        code(mine.write(12 * 16 * 1024, &chunk)),
+        Some(pst::QUOTA),
+        "the program's bytes count for the starter: 192 KiB and 64 KiB are its 256 KiB"
+    );
+    // what the program deletes is the room of both again
+    f.close();
+    ensure_eq!(
+        pr_tmp.unlink(b"prog-file"),
+        Ok(()),
+        "delete the program's file"
+    );
+    let mut back = false;
+    for _ in 0..100 {
+        if mine.write(12 * 16 * 1024, &chunk) == Ok(16 * 1024) {
+            back = true;
+            break;
+        }
+        rt::io::nap(10);
+    }
+    ensure!(
+        back,
+        "the starter has the bytes back once its program's file is gone"
+    );
+    for i in 13..16u64 {
+        ensure_eq!(
+            mine.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "the starter fills the rest of its own: chunk {i}"
+        );
+    }
+    // a child with no limit of its own is held by the accounts above it, and shares their room
+    let mut free = st_tmp
+        .account(4, 8, 32 * 1024, 0, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut fr_tmp = free.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let mut h = fr_tmp
+        .open(b"free-file", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(h.write(0, &chunk)),
+        Some(pst::QUOTA),
+        "the starter's 256 KiB are all in use, and the child with none of its own shares them"
+    );
+    mine.close();
+    ensure_eq!(st_tmp.unlink(b"mine"), Ok(()), "delete the starter's file");
+    let mut filled = 0u64;
+    'fill: for i in 0..32u64 {
+        // (the bytes the starter freed come back a moment after the server takes the close)
+        for _ in 0..100 {
+            match h.write(i * 16 * 1024, &chunk) {
+                Ok(n) => {
+                    filled += n as u64;
+                    continue 'fill;
+                }
+                Err(e) if e == pst::QUOTA && filled < 256 * 1024 => rt::io::nap(10),
+                Err(e) => {
+                    ensure_eq!(e, pst::QUOTA, "the child ends at QUOTA");
+                    break 'fill;
+                }
+            }
+        }
+        break;
+    }
+    ensure_eq!(
+        filled,
+        256 * 1024,
+        "it fills all the room of the account above it"
+    );
+    for c in [h, g, fr_tmp, free, pr_tmp, prog, st_tmp, starter, root] {
+        c.close();
+    }
+    Ok(())
+}
+
+/// OD197: the file-bytes limit of an account may not exceed its parent's (`BAD_REQUEST`), as the other limits may not; none of its own (0) is
+/// always allowed; a limit no account could hold, and a payload that is not a limit, are refused.
+fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut parent = root
+        .account(8, 8, 32 * 1024, 64 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(parent.account(2, 2, 1024, 64 * 1024 + 1, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "a limit one over the parent's"
+    );
+    ensure_eq!(
+        code(parent.account(2, 2, 1024, 1 << 33, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "a limit no account could hold"
+    );
+    let mut same = parent
+        .account(2, 2, 1024, 64 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(same.account(1, 1, 512, 64 * 1024 + 1, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "and below it"
+    );
+    let mut none = parent
+        .account(2, 2, 1024, 0, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // under an account with none of its own, the limit is still the nearest one above
+    ensure_eq!(
+        code(none.account(1, 1, 512, 64 * 1024 + 1, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "the nearest limit above applies"
+    );
+    let small = none
+        .account(1, 1, 512, 4096, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // a payload that is not a limit
+    let c = sys::channel_create();
+    ensure_eq!(c.status, 0, "channel");
+    let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+    let r = parent
+        .call(
+            pop::ACCOUNT,
+            0,
+            RW_DIR,
+            2 | (2 << 32),
+            1024,
+            &[1, 2, 3],
+            Some(theirs),
+        )
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(r.status, pst::BAD_REQUEST, "a payload of three bytes");
+    sys::handle_close(mine);
+    small.close();
+    for c in [none, same, parent, root] {
+        c.close();
+    }
     Ok(())
 }
 
@@ -25990,6 +26178,14 @@ pub fn app_main() -> i32 {
         (
             "memfsd_accounts_confine_a_client",
             memfsd_accounts_confine_a_client,
+        ),
+        (
+            "memfsd_account_file_bytes_stop_a_child_and_not_its_starter",
+            memfsd_account_file_bytes_stop_a_child_and_not_its_starter,
+        ),
+        (
+            "account_file_bytes_above_the_parents_are_bad_request",
+            account_file_bytes_above_the_parents_are_bad_request,
         ),
         (
             "launcher_program_accounts_nest_under_the_account_they_were_made_from",

@@ -282,6 +282,7 @@ impl Service for Rngd {
                 held_bytes: 16 * 1024,
                 inflight: 4,
                 stream_bytes: 0,
+                file_bytes: u32::MAX,
             };
             let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
                 sys::handle_close(hs[0]);
@@ -349,6 +350,7 @@ pub fn app_main() -> i32 {
         held_bytes: 64 * 1024,
         inflight: 64,
         stream_bytes: 0,
+        file_bytes: u32::MAX,
     };
     let mut d = Rngd {
         core: Core::new(

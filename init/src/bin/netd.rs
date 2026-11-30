@@ -1702,6 +1702,7 @@ impl Service for Netd {
                     held_bytes: 64 * 1024,
                     inflight: 16,
                     stream_bytes: pn::limits::STREAM_BYTES_PER_ACCOUNT,
+                    file_bytes: u32::MAX,
                 };
                 let Ok(account) = self.core.accounts().open(svc::ROOT, limits) else {
                     sys::handle_close(hs[0]);
@@ -1825,6 +1826,7 @@ pub fn app_main() -> i32 {
         held_bytes: 256 * 1024,
         inflight: 64,
         stream_bytes: pn::limits::POOL_STREAM_BYTES,
+        file_bytes: u32::MAX,
     };
     let mut d = Netd {
         core: Core::new(

@@ -210,8 +210,8 @@ const NO_OWNER: OwnerId = OwnerId::MAX;
 /// Bytes per chunk.
 const CHUNK: usize = 16 * 1024;
 
-/// What a file of `len` bytes holds: whole chunks. The pool's limit and every owner's quota count this, not the length (T294: a one-byte file
-/// holds a chunk, and the server's memory is what it holds).
+/// What a file of `len` bytes holds: whole chunks. Every owner's quota counts this, not the length (T294: a one-byte file holds a chunk, and
+/// the server's memory is what it holds). `Limits::max_bytes` stays a count of lengths, as doofs's is.
 fn held(len: usize) -> usize {
     len.div_ceil(CHUNK).saturating_mul(CHUNK)
 }
@@ -365,7 +365,7 @@ impl Fs {
             ROOT_OWNER,
             Owner {
                 parent: None,
-                limit: limits.max_bytes,
+                limit: usize::MAX,
                 used: 0,
                 holds: 1,
             },
@@ -387,17 +387,20 @@ impl Fs {
 
     // ------------------------------------------------------------------------------------------------ owners of file bytes (T294)
 
-    /// What an owner opened under one with `parent_limit` bytes may hold: three quarters of it. So one client cannot take the whole pool and
-    /// the others always have a quarter of it left, however deep the accounts nest.
-    pub const fn child_limit(parent_limit: usize) -> usize {
-        parent_limit - parent_limit / 4
+    /// The most whole-chunk bytes the root owner (the server's whole pool) may hold; the pool is unlimited until this is set.
+    pub fn set_held_limit(&mut self, limit: usize) {
+        if let Some(o) = self.ow_mut(ROOT_OWNER) {
+            o.limit = limit;
+        }
     }
 
     /// A new owner under `parent` (a client account's), holding the new owner once (the caller releases it when it has made the connection that
-    /// holds it): its limit is [`Fs::child_limit`] of its parent's. `Err(Quota)` when the table of owners is full (`MAX_OWNERS`) or has no
-    /// memory for the record, `NotFound` for an owner that is gone.
-    pub fn owner_open(&mut self, parent: OwnerId) -> Result<OwnerId, Error> {
-        let limit = Self::child_limit(self.ow(parent).ok_or(Error::NotFound)?.limit);
+    /// holds it): its own limit is `cap` bytes of whole chunks, or none of its own when `cap` is 0 (it is then held only by the owners above
+    /// it, which it is charged to, so it can use all of their room, shared). The caller checks `cap` against its parent's. `Err(Quota)` when the
+    /// table of owners is full (`MAX_OWNERS`) or has no memory for the record, `NotFound` for an owner that is gone.
+    pub fn owner_open(&mut self, parent: OwnerId, cap: usize) -> Result<OwnerId, Error> {
+        self.ow(parent).ok_or(Error::NotFound)?;
+        let limit = if cap == 0 { usize::MAX } else { cap };
         let id = self.next_owner;
         // (an owner id is never reused, so a file's owner is never mistaken for a later one)
         let next = id.checked_add(1).ok_or(Error::Quota)?;
@@ -524,7 +527,7 @@ impl Fs {
         self.live
     }
 
-    /// Bytes of file data held, in whole chunks: what the pool's limit and the owners' quotas count.
+    /// Bytes of file data (the sum of the files' lengths): what `Limits::max_bytes` counts. The owners' quotas count whole chunks instead.
     pub fn bytes_used(&self) -> usize {
         self.bytes
     }
@@ -868,7 +871,7 @@ impl Fs {
                 self.owner_release(n.owner);
                 match &n.data {
                     Data::File(b) => {
-                        self.bytes -= held(b.len);
+                        self.bytes -= b.len;
                     }
                     // Defence in depth: whatever a dying directory still names dies with it.
                     Data::Dir(m) => {
@@ -957,8 +960,8 @@ impl Fs {
             if let Data::File(b) = &mut self.node_mut(id)?.data {
                 let _ = b.resize(size); // shrinking frees; it cannot fail
             }
+            self.bytes -= cur - size;
             let back = held(cur) - held(size);
-            self.bytes -= back;
             let owner = self.node(id)?.owner;
             self.owner_credit(owner, back);
         }
@@ -978,12 +981,11 @@ impl Fs {
         if new_len > self.limits.max_file {
             return Err(Error::TooBig);
         }
-        // what is held grows by whole chunks (T294)
-        let grow = held(new_len) - held(cur);
-        if self.bytes + grow > self.limits.max_bytes {
+        if self.bytes + (new_len - cur) > self.limits.max_bytes {
             return Err(Error::Quota);
         }
-        // the owner of the file pays, and so does every owner above it
+        // the owner of the file pays, and so does every owner above it: for the whole chunks the file holds (T294), not its length
+        let grow = held(new_len) - held(cur);
         let owner = self.node(id)?.owner;
         if !self.owner_room(owner, grow) {
             return Err(Error::Quota);
@@ -991,7 +993,7 @@ impl Fs {
         if let Data::File(b) = &mut self.node_mut(id)?.data {
             b.resize(new_len).map_err(|_| Error::Quota)?;
         }
-        self.bytes += grow;
+        self.bytes += new_len - cur;
         self.owner_charge(owner, grow);
         Ok(())
     }

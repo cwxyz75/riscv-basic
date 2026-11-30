@@ -38,6 +38,7 @@ const POOL: Limits = Limits {
     held_bytes: 256 * 1024,
     inflight: 16,
     stream_bytes: 0,
+    file_bytes: u32::MAX,
 };
 const CTL_KEY: u64 = 1 << 63;
 const PAGE_KB: u64 = 4;
