@@ -600,6 +600,93 @@ struct DyingVmo {
     retire: bool,
 }
 
+/// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
+/// memory as VMOs are made (2048 to 4096 slots is 1.3 MiB, and the old block is alive while the new one is made): a heap that is fragmented has no such
+/// hole while it has many times that much free, and `thread_spawn` found it so in a release kernel (T297). A chunk is `SLOT_CHUNK` slots, whatever
+/// the table's size, so the largest block it asks for is a few tens of KiB (the list of chunks is a pointer each).
+#[derive(Default)]
+struct SlotTable {
+    chunks: alloc::vec::Vec<alloc::vec::Vec<VmoSlot>>,
+    len: usize,
+}
+
+/// Slots in a chunk of a `SlotTable`.
+const SLOT_CHUNK: usize = 64;
+
+impl SlotTable {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Make room for `n` more slots (at most `SLOT_CHUNK`): after `Ok`, `push` of that many does not allocate.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= chunks.len() * SLOT_CHUNK (a chunk is made before it is needed); n <= SLOT_CHUNK
+    fn try_reserve(&mut self, n: usize) -> Result<(), abi::status::Status> {
+        let room = self.chunks.len() * SLOT_CHUNK - self.len;
+        if n <= room {
+            return Ok(());
+        }
+        let no_memory = |_| abi::status::Status::NoMemory;
+        self.chunks.try_reserve(1).map_err(no_memory)?;
+        let mut chunk = alloc::vec::Vec::new();
+        chunk.try_reserve_exact(SLOT_CHUNK).map_err(no_memory)?;
+        self.chunks.push(chunk);
+        Ok(())
+    }
+
+    fn get(&self, i: usize) -> Option<&VmoSlot> {
+        self.chunks.get(i / SLOT_CHUNK)?.get(i % SLOT_CHUNK)
+    }
+
+    fn get_mut(&mut self, i: usize) -> Option<&mut VmoSlot> {
+        self.chunks.get_mut(i / SLOT_CHUNK)?.get_mut(i % SLOT_CHUNK)
+    }
+
+    /// A chunk nobody reserved (see `push_vacant`).
+    #[inline(never)]
+    fn chunk_unreserved(&mut self) {
+        self.chunks.push(alloc::vec::Vec::with_capacity(SLOT_CHUNK));
+    }
+
+    /// Add an empty slot of generation `gen` at the end. Room was made by `try_reserve` (the kernel's path: it allocates nothing); a caller that did not (the
+    /// host tests, which make a VMO without `reserve_one`) gets its chunk here, as a `Vec::push` would have grown. A frame of its own (KT13): the slot is
+    /// built where it goes, not passed in.
+    #[inline(never)]
+    fn push_vacant(&mut self, gen: u32) {
+        let at = self.len / SLOT_CHUNK;
+        if at >= self.chunks.len() {
+            self.chunk_unreserved();
+        }
+        if let Some(chunk) = self.chunks.get_mut(at) {
+            chunk.push(VmoSlot {
+                gen,
+                vmo: None,
+                dying: None,
+                dying_next: 0,
+            });
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &VmoSlot> {
+        self.chunks.iter().flatten()
+    }
+}
+
+impl core::ops::Index<usize> for SlotTable {
+    type Output = VmoSlot;
+    #[allow(clippy::expect_used)] // INVARIANT: as slice indexing: the caller holds an index of a slot
+    fn index(&self, i: usize) -> &VmoSlot {
+        self.get(i).expect("a slot index of the table")
+    }
+}
+
+impl core::ops::IndexMut<usize> for SlotTable {
+    #[allow(clippy::expect_used)] // INVARIANT: as above
+    fn index_mut(&mut self, i: usize) -> &mut VmoSlot {
+        self.get_mut(i).expect("a slot index of the table")
+    }
+}
+
 /// Set when a VMO is dying (`Vmos::drain_dying` has work): the kernel looks here after every call and fault, so the common case costs one load.
 pub static DRAIN_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -609,7 +696,7 @@ pub static DRAIN_PENDING: core::sync::atomic::AtomicBool =
 pub struct Vmos {
     /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is never valid again. A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
-    slots: alloc::vec::Vec<VmoSlot>,
+    slots: SlotTable,
     free: alloc::vec::Vec<u32>,
     live: usize,
     /// Pages held by live DMA VMOs.
@@ -661,7 +748,7 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len(); n is 1 or 2
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
         let no_memory = |_| abi::status::Status::NoMemory;
-        self.slots.try_reserve(n).map_err(no_memory)?;
+        self.slots.try_reserve(n)?;
         self.free
             .try_reserve(self.slots.len() + n - self.free.len())
             .map_err(no_memory)
@@ -692,12 +779,7 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the table is not empty after the push
     #[inline(never)]
     fn new_slot(&mut self) -> usize {
-        self.slots.push(VmoSlot {
-            gen: self.first_gen,
-            vmo: None,
-            dying: None,
-            dying_next: 0,
-        });
+        self.slots.push_vacant(self.first_gen);
         self.slots.len() - 1
     }
 
@@ -719,7 +801,7 @@ impl Vmos {
 
     /// The VMO of `id` for modification, on the slot table alone, so that the caller can still use the other fields (the job ledger) while it holds the VMO.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `slot_index`
-    fn vmo_in(slots: &mut [VmoSlot], id: u64) -> Option<&mut Vmo> {
+    fn vmo_in(slots: &mut SlotTable, id: u64) -> Option<&mut Vmo> {
         let index = (id & 0xffff_ffff).checked_sub(1)? as usize;
         let s = slots.get_mut(index)?;
         if u64::from(s.gen) != id >> 32 {
@@ -2250,7 +2332,10 @@ impl Vmos {
     /// is tolerated otherwise: a merge that could not get memory is retried at the next release), nothing is deeper than
     /// `MAX_FAMILY_DEPTH`, a node's references cover its handle-less holders (tests and audits).
     pub fn audit_families(&self, strict: bool) -> Result<(), &'static str> {
-        for (i, slot) in self.slots.iter().enumerate() {
+        for i in 0..self.slots.len() {
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
             let Some(v) = slot.vmo.as_ref() else {
                 continue;
             };
@@ -3506,8 +3591,35 @@ struct Region {
     dying: bool,
 }
 
-/// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`).
-pub type TableCount = alloc::sync::Arc<core::sync::atomic::AtomicU64>;
+/// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`). The cell's side
+/// can only read it (`get`): every write is made in this module, by the space.
+#[derive(Clone, Default)]
+pub struct TableCount(alloc::sync::Arc<core::sync::atomic::AtomicU64>);
+
+impl TableCount {
+    /// The count now.
+    pub fn get(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Which count this is (its address: two clones of one count have the same, and a test can keep it without holding a clone).
+    pub fn addr(&self) -> usize {
+        alloc::sync::Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Holders of the count: its cell, the space in it, and a caller making another.
+    fn holders(&self) -> usize {
+        alloc::sync::Arc::strong_count(&self.0)
+    }
+
+    fn add(&self, n: u64) {
+        self.0.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set(&self, n: u64) {
+        self.0.store(n, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A page table plus the regions that say what its holes mean.
 pub struct AddressSpace<F: PageTableFormat = Sv39> {
@@ -3562,8 +3674,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         AddressSpace::new_in(table, TableCount::default())
     }
 
-    /// `new` with the table counter given (a pooled `AsCell`'s, so that making a process allocates nothing: `AsCell::counter`).
-    /// The count is not reset: a vacant space shares the counter with the space just taken out of the cell (`AsCell::vacate`), whose count stays readable.
+    /// `new` with the table counter given, which is a pooled cell's (`AsCell::counter`: making a process allocates nothing, and the cell reads the count).
+    /// The count is not touched: for a vacant space (`vacant_in`) it is the one the space just taken out of the cell still shows (`AsCell::vacate`).
+    /// A space that is going to be used starts its count again with `new_owned_in`.
     pub fn new_in(table: PageTable<F>, tables: TableCount) -> AddressSpace<F> {
         AddressSpace {
             table,
@@ -3584,7 +3697,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.owner
     }
 
-    /// `set_owner` for a space that has no region yet (the host tests; the kernel builds with `new_owned`).
+    /// `set_owner` for a space that has no region yet (the host tests; the kernel builds with `new_owned_in`).
     pub fn set_owner_fresh(&mut self, owner: u64) {
         debug_assert!(self.regions.is_empty());
         self.owner = owner;
@@ -3596,10 +3709,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `tables` is a pooled cell's counter (`AsCell::counter`), nobody else's: it starts again from 0 with the new space.
     pub fn new_owned_in(table: PageTable<F>, owner: u64, tables: TableCount) -> AddressSpace<F> {
         debug_assert!(
-            alloc::sync::Arc::strong_count(&tables) <= 3,
+            tables.holders() <= 3,
             "a table counter is held by its cell, the space in it (vacant) and the caller"
         );
-        tables.store(0, core::sync::atomic::Ordering::Relaxed);
+        tables.set(0);
         AddressSpace {
             table,
             regions: crate::fmap::FMap::new(),
@@ -3856,8 +3969,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         })?;
         match self.table.build_tables(mm, start, pages) {
             Ok(built) => {
-                self.tables
-                    .fetch_add(built, core::sync::atomic::Ordering::Relaxed);
+                self.tables.add(built);
                 Ok(())
             }
             Err(_) => {
@@ -3883,9 +3995,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         });
         // (saturating: a miscount must not wrap into the audit)
         // (one writer at a time, under the memory locks: a load and a store)
-        let v = self.tables.load(core::sync::atomic::Ordering::Relaxed);
-        self.tables
-            .store(v.saturating_sub(n), core::sync::atomic::Ordering::Relaxed);
+        self.tables.set(self.tables.get().saturating_sub(n));
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
             jobs.credit(job, Resource::Pages, n);
@@ -3895,7 +4005,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// The table frames this space holds for its regions, besides the root (all of them charged to its job).
     pub fn table_pages(&self) -> u64 {
-        self.tables.load(core::sync::atomic::Ordering::Relaxed)
+        self.tables.get()
     }
 
     /// Make this space a process's: its region records are charged to `job` as kernel bytes from now on (`reserve_regions`, `settle_regions`), and its
