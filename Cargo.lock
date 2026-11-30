@@ -26,6 +26,7 @@ name = "auth"
 version = "0.1.0"
 dependencies = [
  "scrypt",
+ "svc",
 ]
 
 [[package]]

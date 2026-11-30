@@ -37,7 +37,7 @@ use rt::abi::status::Status as Sys;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{AccountId, Limits};
+use svc::{AccountId, CookieBegin, Limits};
 
 const RING_VA: u64 = 0x510_0000;
 const RX_VA: u64 = 0x520_0000;
@@ -854,6 +854,45 @@ impl Netd {
             .send(key, pn::encode_notice(code, cookie, detail), None);
     }
 
+    /// The notice that answers a `Connect` or `Accept` cookie (OD207): remembered on the channel the request came on, then sent there.
+    fn cookie_notice(&mut self, key: u64, cookie: u32, bytes: Vec<u8>) {
+        let _ = self.core.send_cookie_notice(key, cookie, bytes);
+    }
+
+    /// A `Connect` or `Accept` with `cookie` arrived on `key` (OD207): `true` if it is new and is to be acted on. A cookie the channel
+    /// remembers is not acted on: the request's handles are closed, and the first notice is sent again if it has been sent (if it has
+    /// not, its one notice answers both). An account with no room for the cookie refuses the request.
+    fn cookie_new(&mut self, key: u64, cookie: u32, hs: &[u64]) -> bool {
+        match self.core.begin_cookie(key, cookie) {
+            CookieBegin::New => true,
+            CookieBegin::Replay(bytes) => {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                let _ = self.core.send(key, bytes, None);
+                false
+            }
+            CookieBegin::InFlight => {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                false
+            }
+            CookieBegin::Quota => {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                self.notice(
+                    key,
+                    pn::notice::CONNECT_FAILED,
+                    cookie,
+                    pn::status::QUOTA as u32,
+                );
+                false
+            }
+        }
+    }
+
     /// Is `h` a socket we may serve (S9-SPEC 8.3)? A channel, a socket without READ, WRITE or WAIT, a socket we already hold
     /// and the peer of one we hold are refused; an admitted socket is recorded.
     fn admit_socket(&mut self, h: u64) -> bool {
@@ -997,13 +1036,17 @@ impl Netd {
                     return self.core.violation(key);
                 }
                 let sock = hs[0];
+                if !self.cookie_new(key, cookie, hs) {
+                    return;
+                }
                 let (phase, nodelay, account) = match self.core.conn(key) {
                     Some(Conn::Stream(st)) => (st.phase, st.nodelay, st.account),
                     _ => return close_all(hs),
                 };
                 let fail = |d: &mut Netd, status: i32| {
                     sys::handle_close(sock);
-                    d.notice(key, pn::notice::CONNECT_FAILED, cookie, status as u32);
+                    let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
+                    d.cookie_notice(key, cookie, n);
                 };
                 if phase != Phase::Fresh {
                     return fail(self, pn::status::ALREADY_CONNECTED);
@@ -1095,9 +1138,13 @@ impl Netd {
             return self.core.violation(key);
         }
         let (ch, sock) = (hs[0], hs[1]);
+        if !self.cookie_new(key, cookie, hs) {
+            return;
+        }
         let refuse = |d: &mut Netd, status: i32| {
             close_all(&[ch, sock]);
-            d.notice(key, pn::notice::CONNECT_FAILED, cookie, status as u32);
+            let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
+            d.cookie_notice(key, cookie, n);
         };
         if self.net.tcp_posted_accepts(lid) >= pn::limits::POSTED_ACCEPTS_MAX {
             return refuse(self, pn::status::QUOTA);
@@ -1136,12 +1183,8 @@ impl Netd {
         } else {
             // (closing the stream's connection runs `stream_closed`, which gives the reservation and the socket back)
             self.core.close_conn(skey);
-            self.notice(
-                key,
-                pn::notice::CONNECT_FAILED,
-                cookie,
-                pn::status::QUOTA as u32,
-            );
+            let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, pn::status::QUOTA as u32);
+            self.cookie_notice(key, cookie, n);
             return;
         }
         self.accepts.insert(acc, skey);
@@ -1152,6 +1195,10 @@ impl Netd {
         match st.phase {
             Phase::Fresh => {}
             Phase::Posted => {
+                // the client let go of an accept still waiting: it will get no notice, so its cookie is no longer pending
+                if let Some(lkey) = st.listener {
+                    self.core.forget_cookie(lkey, st.cookie);
+                }
                 if let Some(lid) = st.lid {
                     self.net.tcp_cancel_accept(lid, st.accept_cookie);
                 }
@@ -1261,10 +1308,10 @@ impl Netd {
                     return;
                 };
                 let cookie = self.establish(key);
-                let _ = self.core.send(
+                self.cookie_notice(
                     key,
+                    cookie,
                     pn::encode_conn_info(pn::notice::CONNECTED, cookie, local, remote),
-                    None,
                 );
             }
             TcpEvent::Accepted {
@@ -1291,10 +1338,10 @@ impl Netd {
                 };
                 let cookie = self.establish(skey);
                 if let Some(lkey) = lkey {
-                    let _ = self.core.send(
+                    self.cookie_notice(
                         lkey,
+                        cookie,
                         pn::encode_conn_info(pn::notice::ACCEPTED, cookie, local, remote),
-                        None,
                     );
                 }
                 let _ = self.core.send(
@@ -1316,7 +1363,8 @@ impl Netd {
                     FailReason::TimedOut => pn::status::TIMED_OUT,
                     FailReason::Unreachable => pn::status::HOST_UNREACHABLE,
                 };
-                self.notice(key, pn::notice::CONNECT_FAILED, cookie, status as u32);
+                let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
+                self.cookie_notice(key, cookie, n);
                 self.stream_over(key);
             }
             TcpEvent::PeerFin { conn } => {

@@ -4,6 +4,7 @@
 //! drains (the runtime polls on a timer, not by WRITABLE, T28); the held bytes are charged to the
 //! connection's account; and a hold older than the timeout ends the connection.
 
+use crate::cookies::{CookieBegin, CookieTable};
 use crate::ids::{Begin, IdTable};
 use crate::{AccountId, Accounts, Refuse};
 use alloc::collections::BTreeMap;
@@ -25,6 +26,8 @@ struct Conn<C> {
     held: Option<Held>,
     /// The recent outcomes of the connection's requests that need an id (OD189).
     ids: IdTable,
+    /// The cookies of the connection's `Connect` and `Accept` requests (OD207).
+    cookies: CookieTable,
 }
 
 /// The connections of one server, keyed by the number the port binding reports.
@@ -73,6 +76,7 @@ impl<C> ConnTable<C> {
                 account,
                 held: None,
                 ids: IdTable::new(),
+                cookies: CookieTable::new(),
             },
         );
         Ok(key)
@@ -82,6 +86,7 @@ impl<C> ConnTable<C> {
     pub fn remove(&mut self, accounts: &mut Accounts, key: u64) -> Option<C> {
         let mut c = self.map.remove(&key)?;
         c.ids.release_all(accounts, c.account);
+        c.cookies.release_all(accounts, c.account);
         if let Some(h) = &c.held {
             accounts.release_held(c.account, h.bytes.len() as u32);
         }
@@ -112,6 +117,38 @@ impl<C> ConnTable<C> {
     ) -> Result<(), Refuse> {
         let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
         c.ids.record(accounts, c.account, id, reply)
+    }
+
+    /// A `Connect` or `Accept` with `cookie` has arrived (see [`CookieTable::begin`]). `None`: no such connection.
+    pub fn begin_cookie(
+        &mut self,
+        accounts: &mut Accounts,
+        key: u64,
+        cookie: u32,
+    ) -> Option<CookieBegin> {
+        let c = self.map.get_mut(&key)?;
+        Some(c.cookies.begin(accounts, c.account, cookie))
+    }
+
+    /// The notice that answers `cookie` is being sent (see [`CookieTable::record`]).
+    pub fn record_cookie(&mut self, accounts: &mut Accounts, key: u64, cookie: u32, notice: &[u8]) {
+        if let Some(c) = self.map.get_mut(&key) {
+            c.cookies.record(accounts, c.account, cookie, notice);
+        }
+    }
+
+    /// Forget `cookie` (see [`CookieTable::forget`]).
+    pub fn forget_cookie(&mut self, accounts: &mut Accounts, key: u64, cookie: u32) {
+        if let Some(c) = self.map.get_mut(&key) {
+            c.cookies.forget(accounts, c.account, cookie);
+        }
+    }
+
+    /// How many cookies the connection remembers, and what they are charged.
+    pub fn cookies_held(&self, key: u64) -> Option<(usize, u32)> {
+        self.map
+            .get(&key)
+            .map(|c| (c.cookies.len(), c.cookies.charged()))
     }
 
     /// How many request outcomes the connection remembers, and what they are charged.
