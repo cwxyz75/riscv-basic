@@ -133,8 +133,6 @@ pub struct Ctx<'a, M: PhysMem> {
     pub clock: fn() -> u64,
     /// The device windows a physical VMO may name (page-aligned `(start, end)` byte ranges, built from the device tree at boot: PL5).
     pub windows: &'a [(u64, u64)],
-    /// The bytes of a big `channel_write` or `socket_write`, copied in before the caller took the object lock (T215); the call uses them in place of its own copy.
-    pub staged: Option<Staged>,
     /// Set when the caller copies a big `channel_read` or `socket_read` message out after it let the object lock go (T215): the call leaves the message in
     /// `deferred` instead of copying it.
     pub defer_out: bool,
@@ -235,20 +233,21 @@ pub enum LedgerCall {
     Job(usize),
 }
 
-/// The ledger call `n` is, with the bytes the caller staged for a write; `Err` gives the staged bytes back when `n` is not one (the call
-/// needs memory, or is not this layer's). A write is a ledger call only when its bytes were staged: a small one copies under the call.
-pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Result<LedgerCall, Option<Staged>> {
+/// The ledger call `n` is, with the bytes the caller staged for a write; `None` when `n` is not one (the call needs memory, or is not this
+/// layer's). A write is a ledger call exactly when its bytes were staged (T215: only a write is staged), so the call over memory never sees
+/// staged bytes and copies a small write itself.
+pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
     match (n, staged) {
         (nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::PORT_CREATE | nr::EVENT_CREATE, _) => {
-            Ok(LedgerCall::Create(n))
+            Some(LedgerCall::Create(n))
         }
-        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Ok(LedgerCall::Port(n)),
-        (nr::CHANNEL_WRITE, Some(st)) => Ok(LedgerCall::StagedWrite { channel: true, st }),
-        (nr::SOCKET_WRITE, Some(st)) => Ok(LedgerCall::StagedWrite { channel: false, st }),
+        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
+        (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
+        (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
         (nr::JOB_INFO | nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS, _) => {
-            Ok(LedgerCall::Job(n))
+            Some(LedgerCall::Job(n))
         }
-        (_, st) => Err(st),
+        _ => None,
     }
 }
 
@@ -356,10 +355,7 @@ fn ipc_socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
     let len = a[2] as usize;
     ipc::socket_write_check(c.objs, c.handles, h(a, 0), len)?;
-    let data = match c.staged.take() {
-        Some(st) => st.data,
-        None => copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], len)?,
-    };
+    let data = copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], len)?;
     ipc::socket_write_in(c.objs, c.handles, h(a, 0), &data, c.jobs)
 }
 
@@ -481,7 +477,8 @@ fn ipc_channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     status_reply(channel_write(a, c).map(|()| (None, None)))
 }
 
-/// The bytes and the raw handle numbers of a message to write: the ones the caller staged (T215), else copied in now. A frame of its own (KT13).
+/// The bytes and the raw handle numbers of a message to write, copied in now (a staged message is a ledger call: `channel_write_staged`). A
+/// frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES (checked by `channel_write`), so nhandles * 8 is small
 #[inline(never)]
 fn message_in<M: PhysMem>(
@@ -490,13 +487,10 @@ fn message_in<M: PhysMem>(
     nbytes: usize,
     nhandles: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), Status> {
-    Ok(match c.staged.take() {
-        Some(st) => (st.data, st.handles),
-        None => (
-            copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], nbytes)?,
-            copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[3], nhandles * 8)?,
-        ),
-    })
+    Ok((
+        copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], nbytes)?,
+        copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[3], nhandles * 8)?,
+    ))
 }
 
 /// `channel_write`'s checks before anything is copied: the sizes first, as they bound everything that follows (SYSCALLS.md), then the channel

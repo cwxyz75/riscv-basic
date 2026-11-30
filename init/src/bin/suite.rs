@@ -190,6 +190,28 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     let none = |d: &[u64; 3]| *d == [0, 0, 0];
+    // the positive control: a call over memory is seen on all three counters (a counter that never moves would make the zeros below vacuous)
+    let byte = [1u8];
+    let control = mem_takes_of(
+        || {
+            for _ in 0..10 {
+                let v = vmo(1)?;
+                ensure_eq!(
+                    st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
+                    Some(S::Ok),
+                    "a write that commits a page"
+                );
+                ok(sys::handle_close(v), "close the VMO")?;
+            }
+            Ok(())
+        },
+        |d| d.iter().all(|&t| t > 0),
+    )?;
+    ensure!(
+        control.iter().all(|&t| t >= 10),
+        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 each",
+        control
+    );
     let handles = mem_takes_of(
         || {
             for _ in 0..1000 {

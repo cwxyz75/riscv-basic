@@ -192,7 +192,7 @@ impl World {
     ) -> (Option<Reply>, Option<ksys::Deferred>) {
         // (the kernel's order, `trap.rs`, T304: the calls that touch no memory over the handles alone, then the ledger's calls over the ledger
         // alone, then everything else over the whole machine)
-        let staged = match narrow_call(
+        if let Some(r) = narrow_call(
             &mut self.objs,
             &mut self.handles,
             self.job,
@@ -203,9 +203,8 @@ impl World {
             a,
             staged,
         ) {
-            Ok(r) => return (Some(r), None),
-            Err(st) => st,
-        };
+            return (Some(r), None);
+        }
         let mut c = Ctx {
             objs: &mut self.objs,
             handles: &mut self.handles,
@@ -219,7 +218,6 @@ impl World {
             job_sched: &self.job_sched,
             clock: || 0,
             windows: &WINDOWS,
-            staged,
             defer_out,
             deferred: None,
         };
@@ -269,7 +267,7 @@ impl World {
 }
 
 /// The calls that touch no memory, as the kernel runs them (T304): over the handles alone (`ObjCtx`), else over the ledger alone (`JobCtx`). No
-/// `Mm`, no `Vmos` and no address space is in reach here. `Err`: not one of them (the staged bytes back, for the call over memory).
+/// `Mm`, no `Vmos` and no address space is in reach here. `None`: not one of them (the call over memory; a staged write is always one).
 #[allow(clippy::too_many_arguments)]
 pub fn narrow_call(
     objs: &mut Kobjs,
@@ -281,7 +279,7 @@ pub fn narrow_call(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-) -> Result<Reply, Option<ksys::Staged>> {
+) -> Option<Reply> {
     let mut o = ObjCtx {
         objs,
         handles,
@@ -289,7 +287,7 @@ pub fn narrow_call(
         faults,
     };
     if let Some(r) = obj_call(n, a, &mut o) {
-        return Ok(r);
+        return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
     let mut c = JobCtx {
@@ -299,7 +297,7 @@ pub fn narrow_call(
         job_sched,
         clock: || 0,
     };
-    Ok(ksys::ledger_call(call, a, &mut c))
+    Some(ksys::ledger_call(call, a, &mut c))
 }
 
 // ---- the audits the fuzzer and the allocation-failure sweep share ----

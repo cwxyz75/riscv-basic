@@ -60,7 +60,7 @@ impl Bare {
         )
     }
     fn ledger_n(&mut self, n: usize, a: [u64; 6]) -> Reply {
-        let call = ledger_call_of(n, None).ok().expect("a ledger call");
+        let call = ledger_call_of(n, None).expect("a ledger call");
         self.ledger(call, a)
     }
     fn objects(&self) -> u64 {
@@ -142,7 +142,7 @@ fn creating_calls_and_ports_run_over_the_ledger_alone() {
         data: b"over the ledger".to_vec(),
         handles: Vec::new(),
     };
-    let call = ledger_call_of(nr::CHANNEL_WRITE, Some(st)).ok().unwrap();
+    let call = ledger_call_of(nr::CHANNEL_WRITE, Some(st)).unwrap();
     b.ledger(call, [c0.unwrap(), 0, 15, 0, 0, 0]).unwrap();
     assert_eq!(
         b.obj(nr::OBJECT_SIGNALS, [c1.unwrap(), 0, 0, 0, 0, 0])
@@ -196,20 +196,19 @@ fn calls_that_copy_memory_are_neither_kind() {
             "{n} is not a call over the handles"
         );
         assert!(
-            matches!(ledger_call_of(n, None), Err(None)),
+            ledger_call_of(n, None).is_none(),
             "{n} is not a call over the ledger"
         );
     }
-    // an unstaged write keeps nothing; a staged one is a ledger call, and anything else gives its bytes back
+    // an unstaged write is not a ledger call; a staged one is
     let st = || {
         Some(Staged {
             data: vec![1],
             handles: Vec::new(),
         })
     };
-    assert!(ledger_call_of(nr::SOCKET_WRITE, st()).is_ok());
-    assert!(matches!(
-        ledger_call_of(nr::CHANNEL_READ, st()),
-        Err(Some(_))
-    ));
+    assert!(ledger_call_of(nr::SOCKET_WRITE, st()).is_some());
+    assert!(ledger_call_of(nr::CHANNEL_WRITE, st()).is_some());
+    assert!(ledger_call_of(nr::SOCKET_WRITE, None).is_none());
+    assert!(ledger_call_of(nr::CHANNEL_WRITE, None).is_none());
 }

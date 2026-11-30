@@ -1621,11 +1621,10 @@ fn dispatch_in(
     } = s;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
-    let staged = match narrow_sections(objs, p, n, a, staged) {
-        Ok(r) => return r,
-        Err(st) => st,
-    };
-    wide_sections(objs, irq_objs, p, n, a, staged, deferred)
+    if let Some(r) = narrow_sections(objs, p, n, a, staged) {
+        return r;
+    }
+    wide_sections(objs, irq_objs, p, n, a, deferred)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -1637,7 +1636,6 @@ fn wide_sections(
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
     match n {
@@ -1647,8 +1645,7 @@ fn wide_sections(
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
-        _ => ksys_section(objs, p, n, a, staged, deferred)
-            .unwrap_or_else(|| fail(Status::BadSyscall)),
+        _ => ksys_section(objs, p, n, a, deferred).unwrap_or_else(|| fail(Status::BadSyscall)),
     }
 }
 
@@ -1660,7 +1657,7 @@ fn ksys_faults() -> ksys::Faults {
 }
 
 /// The calls that touch no memory (T304): first the calls over the handles alone (`ObjCtx` has no ledger and no memory), then the ledger's calls
-/// under `JOBS` alone (`JobCtx` has no memory). `Err`: any other call (with the bytes staged for it), for the section over memory. A frame of
+/// under `JOBS` alone (`JobCtx` has no memory; a staged write is one of them). `None`: any other call, for the section over memory. A frame of
 /// its own (KT13).
 #[inline(never)]
 fn narrow_sections(
@@ -1669,12 +1666,12 @@ fn narrow_sections(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-) -> Result<Reply, Option<ksys::Staged>> {
+) -> Option<Reply> {
     if let Some(r) = obj_section(objs, p, n, a) {
-        return Ok(r);
+        return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    Ok(ledger_section(objs, p, call, a))
+    Some(ledger_section(objs, p, call, a))
 }
 
 /// The calls over the caller's handles alone (T304): no memory lock, no `JOBS`, no address space. `None` for any other call.
@@ -1731,7 +1728,6 @@ fn ksys_section(
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Option<Reply> {
     let as_cell = p.aspace.clone();
@@ -1751,7 +1747,6 @@ fn ksys_section(
         job_sched: crate::thread::job_sched(),
         clock: crate::timer::now_ns,
         windows: crate::kmem::device_windows(),
-        staged,
         defer_out: true,
         deferred: None,
     };
