@@ -45,14 +45,19 @@ pub fn app_main() -> i32 {
                 }
             }
         }
-        // allocate 1 MiB blocks until the heap says no: it must fail gracefully at its cap
+        // allocate 1 MiB blocks until the heap says no: it must fail gracefully at its cap (or its job's limit)
+        let touch = env.startup.args.get(2).map(|a| a.as_slice()) == Some(b"touch");
         let mut blocks: Vec<Vec<u8>> = Vec::new();
         loop {
             let mut b: Vec<u8> = Vec::new();
             if b.try_reserve_exact(1 << 20).is_err() {
                 break;
             }
-            // (the memory is reserved from the heap, not touched: the test is about the cap)
+            // (the memory is reserved from the heap, not touched: the test is about the cap; with `touch`, every page of every block is written,
+            // T307: what the allocator handed out is there to be used, it never faults)
+            if touch {
+                b.resize(1 << 20, 7);
+            }
             blocks.push(b);
         }
         return blocks.len() as i32;

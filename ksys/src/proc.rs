@@ -272,7 +272,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError;
     match e {
         VmoError::Gone => Status::BadHandle,
-        VmoError::NotResizable => Status::AccessDenied,
+        VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
         VmoError::HasChildren => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
@@ -1814,14 +1814,15 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
-    let (id, job, caller_job) =
+    let (id, job, caller_job, writable) =
         child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
     // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
     let f = c.mem.fam(id);
     f.vmos.reserve_n(2)?;
+    // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size)
     let child = f
         .vmos
-        .child_prepare(f.jobs, id, offset / 4096, bytes / 4096, job, mode)
+        .child_prepare_as(f.jobs, id, offset / 4096, bytes / 4096, job, mode, writable)
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
             VmoError::JobMismatch => Status::AccessDenied,
@@ -1837,7 +1838,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
         caller_job,
         child,
         (id, offset / 4096, bytes / 4096),
-        mode,
+        (mode, writable),
     )?;
     Ok((Some(handle), None))
 }
@@ -1850,7 +1851,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     caller_job: JobId,
     child: u64,
     (id, first, pages): (u64, u64, u64),
-    mode: kcore::aspace::ChildMode,
+    (mode, writable): (kcore::aspace::ChildMode, bool),
 ) -> Result<u64, Status> {
     let PCtx {
         objs,
@@ -1861,10 +1862,18 @@ fn child_publish<M: PhysMem, X: Machine>(
     } = c;
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     let f = mem.fam(id);
-    let handle = match ipc::vmo_object_create_in(
+    // (OD213 (9): the child of a source handle without WRITE gets the VMO rights without WRITE and COMMIT; rights only shrink, so no handle to it
+    // can ever write or commit it)
+    let rights = if writable {
+        Rights::VMO
+    } else {
+        Rights(Rights::VMO.0 & !(Rights::WRITE.0 | Rights::COMMIT.0))
+    };
+    let handle = match ipc::vmo_object_create_with(
         objs,
         &mut caller.handles,
         child,
+        rights,
         &mut ipc::Quota {
             jobs: &mut *f.jobs,
             job: Some(caller_job),
@@ -1883,7 +1892,8 @@ fn child_publish<M: PhysMem, X: Machine>(
     Ok(handle.0)
 }
 
-/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job. A
+/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and whether
+/// the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
 /// SNAPSHOT's pages never change payer (COW2), and are refused while a process of another job maps the source (V1: that mapping was made on the
 /// promise that a write never fails on the VMO's job; a SNAPSHOT would make its next write a copy charged to that job). A frame of its own (KT13).
 #[inline(never)]
@@ -1894,9 +1904,13 @@ fn child_source<M: PhysMem>(
     me: u64,
     (vh, job_handle): (u64, u64),
     mode: kcore::aspace::ChildMode,
-) -> Result<(u64, JobId, JobId), Status> {
+) -> Result<(u64, JobId, JobId, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
+    let writable = caller
+        .handles
+        .get(Handle(vh))
+        .is_ok_and(|e| e.rights.contains(Rights::WRITE));
     let caller_job = caller.job;
     let job = if job_handle == 0 {
         caller_job
@@ -1913,7 +1927,7 @@ fn child_source<M: PhysMem>(
             return Err(Status::BadState);
         }
     }
-    Ok((id, job, caller_job))
+    Ok((id, job, caller_job, writable))
 }
 
 /// `proc_call`'s `nr::PROCESS_CLONE_REGION` (a frame of its own: KT13).

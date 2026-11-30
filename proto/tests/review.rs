@@ -121,7 +121,7 @@ fn startup_golden_with_environment_pins_the_order() {
 fn boot_images_refuse_overlap_and_odd_names() {
     let files: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
     let mut img = bootimg::build(&files).unwrap();
-    img[23..27].copy_from_slice(&0x20u32.to_le_bytes()); // "bc" now shares "a"'s extent
+    img[23..27].copy_from_slice(&0x1000u32.to_le_bytes()); // "bc" now shares "a"'s extent
     assert_eq!(bootimg::parse(&img), Err(BootImageError::Overlap));
     for bad in [
         &b"../x"[..],

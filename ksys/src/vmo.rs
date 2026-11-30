@@ -206,6 +206,8 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
         Err(kcore::aspace::VmoError::Busy) => fail(Status::ShouldWait),
+        // (OD213 (9)) a read-only child is never committed (its handle has no COMMIT: not reached through the call)
+        Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
     }
 }
@@ -259,6 +261,8 @@ fn vmo_rw_in<M: PhysMem>(
                 kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
                 kcore::aspace::VmoError::Quota => Status::Quota,
                 kcore::aspace::VmoError::NotCommitted => Status::BadState,
+                // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
+                kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
                 _ => Status::NoMemory,
             })
     } else {

@@ -30,6 +30,9 @@ const POOL: Limits2 = Limits2 {
     // the file quota below, counted as this server counts it (whole chunks, OD197)
     file_bytes: 8 * 1024 * 1024,
 };
+/// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
+const FILE_VMO_RIGHTS: u32 =
+    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 
@@ -63,6 +66,11 @@ struct Server {
     fs: Fs,
     core: Core<Conn>,
     image_vmo: u64,
+    /// The VMO of each boot-image file a client has asked for (T307, T29): (node, handle), made on the first `GETVMO` of the file and duplicated
+    /// for every later one. Each is that file's pages only (a read-only PRIVATE child of the image, which starts every file on a page and pads it
+    /// with zeros), so a client allowed to read one file learns nothing of another. They are memfsd's (OD212: the creator pays), and cost it no
+    /// pages: a child made from a handle without WRITE is not charged its size (OD213 (9)), only its record.
+    file_vmos: Vec<(NodeId, u64)>,
     /// A walk met a symlink: (components consumed, target text) for the reply (`status::SYMLINK`).
     link_stop: Option<(usize, Vec<u8>)>,
 }
@@ -600,24 +608,56 @@ impl Server {
                 }
                 match self.fs.image_extent(node) {
                     Ok((off, len)) => {
-                        // The whole boot image, read-only; the extent says where the file is.
-                        let d = sys::handle_duplicate(
-                            self.image_vmo,
-                            Rights::READ.0
-                                | Rights::MAP.0
-                                | Rights::DUPLICATE.0
-                                | Rights::TRANSFER.0,
-                        );
+                        // The file's own VMO, read-only: the file starts at offset 0 of it.
+                        let v = match self.file_vmo(node, off, len) {
+                            Ok(v) => v,
+                            Err(st) => return self.send(key, txid, st, 0, &[], None),
+                        };
+                        let d = sys::handle_duplicate(v, FILE_VMO_RIGHTS);
                         if d.status != 0 {
                             return self.send(key, txid, d.status, 0, &[], None);
                         }
-                        self.send(key, txid, 0, off, &len.to_le_bytes(), Some(d.a1 as u64));
+                        self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(d.a1 as u64));
                     }
                     Err(_) => self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
                 }
             }
             _ => self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
         }
+    }
+
+    /// The VMO of image file `node` (its data at `off`, `len` bytes, in the image): the one made earlier, or a new read-only PRIVATE child of the
+    /// image over the file's pages (`proto::bootimg` starts every file on a page and zeros the rest of its last page), narrowed to
+    /// `FILE_VMO_RIGHTS`; an empty file's is one zero page of its own (a child cannot be empty, and the page of the image at an empty file's offset
+    /// is the next file's). The error is the status to answer.
+    fn file_vmo(&mut self, node: NodeId, off: u64, len: u64) -> Result<u64, i32> {
+        if let Some(&(_, v)) = self.file_vmos.iter().find(|(n, _)| *n == node) {
+            return Ok(v);
+        }
+        if self.file_vmos.try_reserve(1).is_err() {
+            return Err(status::QUOTA);
+        }
+        let made = if len == 0 {
+            sys::vmo_create(1)
+        } else {
+            sys::vmo_create_child(
+                self.image_vmo,
+                off,
+                len.div_ceil(4096).saturating_mul(4096),
+                0,
+                rt::abi::child_flags::PRIVATE,
+            )
+        };
+        if made.status != 0 {
+            return Err(made.status);
+        }
+        let r = sys::handle_replace(made.a1 as u64, FILE_VMO_RIGHTS);
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        let v = r.a1 as u64;
+        self.file_vmos.push((node, v));
+        Ok(v)
     }
 
     /// What `STAT` says about `id`: the kind, size, time and the advisory POSIX attributes (USER-VIEW-SPEC section 6). The
@@ -876,6 +916,7 @@ pub fn app_main() -> i32 {
         fs,
         core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
         image_vmo,
+        file_vmos: Vec::new(),
         link_stop: None,
     };
     // The service channel is the root directory connection with every right.

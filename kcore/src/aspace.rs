@@ -311,6 +311,8 @@ pub enum VmoError {
     Busy,
     /// The page is of a RESERVE VMO and has not been committed (`vmo_commit`).
     NotCommitted,
+    /// The VMO is a read-only child (made from a handle without WRITE, OD213 (9)): nothing may write or commit it, or take its pages away.
+    ReadOnly,
 }
 
 /// A chain of children is at most this deep (KERNEL-V1-SPEC 4.3).
@@ -489,6 +491,10 @@ struct Vmo {
     supplying: bool,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
     restore: Option<(u64, u64)>,
+    /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
+    /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
+    /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
+    read_only: bool,
 }
 
 impl Vmo {
@@ -1562,6 +1568,7 @@ impl Vmos {
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
@@ -1592,6 +1599,7 @@ impl Vmos {
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
@@ -2323,6 +2331,23 @@ impl Vmos {
         job: JobId,
         mode: ChildMode,
     ) -> Result<u64, VmoError> {
+        self.child_prepare_as(jobs, source, offset, pages, job, mode, true)
+    }
+
+    /// `child_prepare`, for a child that is `writable` or not (OD213 (9), T307): a child made from a handle without WRITE can never be written,
+    /// so it is charged nothing for its size and no index leaves (it holds no page of its own); a SNAPSHOT still charges the hidden node it makes
+    /// for the frames that node takes over (COW2: no VMO holds more frames than it is charged for).
+    #[allow(clippy::too_many_arguments)]
+    pub fn child_prepare_as(
+        &mut self,
+        jobs: &mut Jobs,
+        source: u64,
+        offset: u64,
+        pages: u64,
+        job: JobId,
+        mode: ChildMode,
+        writable: bool,
+    ) -> Result<u64, VmoError> {
         let reuse = self.child_check(source, offset, pages, job, mode)?;
         let stash = self.child_reserve(source, mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
@@ -2342,11 +2367,16 @@ impl Vmos {
             _ => 0,
         };
         let raise = self.raise_source_floor(source, mode);
-        let child_floor = pages.div_ceil(crate::pagemap::CHUNK);
+        // (a read-only child: no page of its own, ever; nothing for its size)
+        let (own_pages, child_floor) = if writable {
+            (pages, pages.div_ceil(crate::pagemap::CHUNK))
+        } else {
+            (0, 0)
+        };
         Self::charge_whole(
             jobs,
             job,
-            pages.saturating_add(hidden_frames),
+            own_pages.saturating_add(hidden_frames),
             child_floor
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
@@ -2357,7 +2387,15 @@ impl Vmos {
             }
         }
         jobs.retain(job);
-        Ok(self.place_child(job, pages, stash, (hidden_floor, hidden_frames)))
+        let child = self.place_child(job, pages, stash, (hidden_floor, hidden_frames));
+        if !writable {
+            if let Some(c) = Self::vmo_in(&mut self.slots, child) {
+                c.charge = 0;
+                c.leaf_floor = 0;
+                c.read_only = true;
+            }
+        }
+        Ok(child)
     }
 
     /// The leaves a SNAPSHOT of RESERVE VMO `source` must pay for to bring its index floor up to its size (0 for any other).
@@ -2482,6 +2520,7 @@ impl Vmos {
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
@@ -2546,6 +2585,11 @@ impl Vmos {
         // reference); the source and the child each hold one reference on it
         let (floor, paid) = self.take_paid(child);
         let charge = self.settle_frames_paid(jobs, source, paid);
+        // (a read-only source is charged for the frames it holds, and they move to the node, which the child paid for: its charge goes back)
+        if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.read_only) {
+            let gave = core::mem::take(&mut v.charge);
+            jobs.credit(v.job, Resource::Pages, gave);
+        }
         let hidden = self.place_hidden(source, kids, (floor, charge));
         self.hang_under(source, hidden, old_parent, src_pages);
         Some(hidden)
@@ -2714,8 +2758,9 @@ impl Vmos {
                     if moved.is_err() {
                         return false;
                     }
-                    // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds)
-                    if cvm.hidden && matches!(entry, Entry::Frame(_)) {
+                    // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds; so is a
+                    // read-only child, which paid nothing for its size, OD213 (9))
+                    if (cvm.hidden || cvm.read_only) && matches!(entry, Entry::Frame(_)) {
                         cvm.charge = cvm.charge.saturating_add(1);
                         transferred = true;
                     }
@@ -3304,6 +3349,9 @@ impl Vmos {
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
+        }
         let pages = vmo.pages;
         let end = offset.checked_add(len as u64).ok_or(VmoError::OutOfRange)?;
         if end > pages * PAGE_SIZE {
@@ -3398,6 +3446,9 @@ impl Vmos {
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
+        }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
         }
         if vmo.supplying {
             return Err(VmoError::Busy);
@@ -3619,6 +3670,9 @@ impl Vmos {
             VmoKind::Device => return Err(VmoError::Device),
             VmoKind::Dma => return Err(VmoError::Fixed),
             VmoKind::Plain => {}
+        }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
         }
         if shrink_to.is_some() {
             if !vmo.resizable {
@@ -3948,6 +4002,9 @@ impl Vmos {
         may_take: bool,
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
+        if let Some(r) = self.read_only_page(mm, id, page, write) {
+            return r;
+        }
         match self.page_found(mm, jobs, id, page, write, may_take, commit)? {
             PageFound::Done(pfn, own) => Ok((pfn, own)),
             PageFound::Make(hit, inherits) => self.page_make(mm, jobs, id, page, hit, inherits),
@@ -4010,6 +4067,34 @@ impl Vmos {
             }
         }
         Ok(PageFound::Make(hit, inherits))
+    }
+
+    /// `page_for` for a read-only child (OD213 (9)): it is never written (a write is a denied access), and a read finds the frame the family shows, asks
+    /// the pager for a page nobody has in a family that has one, and otherwise maps the shared zero frame, even after a merge made it a root, so it never
+    /// takes a frame of its own. `None`: the VMO is not read-only. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_only_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        id: u64,
+        page: u64,
+        write: bool,
+    ) -> Option<Result<(Pfn, bool), FaultError>> {
+        let v = self.vmo(id).filter(|v| v.read_only)?;
+        if page >= v.pages {
+            return Some(Err(FaultError::NoRegion));
+        }
+        if write {
+            return Some(Err(FaultError::Denied));
+        }
+        Some(match self.lookup_hit(id, page) {
+            Some(Hit::Frame(pfn, own)) => Ok((pfn, own)),
+            None if self.pager_need(id, page).is_some() => match self.post_need(id, page) {
+                Some(need) => Err(FaultError::NeedPager(need)),
+                None => self.zero_frame(mm).map(|z| (z, false)),
+            },
+            _ => self.zero_frame(mm).map(|z| (z, false)),
+        })
     }
 
     /// A page nobody has in VMO `id`'s family, which has a pager (MM9): the request is posted for the pager (`take_need`), and returned.

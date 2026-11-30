@@ -75,7 +75,7 @@ sectors, on a channel with one client) is idempotent.
 | `file::GETSIZE` | read-only | Reads the size. |
 | `file::SETSIZE` | id | Sets the size; a late repeat would cut or extend what another connection wrote since. |
 | `file::FSTAT` | read-only | Reads attributes. |
-| `file::GETVMO` | read-only | Hands out a mapping of the bytes; changes nothing (the handle travels once; a repeat makes another). |
+| `file::GETVMO` | read-only | Hands out a handle to the file's VMO (memfsd makes it on the first request for the file, T307); changes nothing else (the handle travels once; a repeat hands out another handle to the same VMO). |
 | `file::ATTR_SET` | id | Replaces an attribute; a late repeat would undo a newer value. |
 | `file::ATTR_GET` | read-only | Reads an attribute. |
 | `file::ATTR_REMOVE` | id | The second one is `NO_ATTR`, and a late repeat would remove a newer value. |
