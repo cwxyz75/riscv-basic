@@ -22,7 +22,7 @@ pub type NodeId = u32;
 /// they were created, and its bytes count against its limit and every ancestor's.
 pub type OwnerId = u32;
 
-/// The owner of the server's whole pool: its limit is `Limits::max_bytes`.
+/// The owner of the server's whole pool: its limit is unlimited until `Fs::set_held_limit`.
 pub const ROOT_OWNER: OwnerId = 0;
 
 /// The root directory.

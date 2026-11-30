@@ -194,7 +194,7 @@ pub const FILE_BYTES_WRITER: u32 = 4 * 1024 * 1024;
 ///
 /// Every program also gets an explicit file-bytes limit (OD197, the `c` of the Account request): 1 MiB by default, 2 MiB for `lua`, 4 MiB
 /// for the programs that write files (`busybox`, `ctest`, `sqlite3`). It is never none, so a program is always below its starter in
-/// the file server's pool, and the starter keeps room to write after it.
+/// the file server's pool, and the starter keeps room to write after it. (A file is charged to the account that made it, so the limit binds the files a program creates, not ones it grows that its starter made.)
 pub fn program_limits(prog: &[u8], cap: Option<svc::Limits>) -> svc::Limits {
     let mut l = svc::DEFAULT_LIMITS;
     l.file_bytes = FILE_BYTES_DEFAULT;

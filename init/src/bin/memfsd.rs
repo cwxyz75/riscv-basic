@@ -54,8 +54,8 @@ struct Conn {
     rights: u32,
     is_dir: bool,
     /// Who pays for the file bytes this connection's requests create (T294): the owner of its account, held while the connection lives. An
-    /// `Account` request makes a new one under it (three quarters of its limit), so one client cannot fill the file memory the others need
-    /// and a write past the limit is answered `QUOTA`.
+    /// `Account` request makes a new one under it (with the `c` of the request, or none of its own), so one client cannot fill the file memory the others need
+    /// and a write past the limit is answered `QUOTA`. (A file is charged to the owner that made it, so the limit binds the files an account creates.)
     owner: memfs::OwnerId,
 }
 
@@ -330,26 +330,25 @@ impl Server {
                 } else {
                     file_bytes as usize
                 };
-                let Ok(new_owner) = self.fs.owner_open(owner, cap) else {
-                    close_ep(endpoint);
-                    self.send(key, txid, status::QUOTA, 0, &[], None);
-                    return;
-                };
                 let account = match self.core.accounts().open(parent, limits) {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
-                        self.fs.owner_release(new_owner);
                         close_ep(endpoint);
                         self.send(key, txid, status::QUOTA, 0, &[], None);
                         return;
                     }
                     Err(_) => {
                         // looser than the connection's own account allows
-                        self.fs.owner_release(new_owner);
                         close_ep(endpoint);
                         self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                         return;
                     }
+                };
+                let Ok(new_owner) = self.fs.owner_open(owner, cap) else {
+                    let _ = self.core.accounts().close(account);
+                    close_ep(endpoint);
+                    self.send(key, txid, status::QUOTA, 0, &[], None);
+                    return;
                 };
                 let opened = self.open(
                     account,

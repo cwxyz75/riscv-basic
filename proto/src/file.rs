@@ -49,7 +49,7 @@ pub mod op {
     /// refuses it; OD194). The payload is empty or the eight bytes of `c`, the account's **file bytes** (little-endian, OD197; see
     /// [`super::account_file_bytes`]): the most file data the account and every account below it may hold on a server that keeps files, with
     /// 0 for no limit of its own (held only by the accounts above); more than the connection's own account's is BAD_REQUEST, and a write past
-    /// it is QUOTA. A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
+    /// it, to a file the account made, is QUOTA. A server that does not support accounts answers NOT_SUPPORTED. (Slice R, OD84, R-SPEC.md section 3.)
     pub const ACCOUNT: u16 = 8;
     /// Registry (slice SD, SD-SPEC.md): publish a service name; `payload` is the name, the endpoint is the
     /// listener channel the registry will forward connections to. Needs the `PUBLISH` right.

@@ -1420,3 +1420,13 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     );
     assert_eq!(decode_claim_arg(b""), None);
 }
+
+/// OD197: the `c` of an Account request is its payload: empty, or eight little-endian bytes; nothing else.
+#[test]
+fn account_file_bytes_payload_is_empty_or_eight_bytes() {
+    use proto::file::account_file_bytes as c;
+    assert_eq!(c(&[]), Some(0));
+    assert_eq!(c(&4096u64.to_le_bytes()), Some(4096));
+    assert_eq!(c(&[1; 7]), None);
+    assert_eq!(c(&[1; 9]), None);
+}
