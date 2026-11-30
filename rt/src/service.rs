@@ -15,7 +15,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use svc::{AccountId, Accounts, ConnTable, Limits};
+use svc::{AccountId, Accounts, Begin, ConnTable, Limits};
 
 /// How often (ticks) held replies are retried.
 pub const HOLD_POLL_TICKS: u64 = 10;
@@ -34,6 +34,15 @@ pub trait Service {
     /// An event on something that is not a connection (a key the server bound itself on the port, for example
     /// a listener it watches). Keys the runtime hands out count up from 1; use keys with the top bit set.
     fn other_event(&mut self, _key: u64, _observed: u32) {}
+
+    /// The request key of `msg`, a request that arrived on connection `key`: the id the server remembers its outcome by (the
+    /// transaction id) and whether it is a retry (OD189, `proto::retry`). A server returns `proto::<protocol>::request_key(msg)`
+    /// for the requests of a protocol with replies (and `None` for a message that is not one: a datagram on an endpoint channel,
+    /// say). The loop then keeps the outcome of every request whose key says `track`, answers a retry from it without calling
+    /// [`Service::request`] again, and clears the retry mark before `request` sees a message.
+    fn request_key(&mut self, _key: u64, _msg: &[u8]) -> Option<proto::retry::Key> {
+        None
+    }
 
     /// The latest time (`sys::clock_get` ticks) the loop may sleep to even if nothing arrives (a server with timers, like
     /// the network stack's ARP retries and its safety poll). `None`: sleep until an event.
@@ -111,6 +120,40 @@ impl<C> Core<C> {
             closed: Vec::new(),
             exit: None,
         }
+    }
+
+    /// A request that needs an id has arrived on connection `key` (OD189): what to do with it (see `svc::IdTable`). The caller
+    /// is [`dispatch`], or a server outside the loop that keeps its own `Core`.
+    pub fn begin_request(&mut self, key: u64, k: &proto::retry::Key) -> Begin {
+        self.conns
+            .begin_request(&mut self.accounts, key, k.id, k.fp, k.retry)
+            .unwrap_or(Begin::InFlight)
+    }
+
+    /// The outcomes the connection remembers and what they cost its account.
+    pub fn ids_held(&self, key: u64) -> Option<(usize, u32)> {
+        self.conns.ids_held(key)
+    }
+
+    /// Remember the reply about to be sent on `key` if its transaction id names a request being served that needs an id. `false`:
+    /// the account cannot hold the outcome (not even after forgetting the connection's older ones), so the connection has been
+    /// ended, as for a reply it cannot hold.
+    fn note_reply(&mut self, key: u64, bytes: &[u8]) -> bool {
+        let Some(id) = bytes
+            .get(..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        else {
+            return true;
+        };
+        if self
+            .conns
+            .record_outcome(&mut self.accounts, key, id, bytes)
+            .is_err()
+        {
+            self.close_conn(key);
+            return false;
+        }
+        true
     }
 
     /// End the service after the current request (a server whose device stopped answering, say): `run`
@@ -264,6 +307,10 @@ impl<C> Core<C> {
                 sys::handle_close(h);
             }
         };
+        if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
+            close_handle(handle);
+            return Sent::Closed;
+        }
         let Some(slot) = self.conns.get(key) else {
             close_handle(handle);
             return Sent::Closed;
@@ -321,10 +368,13 @@ impl<C> Core<C> {
     /// Send one reply that carries several handles (a device claim). No hold: if the client has no room or is gone, the
     /// handles are closed and the connection ends (a claim reply is only ever the answer to a request just read).
     pub fn send_handles(&mut self, key: u64, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
-        let Some(slot) = self.conns.get(key) else {
+        if self.conns.get(key).is_none() || !self.note_reply(key, &bytes) {
             for h in handles {
                 sys::handle_close(h);
             }
+            return Sent::Closed;
+        }
+        let Some(slot) = self.conns.get(key) else {
             return Sent::Closed;
         };
         let r = sys::channel_write(
@@ -447,6 +497,44 @@ pub fn try_copy(src: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
+/// Hand one request to the server, through the table of request ids (OD189): a request that needs an id is remembered (its reply is
+/// recorded when it is sent); a retry of one the table holds is answered from it and the server never sees it; a retry mark is
+/// cleared before the server looks at the message.
+pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles: &[u64]) {
+    let Some(k) = service.request_key(key, &msg) else {
+        return service.request(key, &msg, handles);
+    };
+    if k.retry {
+        proto::retry::clear(&mut msg);
+    }
+    if !k.track {
+        return service.request(key, &msg, handles);
+    }
+    match service.core().begin_request(key, &k) {
+        Begin::New => service.request(key, &msg, handles),
+        Begin::Replay(bytes) => {
+            // the first reply's handles went with it: a retry gets the outcome and no handles, and what this one came with is closed
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            let _ = service.core().send(key, bytes, None);
+        }
+        Begin::InFlight => {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+        }
+        // the account has no room for the entry, or the first outcome could not be kept: nothing was done for this request, so the
+        // connection ends (the client sees it end and knows) rather than answer wrongly or act twice
+        Begin::Quota | Begin::Lost => {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            service.core().close_conn(key);
+        }
+    }
+}
+
 /// Requests handled per wake-up of one connection (the port rotates, so none starves).
 pub const BATCH: usize = 4;
 
@@ -470,7 +558,7 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
                 } else if observed & signals::READABLE != 0 {
                     for _ in 0..BATCH {
                         match service.core().read(key) {
-                            Read::Msg(msg, handles) => service.request(key, &msg, &handles),
+                            Read::Msg(msg, handles) => dispatch(service, key, msg, &handles),
                             Read::Nothing | Read::Ended => break,
                         }
                         if service.core().exit.is_some() {

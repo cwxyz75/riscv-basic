@@ -326,6 +326,17 @@ def main():
     m = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("probe accounts once"))
     if not m or not 5 <= int(m.group(1)) <= 15 or int(m.group(2)) != 0:
         fail(s, f"one account for a program's connections to a server: got {m and m.group(0)!r}, want clones 5..15 tmp 0")
+    # a spawn request whose reply was lost is sent again with the same id (T296, OD189): the shell answers with the first reply and
+    # starts nothing, so the child's line is printed once and the retry draws the same reply and no other
+    line_with(b"probe retry\n", b"$ probe retry", "probe retry")
+    if not re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child ran once")):
+        fail(s, "probe retry: the child's line")
+    got = s.next_line("the retry's line")
+    if got != b"retry: status 0 same reply yes extra reply no":
+        fail(s, f"probe retry: the retry must get the first reply and start nothing: {got!r}")
+    got = s.next_line("the signal's line")
+    if got != b"signal: status 0 same reply yes delivered 1":
+        fail(s, f"probe retry: a signal sent twice with one id is delivered once: {got!r}")
     line_with(b"probe accounts child\n", b"$ probe accounts child", "probe accounts child")
     child = re.fullmatch(rb"clones (\d+) tmp (\d+)", s.next_line("the child's line"))
     parent = re.fullmatch(rb"parent clones (\d+) tmp (\d+) child status 0", s.next_line("the parent's line"))

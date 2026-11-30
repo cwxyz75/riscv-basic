@@ -7,6 +7,7 @@
 //! (flags bit 0: read only). `Read`'s reply body is `count * 512` bytes. `Write` carries
 //! `count * 512` bytes of data. `Flush` has neither.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
@@ -21,6 +22,15 @@ pub const OP_INFO: u16 = 1;
 pub const OP_READ: u16 = 2;
 pub const OP_WRITE: u16 = 3;
 pub const OP_FLUSH: u16 = 4;
+
+/// Every request of the block protocol and how it is made safe to repeat after a timeout (OD189, OD193). A write names its sectors
+/// and the block channel has one client, so it is idempotent.
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("blk::OP_INFO", OP_INFO, Retry::ReadOnly),
+    ("blk::OP_READ", OP_READ, Retry::ReadOnly),
+    ("blk::OP_WRITE", OP_WRITE, Retry::Idempotent),
+    ("blk::OP_FLUSH", OP_FLUSH, Retry::Idempotent),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]

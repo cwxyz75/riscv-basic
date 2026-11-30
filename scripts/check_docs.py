@@ -691,6 +691,14 @@ def check_syscall_tests():
     return [l for l in buf.getvalue().splitlines() if l.strip()]
 
 
+def check_request_ids():
+    """T296 (OD189, OD193): every request of every protocol of `proto` is in docs/reference/REQUEST-IDS.md with how it is made safe to repeat
+    after a timeout, and the document says what the protocol modules' `REQUESTS` tables say."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import request_ids
+    return request_ids.problems()
+
+
 def md_files(paths):
     for p in paths:
         full = os.path.join(ROOT, p)
@@ -803,7 +811,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_request_ids() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:

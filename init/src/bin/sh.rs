@@ -175,6 +175,8 @@ fn drop_stdio(stdio: Stdio) {
 /// How deep programs may start programs (below the shell's own), and how many a started program may have alive at once.
 const SPAWN_DEPTH: u8 = 4;
 const SPAWN_LIVE: usize = 32;
+/// What the outcomes of one program's recent spawn and signal requests may hold in all (`svc::ids`: sixteen small replies).
+const BROKER_IDS_BYTES: u32 = 2048;
 
 /// A refusal that says the server has no room for the account (or no memory, or did not answer), which ends the start: the
 /// program is not given connections outside its account (the launcher does the same).
@@ -278,6 +280,9 @@ struct Broker {
     tmp: Option<Vec<u8>>,
     /// The program has said it handles SIGINT (a handler or ignoring it): Ctrl-C is passed on to it as a signal.
     handles_int: bool,
+    /// The outcomes of the program's recent spawn and signal requests (OD189, `docs/reference/REQUEST-IDS.md`): a retry of one
+    /// whose reply the program did not get is answered from here and acts nothing twice.
+    ids: svc::Standalone,
 }
 
 impl Broker {
@@ -682,7 +687,12 @@ impl Os {
             close_all(handles);
             return false;
         }
-        let deadline = sys::clock_get() + 2000;
+        // Unanswered at the half of the time, the request is sent again once, with the same id, the retry mark and no handles (they
+        // went with the first): the console server answers a request it already did with the first outcome (OD189).
+        let start = sys::clock_get();
+        let deadline = start + 2000;
+        let mut wait_until = start + 1000;
+        let mut retried = false;
         loop {
             let mut rb = [0u8; 16];
             let r = sys::channel_read(
@@ -712,9 +722,24 @@ impl Os {
             if r.status() != Some(Status::ShouldWait) {
                 return false;
             }
-            let w = sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline);
+            let w = sys::object_wait(
+                self.ctl,
+                signals::READABLE | signals::PEER_CLOSED,
+                wait_until,
+            );
             if w.status != 0 {
-                return false;
+                if retried {
+                    return false;
+                }
+                retried = true;
+                wait_until = deadline;
+                let again = proto::retry::marked(&msg);
+                if sys::channel_write(self.ctl, again.as_ptr(), again.len(), core::ptr::null(), 0)
+                    .status
+                    != 0
+                {
+                    return false;
+                }
             }
         }
     }
@@ -972,11 +997,56 @@ impl Os {
         self.serve();
     }
 
+    /// One request of a program: through the table of request ids first (a retry of a request already answered gets the first
+    /// outcome and nothing is done twice; its handles, which travel once, went with the first reply), then served.
     fn answer_spawn(&mut self, i: usize, msg: &[u8], hs: &[u64]) -> bool {
+        let mut owned;
+        let mut msg = msg;
+        let mut id = None;
+        if let Some(k) = proto::spawn::request_key(msg) {
+            if k.retry {
+                owned = msg.to_vec();
+                proto::retry::clear(&mut owned);
+                msg = &owned;
+            }
+            if k.track {
+                match self.brokers[i].ids.begin(k.id, k.fp, k.retry) {
+                    svc::Begin::New => id = Some(k.id),
+                    svc::Begin::Replay(again) => {
+                        close_all(hs);
+                        let ch = self.brokers[i].ch;
+                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                        return true;
+                    }
+                    svc::Begin::InFlight | svc::Begin::Quota | svc::Begin::Lost => {
+                        close_all(hs);
+                        return true;
+                    }
+                }
+            }
+        }
+        let sent = core::cell::RefCell::new(None);
+        let keep = self.serve_spawn(i, msg, hs, &sent);
+        if let (Some(id), Some(bytes)) = (id, sent.into_inner()) {
+            if let Some(b) = self.brokers.get_mut(i) {
+                let _ = b.ids.record(id, &bytes);
+            }
+        }
+        keep
+    }
+
+    fn serve_spawn(
+        &mut self,
+        i: usize,
+        msg: &[u8],
+        hs: &[u64],
+        sent: &core::cell::RefCell<Option<Vec<u8>>>,
+    ) -> bool {
         let ch = self.brokers[i].ch;
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
             let m = proto::spawn::encode_reply(txid, status, pid);
+            *sent.borrow_mut() = Some(m.clone());
             let hv: &[u64] = match &h {
                 Some(x) => core::slice::from_ref(x),
                 None => &[],
@@ -1868,6 +1938,7 @@ impl Os {
                             confined: confined.clone(),
                             tmp: chain_tmp.clone(),
                             handles_int: false,
+                            ids: svc::Standalone::new(BROKER_IDS_BYTES),
                         });
                     }
                     _ => close_all(&[mine, theirs]),

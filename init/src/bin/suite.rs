@@ -24501,6 +24501,8 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
 
 #[path = "../net_tests.rs"]
 mod net_tests;
+#[path = "../request_ids_tests.rs"]
+mod request_ids_tests;
 #[path = "../stream_proto.rs"]
 mod stream_proto;
 
@@ -26599,6 +26601,13 @@ pub fn app_main() -> i32 {
         ),
         ("memfsd_rights_only_shrink", memfsd_rights_only_shrink),
         ("memfsd_protocol_violations", memfsd_protocol_violations),
+        ("request_ids_memfsd", request_ids_tests::request_ids_memfsd),
+        ("request_ids_registry", request_ids_tests::request_ids_registry),
+        ("request_ids_launcher", request_ids_tests::request_ids_launcher),
+        ("request_ids_devmgr", request_ids_tests::request_ids_devmgr),
+        ("request_ids_fsd", request_ids_tests::request_ids_fsd),
+        ("request_ids_consoled", request_ids_tests::request_ids_consoled),
+        ("request_ids_are_charged_to_the_account", request_ids_tests::request_ids_are_charged_to_the_account),
         (
             "registry_publish_open_unavailable_and_views",
             registry_publish_open_unavailable_and_views,
@@ -27038,6 +27047,7 @@ pub fn app_main() -> i32 {
             "net_udp_echo_through_hostfwd",
             net_tests::net_udp_echo_through_hostfwd,
         ),
+        ("net_request_ids", net_tests::net_request_ids),
         (
             "net_static_config_and_ping_the_gateway",
             net_tests::net_static_config_and_ping_the_gateway,

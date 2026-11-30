@@ -1,11 +1,14 @@
 //! The random service (`/svc/random`, S9 step 5): ask for bytes, get bytes from a generator seeded by the entropy device.
 //! Request: `txid u32 | op u16 | n u16`. Reply: `txid u32 | status i32 | bytes`.
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
 pub const OP_READ: u16 = 1;
 /// The most one request may ask for.
 pub const MAX_READ: usize = 4096;
+/// Every request of the random protocol (OD189, OD193): a read; a retry gets other bytes, as a second read would.
+pub const REQUESTS: &[(&str, u16, Retry)] = &[("random::OP_READ", OP_READ, Retry::ReadOnly)];
 pub const REQUEST_LEN: usize = 8;
 
 pub mod status {

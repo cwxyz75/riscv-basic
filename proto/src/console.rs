@@ -1,6 +1,7 @@
 //! The console control protocol (S4-SPEC section 8): the shell registers the foreground job
 //! (`KILL|WAIT|TRANSFER` process handles) so Ctrl-C can end it.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
@@ -15,6 +16,36 @@ pub const OP_QUERY_SIZE: u16 = 7;
 /// A foreground job runs and none of its programs is on the kill list (they handle Ctrl-C themselves): the server reports the
 /// Ctrl-C as `Event::JobInterrupt`, which it does only while a foreground job is declared (S11).
 pub const OP_HOLD_FOREGROUND: u16 = 8;
+/// Every request of the console control protocol and how it is made safe to repeat after a timeout (OD189, OD193).
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("console::OP_SET_FOREGROUND", OP_SET_FOREGROUND, Retry::Id),
+    (
+        "console::OP_CLEAR_FOREGROUND",
+        OP_CLEAR_FOREGROUND,
+        Retry::Idempotent,
+    ),
+    ("console::OP_SET_MODE", OP_SET_MODE, Retry::Idempotent),
+    ("console::OP_GET_MODE", OP_GET_MODE, Retry::ReadOnly),
+    ("console::OP_SET_SIZE", OP_SET_SIZE, Retry::Id),
+    ("console::OP_GET_SIZE", OP_GET_SIZE, Retry::ReadOnly),
+    ("console::OP_QUERY_SIZE", OP_QUERY_SIZE, Retry::Idempotent),
+    (
+        "console::OP_HOLD_FOREGROUND",
+        OP_HOLD_FOREGROUND,
+        Retry::Idempotent,
+    ),
+];
+
+/// How `op` is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
+}
+
 /// At most this many job handles in one `SetForeground`.
 pub const MAX_JOBS: usize = 16;
 
@@ -440,6 +471,7 @@ mod tests {
 /// test harness) attaches a new byte socket, lets go of the current one, or reports that its user hung up. A backend that
 /// merely closes its socket is a **detach**; only `HANGUP` ends the session.
 pub mod term {
+    use crate::retry::Retry;
     use alloc::vec::Vec;
 
     /// Attach the socket in the message's handle as the terminal's backend (the previous one, if any, is closed). The new
@@ -449,6 +481,24 @@ pub mod term {
     pub const OP_DETACH: u16 = 2;
     /// The user hung up: the owner gets a `Hangup` event, the foreground job is killed and the terminal ends.
     pub const OP_HANGUP: u16 = 3;
+
+    /// Every request of the provider channel and how it is made safe to repeat after a timeout (OD189, OD193). An attach carries
+    /// the new socket, which travels once, so it needs an id; letting go and hanging up leave the same state done twice.
+    pub const REQUESTS: &[(&str, u16, Retry)] = &[
+        ("console::term::OP_ATTACH", OP_ATTACH, Retry::Id),
+        ("console::term::OP_DETACH", OP_DETACH, Retry::Idempotent),
+        ("console::term::OP_HANGUP", OP_HANGUP, Retry::Idempotent),
+    ];
+
+    /// How `op` is made safe to repeat (`None`: not an operation).
+    pub fn retry_class(op: u16) -> Option<Retry> {
+        crate::retry::class_in(REQUESTS, op)
+    }
+
+    /// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+    pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+        crate::retry::key_for(msg, retry_class)
+    }
 
     pub fn encode(txid: u32, op: u16) -> Vec<u8> {
         let mut v = Vec::with_capacity(8);

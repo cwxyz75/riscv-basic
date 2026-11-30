@@ -96,6 +96,11 @@ impl Service for Launcher {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::launch::request_key(msg)
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         self.spawn_for(key, msg, hs);
     }

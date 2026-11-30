@@ -816,6 +816,11 @@ impl Service for DevMgr {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::devmgr::request_key(msg)
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
         let txid_of = |m: &[u8]| {
             m.get(..4)

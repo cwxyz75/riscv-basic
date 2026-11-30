@@ -1,9 +1,12 @@
 //! The wall-clock service (`/svc/clock`, FS-SPEC section 7): ask for the time, get UTC nanoseconds since the epoch and how far
 //! to trust them. Request: `txid u32 | op u16 | 0 u16`. Reply: `txid u32 | status i32 | nanoseconds u64 | quality u8 | 0 u8 x 7`.
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
 pub const OP_NOW: u16 = 1;
+/// Every request of the clock protocol (OD189, OD193): it only reads.
+pub const REQUESTS: &[(&str, u16, Retry)] = &[("clock::OP_NOW", OP_NOW, Retry::ReadOnly)];
 pub const REQUEST_LEN: usize = 8;
 pub const REPLY_LEN: usize = 24;
 

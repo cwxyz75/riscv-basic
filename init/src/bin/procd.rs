@@ -350,6 +350,11 @@ impl Service for Procd {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
+    }
+
     fn other_event(&mut self, key: u64, observed: u32) {
         if key == CTL_KEY && observed & signals::READABLE != 0 {
             self.control();
