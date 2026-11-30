@@ -138,10 +138,10 @@ pub const REQUESTS: &[(&str, u16, Retry)] = &[
 pub const EP_REQUESTS: &[(&str, u8, Retry)] = &[
     ("net::ep::SEND_UDP", ep::SEND_UDP, Retry::NoReply),
     ("net::ep::SEND_ECHO", ep::SEND_ECHO, Retry::NoReply),
-    ("net::ep::CONNECT", ep::CONNECT, Retry::NoReply),
+    ("net::ep::CONNECT", ep::CONNECT, Retry::Id),
     ("net::ep::ABORT", ep::ABORT, Retry::NoReply),
     ("net::ep::SET_OPTION", ep::SET_OPTION, Retry::NoReply),
-    ("net::ep::ACCEPT", ep::ACCEPT, Retry::NoReply),
+    ("net::ep::ACCEPT", ep::ACCEPT, Retry::Id),
 ];
 
 /// How `op` of a service connection is made safe to repeat (`None`: not an operation).

@@ -1,0 +1,197 @@
+//! The cookie table of a stream endpoint channel (OD207): a repeated `Connect` or `Accept` cookie is acted on once, the first notice
+//! is sent again, the handles of a repeat are closed, and the table's bound and charge are the request-id table's.
+//!
+//! The toy stack below is what netd does: ask the table first, act only on `New`, and record the notice it sends. `connections` is
+//! the effect (one per acted-on request); `closed_handles` counts the handles of requests that were not acted on.
+
+use svc::cookies::MAX_ANSWERED;
+use svc::ids::{ENTRY_BYTES, RESERVE};
+use svc::{Accounts, ConnTable, CookieBegin, Limits, ROOT};
+
+const POOL: Limits = Limits {
+    conns: 64,
+    held_bytes: 64 * 1024,
+    inflight: 64,
+    stream_bytes: 0,
+    file_bytes: u32::MAX,
+};
+
+struct Stack {
+    accounts: Accounts,
+    conns: ConnTable<()>,
+    connections: u32,
+    closed_handles: u32,
+    /// Notices sent to the client, in order.
+    sent: Vec<Vec<u8>>,
+    /// Mutation switch: a stack that ignores the cookie.
+    ignore_cookies: bool,
+}
+
+impl Stack {
+    fn new(pool: Limits) -> Stack {
+        Stack {
+            accounts: Accounts::new(pool),
+            conns: ConnTable::new(),
+            connections: 0,
+            closed_handles: 0,
+            sent: Vec::new(),
+            ignore_cookies: false,
+        }
+    }
+
+    fn open(&mut self) -> u64 {
+        self.conns.insert(&mut self.accounts, ROOT, ()).unwrap()
+    }
+
+    /// A request carrying `handles` handles arrives. Returns what was decided.
+    fn request(&mut self, key: u64, cookie: u32, handles: u32) -> CookieBegin {
+        let begin = if self.ignore_cookies {
+            CookieBegin::New
+        } else {
+            self.conns
+                .begin_cookie(&mut self.accounts, key, cookie)
+                .unwrap()
+        };
+        match &begin {
+            CookieBegin::New => self.connections += 1,
+            CookieBegin::Replay(bytes) => {
+                self.closed_handles += handles;
+                self.sent.push(bytes.clone());
+            }
+            CookieBegin::InFlight | CookieBegin::Quota => self.closed_handles += handles,
+        }
+        begin
+    }
+
+    /// The stack sends the notice that answers `cookie`.
+    fn answer(&mut self, key: u64, cookie: u32, notice: &[u8]) {
+        if !self.ignore_cookies {
+            self.conns
+                .record_cookie(&mut self.accounts, key, cookie, notice);
+        }
+        self.sent.push(notice.to_vec());
+    }
+
+    fn held(&self) -> u32 {
+        self.accounts.usage(ROOT).unwrap().1
+    }
+}
+
+#[test]
+fn a_repeated_accept_cookie_is_one_accept_and_one_accepted() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    assert_eq!(s.request(k, 7, 2), CookieBegin::New);
+    // the repeat arrives while the first is still posted: its handles are closed and nothing is acted on
+    assert_eq!(s.request(k, 7, 2), CookieBegin::InFlight);
+    assert_eq!((s.connections, s.closed_handles), (1, 2));
+    // the one notice answers both
+    s.answer(k, 7, b"accepted-7");
+    assert_eq!(s.sent, vec![b"accepted-7".to_vec()]);
+}
+
+#[test]
+fn a_repeat_after_the_answer_gets_the_same_notice_again() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    assert_eq!(s.request(k, 7, 2), CookieBegin::New);
+    s.answer(k, 7, b"accepted-7");
+    assert_eq!(
+        s.request(k, 7, 2),
+        CookieBegin::Replay(b"accepted-7".to_vec())
+    );
+    assert_eq!(s.connections, 1, "one connection");
+    assert_eq!(s.closed_handles, 2, "the repeat's handles are closed");
+    assert_eq!(s.sent, vec![b"accepted-7".to_vec(), b"accepted-7".to_vec()]);
+    // a fresh cookie is a second accept
+    assert_eq!(s.request(k, 8, 2), CookieBegin::New);
+    assert_eq!(s.connections, 2);
+}
+
+#[test]
+fn a_repeated_connect_cookie_makes_one_connection_and_a_failure_replays_too() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    assert_eq!(s.request(k, 1, 1), CookieBegin::New);
+    s.answer(k, 1, b"connected-1");
+    assert_eq!(
+        s.request(k, 1, 1),
+        CookieBegin::Replay(b"connected-1".to_vec())
+    );
+    assert_eq!(s.connections, 1);
+    assert_eq!(s.closed_handles, 1);
+    // a different channel has its own cookies
+    let k2 = s.open();
+    assert_eq!(s.request(k2, 1, 1), CookieBegin::New);
+    s.answer(k2, 1, b"failed-1");
+    assert_eq!(
+        s.request(k2, 1, 1),
+        CookieBegin::Replay(b"failed-1".to_vec())
+    );
+}
+
+#[test]
+fn the_table_keeps_the_last_sixteen_answered_and_every_pending_one() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    // one pending cookie, then more answered ones than the bound
+    assert_eq!(s.request(k, 1000, 0), CookieBegin::New);
+    for c in 0..(MAX_ANSWERED as u32 + 4) {
+        assert_eq!(s.request(k, c, 0), CookieBegin::New);
+        s.answer(k, c, &c.to_le_bytes());
+    }
+    let (n, bytes) = s.conns.cookies_held(k).unwrap();
+    assert_eq!(n, MAX_ANSWERED + 1, "sixteen answered and the pending one");
+    assert_eq!(bytes, (n as u32) * (ENTRY_BYTES + RESERVE));
+    // the newest answered one is still replayed; the pending one is still known
+    let last = MAX_ANSWERED as u32 + 3;
+    assert_eq!(
+        s.request(k, last, 0),
+        CookieBegin::Replay(last.to_le_bytes().to_vec())
+    );
+    assert_eq!(s.request(k, 1000, 0), CookieBegin::InFlight);
+    // the oldest answered ones are forgotten (a repeat of them is acted on as new)
+    assert_eq!(s.request(k, 0, 0), CookieBegin::New);
+}
+
+#[test]
+fn the_charge_is_the_connections_and_goes_when_the_channel_does() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    let before = s.held();
+    for c in 1..=3u32 {
+        assert_eq!(s.request(k, c, 0), CookieBegin::New);
+        s.answer(k, c, b"n");
+    }
+    assert_eq!(s.held() - before, 3 * (ENTRY_BYTES + RESERVE));
+    // a forgotten (cancelled) pending accept gives its entry back
+    assert_eq!(s.request(k, 9, 0), CookieBegin::New);
+    s.conns.forget_cookie(&mut s.accounts, k, 9);
+    assert_eq!(s.held() - before, 3 * (ENTRY_BYTES + RESERVE));
+    assert_eq!(
+        s.request(k, 9, 0),
+        CookieBegin::New,
+        "a forgotten cookie is new"
+    );
+    s.conns.remove(&mut s.accounts, k);
+    assert_eq!(s.held(), 0, "nothing stays charged when the channel ends");
+}
+
+#[test]
+fn an_account_without_room_refuses_and_forgets_answered_ones_first() {
+    let room = 2 * (ENTRY_BYTES + RESERVE);
+    let mut s = Stack::new(Limits {
+        held_bytes: room,
+        ..POOL
+    });
+    let k = s.open();
+    assert_eq!(s.request(k, 1, 0), CookieBegin::New);
+    assert_eq!(s.request(k, 2, 0), CookieBegin::New);
+    // both pending, no room, nothing answered to forget: refused without acting
+    assert_eq!(s.request(k, 3, 0), CookieBegin::Quota);
+    assert_eq!(s.connections, 2);
+    // once one is answered, a new cookie takes its place
+    s.answer(k, 1, b"a");
+    assert_eq!(s.request(k, 3, 0), CookieBegin::New);
+    assert_eq!(s.conns.cookies_held(k).unwrap().0, 2);
+}

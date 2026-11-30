@@ -3341,3 +3341,163 @@ pub fn net_request_ids() -> Outcome {
     f.close();
     r
 }
+
+/// One `Accept` of cookie `cookie` posted by hand on a listener's channel: a fresh channel and socket pair whose far ends travel with
+/// the request. Returns the ends the client keeps.
+fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
+    let (cmine, ctheirs) = channel()?;
+    let pair = ok(sys::socket_create(), "socket_create")?;
+    let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
+    raw_request(
+        lch,
+        &proto::net::encode_accept(cookie, 0, 0),
+        &[ctheirs, stheirs],
+    )?;
+    Ok((cmine, smine))
+}
+
+/// OD207 (T300): `Connect` and `Accept` are idempotent by their cookie. A client posts an accept, then posts again with the same
+/// cookie (as one that lost the notice would): the stack posts one accept, a peer's connection makes one `Accepted`, the handles of
+/// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
+/// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
+pub fn net_stream_cookies() -> Outcome {
+    use super::request_ids_tests::message as raw_message;
+    // (the stack also says `AcceptStarved` on a listener whose peer found no accept: it is not what these checks are about)
+    let starved = |m: &[u8]| {
+        matches!(
+            pn::decode_ep_event(m),
+            Some(EpEvent::Notice {
+                code: pn::notice::ACCEPT_STARVED,
+                ..
+            })
+        )
+    };
+    let message = |ch: u64| -> Result<Vec<u8>, Detail> {
+        loop {
+            let m = raw_message(ch)?;
+            if !starved(&m) {
+                return Ok(m);
+            }
+        }
+    };
+    let quiet = |ch: u64| -> Outcome {
+        loop {
+            let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 30);
+            if w.status != 0 {
+                return Ok(());
+            }
+            ensure!(
+                starved(&raw_message(ch)?),
+                "no second notice for one request"
+            );
+        }
+    };
+    use proto::net::{self as pn, EpEvent};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        // a listener with no accepts posted by the library: this test posts them by hand
+        let l = net
+            .listen_stream(8100, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let lch = l.channel();
+        let (c1, s1) = post_accept_by_hand(lch, 41)?;
+        // the repeat, while the first is still posted: its handles are closed, nothing is posted
+        let (c2, s2) = post_accept_by_hand(lch, 41)?;
+        for h in [c2, s2] {
+            ensure_eq!(
+                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
+                0,
+                "the handles of a repeated accept are closed by the stack"
+            );
+        }
+        // one connection from a peer takes the one accept
+        let mut a = net
+            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        a.finish_connect(t(5000)).map_err(|_| msg_at(line!()))?;
+        let first = message(lch)?;
+        match pn::decode_ep_event(&first) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 41,
+                ..
+            }) => {}
+            _ => return Err(detail("the first notice is Accepted for cookie 41")),
+        }
+        quiet(lch)?;
+        // a second peer finds no accept: the repeat did not post a second one
+        let mut b = net
+            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure!(
+            b.finish_connect(t(2500)).is_err(),
+            "the repeated cookie posted no second accept"
+        );
+        drop(b);
+        quiet(lch)?;
+        // a repeat after the answer gets the same Accepted again, and its handles are closed
+        let (c3, s3) = post_accept_by_hand(lch, 41)?;
+        ensure_eq!(
+            message(lch)?,
+            first,
+            "the repeat after the answer: the same Accepted"
+        );
+        for h in [c3, s3] {
+            ensure_eq!(
+                sys::object_wait(h, sig::PEER_CLOSED, t(3000)).status,
+                0,
+                "the handles of the repeat after the answer are closed"
+            );
+        }
+        quiet(lch)?;
+        // control: a fresh cookie is a second accept, and its connection is Accepted once, for that cookie
+        let (c4, s4) = post_accept_by_hand(lch, 42)?;
+        let mut d = net
+            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        d.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
+        match pn::decode_ep_event(&message(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 42,
+                ..
+            }) => {}
+            _ => return Err(detail("control: a fresh cookie is a second accept")),
+        }
+        // Connect: a repeated cookie on an established stream gets the same Connected, not AlreadyConnected. (The first Connected was
+        // read by `finish_connect`; the library fixes the cookie at 1.)
+        let sock = ok(sys::socket_create(), "socket_create")?;
+        let (smine, stheirs) = (sock.a1 as u64, sock.a2 as u64);
+        let stream_ch = a.channel();
+        let msg = pn::encode_connect(1, [10, 0, 2, 15], 8100, 0, 0);
+        raw_request(stream_ch, &msg, &[stheirs])?;
+        match pn::decode_ep_event(&message(stream_ch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::CONNECTED,
+                cookie: 1,
+                ..
+            }) => {}
+            _ => return Err(detail("a repeated Connect cookie: Connected again")),
+        }
+        ensure_eq!(
+            sys::object_wait(smine, sig::PEER_CLOSED, t(3000)).status,
+            0,
+            "the socket of the repeated Connect is closed by the stack"
+        );
+        quiet(stream_ch)?;
+        for h in [c1, s1, c4, s4, smine] {
+            sys::handle_close(h);
+        }
+        drop(l);
+        Ok(())
+    })();
+    f.close();
+    r
+}

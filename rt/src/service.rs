@@ -15,7 +15,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use svc::{AccountId, Accounts, Begin, ConnTable, Limits};
+use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits};
 
 /// How often (ticks) held replies are retried.
 pub const HOLD_POLL_TICKS: u64 = 10;
@@ -128,6 +128,30 @@ impl<C> Core<C> {
         self.conns
             .begin_request(&mut self.accounts, key, k.id, k.fp, k.retry)
             .unwrap_or(Begin::InFlight)
+    }
+
+    /// A `Connect` or `Accept` with `cookie` has arrived on connection `key` (OD207; see `svc::CookieTable`).
+    pub fn begin_cookie(&mut self, key: u64, cookie: u32) -> CookieBegin {
+        self.conns
+            .begin_cookie(&mut self.accounts, key, cookie)
+            .unwrap_or(CookieBegin::InFlight)
+    }
+
+    /// Remember the notice that answers `cookie` on `key`, and send it there.
+    pub fn send_cookie_notice(&mut self, key: u64, cookie: u32, notice: Vec<u8>) -> Sent {
+        self.conns
+            .record_cookie(&mut self.accounts, key, cookie, &notice);
+        self.send(key, notice, None)
+    }
+
+    /// Forget `cookie` of `key` (a request that ended without a notice).
+    pub fn forget_cookie(&mut self, key: u64, cookie: u32) {
+        self.conns.forget_cookie(&mut self.accounts, key, cookie);
+    }
+
+    /// The cookies the connection remembers and what they cost its account.
+    pub fn cookies_held(&self, key: u64) -> Option<(usize, u32)> {
+        self.conns.cookies_held(key)
     }
 
     /// The outcomes the connection remembers and what they cost its account.

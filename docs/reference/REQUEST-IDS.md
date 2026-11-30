@@ -101,15 +101,22 @@ them.
 | `net::GET_STATS` | read-only | Reads the counters. |
 | `net::ep::SEND_UDP` | no reply | A datagram: nothing waits for it and it has no answer to time out; a datagram may be lost or repeated by any network, and its sender's cookie names it in a `SEND_FAILED` notice. |
 | `net::ep::SEND_ECHO` | no reply | The same, an echo request. |
-| `net::ep::CONNECT` | no reply | The answer is a `CONNECTED` or `CONNECT_FAILED` notice carrying the sender's cookie; a second `CONNECT` on the endpoint is refused by the stack (`ALREADY_CONNECTED`), so it cannot act twice. |
+| `net::ep::CONNECT` | id | Has no reply, but the client waits for its notice (`CONNECTED` or `CONNECT_FAILED`). **The cookie is the id** (OD207): the stack remembers the cookies of a channel's recent `Connect` and `Accept` requests (the last 16 answered, and every pending one); a request with a remembered cookie is not acted on, its handle is closed, and the first notice is sent again (or, if it is still to come, answers both). Without it a repeat on an established stream would be `ALREADY_CONNECTED` and one on a fresh stream a second connection. |
 | `net::ep::ABORT` | no reply | Ends the stream; done twice it is the same. |
 | `net::ep::SET_OPTION` | no reply | Sets an option to a value; done twice it is the same. |
-| `net::ep::ACCEPT` | no reply | Posts an accept, named by the sender's cookie; its `ACCEPTED` notice carries the cookie. |
+| `net::ep::ACCEPT` | id | The same, on a listener's channel: a repeated cookie posts no second accept, its two handles are closed, and the `ACCEPTED` notice of the first is sent again. A posted accept the client cancels (closes its channel) is forgotten, so its cookie may be used again. |
 
-The endpoint messages have no reply, so the rule, which is about a client that stops waiting for one, has nothing to attach to. They
-are listed because OD193 names the network protocol, and NET-SPEC section 7.2 says of the sends that they are "fire and forget". The
-rule is not applied to them: whether it is to reach them (an id on a datagram, an acknowledgement of a `Connect`) is for the owner
-to say.
+The endpoint messages have no reply, so the rule, which is about a client that stops waiting for one, has nothing to attach to for
+most of them. NET-SPEC section 7.2 says of the sends that they are "fire and forget", and they stay so: a datagram may be repeated or
+lost by any network, a second `Connect` on a stream is refused `ALREADY_CONNECTED` (unless it repeats the cookie of the first, below),
+and `Abort` and `SetOption` are idempotent. `Connect` and `Accept` are the two whose notices a client waits for; the owner settled
+them (OD207, S9-SPEC amendment of 2026-11-30): **the cookie is their request id**. The memory is `svc::CookieTable`, one per endpoint
+channel (`svc::ConnTable`, `rt::service::Core::begin_cookie`), with the bound and the charge of the table above: 16 answered
+cookies and every pending one, 96 bytes each (`ENTRY_BYTES` and `RESERVE`) held by the channel's account, taken when the request
+arrives and credited when the entry goes or the channel ends. The cookie of a `Connect` that fails or an `Accept` that is refused is
+remembered with its failure notice, and an account with no room refuses the request (`QUOTA`) before it acts. `rt::net`'s client
+sends each of them once and never posts again after a timeout (the handles went with the first request), so nothing there reuses a
+cookie; a client that does must.
 
 ## The block protocol (S6-SPEC section 5): blkd
 
@@ -198,6 +205,6 @@ lists the modules of `proto` it covers and fails for a new one it has not been t
   still being served are checked by the host tests of the table only.
   `request_ids_memfsd`, `request_ids_registry`, `request_ids_fsd` (needs the scratch disk), `request_ids_are_charged_to_the_account`
   (the file protocol), `request_ids_launcher`, `request_ids_devmgr`, `request_ids_consoled` (control and terminal channels) and
-  `net_request_ids` (the stack's configuration and `Open`; in shard b). The shell's spawn and signal are driven by `probe retry` from
+  `net_request_ids` (the stack's configuration and `Open`; in shard b) and `net_stream_cookies` (a repeated `Accept` and `Connect` cookie; in shard b), with `svc/tests/cookies.rs` on the host for the table. The shell's spawn and signal are driven by `probe retry` from
   `scripts/s4e_shell_test.py`. Each test also sends the request afresh as a control, which the server does again and answers
   differently: that is what a server ignoring the id would have answered to the retry.
