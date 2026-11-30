@@ -1,4 +1,4 @@
-//! memfs owners of file bytes (T294, OD197): every file belongs to the owner that made it, whose own limit (the `c` of its Account request; 0 is none
+//! memfs owners of file bytes (T294, OD197): every file belongs to the owner that made it (and passes to the nearest living owner above when it is gone, OD198), whose own limit (the `c` of its Account request; 0 is none
 //! of its own) and every ancestor's bound the bytes of its files. Written from the rule, not from the code: a write past the limit is `Quota` and changes nothing; another owner is not
 //! affected; deleting or shrinking gives the bytes back; an owner nothing holds is gone.
 
@@ -346,4 +346,37 @@ fn the_table_of_owners_is_bounded_and_a_gone_owner_has_no_room() {
     fs.set_actor(u32::MAX - 7);
     let f = fs.create_file(ROOT, b"f").unwrap();
     assert_eq!(fs.write(f, 0, b"x"), Err(Error::Quota));
+}
+
+#[test]
+fn releases_of_owners_that_are_gone_or_still_held_change_nothing() {
+    let mut fs = small();
+    let a = fs.owner_open(ROOT_OWNER, CAP).unwrap();
+    fs.owner_hold(a); // a second connection
+    fs.set_actor(a);
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    fs.write(f, 0, b"x").unwrap();
+    fs.owner_release(a);
+    assert!(fs.owner_usage(a).is_some(), "one connection still holds it");
+    // an owner with no connection of its own, kept by a child, stays and is still a parent
+    let b = fs.owner_open(a, 0).unwrap();
+    fs.owner_release(a);
+    assert!(fs.owner_usage(a).is_some(), "its child keeps it");
+    fs.owner_release(a); // (too many: nothing happens, the child is still there)
+    assert!(fs.owner_usage(a).is_some());
+    let b2 = fs.owner_open(b, 0).unwrap();
+    assert_eq!(fs.owner_usage(b2).unwrap().0, 0);
+    fs.owner_release(b2);
+    fs.owner_release(b);
+    assert_eq!(fs.owner_usage(a), None, "all of them gone");
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 16 * 1024);
+    // owners that are gone, and the root, are released without harm
+    fs.owner_release(a);
+    fs.owner_release(ROOT_OWNER);
+    fs.owner_release(12345);
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 16 * 1024);
+    // a create by an actor that has gone is the root's... of no one: it holds nothing and has no room
+    let g = fs.create_file(ROOT, b"g").unwrap();
+    assert_eq!(fs.write(g, 0, b"y"), Err(Error::Quota));
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 16 * 1024);
 }

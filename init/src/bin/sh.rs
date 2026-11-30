@@ -1451,8 +1451,9 @@ impl Os {
 
     /// A connection to `sub` (empty: the root) of the volume `name` (`vol-<volume>`), in the program's account on that volume.
     /// The account is made once per program: from the volume's root as the registry opens it for a program the shell starts, from
-    /// the starter's account on it for a program a program starts. A volume that makes no account (an old server) gives a plain
-    /// connection, which the launcher puts in an account of its own.
+    /// the starter's account on it for a program a program starts. A volume that makes no account (an old server, answering
+    /// `AccessDenied`) gives a plain connection, which the launcher puts in an account of its own; a `BAD_REQUEST` is the server refusing
+    /// the limits, and ends the start (T294).
     fn vol_conn(
         &mut self,
         accts: &mut Accts,

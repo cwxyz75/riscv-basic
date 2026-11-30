@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 pub type NodeId = u32;
 
 /// A principal that pays for file bytes (T294): the server's whole pool, or an account below it. Files belong to the owner that was acting when
-/// they were created, and its bytes count against its limit and every ancestor's.
+/// they were created, and its bytes count against its limit and every ancestor's; when it is gone they pass to the nearest living owner above it (OD198).
 pub type OwnerId = u32;
 
 /// The owner of the server's whole pool: its limit is unlimited until `Fs::set_held_limit`.
@@ -204,8 +204,8 @@ struct Blob {
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
-/// Owners alive at once beyond the node limit (each node pins at most one owner, and connections hold the rest): the table of owners is
-/// `max_nodes` plus this, so no number of empty files can fill it before the nodes are gone.
+/// Owners alive at once: the table of owners is `max_nodes` plus this (a living owner is held by a connection or by a living owner under
+/// it, so the connections bound it; the node limit is a round bound that no number of connections' accounts need reach).
 pub const OWNER_SPARE: usize = 1024;
 
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
@@ -462,34 +462,50 @@ impl Fs {
             return;
         };
         o.conns = o.conns.saturating_sub(1);
-        let mut gone: Vec<OwnerId> = Vec::new();
-        let mut cur = id;
-        let heir = loop {
-            let Some(o) = self.ow(cur) else {
-                return;
-            };
-            let Some(parent) = o.parent else {
-                break cur; // the root is always living
-            };
-            if o.conns + o.kids > 0 {
-                break cur;
+        // the heir: the first owner on the way up that something living still holds (the root always is). (No allocation: this cannot fail.)
+        let mut heir = id;
+        while let Some(o) = self.ow(heir) {
+            // (an owner above the first has its child on the way go: that one hold does not count)
+            let going = u32::from(heir != id);
+            match o.parent {
+                Some(parent) if o.conns + o.kids.saturating_sub(going) == 0 => heir = parent,
+                _ => break,
             }
-            gone.push(cur);
-            if let Ok(i) = self.owners.binary_search_by_key(&cur, |e| e.0) {
-                self.owners.remove(i);
+        }
+        if heir == id {
+            return; // still living
+        }
+        // every file of an owner on the way (below the heir) passes to the heir
+        for n in self.nodes.iter_mut().flatten() {
+            let mut c = id;
+            while c != heir {
+                if n.owner == c {
+                    n.owner = heir;
+                    break;
+                }
+                c = match self.owners.binary_search_by_key(&c, |e| e.0) {
+                    Ok(i) => self.owners[i].1.parent.unwrap_or(heir),
+                    Err(_) => break,
+                };
             }
+        }
+        // and they go
+        let mut c = id;
+        while c != heir {
+            if self.actor == c {
+                self.actor = NO_OWNER;
+            }
+            let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) else {
+                break;
+            };
+            let (_, gone) = self.owners.remove(i);
+            let Some(parent) = gone.parent else {
+                break;
+            };
             if let Some(p) = self.ow_mut(parent) {
                 p.kids = p.kids.saturating_sub(1);
             }
-            cur = parent;
-        };
-        if gone.is_empty() {
-            return;
-        }
-        for n in self.nodes.iter_mut().flatten() {
-            if gone.contains(&n.owner) {
-                n.owner = heir;
-            }
+            c = parent;
         }
     }
 
