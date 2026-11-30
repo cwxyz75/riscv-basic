@@ -25035,8 +25035,10 @@ fn abi_nr_spawn() -> usize {
     rt::abi::syscall::THREAD_SPAWN
 }
 
-/// T160 (KT9, T177): the kernel runs out of frames for a kernel stack while a process starts threads, and every start is refused with
-/// NO_MEMORY, with nothing changed and no kernel panic. A job with no limits holds a child that is blocked in a wait; the suite first gives
+/// T160 (KT9, T177), T297: the machine has no more commit to promise while a process starts threads, and every start is refused with
+/// NO_MEMORY at the call, with nothing changed and no kernel panic. (The kernel's own frames can no longer be drained by a program: the ledger
+/// stops it at the commit limit, and the kernel's reserve is outside it. The refusal when a kernel stack slot needs a frame that is not there is
+/// covered on the host by the allocation-failure sweep, `ksys/tests/allocfail.rs`.) A job with no limits holds a child that is blocked in a wait; the suite first gives
 /// it suspended threads on a caller stack (none runs or touches memory) until no kernel stack slot is left free (`debug_stat` 220), so the
 /// next thread needs a slot made from fresh frames; then makes VMOs in that job until the machine's commit ledger has no page left to promise (T297,
 /// OD192: each is charged whole when it is made, and the kernel's reserve is outside the ledger); then `thread_spawn` and `process_start` are refused at
@@ -25044,7 +25046,7 @@ fn abi_nr_spawn() -> usize {
 /// leak oracles of the boot and a retried start show nothing was lost. While the frames are out the suite touches no new page of its own:
 /// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
 /// (each dying thread woke every sibling: quadratic, minutes at four harts).
-fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
+fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     const MOST: usize = 4200; // (more threads than the system-wide backstop allows at 256 MiB: the loops end on a refusal or a goal)
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -25238,7 +25240,7 @@ extern "C" fn spawn_wait_event(arg: u64, _tid: u64) -> ! {
 /// T297 (OD192): a kernel-provisioned stack is charged whole when it is made, so the machine's commit limit, not the address arena (32 GiB), is what
 /// bounds the biggest stacks: they run out with NO_MEMORY (the machine has no more to promise) after a few, nothing changed by the refusal; when they end,
 /// the commit is back and the space is reused.
-fn thread_spawn_arena_is_bounded_and_reused() -> Outcome {
+fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
     let me = me()?;
     let ev = event()?;
     let big = rt::SpawnArgs {
@@ -27047,13 +27049,13 @@ pub fn app_main() -> i32 {
             thread_spawn_gives_every_stack_back,
         ),
         (
-            "thread_spawn_arena_is_bounded_and_reused",
-            thread_spawn_arena_is_bounded_and_reused,
+            "thread_spawn_stacks_are_bounded_by_the_commit_and_reused",
+            thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
         (
-            "threads_until_the_frames_run_out_get_no_memory",
-            threads_until_the_frames_run_out_get_no_memory,
+            "threads_until_the_commit_runs_out_get_no_memory",
+            threads_until_the_commit_runs_out_get_no_memory,
         ),
         (
             "ten_thousand_threads_leak_nothing",

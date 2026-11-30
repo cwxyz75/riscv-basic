@@ -1330,6 +1330,12 @@ impl Vmos {
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
     fn lookup_hit(&self, id: u64, page: u64) -> Option<Hit> {
+        self.lookup_hit_inh(id, page, None)
+    }
+
+    /// `lookup_hit`, with the window the VMO itself inherits taken as `first_inherit` when given (a shrink has already cut it: the pages it cut are
+    /// still charged to a RESERVE VMO until the shrink's steps credit them).
+    fn lookup_hit_inh(&self, id: u64, page: u64, first_inherit: Option<u64>) -> Option<Hit> {
         let (mut cur, mut page, mut own) = (id, page, true);
         for _ in 0..=MAX_FAMILY_DEPTH {
             let v = self.vmo(cur)?;
@@ -1339,7 +1345,11 @@ impl Vmos {
                 Entry::None => {}
             }
             let link = v.parent?;
-            if page >= v.inherit {
+            let inherit = match first_inherit {
+                Some(i) if own => i,
+                _ => v.inherit,
+            };
+            if page >= inherit {
                 return None;
             }
             page = page.checked_add(link.offset)?;
@@ -1427,7 +1437,7 @@ impl Vmos {
     }
 
     /// Give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager VMO `dst` (MM9 `pager_supply`): the frames **move**, nothing
-    /// is copied, and the charge moves with them from the source's job to the destination's. The source must be a plain VMO of its own (no
+    /// is copied, and the destination's job is charged for them one page at a time (OD192). The source must be a plain VMO of its own (no
     /// parent, no children, no pager) with every page of the range committed, and **the caller has already unmapped those pages from every
     /// address space** (a frame a mapping still holds is `NotSuppliable`). A destination page that has a frame already is left as it is, and the
     /// source keeps its page. On `Err((moved, e))` the first `moved` pages did move.
@@ -2693,11 +2703,16 @@ impl Vmos {
             // (an inherited frame no other node sees is taken over, as a touch does: the hidden node must not keep a frame nobody sees, or a page
             // would hold more frames than its owners are charged for (OD192). A takeover takes no frame and is not undone: it only moves the frame
             // to the VMO that is the one to see it)
-            let free_before = mm.db.free_count();
+            // (what the page was before: the frame an ancestor shows for it, which a takeover keeps, and whether it was a hole, which an undo restores)
+            let (pre, was_hole) = self.commit_before(id, page);
             match self.page_for(mm, jobs, id, page, true, true, true) {
                 Ok(_) => {
-                    if mm.db.free_count() < free_before {
-                        done.push(page);
+                    let own = self.vmo(id).and_then(|v| match v.committed.entry(page) {
+                        Entry::Frame(pfn) => Some(pfn),
+                        _ => None,
+                    });
+                    if own.is_some() && own != pre {
+                        done.push((page, was_hole));
                     }
                 }
                 Err(e) => {
@@ -2713,6 +2728,18 @@ impl Vmos {
         Ok(())
     }
 
+    /// The frame an ancestor shows for `page` of VMO `id` (what a takeover would keep), and whether the page is an explicit hole.
+    #[inline(never)]
+    fn commit_before(&self, id: u64, page: u64) -> (Option<Pfn>, bool) {
+        let hole = self
+            .vmo(id)
+            .is_some_and(|v| matches!(v.committed.entry(page), Entry::Hole));
+        match self.lookup_hit(id, page) {
+            Some(Hit::Frame(pfn, false)) => (Some(pfn), hole),
+            _ => (None, hole),
+        }
+    }
+
     /// The checks of `commit`: the end of the range, the commit a RESERVE VMO's new pages are charged (made now: the pages, `paid`), and the list for
     /// this call's commits (room for every page it would commit, allocated before the first frame is taken: KT9). A frame of its own (KT13).
     #[inline(never)]
@@ -2723,7 +2750,7 @@ impl Vmos {
         id: u64,
         first: u64,
         pages: u64,
-    ) -> Result<(u64, alloc::vec::Vec<u64>, u64), VmoError> {
+    ) -> Result<(u64, Committed, u64), VmoError> {
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
@@ -2747,7 +2774,7 @@ impl Vmos {
             0
         };
         let job = vmo.job;
-        let mut done: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
         done.try_reserve_exact(needed as usize)
             .map_err(|_| VmoError::NoMemory)?;
         if fresh > 0 {
@@ -2768,13 +2795,17 @@ impl Vmos {
         mm: &mut Mm<M>,
         jobs: &mut Jobs,
         id: u64,
-        done: alloc::vec::Vec<u64>,
+        done: alloc::vec::Vec<(u64, bool)>,
         paid: u64,
     ) {
         let vmo = Self::vmo_in(&mut self.slots, id).expect("checked above");
-        for p in done {
+        for (p, was_hole) in done {
             if let Some(pfn) = vmo.take_frame(jobs, p) {
                 let _ = mm.db.dec(pfn);
+            }
+            // (a page that was an explicit hole is one again, not the ancestor's page: its leaf is still there, so this needs no memory)
+            if was_hole {
+                let _ = vmo.committed.insert_hole(p);
             }
         }
         if paid > 0 {
@@ -3010,33 +3041,23 @@ impl Vmos {
         let (has_parent, inherit, reserve) = (v.parent.is_some(), v.inherit, v.reserve);
         let windowed = has_parent && lo < inherit;
         // the pages of the window a RESERVE VMO shows a frame for (its own or an ancestor's), before the step turns them into holes
-        let shown = if reserve && windowed {
-            self.shown_mask(
-                id,
-                lo,
-                end.min(inherit).min(lo.saturating_add(out_len as u64)),
-            )
-        } else {
-            0
-        };
-        let Some(v) = Self::vmo_in(&mut self.slots, id) else {
-            return Err(VmoError::Gone);
-        };
-        let (at, n, err) = if windowed {
-            v.hole_step(jobs, lo, end.min(inherit), out)
-        } else {
-            let (at, n) = v.clear_step(jobs, lo, end, out);
-            (at, n, None)
-        };
+        // (a shrink has cut the window already: the pages it cut, which a RESERVE VMO showed through its parent, are still charged to it, and are
+        // credited by the steps that take the range)
+        let (shown, was) = self.step_view(
+            id,
+            (lo, end, inherit),
+            (reserve && windowed, out_len as u64),
+        );
+        let (at, n, err, tracked) =
+            self.step_take(jobs, id, (lo, end, inherit), (windowed, out))?;
         let done = err.is_none() && at >= end;
-        v.busy = Some((at, end));
-        if v.tracked() {
-            let gave = if reserve && windowed {
-                Self::shown_taken(shown, at.saturating_sub(lo))
-            } else {
-                n as u64
-            };
-            v.credit_tracked(jobs, gave);
+        if tracked {
+            self.credit_step(
+                jobs,
+                id,
+                (lo, at, n as u64),
+                (reserve, windowed, shown, was),
+            );
         }
         self.detached = self.detached.saturating_add(n as u64);
         Ok(RangeStep {
@@ -3046,6 +3067,79 @@ impl Vmos {
             done,
             err,
         })
+    }
+
+    /// The part of a step that takes the pages: the cursor after it, how many frames went to `out`, a refusal, and whether the VMO's charge is tracked.
+    #[inline(never)]
+    fn step_take(
+        &mut self,
+        jobs: &mut Jobs,
+        id: u64,
+        at: (u64, u64, u64),
+        how: (bool, &mut [Pfn]),
+    ) -> Result<(u64, usize, Option<VmoError>, bool), VmoError> {
+        let ((lo, end, inherit), (windowed, out)) = (at, how);
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let (at, n, err) = if windowed {
+            v.hole_step(jobs, lo, end.min(inherit), out)
+        } else {
+            let (at, n) = v.clear_step(jobs, lo, end, out);
+            (at, n, None)
+        };
+        v.busy = Some((at, end));
+        Ok((at, n, err, v.tracked()))
+    }
+
+    /// What a step of VMO `id` must see before it changes anything: the mask of the pages of the window that show a frame (when `masked`), and the window
+    /// a shrink has cut (`restore`). `at` is (the cursor, the end of the range, the window the VMO inherits now).
+    #[inline(never)]
+    fn step_view(&self, id: u64, at: (u64, u64, u64), mask: (bool, u64)) -> (u64, Option<u64>) {
+        let (lo, end, inherit) = at;
+        let shown = if mask.0 {
+            self.shown_mask(id, lo, end.min(inherit).min(lo.saturating_add(mask.1)))
+        } else {
+            0
+        };
+        (shown, self.vmo(id).and_then(|v| v.restore).map(|(_, i)| i))
+    }
+
+    /// The charge a step of a RESERVE or pager VMO gives back: one page for each page it had committed (`shown`: the mask of the window, `was`: the
+    /// window a shrink has cut). `span` is (the cursor before the step, after it, the frames it took); `how` is (RESERVE, windowed, mask, cut window).
+    #[inline(never)]
+    fn credit_step(
+        &mut self,
+        jobs: &mut Jobs,
+        id: u64,
+        span: (u64, u64, u64),
+        how: (bool, bool, u64, Option<u64>),
+    ) {
+        let ((lo, at, n), (reserve, windowed, shown, was)) = (span, how);
+        let mut gave = if reserve && windowed {
+            Self::shown_taken(shown, at.saturating_sub(lo))
+        } else {
+            n
+        };
+        if reserve && !windowed {
+            if let Some(w) = was {
+                gave = gave.saturating_add(self.inherited_shown(id, lo, at.min(w), w));
+            }
+        }
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.credit_tracked(jobs, gave);
+        }
+    }
+
+    /// How many of the pages `lo .. stop` of VMO `id` show a frame of an ancestor (the window the VMO inherited was `was` pages).
+    #[inline(never)]
+    fn inherited_shown(&self, id: u64, lo: u64, stop: u64, was: u64) -> u64 {
+        (lo..stop)
+            .filter(|&pg| {
+                matches!(
+                    self.lookup_hit_inh(id, pg, Some(was)),
+                    Some(Hit::Frame(_, false))
+                )
+            })
+            .count() as u64
     }
 
     /// Bit `k` is set when page `lo + k` (below `stop`, at most 64 of them) of VMO `id` shows a frame, its own or an ancestor's.
@@ -3409,7 +3503,6 @@ struct Region {
 pub struct AddressSpace<F: PageTableFormat = Sv39> {
     table: PageTable<F>,
     regions: crate::fmap::FMap<u64, Region>,
-    /// The prepaid pages the fault path spends (L16).
     /// The generation the next region gets (see `Region::gen`).
     next_gen: u64,
     /// Translations a copy-on-write fault replaced since the last `take_replaced` (MM8): other harts may still cache the old, read-only ones.
@@ -4587,7 +4680,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.regions.is_empty()
     }
 
-    /// The end of `destroy_user_chunk`'s work, once it has said it is done: give back the page reservation and free the tables of a process whose
+    /// The end of `destroy_user_chunk`'s work, once it has said it is done: free the tables of a process whose
     /// table shares the kernel's upper half.
     pub fn finish_destroy_user<M: PhysMem>(self, mm: &mut Mm<M>) {
         self.table.destroy_user(mm);
@@ -4633,3 +4726,6 @@ pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
     vmos.restore_copy_log(log);
     cleared
 }
+
+/// The pages a `commit` took frames for, each with whether it was an explicit hole before (an undo restores that).
+type Committed = alloc::vec::Vec<(u64, bool)>;

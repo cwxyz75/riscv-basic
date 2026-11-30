@@ -450,3 +450,32 @@ fn a_touch_of_an_uncommitted_reserve_page_is_a_fault_that_ends_the_process_and_a
     w.vmos.write(&mut w.mm, &mut w.jobs, o, 0, &[1]).unwrap();
     assert_eq!(w.usage(0), 5);
 }
+
+/// T297 review: a RESERVE VMO shrunk after a SNAPSHOT (its frames are in the hidden node, its own index is empty) is credited for the pages it lost,
+/// at the shrink: its charge is what it still shows.
+#[test]
+fn a_reserve_vmo_shrunk_after_a_snapshot_gives_back_the_pages_it_lost() {
+    let mut w = World::new();
+    let r = w
+        .vmos
+        .create_with(&mut w.jobs, 8, w.job_ids[0], true)
+        .unwrap();
+    w.vmos.set_resizable(r);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, r, 0, 8).unwrap();
+    assert_eq!(w.usage(0), 8);
+    w.vmos.reserve_n(2).unwrap();
+    let c = w
+        .vmos
+        .child_prepare(&mut w.jobs, r, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, c, r, 0, 8, ChildMode::Snapshot);
+    let child_pays = w.usage(0) - 8;
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, r, 1).unwrap();
+    assert_eq!(
+        w.vmos.charge_of(r),
+        Some(1),
+        "the seven pages it no longer shows are credited"
+    );
+    assert_eq!(w.usage(0), 1 + child_pays);
+}
