@@ -82,7 +82,7 @@ fn take_start(token: usize) -> (ksys::ThreadStart, Option<i32>) {
             .expect("a process lives while one of its threads does");
         // A thread that was created before its job's maximum was lowered has not been seen by the clamp (it was in
         // no table yet): clamp it now (PR1; review of task 8).
-        let max = kmem::jobs().jobs.sched(p.job).map_or(63, |j| j.max_prio);
+        let max = kmem::jobs().jobs().sched(p.job).map_or(63, |j| j.max_prio);
         let late_clamp = thread::priority_of(thread::current()).is_some_and(|now| now > max);
         if late_clamp {
             thread::set_priority(thread::current(), max);
@@ -235,7 +235,8 @@ pub(super) fn teardown(pid: u64) -> i32 {
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
-        let jobs = kmem::jobs();
+        let mut jobs_g = kmem::jobs();
+        let jobs = jobs_g.parts();
         jobs.jobs.credit(job, Resource::Processes, 1);
         ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
         jobs.jobs.release(job);
@@ -424,7 +425,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
     loop {
         let was = irq::save_and_disable();
         let done = {
-            let k = kmem::mem();
+            let mut k_g = kmem::mem();
+            let k = k_g.parts();
             let done = aspace.destroy_user_chunk(k.mm, k.vmos, k.jobs, TEARDOWN_CHUNK);
             crate::smp::shootdown();
             done
@@ -441,7 +443,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         let done = {
-            let k = kmem::mem();
+            let mut k_g = kmem::mem();
+            let k = k_g.parts();
             let done = aspace.destroy_tables_chunk(k.mm, TEARDOWN_TABLES);
             crate::smp::shootdown();
             done
@@ -457,7 +460,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         {
-            let k = kmem::mem();
+            let mut k_g = kmem::mem();
+            let k = k_g.parts();
             aspace.finish_destroy_user(k.mm);
             crate::ledger::dying_tables_freed(pid); // (in this section: the audit reads under the same locks)
             crate::smp::shootdown();
@@ -484,14 +488,16 @@ fn teardown_vmos(process: &mut Process) {
         };
         irq::without(|| {}); // a switch point (X4)
         {
-            let k = kmem::mem();
+            let mut k_g = kmem::mem();
+            let k = k_g.parts();
             if k.vmos.is_unshared_plain(id) {
                 let pages = k.vmos.pages(id).unwrap_or(0);
-                drop(k);
+                drop(k_g);
                 let mut first = 0;
                 while first < pages {
                     {
-                        let k = kmem::mem();
+                        let mut k_g = kmem::mem();
+                        let k = k_g.parts();
                         let _ = k.vmos.decommit(
                             k.mm,
                             k.jobs,
@@ -505,7 +511,8 @@ fn teardown_vmos(process: &mut Process) {
                 }
             }
         }
-        let k = kmem::mem();
+        let mut k_g = kmem::mem();
+        let k = k_g.parts();
         let _ = k.vmos.release(k.mm, k.jobs, id);
     }
 }
@@ -513,7 +520,8 @@ fn teardown_vmos(process: &mut Process) {
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
-    let k = kmem::mem();
+    let mut k_g = kmem::mem();
+    let k = k_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
     let (tables, regions) = crate::ledger::dying_charge(pid);
     k.jobs.credit_frames(process.job, tables);
@@ -545,7 +553,8 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
         return;
     };
     let _as = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let _ = p
         .aspace
         .held_mut()
@@ -618,7 +627,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
         ipc::thread_mark_terminated(objs, o, code);
     }
     p.threads_alive -= 1;
-    credit_thread(kmem::jobs().jobs, p.job);
+    credit_thread(kmem::jobs().jobs(), p.job);
     if !whole {
         // (a whole-process exit leaves the stacks to the teardown)
         free_spawn_stack(p, tid);
@@ -697,7 +706,8 @@ pub(super) fn settle_handle_table(growth_at_entry: u64) {
             return; // (the usual case: no growth, nothing to take)
         }
         let job = p.job;
-        let j = kmem::jobs();
+        let mut j_g = kmem::jobs();
+        let j = j_g.parts();
         p.handles.settle_growth(|n| {
             j.jobs
                 .charge(job, kcore::job::Resource::KernelBytes, n)

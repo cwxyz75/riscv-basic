@@ -52,39 +52,15 @@ pub static ABI_CONFORMANCE_ELF: &[u8] =
 pub static KFUZZ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfuzz.elf"));
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 
-/// The quota to charge new objects to: `job` (the creating process's, or the root's for the
-/// kernel's own objects).
+/// Run `f` with the quota to charge new objects to: `job` (the creating process's, or the root's for the kernel's own objects), over the ledger
+/// with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
 #[track_caller]
-fn quota(job: JobId) -> QuotaGuard {
-    let held = kmem::jobs();
-    // SAFETY: the reference is to the ledger the guard in `held` keeps locked; `QuotaGuard` drops the quota before the guard.
-    let jobs: &'static mut kcore::job::Jobs = unsafe { &mut *(held.jobs as *mut kcore::job::Jobs) };
-    QuotaGuard {
-        q: ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-        _held: held,
-    }
-}
-
-/// A [`ipc::Quota`] that holds the `JOBS` lock while it exists (it derefs to the quota).
-pub(crate) struct QuotaGuard {
-    q: ipc::Quota<'static>,
-    _held: kmem::JobsRef,
-}
-
-impl core::ops::Deref for QuotaGuard {
-    type Target = ipc::Quota<'static>;
-    fn deref(&self) -> &Self::Target {
-        &self.q
-    }
-}
-
-impl core::ops::DerefMut for QuotaGuard {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.q
-    }
+fn with_quota<R>(job: JobId, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
+    let mut held = kmem::jobs();
+    f(&mut ipc::Quota {
+        jobs: held.jobs(),
+        job: Some(job),
+    })
 }
 
 static mut USER: Option<UserState> = None;
@@ -275,10 +251,11 @@ pub fn reported() -> (u32, u32) {
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
     // (`any_state`: as `process_count`)
     any_state(|s| {
-        ipc::settle(&mut s.objs, kmem::jobs().jobs);
+        ipc::settle(&mut s.objs, kmem::jobs().jobs());
         // (the memory locks before the job ledger's: the lock order)
-        let index = kmem::get().vmos.index_bytes_of_job(JobId::ROOT);
-        let jobs = &kmem::jobs().jobs;
+        let index = kmem::vmos().vmos().index_bytes_of_job(JobId::ROOT);
+        let mut jobs_g = kmem::jobs();
+        let jobs = jobs_g.jobs();
         let u = jobs.usage(JobId::ROOT).unwrap_or_default();
         (
             jobs.live(),

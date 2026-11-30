@@ -806,7 +806,8 @@ fn trap_body(frame: &mut TrapFrame) {
             format_args!("kernel page fault with a memory lock held"),
         );
     }
-    let k = kmem::get_as();
+    let mut k_g = kmem::get_as();
+    let k = k_g.parts_as();
     match k
         .aspace
         .handle_fault_mapped(k.mm, k.vmos, k.jobs, frame.stval, access)

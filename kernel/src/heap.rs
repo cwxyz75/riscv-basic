@@ -574,7 +574,8 @@ fn window_formula(bytes: usize) -> usize {
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
 pub fn window_frames_walked() -> (usize, usize) {
     let _kpt = crate::kmem::KPT.lock();
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let walked = crate::kmem::kernel_table()
         .frames_in_range(
             k.mm,
@@ -616,7 +617,8 @@ pub fn in_transit() -> usize {
 /// left half done, and what was charged and not mapped is credited).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `have` is at most HEAP_WINDOW_SIZE (checked into `room`), mapped <= pages <= room; the sums are inside the heap window
 pub fn grow(bytes: usize) -> usize {
-    let jobs = crate::kmem::jobs();
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.parts();
     // (the kernel page table's edits are one at a time, and so is the growth of the window: `have` is read and written under the lock; T224)
     let kpt = crate::kmem::KPT.lock();
     let want = bytes.div_ceil(PAGE_SIZE as usize);
@@ -637,7 +639,8 @@ pub fn grow(bytes: usize) -> usize {
         GROWTHS_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let mut pt = crate::kmem::kernel_table();
     let mut mapped = 0;
     while mapped < pages {
@@ -676,9 +679,9 @@ pub fn grow(bytes: usize) -> usize {
     });
     GROWN_BYTES.store(have + added, Ordering::Relaxed);
     // (released in the reverse order: the size is set before `JOBS` goes, so the audit never sees the charge without the pages)
-    drop(k);
+    drop(k_g);
     drop(kpt);
-    drop(jobs);
+    drop(jobs_g);
     added
 }
 
@@ -774,7 +777,7 @@ fn rebalance_pool() {
         IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
         let paid = if CHARGED {
             crate::kmem::jobs()
-                .jobs
+                .jobs()
                 .charge_own_upto(kcore::job::Own::Heap, want as u64) as usize
         } else {
             want
@@ -797,7 +800,7 @@ fn rebalance_pool() {
         }
         if CHARGED && got < paid {
             crate::kmem::jobs()
-                .jobs
+                .jobs()
                 .credit_own(kcore::job::Own::Heap, (paid - got) as u64);
         }
         if got < want {
@@ -831,7 +834,7 @@ fn rebalance_pool() {
         crate::kmem::frame_free_sole(pfn);
         if CHARGED {
             crate::kmem::jobs()
-                .jobs
+                .jobs()
                 .credit_own(kcore::job::Own::Heap, 1);
         }
         // (a credit is a reason to try a refused growth or stocking again)

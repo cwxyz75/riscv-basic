@@ -237,7 +237,8 @@ fn read_dying(t: &mut Terms) {
 /// locks and the kernel table's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms, s: &ksys::UserState) {
-    let k = kmem::audit_locks();
+    let mut k_g = kmem::audit_locks();
+    let k = k_g.parts();
     // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
     read_processes(t, s);
     read_dying(t);
@@ -309,7 +310,7 @@ fn set_commit_limit(t: &Terms) {
     let reserve = kcore::limits::kernel_reserve_frames(ram, harts, slots);
     let unbacked = t.committed.saturating_sub(backed(t));
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
-    kmem::get().jobs.set_commit_limit(t.committed + room);
+    kmem::jobs().jobs().set_commit_limit(t.committed + room);
     RESERVE.store(reserve, Ordering::Relaxed);
     kmem::set_tight_marks(reserve, harts);
 }

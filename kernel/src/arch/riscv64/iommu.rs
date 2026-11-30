@@ -246,7 +246,7 @@ pub fn init() {
     // the quarantine table (Q-IOMMU-MODEL 6): one empty second-stage table, 16 KiB aligned, that every device a destroyed domain
     // leaves behind translates through; never freed
     let Some(qpa) = crate::kmem::frames()
-        .mm
+        .mm()
         .db
         .alloc_contiguous(kcore::iodomain::ROOT_FRAMES as usize)
         .map(|p| p * 4096)
@@ -516,7 +516,8 @@ impl ksys::iodomain::IoEnv for Kenv {
     type R = Mmio;
     fn obj<T>(&mut self, f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
         crate::user::with_caller(|objs, handles, job| {
-            let k = crate::kmem::get();
+            let mut k_g = crate::kmem::get();
+            let k = k_g.parts();
             f(ksys::iodomain::IoObj {
                 objs,
                 handles,
@@ -550,14 +551,16 @@ impl ksys::iodomain::IoEnv for Kenv {
             &Direct,
         ) -> T,
     ) -> T {
-        let k = crate::kmem::mem();
+        let mut k_g = crate::kmem::mem();
+        let k = k_g.parts();
         f(k.mm, k.vmos, k.jobs, &Direct)
     }
     fn frame<T>(
         &mut self,
         f: impl FnOnce(&mut kcore::frame::FrameDb, &mut Self::M, &Direct) -> T,
     ) -> T {
-        let k = crate::kmem::frames();
+        let mut k_g = crate::kmem::frames();
+        let k = k_g.parts();
         let kcore::Mm { db, mem } = k.mm;
         f(db, mem, &Direct)
     }
@@ -567,7 +570,8 @@ impl ksys::iodomain::IoEnv for Kenv {
     ) -> T {
         Kenv::locked(|s, r| {
             // (`FRAME` inside `IOMMU`: 11.2)
-            let k = crate::kmem::frames();
+            let mut k_g = crate::kmem::frames();
+            let k = k_g.parts();
             f(s, &Direct, r, &mut k.mm.db)
         })
     }
@@ -594,7 +598,8 @@ impl ksys::iodomain::IoEnv for Kenv {
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
         crate::user::with_caller_opt(|objs, caller| {
             // (`JOBS` inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2)
-            let j = crate::kmem::jobs();
+            let mut j_g = crate::kmem::jobs();
+            let j = j_g.parts();
             crate::aia::with_irq(|ids, vecs, harts| {
                 f(
                     ksys::iodomain::IrqCtx {
@@ -621,11 +626,13 @@ impl ksys::iodomain::IoEnv for Kenv {
         ) -> T,
     ) -> Option<T> {
         crate::user::with_caller_opt(|objs, caller| {
-            let j = crate::kmem::jobs();
+            let mut j_g = crate::kmem::jobs();
+            let j = j_g.parts();
             crate::aia::with_irq(|ids, vecs, harts| {
                 // (`OBJ`, `JOBS`, then `IOMMU` and `FRAME` inside it: 11.1)
                 Kenv::locked(|s, r| {
-                    let k = crate::kmem::frames();
+                    let mut k_g = crate::kmem::frames();
+                    let k = k_g.parts();
                     f(
                         ksys::iodomain::IrqCtx {
                             objs,
@@ -803,12 +810,13 @@ pub fn selftest() -> Result<(), alloc::string::String> {
         return Err("data frames".into());
     };
     let give_back_root = |root: u64| {
-        let k = crate::kmem::frames();
+        let mut k_g = crate::kmem::frames();
+        let k = k_g.parts();
         for i in 0..4 {
             let _ = k.mm.db.dec(root / 4096 + i);
         }
     };
-    let Some(root_pfn) = crate::kmem::frames().mm.db.alloc_contiguous(4) else {
+    let Some(root_pfn) = crate::kmem::frames().mm().db.alloc_contiguous(4) else {
         crate::kmem::frame_free_sole(rw / 4096);
         crate::kmem::frame_free_sole(ro / 4096);
         return Err("frames for the table root".into());

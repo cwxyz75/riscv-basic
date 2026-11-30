@@ -329,6 +329,25 @@ pub fn is_free() -> bool {
 /// The machine `klock`'s locks run on: this kernel's interrupt control, hart identity and order checker.
 pub struct Machine;
 
+/// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
+#[inline(always)]
+fn count_mem_take(class: Class) {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        let i = match class {
+            Class::Vmo => 0,
+            Class::Jobs => 1,
+            Class::Frame => 2,
+            _ => return,
+        };
+        if let Some(c) = percpu::this().mem_takes.get(i) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    let _ = class;
+}
+
 impl klock::Machine for Machine {
     fn irq_save() -> bool {
         crate::irq::save_and_disable()
@@ -353,6 +372,7 @@ impl klock::Machine for Machine {
         // (a new wait: the detector counts one wait, not everything since boot)
         percpu::this().spins.store(0, Ordering::Relaxed);
         note_acquire(class, instance);
+        count_mem_take(class);
         crate::chaos::point(crate::chaos::Point::Acquired);
     }
     fn released(class: Class, instance: u32) {

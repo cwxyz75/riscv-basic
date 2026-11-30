@@ -1,7 +1,8 @@
 //! The job calls that need only the caller's handles and the ledger (TS3b): `job_create`, `job_set_limits`, `job_info`. (`job_kill`
-//! and `job_set_sched` act on processes and threads and stay in the kernel.)
+//! and `job_set_sched` act on processes and threads and stay in the kernel.) The two that read a limits record from user memory
+//! (`job_create`, `job_set_limits`) run over the whole context (`job_call`); the rest touch the ledger alone (`job_ledger_call`, T304).
 
-use crate::{Ctx, Reply};
+use crate::{Ctx, JobCtx, Reply};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -51,13 +52,22 @@ pub fn job_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
     let a = &a;
     let r = match n {
         nr::JOB_CREATE => job_create(a, c),
-        nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS | nr::JOB_SET_LIMITS => {
-            job_set(n, a, c).map(|()| (None, None))
-        }
-        nr::JOB_INFO => job_info(a, c),
+        nr::JOB_SET_LIMITS => job_set_limits(a, c).map(|()| (None, None)),
         _ => return None,
     };
     Some(r.map_err(|s| (s, None, None)))
+}
+
+/// The job calls over the ledger alone (T304): `job_info`, `job_set_region_limit`, `job_set_io_limits` (`crate::ledger_call_of` decodes only
+/// these as `LedgerCall::Job`).
+pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
+    let r = match n {
+        nr::JOB_INFO => job_info(a, c),
+        nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS => job_set(n, a, c).map(|()| (None, None)),
+        // (not reached: see above)
+        _ => Err(Status::BadSyscall),
+    };
+    r.map_err(|s| (s, None, None))
 }
 
 /// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the seven limits at `limits_ptr`. The child can
@@ -95,36 +105,37 @@ fn job_create<M: PhysMem>(
 
 /// The calls that set a job's limits; each needs SET_LIMITS (not MANAGE), and usage above a new limit is not undone (later charges fail until it is
 /// back under).
-/// - `job_set_limits(job, limits_ptr)`: the seven limits at `limits_ptr`.
+/// - `job_set_limits(job, limits_ptr)`: the seven limits at `limits_ptr` (`job_set_limits`, below: it reads user memory).
 /// - `job_set_region_limit(job, limit)`: the most regions one address space of a process of the job may hold (PL8); the smallest value along the
 ///   job's ancestors applies. A space already above a lowered limit keeps its regions and can add none.
 /// - `job_set_io_limits(job, io_pages, vectors)` (IOMMU-SPEC 5.3): the job's limits on I/O-mapped pages and on interrupt vectors (`u64::MAX`: none
 ///   of its own; the smallest along the ancestors applies).
 #[inline(never)]
-fn job_set<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
-    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::SET_LIMITS)?;
+fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
+    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), Rights::SET_LIMITS)?;
     match n {
         nr::JOB_SET_REGION_LIMIT => c.jobs.set_region_limit(job, a[1]).map_err(job_status),
-        nr::JOB_SET_IO_LIMITS => c.jobs.set_io_limits(job, a[1], a[2]).map_err(job_status),
-        _ => {
-            let limits = read_limits(c, a[1])?;
-            c.jobs.set_limits(job, limits).map_err(job_status)
-        }
+        _ => c.jobs.set_io_limits(job, a[1], a[2]).map_err(job_status),
     }
+}
+
+/// `job_set_limits(job, limits_ptr)`: the handle is checked before the record is read (BAD_HANDLE before a bad pointer).
+#[inline(never)]
+fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
+    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::SET_LIMITS)?;
+    let limits = read_limits(c, a[1])?;
+    c.jobs.set_limits(job, limits).map_err(job_status)
 }
 
 /// `job_info(job, which) -> used, limit` for `which` 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes (everything in the job and
 /// below it), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
 /// Needs INSPECT.
 #[inline(never)]
-fn job_info<M: PhysMem>(
-    a: &[u64; 6],
-    c: &mut Ctx<'_, M>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::INSPECT)?;
+fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64>), Status> {
+    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), Rights::INSPECT)?;
     // (T308: the credits of objects destroyed since the last charge are applied first, so a reading after an event that ends something, a
     // process's TERMINATED or its job's NO_PROCESSES, is exact and waits for no later charge to settle it)
-    ipc::settle(c.objs, c.jobs);
+    ipc::settle(c.o.objs, c.jobs);
     let res = match a[1] {
         0 => Resource::Processes,
         1 => Resource::Threads,
@@ -165,10 +176,10 @@ fn reading(
 
 /// `job_info`'s answers that are not a ledger resource (`which` 6, 7 and 9 to 13; anything else is INVALID_ARGS).
 #[inline(never)]
-fn job_info_other<M: PhysMem>(
+fn job_info_other(
     which: u64,
     job: kcore::job::JobId,
-    c: &mut Ctx<'_, M>,
+    c: &mut JobCtx<'_>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     match which {
         // 6: the job's scheduling limits: `max_prio` and `rt_budget` (nanoseconds per 100 ms window)
@@ -209,7 +220,7 @@ fn job_info_other<M: PhysMem>(
 
 /// CPU nanoseconds run by the threads of `job` and of the jobs below it (`job_info` 10).
 #[inline(never)]
-fn cpu_below<M: PhysMem>(job: kcore::job::JobId, c: &mut Ctx<'_, M>) -> u64 {
+fn cpu_below(job: kcore::job::JobId, c: &mut JobCtx<'_>) -> u64 {
     let mut sum = 0u64;
     c.jobs.for_each_live(|j| {
         if c.jobs.is_within(j, job) {
@@ -221,10 +232,10 @@ fn cpu_below<M: PhysMem>(job: kcore::job::JobId, c: &mut Ctx<'_, M>) -> u64 {
 
 /// `job_info` 12 and 13: the I/O usage `r` of `job` and of those below it, and its effective limit.
 #[inline(never)]
-fn io_info<M: PhysMem>(
+fn io_info(
     job: kcore::job::JobId,
     r: IoResource,
-    c: &mut Ctx<'_, M>,
+    c: &mut JobCtx<'_>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let used = c.jobs.io_usage(job, r).ok_or(Status::BadState)?;
     Ok((Some(used), Some(c.jobs.io_limit(job, r))))

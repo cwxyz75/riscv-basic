@@ -24,7 +24,7 @@ fn free_frames() -> usize {
 /// The four terms of `free_frames_accounted`, for a leak report: (database, per-hart caches, kernel stacks, heap).
 fn frame_terms() -> (usize, usize, usize, usize) {
     (
-        crate::irq::without(|| kmem::get().mm.db.free_count()),
+        crate::irq::without(|| kmem::frames().mm().db.free_count()),
         kmem::cached_frames(),
         crate::kstack::frames_held(),
         crate::heap::frames_held(),
@@ -252,7 +252,7 @@ pub fn run_all() -> Report {
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::irq::without(|| kmem::get().vmos.count());
+    let vmos_before = crate::irq::without(|| kmem::vmos().vmos().count());
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -352,7 +352,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && user::pager_leftovers() == 0
             && crate::fp::entry_count() == 0
-            && crate::irq::without(|| kmem::get().vmos.count()) == vmos_before
+            && crate::irq::without(|| kmem::vmos().vmos().count()) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -370,7 +370,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers; (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
                 user::process_count(),
-                crate::irq::without(|| kmem::get().vmos.count()),
+                crate::irq::without(|| kmem::vmos().vmos().count()),
                 user::futex_sleepers(),
                 user::pager_leftovers(),
                 user::job_ledger(),

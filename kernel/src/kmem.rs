@@ -145,7 +145,7 @@ pub fn set_tight_marks(reserve: u64, harts: usize) {
         kcore::fcache::tight_marks(usize::try_from(reserve).unwrap_or(usize::MAX), harts);
     TIGHT_HIGH.store(high, Ordering::Relaxed);
     TIGHT_LOW.store(low, Ordering::Relaxed);
-    note_tight(frames().mm.db.free_count());
+    note_tight(frames().mm().db.free_count());
 }
 
 /// [`FRAMES_TIGHT`] (a hint: read without `FRAME`).
@@ -187,24 +187,88 @@ pub fn kernel_table() -> PageTable {
 /// Everything the fault handler and the self-tests share: the three locks held (taken in class order, released in reverse), and the
 /// kernel's address space (under the big kernel lock). Not `Send`; callers must not keep it across a context switch or across an access
 /// that can fault (the handler takes the same locks).
+///
+/// The guards hand out no reference that can outlive them (T304; T199 (2), T253 (3), T225; KERNEL-V1-SPEC 6, "shared state is reachable
+/// only through a lock guard"): the fields are private, and every way in ([`Kmem::parts`], [`Kmem::mm`], ...) borrows the guard, so the
+/// compiler refuses a reference kept past its drop. The same holds for [`KmemAs`], [`KmemAudit`], [`Mem`], [`Frames`] and [`JobsRef`].
 pub struct Kmem {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
+    mm: &'static mut Mm<DirectMap>,
+    vmos: &'static mut Vmos,
     /// The job ledger (L16): not part of the VMO store.
-    pub jobs: &'static mut kcore::job::Jobs,
+    jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then JOBS, then VMO)
     _frame: FrameHeld,
     _jobs: Held<'static, kcore::job::Jobs>,
     _vmos: Held<'static, Vmos>,
 }
 
+/// The three memory states a guard of the three locks holds, borrowed from the guard (`parts`): they live no longer than it.
+pub struct MemParts<'g> {
+    pub mm: &'g mut Mm<DirectMap>,
+    pub vmos: &'g mut Vmos,
+    pub jobs: &'g mut kcore::job::Jobs,
+}
+
+/// The accessors of a guard that holds `VMO`, `JOBS` and `FRAME` (each borrows the guard).
+macro_rules! mem_guard {
+    ($t:ty) => {
+        #[allow(dead_code)] // (the same accessors on every guard of the three locks; not every guard uses each)
+        impl $t {
+            /// The three states at once, borrowed from the guard.
+            pub fn parts(&mut self) -> MemParts<'_> {
+                MemParts {
+                    mm: &mut *self.mm,
+                    vmos: &mut *self.vmos,
+                    jobs: &mut *self.jobs,
+                }
+            }
+            /// The frame database and the physical memory.
+            pub fn mm(&mut self) -> &mut Mm<DirectMap> {
+                &mut *self.mm
+            }
+            /// The VMO store.
+            pub fn vmos(&mut self) -> &mut Vmos {
+                &mut *self.vmos
+            }
+            /// The job ledger.
+            pub fn jobs(&mut self) -> &mut kcore::job::Jobs {
+                &mut *self.jobs
+            }
+        }
+    };
+}
+mem_guard!(Kmem);
+mem_guard!(Mem);
+mem_guard!(KmemAudit);
+mem_guard!(KmemAs);
+
+/// [`KmemAs`]'s states, with the kernel's address space, borrowed from the guard.
+pub struct MemAsParts<'g> {
+    pub mm: &'g mut Mm<DirectMap>,
+    pub vmos: &'g mut Vmos,
+    pub jobs: &'g mut kcore::job::Jobs,
+    pub aspace: &'g mut AddressSpace,
+}
+
+impl KmemAs {
+    /// The four states at once, borrowed from the guard.
+    pub fn parts_as(&mut self) -> MemAsParts<'_> {
+        MemAsParts {
+            mm: &mut *self.mm,
+            vmos: &mut *self.vmos,
+            jobs: &mut *self.jobs,
+            aspace: &mut *self.aspace,
+        }
+    }
+}
+
 /// `Kmem` and the kernel's own address space: takes `VMO`, `JOBS`, the kernel address space and `FRAME`, in that order (for the kernel's page-fault handler and the
 /// self-tests, which map and fault in the kernel's lazy regions).
 pub struct KmemAs {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
-    pub aspace: &'static mut AddressSpace,
+    mm: &'static mut Mm<DirectMap>,
+    vmos: &'static mut Vmos,
+    jobs: &'static mut kcore::job::Jobs,
+    aspace: &'static mut AddressSpace,
     // (dropped in this order: FRAME, then the address space, then JOBS, then VMO)
     _frame: FrameHeld,
     _kas: Held<'static, AddressSpace>,
@@ -216,9 +280,9 @@ pub struct KmemAs {
 /// `KPT` held no stack slot is being made and the heap window is not growing, so the kernel's table frames, the stack slots and the heap's
 /// grown pages agree with the frames the database has handed out.
 pub struct KmemAudit {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
+    mm: &'static mut Mm<DirectMap>,
+    vmos: &'static mut Vmos,
+    jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then KPT, then JOBS, then VMO)
     _frame: FrameHeld,
     _kpt: klock::Guard<'static, (), crate::bkl::Machine>,
@@ -252,10 +316,10 @@ struct SharedFrames;
 
 impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
-        frames().mm.db.refill(out)
+        frames().mm().db.refill(out)
     }
     fn drain(&mut self, frames_back: &[u64]) {
-        frames().mm.db.drain(frames_back);
+        frames().mm().db.drain(frames_back);
     }
 }
 
@@ -356,14 +420,48 @@ pub fn cached_frames() -> usize {
 
 /// The frame database alone (`FRAME`), for the code that needs only frames: the heap's pool (the kernel stacks also need the address space, so they use `get`).
 pub struct Frames {
-    pub mm: &'static mut Mm<DirectMap>,
+    mm: &'static mut Mm<DirectMap>,
     _frame: FrameHeld,
+}
+
+/// [`Frames`]'s state, borrowed from the guard.
+pub struct FramesParts<'g> {
+    pub mm: &'g mut Mm<DirectMap>,
+}
+
+/// [`JobsRef`]'s state, borrowed from the guard.
+pub struct JobsParts<'g> {
+    pub jobs: &'g mut kcore::job::Jobs,
+}
+
+impl Frames {
+    /// The state, borrowed from the guard.
+    pub fn parts(&mut self) -> FramesParts<'_> {
+        FramesParts { mm: &mut *self.mm }
+    }
+    /// The frame database and the physical memory, borrowed from the guard.
+    pub fn mm(&mut self) -> &mut Mm<DirectMap> {
+        &mut *self.mm
+    }
 }
 
 /// The job ledger alone (`JOBS`), for the code that only charges or refunds objects.
 pub struct JobsRef {
-    pub jobs: &'static mut kcore::job::Jobs,
+    jobs: &'static mut kcore::job::Jobs,
     _jobs: Held<'static, kcore::job::Jobs>,
+}
+
+impl JobsRef {
+    /// The state, borrowed from the guard.
+    pub fn parts(&mut self) -> JobsParts<'_> {
+        JobsParts {
+            jobs: &mut *self.jobs,
+        }
+    }
+    /// The ledger, borrowed from the guard.
+    pub fn jobs(&mut self) -> &mut kcore::job::Jobs {
+        &mut *self.jobs
+    }
 }
 
 /// Take `JOBS` alone (not inside `get`'s three locks: taking it again would be a recursive take).
@@ -372,12 +470,40 @@ pub fn jobs() -> JobsRef {
     let mut g = JOBS.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         JobsRef {
             jobs: inside(&mut g),
             _jobs: g,
+        }
+    }
+}
+
+/// The VMO store alone (`VMO`), for the code that reads or edits only the store (a count, a pager's pending need).
+pub struct VmosRef {
+    vmos: &'static mut Vmos,
+    _vmos: Held<'static, Vmos>,
+}
+
+impl VmosRef {
+    /// The store, borrowed from the guard.
+    pub fn vmos(&mut self) -> &mut Vmos {
+        &mut *self.vmos
+    }
+}
+
+/// Take `VMO` alone (T304: for a site that needs only the store; not inside `get`'s locks, and not after `JOBS` or `FRAME`, which come after it
+/// in the order).
+#[track_caller]
+pub fn vmos() -> VmosRef {
+    let mut g = VMOS.lock();
+    // SAFETY: as in `jobs`: the reference points into the storage of the lock whose guard is stored in the same struct, declared after it; the
+    // field is private and the accessor borrows the guard, so it cannot outlive the lock.
+    unsafe {
+        VmosRef {
+            vmos: inside(&mut g),
+            _vmos: g,
         }
     }
 }
@@ -401,8 +527,8 @@ pub fn get() -> Kmem {
     let mut frame = FRAMES.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use names the field of the temporary, `kmem::get().field`, or binds it for the statement).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         Kmem {
             mm: inside(&mut frame),
@@ -415,6 +541,13 @@ pub fn get() -> Kmem {
     }
 }
 
+/// Run `f` on the three memory states under `get`'s locks (taken here, released when `f` returns): the guard lives in this frame, not the
+/// caller's (KT13), and nothing `f` is given outlives it.
+#[track_caller]
+pub fn with_mem<R>(f: impl FnOnce(MemParts<'_>) -> R) -> R {
+    f(get().parts())
+}
+
 #[track_caller]
 pub fn get_as() -> KmemAs {
     let mut vmo = VMOS.lock();
@@ -423,8 +556,8 @@ pub fn get_as() -> KmemAs {
     let mut frame = FRAMES.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         KmemAs {
             mm: inside(&mut frame),
@@ -442,9 +575,9 @@ pub fn get_as() -> KmemAs {
 /// The three memory locks and nothing else (L17 part c: the page-fault path without the big kernel lock): the same `VMO`, `JOBS`, `FRAME`
 /// as `get`, in the same order, but not the kernel's address space, which only the big lock protects.
 pub struct Mem {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
+    mm: &'static mut Mm<DirectMap>,
+    vmos: &'static mut Vmos,
+    jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then JOBS, then VMO)
     _frame: FrameHeld,
     _jobs: Held<'static, kcore::job::Jobs>,
@@ -460,8 +593,8 @@ pub fn mem() -> Mem {
     let mut frame = FRAMES.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         Mem {
             mm: inside(&mut frame),
@@ -480,8 +613,8 @@ pub fn frames() -> Frames {
     let mut frame = FRAMES.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         Frames {
             mm: inside(&mut frame),
@@ -940,7 +1073,7 @@ pub fn free_frames_accounted() -> usize {
     // counted twice or not at all)
     let read = || {
         let before = (crate::heap::pool_moves(), cache_flushes());
-        let free = get().mm.db.free_count(); // (the locks are released before the calls below)
+        let free = frames().mm().db.free_count(); // (the locks are released before the calls below)
         let sum =
             free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held();
         // (T255: and no flush of a hart's cache under way or finished meanwhile: a tight hart's safe point flushes, and a flush moves frames from

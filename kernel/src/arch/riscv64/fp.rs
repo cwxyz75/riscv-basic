@@ -656,7 +656,8 @@ fn charge_state(
     let Some(job) = job else {
         return true;
     };
-    let j = crate::kmem::jobs();
+    let mut j_g = crate::kmem::jobs();
+    let j = j_g.parts();
     if j.jobs
         .charge(job, kcore::job::Resource::KernelBytes, bytes)
         .is_err()
@@ -671,7 +672,8 @@ fn charge_state(
 /// Give back what `charge_state` charged for `tid` in `book`.
 fn credit_state(book: &mut BTreeMap<u64, (kcore::job::JobId, u64)>, tid: u64) {
     if let Some((job, bytes)) = book.remove(&tid) {
-        let j = crate::kmem::jobs();
+        let mut j_g = crate::kmem::jobs();
+        let j = j_g.parts();
         j.jobs.credit(job, kcore::job::Resource::KernelBytes, bytes);
         j.jobs.release(job);
     }

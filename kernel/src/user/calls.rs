@@ -187,7 +187,8 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
                 Some(pid) => AsLocks::one(s, pid),
                 None => AsLocks::none(),
             };
-            let k = kmem::get();
+            let mut k_g = kmem::get();
+            let k = k_g.parts();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
@@ -245,7 +246,8 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
     })();
     let ok = r.is_ok();
     locked_state(|_| {
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         k.vmos.range_end(k.mm, k.jobs, call.id, ok)
     });
     match r {
@@ -354,7 +356,8 @@ fn map_plan_in(
     n: usize,
     a: [u64; 6],
 ) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
@@ -385,7 +388,8 @@ fn map_slice_in(
     machine: &mut KernelMachine,
     (plan, undo): (&mut ksys::TablePlan, bool),
 ) -> Result<bool, Status> {
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
@@ -437,7 +441,8 @@ fn map_final_in(
     machine: &mut KernelMachine,
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
 ) -> Option<Reply> {
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
@@ -466,7 +471,8 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let mut machine = KernelMachine::default();
         let _as = AsLocks::all(s)?;
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
@@ -488,7 +494,8 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
             let _as = AsLocks::one(s, call.tpid);
-            let k = kmem::get();
+            let mut k_g = kmem::get();
+            let k = k_g.parts();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
@@ -541,7 +548,8 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let mut machine = KernelMachine::default();
         let _as = AsLocks::all(s)?;
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
@@ -562,7 +570,8 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
             let _as = AsLocks::one(s, call.tpid);
-            let k = kmem::get();
+            let mut k_g = kmem::get();
+            let k = k_g.parts();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
@@ -644,7 +653,8 @@ fn proc_call_in(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
@@ -679,7 +689,8 @@ pub(crate) fn drain_dying() {
     loop {
         let was = irq::save_and_disable();
         let more = {
-            let k = kmem::mem();
+            let mut k_g = kmem::mem();
+            let k = k_g.parts();
             k.vmos.drain_dying(k.mm, k.jobs, kcore::aspace::RANGE_STEP)
         };
         irq::restore(was);
@@ -713,7 +724,8 @@ fn cow_sync_held() {
         let Ok(_as) = AsLocks::all(s) else {
             return;
         };
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         ksys::cow_sync(&mut s.procs, k.mm, k.vmos, &mut KernelMachine::default());
     });
 }
@@ -727,7 +739,8 @@ pub(super) fn process_create(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         let handle = ksys::process_create(
             s,
             k.mm,
@@ -785,7 +798,8 @@ fn process_start_steps(
 /// `ksys::process_start` with the system library mapped from this machine's memory (the memory locks are held only in this frame).
 #[inline(never)]
 fn start_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::Spawn, Status> {
-    let mut k = kmem::get();
+    let mut k_g = kmem::get();
+    let mut k = k_g.parts();
     super::syslib::ensure(&mut k);
     let mut lib = super::syslib::KernelLib {
         mm: &mut *k.mm,
@@ -920,7 +934,8 @@ fn spawn_in(
     creator: kcore::sched::Prio,
     a: [u64; 6],
 ) -> Result<ksys::Spawn, Status> {
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     ksys::thread_spawn(s, k.mm, k.vmos, k.jobs, me, creator, a)
 }
 
@@ -954,7 +969,7 @@ pub(super) fn pager_create_call() -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (p, c) =
-            ksys::pager::pager_create(s, kmem::jobs().jobs, me).map_err(|e| (e, None, None))?;
+            ksys::pager::pager_create(s, kmem::jobs().jobs(), me).map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
 }
@@ -975,7 +990,8 @@ pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
 fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
     let me = caller_pid(s)?;
     let _as = AsLocks::all(s)?;
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     ksys::pager::pager_supply(
         s,
         k.mm,
@@ -992,8 +1008,7 @@ fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
 pub(super) fn pager_fail_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let k = kmem::get();
-        ksys::pager::pager_fail(s, k.vmos, me, a).map_err(|e| (e, None, None))?;
+        ksys::pager::pager_fail(s, kmem::vmos().vmos(), me, a).map_err(|e| (e, None, None))?;
         Ok((None, None))
     });
     super::waits::wake_pager_waiters();
@@ -1011,7 +1026,7 @@ pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
         } else {
             ksys::exception::Target::Process(a[0])
         };
-        let h = ksys::exception::exception_channel(s, kmem::jobs().jobs, me, target)
+        let h = ksys::exception::exception_channel(s, kmem::jobs().jobs(), me, target)
             .map_err(|e| (e, None, None))?;
         Ok((Some(h), None))
     })
@@ -1037,7 +1052,7 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
 pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, kmem::jobs().jobs, me, a[0], a[1])
+        ksys::exception::exception_resume(s, kmem::jobs().jobs(), me, a[0], a[1])
             .map_err(|e| (e, None, None))
     })?;
     act_on_resolution(Some(r));
@@ -1210,7 +1225,8 @@ fn copy_state_in(
     len: usize,
 ) -> Result<alloc::vec::Vec<u8>, Status> {
     let _as = AsLocks::one(s, me);
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let caller = s.procs.get_mut(&me).ok_or(Status::BadState)?;
     kcore::usercopy::copy_from_user(caller.aspace.held_mut(), k.mm, k.vmos, k.jobs, buf, len)
 }
@@ -1320,7 +1336,8 @@ fn fp_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
 #[inline(never)]
 fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
     let _as = AsLocks::one(s, me);
-    let k = kmem::get();
+    let mut k_g = kmem::get();
+    let k = k_g.parts();
     let caller = s.procs.get_mut(&me).ok_or((Status::BadState, None, None))?;
     kcore::usercopy::copy_to_user(caller.aspace.held_mut(), k.mm, k.vmos, k.jobs, buf, bytes)
         .map_err(|e| (e, None, None))?;
@@ -1361,7 +1378,7 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
         let (tid, prio, flags) = ksys::thread_set_sched_target(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs,
+            kmem::jobs().jobs(),
             me,
             thread::current(),
             a,
@@ -1409,7 +1426,8 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
 /// `thread::priority_of` takes the big kernel lock, which comes before it.)
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
-    let jobs = kmem::jobs();
+    let mut jobs_g = kmem::jobs();
+    let jobs = jobs_g.parts();
     let job = ksys::job_set_sched(&s.objs, &s.procs, jobs.jobs, me, a)?;
     thread::job_sched().sync_budgets(jobs.jobs);
     Ok(job)
@@ -1423,7 +1441,8 @@ fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
     while let Some((&tid, t)) = s.threads.range(after.saturating_add(1)..).next() {
         after = tid;
         let max = {
-            let jobs = kmem::jobs();
+            let mut jobs_g = kmem::jobs();
+            let jobs = jobs_g.parts();
             let Some(pj) = s.procs.get(&t.pid).map(|p| p.job) else {
                 continue;
             };
@@ -1447,7 +1466,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let (job, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (job, me_inside) =
-            ksys::job_kill_begin(&s.objs, &s.procs, kmem::jobs().jobs, me, Handle(a[0]))
+            ksys::job_kill_begin(&s.objs, &s.procs, kmem::jobs().jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
         Ok((job, me_inside, me))
     })?;
@@ -1459,7 +1478,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         ksys::job_kill_next(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs,
+            kmem::jobs().jobs(),
             me,
             Handle(a[0]),
             job,
