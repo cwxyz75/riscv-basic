@@ -18,21 +18,22 @@ use alloc::vec::Vec;
 /// lazily backed and not yet mapped.
 fn resolve<M: PhysMem>(
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
     access: Access,
 ) -> Result<u64, Status> {
     let page = va & !(PAGE_SIZE - 1);
-    let mut t = aspace.table().translate(mm, page);
+    let mut t = aspace.table().translate(mem.mm(), page);
     // a page mapped read-only under a writable region is shared copy-on-write (MM8): the fault path makes the writer's own copy
     let cow = access == Access::Write && t.is_some_and(|t| !t.perms.write);
     if t.is_none() || cow {
+        // (the fault runs under the family of the region's VMO, T305 B)
+        let (vmo, key) = aspace.family_at(page).unwrap_or((0, 0));
+        let s = mem.fam_keyed(vmo, key);
         aspace
-            .handle_fault(mm, vmos, jobs, page, access)
+            .handle_fault(s.mm, s.vmos, s.jobs, page, access)
             .map_err(|e| fault_status(&e))?;
-        t = aspace.table().translate(mm, page);
+        t = aspace.table().translate(mem.mm(), page);
     }
     let t = t.ok_or(Status::InvalidArgs)?;
     let allowed = t.perms.user
@@ -43,7 +44,7 @@ fn resolve<M: PhysMem>(
         };
     // device memory (an MMIO mapping) is reachable by user code only, never through the
     // kernel's direct map
-    if !allowed || !mm.db.is_managed(t.pfn) {
+    if !allowed || !mem.mm().db.is_managed(t.pfn) {
         return Err(Status::InvalidArgs);
     }
     Ok((t.pfn << 12) | (va & (PAGE_SIZE - 1)))
@@ -93,12 +94,22 @@ pub fn read_user_u32<M: PhysMem>(
     jobs: &mut Jobs,
     va: u64,
 ) -> Result<u32, Status> {
+    read_user_u32_in(aspace, &mut crate::vmofam::Single::new(mm, vmos, jobs), va)
+}
+
+/// `read_user_u32`, each page faulted in under the family of its region's VMO (T305 B).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: (pa & 4) * 8 is 0 or 32, below the shift width of a u64
+pub fn read_user_u32_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u32, Status> {
     if va & 3 != 0 {
         return Err(Status::InvalidArgs);
     }
     check_range(va, 4)?;
-    let pa = resolve(aspace, mm, vmos, jobs, va, Access::Read)?;
-    let word = mm.mem.read_u64(pa & !7);
+    let pa = resolve(aspace, mem, va, Access::Read)?;
+    let word = mem.mm().mem.read_u64(pa & !7);
     Ok((word >> ((pa & 4) * 8)) as u32)
 }
 
@@ -112,11 +123,20 @@ pub fn resolve_user_word<M: PhysMem>(
     jobs: &mut Jobs,
     va: u64,
 ) -> Result<u64, Status> {
+    resolve_user_word_in(aspace, &mut crate::vmofam::Single::new(mm, vmos, jobs), va)
+}
+
+/// `resolve_user_word`, each page faulted in under the family of its region's VMO (T305 B).
+pub fn resolve_user_word_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u64, Status> {
     if va & 3 != 0 {
         return Err(Status::InvalidArgs);
     }
     check_range(va, 4)?;
-    resolve(aspace, mm, vmos, jobs, va, Access::Read)
+    resolve(aspace, mem, va, Access::Read)
 }
 
 /// `resolve_user_word` for a word the kernel will write (a PI futex's lock word, L23): the page must be writable by the user, and a copy-on-write
@@ -128,11 +148,20 @@ pub fn resolve_user_word_for_write<M: PhysMem>(
     jobs: &mut Jobs,
     va: u64,
 ) -> Result<u64, Status> {
+    resolve_user_word_for_write_in(aspace, &mut crate::vmofam::Single::new(mm, vmos, jobs), va)
+}
+
+/// `resolve_user_word_for_write`, each page faulted in under the family of its region's VMO (T305 B).
+pub fn resolve_user_word_for_write_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u64, Status> {
     if va & 3 != 0 {
         return Err(Status::InvalidArgs);
     }
     check_range(va, 4)?;
-    resolve(aspace, mm, vmos, jobs, va, Access::Write)
+    resolve(aspace, mem, va, Access::Write)
 }
 
 /// Read `len` bytes at user address `va`. A zero length succeeds without looking at `va`.
@@ -142,6 +171,22 @@ pub fn copy_from_user<M: PhysMem>(
     mm: &mut Mm<M>,
     vmos: &mut Vmos,
     jobs: &mut Jobs,
+    va: u64,
+    len: usize,
+) -> Result<Vec<u8>, Status> {
+    copy_from_user_in(
+        aspace,
+        &mut crate::vmofam::Single::new(mm, vmos, jobs),
+        va,
+        len,
+    )
+}
+
+/// `copy_from_user`, each page faulted in under the family of its region's VMO (T305 B).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
+pub fn copy_from_user_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
     len: usize,
 ) -> Result<Vec<u8>, Status> {
@@ -156,8 +201,8 @@ pub fn copy_from_user<M: PhysMem>(
     while done < len {
         let at = va + done as u64;
         let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
-        let pa = resolve(aspace, mm, vmos, jobs, at, Access::Read)?;
-        mm.mem.read_bytes(pa, &mut out[done..done + n]);
+        let pa = resolve(aspace, mem, at, Access::Read)?;
+        mem.mm().mem.read_bytes(pa, &mut out[done..done + n]);
         done += n;
     }
     Ok(out)
@@ -174,6 +219,22 @@ pub fn copy_to_user<M: PhysMem>(
     va: u64,
     data: &[u8],
 ) -> Result<(), Status> {
+    copy_to_user_in(
+        aspace,
+        &mut crate::vmofam::Single::new(mm, vmos, jobs),
+        va,
+        data,
+    )
+}
+
+/// `copy_to_user`, each page faulted in under the family of its region's VMO (T305 B).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow; done < data.len() bounds every slice and sum; the page list was reserved for len / PAGE_SIZE + 2 entries
+pub fn copy_to_user_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    data: &[u8],
+) -> Result<(), Status> {
     if data.is_empty() {
         return Ok(());
     }
@@ -186,12 +247,12 @@ pub fn copy_to_user<M: PhysMem>(
     while done < data.len() {
         let at = va + done as u64;
         let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(data.len() - done);
-        pages.push((resolve(aspace, mm, vmos, jobs, at, Access::Write)?, n));
+        pages.push((resolve(aspace, mem, at, Access::Write)?, n));
         done += n;
     }
     let mut at = 0;
     for (pa, n) in pages {
-        mm.mem.write_bytes(pa, &data[at..at + n]);
+        mem.mm().mem.write_bytes(pa, &data[at..at + n]);
         at += n;
     }
     Ok(())
@@ -210,6 +271,22 @@ pub fn verify_writable<M: PhysMem>(
     va: u64,
     len: usize,
 ) -> Result<(), Status> {
+    verify_writable_in(
+        aspace,
+        &mut crate::vmofam::Single::new(mm, vmos, jobs),
+        va,
+        len,
+    )
+}
+
+/// `verify_writable`, each page faulted in under the family of its region's VMO (T305 B).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: check_range proved va + len does not overflow; done < len bounds the sums
+pub fn verify_writable_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    len: usize,
+) -> Result<(), Status> {
     if len == 0 {
         return Ok(());
     }
@@ -217,7 +294,7 @@ pub fn verify_writable<M: PhysMem>(
     let mut done = 0;
     while done < len {
         let at = va + done as u64;
-        resolve(aspace, mm, vmos, jobs, at, Access::Write)?;
+        resolve(aspace, mem, at, Access::Write)?;
         done += ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
     }
     Ok(())

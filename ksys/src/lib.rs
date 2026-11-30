@@ -70,13 +70,13 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::{AddressSpace, Vmos};
+use kcore::aspace::AddressSpace;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, ReadError};
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user, copy_to_user, verify_writable};
-use kcore::Mm;
+use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
+use kcore::vmofam::MemAccess;
 
 /// The failure half of a syscall's reply: the status and the two result registers some errors carry.
 pub type ReplyErr = (Status, Option<u64>, Option<u64>);
@@ -122,9 +122,8 @@ pub struct Ctx<'a, M: PhysMem> {
     /// The job the process's new objects are charged to (the ledger is `jobs`).
     pub job: JobId,
     pub aspace: &'a mut AddressSpace,
-    pub mm: &'a mut Mm<M>,
-    pub vmos: &'a mut Vmos,
-    pub jobs: &'a mut Jobs,
+    /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
+    pub mem: &'a mut dyn MemAccess<M>,
     pub faults: Faults,
     /// The processors that are online (`job_info` 7).
     pub harts_online: u64,
@@ -355,8 +354,8 @@ fn ipc_socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
     let len = a[2] as usize;
     ipc::socket_write_check(c.objs, c.handles, h(a, 0), len)?;
-    let data = copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], len)?;
-    ipc::socket_write_in(c.objs, c.handles, h(a, 0), &data, c.jobs)
+    let data = copy_from_user_in(c.aspace, &mut *c.mem, a[1], len)?;
+    ipc::socket_write_in(c.objs, c.handles, h(a, 0), &data, c.mem.jobs())
 }
 
 /// `socket_write` with its bytes staged (T215, T304): the same checks and write as [`socket_write`], over the ledger alone.
@@ -373,7 +372,7 @@ fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok((claim, n, true)) => return defer_socket_read(c.objs, &mut c.deferred, a, claim, n),
         Err(e) => return fail(e),
     };
-    match commit_socket(c.objs, c.handles, c.jobs, h(a, 0), &claim, n) {
+    match commit_socket(c.objs, c.handles, c.mem.jobs(), h(a, 0), &claim, n) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -392,15 +391,28 @@ fn socket_read_copy<M: PhysMem>(
 ) -> Result<(ipc::ReadClaim, usize, bool), Status> {
     let max = a[2] as usize;
     let (claim, n) = ipc::socket_claim(c.objs, c.handles, h(a, 0), max)?;
-    verify_writable(c.aspace, c.mm, c.vmos, c.jobs, a[1], n)?;
+    verify_writable_in(c.aspace, &mut *c.mem, a[1], n)?;
     if c.defer_out && n >= OUTSIDE_COPY_MIN {
         return Ok((claim, n, true));
     }
-    if let Some((x, y)) = ipc::claimed_stream(c.objs, &claim, n) {
-        copy_to_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], x)?;
-        copy_to_user(c.aspace, c.mm, c.vmos, c.jobs, a[1] + x.len() as u64, y)?;
-    }
+    socket_copy_out(c, &claim, n, a[1])?;
     Ok((claim, n, false))
+}
+
+/// The claimed bytes of a socket read copied to `at` (the two halves of the ring). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `socket_read_copy`
+#[inline(never)]
+fn socket_copy_out<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    claim: &ipc::ReadClaim,
+    n: usize,
+    at: u64,
+) -> Result<(), Status> {
+    if let Some((x, y)) = ipc::claimed_stream(c.objs, claim, n) {
+        copy_to_user_in(c.aspace, &mut *c.mem, at, x)?;
+        copy_to_user_in(c.aspace, &mut *c.mem, at + x.len() as u64, y)?;
+    }
+    Ok(())
 }
 
 /// A big socket read left for the caller to copy out with the object lock let go (T215): the claimed bytes copied into `deferred`.
@@ -488,8 +500,8 @@ fn message_in<M: PhysMem>(
     nhandles: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), Status> {
     Ok((
-        copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[1], nbytes)?,
-        copy_from_user(c.aspace, c.mm, c.vmos, c.jobs, a[3], nhandles * 8)?,
+        copy_from_user_in(c.aspace, &mut *c.mem, a[1], nbytes)?,
+        copy_from_user_in(c.aspace, &mut *c.mem, a[3], nhandles * 8)?,
     ))
 }
 
@@ -529,7 +541,7 @@ fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Sta
         h(a, 0),
         &data,
         &handle_list(&raw)?,
-        c.jobs,
+        c.mem.jobs(),
     )
     .map(|_| ())
 }
@@ -550,9 +562,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
         c.objs,
         c.handles,
         c.aspace,
-        c.mm,
-        c.vmos,
-        c.jobs,
+        &mut *c.mem,
         h(a, 0),
         txid,
         bytes_at,
@@ -571,6 +581,26 @@ pub enum Committed {
     Moved,
 }
 
+/// `read_message`'s claim: the message's length and handle count, or the read's refusal as the call's reply. A frame of its own (KT13).
+#[inline(never)]
+fn claim_message(
+    objs: &mut Kobjs,
+    handles: &mut HandleTable,
+    ch: Handle,
+    txid: Option<u32>,
+    (max_bytes, max_handles): (usize, usize),
+) -> Result<(ipc::ReadClaim, usize, usize), ReplyErr> {
+    match ipc::channel_claim(objs, handles, ch, txid, max_bytes, max_handles) {
+        Ok(c) => Ok(c),
+        Err(ReadError::TooSmall { bytes, handles }) => Err((
+            Status::BufferTooSmall,
+            Some(bytes as u64),
+            Some(handles as u64),
+        )),
+        Err(ReadError::Status(st)) => Err((st, None, None)),
+    }
+}
+
 /// A channel read, claim to commit (OD161: peek, copy, commit). The destinations are checked against the *actual* message (not the declared
 /// capacity) after the read's status is known and before anything is taken, so BUFFER_TOO_SMALL and SHOULD_WAIT win over a bad pointer and a
 /// generous `max_bytes` needs no generous mapping. A small message is copied out and taken here, under the caller's locks; a big one with
@@ -581,9 +611,7 @@ pub(crate) fn read_message<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     ch: Handle,
     txid: Option<u32>,
     bytes_at: u64,
@@ -594,20 +622,10 @@ pub(crate) fn read_message<M: PhysMem>(
     deferred: &mut Option<Deferred>,
 ) -> Reply {
     let (claim, nbytes, nhandles) =
-        match ipc::channel_claim(objs, handles, ch, txid, max_bytes, max_handles) {
-            Ok(c) => c,
-            Err(ReadError::TooSmall { bytes, handles }) => {
-                return Err((
-                    Status::BufferTooSmall,
-                    Some(bytes as u64),
-                    Some(handles as u64),
-                ))
-            }
-            Err(ReadError::Status(st)) => return fail(st),
-        };
+        claim_message(objs, handles, ch, txid, (max_bytes, max_handles))?;
     let copy = read_copy(
         objs,
-        (aspace, mm, vmos, jobs),
+        (aspace, &mut *mem),
         (bytes_at, handles_at),
         (ch, claim, nbytes, nhandles),
         defer_out,
@@ -618,9 +636,21 @@ pub(crate) fn read_message<M: PhysMem>(
         Ok(true) => return Ok((Some(nbytes as u64), Some(nhandles as u64))),
         Ok(false) => {}
     }
-    match commit_channel(
-        objs, handles, aspace, mm, vmos, jobs, ch, &claim, handles_at,
-    ) {
+    commit_reply(objs, handles, aspace, mem, ch, &claim, handles_at)
+}
+
+/// `read_message`'s commit of a message copied out here, as the call's reply. A frame of its own (KT13).
+#[inline(never)]
+fn commit_reply<M: PhysMem>(
+    objs: &mut Kobjs,
+    handles: &mut HandleTable,
+    aspace: &mut AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    ch: Handle,
+    claim: &ipc::ReadClaim,
+    handles_at: u64,
+) -> Reply {
+    match commit_channel(objs, handles, aspace, mem, ch, claim, handles_at) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -633,14 +663,14 @@ pub(crate) fn read_message<M: PhysMem>(
 #[inline(never)]
 fn read_copy<M: PhysMem>(
     objs: &Kobjs,
-    (aspace, mm, vmos, jobs): (&mut AddressSpace, &mut Mm<M>, &mut Vmos, &mut Jobs),
+    (aspace, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     (bytes_at, handles_at): (u64, u64),
     (ch, claim, nbytes, nhandles): (Handle, ipc::ReadClaim, usize, usize),
     defer_out: bool,
     deferred: &mut Option<Deferred>,
 ) -> Result<bool, Status> {
-    verify_writable(aspace, mm, vmos, jobs, bytes_at, nbytes)?;
-    verify_writable(aspace, mm, vmos, jobs, handles_at, nhandles * 8)?;
+    verify_writable_in(aspace, mem, bytes_at, nbytes)?;
+    verify_writable_in(aspace, mem, handles_at, nhandles * 8)?;
     if defer_out && nbytes >= OUTSIDE_COPY_MIN {
         return defer_channel_read(
             objs,
@@ -650,7 +680,7 @@ fn read_copy<M: PhysMem>(
         );
     }
     let bytes = ipc::claimed_bytes(objs, &claim).unwrap_or(&[]);
-    copy_to_user(aspace, mm, vmos, jobs, bytes_at, bytes)?;
+    copy_to_user_in(aspace, mem, bytes_at, bytes)?;
     Ok(false)
 }
 
@@ -681,15 +711,13 @@ fn defer_channel_read(
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= MAX_MSG_HANDLES, so the slice is inside `words`
 fn put_handle_words<M: PhysMem>(
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     at: u64,
     hs: &[Handle],
 ) -> Result<(), Status> {
     let mut words = [0u8; MAX_MSG_HANDLES * 8];
     let n = handle_words(&mut words, hs);
-    copy_to_user(aspace, mm, vmos, jobs, at, &words[..n * 8])
+    copy_to_user_in(aspace, mem, at, &words[..n * 8])
 }
 
 /// The words of `put_handle_words` (a frame of its own: KT13): how many handles were written.
@@ -708,16 +736,20 @@ fn commit_channel<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     ch: Handle,
     claim: &ipc::ReadClaim,
     handles_at: u64,
 ) -> Committed {
-    match ipc::channel_commit(objs, handles, ch, claim, jobs, |hs, jobs| {
-        put_handle_words(aspace, mm, vmos, jobs, handles_at, hs)
-    }) {
+    match ipc::channel_commit_with(
+        objs,
+        handles,
+        ch,
+        claim,
+        mem,
+        |hs, mem| put_handle_words(aspace, mem, handles_at, hs),
+        |mem| mem.jobs(),
+    ) {
         Ok(r) => Committed::Done(Ok((
             Some(r.data.len() as u64),
             Some(r.handles.len() as u64),
@@ -748,9 +780,7 @@ fn commit_socket(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at + len <= d.data.len() (the slice's own bound), and bytes_at + at stays in the range verify_writable checked
 pub fn deferred_copy<M: PhysMem>(
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     d: &Deferred,
     at: usize,
     len: usize,
@@ -759,7 +789,7 @@ pub fn deferred_copy<M: PhysMem>(
         .data
         .get(at..at.saturating_add(len))
         .ok_or(Status::InvalidArgs)?;
-    copy_to_user(aspace, mm, vmos, jobs, d.bytes_at + at as u64, part)
+    copy_to_user_in(aspace, mem, d.bytes_at + at as u64, part)
 }
 
 /// The commit of a deferred read (OD161), with the object lock taken again after the copy: the message the claim named is taken (its handles
@@ -770,23 +800,15 @@ pub fn deferred_commit<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
     aspace: &mut AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     d: &Deferred,
 ) -> Committed {
     match d.read {
-        DeferredRead::Channel { ch, claim } => commit_channel(
-            objs,
-            handles,
-            aspace,
-            mm,
-            vmos,
-            jobs,
-            ch,
-            &claim,
-            d.handles_at,
-        ),
-        DeferredRead::Socket { h, claim, n } => commit_socket(objs, handles, jobs, h, &claim, n),
+        DeferredRead::Channel { ch, claim } => {
+            commit_channel(objs, handles, aspace, mem, ch, &claim, d.handles_at)
+        }
+        DeferredRead::Socket { h, claim, n } => {
+            commit_socket(objs, handles, mem.jobs(), h, &claim, n)
+        }
     }
 }

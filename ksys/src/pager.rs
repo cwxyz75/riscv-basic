@@ -7,12 +7,13 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::{PagerNeed, VmoError, Vmos};
+use kcore::aspace::{PagerNeed, VmoError};
 use kcore::ipc::{self, Quota};
 use kcore::job::Jobs;
 use kcore::pager::Outcome;
 use kcore::pagetable::PhysMem;
 use kcore::sched::Tid;
+use kcore::vmofam::MemAccess;
 use kcore::Mm;
 
 fn map_vmo_error(e: VmoError) -> Status {
@@ -101,9 +102,9 @@ fn pager_make(
 }
 
 /// What a supply or a failure needs of its arguments: the pager, the VMO (one of that pager's), and the page range.
-fn range(
+fn range<M: PhysMem>(
     us: &UserState,
-    vmos: &Vmos,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, u64), Status> {
@@ -114,35 +115,46 @@ fn range(
     if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
     }
-    // (a VMO of another pager is not this pager's to fill)
+    let (first, count) = pager_window(mem.fam(vmo).vmos, pager, vmo, offset / 4096, length / 4096)?;
+    Ok((pager, vmo, first, count))
+}
+
+/// `range`'s VMO checks: one of this pager's (a VMO of another pager is not this pager's to fill), and the pages inside it. A frame of its own
+/// (KT13).
+#[inline(never)]
+fn pager_window(
+    vmos: &kcore::aspace::Vmos,
+    pager: u64,
+    vmo: u64,
+    first: u64,
+    count: u64,
+) -> Result<(u64, u64), Status> {
     match vmos.pager_of(vmo) {
         Some((p, _)) if p == pager => {}
         Some(_) => return Err(Status::AccessDenied),
         None => return Err(Status::InvalidArgs),
     }
-    let (first, count) = (offset / 4096, length / 4096);
     let size = vmos.pages(vmo).ok_or(Status::BadHandle)?;
     if first.checked_add(count).is_none_or(|end| end > size) {
         return Err(Status::InvalidArgs);
     }
-    Ok((pager, vmo, first, count))
+    Ok((first, count))
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)`: move the pages of `source` (an anonymous VMO of the caller's, WRITE) to
 /// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. Returns the threads to wake.
 pub fn pager_supply<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     machine: &mut impl Machine,
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let (pager, vmo, first, count, src, sfirst) = supply_args(us, vmos, me, &a)?;
+    let (pager, vmo, first, count, src, sfirst) = supply_args(us, mem, me, &a)?;
     // the source's pages leave every address space that maps them, and every hart drops its translation, before the frames change owner
-    unmap_everywhere(us, mm, machine, (src, sfirst, count));
-    let (moved, err) = match vmos.supply(mm, jobs, vmo, first, count, src, sfirst) {
+    unmap_everywhere(us, mem.mm(), machine, (src, sfirst, count));
+    // (two phases, T305 B: the frames leave the source under its family and enter the pager's VMO under the other)
+    let (moved, err) = match kcore::vmofam::supply(mem, (vmo, first), count, (src, sfirst)) {
         Ok(n) => (n, None),
         Err((n, e)) => (n, Some(e)),
     };
@@ -158,13 +170,13 @@ pub fn pager_supply<M: PhysMem>(
 /// and the source and its first page. A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
-fn supply_args(
+fn supply_args<M: PhysMem>(
     us: &UserState,
-    vmos: &Vmos,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, u64, u64, u64), Status> {
-    let (pager, vmo, first, count) = range(us, vmos, me, a)?;
+    let (pager, vmo, first, count) = range(us, mem, me, a)?;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     let src = ipc::vmo_of(&us.objs, &caller.handles, Handle(a[4]), Rights::WRITE)?;
     let soffset = a[5];
@@ -175,17 +187,35 @@ fn supply_args(
     if src == vmo {
         return Err(Status::InvalidArgs);
     }
-    // V1: a process of another job than the source's holds its mapping on the promise that touching it never fails; taking pages from under
-    // it would break that (as `vmo_decommit` refuses)
-    let src_job = vmos.job_of(src).ok_or(Status::BadHandle)?;
-    if vmos.maps_other_job(src, sfirst, count, src_job, &|o| {
-        us.procs.get(&o).map(|p| p.job)
-    }) {
-        return Err(Status::BadState);
-    }
-    vmos.supply_check(vmo, first, count, src, sfirst)
-        .map_err(map_vmo_error)?;
+    supply_sides(us, mem, (vmo, first), count, (src, sfirst))?;
     Ok((pager, vmo, first, count, src, sfirst))
+}
+
+/// `supply_args`'s checks of the two VMOs, each side read under its own family; the refusals come in the order of a single store's
+/// `supply_check`. V1: a process of another job than the source's holds its mapping on the promise that touching it never fails; taking pages
+/// from under it would break that (as `vmo_decommit` refuses). A frame of its own (KT13).
+#[inline(never)]
+fn supply_sides<M: PhysMem>(
+    us: &UserState,
+    mem: &mut dyn MemAccess<M>,
+    (vmo, first): (u64, u64),
+    count: u64,
+    (src, sfirst): (u64, u64),
+) -> Result<(), Status> {
+    let d = mem.fam(vmo).vmos.supply_side(vmo, first, count);
+    let f = mem.fam(src);
+    let s = f.vmos.supply_side(src, sfirst, count);
+    let others = f.vmos.job_of(src).map(|src_job| {
+        f.vmos.maps_other_job(src, sfirst, count, src_job, &|o| {
+            us.procs.get(&o).map(|p| p.job)
+        })
+    });
+    match others {
+        None => return Err(Status::BadHandle),
+        Some(true) => return Err(Status::BadState),
+        Some(false) => {}
+    }
+    kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
 }
 
 /// Pages `first .. first + count` of VMO `vmo` leave every address space that maps them, and every hart drops its translations.
@@ -209,8 +239,13 @@ fn unmap_everywhere<M: PhysMem>(
 
 /// `pager_fail(pager, vmo, offset, length, status)`: the pager cannot supply these pages; the threads waiting for them fail with `status`
 /// (a faulting thread takes a PAGER exception, a kernel copy returns it). Returns the threads to wake.
-pub fn pager_fail(us: &mut UserState, vmos: &Vmos, me: u64, a: [u64; 6]) -> Result<(), Status> {
-    let (pager, vmo, first, count) = range(us, vmos, me, &a)?;
+pub fn pager_fail<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(), Status> {
+    let (pager, vmo, first, count) = range(us, mem, me, &a)?;
     // (a failure the reader can act on: not OK, and not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[4] as i64)
         .ok()
@@ -232,7 +267,7 @@ pub fn pager_destroyed(us: &mut UserState, id: u64) {
 
 /// Write the requests of `pager` that have not been written yet (its channel was full), oldest first, until one does not fit. Returns the
 /// threads to wake if the pager's channel turned out to have no reader any more (every wait for its pages fails).
-pub fn pager_flush(us: &mut UserState, vmos: &Vmos, jobs: &mut Jobs, pager: u64) {
+pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
     let Some(&end) = us.pager_ends.get(&pager) else {
         return;
     };
@@ -246,7 +281,7 @@ pub fn pager_flush(us: &mut UserState, vmos: &Vmos, jobs: &mut Jobs, pager: u64)
             pagers,
             ..
         } = us;
-        let Some((_, key)) = vmos.pager_of(r.vmo) else {
+        let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
             pagers.sent(pager); // (its VMO is gone: nobody can need the page)
             continue;
         };
@@ -258,7 +293,7 @@ pub fn pager_flush(us: &mut UserState, vmos: &Vmos, jobs: &mut Jobs, pager: u64)
         for w in [key, r.page.saturating_mul(4096), 4096, abi::pager::READ, 0] {
             msg.extend_from_slice(&w.to_le_bytes());
         }
-        match ipc::channel_write_in(objs, ktable, end, &msg, &[], jobs) {
+        match ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.jobs()) {
             Ok(()) => pagers.sent(pager),
             // (full, or the pager's job has no room for the message: the request stays pending and the waiter's wait goes on)
             Err(_) => return,
@@ -268,15 +303,14 @@ pub fn pager_flush(us: &mut UserState, vmos: &Vmos, jobs: &mut Jobs, pager: u64)
 
 /// A thread is about to wait for `need`: register it and queue the request (once per page, however many wait). `Err` when the pager is gone
 /// (the access fails). Returns the threads to wake (if writing the request found the pager's channel closed, that includes this one).
-pub fn pager_wait_begin(
+pub fn pager_wait_begin<M: PhysMem>(
     us: &mut UserState,
-    vmos: &Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     tid: Tid,
     need: PagerNeed,
 ) -> Result<(), Status> {
     // (a page supplied since the call found it missing, or a VMO that is gone, is nothing to wait for)
-    if !vmos.still_needed(need) {
+    if !mem.fam(need.vmo).vmos.still_needed(need) {
         return Ok(());
     }
     // a pager whose channel has no reader is dead, whether or not it has anything to write
@@ -287,7 +321,7 @@ pub fn pager_wait_begin(
         }
     }
     us.pagers.wait(tid, need.pager, need.vmo, need.page)?;
-    pager_flush(us, vmos, jobs, need.pager);
+    pager_flush(us, mem, need.pager);
     Ok(())
 }
 

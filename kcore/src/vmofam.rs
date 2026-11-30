@@ -1,0 +1,597 @@
+//! VMO families and how code reaches them (T305 B, KERNEL-V1-SPEC 4.3 and its amendment of 2026-11-30, OD213 (7)).
+//!
+//! A **family** is a VMO and everything made from it by `vmo_create_child` (its children, their hidden nodes). Each family is a store of its
+//! own (`Vmos::new_family`), and in the kernel each is behind a lock of its own (class `VMO`, one instance per family, never two held): unrelated
+//! families do not contend. What belongs to no family (which tags are in use, the families that owe a drain or a copy sync, the pager-need slot,
+//! the DMA total, the frames in transit between two families) is the holder's, under the leaf class `VMOSTORE`.
+//!
+//! Code that works on VMOs reaches them through [`MemAccess`]: a **section** ([`Sec`]) is one family's store with the job ledger and the frame
+//! database, and asking for another family ends the section before (in the kernel: the family's lock is let go after `JOBS` and `FRAME`, which
+//! come after it in the order, so a section is always taken family first). Nothing that borrowed a section outlives it (the borrow checker
+//! holds that).
+//!
+//! * [`Single`]: every VMO in one store (`Vmos::new`), every section that store: the host tests' shape and the reference the family split must
+//!   agree with.
+//! * [`Families`]: a store per family, as the kernel has them, without locks (the host tests of the routing, and the model checkers').
+//! * the kernel's own (`kernel/src/vmofam.rs`), with the locks.
+//!
+//! [`FamSlots`] hands out the families' tags (generations, and slots retired at the end of theirs, CNT1), for the kernel and [`Families`] alike.
+//! [`supply`] is `pager_supply` in two phases over a [`MemAccess`], one family at a time.
+
+use crate::aspace::{VmoError, VmoTotals, Vmos, RANGE_STEP};
+use crate::frame::Pfn;
+use crate::job::{JobId, Jobs};
+use crate::pagetable::PhysMem;
+use crate::Mm;
+use abi::status::Status;
+use alloc::vec::Vec;
+
+/// One family's section: its store, the job ledger and the frame database, borrowed together.
+pub struct Sec<'a, M: PhysMem> {
+    pub mm: &'a mut Mm<M>,
+    pub vmos: &'a mut Vmos,
+    pub jobs: &'a mut Jobs,
+}
+
+/// How code reaches VMOs, the ledger and the frames (see the module's text). Every method may end the section held before; what a method
+/// returns borrows the accessor, so nothing of an ended section can be used.
+pub trait MemAccess<M: PhysMem> {
+    /// The section of the family of VMO `id`, its store found by `key` when that is not 0 (a region's `family_key`: the kernel then reaches the
+    /// family with no store lock, the region's reference keeping it alive) or else by the id's tag. An id of no family gets a section over an
+    /// empty store (every operation on the id then answers as for a VMO that is gone).
+    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, M>;
+    /// A section of a new family, for a VMO about to be made (`create`, `create_in`, `create_pager_in`, ...). The family exists from now on: a
+    /// later `fam` of the id made finds it. One that is still empty when its section ends goes again. `NoMemory` when there is no room for it.
+    fn fresh(&mut self) -> Result<Sec<'_, M>, Status>;
+    /// The job ledger (`JOBS`), with the family held now if there is one.
+    fn jobs(&mut self) -> &mut Jobs;
+    /// The frame database (`FRAME`), with what is held now.
+    fn mm(&mut self) -> &mut Mm<M>;
+    /// Both.
+    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>);
+    /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
+    /// ledger's audit counts them (J6): called with the frame database held, in the section that moved them.
+    fn transit(&mut self, delta: i64);
+    /// The section of the next family whose copy log has entries (COW1: `invalidate_copies` empties it), `None` when no family has one. A
+    /// family is handed out once for each time its log filled (the kernel: the families owed a copy sync are a list under `VMOSTORE`).
+    fn copies(&mut self) -> Option<Sec<'_, M>>;
+    /// The section of the family of VMO `id`, found by its tag.
+    fn fam(&mut self, id: u64) -> Sec<'_, M> {
+        self.fam_keyed(id, 0)
+    }
+}
+
+/// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
+impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
+    fn fam_keyed(&mut self, id: u64, key: u64) -> Sec<'_, M> {
+        (**self).fam_keyed(id, key)
+    }
+    fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
+        (**self).fresh()
+    }
+    fn jobs(&mut self) -> &mut Jobs {
+        (**self).jobs()
+    }
+    fn mm(&mut self) -> &mut Mm<M> {
+        (**self).mm()
+    }
+    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
+        (**self).jobs_mm()
+    }
+    fn transit(&mut self, delta: i64) {
+        (**self).transit(delta)
+    }
+    fn copies(&mut self) -> Option<Sec<'_, M>> {
+        (**self).copies()
+    }
+}
+
+/// Every VMO in one store: every section is that store (`Vmos::new`).
+pub struct Single<'a, M: PhysMem> {
+    mm: &'a mut Mm<M>,
+    vmos: &'a mut Vmos,
+    jobs: &'a mut Jobs,
+    transit: i64,
+}
+
+impl<'a, M: PhysMem> Single<'a, M> {
+    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut Jobs) -> Single<'a, M> {
+        Single {
+            mm,
+            vmos,
+            jobs,
+            transit: 0,
+        }
+    }
+
+    /// Frames in transit now (0 between two calls).
+    pub fn in_transit(&self) -> i64 {
+        self.transit
+    }
+}
+
+impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
+    fn fam_keyed(&mut self, _id: u64, _key: u64) -> Sec<'_, M> {
+        Sec {
+            mm: &mut *self.mm,
+            vmos: &mut *self.vmos,
+            jobs: &mut *self.jobs,
+        }
+    }
+    fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
+        Ok(self.fam_keyed(0, 0))
+    }
+    fn jobs(&mut self) -> &mut Jobs {
+        &mut *self.jobs
+    }
+    fn mm(&mut self) -> &mut Mm<M> {
+        &mut *self.mm
+    }
+    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
+        (&mut *self.jobs, &mut *self.mm)
+    }
+    fn transit(&mut self, delta: i64) {
+        self.transit = self.transit.saturating_add(delta);
+    }
+    fn copies(&mut self) -> Option<Sec<'_, M>> {
+        if self.vmos.has_copies() {
+            Some(self.fam_keyed(0, 0))
+        } else {
+            None
+        }
+    }
+}
+
+/// The kernel heap one family holds beyond its VMOs' own records, at most (T305 B): the kernel's cell (the family's store, its lock, the counts it
+/// publishes and its pins: `kernel/src/vmofam.rs` asserts `size_of::<FamCell>()` fits, with room for its three entries in the store's lists).
+/// A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
+pub const FAMILY_CELL_BYTES: usize = 384;
+
+/// Bits of a tag that name the slot (`index + 1`); the rest are the slot's generation.
+const TAG_INDEX_BITS: u32 = 20;
+/// The most families at once.
+pub const MAX_FAMILIES: usize = (1 << TAG_INDEX_BITS) - 1;
+/// The last generation of a family slot: it is retired after it (CNT1).
+const TAG_GEN_MAX: u32 = (1 << (32 - TAG_INDEX_BITS)) - 1;
+
+/// The families' tags: a slot per family alive, a generation per slot so that a tag (and every id it is the high half of) is never valid again
+/// once its family has gone, and a slot whose generation is exhausted retired, never reused (CNT1). The free slots are a list threaded through a
+/// vector kept as long as the slots, so freeing never allocates; `reserve` makes the room a new slot needs before anything changes (KT9).
+#[derive(Default)]
+pub struct FamSlots {
+    /// Per slot: its generation, and whether a family holds it.
+    gens: Vec<(u32, bool)>,
+    /// Per slot on the free list: the next free slot (index + 1, 0 for none).
+    next: Vec<u32>,
+    free_head: u32,
+    live: usize,
+}
+
+impl FamSlots {
+    pub fn new() -> FamSlots {
+        FamSlots::default()
+    }
+
+    /// Room for one more family: after `Ok`, `alloc` does not allocate.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: gens.len() < MAX_FAMILIES when a slot is added
+    pub fn reserve(&mut self) -> Result<(), Status> {
+        if self.free_head != 0 {
+            return Ok(());
+        }
+        if self.gens.len() >= MAX_FAMILIES {
+            return Err(Status::NoMemory);
+        }
+        self.gens.try_reserve(1).map_err(|_| Status::NoMemory)?;
+        self.next.try_reserve(1).map_err(|_| Status::NoMemory)
+    }
+
+    /// A tag for a new family (its slot's index is `index_of(tag)`). After `reserve`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < gens.len() == next.len(); i < MAX_FAMILIES, so i + 1 fits the index bits
+    pub fn alloc(&mut self) -> u32 {
+        let i = match (self.free_head as usize).checked_sub(1) {
+            Some(i) => {
+                self.free_head = self.next[i];
+                self.next[i] = 0;
+                i
+            }
+            None => {
+                self.gens.push((0, false));
+                self.next.push(0);
+                self.gens.len() - 1
+            }
+        };
+        self.gens[i].1 = true;
+        self.live += 1;
+        Self::tag(i, self.gens[i].0)
+    }
+
+    /// The family of `tag` has gone: its slot's generation moves on (or the slot is retired) and the slot is free again.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: index_of checked the slot; the generation is below TAG_GEN_MAX when incremented
+    pub fn free(&mut self, tag: u32) {
+        let Some(i) = self.index_of(tag) else {
+            return;
+        };
+        let g = &mut self.gens[i];
+        g.1 = false;
+        self.live -= 1;
+        if g.0 == TAG_GEN_MAX {
+            return; // (retired: its tags stay invalid for ever)
+        }
+        g.0 += 1;
+        self.next[i] = self.free_head;
+        self.free_head = i as u32 + 1;
+    }
+
+    /// The slot of a live family's tag (`None`: no family has it now).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the index bits are at least 1 when checked_sub passes
+    pub fn index_of(&self, tag: u32) -> Option<usize> {
+        let i = ((tag & ((1 << TAG_INDEX_BITS) - 1)) as usize).checked_sub(1)?;
+        let &(gen, live) = self.gens.get(i)?;
+        (live && gen == tag >> TAG_INDEX_BITS).then_some(i)
+    }
+
+    /// The tag of slot `i` at generation `gen`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < MAX_FAMILIES and gen <= TAG_GEN_MAX: the sum fits 32 bits
+    fn tag(i: usize, gen: u32) -> u32 {
+        (gen << TAG_INDEX_BITS) | (i as u32 + 1)
+    }
+
+    /// Slots ever made (the bound of `index_of`).
+    pub fn slots(&self) -> usize {
+        self.gens.len()
+    }
+
+    /// Families alive.
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    /// For tests (CNT1): the slots made from now on start at generation `gen` (the retirement of an exhausted slot is reached in a few reuses).
+    pub fn age_all(&mut self, gen: u32) {
+        for g in self.gens.iter_mut() {
+            g.0 = g.0.max(gen.min(TAG_GEN_MAX));
+        }
+    }
+}
+
+/// A store per family, as the kernel holds them, with no locks: the host tests run the system's code over it to find a VMO reached through
+/// another family's section, and the model checkers wrap its parts in their own locks.
+pub struct Families {
+    tags: FamSlots,
+    fams: Vec<Option<Vmos>>,
+    /// The store a section of an id of no family is over: always empty.
+    void: Vmos,
+    /// The shared zero frame every family shows (`ensure_zero`).
+    zero: Option<Pfn>,
+    transit: i64,
+    /// The DMA backstop over every family (`Vmos::set_dma_share` of each section: the backstop, and what is left of it).
+    dma_cap: u64,
+}
+
+impl Default for Families {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Families {
+    pub fn new() -> Families {
+        Families {
+            tags: FamSlots::new(),
+            fams: Vec::new(),
+            void: Vmos::new(),
+            zero: None,
+            transit: 0,
+            dma_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
+        }
+    }
+
+    /// Make the shared zero frame now (as the kernel does at boot), for the families made from now on.
+    pub fn ensure_zero<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
+        if self.zero.is_none() {
+            if let Some(pfn) = mm.db.alloc() {
+                mm.mem.zero_frame(pfn);
+                self.zero = Some(pfn);
+            }
+        }
+    }
+
+    /// An accessor over these families with the ledger and the frames.
+    pub fn access<'a, M: PhysMem>(
+        &'a mut self,
+        mm: &'a mut Mm<M>,
+        jobs: &'a mut Jobs,
+    ) -> FamAccess<'a, M> {
+        FamAccess {
+            fams: self,
+            mm,
+            jobs,
+            open: None,
+        }
+    }
+
+    /// The store of the family of `id`, if it is alive.
+    pub fn family(&self, id: u64) -> Option<&Vmos> {
+        let i = self.tags.index_of(Vmos::tag_of(id))?;
+        self.fams.get(i)?.as_ref()
+    }
+
+    /// Every family alive, by tag.
+    pub fn each(&self) -> impl Iterator<Item = &Vmos> {
+        self.fams.iter().flatten()
+    }
+
+    /// The sum of what every family publishes (`Vmos::totals`), and the frames in transit.
+    pub fn totals(&self) -> (VmoTotals, i64) {
+        let mut t = VmoTotals::default();
+        for f in self.each() {
+            #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `VmoTotals`'s sum saturates
+            {
+                t += f.totals();
+            }
+        }
+        (t, self.transit)
+    }
+
+    /// Families alive.
+    pub fn count(&self) -> usize {
+        self.tags.live()
+    }
+
+    /// VMOs alive in every family.
+    pub fn vmo_count(&self) -> usize {
+        self.each().map(|f| f.count()).sum()
+    }
+
+    /// Give back every dying VMO's pages (`Vmos::drain_all` of every family), then let the families that are empty go.
+    pub fn drain_all<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut Jobs) {
+        for f in self.fams.iter_mut().flatten() {
+            f.drain_all(mm, jobs);
+        }
+        self.sweep();
+    }
+
+    /// Take the pager need a family posted (the first found).
+    pub fn take_need(&mut self) -> Option<crate::aspace::PagerNeed> {
+        self.fams.iter_mut().flatten().find_map(|f| f.take_need())
+    }
+
+    /// Let every empty family go (its tag is never valid again).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: i < fams.len()
+    fn sweep(&mut self) {
+        for i in 0..self.fams.len() {
+            if self.fams[i].as_ref().is_some_and(|f| f.is_empty()) {
+                if let Some(f) = self.fams[i].take() {
+                    self.tags.free(f.family_tag());
+                }
+            }
+        }
+    }
+}
+
+/// [`Families`] with the ledger and the frames: a [`MemAccess`]. A family left empty by its section goes when the next section starts (or when
+/// the accessor is dropped).
+pub struct FamAccess<'a, M: PhysMem> {
+    fams: &'a mut Families,
+    mm: &'a mut Mm<M>,
+    jobs: &'a mut Jobs,
+    /// The slot of the family whose section is open.
+    open: Option<usize>,
+}
+
+impl<M: PhysMem> FamAccess<'_, M> {
+    /// End the open section: a family left empty goes.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: an open slot is below fams.len()
+    fn close(&mut self) {
+        if let Some(i) = self.open.take() {
+            if self.fams.fams[i].as_ref().is_some_and(|f| f.is_empty()) {
+                if let Some(f) = self.fams.fams[i].take() {
+                    self.fams.tags.free(f.family_tag());
+                }
+            }
+        }
+        debug_assert!(
+            self.fams.void.is_empty(),
+            "nothing is made in the store of no family"
+        );
+    }
+
+    /// What is left of the DMA backstop for a section of family `i` (the cap less what every other family holds).
+    fn dma_room(&self, i: Option<usize>) -> u64 {
+        let others: u64 = self
+            .fams
+            .fams
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| Some(j) != i)
+            .filter_map(|(_, f)| f.as_ref())
+            .map(|f| f.dma_frames())
+            .sum();
+        self.fams.dma_cap.saturating_sub(others)
+    }
+}
+
+impl<M: PhysMem> Drop for FamAccess<'_, M> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A new family's store in `slot` (its key is its tag: the host has no cells). A frame of its own, so the store is not carried through the
+/// caller's (KT13).
+#[inline(never)]
+fn new_family_in(slot: &mut Option<Vmos>, tag: u32, zero: Option<Pfn>) {
+    *slot = Some(Vmos::new_family(tag, u64::from(tag), zero));
+}
+
+impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
+    fn fam_keyed(&mut self, id: u64, _key: u64) -> Sec<'_, M> {
+        self.close();
+        let i = self.fams.tags.index_of(Vmos::tag_of(id));
+        let room = self.dma_room(i);
+        self.open = i;
+        let vmos = match i
+            .and_then(|i| self.fams.fams.get_mut(i))
+            .and_then(|f| f.as_mut())
+        {
+            Some(f) => {
+                f.set_dma_share(self.fams.dma_cap, room.saturating_add(f.dma_frames()));
+                f
+            }
+            None => {
+                self.open = None;
+                &mut self.fams.void
+            }
+        };
+        Sec {
+            mm: &mut *self.mm,
+            vmos,
+            jobs: &mut *self.jobs,
+        }
+    }
+
+    #[allow(clippy::indexing_slicing)] // INVARIANT: a tag's index is below fams.len() once the slot exists (pushed below)
+    fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
+        self.close();
+        self.fams.tags.reserve()?;
+        self.fams
+            .fams
+            .try_reserve(1)
+            .map_err(|_| Status::NoMemory)?;
+        let tag = self.fams.tags.alloc();
+        let i = self.fams.tags.index_of(tag).unwrap_or(0);
+        while self.fams.fams.len() <= i {
+            self.fams.fams.push(None);
+        }
+        let room = self.dma_room(Some(i));
+        new_family_in(&mut self.fams.fams[i], tag, self.fams.zero);
+        if let Some(f) = self.fams.fams[i].as_mut() {
+            f.set_dma_share(self.fams.dma_cap, room);
+        }
+        self.open = Some(i);
+        let vmos = self.fams.fams[i].as_mut().unwrap_or(&mut self.fams.void);
+        Ok(Sec {
+            mm: &mut *self.mm,
+            vmos,
+            jobs: &mut *self.jobs,
+        })
+    }
+
+    fn jobs(&mut self) -> &mut Jobs {
+        &mut *self.jobs
+    }
+
+    fn mm(&mut self) -> &mut Mm<M> {
+        &mut *self.mm
+    }
+
+    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
+        (&mut *self.jobs, &mut *self.mm)
+    }
+
+    fn transit(&mut self, delta: i64) {
+        self.fams.transit = self.fams.transit.saturating_add(delta);
+    }
+
+    fn copies(&mut self) -> Option<Sec<'_, M>> {
+        self.close();
+        let i = self
+            .fams
+            .fams
+            .iter()
+            .position(|f| f.as_ref().is_some_and(|f| f.has_copies()))?;
+        let room = self.dma_room(Some(i));
+        self.open = Some(i);
+        let f = self.fams.fams.get_mut(i)?.as_mut()?;
+        f.set_dma_share(self.fams.dma_cap, room.saturating_add(f.dma_frames()));
+        Some(Sec {
+            mm: &mut *self.mm,
+            vmos: f,
+            jobs: &mut *self.jobs,
+        })
+    }
+}
+
+/// `pager_supply` over any [`MemAccess`] (MM9, OD213 (7)): give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager's VMO
+/// `dst`, the frames moved, not copied, a batch (`SUPPLY_STEP` pages) at a time and **one family at a time**: the frames leave the source under the
+/// source's family (`Vmos::supply_out`) and are in transit, enter the destination under its own (`supply_in`), and the source settles under its
+/// family again (`supply_back`: the holes go, a RESERVE source gives the commit back, and what the destination did not take goes back). The caller
+/// has checked both (`supply_check`) and unmapped the source's pages everywhere. `Ok(n)`: every page done; `Err((n, e))`: the first `n` pages
+/// were supplied (taken or there already) and the call stopped at the next.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
+pub fn supply<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    count: u64,
+    (src, spage): (u64, u64),
+) -> Result<u64, (u64, VmoError)> {
+    // (a range refused for a page near its end moves nothing: the whole source range is checked under its family first)
+    {
+        let s = mem.fam(src);
+        s.vmos
+            .supply_src_ready(s.mm, src, spage, count)
+            .map_err(|e| (0, e))?;
+    }
+    supply_batches(mem, (dst, dpage), count, (src, spage))
+}
+
+/// Pages in one batch of [`supply`]: half a `RANGE_STEP`, so the batch's frames fit the stack budget of the frame that holds them (KT13).
+pub const SUPPLY_STEP: usize = RANGE_STEP / 2;
+
+/// [`supply`]'s batches, once the source is ready: the frames of a batch in this frame, each batch's phases in its own (KT13).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
+fn supply_batches<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    count: u64,
+    (src, spage): (u64, u64),
+) -> Result<u64, (u64, VmoError)> {
+    let mut done = 0u64;
+    let mut frames = [0 as Pfn; SUPPLY_STEP];
+    while done < count {
+        let n = (count - done).min(SUPPLY_STEP as u64) as usize;
+        let batch = frames.get_mut(..n).unwrap_or(&mut []);
+        let (got, err) = supply_batch(mem, (dst, dpage + done), (src, spage + done), batch)
+            .map_err(|e| (done, e))?;
+        done += got;
+        if let Some(e) = err {
+            return Err((done, e));
+        }
+    }
+    Ok(done)
+}
+
+/// One batch of [`supply`] (the frames of `batch.len()` pages), its three phases: `Ok((got, err))` with the pages supplied and the error that
+/// stopped the batch, if one did; `Err` when the source refused before anything moved (the caller has supplied nothing more). A frame of its
+/// own (KT13).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: taken has at most batch.len() bits set
+fn supply_batch<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    (src, spage): (u64, u64),
+    batch: &mut [Pfn],
+) -> Result<(u64, Option<VmoError>), VmoError> {
+    let n = batch.len() as i64;
+    // 1: out of the source, into transit
+    let sjob: JobId = {
+        let s = mem.fam(src);
+        s.vmos.supply_out(s.mm, src, spage, batch)?
+    };
+    mem.transit(n);
+    // 2: into the destination
+    let (taken, got, err) = {
+        let s = mem.fam(dst);
+        s.vmos.supply_in(s.jobs, dst, dpage, batch)
+    };
+    mem.transit(-i64::from(taken.count_ones()));
+    // 3: the source settles; what the destination did not take goes back
+    {
+        let s = mem.fam(src);
+        s.vmos
+            .supply_back(s.mm, s.jobs, (src, sjob), spage, batch, taken);
+    }
+    mem.transit(-(n - i64::from(taken.count_ones())));
+    Ok((got, err))
+}

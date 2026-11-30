@@ -10,7 +10,7 @@ use abi::Handle;
 use kcore::ipc;
 use kcore::job::{IoResource, JobError, Limits, Resource};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::copy_from_user;
+use kcore::usercopy::copy_from_user_in;
 
 /// What a failed ledger call looks like to a program (OD188): running into a limit of the job or of an ancestor is QUOTA, the system-wide
 /// backstop on jobs NO_MEMORY, a job that is gone a bad state (`JobError::status`).
@@ -27,14 +27,7 @@ pub fn job_status(e: JobError) -> Status {
 )] // INVARIANT: the record is seven words (56 bytes, copied in whole), read at word indices 0 to 6, so the slices are inside it and `try_into` of eight bytes cannot fail
 fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Status> {
     const _: () = assert!(abi::JOB_LIMITS_WORDS == 7);
-    let raw = copy_from_user(
-        c.aspace,
-        c.mm,
-        c.vmos,
-        c.jobs,
-        ptr,
-        abi::JOB_LIMITS_WORDS * 8,
-    )?;
+    let raw = copy_from_user_in(c.aspace, &mut *c.mem, ptr, abi::JOB_LIMITS_WORDS * 8)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     Ok(Limits {
         processes: w(0),
@@ -79,25 +72,35 @@ fn job_create<M: PhysMem>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     // credits of objects destroyed since the last charge come first: a job that has just closed its children must be able
     // to make another at once
-    ipc::settle(c.objs, c.jobs);
+    ipc::settle(c.objs, c.mem.jobs());
     let parent = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE)?;
     let limits = read_limits(c, a[1])?;
-    let id = c.jobs.create(parent, limits).map_err(job_status)?;
+    job_make(c, parent, limits)
+}
+
+/// `job_create` once its limits are read: the job, its scheduling slot, and its object and the caller's handle. A frame of its own (KT13).
+#[inline(never)]
+fn job_make<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    parent: kcore::job::JobId,
+    limits: Limits,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let id = c.mem.jobs().create(parent, limits).map_err(job_status)?;
     c.job_sched.reset(id.index()); // (the slot may have been used before)
-    c.job_sched.sync_budgets(c.jobs);
+    c.job_sched.sync_budgets(c.mem.jobs());
     match ipc::job_object_create(
         c.objs,
         c.handles,
         id,
         Rights::JOB,
         &mut ipc::Quota {
-            jobs: c.jobs,
+            jobs: c.mem.jobs(),
             job: Some(c.job),
         },
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(x) => {
-            c.jobs.release(id);
+            c.mem.jobs().release(id);
             Err(x)
         }
     }
@@ -124,7 +127,7 @@ fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
     let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::SET_LIMITS)?;
     let limits = read_limits(c, a[1])?;
-    c.jobs.set_limits(job, limits).map_err(job_status)
+    c.mem.jobs().set_limits(job, limits).map_err(job_status)
 }
 
 /// `job_info(job, which) -> used, limit` for `which` 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes (everything in the job and

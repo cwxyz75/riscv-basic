@@ -56,6 +56,11 @@ impl<T> FBox<T> {
         let [v] = *self.0;
         v
     }
+
+    /// The box itself (the kernel keeps a VMO family's cell at a fixed address, T305 B: `Box::into_raw` of this).
+    pub fn into_box(self) -> Box<[T; 1]> {
+        self.0
+    }
 }
 
 /// The room for one `FBox<T>` (`FBox::room`): an empty vector with room for exactly one element.

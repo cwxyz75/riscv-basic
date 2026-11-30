@@ -237,7 +237,15 @@ fn a_stepped_protect_gives_the_regions_their_permissions_at_once_and_the_entries
     assert!(t.perms.write);
     let (mut cursor, mut downgraded, mut steps) = (start, false, 0);
     loop {
-        let (done, st) = a.protect_step(&mut mm, &vmos, &mut cursor, start + len, 64, 2048);
+        let (done, st) = a.protect_step(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            &mut cursor,
+            start + len,
+            64,
+            2048,
+        );
         downgraded |= st.downgraded;
         steps += 1;
         vmos.audit_maps(&[&a]).unwrap();

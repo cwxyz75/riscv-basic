@@ -40,29 +40,36 @@ pub enum Class {
     As = 2,
     Procs = 3,
     Futex = 4,
+    /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
+    /// families exists; the instance is the family's tag.
     Vmo = 5,
-    Jobs = 6,
-    Pi = 7,
-    Tt = 8,
-    Rq = 9,
-    Kstack = 10,
+    /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
+    /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
+    /// lists) and, in the frame ledger's audit alone, `JOBS`, the kernel table's lock and `FRAME`.
+    VmoStore = 6,
+    Jobs = 7,
+    Pi = 8,
+    Tt = 9,
+    Rq = 10,
+    Kstack = 11,
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
-    Iommu = 11,
-    Frame = 12,
-    Heap = 13,
-    Entropy = 14,
-    Uart = 15,
+    Iommu = 12,
+    Frame = 13,
+    Heap = 14,
+    Entropy = 15,
+    Uart = 16,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 15] = [
+    pub const ALL: [Class; 16] = [
         Class::Obj,
         Class::As,
         Class::Procs,
         Class::Futex,
         Class::Vmo,
+        Class::VmoStore,
         Class::Jobs,
         Class::Pi,
         Class::Tt,
@@ -439,7 +446,7 @@ mod proofs {
         ok
     }
 
-    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 15 (the kernel's masks rely on
+    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 16 (the kernel's masks rely on
     /// the numbers).
     #[kani::proof]
     fn the_classes_are_strictly_and_totally_ordered() {

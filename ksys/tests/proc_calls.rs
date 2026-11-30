@@ -181,9 +181,7 @@ impl W {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut self.tlb,
         };
         proc_call(n, a, &mut c).expect("handled")
@@ -205,9 +203,7 @@ fn calls_that_are_not_these_are_left_to_the_kernel() {
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
-        mm: &mut w.mm,
-        vmos: &mut w.vmos,
-        jobs: &mut w.jobs,
+        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         machine: &mut w.tlb,
     };
     assert!(proc_call(nr::PROCESS_CREATE, [0; 6], &mut c).is_none());
@@ -1389,32 +1385,36 @@ fn the_range_calls_stay_in_the_user_half_and_anywhere_checks_its_arguments_first
 
 fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
     let t = w.procs.get_mut(&pid).unwrap();
-    let b = copy_from_user(
+    let b = kcore::usercopy::copy_from_user_in(
         t.aspace.held_mut(),
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         va,
         1,
     )
     .unwrap()[0];
-    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+    ksys::cow_sync(
+        &mut w.procs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut w.tlb,
+    );
     b
 }
 
 fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     let t = w.procs.get_mut(&pid).unwrap();
-    copy_to_user(
+    kcore::usercopy::copy_to_user_in(
         t.aspace.held_mut(),
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         va,
         &[b],
     )
     .unwrap();
     // (what the kernel does after every call and fault)
-    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+    ksys::cow_sync(
+        &mut w.procs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut w.tlb,
+    );
 }
 
 #[test]
@@ -1684,15 +1684,17 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                     // a touch: a write or a read through the process's address space, wherever it is mapped
                     let pid = if p == ph1 { 1 } else { 2 };
                     let t = w.procs.get_mut(&pid).unwrap();
-                    let _ = copy_to_user(
+                    let _ = kcore::usercopy::copy_to_user_in(
                         t.aspace.held_mut(),
-                        &mut w.mm,
-                        &mut w.vmos,
-                        &mut w.jobs,
+                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                         va,
                         &[step as u8],
                     );
-                    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+                    ksys::cow_sync(
+                        &mut w.procs,
+                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                        &mut w.tlb,
+                    );
                     (0, [0; 6])
                 }
                 _ => {
@@ -1989,9 +1991,7 @@ macro_rules! pctx {
             objs: &mut $w.objs,
             procs: &mut $w.procs,
             me: 1,
-            mm: &mut $w.mm,
-            vmos: &mut $w.vmos,
-            jobs: &mut $w.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs),
             machine: &mut $w.tlb,
         }
     };

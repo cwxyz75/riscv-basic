@@ -516,15 +516,12 @@ impl ksys::iodomain::IoEnv for Kenv {
     type R = Mmio;
     fn obj<T>(&mut self, f: impl FnOnce(ksys::iodomain::IoObj<'_, Self::M>) -> T) -> Option<T> {
         crate::user::with_caller(|objs, handles, job| {
-            let mut k_g = crate::kmem::get();
-            let k = k_g.parts();
+            let mut mem = crate::vmofam::Session::call();
             f(ksys::iodomain::IoObj {
                 objs,
                 handles,
                 job,
-                mm: k.mm,
-                vmos: k.vmos,
-                jobs: k.jobs,
+                mem: &mut mem,
             })
         })
     }
@@ -544,16 +541,10 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
     fn mem<T>(
         &mut self,
-        f: impl FnOnce(
-            &mut kcore::Mm<Self::M>,
-            &mut kcore::aspace::Vmos,
-            &mut kcore::job::Jobs,
-            &Direct,
-        ) -> T,
+        f: impl FnOnce(&mut dyn kcore::vmofam::MemAccess<Self::M>, &Direct) -> T,
     ) -> T {
-        let mut k_g = crate::kmem::mem();
-        let k = k_g.parts();
-        f(k.mm, k.vmos, k.jobs, &Direct)
+        let mut mem = crate::vmofam::Session::call();
+        f(&mut mem, &Direct)
     }
     fn frame<T>(
         &mut self,

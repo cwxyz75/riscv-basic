@@ -41,7 +41,7 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         before,
         "free frames after the test (leak if smaller)",
     )?;
-    kmem::get_as()
+    kmem::frames()
         .mm()
         .db
         .audit()
@@ -90,7 +90,7 @@ fn runs_in_the_upper_half() -> Outcome {
 }
 
 fn low_half_is_empty() -> Outcome {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     for va in [
         0x1000,
@@ -110,7 +110,7 @@ fn low_half_is_empty() -> Outcome {
 }
 
 fn kernel_mappings_are_w_xor_x() -> Outcome {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     let (mut leaves, mut bad) = (0, 0);
     k.aspace.table().for_each_leaf(k.mm, &mut |va, t, level| {
@@ -129,7 +129,7 @@ fn kernel_mappings_are_w_xor_x() -> Outcome {
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn kernel_sections_have_the_right_permissions() -> Outcome {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     let s = kmem::sections();
     // Every page of every section, not just the first.
@@ -168,7 +168,7 @@ fn kernel_sections_have_the_right_permissions() -> Outcome {
 /// or the firmware's reserved ranges), or is one of the device pages or the tree's own frames.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn direct_map_does_not_alias_the_image() -> Outcome {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     let st = kmem::stats();
     // (the whole image, page by page: nothing of it is reachable through the direct map, whatever the leaf sizes. The firmware's own
@@ -439,7 +439,7 @@ fn heap_works() -> Outcome {
 }
 
 fn frame_database_is_sane() -> Outcome {
-    let mut g = kmem::get_as();
+    let mut g = kmem::frames();
     let db = &g.mm().db;
     ensure(db.free_count() > 20_000, "plenty of free frames at boot")?;
     db.audit().map_err(|e| format!("audit: {e}"))
@@ -447,7 +447,7 @@ fn frame_database_is_sane() -> Outcome {
 
 /// Create a VMO of `pages` pages and one region over all of it at `va`.
 fn region(va: u64, pages: u64, perms: Perms) -> u64 {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     let id = k.vmos.create(k.jobs, pages);
     // (the region's page tables are built and charged to the root job when it is mapped, as `process_map` does it: T297)
@@ -464,7 +464,7 @@ fn region(va: u64, pages: u64, perms: Perms) -> u64 {
 const REGION_PAGES_MAX: u64 = 8;
 
 fn teardown(vmo: u64, starts: &[u64]) {
-    let mut k_g = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
     let k = k_g.parts_as();
     for &s in starts {
         k.aspace
@@ -531,7 +531,7 @@ fn unmapped_region_is_gone() -> Outcome {
         write(LAZY_TEST_BASE, 1);
         teardown(vmo, &[LAZY_TEST_BASE]);
         let unmapped = {
-            let mut k_g = kmem::get_as();
+            let mut k_g = crate::vmofam::Session::kernel_as();
             let k = k_g.parts_as(); // (dropped before the access below: the fault handler takes the same locks)
             k.aspace.table().translate(k.mm, LAZY_TEST_BASE).is_none()
         };
@@ -591,7 +591,7 @@ fn shared_vmo_is_one_memory() -> Outcome {
         let b = LAZY_TEST_BASE + MIB2;
         let vmo = region(a, 2, Perms::RW);
         {
-            let mut k_g = kmem::get_as();
+            let mut k_g = crate::vmofam::Session::kernel_as();
             let k = k_g.parts_as();
             k.aspace
                 .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, b, 2)
@@ -607,7 +607,7 @@ fn shared_vmo_is_one_memory() -> Outcome {
             "the write is visible through the other mapping",
         )?;
         {
-            let mut k_g = kmem::get_as();
+            let mut k_g = crate::vmofam::Session::kernel_as();
             let k = k_g.parts_as(); // (dropped before `teardown`, which takes the locks again)
             let pfn = k.aspace.table().translate(k.mm, a).ok_or("a unmapped")?.pfn;
             ensure_eq(
@@ -743,7 +743,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         kmem::cached_frames() > 0,
         "the cache keeps frames for the next allocation",
     )?;
-    kmem::get()
+    kmem::frames()
         .mm()
         .db
         .audit()

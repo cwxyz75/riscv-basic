@@ -476,6 +476,7 @@ PROGRESS = re.compile(r"(?i)\b(nothing (here )?is built|nothing in it is built|n
 # file that is not listed, or one more than recorded, fails the docs check: add it to the audited layer, or raise the count here
 # with a reason a reviewer can judge.
 ATOMICS = {
+    "kernel/src/vmofam.rs": (30, "T305 B: each VMO family cell's counts published for the ledger audit at a section's end with FRAME held (frames, charged, DMA, live), its pins, queued flags and dead flag (changed under VMOSTORE), its count of lock waits (debug_stat 248); the totals over families: the DMA pages, the DMA backstop, the frames in transit of a two-phase supply (changed with FRAME held) and the waits (247)"),
     "kcore/src/sync.rs": (15, "the re-export of the atomics (core's, loom's or shuttle's): the layer itself"),
     "kcore/src/ticket.rs": (13, "the ticket lock protocol, modelled under loom and shuttle"),
     "kcore/src/handle.rs": (6, "two process-wide counters of the handle tables: slot growth events and clamped tables (MM5), read by the kernel so a syscall that grew nothing skips the charging pass; and the next table identity, the counter a port binding names the table it was made through by (L21c)"),

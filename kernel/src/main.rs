@@ -42,6 +42,7 @@ mod thread;
 mod user;
 #[cfg(any(not(feature = "release"), feature = "release-suite"))]
 mod user_tests;
+mod vmofam;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;

@@ -829,13 +829,28 @@ pub fn channel_commit(
     jobs: &mut Jobs,
     put: impl FnOnce(&[Handle], &mut Jobs) -> Result<(), Status>,
 ) -> Result<Received, CommitError> {
+    channel_commit_with(reg, table, ch, claim, jobs, put, |j| j)
+}
+
+/// `channel_commit` over a context of the caller's (`cx`): `put` gets it, and the ledger is reached through it only after `put` (T305 B: a
+/// `put` that copies to user memory reaches a VMO family, which comes before the ledger in the lock order).
+#[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: as channel_commit
+pub fn channel_commit_with<C: ?Sized>(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    ch: Handle,
+    claim: &ReadClaim,
+    cx: &mut C,
+    put: impl FnOnce(&[Handle], &mut C) -> Result<(), Status>,
+    ledger: impl FnOnce(&mut C) -> &mut Jobs,
+) -> Result<Received, CommitError> {
     let (me, i, n) = commit_find(reg, table, ch, claim)?;
     let handles = commit_move(reg, table, me, i, n)?;
-    if let Err(st) = put(&handles, jobs) {
+    if let Err(st) = put(&handles, cx) {
         commit_undo(reg, table, &handles);
         return Err(st.into());
     }
-    let data = commit_take(reg, jobs, me, i);
+    let data = commit_take(reg, ledger(cx), me, i);
     Ok(Received { data, handles })
 }
 

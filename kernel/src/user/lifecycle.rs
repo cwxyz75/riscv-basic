@@ -425,9 +425,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
     loop {
         let was = irq::save_and_disable();
         let done = {
-            let mut k_g = kmem::mem();
-            let k = k_g.parts();
-            let done = aspace.destroy_user_chunk(k.mm, k.vmos, k.jobs, TEARDOWN_CHUNK);
+            let mut mem = crate::vmofam::Session::call();
+            let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK);
             crate::smp::shootdown();
             done
         };
@@ -443,9 +442,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         let done = {
-            let mut k_g = kmem::mem();
-            let k = k_g.parts();
-            let done = aspace.destroy_tables_chunk(k.mm, TEARDOWN_TABLES);
+            let mut f_g = kmem::frames();
+            let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
             crate::smp::shootdown();
             done
         };
@@ -460,10 +458,9 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         {
-            let mut k_g = kmem::mem();
-            let k = k_g.parts();
-            aspace.finish_destroy_user(k.mm);
-            crate::ledger::dying_tables_freed(pid); // (in this section: the audit reads under the same locks)
+            let mut f_g = kmem::frames();
+            aspace.finish_destroy_user(f_g.mm());
+            crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
             crate::smp::shootdown();
         }
         irq::restore(was);
@@ -487,41 +484,42 @@ fn teardown_vmos(process: &mut Process) {
             },
         };
         irq::without(|| {}); // a switch point (X4)
-        {
-            let mut k_g = kmem::mem();
-            let k = k_g.parts();
-            if k.vmos.is_unshared_plain(id) {
-                let pages = k.vmos.pages(id).unwrap_or(0);
-                drop(k_g);
-                let mut first = 0;
-                while first < pages {
-                    {
-                        let mut k_g = kmem::mem();
-                        let k = k_g.parts();
-                        let _ = k.vmos.decommit(
-                            k.mm,
-                            k.jobs,
-                            id,
-                            first,
-                            TEARDOWN_CHUNK.min(pages.saturating_sub(first)),
-                        );
-                    }
-                    first = first.saturating_add(TEARDOWN_CHUNK);
-                    irq::without(|| {});
-                }
+        let pages = {
+            let mut mem = crate::vmofam::Session::call();
+            let f = mem.fam(id);
+            if f.vmos.is_unshared_plain(id) {
+                f.vmos.pages(id).unwrap_or(0)
+            } else {
+                0
             }
+        };
+        let mut first = 0;
+        while first < pages {
+            {
+                let mut mem = crate::vmofam::Session::call();
+                let f = mem.fam(id);
+                let _ = f.vmos.decommit(
+                    f.mm,
+                    f.jobs,
+                    id,
+                    first,
+                    TEARDOWN_CHUNK.min(pages.saturating_sub(first)),
+                );
+            }
+            first = first.saturating_add(TEARDOWN_CHUNK);
+            irq::without(|| {});
         }
-        let mut k_g = kmem::mem();
-        let k = k_g.parts();
-        let _ = k.vmos.release(k.mm, k.jobs, id);
+        let mut mem = crate::vmofam::Session::call();
+        let f = mem.fam(id);
+        let _ = f.vmos.release(f.mm, f.jobs, id);
     }
 }
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
-    let mut k_g = kmem::mem();
-    let k = k_g.parts();
+    let mut j_g = kmem::jobs();
+    let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
     let (tables, regions) = crate::ledger::dying_charge(pid);
     k.jobs.credit_frames(process.job, tables);
@@ -543,7 +541,7 @@ fn teardown_credits(pid: u64, process: &Process) {
     );
     // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
     // a process count of 0 then means every job record a process held is let go too)
-    crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
+    crate::ledger::dying_end(pid); // (in this section, `JOBS` held: the audit reads under it)
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
@@ -553,20 +551,18 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
         return;
     };
     let _as = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
-    let mut k_g = kmem::get();
-    let k = k_g.parts();
-    let _ = p
-        .aspace
-        .held_mut()
-        .unmap_region(k.mm, k.vmos, k.jobs, st.region);
+    let mut mem = crate::vmofam::Session::call();
+    let _ = p.aspace.held_mut().unmap_region_in(&mut mem, st.region);
     let job = p.job;
+    let (jobs, mm) = mem.jobs_mm();
     p.aspace
         .held_mut()
-        .release_tables(k.mm, k.jobs, job, st.region, st.len / 4096);
+        .release_tables(mm, jobs, job, st.region, st.len / 4096);
     // other harts may cache translations of the stack: they go before the frames can be reused
     crate::smp::shootdown();
     kmem::flush_tlb();
-    let _ = k.vmos.release(k.mm, k.jobs, st.vmo);
+    let f = mem.fam(st.vmo);
+    let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
 }
 
 pub(super) fn exit_process(code: i32) -> ! {

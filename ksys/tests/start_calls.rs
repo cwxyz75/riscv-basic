@@ -148,7 +148,7 @@ impl W {
     ) -> Result<(usize, u8), Status> {
         ksys::process_start(
             &mut self.us,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
             1,
             [ph, entry, sp, bh, arg, 0],
@@ -289,9 +289,7 @@ fn every_refusal_changes_nothing() {
 
 /// AB7: a stand-in for the kernel's mapper of the system library: it maps a text and a data segment for real (`ksys::lib_map`, the code the kernel's
 /// mapper is made of), so the records and tables the mapping charges, and what a failure gives back, are tested here (T297).
-struct FakeLib<'a> {
-    mm: &'a mut Mm<FakeMem>,
-    vmos: &'a mut Vmos,
+struct FakeLib {
     segs: Vec<ksys::LibSeg>,
     maps: u32,
     unmaps: u32,
@@ -319,22 +317,17 @@ fn lib_segs(vmos: &mut Vmos, jobs: &mut kcore::job::Jobs) -> Vec<ksys::LibSeg> {
     ]
 }
 
-impl ksys::StartMap for FakeLib<'_> {
+impl ksys::StartMap<FakeMem> for FakeLib {
     fn map(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn kcore::vmofam::MemAccess<FakeMem>,
         job: JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
         if let Some(e) = self.fail {
             return Err(e);
         }
-        ksys::lib_map(
-            (self.mm, self.vmos, jobs),
-            job,
-            aspace,
-            (LIB_BASE, LIB_SPAN, &self.segs),
-        )?;
+        ksys::lib_map(mem, job, aspace, (LIB_BASE, LIB_SPAN, &self.segs))?;
         self.maps += 1;
         Ok((
             ksys::LibRange {
@@ -348,17 +341,12 @@ impl ksys::StartMap for FakeLib<'_> {
     fn unmap(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn kcore::vmofam::MemAccess<FakeMem>,
         job: JobId,
         range: ksys::LibRange,
         span: u64,
     ) {
-        ksys::lib_unmap(
-            (self.mm, self.vmos, jobs),
-            job,
-            aspace,
-            (range.base, span, &self.segs),
-        );
+        ksys::lib_unmap(mem, job, aspace, (range.base, span, &self.segs));
         self.unmaps += 1;
     }
 }
@@ -383,8 +371,6 @@ macro_rules! fake_lib {
     ($w:expr, $segs:expr, $fail:expr) => {{
         FakeLib {
             segs: $segs,
-            mm: &mut $w.mm,
-            vmos: &mut $w.vmos,
             maps: 0,
             unmaps: 0,
             fail: $fail,
@@ -402,7 +388,7 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let mut lib = fake_lib!(w, segs, None);
     let token = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -457,7 +443,7 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     let mut lib = fake_lib!(w, segs, Some(Status::NoMemory));
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -508,7 +494,7 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
     let mut lib = fake_lib!(w, segs, None);
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -534,7 +520,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     let before = w.held(JobId::ROOT);
     let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
     ksys::lib_map(
-        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
         aspace,
         (LIB_BASE, LIB_SPAN, &segs),
@@ -543,7 +529,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     assert_ne!(w.held(JobId::ROOT), before);
     let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
     ksys::lib_unmap(
-        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
         aspace,
         (LIB_BASE, LIB_SPAN, &segs),
@@ -568,7 +554,7 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
     let mut lib = fake_lib!(w, segs, None);
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
