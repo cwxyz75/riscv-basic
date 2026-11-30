@@ -98,6 +98,7 @@ change.
 | INTERRUPT | 5 | an interrupt object's source fired and has not been acknowledged |
 | WRITE_CLOSED | 4 | the peer socket end called `socket_shutdown`: no data beyond what is queued will arrive |
 | DEVICE_FAULT | 6 | a device domain has a fault record waiting in its ring (IOMMU-SPEC 7.4); cleared by the `iodomain_fault_read` that empties it |
+| NO_PROCESSES | 8 | a job (and every job below it) has no process, and the teardown of every one that was there has credited what it was charged (a level: it falls when a process is made in the job or below it; T308, OD214) |
 | USER_0 .. USER_7 | 24..31 | set and cleared by `event_signal` |
 
 ## Limits
@@ -486,7 +487,8 @@ limits are the job's page quota and the memory there is, not a constant), zero u
 processes. Rights: DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP. A **process** object
 is a handle to an address space, a handle table and (once started) a thread. Rights:
 DUPLICATE, TRANSFER, MANAGE (map, start, create threads), KILL, INSPECT (exit code), WAIT. A process raises
-the signal **TERMINATED** (bit 3) when it has ended. **Closing the last handle to a process
+the signal **TERMINATED** (bit 3) when it has ended: after its last thread has gone, its handles are closed (and what they alone held is released), its memory
+is freed and its job has been credited for all of it (T308), so a reading of the job (`job_info`) taken once TERMINATED is seen is exact. **Closing the last handle to a process
 kills it** (so a creator that drops its handle cannot leave an unmanageable process behind);
 closing the last handle to a VMO frees it once nothing maps it.
 
@@ -874,7 +876,11 @@ any ancestor allows, whatever its own limits say. Every process belongs to the j
 in; the kernel's first process (`init`) is in the root job.
 
 The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it; set limits),
-KILL (`job_kill`) and INSPECT (`job_info`). **No program can name a job it was not given**: there
+KILL (`job_kill`), INSPECT (`job_info`) and WAIT (T308). A job object has one signal, **NO_PROCESSES** (bit 8), as NT's job object reports an
+active process count of zero: it is up exactly while the job and every job below it have no process (its `job_info` process count is 0), and it
+rises only after the teardown of the last one has credited what that process was charged, so one reading of the job after it is exact; a stopped
+process is a process. It falls when a process is made in the job or below it (`process_create`). A new job, and a job object made for a job with no
+process, has it at once. **No program can name a job it was not given**: there
 is no call that returns the caller's own job, and `job_root` is for the process the kernel
 started. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
 
@@ -923,7 +929,8 @@ charges fail with QUOTA. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED
 
 ### job_info(job, which) -> status, used, limit
 
-Needs INSPECT. `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 the job's scheduling limits (`a1` its `max_prio`, `a2` its `rt_budget` in ns per 100 ms window; see `job_set_sched`), 7 the processors its threads may run on (UV6; the number of online harts, in `a1` and `a2`: there is no CPU affinity yet), 9 the real-time CPU time (SCHED-SMP-SPEC 4.5, task 8): `a1` the nanoseconds the job's own threads have run **at a real-time base priority** in the current 100 ms window (the windows are aligned to multiples of 100 ms since boot; the figure restarts at zero with each), `a2` the job's `rt_budget` (enforced: a job that has used it has its real-time threads demoted to priority 31, round robin, until the window ends), 10 the CPU time (`a1`: the nanoseconds run by the threads of the job and of the jobs below it since each was created; the root job also holds the kernel's own threads, which are charged to it; a job that has been freed is no longer counted; `a2` 0), 8 kernel memory in bytes (MM5: the memory the kernel holds because of the job's programs, other than pages they map; its limit is an eighth of the job's page limit in bytes, none without one); `used` counts the job and everything
+Needs INSPECT. The credits of objects destroyed since the last charge are applied first (`settle`, T308), so a reading taken after the event a credit
+follows (a process's TERMINATED, a job's NO_PROCESSES, the return of the call that closed the last handle) is exact. `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 the job's scheduling limits (`a1` its `max_prio`, `a2` its `rt_budget` in ns per 100 ms window; see `job_set_sched`), 7 the processors its threads may run on (UV6; the number of online harts, in `a1` and `a2`: there is no CPU affinity yet), 9 the real-time CPU time (SCHED-SMP-SPEC 4.5, task 8): `a1` the nanoseconds the job's own threads have run **at a real-time base priority** in the current 100 ms window (the windows are aligned to multiples of 100 ms since boot; the figure restarts at zero with each), `a2` the job's `rt_budget` (enforced: a job that has used it has its real-time threads demoted to priority 31, round robin, until the window ends), 10 the CPU time (`a1`: the nanoseconds run by the threads of the job and of the jobs below it since each was created; the root job also holds the kernel's own threads, which are charged to it; a job that has been freed is no longer counted; `a2` 0), 8 kernel memory in bytes (MM5: the memory the kernel holds because of the job's programs, other than pages they map; its limit is an eighth of the job's page limit in bytes, none without one); `used` counts the job and everything
 below it. `which` 12 and 13 (IOMMU6): the I/O-mapped pages and the interrupt vectors of the device domains of the job and of those
 below it, and the effective limit (the smallest along the ancestors; `u64::MAX` for none). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED;
 INVALID_ARGS (`which`).

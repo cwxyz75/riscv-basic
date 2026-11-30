@@ -273,7 +273,8 @@ pub fn reported() -> (u32, u32) {
 /// J2). Applies the credits of destroyed objects first. The kernel bytes exclude the page-index leaves of the VMOs that are alive (T249: each VMO's
 /// index is charged to its job while it lives; the tests count the surviving VMOs themselves), so a leaf charge that outlives its VMO shows.
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
-    locked_state(|s| {
+    // (`any_state`: as `process_count`)
+    any_state(|s| {
         ipc::settle(&mut s.objs, kmem::jobs().jobs);
         // (the memory locks before the job ledger's: the lock order)
         let index = kmem::get().vmos.index_bytes_of_job(JobId::ROOT);
@@ -291,7 +292,8 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
 }
 
 pub fn process_count() -> usize {
-    locked_state(|s| s.procs.len())
+    // (`any_state`: also read inside `wait_for_teardowns`'s condition, which runs with the big lock held, T308)
+    any_state(|s| s.procs.len())
 }
 
 /// The number of the last reachability sweep begun (a leak report's count of the sweeps a teardown storm ran, T265).

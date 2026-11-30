@@ -342,7 +342,7 @@ impl<'m> Host<'m> {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
-                    KObj::Job(id) => self.w.jobs.release(id),
+                    KObj::Job(j) => self.w.jobs.release(j.id),
                     KObj::IoDomain(d) => {
                         kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);
                         self.w.jobs.release(d.job);
@@ -535,7 +535,7 @@ impl<'m> Host<'m> {
     pub fn job_of(&self, h: u64) -> JobId {
         let e = self.w.handles.get(Handle(h)).unwrap();
         match self.w.objs.get(e.obj) {
-            Some(KObj::Job(j)) => *j,
+            Some(KObj::Job(j)) => j.id,
             _ => panic!("not a job"),
         }
     }

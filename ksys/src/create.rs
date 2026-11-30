@@ -55,7 +55,10 @@ pub fn process_create<M: PhysMem>(
             return Err(e);
         }
     };
-    publish(us, mm, jobs, (me, pid, job), table, record)
+    let h = publish(us, mm, jobs, (me, pid, job), table, record)?;
+    // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
+    ipc::sync_job_signals(&mut us.objs, jobs);
+    Ok(h)
 }
 
 /// The job the new process is charged to (`process_create`): the one named by the handle in `a0` (MANAGE), or the caller's own when `a0` is 0;

@@ -444,6 +444,88 @@ pub fn app_main() -> i32 {
                 rt::sys::thread_yield();
             }
         }
+        // T308: hold memory of every kind a teardown credits, say so on the bootstrap channel, and wait to be killed: a big VMO mapped and
+        // touched (its pages go back through the dying-VMO drain), a second one touched and unmapped so that only its handle holds it (released by
+        // the cleanup of the closed handles, then drained), small VMOs, sleeping threads with their stacks, events, a channel with messages queued
+        // in an endpoint of its own (ipc bytes), and enough duplicated handles to grow its handle table. 141 also makes a process it never starts:
+        // closing the child's handle table kills it, a teardown that the cleanup of the child's handles asks for.
+        140 | 141 => {
+            extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                loop {
+                    rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+                }
+            }
+            let me = rt::sys::process_self().a1 as u64;
+            let touch = |pages: u64, at: u64| -> Option<u64> {
+                let v = rt::sys::vmo_create(pages);
+                if v.status != 0 {
+                    return None;
+                }
+                let v = v.a1 as u64;
+                if rt::sys::process_map(me, v, at, 0, pages * 4096, 3).status != 0 {
+                    return None;
+                }
+                for i in 0..pages {
+                    // SAFETY: the page is inside the region just mapped read-write in this process.
+                    unsafe { core::ptr::write_volatile((at + i * 4096) as *mut u8, 1) };
+                }
+                Some(v)
+            };
+            if touch(200, 0x2_0000_0000).is_none() {
+                return -1;
+            }
+            if touch(100, 0x3_0000_0000).is_none()
+                || rt::sys::process_unmap(me, 0x3_0000_0000).status != 0
+            {
+                return -2;
+            }
+            for _ in 0..4 {
+                if rt::sys::vmo_create(1).status != 0 {
+                    return -3;
+                }
+            }
+            for _ in 0..3 {
+                let rec = rt::SpawnArgs {
+                    entry: sleeper as *const () as usize as u64,
+                    flags: rt::abi::spawn::DETACHED,
+                    ..Default::default()
+                };
+                if rt::sys::thread_spawn(me, &rec).status != 0 {
+                    return -4;
+                }
+            }
+            let ev = rt::sys::event_create();
+            if ev.status != 0 {
+                return -5;
+            }
+            for _ in 0..300 {
+                if rt::sys::handle_duplicate(ev.a1 as u64, 1u32 << 31).status != 0 {
+                    return -6;
+                }
+            }
+            let ch = rt::sys::channel_create();
+            if ch.status != 0 {
+                return -7;
+            }
+            let msg = [7u8; 100];
+            for _ in 0..3 {
+                if rt::sys::channel_write(ch.a1 as u64, msg.as_ptr(), 100, core::ptr::null(), 0)
+                    .status
+                    != 0
+                {
+                    return -8;
+                }
+            }
+            if rt::start_arg() == 141 && rt::sys::process_create().status != 0 {
+                return -9;
+            }
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            loop {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+            }
+        }
         108 => {
             // nothing: the baseline a launched child costs
             loop {

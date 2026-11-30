@@ -94,6 +94,12 @@ pub trait Object {
     fn record_bytes(&self) -> u64 {
         0
     }
+    /// Are this object's signals kept by its owner from state outside the registry (a job's NO_PROCESSES, T308)? Such objects are listed
+    /// ([`Registry::tracked`]) while they live, so the owner can bring their signals up to date when that state changes without a walk of
+    /// every object.
+    fn tracked(&self) -> bool {
+        false
+    }
 }
 
 struct Slot<T> {
@@ -168,6 +174,8 @@ pub struct Registry<T: Object> {
     mark_work: Vec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
+    /// The live objects that are `tracked` (T308): added when made, removed when destroyed. Room for each is made by `reserve_for`.
+    tracked: Vec<ObjId>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
     scan: Vec<ObjId>,
     /// Objects the current sweep has freed so far.
@@ -284,6 +292,7 @@ impl<T: Object> Registry<T> {
             epoch: 0,
             mark_work: Vec::with_capacity(PREALLOC_SLOTS),
             cursor: 0,
+            tracked: Vec::new(),
             scan: Vec::with_capacity(64),
             swept: 0,
             roots_pending: false,
@@ -527,6 +536,18 @@ impl<T: Object> Registry<T> {
         // (a u64 counter from 1: 2^64 creations is 584 years at a billion a second; saturating keeps the arithmetic total)
         let koid = self.next_koid;
         self.next_koid = self.next_koid.saturating_add(1);
+        let tracked = obj.tracked();
+        let id = self.place(obj, job, koid, born_mark);
+        // (the room was made by `reserve_for`; without it the object is not listed, and its signals are not kept up to date: never a failure)
+        if tracked && self.tracked.try_reserve(1).is_ok() {
+            self.tracked.push(id);
+        }
+        id
+    }
+
+    /// `create_charged`'s slot: a free one reused, or a new one.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `create_charged`
+    fn place(&mut self, obj: T, job: Option<JobId>, koid: u64, born_mark: u64) -> ObjId {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.refs = 1;
@@ -733,6 +754,7 @@ impl<T: Object> Registry<T> {
                     p.peer_destroyed();
                 }
             }
+            self.untrack(&obj, id);
             if obj.needs_cleanup() {
                 self.bury(obj);
             }
@@ -746,6 +768,20 @@ impl<T: Object> Registry<T> {
     /// How many references the last `release_step` (or `release_bounded`) looked at: never more than its budget.
     pub fn last_units(&self) -> usize {
         self.last_units
+    }
+
+    /// A destroyed object leaves the list of tracked ones.
+    fn untrack(&mut self, obj: &T, id: ObjId) {
+        if obj.tracked() {
+            if let Some(i) = self.tracked.iter().position(|&t| t == id) {
+                self.tracked.swap_remove(i);
+            }
+        }
+    }
+
+    /// The live objects whose signals their owner keeps from state outside the registry (`Object::tracked`).
+    pub fn tracked(&self) -> &[ObjId] {
+        &self.tracked
     }
 
     /// Hand a destroyed object that needs cleanup to the graveyard. The room was made by `reserve_one` (the graveyard holds at least one slot
@@ -777,6 +813,8 @@ impl<T: Object> Registry<T> {
         reserve_to(&mut self.mark_work, want)?;
         reserve_to(&mut self.graveyard, want)?;
         reserve_to(&mut self.spare, want)?;
+        let tracked = self.tracked.len().saturating_add(n);
+        reserve_to(&mut self.tracked, tracked)?;
         Ok(())
     }
 
@@ -1054,6 +1092,7 @@ impl<T: Object> Registry<T> {
         };
         let obj = slot.obj.take().expect("live");
         self.dirty_log_doomed(id);
+        self.untrack(&obj, id);
         let slot = &mut self.slots[index as usize];
         if let Some(job) = slot.job.take() {
             self.credits

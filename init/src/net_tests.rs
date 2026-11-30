@@ -332,8 +332,8 @@ impl Net {
             sys::handle_close(h);
         }
         // everything the two jobs held is gone
-        let _ = job_use_settles(self.jobs[0], 2, 0, 1000);
-        let _ = job_use_settles(self.jobs[1], 2, 0, 1000);
+        let _ = job_settled_within(self.jobs[0], 2, 0, 1000);
+        let _ = job_settled_within(self.jobs[1], 2, 0, 1000);
         sys::handle_close(self.jobs[0]);
         sys::handle_close(self.jobs[1]);
     }
@@ -757,7 +757,7 @@ impl Full {
         }
         sys::handle_close(self.root.ch);
         for j in self.jobs {
-            let _ = job_use_settles(j, 2, 0, 1500);
+            let _ = job_settled_within(j, 2, 0, 1500);
             sys::handle_close(j);
         }
     }
@@ -1281,7 +1281,8 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
     // the supervisor ends when we go; the claim is dropped with its connection, and the charge comes back
     sys::handle_close(parent);
     let ended = wait_ended(sup, 3000);
-    let settled = job_use_settles(cj, 2, 0, 3000);
+    // (T308: no kernel event: the claim's charge comes back when the manager drops the claim, in its own time)
+    let settled = usage_settles(cj, 2, 0, 3000);
     sys::process_kill(mgr, -1);
     let _ = sys::object_wait(mgr, sig::TERMINATED, sys::clock_get() + 3000);
     for h in [sup, mgr, mine, me, mj, sj, cj, res] {
@@ -2894,9 +2895,11 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             );
             rt::io::nap(5);
         }
-        job_use_settles(gj, 12, 0, 3000)?;
-        job_use_settles(gj, 13, 0, 3000)?;
-        job_use_settles(gj, 2, 0, 3000)?;
+        // (T308: rngd's own credits were done at its TERMINATED; the domain and its DMA pages are the manager's to give back, in its own time,
+        // which has no kernel event)
+        usage_settles(gj, 12, 0, 3000)?;
+        usage_settles(gj, 13, 0, 3000)?;
+        usage_settles(gj, 2, 0, 3000)?;
         sys::debug_write(b"entropy: rngd seeded from the PCI device through the IOMMU\n");
         Ok(())
     })();
@@ -2908,7 +2911,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     for h in [mine, reg_ch, gj_ch, res] {
         sys::handle_close(h);
     }
-    let settled = [mj, sj, rj].map(|j| job_use_settles(j, 2, 0, 1500));
+    let settled = [mj, sj, rj].map(|j| job_settled(j, 2, 0));
     for j in [mj, sj, rj] {
         sys::handle_close(j);
     }

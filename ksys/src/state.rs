@@ -98,6 +98,10 @@ pub struct UserState {
     pub threads: kcore::fmap::FMap<Tid, UThread>,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
     pub kernel_cleaning: kcore::fmap::FSet<Tid>,
+    /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
+    /// teardown's own cleanup is not skipped as a recursion and the process's objects are released before its job is credited and it is
+    /// TERMINATED.
+    pub deferred_teardowns: Vec<u64>,
     /// How many threads have `suspend`, `interrupt` and `pending_regs` set (the lock-free probes read these counts).
     pub n_suspended: usize,
     pub n_interrupts: usize,
@@ -248,6 +252,7 @@ impl UserState {
             starts: kcore::fmap::FMap::new(),
             threads: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
+            deferred_teardowns: Vec::new(),
             n_suspended: 0,
             n_interrupts: 0,
             n_pending_regs: 0,
@@ -308,6 +313,14 @@ impl UserState {
             return !core::mem::replace(&mut t.cleaning, true);
         }
         self.kernel_cleaning.try_insert(tid).unwrap_or(true)
+    }
+
+    /// Is the thread inside `cleanup_dead` (between `begin_cleaning` and `end_cleaning`)?
+    pub fn is_cleaning(&self, tid: Tid) -> bool {
+        match self.threads.get(&tid) {
+            Some(t) => t.cleaning,
+            None => self.kernel_cleaning.contains(&tid),
+        }
     }
 
     pub fn end_cleaning(&mut self, tid: Tid) {
