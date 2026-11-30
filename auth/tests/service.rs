@@ -86,13 +86,20 @@ fn only_the_last_sixteen_ids_are_remembered() {
             "ok"
         );
     }
-    // 17 is remembered: a repeat does not set the password afresh
-    assert_eq!(a.handle(20, "set 17 ann other"), "ok");
-    assert!(a.store().check("ann", b"pw17"));
-    // 2 is still inside the sixteen
-    assert_eq!(a.handle(21, "set 2 ann other"), "ok");
-    assert!(a.store().check("ann", b"pw17"));
-    // 1 has been forgotten: it is a new request and acts
-    assert_eq!(a.handle(22, "set 1 ann other"), "ok");
-    assert!(a.store().check("ann", b"other"));
+    assert_eq!(a.handle(19, "set 18 ann later"), "ok");
+    // 17 and 2 are inside the sixteen: a repeat is the first reply and does not set the old password again
+    assert_eq!(a.handle(20, "set 17 ann pw17"), "ok");
+    assert_eq!(a.handle(21, "set 3 ann pw3"), "ok");
+    assert!(a.store().check("ann", b"later"));
+    // 1 and 2 have been forgotten (18 and the ids after it pushed them out): a repeat of 1 is a new request and acts
+    assert_eq!(a.handle(22, "set 1 ann pw1"), "ok");
+    assert!(a.store().check("ann", b"pw1"));
+}
+
+#[test]
+fn an_id_reused_with_other_arguments_is_a_new_request() {
+    let mut a = empty(true);
+    assert_eq!(a.handle(1, "set 1 ann first"), "ok");
+    assert_eq!(a.handle(2, "set 1 ann second"), "ok");
+    assert!(a.store().check("ann", b"second"));
 }
