@@ -10576,12 +10576,18 @@ fn root_room_once(dir: &mut Fs) -> Result<usize, Detail> {
 }
 
 /// The room the root account has once everything closed a moment ago has come back (the server takes closes in its own time,
-/// so a reading is only a lower bound on the room). With `want`, readings are taken until one is exactly that, within 20 s of
+/// so a reading is only a lower bound on the room). With `want`, readings are taken until one is exactly that, within 60 s of
 /// guest time, and the last reading is what a failure reports: no luck about a nap. Without it (the baseline, when nothing of
-/// ours is open), the room only grows as closes arrive and is at its end once ten readings in a row, spread over a second or
-/// so, do not grow it.
+/// ours is open), the room only grows as closes arrive and is at its end once three readings in a row are the same: the server
+/// takes the closes of one reading before the clones of the next (one queue), so the second of two equal readings has seen every
+/// close of the first.
+///
+/// What a reading costs is what bounds the test, not the room: a reading is a request for every connection of the pool (199) and a
+/// close for each, which is 0.16 s on the memory server and 0.7 s on a volume server on a quiet host (3.6 ms a clone, soak 2026-11-30:
+/// ten equal readings in a row took the 20 s this had on a loaded one, and the room had never been anything but full). So the
+/// readings are as few as the argument above needs, and the time allowed for them is generous: it is spent only by a failure.
 fn root_room(dir: &mut Fs, want: Option<usize>) -> Result<usize, Detail> {
-    let deadline = sys::clock_get() + 20_000;
+    let deadline = sys::clock_get() + 60_000;
     let (mut best, mut steady) = (0usize, 0);
     loop {
         let n = root_room_once(dir)?;
@@ -10594,7 +10600,7 @@ fn root_room(dir: &mut Fs, want: Option<usize>) -> Result<usize, Detail> {
                     steady = 0;
                 } else {
                     steady += 1;
-                    if steady >= 10 {
+                    if steady >= 2 {
                         return Ok(best);
                     }
                 }
@@ -23978,6 +23984,36 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
     Ok(())
 }
 
+/// T297 fixer (soak 2026-11-30, chaos seed 7): a process that never started has no handle and no end of a kernel channel, so its end drops no
+/// reference and leaves nothing for a reachability sweep to collect. Forty of them made in a job and let go of all at once end with at most a few
+/// sweeps among them (`debug_stat` 231, the number of the last sweep begun), not one apiece: a sweep is a pass over every live object, and one apiece
+/// kept the charge of the program that made them (credited after its last child ends) from coming back for seconds on a loaded host.
+fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
+    const N: usize = 40;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, 4 * N as u64)?;
+    let mut made = Vec::new();
+    for _ in 0..N {
+        made.push(proc_create_in(j)?);
+    }
+    ensure_eq!(job_use(j, 0)?.0, N as u64, "the processes are charged");
+    let before = sys::debug_stat(231);
+    for p in made {
+        sys::handle_close(p);
+    }
+    job_use_settles(j, 0, 0, 5000)?;
+    job_use_settles(j, 8, 0, 5000)?;
+    job_use_settles(j, 2, 0, 5000)?;
+    let sweeps = sys::debug_stat(231).wrapping_sub(before);
+    ensure!(
+        sweeps <= 8,
+        "{N} processes that never started ended in {sweeps} sweeps (the most that other work can account for is a few)"
+    );
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// Slice V: `vmo_commit` charges the VMO's job now and fails cleanly; a recipient without the COMMIT right
 /// cannot spend the creator's quota; a VMO charged to a stranger's job must be committed before it can be
 /// mapped, after which touching it is free and safe.
@@ -26185,6 +26221,10 @@ pub fn app_main() -> i32 {
         (
             "a_process_that_never_started_can_be_killed",
             a_process_that_never_started_can_be_killed,
+        ),
+        (
+            "processes_that_never_started_end_without_a_sweep_each",
+            processes_that_never_started_end_without_a_sweep_each,
         ),
         (
             "process_self_and_mapping_into_ourselves",

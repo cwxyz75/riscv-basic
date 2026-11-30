@@ -263,6 +263,15 @@ const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process, code: i32) {
+    // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
+    // leave nothing unreachable for the sweep to collect, and a process of that kind costs no pass over every live object: a program that makes processes
+    // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
+    // the program, which is credited last, came back that much later)
+    let leaves_nothing = process.state == ProcState::Created
+        && process.handles.is_empty()
+        && process.kernel_end.is_none()
+        && process.exc_channel.is_none()
+        && process.live_tids.is_empty();
     // 1. the handles, a slice at a time: each slice is its own critical section, so the big lock is let go (and a switch taken) between them.
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
@@ -291,25 +300,28 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
     // what the machine's barrier is for). Any sweep that began after the drain above collects what this process left, whoever began it: a running sweep
     // is helped a slice at a time, and one is begun only when none has begun since the drain (T265, T278: many processes ending at once share sweeps
     // instead of each running a pass over every live object after the others).
-    loop {
-        let covered = locked_state(|s| {
-            match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active()) {
-                kcore::object::CollectStep::Covered => true,
-                kcore::object::CollectStep::Help => {
-                    let _ = s.sweep_slice(TEARDOWN_SWEEP);
-                    false
+    if !leaves_nothing {
+        loop {
+            let covered = locked_state(|s| {
+                match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active())
+                {
+                    kcore::object::CollectStep::Covered => true,
+                    kcore::object::CollectStep::Help => {
+                        let _ = s.sweep_slice(TEARDOWN_SWEEP);
+                        false
+                    }
+                    kcore::object::CollectStep::Start => {
+                        // (with no room for the root list no sweep begins, T177: tried again after the window)
+                        let _ = s.sweep_start();
+                        false
+                    }
                 }
-                kcore::object::CollectStep::Start => {
-                    // (with no room for the root list no sweep begins, T177: tried again after the window)
-                    let _ = s.sweep_start();
-                    false
-                }
+            });
+            if covered {
+                break;
             }
-        });
-        if covered {
-            break;
+            irq::window();
         }
-        irq::window();
     }
     // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section)
     while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {

@@ -666,7 +666,7 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
 
 /// How many pages of address space one slice of building or freeing page tables covers (64 leaf tables, 128 MiB): a huge sparse mapping's tables are
 /// built and freed in slices with the locks let go between them, so that no section is proportional to what the process mapped (X4, T297).
-pub const TABLE_CHUNK_PAGES: u64 = 512 * 64;
+pub const TABLE_CHUNK_PAGES: u64 = if cfg!(miri) { 512 * 2 } else { 512 * 64 };
 
 /// The end of the unmap, one slice at a time: the page tables of the range that hold nothing and that no region needs are freed and credited to the
 /// process's job (T297: a region's tables are built and charged when it is mapped, and stay while a region needs them, a mapping that was split

@@ -19,7 +19,12 @@ use rt::net::{Net, NetError, Stream};
 use rt::sys;
 
 const MAX_CONNS: usize = 8;
-const HEAD_TIMEOUT: u64 = 5000;
+/// How long a connection may take to send a complete request head, from its accept. The peer's own retransmission decides how late a head can
+/// be on a link that loses frames: a sender's retransmission timer starts at a second or more and doubles (the emulated network's, which the
+/// host's clients go through, at six seconds when its handshake itself was repeated), so a head lost once or twice arrives after several
+/// seconds, and a server that gave up at five answered a well-formed request with a 408 (soak 2026-11-30, the lossy link, `400 for a body`).
+/// Fifteen seconds outlasts four losses in a row at the shortest timer and ends well inside the exchange's thirty.
+const HEAD_TIMEOUT: u64 = 15_000;
 const EXCHANGE_TIMEOUT: u64 = 30_000;
 const DRAIN: u64 = 1000;
 const PIECE: usize = 16 * 1024;
@@ -196,6 +201,11 @@ pub fn app_main() -> i32 {
                             };
                             busy = true;
                         } else if now.saturating_sub(c.started) > HEAD_TIMEOUT {
+                            rt::println!(
+                                "httpd: no complete head after {} ms ({} bytes so far): 408",
+                                now.saturating_sub(c.started),
+                                c.buf.len()
+                            );
                             c.phase = Phase::Send {
                                 out: status_response(408),
                                 file: None,

@@ -2023,7 +2023,7 @@ fn a_large_mapping_refused_part_way_gives_every_slice_back() {
             JobId::ROOT,
             Limits {
                 // room for about one and a half slices of tables
-                pages: 64 + 32 + 8,
+                pages: ksys::TABLE_CHUNK_PAGES / 512 * 3 / 2 + 2,
                 ..Limits::UNLIMITED
             },
         )
