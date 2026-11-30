@@ -26124,6 +26124,84 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
     Ok(())
 }
 
+/// T303 (OD210, SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): kernel-stack slots are given back. 500 threads live at once (each blocked on
+/// an event) take a kernel stack slot each; when they have ended, their slots are free with their frames, and the idle loop trims the free
+/// slots past the kernel's mark (64, or a quarter of the stacks in use) with a shootdown before the frames are freed. The frames the stack
+/// window holds (`debug_stat` 244) fall, the trims are counted (245), the frame ledger's audit (230) holds before, at the peak and after, and
+/// the stack window's walk oracle (246, T265) agrees with the formula after the trim (a trimmed slot keeps its tables, not its pages). The wait
+/// for the idle loop is a poll with a bound that only says it is stuck.
+fn kernel_stack_slots_are_trimmed_when_idle() -> Outcome {
+    const THREADS: usize = 500;
+    const KEEP_MIN: u64 = 64;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let me = me()?;
+    let ev = event()?;
+    let rec = rt::SpawnArgs {
+        arg: ev,
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(spawn_wait_event)
+    };
+    let trimmed0 = sys::debug_stat(245);
+    let mut ts: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        for _ in 0..THREADS {
+            let r = sys::thread_spawn(me, &rec);
+            ensure!(
+                r.status == 0,
+                "thread_spawn: status {} after {} threads",
+                r.status,
+                ts.len()
+            );
+            ts.push(r.a1 as u64);
+        }
+        ensure_eq!(
+            sys::debug_stat(230),
+            0,
+            "the audit with {THREADS} threads live"
+        );
+        Ok(())
+    })();
+    let peak = sys::debug_stat(244);
+    ensure_eq!(
+        st(sys::event_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "wake them all"
+    );
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    sys::handle_close(ev);
+    r?;
+    // the idle loop trims down to the mark (the system's own threads come and go meanwhile: the free slots fall to the mark at some moment)
+    let t0 = sys::clock_get();
+    while sys::debug_stat(220) > KEEP_MIN {
+        ensure!(
+            sys::clock_get() < t0 + 5000,
+            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for 5 s after the threads ended: the idle loop trims nothing",
+            sys::debug_stat(220)
+        );
+        rt::io::nap(5);
+    }
+    let trimmed = sys::debug_stat(245) - trimmed0;
+    let held = sys::debug_stat(244);
+    ensure!(
+        trimmed >= (THREADS as u64) - 2 * KEEP_MIN,
+        "only {trimmed} slots trimmed after {THREADS} threads ended"
+    );
+    ensure!(
+        held + 4 * ((THREADS as u64) - 2 * KEEP_MIN) <= peak,
+        "the stack window held {peak} frames at the peak and {held} after the trim ({trimmed} slots trimmed)"
+    );
+    ensure_eq!(
+        sys::debug_stat(246),
+        0,
+        "the stack window's walk oracle after the trim (the kernel printed both counts)"
+    );
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after the trim");
+    Ok(())
+}
+
 /// Slice T: creating and ending threads over and over leaks nothing (the thread slots, the objects and the
 /// kernel stacks are all recycled; the end-of-suite checks see that no kernel thread or object is left).
 fn thousands_of_threads_come_and_go() -> Outcome {
@@ -27898,6 +27976,10 @@ pub fn app_main() -> i32 {
         (
             "thousands_of_threads_come_and_go",
             thousands_of_threads_come_and_go,
+        ),
+        (
+            "kernel_stack_slots_are_trimmed_when_idle",
+            kernel_stack_slots_are_trimmed_when_idle,
         ),
         (
             "a_job_limits_how_many_jobs_may_exist_below_it",
