@@ -23,7 +23,7 @@ use kcore::iodomain::{
 };
 use kcore::iovec::{Harts, MoveError, Moved, RState, Vectors};
 use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
-use kcore::job::{JobId, Jobs};
+use kcore::job::{JobId, Jobs, Own};
 use kcore::msiid::MsiIds;
 use kcore::pagetable::PhysMem;
 use kcore::Mm;
@@ -165,6 +165,78 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
             }
         }
     }
+}
+
+/// The IOMMU's own frames (T255, OD216): the device directory's pages and the domains' interrupt files are charged to the kernel's own account
+/// against the commit (`kcore::job::Own::Io`), as NT charges the pool it takes them from. The store takes and frees them inside the locks
+/// that hold no `JOBS` (`IOMMU`, `FRAME`), so the calls that may take them count the single frames the store took and gave back through this
+/// wrapper and settle the charge under `JOBS`: a create prepays the directory pages a write can link ([`DIR_PREPAY`]) and keeps what it took; a
+/// grant takes a file frame only when the commit has room for one (`budget`, else the store's own NO_MEMORY); a revoke credits what it freed.
+/// Roots (`alloc_root`) are a domain's, paid by its job, and not counted.
+struct Counted<'f, 'a, P: PhysMem64> {
+    inner: &'f mut DbFrames<'a, P>,
+    /// single frames taken less single frames given back
+    net: i64,
+    /// single frames it may still take
+    budget: u64,
+}
+
+impl<'f, 'a, P: PhysMem64> Counted<'f, 'a, P> {
+    fn new(inner: &'f mut DbFrames<'a, P>, budget: u64) -> Self {
+        Counted {
+            inner,
+            net: 0,
+            budget,
+        }
+    }
+}
+
+impl<P: PhysMem64> TableFrames for Counted<'_, '_, P> {
+    fn alloc(&mut self) -> Option<u64> {
+        if self.budget == 0 {
+            return None;
+        }
+        let pa = self.inner.alloc()?;
+        self.budget = self.budget.saturating_sub(1);
+        self.net = self.net.saturating_add(1);
+        Some(pa)
+    }
+    fn free(&mut self, pa: u64) {
+        self.inner.free(pa);
+        self.net = self.net.saturating_sub(1);
+    }
+}
+
+impl<P: PhysMem64> IoFrames for Counted<'_, '_, P> {
+    fn alloc_root(&mut self) -> Option<u64> {
+        self.inner.alloc_root()
+    }
+    fn free_root(&mut self, pa: u64) {
+        self.inner.free_root(pa)
+    }
+}
+
+/// The directory pages one write of a device context can link at most (a three-level directory: its middle and leaf pages), prepaid to the
+/// kernel's own account by a create.
+const DIR_PREPAY: u64 = 2;
+
+/// Settle the kernel's own IOMMU charge after a call whose store work took `net` single frames more than it gave back, `prepaid` of which were
+/// charged before (`JOBS` held by the caller). A positive balance was checked to fit (a grant's budget) or prepaid; a negative one is frames freed.
+fn settle_own_io(jobs: &mut Jobs, prepaid: u64, net: i64) {
+    let kept = u64::try_from(net).unwrap_or(0);
+    let freed = u64::try_from(net.saturating_neg()).unwrap_or(0);
+    if kept > prepaid {
+        // (within the budget the caller checked under the same `JOBS`)
+        let more = kept.saturating_sub(prepaid);
+        let charged = jobs.charge_own(Own::Io, more);
+        debug_assert!(
+            charged.is_ok(),
+            "an IOMMU frame the commit was checked to fit"
+        );
+    } else {
+        jobs.credit_own(Own::Io, prepaid.saturating_sub(kept));
+    }
+    jobs.credit_own(Own::Io, freed);
 }
 
 fn err(s: Status) -> Reply {
@@ -355,14 +427,17 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
         e.relax();
     }
     let strays = e.mem(|mm, _, jobs, p| {
-        det.finish(
+        let (strays, files) = det.finish_counted(
             p,
             &mut DbFrames {
                 db: &mut mm.db,
                 mem: p,
             },
             jobs,
-        )
+        );
+        // (the interrupt files' frames are the kernel's own charge, which the grants that took them charged: T255)
+        jobs.credit_own(Own::Io, files);
+        strays
     });
     e.iommu(|s, _, _, _| {
         s.count_strays(strays);
@@ -452,11 +527,26 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
     if e.iommu(|s, _, _, _| s.domain_of(device).is_some()) {
         return err(Status::BadState);
     }
-    if let Err(x) = e.mem(|_, _, jobs, _| iod::charge_create(jobs, job)) {
+    if let Err(x) = e.mem(|_, _, jobs, _| {
+        iod::charge_create(jobs, job)?;
+        // (the directory pages the context's write may link: the kernel's own, kept for good once linked, T255)
+        if let Err(x) = jobs.charge_own(Own::Io, DIR_PREPAY) {
+            iod::uncharge_create(jobs, job);
+            return Err(x);
+        }
+        Ok(())
+    }) {
         return err(x.status());
     }
-    let made =
-        e.iommu(|s, mem, regs, db| s.create(mem, regs, &mut DbFrames { db, mem }, device, job));
+    let (made, net) = e.iommu(|s, mem, regs, db| {
+        let mut f = DbFrames { db, mem };
+        let mut c = Counted::new(&mut f, u64::MAX);
+        let made = s.create(mem, regs, &mut c, device, job);
+        (made, c.net)
+    });
+    // (a made domain holds its MSI table, which its job pays for: the rest of what the store kept is directory pages)
+    let msi = i64::from(made.is_ok());
+    e.mem(|_, _, jobs, _| settle_own_io(jobs, DIR_PREPAY, net.saturating_sub(msi)));
     let (d, t) = match made {
         Ok(x) => x,
         Err(x) => {
@@ -1115,8 +1205,14 @@ fn grant_written<E: IoEnv>(
 ) -> bool {
     wait_until(e, |e| {
         let w = e.irq_iommu(|c, s, mem, regs, db| {
-            c.vecs
-                .grant_write(c.ids, &*c.harts, s, mem, regs, &mut DbFrames { db, mem }, v)
+            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255)
+            let mut f = DbFrames { db, mem };
+            let mut k = Counted::new(&mut f, u64::from(c.jobs.commit_fits(1)));
+            let r = c
+                .vecs
+                .grant_write(c.ids, &*c.harts, s, mem, regs, &mut k, v);
+            settle_own_io(c.jobs, 0, k.net);
+            r
         });
         match w {
             Some(Err(IoError::NotDone)) => false,
@@ -1200,8 +1296,11 @@ pub fn settle_vectors<E: IoEnv>(e: &mut E) {
             continue;
         }
         let _ = e.irq_iommu(|c, s, mem, _, db| {
-            c.vecs
-                .revoke_end(c.ids, c.harts, s, mem, &mut DbFrames { db, mem }, v)
+            let mut f = DbFrames { db, mem };
+            let mut k = Counted::new(&mut f, 0);
+            let r = c.vecs.revoke_end(c.ids, c.harts, s, mem, &mut k, v);
+            settle_own_io(c.jobs, 0, k.net);
+            r
         });
     }
     // the identities' harts retire them (an inter-hart message each): bounded; a hart that does not answer leaves the charge for the

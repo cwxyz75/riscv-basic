@@ -151,41 +151,9 @@ pub struct PerHart {
     pub frame_cache: FrameCacheCell,
 }
 
-/// One hart's frame cache (`kcore::fcache`, L16). The cache itself is touched by the owning hart alone with interrupts off; its length is
-/// mirrored in an atomic so the leak oracle on another hart can count the frames it holds.
-pub struct FrameCacheCell {
-    cache: core::cell::UnsafeCell<kcore::fcache::FrameCache>,
-    len: AtomicUsize,
-}
-
-// SAFETY: `cache` is reached only through `with`, whose contract is that the owning hart calls it with interrupts off; `len` is atomic.
-unsafe impl Sync for FrameCacheCell {}
-
-impl FrameCacheCell {
-    const fn new() -> FrameCacheCell {
-        FrameCacheCell {
-            cache: core::cell::UnsafeCell::new(kcore::fcache::FrameCache::new()),
-            len: AtomicUsize::new(0),
-        }
-    }
-
-    /// Frames cached now (any hart may read it).
-    pub fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
-    }
-
-    /// Run `f` on the cache.
-    ///
-    /// # Safety
-    /// The calling hart must be the owner of this record, with interrupts off.
-    pub unsafe fn with<R>(&self, f: impl FnOnce(&mut kcore::fcache::FrameCache) -> R) -> R {
-        // SAFETY: the caller owns the cache with interrupts off, so nothing else touches it.
-        let c = unsafe { &mut *self.cache.get() };
-        let r = f(c);
-        self.len.store(c.len(), Ordering::Relaxed);
-        r
-    }
-}
+/// One hart's frame cache (`kcore::fcache`, L16): touched by the owning hart alone with interrupts off, its length mirrored in an atomic so the leak
+/// oracle and the frame ledger on another hart can count the frames it holds (`klock::OwnerCell`, host-tested under Miri, T255).
+pub type FrameCacheCell = klock::OwnerCell<kcore::fcache::FrameCache>;
 
 /// Free objects a hart keeps per size class (MM4): the common allocation and free take no shared lock.
 pub const MAGAZINE_SIZE: usize = 32;
@@ -320,7 +288,7 @@ impl PerHart {
             asid_seen: AtomicU64::new(0),
             bound_tid: AtomicU64::new(u64::MAX),
             bound_tag: AtomicU64::new(0),
-            frame_cache: FrameCacheCell::new(),
+            frame_cache: klock::OwnerCell::new(kcore::fcache::FrameCache::new(), 0),
         }
     }
 }

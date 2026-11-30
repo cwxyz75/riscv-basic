@@ -9,6 +9,14 @@
 //!
 //! The cache is plain data; the kernel keeps one per hart and touches it with interrupts off. The shared side is the [`Shared`] trait,
 //! which the kernel implements by taking `FRAME`, and the tests by a mutex or a plain database.
+//!
+//! **Tight frames (T255, FC1).** The frame ledger counts a cached frame as free (J6 L4), but no other hart can take it: a commit admitted against
+//! frames that sit in another hart's cache could meet an empty database at its fault. So when the database's free count falls below a low mark
+//! (`tight_marks`: the kernel's reserve and 64 frames a hart) the kernel raises `FRAMES_TIGHT` under `FRAME`, and lowers it above twice that
+//! ([`tight_next`]). While it is up, allocation and free go straight to the database ([`FrameCache::alloc_tight`], [`FrameCache::free_tight`],
+//! which empty the cache first) and every hart flushes its own cache at its next safe point. The flag is read without `FRAME`, as a hint: a hart
+//! that read it just before it rose does at most one more cache operation, and a cache never holds more than [`CACHE_MAX`], which the reserve
+//! keeps for every hart until its safe point (`limits::kernel_reserve_frames`).
 
 use crate::frame::{FrameDb, Pfn};
 
@@ -106,11 +114,45 @@ impl FrameCache {
         }
     }
 
+    /// A frame straight from the database (frames are tight): the cache is emptied first, so it holds nothing another hart could need.
+    pub fn alloc_tight(&mut self, shared: &mut impl Shared) -> Option<Pfn> {
+        self.flush(shared);
+        let mut one = [0 as Pfn; 1];
+        (shared.refill(&mut one) == 1).then_some(one[0])
+    }
+
+    /// Give a frame whose only reference the caller holds straight back to the database (frames are tight), the cache emptied with it.
+    pub fn free_tight(&mut self, pfn: Pfn, shared: &mut impl Shared) {
+        self.flush(shared);
+        shared.drain(&[pfn]);
+    }
+
     /// Return every cached frame to the shared database (a hart going offline, a test's end).
     pub fn flush(&mut self, shared: &mut impl Shared) {
         if let Some(out) = self.frames.get(..self.len) {
             shared.drain(out);
         }
         self.len = 0;
+    }
+}
+
+/// Frames a hart's share of the low mark is: twice [`CACHE_MAX`], so the caches together can never hold the margin between the mark and the reserve.
+pub const TIGHT_PER_HART: usize = 64;
+
+/// The marks of `FRAMES_TIGHT` (T255): it rises when the database's free frames fall below `low` (the kernel's reserve and [`TIGHT_PER_HART`] for
+/// every online hart) and falls when they pass `high` (twice `low`), so it does not flap at the edge.
+pub fn tight_marks(reserve: usize, harts: usize) -> (usize, usize) {
+    let low = reserve.saturating_add(TIGHT_PER_HART.saturating_mul(harts));
+    (low, low.saturating_mul(2))
+}
+
+/// The flag after a change of the database's free count to `free` (taken under `FRAME`): up below `low`, down above `high`, else as it was.
+pub fn tight_next(was: bool, free: usize, (low, high): (usize, usize)) -> bool {
+    if free < low {
+        true
+    } else if free > high {
+        false
+    } else {
+        was
     }
 }

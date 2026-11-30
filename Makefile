@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -279,6 +279,17 @@ os-ktest-entry-neg:
 	cd init && cargo build
 	cd kernel && cargo build --features fault-skip-entry-check --target-dir ../target/os-fault-entry
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOENTRY_ELF) child_faults_are_contained
+
+# The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
+# commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
+# the owner adds it to a tier). `os-ktest-exhaust-neg` is its negative control: a kernel whose heap grows and stocks its pool without a charge
+# (`fault-heap-uncharged`) must fail it.
+OS_UNCHARGED_ELF := target/os-fault-uncharged/$(KERNEL_TARGET)/debug/kernel
+os-ktest-exhaust: kernel-main
+	OS_SHARD=x OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+os-ktest-exhaust-neg: os-user
+	cd kernel && cargo build --features fault-heap-uncharged --target-dir ../target/os-fault-uncharged
+	OS_SHARD=x OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_UNCHARGED_ELF) user_memory_is_refused_before_the_kernel_runs_dry
 
 # `make os-repeat TARGET=<target> N=<n>`: run a target N times with SOAK_JOBS=1 and print `pass/N` (KT2, OD140); the serial log of
 # every failing run is saved under target/repeat/. Over a soak target this is a soak run, which only the owner starts (OD142).

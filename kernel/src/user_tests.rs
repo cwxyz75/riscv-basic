@@ -36,7 +36,7 @@ fn frame_terms() -> (usize, usize, usize, usize) {
 /// ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
 fn frame_extras() -> String {
     let fill: alloc::vec::Vec<usize> = (0..crate::smp::started().max(1))
-        .map(|i| crate::percpu::hart(i).frame_cache.len())
+        .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .collect();
     let (stacks, heap) = windows_walked();
     format!(

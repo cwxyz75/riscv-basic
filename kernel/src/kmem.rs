@@ -16,6 +16,7 @@ pub fn direct_base() -> u64 {
 }
 
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::buddy::{Meta, META_BYTES};
 use kcore::frame::{FrameDb, PAGE_SIZE};
@@ -100,6 +101,68 @@ impl kcore::pifutex::Word for PhysWord {
 type Cell<T> = klock::Spin<Option<T>, crate::bkl::Machine>;
 type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
 
+/// The guard of `FRAME`: as it is released, `FRAMES_TIGHT` is brought up to date with the database's free count (T255, FC1), so the flag changes
+/// only under `FRAME` and after every change of the count.
+struct FrameHeld(Held<'static, Mm<DirectMap>>);
+
+impl Drop for FrameHeld {
+    fn drop(&mut self) {
+        if let Some(mm) = self.0.as_ref() {
+            note_tight(mm.db.free_count());
+        }
+    }
+}
+
+/// Frames are tight (T255, FC1, `kcore::fcache`): the database's free count fell below the low mark (the kernel's reserve and 64 frames a hart) and
+/// has not yet passed twice that. While it is up, `frame_alloc` and `frame_free_sole` go straight to the database, and every hart empties its own
+/// cache at its next safe point (`heap::service`, the idle loop), so no frame the ledger counts as free sits where a fault on another hart cannot
+/// take it. Written under `FRAME` (`FrameHeld`); read without it, as a hint (`kernel_reserve_frames` keeps a cache's worth for every hart).
+static FRAMES_TIGHT: AtomicBool = AtomicBool::new(false);
+/// The flag's marks (`kcore::fcache::tight_marks`), set once the reserve is known (`set_tight_marks`, the frame ledger's `init`); 0 until then.
+static TIGHT_LOW: AtomicUsize = AtomicUsize::new(0);
+static TIGHT_HIGH: AtomicUsize = AtomicUsize::new(0);
+/// Times the flag went up (`debug_stat` 233).
+static TIGHT_RISES: AtomicU64 = AtomicU64::new(0);
+
+fn note_tight(free: usize) {
+    let marks = (
+        TIGHT_LOW.load(Ordering::Relaxed),
+        TIGHT_HIGH.load(Ordering::Relaxed),
+    );
+    let was = FRAMES_TIGHT.load(Ordering::Relaxed);
+    let now = kcore::fcache::tight_next(was, free, marks);
+    if now != was {
+        FRAMES_TIGHT.store(now, Ordering::Release);
+        if now {
+            TIGHT_RISES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Set the marks of `FRAMES_TIGHT` from the kernel's reserve (frames) and the harts online (once, at the end of boot).
+pub fn set_tight_marks(reserve: u64, harts: usize) {
+    let (low, high) =
+        kcore::fcache::tight_marks(usize::try_from(reserve).unwrap_or(usize::MAX), harts);
+    TIGHT_HIGH.store(high, Ordering::Relaxed);
+    TIGHT_LOW.store(low, Ordering::Relaxed);
+    note_tight(frames().mm.db.free_count());
+}
+
+/// [`FRAMES_TIGHT`] (a hint: read without `FRAME`).
+pub fn frames_tight() -> bool {
+    FRAMES_TIGHT.load(Ordering::Acquire)
+}
+
+/// How many times frames became tight.
+pub fn tight_rises() -> u64 {
+    TIGHT_RISES.load(Ordering::Relaxed)
+}
+
+/// Does this hart hold frames in its cache while frames are tight (its next safe point must flush it)?
+pub fn cache_wants_flush() -> bool {
+    frames_tight() && crate::percpu::this().frame_cache.mirror() != 0
+}
+
 static VMOS: Cell<Vmos> = klock::Spin::new(klock::Class::Vmo, 0, None);
 static JOBS: Cell<kcore::job::Jobs> = klock::Spin::new(klock::Class::Jobs, 0, None);
 static FRAMES: Cell<Mm<DirectMap>> = klock::Spin::new(klock::Class::Frame, 0, None);
@@ -130,7 +193,7 @@ pub struct Kmem {
     /// The job ledger (L16): not part of the VMO store.
     pub jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
+    _frame: FrameHeld,
     _jobs: Held<'static, kcore::job::Jobs>,
     _vmos: Held<'static, Vmos>,
 }
@@ -143,7 +206,7 @@ pub struct KmemAs {
     pub jobs: &'static mut kcore::job::Jobs,
     pub aspace: &'static mut AddressSpace,
     // (dropped in this order: FRAME, then the address space, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
+    _frame: FrameHeld,
     _kas: Held<'static, AddressSpace>,
     _jobs: Held<'static, kcore::job::Jobs>,
     _vmos: Held<'static, Vmos>,
@@ -157,7 +220,7 @@ pub struct KmemAudit {
     pub vmos: &'static mut Vmos,
     pub jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then KPT, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
+    _frame: FrameHeld,
     _kpt: klock::Guard<'static, (), crate::bkl::Machine>,
     _jobs: Held<'static, kcore::job::Jobs>,
     _vmos: Held<'static, Vmos>,
@@ -176,7 +239,7 @@ pub fn audit_locks() -> KmemAudit {
             mm: inside(&mut frame),
             vmos: inside(&mut vmo),
             jobs: inside(&mut jobs),
-            _frame: frame,
+            _frame: FrameHeld(frame),
             _kpt: kpt,
             _jobs: jobs,
             _vmos: vmo,
@@ -200,6 +263,10 @@ impl kcore::fcache::Shared for SharedFrames {
 /// with a memory lock held (a refill takes `FRAME`).
 pub fn frame_alloc() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Frame); // (the order checker sees every call, not only the ones that refill)
+    if frames_tight() {
+        // (straight to the database, the cache emptied first: a flush, which the ledger's audit waits out)
+        return tight_op(|c| c.alloc_tight(&mut SharedFrames));
+    }
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     let r = unsafe {
@@ -211,19 +278,47 @@ pub fn frame_alloc() -> Option<u64> {
     r
 }
 
-/// Flushes of a hart's frame cache begun and ended, twice each (odd while one is under way): the cache's length is mirrored after the database has
-/// the frames back, a moment the frame ledger's audit must not read in (T294).
-static CACHE_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Run `f` on this hart's cache as a flush (frames are tight: the cache is emptied and a frame goes straight to or from the database), inside the
+/// bracket of [`CACHE_FLUSHING`] that the frame ledger's audit and the leak oracle wait out (the mirror of the cache's length is stored after the
+/// database has the frames).
+fn tight_op<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache) -> R) -> R {
+    flush_begin();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: interrupts are off, and this is the calling hart's own record.
+    let r = unsafe { crate::percpu::this().frame_cache.with(f) };
+    crate::irq::restore(was);
+    flush_end();
+    r
+}
 
-/// [`CACHE_FLUSHES`].
-pub fn cache_flushes() -> u64 {
-    CACHE_FLUSHES.load(core::sync::atomic::Ordering::Acquire)
+/// Flushes of a hart's frame cache under way (T294, T255: several harts flush at once when frames become tight, so a count, not a parity): the
+/// cache's length is mirrored after the database has the frames back, a moment the frame ledger's audit must not read in.
+static CACHE_FLUSHING: AtomicU64 = AtomicU64::new(0);
+/// Flushes begun and ended, one each (a reading with none under way at its start keeps its terms only if this has not moved meanwhile).
+static CACHE_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+fn flush_begin() {
+    CACHE_FLUSHING.fetch_add(1, Ordering::AcqRel);
+    CACHE_FLUSHES.fetch_add(1, Ordering::AcqRel);
+}
+
+fn flush_end() {
+    CACHE_FLUSHES.fetch_add(1, Ordering::AcqRel);
+    CACHE_FLUSHING.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// `(flushes under way, flushes begun and ended)`: a reading is quiet when the first is 0 at its start and the pair is the same at its end.
+pub fn cache_flushes() -> (u64, u64) {
+    (
+        CACHE_FLUSHING.load(Ordering::Acquire),
+        CACHE_FLUSHES.load(Ordering::Acquire),
+    )
 }
 
 /// Give every frame in this hart's cache back to the database (a hart going offline, PM1).
 pub fn flush_frame_cache() {
     crate::bkl::check_use(klock::Class::Frame);
-    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    flush_begin();
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     unsafe {
@@ -232,12 +327,16 @@ pub fn flush_frame_cache() {
             .with(|c| c.flush(&mut SharedFrames))
     };
     crate::irq::restore(was);
-    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    flush_end();
 }
 
 /// Give a frame back to this hart's cache; the caller holds its only reference (a kernel-owned frame: a slab, the pool, a stack).
 pub fn frame_free_sole(pfn: u64) {
     crate::bkl::check_use(klock::Class::Frame);
+    if frames_tight() {
+        tight_op(|c| c.free_tight(pfn, &mut SharedFrames));
+        return;
+    }
     let was = crate::irq::save_and_disable();
     // SAFETY: as in `frame_alloc`.
     unsafe {
@@ -251,14 +350,14 @@ pub fn frame_free_sole(pfn: u64) {
 /// Frames the harts' caches hold (free for the leak oracles).
 pub fn cached_frames() -> usize {
     (0..crate::percpu::MAX_HARTS)
-        .map(|i| crate::percpu::hart(i).frame_cache.len())
+        .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .sum()
 }
 
 /// The frame database alone (`FRAME`), for the code that needs only frames: the heap's pool (the kernel stacks also need the address space, so they use `get`).
 pub struct Frames {
     pub mm: &'static mut Mm<DirectMap>,
-    _frame: Held<'static, Mm<DirectMap>>,
+    _frame: FrameHeld,
 }
 
 /// The job ledger alone (`JOBS`), for the code that only charges or refunds objects.
@@ -309,7 +408,7 @@ pub fn get() -> Kmem {
             mm: inside(&mut frame),
             vmos: inside(&mut vmo),
             jobs: inside(&mut jobs),
-            _frame: frame,
+            _frame: FrameHeld(frame),
             _jobs: jobs,
             _vmos: vmo,
         }
@@ -332,7 +431,7 @@ pub fn get_as() -> KmemAs {
             vmos: inside(&mut vmo),
             jobs: inside(&mut jobs),
             aspace: inside(&mut kas),
-            _frame: frame,
+            _frame: FrameHeld(frame),
             _kas: kas,
             _jobs: jobs,
             _vmos: vmo,
@@ -347,7 +446,7 @@ pub struct Mem {
     pub vmos: &'static mut Vmos,
     pub jobs: &'static mut kcore::job::Jobs,
     // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
+    _frame: FrameHeld,
     _jobs: Held<'static, kcore::job::Jobs>,
     _vmos: Held<'static, Vmos>,
 }
@@ -368,7 +467,7 @@ pub fn mem() -> Mem {
             mm: inside(&mut frame),
             vmos: inside(&mut vmo),
             jobs: inside(&mut jobs),
-            _frame: frame,
+            _frame: FrameHeld(frame),
             _jobs: jobs,
             _vmos: vmo,
         }
@@ -386,7 +485,7 @@ pub fn frames() -> Frames {
     unsafe {
         Frames {
             mm: inside(&mut frame),
-            _frame: frame,
+            _frame: FrameHeld(frame),
         }
     }
 }
@@ -837,14 +936,18 @@ pub fn free_frames_accounted() -> usize {
     // (the four counts are read one after another, and an idle hart's heap service moves frames between them with no common lock: the sum is read until two
     // reads agree)
     // (T227: and only a sum read while no frame was in hand between the heap's pool and a hart's cache, with no such move finished during the
-    // read: such a move takes a frame out of one term and puts it in another, and with the terms read at different moments it could be
+    // read, and no cache flushed during it: such a move takes a frame out of one term and puts it in another, and with the terms read at different moments it could be
     // counted twice or not at all)
     let read = || {
-        let before = crate::heap::pool_moves();
+        let before = (crate::heap::pool_moves(), cache_flushes());
         let free = get().mm.db.free_count(); // (the locks are released before the calls below)
         let sum =
             free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held();
-        let quiet = before.1 == 0 && crate::heap::pool_moves() == before;
+        // (T255: and no flush of a hart's cache under way or finished meanwhile: a tight hart's safe point flushes, and a flush moves frames from
+        // the cache's term to the database's before its mirror says so)
+        let quiet = before.0 .1 == 0
+            && before.1 .0 == 0
+            && (crate::heap::pool_moves(), cache_flushes()) == before;
         (sum, quiet)
     };
     let mut last = read();

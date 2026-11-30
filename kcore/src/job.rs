@@ -318,6 +318,38 @@ pub struct Jobs {
     /// machine's commit, as the pages of a VMO are (KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30: every frame in use is inside the commit). The
     /// ledger's own account: it is no job's usage, and `committed` adds it to the root job's pages.
     kernel_frames: u64,
+    /// Of `kernel_frames`, the frames of the IOMMU's structures jobs pay for (a domain's root and MSI table, its page tables: `charge_io_frames`).
+    io_frames: u64,
+    /// The kernel's own charges against the commit (KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3); OD216), as NT charges its non-paged pool
+    /// to the system commit: accounts of the ledger that are no job's usage and have no limit but the commit limit. See [`Own`].
+    own: [u64; OWN_ACCOUNTS],
+    /// The frames the kernel-stack slots hold (`set_stack_frames`): what the user threads do not pay for (a free slot's frames, a kernel thread's
+    /// stack) is the kernel's own charge (`stack_own`).
+    stack_frames: u64,
+}
+
+/// Frames one user thread's kernel stack holds, paid for by the thread's job (`charge_frames`, OD152).
+pub const STACK_FRAMES: u64 = abi::layout::KSTACK_BYTES / PAGE_BYTES;
+
+/// The kernel's own accounts against the machine's commit (OD216): no job pays for these frames, and no limit but the commit limit bounds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Own {
+    /// The kernel heap's frames: its grown pages, its slabs and its slab pool (the free room in them included, as the pool is charged whole).
+    Heap,
+    /// The IOMMU's frames no job pays for: the device directory's pages below its root (kept for good once made) and the frames of the domains'
+    /// interrupt files (eight files to a frame, freed with the domain).
+    Io,
+}
+
+const OWN_ACCOUNTS: usize = 2;
+
+impl Own {
+    const fn index(self) -> usize {
+        match self {
+            Own::Heap => 0,
+            Own::Io => 1,
+        }
+    }
 }
 
 impl Default for Jobs {
@@ -347,6 +379,9 @@ impl Jobs {
             live: 1,
             commit_limit: UNLIMITED,
             kernel_frames: 0,
+            io_frames: 0,
+            own: [0; OWN_ACCOUNTS],
+            stack_frames: 0,
         }
     }
 
@@ -361,12 +396,82 @@ impl Jobs {
         self.commit_limit = pages;
     }
 
-    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), and the frames of kernel stacks and page tables jobs
-    /// pay for in kernel bytes (`kernel_frames`).
+    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), the frames of kernel stacks, page tables and IOMMU
+    /// structures jobs pay for in kernel bytes (`kernel_frames`), and the kernel's own charges: its heap and its IOMMU frames ([`Own`]) and the
+    /// stack slots' frames no thread pays for (`stack_own`).
     pub fn committed(&self) -> u64 {
         self.rec(JobId::ROOT)
             .map_or(0, |r| r.usage.pages)
             .saturating_add(self.kernel_frames)
+            .saturating_add(self.own_total())
+            .saturating_add(self.stack_own())
+    }
+
+    /// The kernel's own charge in account `a`.
+    pub fn own(&self, a: Own) -> u64 {
+        self.own.get(a.index()).copied().unwrap_or(0)
+    }
+
+    fn own_total(&self) -> u64 {
+        self.own.iter().fold(0u64, |s, &n| s.saturating_add(n))
+    }
+
+    /// Charge `frames` to the kernel's own account `a` against the commit limit: `NoCommit` (nothing changes) when the machine would pass it. A heap
+    /// growth or a frame of the IOMMU's own takes its commit here, so a commit and a growth can never both be promised the same frame (OD216).
+    pub fn charge_own(&mut self, a: Own, frames: u64) -> Result<(), JobError> {
+        if frames > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
+        if let Some(slot) = self.own.get_mut(a.index()) {
+            *slot = slot.saturating_add(frames);
+        }
+        Ok(())
+    }
+
+    /// As much of `frames` as the commit has room for, charged to account `a` (the heap's pool, stocked as far as the commit allows); returns it.
+    pub fn charge_own_upto(&mut self, a: Own, frames: u64) -> u64 {
+        let n = frames.min(self.commit_room());
+        let _ = self.charge_own(a, n);
+        n
+    }
+
+    /// Give back what `charge_own` took (J2: once, when the frames are freed).
+    pub fn credit_own(&mut self, a: Own, frames: u64) {
+        if let Some(slot) = self.own.get_mut(a.index()) {
+            debug_assert!(
+                *slot >= frames,
+                "credit of more of the kernel's own charge than was taken"
+            );
+            *slot = slot.saturating_sub(frames);
+        }
+    }
+
+    /// The frames the kernel-stack slots hold now (set by the stack allocator as it makes or returns a slot, under `JOBS`).
+    pub fn set_stack_frames(&mut self, frames: u64) {
+        self.stack_frames = frames;
+    }
+
+    /// [`Jobs::set_stack_frames`].
+    pub fn stack_frames(&self) -> u64 {
+        self.stack_frames
+    }
+
+    /// The stack frames no user thread pays for (free slots and kernel threads' stacks): the kernel's own charge. The threads pay for theirs from the
+    /// moment they are charged (`charge_thread`, before or after their slot is taken), so the stack part of the commit is the larger of the slots'
+    /// frames and the charged threads' (`max(stack_frames, STACK_FRAMES * threads)`): a slot's frames are counted once whoever holds it. A thread
+    /// is charged its `Threads` before its frames (`ksys::charge_thread`), so one that takes a free slot moves the slot's frames from this charge to
+    /// its job's and needs no room in the commit.
+    pub fn stack_own(&self) -> u64 {
+        let paid = self
+            .rec(JobId::ROOT)
+            .map_or(0, |r| r.usage.threads)
+            .saturating_mul(STACK_FRAMES);
+        self.stack_frames.saturating_sub(paid)
+    }
+
+    /// Would `frames` more fit the commit limit (a stack slot about to be made for a thread not yet charged)?
+    pub fn commit_fits(&self, frames: u64) -> bool {
+        frames <= self.commit_room()
     }
 
     /// The frames of kernel stacks and page tables charged with `charge_frames` and not yet credited (J6: the ledger's L6 holds them to the
@@ -632,6 +737,30 @@ impl Jobs {
         );
     }
 
+    /// `charge_frames` for the frames of the IOMMU's structures a job pays for (a domain's root and MSI table, its page tables, IOMMU-SPEC 5.3):
+    /// the same charge, counted apart (`io_frames`) so the ledger can hold the rest of `kernel_frames` to the stacks and tables (J6 L6).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: io_frames <= kernel_frames, bounded as charge_frames says
+    pub fn charge_io_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
+        self.charge_frames(id, frames)?;
+        self.io_frames += frames;
+        Ok(())
+    }
+
+    /// Give back what `charge_io_frames` took.
+    pub fn credit_io_frames(&mut self, id: JobId, frames: u64) {
+        debug_assert!(
+            self.io_frames >= frames,
+            "credit of more IOMMU frames than were charged"
+        );
+        self.io_frames = self.io_frames.saturating_sub(frames);
+        self.credit_frames(id, frames);
+    }
+
+    /// The IOMMU frames jobs pay for (`charge_io_frames`), a part of `kernel_frames`.
+    pub fn io_frames(&self) -> u64 {
+        self.io_frames
+    }
+
     /// Would `n` more of `r` fit every limit along `id`'s chain? (`Exceeded`, `NoSuchJob`.)
     fn check(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
         let mut cur = Some(id);
@@ -852,6 +981,81 @@ mod tests {
         j.credit_frames(a, 5);
         assert_eq!((j.kernel_frames(), j.committed()), (0, 0));
         assert_eq!(j.usage(JobId::ROOT).unwrap().kernel_bytes, 0);
+    }
+
+    /// T255 (OD216): the kernel's own charges take the same commit as the jobs' pages and frames, all or nothing, with no job's usage moved; and
+    /// the stack slots' frames count once, whether a charged thread or the kernel holds them.
+    #[test]
+    fn the_kernels_own_charges_and_idle_stacks_share_the_commit() {
+        let mut j = Jobs::new();
+        j.set_commit_limit(100);
+        assert_eq!(j.charge_own(Own::Heap, 30), Ok(()));
+        assert_eq!(j.charge_own(Own::Io, 10), Ok(()));
+        assert_eq!(j.committed(), 40);
+        assert_eq!(
+            j.usage(JobId::ROOT).unwrap(),
+            Usage::default(),
+            "no job pays"
+        );
+        assert_eq!(
+            j.charge(JobId::ROOT, Resource::Pages, 61),
+            Err(JobError::NoCommit)
+        );
+        assert_eq!(j.charge_own(Own::Heap, 61), Err(JobError::NoCommit));
+        assert_eq!(j.own(Own::Heap), 30, "a refusal changes nothing");
+        assert_eq!(
+            j.charge_own_upto(Own::Heap, 70),
+            60,
+            "the pool takes what fits"
+        );
+        assert_eq!(j.commit_room(), 0);
+        j.credit_own(Own::Heap, 60);
+        // stack slots: 3 slots of frames, no thread: all the kernel's
+        j.set_stack_frames(3 * STACK_FRAMES);
+        assert_eq!(j.stack_own(), 3 * STACK_FRAMES);
+        assert_eq!(j.committed(), 40 + 3 * STACK_FRAMES);
+        // a thread charged takes its stack's frames from the kernel's charge: the commit does not move
+        j.charge(JobId::ROOT, Resource::Threads, 1).unwrap();
+        j.charge_frames(JobId::ROOT, STACK_FRAMES).unwrap();
+        assert_eq!(j.stack_own(), 2 * STACK_FRAMES);
+        assert_eq!(j.committed(), 40 + 3 * STACK_FRAMES);
+        // more threads than slots (charged before their stacks are made): counted by the threads, never below zero for the kernel
+        for _ in 0..3 {
+            j.charge(JobId::ROOT, Resource::Threads, 1).unwrap();
+            j.charge_frames(JobId::ROOT, STACK_FRAMES).unwrap();
+        }
+        assert_eq!(j.stack_own(), 0);
+        assert_eq!(j.committed(), 40 + 4 * STACK_FRAMES);
+        j.set_stack_frames(4 * STACK_FRAMES);
+        assert_eq!(
+            j.committed(),
+            40 + 4 * STACK_FRAMES,
+            "the new slot was paid for"
+        );
+        // the IOMMU's frames a job pays for are kernel frames, counted apart
+        j.charge_io_frames(JobId::ROOT, 5).unwrap();
+        assert_eq!(
+            (j.io_frames(), j.kernel_frames()),
+            (5, 4 * STACK_FRAMES + 5)
+        );
+        j.credit_io_frames(JobId::ROOT, 5);
+        assert_eq!(j.io_frames(), 0);
+        // a full commit with a free slot (a thread ended): a new thread takes it with no room in the commit, and the commit does not move
+        j.credit(JobId::ROOT, Resource::Threads, 1);
+        j.credit_frames(JobId::ROOT, STACK_FRAMES);
+        let full = j.committed();
+        j.set_commit_limit(full);
+        assert_eq!((j.commit_room(), j.stack_own()), (0, STACK_FRAMES));
+        j.charge(JobId::ROOT, Resource::Threads, 1).unwrap();
+        j.charge_frames(JobId::ROOT, STACK_FRAMES)
+            .expect("a thread that takes a free slot needs no room in the commit");
+        assert_eq!(j.committed(), full);
+        // with no free slot it does need room: NO_MEMORY
+        j.charge(JobId::ROOT, Resource::Threads, 1).unwrap();
+        assert_eq!(
+            j.charge_frames(JobId::ROOT, STACK_FRAMES),
+            Err(JobError::NoCommit)
+        );
     }
 
     /// OD213 (8): the kernel-bytes limit is the job's own when set, and an eighth of the page limit when it is `KERNEL_BYTES_DERIVED`.

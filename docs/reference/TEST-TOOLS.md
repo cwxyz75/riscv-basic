@@ -11,7 +11,7 @@ exits with pass or fail. Its switches are environment variables:
 | Variable | Meaning |
 |---|---|
 | `OS_SMP` | hart count |
-| `OS_SHARD` | which part of the suite: `a`, `b`, `k` (below), empty for all |
+| `OS_SHARD` | which part of the suite: `a`, `b`, `k` (below), `x` (the exhaustion boot: the kernel's own tests and `user_memory_is_refused_before_the_kernel_runs_dry` alone, no network or disks, 128 MiB unless `OS_RAM` says; T255), empty for all |
 | `OS_DTB` | boot with this device tree (`-dtb`); `scripts/entropy_boot_test.py` (`make os-boot-test-entropy`, soak) uses a copy of QEMU's own with `/chosen/rng-seed` removed |
 | `OS_LOAD` | the physical address the image was built for (`make os-boot-test-loadaddr` sets it): the kernel line carries `load=<address>` and the test `the_image_is_where_the_loader_put_it` compares it with where the early boot code found the image |
 | `OS_RAM` | the RAM QEMU is given (`-m`; default `256M`); the harness also puts `ram=<size>` on the kernel line, and the kernel test `ram_matches_the_machine` checks the frame count against it |
@@ -57,6 +57,8 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 | `scripts/unsafe_inventory.py [--list\|--check\|--self-test]` | KT14: every `unsafe` in `kernel/src` with a hash; the docs check fails for a block that is not in `docs/records/reviews/kt14-unsafe-audit.tsv` (a new or changed block is audited again) |
 | `make os-ktest-shuffle` | AB8: the kernel-only boot (two harts) of a release build whose syscall numbers are shuffled by a seed (`ABI_SHUFFLE_SEED`): a program or kernel path that uses a literal number fails |
 | `make os-ktest-entry-neg` | AB8: negative control `fault-skip-entry-check` (no `sepc` check); `child_faults_are_contained` must fail (the boot stops there) |
+| `make os-ktest-exhaust` | T255: the exhaustion boot (`OS_SHARD=x`, 128 MiB, two harts): a job commits until NO_MEMORY, then calls that take only the kernel's heap are refused at the heap's gate (NO_MEMORY) after the commit refused a growth, and the frame ledger balances once all is back. A targeted boot, in neither smoke nor soak (the owner decides where it runs) |
+| `make os-ktest-exhaust-neg` | T255: its negative control, `fault-heap-uncharged` (the heap grows and stocks its pool with no charge); `user_memory_is_refused_before_the_kernel_runs_dry` must fail (the ledger's L7 catches it first) |
 | `make os-ktest-release-content` | the kernel-only boot at four harts of a kernel with the release content (feature `release-suite`: no boot self-tests, no scheduler or SMP tests), run from the separately built suite (HD4 part 3) |
 | `make kquick` | format, the pure kernel crates' host tests and the four-hart kernel-only boot: one targeted boot for a kernel change |
 | `make os-release-smoke` | the release image boots to the shell and shows no test banners, and its symbol table holds no test-only code (`scripts/release_symbols.py`: the self-tests, the user-mode test driver, the SMP and scheduler tests are not compiled into a `release` kernel, HD4; the deny-list is in the script and its self-test plants a name) |

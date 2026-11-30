@@ -25620,6 +25620,202 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     ended
 }
 
+/// Write `buf` to channel end `x` until a write is refused: how many went, and `None` when the channel filled after one at least (SHOULD_WAIT),
+/// else the status that ended it.
+fn fill_with_messages(x: u64, buf: &[u8]) -> (usize, Option<Option<S>>) {
+    let mut n = 0;
+    loop {
+        let w = sys::channel_write(x, buf.as_ptr(), buf.len(), core::ptr::null(), 0);
+        match st(w) {
+            Some(S::Ok) => n += 1,
+            Some(S::ShouldWait) if n > 0 => return (n, None),
+            other => return (n, Some(other)),
+        }
+    }
+}
+
+/// T255 (OD216, KERNEL-V1-SPEC 4.7): the kernel's heap is inside the machine's commit, so a program that takes all of it is refused before the
+/// kernel runs dry, and the kernel never is. The exhaustion boot (`make os-ktest-exhaust`, `OS_SHARD=x`, a small machine) runs this test alone,
+/// after the kernel's own. A job with no limit commits VMOs until the commit says NO_MEMORY (each is charged whole when it is made and touches no
+/// frame), and touches every page of them (`vmo_write` of a byte a page), so the frames the commit promised are taken and the free frames fall to
+/// the kernel's reserve: frames become tight (`debug_stat` 233 rises, T255 FC1); then it takes the kernel's heap with calls that take no commit: messages of 64 KiB in as many channels as the IPC backstop allows,
+/// RESERVE VMOs of a page (a record each: OD192 point 3) until a create is refused, and events until one is. The frame ledger's audit balances
+/// there, at the peak (L4 with the commit backed). The heap has had to grow and could not: a growth the commit refused is counted (`debug_stat` 234), the refusals
+/// are NO_MEMORY and came from the heap's own gate (the heap's free bytes were within a call of its class-N reserve, `debug_stat` 238 and 240,
+/// not the object backstop), every call before them succeeded, nothing panicked, and once everything is given back the frame ledger's audit
+/// balances (`debug_stat` 230, L4 and L7 among its identities) and the same calls work again. The negative control, a kernel whose heap grows
+/// and stocks its pool with no charge (`fault-heap-uncharged`, `make os-ktest-exhaust-neg`), fails it.
+fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
+    // (the most a single create can ask of the heap at once: a refusal comes when the free bytes less the request are below the reserve)
+    const ONE_CALL: u64 = 64 * 1024;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let refused0 = sys::debug_stat(234);
+    let tight0 = sys::debug_stat(233);
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    // (written now: no page of these is touched for the first time while the commit is full)
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256 + 64) as usize];
+    let mut sizes = vec![0u64; vmos.len()];
+    // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
+    let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
+    let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
+    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and 256 KiB a channel)
+    let buf = vec![0x5au8; 65536];
+    let mut chans = vec![0u64; (sys::debug_stat(121) / (256 * 1024) + 8) as usize * 2];
+    let (mut nv, mut nr, mut ne, mut nm, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut odd: Option<(&str, usize, Option<S>)> = None;
+    let (mut last_r, mut last_e) = (None, None);
+    let mut heap_at_drain = (0, 0);
+    // (the heap's free bytes and its class-N reserve when the record was refused)
+    let mut at_refusal = (0, 0);
+    // 1. the commit drained: VMOs of 32 MiB, a megabyte, 64 KiB and a page, until the ledger has no page left to promise
+    'drain: for pages in [8192u64, 256, 16, 1] {
+        while nv < vmos.len() {
+            let v = sys::vmo_create_in(pages, j);
+            match st(v) {
+                Some(S::Ok) => {
+                    vmos[nv] = v.a1 as u64;
+                    sizes[nv] = pages;
+                    nv += 1;
+                }
+                Some(S::NoMemory) => break,
+                other => {
+                    odd = Some(("a VMO while draining", nv, other));
+                    break 'drain;
+                }
+            }
+        }
+    }
+    // 1b. the commit backed: every page of the drained VMOs touched (a promised page always has its frame, OD192)
+    if odd.is_none() {
+        'touch: for i in 0..nv {
+            for page in 0..sizes[i] {
+                let w = sys::vmo_write(vmos[i], page * 4096, buf.as_ptr(), 1);
+                if w.status != 0 {
+                    odd = Some(("a touch of a committed page", i, st(w)));
+                    break 'touch;
+                }
+            }
+        }
+    }
+    let tight = sys::debug_stat(233).wrapping_sub(tight0);
+    let mut peak = u64::MAX;
+    if odd.is_none() && nv < vmos.len() {
+        heap_at_drain = (sys::debug_stat(238), sys::debug_stat(239));
+        // 2. heap and no commit: messages of 64 KiB, until a channel is full and then until a write to an empty one is refused (the IPC backstop
+        // or the heap)
+        while nc + 2 <= chans.len() {
+            let Ok((x, y)) = channel() else { break };
+            chans[nc] = x;
+            chans[nc + 1] = y;
+            nc += 2;
+            let (n, end) = fill_with_messages(x, &buf);
+            nm += n;
+            match end {
+                None => {}
+                Some(Some(S::NoMemory)) => break,
+                Some(other) => {
+                    odd = Some(("a message", nm, other));
+                    break;
+                }
+            }
+        }
+        // 3. RESERVE VMOs, until a create is refused
+        while nr < records.len() {
+            let v = sys::vmo_create_flags(1, j, reserve);
+            match st(v) {
+                Some(S::Ok) => {
+                    records[nr] = v.a1 as u64;
+                    nr += 1;
+                }
+                other => {
+                    at_refusal = (sys::debug_stat(238), sys::debug_stat(240));
+                    last_r = other;
+                    break;
+                }
+            }
+        }
+        // 4. events (the slabs' magazines may still serve a few), until one is refused
+        while ne < events.len() {
+            let r = sys::event_create();
+            match st(r) {
+                Some(S::Ok) => {
+                    events[ne] = r.a1 as u64;
+                    ne += 1;
+                }
+                other => {
+                    last_e = other;
+                    break;
+                }
+            }
+        }
+        // the frame ledger at the peak: every frame owned and paid for, every commit backed (read into a local: nothing is allocated here)
+        peak = sys::debug_stat(230);
+    }
+    let refused = sys::debug_stat(234).wrapping_sub(refused0);
+    let heap_at_end = (sys::debug_stat(238), sys::debug_stat(239));
+    // the memory back before anything is judged (a failure message needs pages of its own)
+    for &e in &events[..ne] {
+        sys::handle_close(e);
+    }
+    for &v in &records[..nr] {
+        sys::handle_close(v);
+    }
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    for &c in &chans[..nc] {
+        sys::handle_close(c);
+    }
+    let said = alloc::format!(
+        "free and reserve {at_refusal:?} at the refusal; audit {peak} at the peak; tight {tight} times; {nv} VMOs, {nm} messages, {nr} RESERVE VMOs, {ne} events; {refused} growths refused; \
+         heap free and grown {heap_at_drain:?} at the drain, {heap_at_end:?} at the end"
+    );
+    let checks = (|| -> Outcome {
+        ensure!(odd.is_none(), "an unexpected status: {odd:?}");
+        ensure!(nv < vmos.len(), "{nv} VMOs and the commit is not full");
+        ensure_eq!(last_r, Some(S::NoMemory), "the refused record ({said})");
+        ensure_eq!(last_e, Some(S::NoMemory), "the refused event ({said})");
+        ensure!(
+            at_refusal.0 < at_refusal.1 + ONE_CALL,
+            "the record was refused with the heap well above its reserve: the object backstop, not the heap ({said})"
+        );
+        ensure!(
+            refused > 0,
+            "no growth of the heap was refused: the heap did not meet the commit ({said})"
+        );
+        ensure_eq!(peak, 0, "the frame ledger's audit at the peak ({said})");
+        ensure!(
+            tight > 0,
+            "frames never became tight with the commit backed ({said})"
+        );
+        Ok(())
+    })();
+    let after = checks
+        .and_then(|()| job_settled(j, 2, 0))
+        .and_then(|()| -> Outcome {
+            // (the heap's charge is its frames, and every commit can be backed: L7 and L4 among the rest)
+            ensure_eq!(sys::debug_stat(230), 0, "the audit once everything is back");
+            let e = event()?;
+            sys::handle_close(e);
+            let v = ok(
+                sys::vmo_create_flags(1, j, reserve),
+                "a record once the memory is back",
+            )?
+            .a1 as u64;
+            sys::handle_close(v);
+            let v = ok(sys::vmo_create_in(256, j), "a VMO once the memory is back")?.a1 as u64;
+            sys::handle_close(v);
+            Ok(())
+        });
+    sys::handle_close(j);
+    sys::handle_close(root);
+    after?;
+    println!("exhaust: {said}");
+    Ok(())
+}
+
 /// Stacks come back: after many spawn-and-join rounds (some detached) the root job's page use is where it began.
 fn thread_spawn_gives_every_stack_back() -> Outcome {
     let root = root_job()?;
@@ -27523,6 +27719,10 @@ pub fn app_main() -> i32 {
             threads_until_the_commit_runs_out_get_no_memory,
         ),
         (
+            "user_memory_is_refused_before_the_kernel_runs_dry",
+            user_memory_is_refused_before_the_kernel_runs_dry,
+        ),
+        (
             "ten_thousand_threads_leak_nothing",
             ten_thousand_threads_leak_nothing,
         ),
@@ -27609,6 +27809,8 @@ pub fn app_main() -> i32 {
     // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
     // (`net_*` and the C sockets test) and the three heaviest stress tests. `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
+    // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
+    const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
@@ -27630,8 +27832,11 @@ pub fn app_main() -> i32 {
         if (shard == 1 && in_b(name)) || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B) {
             continue;
         }
+        if (shard == 5) != (*name == EXHAUST) {
+            continue;
+        }
         // the kernel-only boot (`shard=k`, KT1): the Kernel tests, which need no network (`init/ktests.txt`)
-        if shard >= 3 {
+        if shard == 3 || shard == 4 {
             let listed = KERNEL_TESTS
                 .lines()
                 .filter(|l| !l.starts_with('#'))
