@@ -184,11 +184,36 @@ state machine in the console server) have no requests and no replies.
 
 ## Protocols outside `proto`
 
-These are not request protocols of the table and are **not covered by it**: authd's text protocol (USER-VIEW-SPEC 10.1: a `set` is a
-state change and a repeat of it is answered `refused`), procd's control channel (`A<pid>` and `D<pid>`), the supervisor and driver
-control channels of `netsup`, `netd` and `netdrv`, the file server's ready byte and the signal channel's bytes. Giving them an id
-changes the wire format their specifications define, which is the owner's to decide (see the report of T296); the check script
-lists the modules of `proto` it covers and fails for a new one it has not been told about.
+### authd's text protocol (USER-VIEW-SPEC 10.1, OD208)
+
+Covered. Every request that changes state carries a client-chosen id as its first argument: `set <id> <name> <password>`. `authd`
+(`auth::service::Authd`, run by `init/src/bin/authd.rs`) keeps the replies to its client's **last 16 ids** in a `svc::Standalone`
+(the bound and the charge of this document) and answers a repeated id with the first reply without acting. A `set` without an id
+(or whose first argument is not a number) is `refused`. `check`, `reset-allowed` and `count` read, carry no id and are always safe to
+repeat. The session manager (`Authd::set` in `init/src/session.rs`) takes a fresh id for each `set`; it waits for a reply without
+a timeout (a dead `authd` closes the channel and is `gone`), so it has no retry today; the id is what a client that retries must
+send again. Tested on the host by `auth/tests/service.rs` (a `set` whose reply is dropped and which is sent again is one credential
+and the first `ok`, not `refused`; a fresh id after it is `refused`; no id is `refused`; the bound) and end to end by
+`scripts/uv5a_auth_test.py` (the setup session and the recovery reset go through `Authd::set`).
+
+### Internal control channels (OD208)
+
+The channels between a supervisor and what it supervises. The rule here is not an id: **a side that waits for a reply and times
+out treats its peer as failed, so the supervisor's restart rule applies; it does not send again**. What each channel does:
+
+| Channel | Messages | Who waits | Result |
+|---|---|---|---|
+| procd's control channel (`ServiceProc`: `A<pid>` with a process handle, `D<pid>`) | shell to `procd`; no reply | Nobody: the shell writes and goes on (`proc_announce`, `proc_forget`); `procd` reads without blocking | No retry exists. A repeated `A` for a pid it holds is ignored and its handle closed; a repeated `D` finds nothing. Both are idempotent, so a duplicate would be harmless. |
+| `netsup` to the device manager (the claim: `ClaimPci`, `ReclaimNet`) | request and reply of the `devmgr` protocol (class `id`, above) | `netsup` (`claim_request`), 5 s per reply | A timeout is exit code 11 (12 for an unreadable reply): the claim failed, `netsup` ends or goes `down` (`reason=spawn`), and its own supervisor's restart rule applies. No retry. |
+| `netsup` to `netd` (`sup_end`: the new driver control channel, as `ctl` with a handle) | one message, no reply | Nobody | No retry. `netd` takes the handle (`poll_sup`); a lost one is a stack that stays detached until `netsup` restarts the driver. |
+| `netsup`'s status channel (`Status`, `Restart`) | request and reply, for the test suite and operators | The caller (`sup_status`, 3 s) | `Status` reads. `Restart` kills a child once; **no caller resends it after a timeout** (the suite's helper reports a failure), because a second one would kill the restarted child. A client that does retry a `Restart` must treat its timeout as a failed supervisor, not send it again. |
+| `netsup` to its parent, in the driver-fault relay (`fault` messages) | one way | Nobody | No retry; the next fault is sent when it happens. |
+| `netdrv` and `netd` (`NetCtl`: `READY`, `ATTACH`, `DETACH`, `LINK`) | the driver sends `READY`; the stack answers `ATTACH` (or `DETACH` when it finds a violation) | The driver waits for `ATTACH` **without a deadline** (it does not transmit until attached); the stack never waits for the driver, it polls | A second `READY` (a repeated one, or from an old generation) is a violation: the stack answers `DETACH` and the driver ends, so the supervisor starts a new one with a new channel and a newer generation. Nothing resends. |
+
+No channel in this table retries after a timeout, so none was changed for OD208: the check was a read of each waiting side (where
+a side waits forever, the table says so), and a test per channel is owed only where a retry is found.
+
+Not covered, and not control channels: the file server's ready byte and the signal channel's bytes (one-way, nobody waits).
 
 ## What is tested
 
@@ -197,6 +222,7 @@ lists the modules of `proto` it covers and fails for a new one it has not been t
   still being served waits; the bound; the charge to the account and its release; the account with no room.
 - `proto` (host): every request of every protocol is classified, and the retry mark round-trips.
 - `scripts/request_ids.py`, in `make docs-check`: this inventory is complete and says what the code says.
+- `auth/tests/service.rs` (host): `authd`'s ids (see above).
 - The suite (`init/src/bin/suite.rs`, `request_ids_*`): for the requests that need an id, on the live server, the reply is dropped,
   the request is sent again with the same id, and the one effect and the first outcome are seen. Servers share the one runtime path
   (`rt::service::dispatch`) and each protocol's table is checked on the host, so the live tests take each distinct kind of effect (a
