@@ -374,7 +374,7 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         let was = irq::save_and_disable();
         {
             let k = kmem::mem();
-            aspace.finish_destroy_user(k.mm, k.jobs);
+            aspace.finish_destroy_user(k.mm);
             crate::ledger::dying_tables_freed(pid); // (in this section: the audit reads under the same locks)
             crate::smp::shootdown();
         }

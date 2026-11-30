@@ -76,7 +76,7 @@ fn pages_a_commit_over_the_job_limit_is_quota_and_over_the_free_frames_no_memory
     let mut jobs = Jobs::new();
     // the job side: 5 pages of limit, 8 asked, plenty of frames
     let j = job_with(&mut jobs, |l| l.pages = 5);
-    let id = vmos.create_in(&mut jobs, 8, j);
+    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
     let free = mm.db.free_count();
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 0, 8),
@@ -85,7 +85,7 @@ fn pages_a_commit_over_the_job_limit_is_quota_and_over_the_free_frames_no_memory
     assert_eq!(mm.db.free_count(), free, "nothing taken");
     // the machine side: no limit on the job, more pages asked than there are frames
     let rich = job_with(&mut jobs, |_| {});
-    let big = vmos.create_in(&mut jobs, 400, rich);
+    let big = vmos.create_with(&mut jobs, 400, rich, true).unwrap();
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, big, 0, 400),
         Err(VmoError::NoMemory)
@@ -215,7 +215,7 @@ fn regions_the_jobs_limit_is_quota() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |_| {});
-    let id = vmos.create_in(&mut jobs, 8, j);
+    let id = vmos.create_in(&mut jobs, 8, j).unwrap();
     let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     a.set_region_limit(1);
     let va = 0xffff_ffd0_0000_0000u64;

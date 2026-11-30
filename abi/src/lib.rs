@@ -236,6 +236,9 @@ pub mod rights {
 pub mod vmo_flags {
     /// The VMO's size may change (`vmo_set_size`).
     pub const RESIZABLE: u64 = 1;
+    /// Charge nothing at creation (OD192 point 3): the VMO's pages are committed, and charged, by `vmo_commit`, and a touch of a page that is not
+    /// committed ends the process. An ordinary VMO is charged its whole size when it is made.
+    pub const RESERVE: u64 = 2;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one.

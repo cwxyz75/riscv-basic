@@ -193,6 +193,27 @@ pub fn account_refusal_ends_start(status: i32) -> bool {
         || status == abi::status::Status::TimedOut.code()
 }
 
+/// What a starter does with the answer to an account mint on a file server (T297, from T294's review: the launcher treated `BAD_REQUEST` as benign
+/// while the shell ended the start).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mint<T> {
+    /// The account was made: the program's connection is its root.
+    Made(T),
+    /// The start ends with this status (`account_refusal_ends_start`): the program is never run outside the account meant for it.
+    Ends(i32),
+    /// The server does not serve accounts (or the connection is not one it accounts): the connection stays as it was.
+    Kept,
+}
+
+/// Sort the answer to an `Account` request: made, ends the start, or leaves the connection as it was. The shell and the launcher share it.
+pub fn mint_outcome<T>(answer: Result<T, i32>) -> Mint<T> {
+    match answer {
+        Ok(a) => Mint::Made(a),
+        Err(e) if account_refusal_ends_start(e) => Mint::Ends(e),
+        Err(_) => Mint::Kept,
+    }
+}
+
 /// File bytes a program may hold at a file server unless it is known to write more.
 pub const FILE_BYTES_DEFAULT: u32 = 1024 * 1024;
 /// File bytes of the programs that write files (`busybox`, `ctest`, `sqlite3`).
@@ -323,6 +344,29 @@ mod tests {
             fs::IO_ERROR,
         ] {
             assert!(!account_refusal_ends_start(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_mint_the_server_refuses_for_room_or_bad_limits_ends_the_start_in_the_launcher_as_in_the_shell(
+    ) {
+        use proto::file::status as fs;
+        assert_eq!(mint_outcome::<u8>(Ok(7)), Mint::Made(7));
+        for e in [
+            fs::QUOTA,
+            fs::BAD_REQUEST,
+            abi::status::Status::NoMemory.code(),
+            abi::status::Status::TimedOut.code(),
+        ] {
+            assert_eq!(mint_outcome::<u8>(Err(e)), Mint::Ends(e), "{e}");
+        }
+        // a server that does not serve accounts, or does not know the connection, leaves it as it was
+        for e in [
+            abi::status::Status::NotSupported.code(),
+            fs::NOT_FOUND,
+            abi::status::Status::AccessDenied.code(),
+        ] {
+            assert_eq!(mint_outcome::<u8>(Err(e)), Mint::Kept, "{e}");
         }
     }
 

@@ -562,7 +562,13 @@ fn stack_map<M: PhysMem>(
     (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
     (region, stack_len, tables): (u64, u64, u64),
 ) -> Result<u64, Status> {
-    let vmo = vmos.create_in(jobs, stack_len / 4096, t.job);
+    // (the stack is charged whole, now: a thread that has a stack never meets an exhausted machine touching it, OD192)
+    let vmo = vmos
+        .create_in(jobs, stack_len / 4096, t.job)
+        .map_err(|e| match e {
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        })?;
     let perms = Perms {
         read: true,
         write: true,

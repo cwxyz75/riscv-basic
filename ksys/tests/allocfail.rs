@@ -679,7 +679,8 @@ impl PW {
         .unwrap();
         let id = self
             .vmos
-            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT);
+            .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT)
+            .unwrap();
         let vh = kcore::ipc::vmo_object_create_in(
             &mut self.objs,
             &mut p.handles,

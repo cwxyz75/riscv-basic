@@ -90,7 +90,7 @@ fn run() {
     let spaces: Vec<AddressSpace> = (0..2)
         .map(|_| AddressSpace::new(PageTable::new(&mut mm).unwrap()))
         .collect();
-    let src = vmos.create_in(&mut jobs, PAGES, job);
+    let src = vmos.create_in(&mut jobs, PAGES, job).unwrap();
     for p in 0..PAGES {
         vmos.write(&mut mm, &mut jobs, src, p * PAGE, &[10 + p as u8])
             .unwrap();

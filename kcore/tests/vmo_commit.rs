@@ -41,8 +41,12 @@ fn a_commit_charges_now_and_a_later_touch_charges_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 10);
-    let id = vmos.create_in(&mut jobs, 8, j);
-    assert_eq!(used(&jobs, j), 0, "creation is lazy");
+    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
+    assert_eq!(
+        used(&jobs, j),
+        0,
+        "a RESERVE VMO is charged nothing when made"
+    );
     let free = mm.db.free_count();
     vmos.commit(&mut mm, &mut jobs, id, 2, 4).unwrap();
     assert_eq!(used(&jobs, j), 4);
@@ -76,7 +80,7 @@ fn a_refused_commit_changes_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 5);
-    let id = vmos.create_in(&mut jobs, 8, j);
+    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
     vmos.commit(&mut mm, &mut jobs, id, 0, 2).unwrap();
     let (used0, free0) = (used(&jobs, j), mm.db.free_count());
     // 6 more would exceed the job's 5 pages: refused, and the 3 that fit are given back
@@ -98,7 +102,7 @@ fn a_refused_commit_changes_nothing() {
     let mut small = mm_small();
     let mut v2 = Vmos::new();
     let j2 = job(&mut jobs, 100);
-    let id2 = v2.create_in(&mut jobs, 10, j2);
+    let id2 = v2.create_with(&mut jobs, 10, j2, true).unwrap();
     let free2 = small.db.free_count();
     assert_eq!(
         v2.commit(&mut small, &mut jobs, id2, 0, 10),
@@ -147,7 +151,7 @@ fn destroying_credits_exactly_what_was_committed() {
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 10);
     let free = mm.db.free_count();
-    let id = vmos.create_in(&mut jobs, 8, j);
+    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
     vmos.commit(&mut mm, &mut jobs, id, 0, 5).unwrap();
     assert_eq!(used(&jobs, j), 5);
     vmos.release(&mut mm, &mut jobs, id).unwrap();
@@ -161,7 +165,7 @@ fn a_failed_commit_over_already_committed_pages_keeps_them_and_double_credits_no
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
     let j = job(&mut jobs, 5);
-    let id = vmos.create_in(&mut jobs, 8, j);
+    let id = vmos.create_with(&mut jobs, 8, j, true).unwrap();
     vmos.commit(&mut mm, &mut jobs, id, 0, 3).unwrap();
     // pages 0-2 are already ours; 0..8 would need five more (total 8 > 5): refused, nothing changes
     assert_eq!(

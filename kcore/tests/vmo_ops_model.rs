@@ -41,7 +41,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
         let total = mm.db.free_count();
         let mut vmos = Vmos::new();
         let mut jobs = Jobs::new();
-        // a job with a page limit: faults spend the address spaces' prepaid pages (L16d), so the ledger is committed plus prepaid
+        // a job with a page limit: its VMOs are charged whole when they are made and when they grow (OD192)
         let mut lim = Limits::UNLIMITED;
         lim.pages = 400;
         let job = jobs.create(JobId::ROOT, lim).unwrap();
@@ -55,7 +55,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
         let mut models: Vec<Model> = vec![];
         for (slot, &base) in BASES.iter().enumerate() {
             let pages = 2 + rng.below(MAXP - 2);
-            let id = vmos.create_in(&mut jobs, pages, job);
+            let id = vmos.create_in(&mut jobs, pages, job).unwrap();
             vmos.set_resizable(id);
             assert!(vmos.is_resizable(id));
             for a in asp.iter_mut() {
@@ -189,11 +189,21 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
             // ML1: the two spaces' regions are exactly the VMOs' lists of mappings
             vmos.audit_maps(&asp.iter().collect::<Vec<_>>())
                 .unwrap_or_else(|e| panic!("{ctx}: {e}"));
-            let prepaid: u64 = asp.iter().map(|a| a.reserved_pages()).sum();
+            // (OD192) the ledger is what the VMOs were charged: their whole sizes, whatever is committed; a touch charges nothing more
+            let sizes: u64 = ids.iter().map(|&id| vmos.pages(id).unwrap()).sum();
             assert_eq!(
                 jobs.usage(job).unwrap().get(Resource::Pages),
-                committed + prepaid,
-                "{ctx}: the ledger is the committed pages plus the prepaid ones"
+                sizes,
+                "{ctx}: the ledger is the sizes of the VMOs"
+            );
+            assert_eq!(
+                jobs.usage(job).unwrap().get(Resource::Pages),
+                vmos.charged_pages(),
+                "{ctx}: and the charges the VMOs hold"
+            );
+            assert!(
+                committed <= sizes,
+                "{ctx}: frames held pass what is charged"
             );
             // T249: the index is charged exactly: one leaf of kernel bytes per leaf it holds
             assert_eq!(
@@ -263,7 +273,7 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
         assert_eq!(
             jobs.usage(job).unwrap().get(Resource::Pages),
             0,
-            "seed {seed}: the prepaid pages went back too"
+            "seed {seed}: every VMO's charge went back"
         );
         assert_eq!(
             jobs.usage(job).unwrap().get(Resource::KernelBytes),

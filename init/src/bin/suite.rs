@@ -3593,41 +3593,161 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
     Ok(())
 }
 
-/// T207: a decommit inside the window a child inherits makes holes, and a hole's leaf is charged to the child's job: a job that cannot pay stops the
-/// call with QUOTA, nothing changed.
-fn a_decommit_the_job_cannot_pay_the_holes_for_is_quota() -> Outcome {
+/// T207, T297: a decommit inside the window a child inherits makes holes, and a hole needs a leaf of the child's index. The leaves were paid for when the
+/// child was made (OD192: a child is charged its whole size and its index), so a job that cannot pay is refused at the `vmo_create_child` call with QUOTA and
+/// nothing charged, and a child that was made decommits with no further charge.
+fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing() -> Outcome {
     let root = root_job()?;
     let parent = ok(sys::vmo_create(64), "a parent of 64 pages")?.a1 as u64;
     ok(
         sys::vmo_write(parent, 0, b"p".as_ptr(), 1),
         "write the parent",
     )?;
-    // (a job whose one page allows 512 kernel bytes cannot hold a leaf of 528)
+    // (a job whose one page allows 512 kernel bytes cannot hold a leaf of 528, and 64 pages are more than its one)
     let tiny = job(root, 1, 1, 1)?;
+    let before = job_use(tiny, 8)?;
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            parent,
+            0,
+            64 * 4096,
+            tiny,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::Quota),
+        "a PRIVATE child the tiny job cannot pay for is QUOTA at the call"
+    );
+    ensure_eq!(job_use(tiny, 8)?, before, "nothing was charged");
+    // a job that can pay: the child holds its whole size, and a decommit of a hole charges nothing more
+    let fair = job(root, 1, 1, 64)?;
     let child = ok(
-        sys::vmo_create_child(parent, 0, 64 * 4096, tiny, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child in the tiny job",
+        sys::vmo_create_child(parent, 0, 64 * 4096, fair, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child in a job that can pay",
     )?
     .a1 as u64;
-    let before = job_use(tiny, 8)?.0;
+    let paid = job_use(fair, 8)?;
+    ensure_eq!(
+        job_use(fair, 2)?.0,
+        64,
+        "the child is charged its whole size when it is made"
+    );
     ensure_eq!(
         st(sys::vmo_decommit(child, 0, 4096)),
-        Some(S::Quota),
-        "no room for the hole's leaf (QUOTA)"
+        Some(S::Ok),
+        "a hole needs no charge: its leaf was paid for"
     );
-    ensure_eq!(job_use(tiny, 8)?.0, before, "nothing was charged");
+    ensure_eq!(job_use(fair, 8)?, paid, "nothing more was charged");
     let mut b = [0u8; 1];
     ok(sys::vmo_read(child, 0, b.as_mut_ptr(), 1), "read the child")?;
-    ensure_eq!(b[0], b'p', "the child still shows the parent's page");
-    for h in [child, parent, tiny] {
+    ensure_eq!(b[0], 0, "the hole reads zero");
+    for h in [child, parent, fair, tiny] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// T207 PR 4 (MM6): there is no size cap below the user half. A 2 GiB VMO is created, mapped whole and touched one page per 2 MiB (1024 pages
-/// committed, and a page table each), read back, then decommitted whole in one call; the job's page usage is back where it started, and a page
-/// read afterwards is a fresh zero.
+/// T297 (OD192, OD188): a RESERVE VMO's page nobody committed is not there to be touched: the process that touches it is ended with a fault (the child,
+/// crash mode 111, writes a committed page and then an uncommitted one); a VMO whose pages are all committed has no such page.
+fn a_touch_of_an_uncommitted_reserve_page_ends_the_toucher() -> Outcome {
+    let (p, _m) = launch(111)?;
+    wait_ended(p, 2000)?;
+    let r = sys::process_info(p);
+    ensure_eq!(
+        (r.status, r.a1 as i64),
+        (0, -1001),
+        "a page fault ended it, at the second write"
+    );
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// T297 (OD187, OD192): the machine is filled from several jobs, and every refusal is at a call. Three jobs (one with a page limit of its own) make VMOs of
+/// 4096, then 64, then 1 page until a call says no: QUOTA for the job with the limit, NO_MEMORY for the machine (its commit limit is all that can be
+/// promised, and the kernel's reserve is outside it). A refused call changes nothing. Then every page of every VMO is written, and every write succeeds:
+/// each was paid for when it was made, so no page is taken from a frame database that has none for it. A child that was running meanwhile, in a job
+/// of its own, is still running (a process is not ended for want of a frame). Everything is given back at the end, and the machine can promise it again.
+fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() -> Outcome {
+    let root = root_job()?;
+    let jobs = [
+        job(root, u64::MAX, u64::MAX, 2000)?,
+        job(root, u64::MAX, u64::MAX, u64::MAX)?,
+        job(root, u64::MAX, u64::MAX, u64::MAX)?,
+    ];
+    let bystander_job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (bystander, _m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 108, bystander_job)?;
+    let mut vmos: Vec<(u64, u64)> = Vec::with_capacity(2048); // (handle, pages)
+    let mut refused = [None::<S>; 3];
+    let r = (|| -> Outcome {
+        for (k, &j) in jobs.iter().enumerate() {
+            for pages in [4096u64, 64, 1] {
+                loop {
+                    let before = job_use(j, 2)?.0;
+                    let v = sys::vmo_create_in(pages, j);
+                    match st(v) {
+                        Some(S::Ok) => {
+                            ensure!(vmos.len() < 2048, "VMOs without end");
+                            vmos.push((v.a1 as u64, pages));
+                        }
+                        Some(s @ (S::Quota | S::NoMemory)) => {
+                            refused[k] = Some(s);
+                            ensure_eq!(
+                                job_use(j, 2)?.0,
+                                before,
+                                "a refused create charged job {k} nothing"
+                            );
+                            break;
+                        }
+                        other => ensure!(false, "a create in job {k}: {other:?}"),
+                    }
+                }
+            }
+        }
+        // (the job with a limit of its own meets it first; the first of the others takes what the machine can promise, and the last finds none)
+        ensure_eq!(
+            refused[0],
+            Some(S::Quota),
+            "the job with a limit of its own is told QUOTA"
+        );
+        ensure!(
+            refused[1] == Some(S::NoMemory) && refused[2] == Some(S::NoMemory),
+            "the machine's limit is NO_MEMORY ({refused:?})"
+        );
+        // every page of every VMO is there to be written
+        let buf = [0x5au8; 4096];
+        for &(v, pages) in &vmos {
+            for page in 0..pages {
+                let w = sys::vmo_write(v, page * 4096, buf.as_ptr(), 4096);
+                ensure_eq!(st(w), Some(S::Ok), "write page {page} of a VMO of {pages}");
+            }
+        }
+        // the bystander was not ended for want of a frame
+        ensure!(
+            sys::object_wait(bystander, sig::TERMINATED, sys::clock_get()).status != 0,
+            "the bystander was ended"
+        );
+        Ok(())
+    })();
+    for &(v, _) in &vmos {
+        sys::handle_close(v);
+    }
+    sys::process_kill(bystander, 1);
+    let ended = wait_ended(bystander, 3000);
+    sys::handle_close(bystander);
+    for &j in &jobs {
+        let _ = job_use_settles(j, 2, 0, 5000);
+        sys::handle_close(j);
+    }
+    sys::handle_close(bystander_job);
+    sys::handle_close(root);
+    r?;
+    ended?;
+    Ok(())
+}
+
+/// T207 PR 4 (MM6), T297: there is no size cap below the user half. A 2 GiB RESERVE VMO (an ordinary one is charged its whole size, which the machine's
+/// commit limit refuses, OD192) is created, mapped whole, and one page per 2 MiB is committed and touched (1024 pages committed, and a page table
+/// each), read back, then decommitted whole in one call; the job's page usage is back where it started, and a page read afterwards is a fresh zero
+/// (committed again by the call that asks, for a RESERVE VMO: a touch of an uncommitted page ends the process).
 fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     const GIB2: u64 = 2 << 30;
     const STEP: u64 = 2 << 20;
@@ -3635,16 +3755,30 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     let root = root_job()?;
     let before = job_use(root, 2)?.0;
     let v = ok(
-        sys::vmo_create_flags(GIB2 / 4096, 0, rt::abi::vmo_flags::RESIZABLE),
-        "a 2 GiB VMO",
+        sys::vmo_create_flags(
+            GIB2 / 4096,
+            0,
+            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+        ),
+        "a 2 GiB RESERVE VMO",
     )?
     .a1 as u64;
     ensure_eq!(sys::vmo_get_size(v).a1 as u64, GIB2, "its size");
+    ensure_eq!(
+        job_use(root, 2)?.0,
+        before,
+        "nothing is charged when a RESERVE VMO is made"
+    );
     // (where the kernel chooses: a fixed address in the mapping arena may hold the image or the library, T272)
     let base = map_anywhere(me, v, GIB2, PF_R | PF_W, "map all of it")?;
     let n = GIB2 / STEP;
     for i in 0..n {
-        // SAFETY: base..base + 2 GiB is mapped read-write in this process.
+        ensure_eq!(
+            st(sys::vmo_commit(v, i * STEP, 4096)),
+            Some(S::Ok),
+            "commit page {i}"
+        );
+        // SAFETY: base..base + 2 GiB is mapped read-write in this process, and the page was committed.
         unsafe { core::ptr::write_volatile((base + i * STEP) as *mut u64, i + 1) };
     }
     // (the pages, and a page table each: they are charged to this process's job, and the frames to the VMO's)
@@ -3665,7 +3799,13 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         n,
         "the frames are credited back (the tables stay while the mapping does)"
     );
-    // SAFETY: as above (a decommitted page faults in again, as zeros).
+    // (a RESERVE VMO's page is committed again by the call that asks before it is touched)
+    ensure_eq!(
+        st(sys::vmo_commit(v, 5 * STEP, 4096)),
+        Some(S::Ok),
+        "commit a decommitted page again"
+    );
+    // SAFETY: as above (the page was committed again: it faults in as zeros).
     let got = unsafe { core::ptr::read_volatile((base + 5 * STEP) as *const u64) };
     ensure_eq!(got, 0, "a decommitted page reads zero");
     ensure_eq!(
@@ -3829,14 +3969,18 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         let j = job(root, u64::MAX, u64::MAX, 256)?;
         let stranger = ok(sys::process_create_in(j), "a process in another job")?.a1 as u64;
         let shared = ok(
-            sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESIZABLE),
-            "a resizable VMO of our own job",
+            sys::vmo_create_flags(
+                4,
+                0,
+                rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+            ),
+            "a resizable RESERVE VMO of our own job",
         )?
         .a1 as u64;
         ensure_eq!(
             st(sys::vmo_commit(shared, 0, 4 * 4096)),
             Some(S::Ok),
-            "committed, so that a stranger may map it"
+            "committed, so that a stranger may map it (a RESERVE VMO is charged for what is committed: V1)"
         );
         ensure_eq!(
             st(sys::process_map(
@@ -23462,17 +23606,75 @@ fn proc_create_in(job: u64) -> Result<u64, Detail> {
     Ok(ok(sys::process_create_in(job), "process_create_in")?.a1 as u64)
 }
 
+/// The pages a child made from `IMAGE` is charged before it runs (T297: its segments and its stack are charged whole when they are made).
+fn child_footprint() -> Result<u64, Detail> {
+    let image = IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    image_footprint(&bytes)
+}
+
+/// `child_footprint` of an image in memory.
+fn image_footprint(bytes: &[u8]) -> Result<u64, Detail> {
+    let parsed = kcore::elf::parse(bytes).map_err(|_| detail("parse the image"))?;
+    let mut pages = rt::spawn::STACK_PAGES;
+    for seg in &parsed.segments {
+        let (first, end) = seg.pages();
+        pages += end - first;
+    }
+    Ok(pages)
+}
+
+/// T297 (OD188, OD192, the C library): a C program whose job has no pages left is told so by `malloc` (NULL, `ENOMEM`), and is not ended by a fault on a
+/// page its job could not pay for: the heap is charged when an arena is made. The program is `ctest memlimit` (`memlimit_test` in `posix2.c`), started
+/// in a job of its own footprint and 8 MiB; it exits 0 when `malloc` returned NULL with ENOMEM at the limit, every block it got was there to be written,
+/// `calloc` and `realloc` were refused the same way, and the memory was the heap's again once the blocks were freed.
+fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(&image)? + 2048)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    job_use_settles(j, 2, 0, 3000)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest memlimit exits 0 (1: no block, 2: never refused, 3: not ENOMEM, 4: a block lost its contents, 5/6: calloc/realloc, 7: no room again; -1001: a fault)"
+    );
+    Ok(())
+}
+
 fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let root = root_job()?;
-    // the child's own image, its stack and the page tables of the system library (AB7) count against its job too: 80 pages leave it room for
-    // some of its own, but not for a hog
-    let j = job(root, u64::MAX, u64::MAX, 80)?;
+    // the child's own image, its stack and the page tables of the system library (AB7) count against its job too, and are charged whole when they are
+    // made (T297): 80 pages beyond them leave it room for some of its own, but not for a hog
+    let j = job(root, u64::MAX, u64::MAX, child_footprint()? + 80)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 30, j)?;
     wait_ended(p, 3000)?;
     let got = sys::process_info(p).a1 as i64;
     ensure!(
-        (1..80).contains(&got),
-        "the hog got {got} pages of an 80-page job (and was told no)"
+        (1..=80).contains(&got),
+        "the hog got {got} pages of its 80 (and was told no)"
     );
     // all of it is given back when the child is gone
     job_use_settles(j, 2, 0, 1000)?;
@@ -23699,15 +23901,18 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
     let root = root_job()?;
     let mut bad = alloc::string::String::new();
     let mut base = (0i64, 0i64);
-    // (the threads are limited by count: a sleeper whose stack cannot be committed would be a page fault that ends the child)
+    // (the child's image and stack are charged whole when they are made, T297: the pages of a job are `128` more than what a child that does nothing
+    // is charged, which the first of the five measures)
+    let mut room = 0u64;
+    // (the threads are limited by count: a stack that cannot be charged is a refused spawn, but one is charged whole)
     for (mode, what, threads, pages) in [
-        (108u64, "nothing", u64::MAX, 128),
+        (108u64, "nothing", u64::MAX, 1024),
         (104, "threads", 24, 4096),
         (105, "VMOs", u64::MAX, 128),
         (106, "mappings", u64::MAX, 128),
         (107, "processes", u64::MAX, 128),
     ] {
-        let j = job(root, u64::MAX, threads, pages)?;
+        let j = job(root, u64::MAX, threads, pages + room)?;
         heap_settles()?;
         let before = sys::debug_stat(109);
         let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), mode, j)?;
@@ -23739,6 +23944,7 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         let paid = kb;
         if mode == 108 {
             base = (held, paid);
+            room = last.1;
             println!("records: a child that does nothing: heap {held}, kernel bytes {kb}");
         } else if held - base.0 > paid - base.1 + SLACK {
             bad.push_str(&alloc::format!(
@@ -23773,12 +23979,20 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
 fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, 6)?; // six pages
+                                               // (an ordinary VMO is charged its whole size when it is made, OD192: eight pages are refused at the call, and nothing is charged)
+    ensure_eq!(
+        st(sys::vmo_create_in(8, j)),
+        Some(S::Quota),
+        "a VMO of 8 pages in a six-page job"
+    );
+    ensure_eq!(job_use(j, 2)?.0, 0, "a refused create charges nothing");
+    // a RESERVE VMO is charged what is committed
     let v = ok(
-        sys::vmo_create_in(8, j),
-        "a VMO of 8 pages in a six-page job",
+        sys::vmo_create_flags(8, j, rt::abi::vmo_flags::RESERVE),
+        "a RESERVE VMO of 8 pages in a six-page job",
     )?
     .a1 as u64;
-    ensure_eq!(job_use(j, 2)?.0, 0, "creation is lazy");
+    ensure_eq!(job_use(j, 2)?.0, 0, "creation charges nothing");
     ensure_eq!(
         st(sys::vmo_commit(v, 0, 4 * 4096)),
         Some(S::Ok),
@@ -23866,10 +24080,12 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let parent = job(root, u64::MAX, u64::MAX, 8)?;
     let a = job(parent, u64::MAX, u64::MAX, u64::MAX)?; // its own limit allows everything
     let b = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
-    let big = ok(sys::vmo_create_in(100, a), "a VMO in a")?.a1 as u64;
+    // (RESERVE VMOs: an ordinary one is charged whole when it is made, and 100 pages are refused at once; here the pages are committed one at a time)
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    let big = ok(sys::vmo_create_flags(100, a, reserve), "a VMO in a")?.a1 as u64;
     let page = [7u8; 4096];
     let mut got = 0;
-    while sys::vmo_write(big, got * 4096, page.as_ptr(), 4096).status == 0 {
+    while sys::vmo_commit(big, got * 4096, 4096).status == 0 {
         got += 1;
         ensure!(got < 100, "the parent's limit never applied");
     }
@@ -23877,9 +24093,9 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ensure_eq!(job_use(parent, 2)?.0, 8, "the parent sees them");
     ensure_eq!(job_use(a, 2)?.0, 8, "and so does the child");
     // the sibling shares the same 8 pages: none left
-    let other = ok(sys::vmo_create_in(4, b), "a VMO in b")?.a1 as u64;
+    let other = ok(sys::vmo_create_flags(4, b, reserve), "a VMO in b")?.a1 as u64;
     ensure_eq!(
-        st(sys::vmo_write(other, 0, page.as_ptr(), 4096)),
+        st(sys::vmo_commit(other, 0, 4096)),
         Some(S::Quota),
         "no pages left for the sibling"
     );
@@ -23888,8 +24104,12 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     sys::handle_close(big);
     job_use_settles(a, 2, 0, 500)?;
     ok(
-        sys::vmo_write(other, 0, page.as_ptr(), 4096),
+        sys::vmo_commit(other, 0, 4096),
         "the sibling after the first VMO went",
+    )?;
+    ok(
+        sys::vmo_write(other, 0, page.as_ptr(), 4096),
+        "and it writes the page it committed",
     )?;
     // a limit set after the fact applies to what is committed next
     ok(
@@ -23900,7 +24120,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
         "lower the parent",
     )?;
     ensure_eq!(
-        st(sys::vmo_write(other, 4096, page.as_ptr(), 4096)),
+        st(sys::vmo_commit(other, 4096, 4096)),
         Some(S::Quota),
         "over the lowered limit"
     );
@@ -23973,24 +24193,31 @@ fn jobs_do_not_leak() -> Outcome {
     Ok(())
 }
 
-/// T249: the page index of a VMO is charged to its job as kernel bytes, one 528-byte leaf per 64 pages touched, and given back with the VMO. A job
-/// too small for a leaf has the write refused (NO_MEMORY) with its usage unchanged.
+/// T249, T297: the page index of a RESERVE VMO is charged to its job as kernel bytes, one 528-byte leaf per 64 pages committed, and given back with the
+/// VMO (an ordinary VMO pays for all its leaves when it is made, OD192). A job too small for a leaf has the commit refused (QUOTA) with its usage
+/// unchanged.
 fn the_page_index_is_charged_to_the_job() -> Outcome {
     const LEAF: u64 = 528;
     let root = root_job()?;
     let j = job(root, 4, 4, 64)?;
     let (before, _) = job_use(j, 8)?;
-    let v = ok(sys::vmo_create_in(64 * 40, j), "a VMO of 40 leaves")?.a1 as u64;
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    let v = ok(
+        sys::vmo_create_flags(64 * 40, j, reserve),
+        "a RESERVE VMO of 40 leaves",
+    )?
+    .a1 as u64;
     // (the VMO's own object body and handle are kernel bytes too: the leaves are what moves from here)
     let (base, _) = job_use(j, 8)?;
     for k in 0..8u64 {
         ok(
-            sys::vmo_write(v, k * 64 * 4096, b"x".as_ptr(), 1),
-            "touch one page of a new leaf",
+            sys::vmo_commit(v, k * 64 * 4096, 4096),
+            "commit one page of a new leaf",
         )?;
     }
-    // (another page of a leaf that exists costs nothing more)
-    ok(sys::vmo_write(v, 4096, b"y".as_ptr(), 1), "same leaf")?;
+    // (another page of a leaf that exists costs a page, and no kernel bytes)
+    ok(sys::vmo_commit(v, 4096, 4096), "same leaf")?;
+    ok(sys::vmo_write(v, 4096, b"y".as_ptr(), 1), "write it")?;
     ensure_eq!(job_use(j, 8)?.0, base + 8 * LEAF, "eight leaves charged");
     // half the VMO gone: its leaves with it
     ok(
@@ -24002,9 +24229,13 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     job_use_settles(j, 8, before, 500)?;
     // a job whose two pages allow 1024 kernel bytes holds the VMO (its object and its record, T294) but not a leaf besides
     let tiny = job(root, 1, 1, 2)?;
-    let t = ok(sys::vmo_create_in(64, tiny), "a VMO in a tiny job")?.a1 as u64;
+    let t = ok(
+        sys::vmo_create_flags(64, tiny, reserve),
+        "a RESERVE VMO in a tiny job",
+    )?
+    .a1 as u64;
     let tb = job_use(tiny, 8)?.0;
-    let r = sys::vmo_write(t, 0, b"x".as_ptr(), 1);
+    let r = sys::vmo_commit(t, 0, 4096);
     ensure_eq!(st(r), Some(S::Quota), "no room for the leaf");
     ensure_eq!(job_use(tiny, 8)?.0, tb, "nothing was charged");
     ensure_eq!(job_use(tiny, 2)?.0, 0, "no page either");
@@ -24804,16 +25035,18 @@ fn abi_nr_spawn() -> usize {
     rt::abi::syscall::THREAD_SPAWN
 }
 
-/// T160 (KT9, T177): the kernel runs out of frames for a kernel stack while a process starts threads, and every start is refused with
-/// NO_MEMORY, with nothing changed and no kernel panic. A job with no limits holds a child that is blocked in a wait; the suite first gives
+/// T160 (KT9, T177), T297: the machine has no more commit to promise while a process starts threads, and every start is refused with
+/// NO_MEMORY at the call, with nothing changed and no kernel panic. (The kernel's own frames can no longer be drained by a program: the ledger
+/// stops it at the commit limit, and the kernel's reserve is outside it. The refusal when a kernel stack slot needs a frame that is not there is
+/// covered on the host by the allocation-failure sweep, `ksys/tests/allocfail.rs`.) A job with no limits holds a child that is blocked in a wait; the suite first gives
 /// it suspended threads on a caller stack (none runs or touches memory) until no kernel stack slot is left free (`debug_stat` 220), so the
-/// next thread needs a slot made from fresh frames; then commits VMOs in that job until the kernel has no frame left; then `thread_spawn`
-/// and `process_start` are refused (the second process was made before the drain), and the kernel says a stack slot could not be made
-/// (`debug_stat` 221), so the refusal is the one this test is about. Everything is given back, and the job's use, the
+/// next thread needs a slot made from fresh frames; then makes VMOs in that job until the machine's commit ledger has no page left to promise (T297,
+/// OD192: each is charged whole when it is made, and the kernel's reserve is outside the ledger); then `thread_spawn` and `process_start` are refused at
+/// the call (the second process was made before the drain). Everything is given back, and the job's use, the
 /// leak oracles of the boot and a retried start show nothing was lost. While the frames are out the suite touches no new page of its own:
 /// its arrays are written before. The kill of the child, with some 2000 suspended threads, is also the regression test of the kill's cost
 /// (each dying thread woke every sibling: quadratic, minutes at four harts).
-fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
+fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     const MOST: usize = 4200; // (more threads than the system-wide backstop allows at 256 MiB: the loops end on a refusal or a goal)
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -24840,13 +25073,12 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
     // (written now: no page of these is touched for the first time while the frames are out)
     let mut threads = vec![0u64; MOST];
     // (VMOs of 32 MiB, enough for the machine's RAM and a few more: the 4 GiB kernel-only boot runs this test too)
-    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4) as usize];
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256) as usize];
     let (mut nt, mut nv) = (0usize, 0usize);
     let mut refused: Option<(usize, Option<S>)> = None;
     let mut started = None;
     // (what is only judged once the memory is back: a status no drain expects, and the stack refusals before and after step 3)
     let mut odd: Option<(u64, usize, Option<S>)> = None;
-    let mut stack_refusals = (0u64, 0u64);
     let mut moved = false;
     let r = (|| -> Outcome {
         // 1. every free kernel stack slot taken, while memory is plentiful
@@ -24861,25 +25093,20 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
             nt += 1;
         }
         ensure_eq!(sys::debug_stat(220), 0, "no free kernel stack slot is left");
-        // 2. the frames drained: VMOs of 32 MiB committed a megabyte at a time, then a page at a time, until the kernel has none
-        'drain: while nv < vmos.len() {
-            let v = sys::vmo_create_in(8192, j);
-            if st(v) != Some(S::Ok) {
-                break;
-            }
-            vmos[nv] = v.a1 as u64;
-            nv += 1;
-            let mut off = 0;
-            for slice in [256u64, 1] {
-                while off < 8192 {
-                    match st(sys::vmo_commit(vmos[nv - 1], off * 4096, slice * 4096)) {
-                        Some(S::Ok) => off += slice,
-                        Some(S::NoMemory) if slice == 1 => break 'drain,
-                        Some(S::NoMemory) => break,
-                        other => {
-                            odd = Some((off, nv, other));
-                            break 'drain;
-                        }
+        // 2. the machine's commit drained: VMOs of 32 MiB, then of a megabyte, then of a page, each charged whole when it is made (OD192), until the
+        // ledger has no page left to promise (the kernel's own reserve is outside it, and is what the kernel's frames come from)
+        'drain: for pages in [8192u64, 256, 1] {
+            while nv < vmos.len() {
+                let v = sys::vmo_create_in(pages, j);
+                match st(v) {
+                    Some(S::Ok) => {
+                        vmos[nv] = v.a1 as u64;
+                        nv += 1;
+                    }
+                    Some(S::NoMemory) => break,
+                    other => {
+                        odd = Some((pages, nv, other));
+                        break 'drain;
                     }
                 }
             }
@@ -24887,9 +25114,7 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
         if odd.is_some() || nv == vmos.len() {
             return Ok(()); // (judged below, with the memory back: a failure message needs pages of its own)
         }
-        stack_refusals.0 = sys::debug_stat(221);
-        // 3. a thread now needs a kernel stack from frames that are not there: NO_MEMORY (a few may still find frames another hart's
-        // cache or a free gave back)
+        // 3. a thread now needs pages the ledger cannot promise: NO_MEMORY, at the call
         for k in 0..64 {
             let t = sys::thread_spawn(p, &rec);
             match st(t) {
@@ -24903,7 +25128,6 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
                 }
             }
         }
-        stack_refusals.1 = sys::debug_stat(221);
         started = Some(st(sys::process_start(
             p2,
             0x1_0000,
@@ -24919,7 +25143,7 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
         sys::handle_close(v);
     }
     let checks = r.and_then(|()| -> Outcome {
-        ensure!(odd.is_none(), "a commit while draining: {odd:?}");
+        ensure!(odd.is_none(), "a create while draining: {odd:?}");
         ensure!(
             nv < vmos.len(),
             "{nv} VMOs of 32 MiB and the frames are not out"
@@ -24927,10 +25151,6 @@ fn threads_until_the_frames_run_out_get_no_memory() -> Outcome {
         ensure!(
             matches!(refused, Some((_, Some(S::NoMemory)))),
             "thread_spawn with no frames left: {refused:?}"
-        );
-        ensure!(
-            stack_refusals.1 > stack_refusals.0,
-            "the refusal did not come from the kernel stack (slots refused {stack_refusals:?})"
         );
         ensure!(
             matches!(started, Some(Some(S::NoMemory))),
@@ -25017,8 +25237,10 @@ extern "C" fn spawn_wait_event(arg: u64, _tid: u64) -> ! {
     worker_wait_event(arg as usize)
 }
 
-/// The arena holds a bounded number of the biggest stacks; when they end, the space is reused.
-fn thread_spawn_arena_is_bounded_and_reused() -> Outcome {
+/// T297 (OD192): a kernel-provisioned stack is charged whole when it is made, so the machine's commit limit, not the address arena (32 GiB), is what
+/// bounds the biggest stacks: they run out with NO_MEMORY (the machine has no more to promise) after a few, nothing changed by the refusal; when they end,
+/// the commit is back and the space is reused.
+fn thread_spawn_stacks_are_bounded_by_the_commit_and_reused() -> Outcome {
     let me = me()?;
     let ev = event()?;
     let big = rt::SpawnArgs {
@@ -25036,7 +25258,11 @@ fn thread_spawn_arena_is_bounded_and_reused() -> Outcome {
         ts.push(r.a1 as u64);
         ensure!(ts.len() <= 512, "more stacks than the arena can hold");
     }
-    ensure!(ts.len() >= 400, "{} 64 MiB stacks fit the arena", ts.len());
+    ensure!(
+        !ts.is_empty() && ts.len() < 100,
+        "{} 64 MiB stacks fit the machine's commit limit",
+        ts.len()
+    );
     ensure_eq!(
         st(sys::event_signal(ev, 0, 1 << 24)),
         Some(S::Ok),
@@ -25059,12 +25285,14 @@ fn thread_spawn_arena_is_bounded_and_reused() -> Outcome {
     Ok(())
 }
 
-/// Two thousand threads alive at once, each on its own kernel-provisioned stack.
+/// Two thousand threads alive at once, each on its own kernel-provisioned stack (16 KiB each: a stack is charged whole when it is made, T297, and
+/// 2000 of the default 256 KiB are more than a 256 MiB machine can promise).
 fn two_thousand_threads_live() -> Outcome {
     let me = me()?;
     let ev = event()?;
     let rec = rt::SpawnArgs {
         arg: ev,
+        stack_bytes: 16 * 1024,
         ..spawn_rec(spawn_wait_event)
     };
     let started = sys::clock_get();
@@ -26504,8 +26732,20 @@ pub fn app_main() -> i32 {
             a_decommit_under_way_refuses_the_calls_that_would_race_it,
         ),
         (
-            "a_decommit_the_job_cannot_pay_the_holes_for_is_quota",
-            a_decommit_the_job_cannot_pay_the_holes_for_is_quota,
+            "a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing",
+            a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_nothing,
+        ),
+        (
+            "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher",
+            a_touch_of_an_uncommitted_reserve_page_ends_the_toucher,
+        ),
+        (
+            "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
+            a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,
+        ),
+        (
+            "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
+            a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
@@ -26809,13 +27049,13 @@ pub fn app_main() -> i32 {
             thread_spawn_gives_every_stack_back,
         ),
         (
-            "thread_spawn_arena_is_bounded_and_reused",
-            thread_spawn_arena_is_bounded_and_reused,
+            "thread_spawn_stacks_are_bounded_by_the_commit_and_reused",
+            thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
         (
-            "threads_until_the_frames_run_out_get_no_memory",
-            threads_until_the_frames_run_out_get_no_memory,
+            "threads_until_the_commit_runs_out_get_no_memory",
+            threads_until_the_commit_runs_out_get_no_memory,
         ),
         (
             "ten_thousand_threads_leak_nothing",

@@ -57,7 +57,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
             let (first, end) = (first + base / 4096, end + base / 4096);
-            let id = k.vmos.create(k.jobs, end - first);
+            let id = k
+                .vmos
+                .create_in(k.jobs, end - first, JobId::ROOT)
+                .map_err(|_| LoadError::NoMemory)?;
             vmo_ids.push(id);
             let bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
             let relocated;
@@ -77,7 +80,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .map_err(|_| LoadError::NoMemory)?;
             table_pages.push((first * 4096, (end - first) / 512 + 4, end * 4096));
         }
-        let stack = k.vmos.create(k.jobs, STACK_PAGES);
+        let stack = k
+            .vmos
+            .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
+            .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
         aspace
             .map_region(

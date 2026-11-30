@@ -331,3 +331,36 @@ int posix2_test(void) {
     printf("posix2: %d failures\n", failures);
     return failures;
 }
+
+/* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a
+ * fault on a page that the job could not pay for: the heap's memory is charged when it is made (an arena is a VMO, charged whole), so a block
+ * that `malloc` returned is there, end to end. Run by the suite in a job of a few megabytes (`ctest memlimit`); the return value says which
+ * check failed (0: none), and a fault would end the program with the kernel's fault code instead. */
+int memlimit_test(void) {
+    enum { MAX = 8192, BLOCK = 64 * 1024 };
+    static void *blocks[MAX];
+    int n = 0;
+    errno = 0;
+    for (; n < MAX; n++) {
+        void *p = malloc(BLOCK);
+        if (!p) break;
+        blocks[n] = p;
+    }
+    if (n == 0) return 1;     /* not even one block */
+    if (n == MAX) return 2;   /* never refused: the job's limit did not apply */
+    if (errno != ENOMEM) return 3;
+    /* every page of every block is there to be written (an uncharged page would be a fault here) */
+    for (int i = 0; i < n; i++)
+        for (long off = 0; off < BLOCK; off += 4096) ((volatile unsigned char *)blocks[i])[off] = (unsigned char)i;
+    for (int i = 0; i < n; i++)
+        if (((volatile unsigned char *)blocks[i])[0] != (unsigned char)i) return 4;
+    errno = 0;
+    if (calloc(1, BLOCK) != NULL || errno != ENOMEM) return 5;
+    errno = 0;
+    if (realloc(blocks[0], 4 * 1024 * 1024) != NULL || errno != ENOMEM) return 6;
+    for (int i = 0; i < n; i++) free(blocks[i]);
+    void *again = malloc(BLOCK);
+    if (!again) return 7;     /* the memory is the heap's again */
+    free(again);
+    return 0;
+}

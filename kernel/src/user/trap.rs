@@ -1671,7 +1671,10 @@ fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
     let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?; // (first: a refusal leaves nothing to undo)
     let k = kmem::get();
     k.vmos.reserve_one()?;
-    let id = k.vmos.create_in(k.jobs, pages, job);
+    let id = k.vmos.create_in(k.jobs, pages, job).map_err(|e| match e {
+        kcore::aspace::VmoError::Quota => Status::Quota,
+        _ => Status::NoMemory,
+    })?;
     if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, &copy) {
         let _ = k.vmos.release(k.mm, k.jobs, id);
         return Err(match e {

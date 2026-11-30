@@ -150,7 +150,10 @@ fn world(skip_remote: bool) -> (World, u64) {
 
 impl World {
     fn vmo(&mut self, pages: u64) -> u64 {
-        let id = self.vmos.create_in(&mut self.jobs, pages, JobId::ROOT);
+        let id = self
+            .vmos
+            .create_in(&mut self.jobs, pages, JobId::ROOT)
+            .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs,

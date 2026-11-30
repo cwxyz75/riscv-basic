@@ -69,6 +69,8 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::Quota => Status::Quota,
         // (MM9) the page is not supplied yet: the kernel asks the pager, waits, and the call answers "try again"
         FaultError::NeedPager(_) => Status::ShouldWait,
+        // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
+        FaultError::Uncommitted => Status::InvalidArgs,
     }
 }
 

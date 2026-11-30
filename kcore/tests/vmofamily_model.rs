@@ -214,13 +214,18 @@ impl World {
                 }
             }
         }
-        // every frame is charged once: the pages the jobs are charged for are the frames the VMOs hold (hidden nodes too) plus what the
-        // address spaces have prepaid
-        let prepaid: u64 = self.spaces.iter().map(|a| a.reserved_pages()).sum();
+        // every page is charged once, whole, when its VMO is made (OD192): the pages the jobs are charged for are the charges of the VMOs, and the frames
+        // the VMOs hold (hidden nodes too) never pass them: a touch finds its frame with nothing more charged
         assert_eq!(
             self.usage(0) + self.usage(1),
-            self.vmos.frames_held() + prepaid,
-            "{ctx}: every frame is charged to exactly one job"
+            self.vmos.charged_pages(),
+            "{ctx}: every page is charged to exactly one job"
+        );
+        assert!(
+            self.vmos.frames_held() <= self.vmos.charged_pages(),
+            "{ctx}: frames held {} pass the pages charged {}",
+            self.vmos.frames_held(),
+            self.vmos.charged_pages()
         );
         self.vmos
             .audit_families(true)
@@ -259,7 +264,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
         };
         for j in 0..2 {
             let pages = 2 + rng.below(6);
-            let id = w.vmos.create_in(&mut w.jobs, pages, w.job_ids[j]);
+            let id = w.vmos.create_in(&mut w.jobs, pages, w.job_ids[j]).unwrap();
             w.vmos.set_resizable(id);
             w.add_member(Node {
                 own: vec![None; pages as usize],
@@ -308,12 +313,12 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     // (the exact amount is not predicted: a page the reference sees as inherited may be the member's own by now, a merge moved the
                     // hidden node's pages into it; the sum over all frames is checked after every step)
                     let after = [w.usage(0), w.usage(1)];
-                    let delta = [after[0] - before[0], after[1] - before[1]];
-                    assert_eq!(delta[1 - job], 0, "{ctx}: only the writer's job is charged");
+                    // (a write charges nothing: every page was paid for when its VMO was made (OD192); a frame a hidden node held may be given back)
                     assert!(
-                        delta[job] <= 1,
-                        "{ctx}: a write charges at most the page it needed"
+                        after[0] <= before[0] && after[1] <= before[1],
+                        "{ctx}: a write charged a job: {before:?} -> {after:?}"
                     );
+                    let _ = job;
                 }
                 2 | 3 => {
                     // a store through a mapping
@@ -701,7 +706,7 @@ fn a_chain_of_children_is_at_most_64_deep_and_a_refusal_changes_nothing() {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let mut cur = vmos.create_in(&mut jobs, 2, job);
+    let mut cur = vmos.create_in(&mut jobs, 2, job).unwrap();
     vmos.write(&mut mm, &mut jobs, cur, 0, &[7]).unwrap();
     let mut made = vec![cur];
     let mut refused = false;
@@ -756,7 +761,7 @@ fn a_write_takes_over_the_frame_when_no_other_leaf_can_see_it_and_copies_otherwi
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let src = vmos.create_in(&mut jobs, 2, job);
+    let src = vmos.create_in(&mut jobs, 2, job).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 0, &[7]).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 4096, &[8]).unwrap();
     vmos.reserve_n(2).unwrap();
@@ -802,7 +807,7 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    let src = vmos.create_in(&mut jobs, 1, job);
+    let src = vmos.create_in(&mut jobs, 1, job).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 0, &[5]).unwrap();
     vmos.reserve_n(2).unwrap();
     let c = vmos
