@@ -1382,3 +1382,9 @@ performance expectation; everything in section 4 beyond what the code reading su
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5a reopen and add a quota vs system limit error"); an agent may not amend a spec without it.**
 
 Section 9, "On the QUOTA status", and open point 6. The kernel now reports a job limit as QUOTA and an exhausted machine as NO_MEMORY (KERNEL-V1-SPEC amendment 2026-11-29). Open point 6 is closed. The C library maps both to `ENOMEM` unless a closer errno fits (`EDQUOT` for a file-system quota); the socket protocol's own `Quota` and `NoBuffers` replies are unchanged.
+
+## Amendment 2026-11-30: httpd's head timeout is 15 s (OD205) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-30, answering T302: "Please change the spec"); an agent may not amend a spec without it.**
+
+Section 10.1 (the 408 status and the limits) and the constants table. httpd allows a connection **15 s**, not 5 s, from its accept to a complete request head; a head that has not arrived by then is answered 408. The exchange limit stays 30 s. Why: on a link that loses frames, a head lost once or twice arrives only after the sender's retransmission backoff (a first timer of a second or more, doubling; the emulated network's is 6 s when its handshake was itself repeated, section 3), so a correct peer could miss 5 s and get a 408 for a well-formed request (point B on the owner-answers epic, the lossy-link piece, 2026-11-30). Fifteen seconds outlasts four losses in a row at the shortest timer and ends well inside the exchange's thirty. Where the body of this document says 5 s for the head (the 408 line and the limits of section 10.1, the constants table), read 15 s.
