@@ -344,6 +344,75 @@ pub fn app_main() -> i32 {
                 rt::sys::thread_yield();
             }
         }
+        // T294: the kernel memory one kind of record costs. Make threads (104), VMOs (105) or mappings (106) until the job says no, then stay
+        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (`job_info` 8).
+        104 => {
+            extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                loop {
+                    rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+                }
+            }
+            let me = rt::sys::process_self().a1 as u64;
+            loop {
+                let rec = rt::SpawnArgs {
+                    entry: sleeper as *const () as usize as u64,
+                    flags: rt::abi::spawn::DETACHED,
+                    ..Default::default()
+                };
+                if rt::sys::thread_spawn(me, &rec).status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        105 => {
+            loop {
+                if rt::sys::vmo_create(1).status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        106 => {
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create(1);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            let mut at = 0x1_0000_0000u64;
+            loop {
+                if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
+                    break;
+                }
+                at += 8192;
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        108 => {
+            // nothing: the baseline a launched child costs
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
+        107 => {
+            // processes (created, never started) until the job says no
+            loop {
+                if rt::sys::process_create().status != 0 {
+                    break;
+                }
+            }
+            loop {
+                rt::sys::thread_yield();
+            }
+        }
         30 => {
             // S4.5: a memory hog. Write one page after another (new VMOs as needed) until the
             // job's page limit says no; the exit code is how many pages it got.

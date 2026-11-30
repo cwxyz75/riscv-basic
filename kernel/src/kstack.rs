@@ -360,6 +360,13 @@ pub fn frames_held() -> usize {
     formula(slots().next as usize)
 }
 
+/// The stack pages the made slots hold, without the page-table frames under the window (those are counted with the kernel's table: the frame
+/// ledger's audit, T294).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot count is far below the window's, and a handful of pages each
+pub fn leaf_frames_held() -> usize {
+    (slots().next as usize) * (PAGES as usize)
+}
+
 /// The frames `made` slots hold: the stack pages, plus the page-table frames under them: one level-1 table for the window and one level-0
 /// table per 64 slots (2 MiB of window). The arithmetic is `kcore::kwindow::stack_window`, proved by Kani against a page-by-page count.
 fn formula(made: usize) -> usize {

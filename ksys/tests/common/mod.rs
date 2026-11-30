@@ -345,7 +345,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     }
     // the ledger: a job's usage, less the credits of destroyed objects that are still owed (the audit does not apply them: a call that forgot to settle must not pass),
     // is exactly what live objects charged to it or below hold
-    let owed: Vec<(JobId, usize)> = w.objs.pending_credits().to_vec();
+    let owed: Vec<(JobId, usize, u64)> = w.objs.pending_credits().to_vec();
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {

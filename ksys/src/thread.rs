@@ -7,7 +7,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::Vmos;
 use kcore::ipc::{self, Quota};
-use kcore::job::{JobError, JobId, Jobs, Resource};
+use kcore::job::{JobError, JobId, Jobs, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::usercopy::copy_from_user;
@@ -89,12 +89,18 @@ pub fn charge_thread(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
         jobs.credit(job, Resource::Threads, 1);
         return Err(e);
     }
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
+        jobs.credit(job, Resource::Threads, 1);
+        jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+        return Err(e);
+    }
     Ok(())
 }
 
 pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
     jobs.credit(job, Resource::Threads, 1);
     jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+    jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
 }
 
 /// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:

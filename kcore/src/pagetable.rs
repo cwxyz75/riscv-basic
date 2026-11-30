@@ -784,6 +784,36 @@ impl<F: PageTableFormat> PageTable<F> {
         out
     }
 
+    /// The frames this table occupies: the root and every table below an entry that is valid and not a leaf, found by reading the
+    /// tables as the hardware would (the caller says how it reads memory: a table being edited by another hart reads as one or the other state, never a fault). With `user_half_only` only the lower half of the root is followed (a process's table: the upper half is
+    /// the kernel's, shared, and counted once with the kernel's own table). The frame-ledger audit's measure (T294).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: indices are below 512; level decreases only while it is above 0; the count is bounded by the frames there are
+    pub fn table_frames<M: PhysMem>(&self, mem: &M, user_half_only: bool) -> u64 {
+        fn walk<F: PageTableFormat, M: PhysMem>(
+            mem: &M,
+            table: Pfn,
+            level: u32,
+            slots: u64,
+        ) -> u64 {
+            let mut n = 1;
+            if level > 0 {
+                for i in 0..slots {
+                    let pte = mem.read_u64((table << 12) + i * 8);
+                    if F::is_valid(pte) && !F::is_leaf(pte, level) {
+                        n += walk::<F, M>(mem, F::pfn_of(pte), level - 1, 512);
+                    }
+                }
+            }
+            n
+        }
+        walk::<F, M>(
+            mem,
+            self.root,
+            F::LEVELS.saturating_sub(1),
+            if user_half_only { 256 } else { 512 },
+        )
+    }
+
     /// Free every table frame (the root too). The leaves must be unmapped (or are
     /// not ours to free): their frames are not touched.
     pub fn destroy<M: PhysMem>(self, mm: &mut Mm<M>) {

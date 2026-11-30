@@ -277,6 +277,13 @@ impl Object for KObj {
         }
     }
 
+    fn record_bytes(&self) -> u64 {
+        match self {
+            KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            _ => 0,
+        }
+    }
+
     fn peer_destroyed(&mut self) {
         match self {
             KObj::Channel(c) => {
@@ -310,6 +317,11 @@ pub struct Quota<'a> {
 impl Quota<'_> {
     /// Charge `n` new objects to the job (after applying what destroyed objects gave back).
     fn objects(&mut self, reg: &mut Kobjs, n: u64) -> Result<(), Status> {
+        self.objects_with(reg, n, 0)
+    }
+
+    /// `objects`, each also holding `extra` bytes of its kind's record (`Object::record_bytes`).
+    fn objects_with(&mut self, reg: &mut Kobjs, n: u64, extra: u64) -> Result<(), Status> {
         settle(reg, self.jobs);
         // (room for the object's destruction to record itself, before anything is charged or made: KT9)
         reg.reserve_for(n as usize)?;
@@ -321,7 +333,11 @@ impl Quota<'_> {
                 // (the bodies' memory: all or nothing with the count)
                 if self
                     .jobs
-                    .charge(job, Resource::KernelBytes, n.saturating_mul(OBJECT_BYTES))
+                    .charge(
+                        job,
+                        Resource::KernelBytes,
+                        n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
+                    )
                     .is_err()
                 {
                     self.jobs.credit(job, Resource::Objects, n);
@@ -343,9 +359,13 @@ impl Quota<'_> {
 /// bytes each held. Every function that charges a job calls this first, so a job that has just
 /// closed things can use the room at once.
 pub fn settle(reg: &mut Kobjs, jobs: &mut Jobs) {
-    for (job, bytes) in reg.drain_credits() {
+    for (job, bytes, record) in reg.drain_credits() {
         jobs.credit(job, Resource::Objects, 1);
-        jobs.credit(job, Resource::KernelBytes, OBJECT_BYTES);
+        jobs.credit(
+            job,
+            Resource::KernelBytes,
+            OBJECT_BYTES.saturating_add(record),
+        );
         jobs.credit(job, Resource::IpcBytes, bytes as u64);
         jobs.release(job); // the use the object held (see `Quota::objects`)
     }
@@ -2153,7 +2173,7 @@ pub fn vmo_object_create_with(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES)?;
     let obj = reg.create_charged(KObj::Vmo(id), q.job);
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }

@@ -140,6 +140,42 @@ fn a_process_is_made_in_the_created_state_and_charged() {
     assert_eq!(w.used(JobId::ROOT, Resource::Pages), pages + 1);
 }
 
+/// T294: the kernel's record of a process is charged to its job as kernel bytes, with the process, and given back with it (`PROCESS_RECORD_BYTES`,
+/// beside the bytes of the process object); a job with too little kernel memory refuses the process and keeps nothing of it.
+#[test]
+fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
+    let mut w = world(400);
+    let kb = w.used(JobId::ROOT, Resource::KernelBytes);
+    w.create(true, [0; 6]).unwrap();
+    assert_eq!(
+        w.used(JobId::ROOT, Resource::KernelBytes) - kb,
+        kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES,
+        "the record and the object body"
+    );
+    // one page of memory is 512 bytes of kernel memory: not room for the record
+    let tiny = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let th = w.job_handle(tiny, Rights::JOB);
+    assert_eq!(w.create(true, [th, 0, 0, 0, 0, 0]), Err(Status::Quota));
+    assert_eq!(
+        (
+            w.used(tiny, Resource::Processes),
+            w.used(tiny, Resource::Pages),
+            w.used(tiny, Resource::KernelBytes)
+        ),
+        (0, 0, 0),
+        "a refusal keeps nothing"
+    );
+}
+
 #[test]
 fn pids_are_never_reused_while_live_and_never_wrap() {
     let mut w = world(400);

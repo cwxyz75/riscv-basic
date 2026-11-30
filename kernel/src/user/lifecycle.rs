@@ -431,6 +431,11 @@ fn teardown_credits(process: &Process) {
         Resource::KernelBytes,
         process.handles.charged(),
     );
+    k.jobs.credit(
+        process.job,
+        Resource::KernelBytes,
+        kcore::job::PROCESS_RECORD_BYTES,
+    );
     k.jobs.credit(process.job, Resource::Processes, 1);
     k.jobs.release(process.job);
 }

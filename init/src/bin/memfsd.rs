@@ -51,6 +51,10 @@ struct Conn {
     node: NodeId,
     rights: u32,
     is_dir: bool,
+    /// Who pays for the file bytes this connection's requests create (T294): the owner of its account, held while the connection lives. An
+    /// `Account` request makes a new one under it (three quarters of its limit), so one client cannot fill the file memory the others need
+    /// and a write past the limit is answered `QUOTA`.
+    owner: memfs::OwnerId,
 }
 
 struct Server {
@@ -104,6 +108,7 @@ impl Service for Server {
 
     fn closed(&mut self, conn: Conn) {
         self.fs.release(conn.node);
+        self.fs.owner_release(conn.owner);
     }
 }
 
@@ -146,6 +151,7 @@ impl Server {
     fn add_conn(
         &mut self,
         account: svc::AccountId,
+        owner: memfs::OwnerId,
         ch: u64,
         node: NodeId,
         rights: u32,
@@ -158,9 +164,11 @@ impl Server {
                 node,
                 rights,
                 is_dir,
+                owner,
             },
         )?;
         let _ = self.fs.retain(node);
+        self.fs.owner_hold(owner);
         Some(key)
     }
 
@@ -173,6 +181,7 @@ impl Server {
     fn release_closed(&mut self) {
         for c in self.core.drain_closed() {
             self.fs.release(c.node);
+            self.fs.owner_release(c.owner);
         }
     }
 
@@ -221,13 +230,15 @@ impl Server {
             self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
             return;
         }
-        let (is_dir, conn_rights, node) = {
+        let (is_dir, conn_rights, node, owner) = {
             let c = self
                 .core
                 .conn(key)
                 .expect("a request came from a live connection");
-            (c.is_dir, c.rights, c.node)
+            (c.is_dir, c.rights, c.node, c.owner)
         };
+        // (what this request creates belongs to the connection's owner)
+        self.fs.set_actor(owner);
         if req.op != op::CLONE
             && req.op != op::ACCOUNT
             && req.op != op::SYNC
@@ -259,6 +270,7 @@ impl Server {
                     .expect("a live connection has an account");
                 let st = self.open(
                     account,
+                    owner,
                     node,
                     conn_rights,
                     path,
@@ -301,22 +313,31 @@ impl Server {
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
+                // (the account's file bytes: an owner of its own under this connection's)
+                let Ok(new_owner) = self.fs.owner_open(owner) else {
+                    close_ep(endpoint);
+                    self.send(key, txid, status::QUOTA, 0, &[], None);
+                    return;
+                };
                 let account = match self.core.accounts().open(parent, limits) {
                     Ok(a) => a,
                     Err(svc::Refuse::Quota) => {
+                        self.fs.owner_release(new_owner);
                         close_ep(endpoint);
                         self.send(key, txid, status::QUOTA, 0, &[], None);
                         return;
                     }
                     Err(_) => {
                         // looser than the connection's own account allows
+                        self.fs.owner_release(new_owner);
                         close_ep(endpoint);
                         self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                         return;
                     }
                 };
-                match self.open(
+                let opened = self.open(
                     account,
+                    new_owner,
                     node,
                     conn_rights,
                     &[],
@@ -324,7 +345,10 @@ impl Server {
                     req.rights,
                     true,
                     endpoint.unwrap(),
-                ) {
+                );
+                // (the connection holds the owner now, or there is none)
+                self.fs.owner_release(new_owner);
+                match opened {
                     Ok(kind) => self.send(key, txid, 0, u64::from(kind), &[], None),
                     Err(s) => {
                         let _ = self.core.accounts().close(account);
@@ -612,6 +636,7 @@ impl Server {
     fn open(
         &mut self,
         account: svc::AccountId,
+        owner: memfs::OwnerId,
         dir: NodeId,
         dir_rights: u32,
         path: &[u8],
@@ -691,7 +716,7 @@ impl Server {
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
             return undo(self, status::BAD_REQUEST);
         }
-        let Some(key) = self.add_conn(account, endpoint, target, want, is_dir) else {
+        let Some(key) = self.add_conn(account, owner, endpoint, target, want, is_dir) else {
             // not something the port can watch (an event or a VMO passed as the "endpoint")
             return undo(self, status::BAD_REQUEST);
         };
@@ -833,7 +858,7 @@ pub fn app_main() -> i32 {
     };
     // The service channel is the root directory connection with every right.
     if server
-        .add_conn(svc::ROOT, root_ch, ROOT, pr::ALL, true)
+        .add_conn(svc::ROOT, memfs::ROOT_OWNER, root_ch, ROOT, pr::ALL, true)
         .is_none()
     {
         return 9;

@@ -1185,6 +1185,11 @@ impl Vmos {
         Ok(())
     }
 
+    /// The pages of the DMA VMOs that exist (charged to their jobs as pages, and RAM frames each; `frames_held` does not count them).
+    pub fn dma_frames(&self) -> u64 {
+        self.dma_pages
+    }
+
     /// How many VMOs exist (a leak counter for tests).
     pub fn count(&self) -> usize {
         self.live
@@ -3013,6 +3018,7 @@ impl Reservation {
     pub fn take(&mut self, jobs: &mut Jobs, job: JobId) -> Result<bool, crate::job::JobError> {
         if self.job == Some(job) && self.pages > 0 {
             self.pages = self.pages.saturating_sub(1);
+            jobs.prepaid_sub(1);
             if self.pages == 0 {
                 // (nothing prepaid is left: stop holding the job)
                 self.job = None;
@@ -3038,6 +3044,7 @@ impl Reservation {
             jobs.retain(job); // (the prepaid pages are charged to the job: it must outlive them)
             self.job = Some(job);
             self.pages = n.saturating_sub(1); // (one is spent now)
+            jobs.prepaid_add(self.pages);
         }
         Ok(true)
     }
@@ -3047,6 +3054,7 @@ impl Reservation {
     pub fn put_back(&mut self, jobs: &mut Jobs, job: JobId) {
         if self.job == Some(job) {
             self.pages = self.pages.saturating_add(1);
+            jobs.prepaid_add(1);
         } else {
             jobs.credit(job, Resource::Pages, 1);
         }
@@ -3056,6 +3064,7 @@ impl Reservation {
     pub fn release(&mut self, jobs: &mut Jobs) {
         if let Some(job) = self.job.take() {
             jobs.credit(job, Resource::Pages, self.pages);
+            jobs.prepaid_sub(self.pages);
             jobs.release(job);
         }
         self.pages = 0;

@@ -169,6 +169,15 @@ pub fn start_stack(
         return Err(38);
     }
     let apps = apps.a1 as u64;
+    // The file server's own job under the session's, with limits (T294): the file data it keeps for the session's clients (8 MiB at most, with its
+    // names and its own heap), is charged to it and bounded, not to the session job at large.
+    let memfsd_job = sys::job_create(session, &[1, 8, 8192, 0, u64::MAX, u64::MAX]);
+    if memfsd_job.status != 0 {
+        sys::handle_close(apps);
+        sys::handle_close(session);
+        return Err(38);
+    }
+    let memfsd_job = memfsd_job.a1 as u64;
     let start_env = |name: &[u8],
                      roles: Vec<(Role, u32)>,
                      handles: &[u64],
@@ -192,7 +201,12 @@ pub fn start_stack(
             return Err(32);
         };
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
-        rt::spawn::spawn_in_exact(image, &bytes, handles, session).map_err(|e| {
+        let job = if name == b"memfsd" {
+            memfsd_job
+        } else {
+            session
+        };
+        rt::spawn::spawn_in_exact(image, &bytes, handles, job).map_err(|e| {
             sys::debug_write(
                 alloc::format!(
                     "sessiond: could not start {}: {e:?}\n",
@@ -232,7 +246,10 @@ pub fn start_stack(
         &[fs_theirs, image_dup.a1 as u64],
         // the profile's home is `/home` in this session
         alloc::vec![[&b"HOME_SRC="[..], who.profile.home.as_bytes()].concat()],
-    )?;
+    );
+    // (the process holds its job now; ours is not needed)
+    sys::handle_close(memfsd_job);
+    let memfsd = memfsd?;
     // The accounts on memfsd (OD191, R-SPEC section 3), two siblings under its pool of 200 connections: one for what the shell holds
     // itself (its root, its working directory, its `/tmp`, a few transient opens), so that nothing a program does can stop the shell
     // from starting the next one; and one the shell mints each program's account from (`Role::FsRoot`), under which all programs

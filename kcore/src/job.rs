@@ -21,6 +21,15 @@ pub const MAX_JOBS: usize = 256;
 /// "No limit" for any resource.
 pub const UNLIMITED: u64 = u64::MAX;
 
+/// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start state, wait and handle bookkeeping), charged to the
+/// thread's job as `KernelBytes` for as long as the thread lives (T294). Measured by the suite's `kernel_records_are_charged_for_what_they_hold`, which fails when this is
+/// too low.
+pub const THREAD_RECORD_BYTES: u64 = 4096;
+/// The same for one process record (its address space, tables, handle and region bookkeeping), charged with the process.
+pub const PROCESS_RECORD_BYTES: u64 = 1024;
+/// The same for one VMO record (the slot and its page index), charged with the VMO object.
+pub const VMO_RECORD_BYTES: u64 = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JobId(u32);
 
@@ -234,6 +243,9 @@ pub struct Jobs {
     recs: Vec<Option<Rec>>,
     free: Vec<u32>,
     live: usize,
+    /// Page charges that no frame backs yet: the pages the address spaces have prepaid (`aspace::Reservation`), summed (T294: the frame ledger's
+    /// audit subtracts them from the root's page usage to get the pages that hold frames).
+    prepaid: u64,
 }
 
 impl Default for Jobs {
@@ -261,7 +273,23 @@ impl Jobs {
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: Vec::with_capacity(MAX_JOBS),
             live: 1,
+            prepaid: 0,
         }
+    }
+
+    /// Pages charged to jobs as usage that sit in address spaces' prepaid pools, not in any VMO (and so back no frame yet).
+    pub fn prepaid(&self) -> u64 {
+        self.prepaid
+    }
+
+    /// `n` pages joined a prepaid pool (called by `aspace::Reservation`).
+    pub(crate) fn prepaid_add(&mut self, n: u64) {
+        self.prepaid = self.prepaid.saturating_add(n);
+    }
+
+    /// `n` pages left a prepaid pool (spent on a frame, or given back).
+    pub(crate) fn prepaid_sub(&mut self, n: u64) {
+        self.prepaid = self.prepaid.saturating_sub(n);
     }
 
     fn rec(&self, id: JobId) -> Option<&Rec> {

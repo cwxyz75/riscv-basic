@@ -289,6 +289,32 @@ int posix2_test(void) {
         CHECK(made > 0 && made < MANY && errno == ENOMEM, "a mapping refused at the job's limit is ENOMEM");
         for (int i = 0; i < made; i++) munmap(maps[i], 4096);
     }
+    {
+        /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (three quarters of its parent's: a program of the shell's
+           session is three levels down the 8 MiB pool, about 3.4 MiB); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
+           has memory) and not ENOSPC (a volume has no room). A file holds at most 4 MiB, so a second file is there in case the quota is larger. */
+        static char chunk[64 * 1024];
+        memset(chunk, 'q', sizeof chunk);
+        int fa = open("/tmp/quota-a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fb = open("/tmp/quota-b", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        long total = 0;
+        int err = 0;
+        for (int f = 0; f < 2 && !err; f++) {
+            for (int i = 0; i < 64 && !err; i++) {
+                ssize_t n = write(f ? fb : fa, chunk, sizeof chunk);
+                if (n < 0) err = errno;
+                else total += n;
+            }
+        }
+        CHECK(fa >= 0 && fb >= 0 && err == EDQUOT && total >= 1024 * 1024 && total < 8L * 1024 * 1024, "a write past the account's file-bytes quota is EDQUOT");
+        close(fa);
+        close(fb);
+        CHECK(unlink("/tmp/quota-a") == 0 && unlink("/tmp/quota-b") == 0, "the files go");
+        int fc = open("/tmp/quota-c", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fc >= 0 && write(fc, chunk, sizeof chunk) == (ssize_t)sizeof chunk, "and the bytes are the account's again");
+        close(fc);
+        unlink("/tmp/quota-c");
+    }
     printf("posix2: %d failures\n", failures);
     return failures;
 }
