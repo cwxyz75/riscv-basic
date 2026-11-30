@@ -107,7 +107,7 @@ impl FW {
         kcore::usercopy::copy_from_user_in(&mut self.aspace, &mut acc, at, n).unwrap()
     }
     /// The frames in use are the families' (and the zero frame, and the tables): none is held by no family.
-    fn balanced(&self, tables: usize) {
+    fn balanced(&mut self, tables: usize) {
         let (t, transit) = self.fams.totals();
         assert_eq!(transit, 0);
         let used = self.mm.db.total() - self.mm.db.free_count();

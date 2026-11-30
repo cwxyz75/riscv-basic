@@ -323,9 +323,9 @@ impl Families {
     }
 
     /// The sum of what every family publishes (`Vmos::totals`), and the frames in transit.
-    pub fn totals(&self) -> (VmoTotals, i64) {
+    pub fn totals(&mut self) -> (VmoTotals, i64) {
         let mut t = VmoTotals::default();
-        for f in self.each() {
+        for f in self.fams.iter_mut().flatten() {
             #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `VmoTotals`'s sum saturates
             {
                 t += f.totals();

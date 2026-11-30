@@ -145,11 +145,11 @@ impl Sys {
     /// tables and the zero frame (J6), and every translation of A shows what its writer wrote (COW1).
     fn check(&self) {
         let spaces: Vec<_> = self.spaces.iter().map(|s| s.lock().unwrap()).collect();
-        let fams: Vec<_> = self.fams.iter().map(|f| f.lock().unwrap()).collect();
+        let mut fams: Vec<_> = self.fams.iter().map(|f| f.lock().unwrap()).collect();
         let sh = self.shared.lock().unwrap();
         let expect = self.expect.lock().unwrap();
         let mut t = VmoTotals::default();
-        for f in &fams {
+        for f in &mut fams {
             t += f.totals();
         }
         let tables: u64 = spaces

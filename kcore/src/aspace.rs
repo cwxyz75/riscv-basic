@@ -364,6 +364,13 @@ impl Default for Gone {
     }
 }
 
+impl Drop for Gone {
+    /// A `Gone` dropped with references in it would leak them (their VMOs never go): every caller releases it.
+    fn drop(&mut self) {
+        debug_assert!(self.n == 0, "a Gone dropped with references held back");
+    }
+}
+
 impl Gone {
     pub const fn new() -> Gone {
         Gone {
@@ -729,6 +736,32 @@ struct VmoSlot {
     /// The next free slot (index + 1, 0 for none), while this one is on the free list (`Vmos::free_head`): the free list is threaded through the
     /// free slots themselves, so it never allocates (T305 A). A slot on it holds no VMO and is not dying.
     free_next: u32,
+    /// The slot's place on the list of slots changed since the totals were last settled (`SlotTable::settle`): the next one's index + 1, `DIRTY_END`
+    /// for the last, 0 when the slot is not on it. Threaded through the slots, so marking one allocates nothing (T305 B).
+    dirty_next: u32,
+    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index) and pages charged (a
+    /// plain VMO's, or a dying one's that is not DMA), as `Vmos::recount` counts them.
+    counted: (u64, u64),
+}
+
+/// The end of the list of dirty slots (`VmoSlot::dirty_next`).
+const DIRTY_END: u32 = u32::MAX;
+
+impl VmoSlot {
+    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held` and `Vmos::charged_pages` count each slot.
+    fn count(&self) -> (u64, u64) {
+        let mut c = (0u64, 0u64);
+        if let Some(v) = self.vmo.as_ref().filter(|v| v.kind == VmoKind::Plain) {
+            c = (v.committed.len() as u64, v.charge);
+        }
+        if let Some(d) = self.dying.as_ref() {
+            c.0 = c.0.saturating_add(d.committed.len() as u64);
+            if !d.dma {
+                c.1 = c.1.saturating_add(d.charge);
+            }
+        }
+        c
+    }
 }
 
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
@@ -758,6 +791,12 @@ struct SlotTable {
     chunk: usize,
     /// The family's tag (`Vmos::fam_tag`), kept here so that a lookup by id needs only the table (`Vmos::vmo_in`).
     tag: u32,
+    /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
+    /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
+    dirty_head: u32,
+    /// The running totals over every slot, as of the last settle: frames held and pages charged (`VmoSlot::counted`, summed).
+    frames: u64,
+    charged: u64,
 }
 
 /// Slots in a chunk of a family's table (T305 B): most families are one VMO, and a chunk of two held one slot spare in each
@@ -827,10 +866,43 @@ impl SlotTable {
         self.chunks.get(i / size)?.get(i % size)
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0
+    /// A slot to change: it is put on the list of slots the next settle looks at (the one way to a slot's contents mutably, so no change escapes
+    /// the running totals).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0; i < len <= u32::MAX - 1 (a slot index is 32 bits)
     fn get_mut(&mut self, i: usize) -> Option<&mut VmoSlot> {
         let size = self.chunk();
-        self.chunks.get_mut(i / size)?.get_mut(i % size)
+        let head = self.dirty_head;
+        let s = self.chunks.get_mut(i / size)?.get_mut(i % size)?;
+        if s.dirty_next == 0 {
+            s.dirty_next = if head == 0 { DIRTY_END } else { head };
+            self.dirty_head = i as u32 + 1;
+        }
+        Some(s)
+    }
+
+    /// Bring the running totals up to date: each slot on the dirty list is counted again and the difference applied; the list is emptied. As long as
+    /// the slots changed, not the table (T305 B).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0; a slot's counted values are in the totals, so the subtraction holds
+    fn settle(&mut self) {
+        let size = self.chunk();
+        let mut at = self.dirty_head;
+        self.dirty_head = 0;
+        while at != 0 && at != DIRTY_END {
+            let i = (at - 1) as usize;
+            let Some(s) = self
+                .chunks
+                .get_mut(i / size)
+                .and_then(|c| c.get_mut(i % size))
+            else {
+                break;
+            };
+            at = s.dirty_next;
+            s.dirty_next = 0;
+            let now = s.count();
+            let was = core::mem::replace(&mut s.counted, now);
+            self.frames = self.frames - was.0 + now.0;
+            self.charged = self.charged - was.1 + now.1;
+        }
     }
 
     /// A chunk nobody reserved (see `push_vacant`).
@@ -859,6 +931,8 @@ impl SlotTable {
                 dying: None,
                 dying_next: 0,
                 free_next: 0,
+                dirty_next: 0,
+                counted: (0, 0),
             });
             self.len = self.len.saturating_add(1);
         }
@@ -2723,8 +2797,26 @@ impl Vmos {
         u64::from(self.zero.is_some() && !self.is_family())
     }
 
-    /// What a family publishes for the ledger's audit (T305 B, J6): read under its lock, summed by the audit with no family lock held.
-    pub fn totals(&self) -> VmoTotals {
+    /// What a family publishes for the ledger's audit (T305 B, J6): read under its lock, summed by the audit with no family lock held. From the
+    /// running totals, brought up to date over the slots changed since the last call (`SlotTable::settle`), so a section's end costs what the
+    /// section changed, not the family's size. `recount` is the same from scratch; a debug build compares the two for a small store.
+    pub fn totals(&mut self) -> VmoTotals {
+        self.slots.settle();
+        let t = VmoTotals {
+            live: self.live as u64,
+            frames: self.slots.frames.saturating_add(self.detached),
+            charged: self.slots.charged,
+            dma: self.dma_pages,
+        };
+        debug_assert!(
+            self.slots.len() > 64 || t == self.recount(),
+            "the running totals agree with a recount"
+        );
+        t
+    }
+
+    /// `totals` counted from scratch, a walk of every slot (the host checks and audits: `totals` must always equal it).
+    pub fn recount(&self) -> VmoTotals {
         VmoTotals {
             live: self.live as u64,
             frames: self.frames_held(),

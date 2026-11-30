@@ -230,6 +230,12 @@ impl World {
         self.vmos
             .audit_families(true)
             .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        // T305 B: the running totals a section's end publishes are what a walk of every slot counts
+        assert_eq!(
+            self.vmos.totals(),
+            self.vmos.recount(),
+            "{ctx}: the running totals"
+        );
     }
 }
 
@@ -835,4 +841,84 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
     space.destroy(&mut mm, &mut vmos, &mut jobs);
     vmos.release(&mut mm, &mut jobs, c).unwrap();
     vmos.release(&mut mm, &mut jobs, src).unwrap();
+}
+
+/// T305 B: a family's running totals (`Vmos::totals`, what a section's end publishes without walking the family) agree with a walk of every slot
+/// (`recount`) after every step of a random mix of the calls that change pages: VMOs small and big (a big one's pages go back in batches, dying),
+/// committed, written, decommitted, children made, released, and the dying drained a batch at a time. Release build: the comparison here, not the
+/// debug assertion in `totals`, is what is checked.
+#[test]
+fn the_running_totals_agree_with_a_recount() {
+    let mut mm = Mm {
+        db: FrameDb::new(20000, 500),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut rng = Rng::new(0x7305);
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    for step in 0..3000 {
+        match rng.below(7) {
+            0 | 1 if live.len() < 40 => {
+                let pages = if rng.below(3) == 0 {
+                    70 + rng.below(100)
+                } else {
+                    1 + rng.below(8)
+                };
+                vmos.reserve_one().unwrap();
+                let id = vmos.create_in(&mut jobs, pages, job).unwrap();
+                live.push((id, pages));
+            }
+            2 if !live.is_empty() => {
+                let (id, pages) = live[rng.below(live.len() as u64) as usize];
+                let first = rng.below(pages);
+                let n = 1 + rng.below(pages - first);
+                let _ = vmos.commit(&mut mm, &mut jobs, id, first, n);
+            }
+            3 if !live.is_empty() => {
+                let (id, pages) = live[rng.below(live.len() as u64) as usize];
+                let at = rng.below(pages) * PAGE;
+                let _ = vmos.write(&mut mm, &mut jobs, id, at, &[step as u8]);
+            }
+            4 if !live.is_empty() => {
+                let (id, pages) = live[rng.below(live.len() as u64) as usize];
+                let first = rng.below(pages);
+                let _ = vmos.decommit(&mut mm, &mut jobs, id, first, 1);
+            }
+            5 if !live.is_empty() && live.len() < 40 => {
+                let (id, pages) = live[rng.below(live.len() as u64) as usize];
+                if vmos.reserve_n(2).is_ok() {
+                    if let Ok(c) =
+                        vmos.child_prepare(&mut jobs, id, 0, pages, job, ChildMode::Snapshot)
+                    {
+                        vmos.child_attach(&mut jobs, c, id, 0, pages, ChildMode::Snapshot);
+                        live.push((c, pages));
+                    }
+                }
+            }
+            6 if !live.is_empty() => {
+                let i = rng.below(live.len() as u64) as usize;
+                let (id, _) = live.swap_remove(i);
+                vmos.release(&mut mm, &mut jobs, id).unwrap();
+            }
+            _ => {
+                let _ = vmos.drain_dying(&mut mm, &mut jobs, 16);
+            }
+        }
+        assert_eq!(
+            vmos.totals(),
+            vmos.recount(),
+            "step {step}: the running totals"
+        );
+    }
+    for (id, _) in live {
+        vmos.release(&mut mm, &mut jobs, id).unwrap();
+        assert_eq!(vmos.totals(), vmos.recount(), "a release");
+    }
+    while vmos.drain_dying(&mut mm, &mut jobs, 16) {
+        assert_eq!(vmos.totals(), vmos.recount(), "a drain");
+    }
+    assert_eq!(vmos.totals(), vmos.recount(), "the end");
+    assert_eq!(vmos.totals().frames, 0);
 }
