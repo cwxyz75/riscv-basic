@@ -1062,8 +1062,8 @@ pub fn kernel_half_unchanged() -> bool {
     })
 }
 
-/// Free frames, plus the frames held by kernel stack slots (which keep theirs for ever once made, so
-/// a leak check that compares before and after must not count a slot made in between as a leak).
+/// Free frames, plus the frames the kernel-stack window holds (a slot made or trimmed in between moves frames between the two: a leak check that
+/// compares before and after must not count it as a leak, nor as frames found; the two are read under one take of the slot lock, T303).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of three frame counts, each at most the number of frames
 pub fn free_frames_accounted() -> usize {
     // (the four counts are read one after another, and an idle hart's heap service moves frames between them with no common lock: the sum is read until two
@@ -1073,9 +1073,8 @@ pub fn free_frames_accounted() -> usize {
     // counted twice or not at all)
     let read = || {
         let before = (crate::heap::pool_moves(), cache_flushes());
-        let free = frames().mm().db.free_count(); // (the locks are released before the calls below)
-        let sum =
-            free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held();
+        let (free, stacks) = crate::kstack::free_and_held(); // (the locks are released before the calls below)
+        let sum = free + cached_frames() + stacks + crate::heap::frames_held();
         // (T255: and no flush of a hart's cache under way or finished meanwhile: a tight hart's safe point flushes, and a flush moves frames from
         // the cache's term to the database's before its mirror says so)
         let quiet = before.0 .1 == 0

@@ -523,6 +523,42 @@ fn commit_stat(which: u64) -> Option<u64> {
     })
 }
 
+/// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
+/// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
+/// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
+/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and `FRAME` after the object lock, as the memory
+/// locks are taken after it.
+#[inline(never)]
+fn kstack_stat(which: u64) -> Option<u64> {
+    if !matches!(which, 220 | 221 | 244..=246) {
+        return None;
+    }
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        Some(match which {
+            220 => crate::kstack::free_slots() as u64,
+            221 => crate::kstack::slots_refused(),
+            244 => crate::kstack::frames_held() as u64,
+            245 => crate::kstack::slots_trimmed(),
+            _ => {
+                let (walked, formula) = crate::kstack::frames_walked();
+                if walked == formula {
+                    0
+                } else {
+                    use core::fmt::Write;
+                    let _ = writeln!(
+                        crate::console::Console,
+                        "kstack: the stack window holds {walked} frames, the formula says {formula}"
+                    );
+                    1
+                }
+            }
+        })
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    Some(0)
+}
+
 /// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
 /// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 56) | takes, so a test can say how many
 /// memory-lock takes a stretch of its calls cost on the hart it ran on, and see that it did not move. `None` for any other selector. A frame
@@ -609,15 +645,8 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 220 (T160; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the kernel stack slots that are free (made, with their
     // frames, and not in use), so a test can use them all up and know the next thread needs a slot made from fresh frames
     // 221: how many times a kernel stack slot could not be made for want of memory (a test that drains the frames sees its refusal came from there)
-    if a[1] == 220 || a[1] == 221 {
-        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        return if a[1] == 220 {
-            crate::kstack::free_slots() as u64
-        } else {
-            crate::kstack::slots_refused()
-        };
-        #[cfg(all(feature = "release", not(feature = "release-suite")))]
-        return 0;
+    if let Some(v) = kstack_stat(a[1]) {
+        return v;
     }
     // 231 (T297 fixer; test kernels and the release-suite kernel, like 219 to 221; a release kernel answers 0): the number of the last reachability sweep begun
     // (`ObjectTable::sweep_epoch`), so a test can say how many sweeps a stretch of teardowns ran

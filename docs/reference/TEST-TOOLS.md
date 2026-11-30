@@ -172,7 +172,9 @@ been ending and out of the table (`kernel/src/user/dying.rs`). When `process_tea
 frame-cache fill, a frame the heap's pool has in hand, the live kernel stacks, the exited threads not yet reaped, the FP and vector
 records, and the **walk oracle** for the kernel-stack and heap windows: what a walk of the kernel's page table finds under each window
 (`PageTable::frames_in_range`) against what the leak oracle's formula counts (`kcore::kwindow`, proved by Kani; the boot self-test
-`kernel_windows_hold_what_their_formulas_say` and its twin after init check that the two agree).
+`kernel_windows_hold_what_their_formulas_say` and its twin after init check that the two agree). Since T303 the stack window has holes: a
+trimmed slot keeps its tables and gives its pages back, and the formula is the mapped slots' pages and the tables of every slot made
+(`debug_stat` 244 is that count, 246 the oracle from user mode, which `kernel_stack_slots_are_trimmed_when_idle` reads after a trim).
 
 **The harness can see a failure.** `make os-boot-test-fail-demo` boots a kernel built with a deliberate fault and
 requires the harness to fail it; CI runs it when the harness or the Makefile changed.
@@ -298,7 +300,8 @@ says so; its eight-hart form is a run on the owner's machine.
 **The matrix and the negative controls** (soak): `os-boot-test` (the normal, fail-demo, round-robin and release
 kernels), `os-boot-test-smp` (two and four harts), `os-boot-test-nodisk`,
 `os-boot-test-cpu-neg` (a CPU without the profile ends in `##PANIC missing extension`), `os-boot-test-iommu-neg` (a machine without the platform IOMMU ends in `##PANIC ... no IOMMU`), `os-boot-test-overflow` (a kernel stack overflow and a fatal trap, each ending in its `##PANIC` report), `os-serial-test`, and the negative controls, each a kernel built with one
-mechanism disabled that the suite must then fail: `os-boot-test-smp-neg`, `os-boot-test-sched-neg`, `os-boot-test-aia` (also the vector twins `fault-vector-no-unmask` and `fault-vector-no-repend`, which `pci_virtio_blk_interrupts_through_msix` must fail, and `fault-msiid-free-at-move`), `os-boot-test-iommu-bare` (`ddtp` Bare: `iommu_is_on_and_denies_by_default` must fail), `os-boot-test-iommu-inval`
+mechanism disabled that the suite must then fail: `os-boot-test-smp-neg` (since T303 also `fault-kstack-trim-no-shootdown`, a trim of
+kernel-stack slots that frees their frames with no shootdown: the boot self-test `a_trimmed_kernel_stack_is_gone_from_every_hart` must fail), `os-boot-test-sched-neg`, `os-boot-test-aia` (also the vector twins `fault-vector-no-unmask` and `fault-vector-no-repend`, which `pci_virtio_blk_interrupts_through_msix` must fail, and `fault-msiid-free-at-move`), `os-boot-test-iommu-bare` (`ddtp` Bare: `iommu_is_on_and_denies_by_default` must fail), `os-boot-test-iommu-inval`
 (`fault-iommu-skip-inval`, an unmap without its invalidation and fence: `iodomain_unmap_stops_the_device` and, since IOMMU12,
 the hostile-driver matrix's `hostile_dma_after_its_own_unmap` must fail),
 `os-boot-test-iommu-msi` (`fault-iommu-msi-basic`, basic-translate MSI entries that pass the device's data word to the hart:

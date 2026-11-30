@@ -357,7 +357,12 @@ interrupt it arms a sentinel 1 ms ahead until the handler arms its next event.
 
 - 220 (T160; the same kernels as 219, a release kernel answers 0): the kernel stack slots that are free, made with their frames and not
   in use. A test that has used them all up knows the next thread needs a slot made from fresh frames (`threads_until_the_commit_runs_out_get_no_memory`).
-  221 (the same kernels): how many times a slot could not be made for want of memory, so that test sees its refusal came from there.
+  221 (the same kernels): how many times a slot could not be made (or mapped again) for want of memory, or a user thread's slot was refused by the machine's commit (T255), so that test sees its refusal came from there.
+  Free slots past the kernel's mark (64, or a quarter of the stacks in use) are trimmed by the idle loop (T303, OD210): unmapped, every hart
+  flushed, their frames freed; the slot is mapped again with fresh frames before a new one is made. 244 (the same kernels) is the frames the
+  kernel-stack window holds (the mapped slots' pages and the tables of every slot made: the leak oracle's term), 245 the slots trimmed since boot,
+  and 246 the stack window's walk oracle (T227's, with holes since T303): 0 when the frames the kernel's table holds under the window are what the formula says, else 1,
+  with both printed (`kernel_stack_slots_are_trimmed_when_idle`).
 
 The timing tests take a window that a pause later than their bound covered again (three in a row fail them), so a wake the scheduler
 delayed after an interrupt taken on time, and a hart held with interrupts off, still fail them. Read under the object lock, like every

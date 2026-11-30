@@ -469,6 +469,10 @@ pub const TESTS: &[Test] = &[
     ),
     ("protect_while_siblings_write", protect_while_siblings_write),
     (
+        "a_trimmed_kernel_stack_is_gone_from_every_hart",
+        a_trimmed_kernel_stack_is_gone_from_every_hart,
+    ),
+    (
         "kill_a_spinner_on_another_hart",
         kill_a_spinner_on_another_hart,
     ),
@@ -972,6 +976,112 @@ fn protect_while_siblings_write() -> Result<(), String> {
             return Err(format!("round {round}: the process ended with {code}, not -1001: a worker wrote through a stale writable translation (0), or the protocol broke (9xx)"));
         }
     }
+    Ok(())
+}
+
+/// The toucher's address (a word of the stack being trimmed), the round the trim finished (0 before), what the toucher found and the
+/// value it read last (`a_trimmed_kernel_stack_is_gone_from_every_hart`).
+static TOUCH_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TOUCH_TRIMMED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TOUCH_STATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static TOUCH_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const TOUCH_READING: u32 = 1;
+const TOUCH_FAULTED: u32 = 2;
+const TOUCH_STALE: u32 = 3;
+const TOUCH_LATE: u32 = 4;
+/// What the test writes to the word the toucher reads, before the trim.
+const TOUCH_MARK: u64 = 0x7a1e_5eed_0000_0000;
+
+/// The sibling of `a_trimmed_kernel_stack_is_gone_from_every_hart`, on a hart of its own: reads the word over and over (its hart caches the
+/// translation), each read inside `expect_refused`, until a read faults (the translation is gone: right) or a read that began after the trim
+/// had finished succeeds (a stale translation reached a frame that was given back: wrong).
+fn trim_toucher(round: usize) {
+    let va = TOUCH_VA.load(Ordering::SeqCst);
+    let deadline = thread::ticks() + 2000;
+    loop {
+        let trimmed = TOUCH_TRIMMED.load(Ordering::SeqCst) == round;
+        let mut v = 0u64;
+        let refused = crate::trap::expect_refused(|| {
+            // SAFETY: reads a word of a kernel stack the test allocated for this (mapped until the test trims it); after the trim the read
+            // faults and the handler, told by `expect_refused`, records the refusal and steps over the load, so the read never returns a value then.
+            v = unsafe { core::ptr::read_volatile(va as *const u64) };
+        });
+        if refused.is_some() {
+            TOUCH_STATE.store(TOUCH_FAULTED, Ordering::SeqCst);
+            return;
+        }
+        TOUCH_VALUE.store(v, Ordering::SeqCst);
+        if trimmed {
+            TOUCH_STATE.store(TOUCH_STALE, Ordering::SeqCst);
+            return;
+        }
+        if v == TOUCH_MARK | round as u64 {
+            TOUCH_STATE.store(TOUCH_READING, Ordering::SeqCst);
+        }
+        if thread::ticks() > deadline {
+            TOUCH_STATE.store(TOUCH_LATE, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+/// T303 (OD210, TLB2, SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): a kernel-stack slot that is trimmed is flushed from every hart before its
+/// frames are freed. A thread pinned to another hart reads a word of a stack over and over, so its hart caches the translation; the test frees
+/// the stack and trims its slot (`kstack::free_and_trim`, the trim's own path for one slot, which parks the slot until the sibling is joined);
+/// a read the sibling begins after the trim has finished must fault. This checks the state after the trim (no hart translates the page); that
+/// the frames are freed only after the flush is the order of `SlotSet::trim_batch`, held by the host model (`kcore/tests/kslots_model.rs`). Through a stale translation it would read a frame that was given back (the `fault-kstack-trim-no-shootdown` control).
+/// Eight rounds. Needs two online harts (with one, nothing can hold a stale translation).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_trimmed_kernel_stack_is_gone_from_every_hart() -> Result<(), String> {
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    let Some(other) =
+        (0..smp::started()).find(|&h| h != me && percpu::hart(h).online.load(Ordering::Acquire))
+    else {
+        return Ok(());
+    };
+    for round in 1..=8usize {
+        let mut stack = crate::kstack::alloc().ok_or("a kernel stack")?;
+        let last = stack.len() - 1;
+        stack[last] = TOUCH_MARK | round as u64;
+        TOUCH_VA.store((stack.top() - 8) as u64, Ordering::SeqCst);
+        TOUCH_STATE.store(0, Ordering::SeqCst);
+        let t = thread::spawn_on(
+            "trim_toucher",
+            crate::sched_tests::MAIN_PRIO + 10,
+            trim_toucher,
+            round,
+            other,
+        );
+        let deadline = thread::ticks() + 1000;
+        while TOUCH_STATE.load(Ordering::SeqCst) == 0 && thread::ticks() < deadline {
+            core::hint::spin_loop();
+        }
+        if TOUCH_STATE.load(Ordering::SeqCst) != TOUCH_READING {
+            TOUCH_TRIMMED.store(round, Ordering::SeqCst);
+            thread::join(t);
+            return Err(format!(
+                "round {round}: the sibling on hart {other} never read the stack (state {})",
+                TOUCH_STATE.load(Ordering::SeqCst)
+            ));
+        }
+        let slot = stack.slot();
+        crate::kstack::free_and_trim(stack);
+        TOUCH_TRIMMED.store(round, Ordering::SeqCst);
+        thread::join(t);
+        // (parked until the sibling is gone: a slot mapped again at the address would answer its reads)
+        crate::kstack::unpark(slot);
+        match TOUCH_STATE.load(Ordering::SeqCst) {
+            TOUCH_FAULTED => {}
+            TOUCH_STALE => {
+                return Err(format!(
+                    "round {round}: hart {other} read the trimmed stack page through a stale translation after its frames were freed (read {:#x})",
+                    TOUCH_VALUE.load(Ordering::SeqCst)
+                ))
+            }
+            st => return Err(format!("round {round}: the sibling ended in state {st}")),
+        }
+    }
+    TOUCH_TRIMMED.store(0, Ordering::SeqCst);
     Ok(())
 }
 

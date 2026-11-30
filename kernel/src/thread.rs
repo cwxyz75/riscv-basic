@@ -477,6 +477,16 @@ fn idle_main(_: usize) {
         {
             irq::off(crate::heap::service); // an idle hart is a safe point too
         }
+        // (T303, OD210: free kernel-stack slots past the mark are trimmed at this safe point, with no lock held: one batch, a shootdown each,
+        // then a fresh look, so that work which arrived meanwhile runs before the next batch)
+        if crate::kstack::needs_trim()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::off(crate::kstack::trim);
+            irq::restore(was);
+            continue;
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)
@@ -683,6 +693,12 @@ pub fn user_thread_ids_left() -> bool {
 /// Create a thread that may run on any hart, whatever the default is.
 pub fn spawn_free(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, false, None)
+}
+
+/// (self-test) Create a thread that runs only on hart `hart`.
+#[cfg(not(feature = "release"))]
+pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
+    spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
 }
 
 fn spawn_with(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, detached: bool) -> Tid {
@@ -2150,8 +2166,9 @@ pub fn report_threads(skip: &[Tid]) {
                     a = bottom;
                 }
                 while a < top && text.len() < REPORT_TEXT_WORDS {
-                    // SAFETY: `a` is word-aligned and inside `[bottom, top)` of a kernel-stack slot, whose pages are mapped read-write for as
-                    // long as the kernel runs (slots are never unmapped, `kstack.rs`), so the read is valid whatever the thread does. If the
+                    // SAFETY: `a` is word-aligned and inside `[bottom, top)` of a kernel-stack slot, whose pages are mapped read-write while its
+                    // `KStack` exists (a slot is unmapped only from the free list, by a trim, `kstack.rs`), and the stack is the thread record's,
+                    // held under the table lock this loop holds, so the read is valid whatever the thread does. If the
                     // thread was dispatched since the checks above, a concurrent write only makes the word stale, which the report prints as it
                     // is; the aliasing caveat of reading a live stack is the one `kstack.rs` records under T242.
                     let w = unsafe { core::ptr::read_volatile(a as *const u64) };

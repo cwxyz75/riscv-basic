@@ -23,7 +23,9 @@
 //! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
 //! waited out (`heap::pool_moves`):
 //!
-//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
+//! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`. `kstack` is the stack pages of the
+//!   slots that hold frames (T303: a trimmed slot holds none; a trim keeps its frames in hand, counted, until it frees them under `KPT` and
+//!   `FRAME`, which this reading holds).
 //! * **L2, no frame without a payer**: `pages_used == charged + dma`.
 //! * **L6, the kernel frames jobs pay for are their stacks, tables and IOMMU frames** (T254, T255): `kernel_frames == table_charge + 4 * threads +
 //!   io_frames`, which is to say the kernel bytes charged for them are exactly their frames (each is `FRAME_BYTES` of kernel bytes with its frame of

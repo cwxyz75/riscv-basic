@@ -13,7 +13,7 @@
 use crate::arch::{Fault, FaultKind, UserTrap};
 use crate::{finisher, kmem};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::aspace::{Access, FaultError};
 use kcore::testlog;
 
@@ -368,8 +368,10 @@ pub fn init() {
 
 // A self-test can declare that the next fault is expected to be refused; the
 // handler then records it and steps over the faulting instruction instead of
-// dying. (The refusal itself is what is being tested.)
-static EXPECT: AtomicBool = AtomicBool::new(false);
+// dying. (The refusal itself is what is being tested.) The declaration names the
+// thread that made it (its tid plus one; 0: none), so a fault of any other thread,
+// on this hart or another, stays fatal while one thread waits for its own (T303).
+static EXPECT: AtomicU64 = AtomicU64::new(0);
 
 /// Per hart: the last kernel fault answered with a flush of a stale page (T241), to tell a second fault at the same place from a stale entry.
 static STALE_RETRY: [AtomicU64; crate::percpu::MAX_HARTS] =
@@ -404,9 +406,9 @@ fn error_code(e: FaultError) -> u64 {
 /// report the refusal, or `None` if no fault was refused.
 pub fn expect_refused(access: impl FnOnce()) -> Option<Refused> {
     LOG_ERROR.store(u64::MAX, Ordering::SeqCst);
-    EXPECT.store(true, Ordering::SeqCst);
+    EXPECT.store(crate::thread::current().wrapping_add(1), Ordering::SeqCst);
     access();
-    EXPECT.store(false, Ordering::SeqCst);
+    EXPECT.store(0, Ordering::SeqCst);
     let error = match LOG_ERROR.load(Ordering::SeqCst) {
         0 => FaultError::NoRegion,
         1 => FaultError::Denied,
@@ -426,6 +428,17 @@ pub fn expect_refused(access: impl FnOnce()) -> Option<Refused> {
         addr: LOG_ADDR.load(Ordering::SeqCst),
         error,
     })
+}
+
+/// Is the faulting thread (the one running on this hart) the one that declared the fault expected? If so the declaration is used up.
+fn expected_here() -> bool {
+    let me = crate::percpu::this()
+        .running
+        .load(Ordering::Relaxed)
+        .wrapping_add(1);
+    EXPECT
+        .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
 }
 
 /// Flush the whole TLB (after unmapping).
@@ -793,7 +806,7 @@ fn trap_body(frame: &mut TrapFrame) {
         _ => fatal(frame, format_args!("unexpected trap")),
     };
     // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
-    // `kstack::make_slot` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
+    // `kstack`'s `Map` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
     // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before. Checked with no lock, before
     // the lock check below (T82): a stale entry met while a memory lock is held (the first touch of heap pages another hart mapped, say) is retried, not fatal.
     if cause != 12 && stale_entry(frame, access) {
@@ -823,7 +836,7 @@ fn trap_body(frame: &mut TrapFrame) {
         }
         // Only data faults can be stepped over: after an instruction-fetch fault
         // `sepc` is the unmapped target, not an instruction we can skip.
-        Err(error) if cause != 12 && EXPECT.swap(false, Ordering::SeqCst) => {
+        Err(error) if cause != 12 && expected_here() => {
             LOG_ACCESS.store(
                 match access {
                     Access::Read => 0,
@@ -848,8 +861,9 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
     // Why the walk is safe with no lock (it is safe code over `RamOnly`'s reads): the guarantee is `RamOnly`, which reads nothing outside the usable RAM
     // the direct map covers, where every table frame lives, so no entry the walk follows, however stale, makes it read an unmapped address, fault in the
     // fault handler or recurse. The root is the kernel's, set once at boot, and its top-level entries never change (OD41); a walk racing an edit reads each
-    // entry once, an aligned 64-bit read: the entry before the edit or after it. The windows' tables are kept for good (`heap::grow` and
-    // `kstack::make_slot` only add; `kstack::map_slot`'s undo of a slot it could not finish may free a table it made in the same call), but tables under
+    // entry once, an aligned 64-bit read: the entry before the edit or after it. The windows' tables are kept for good (`heap::grow` only adds; the stack
+    // window's tables are built when a slot is first made, and a trim or a failed map takes leaves out with `PageTable::unmap_keep`, never a table: kernel
+    // table frames are never freed, T303), but tables under
     // the kernel's lazy regions are pruned when the self-tests unmap them (`PageTable::unmap`): a walk that meets a table freed and reused under it gives a
     // wrong answer, nothing worse. A wrong "mapped" costs one needless flush and retry (the second fault at the same place is reported as before), a wrong
     // "not mapped" sends the fault on to the locked path, as before T82.
