@@ -3357,7 +3357,12 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
         "decommit all"
     );
     check("the decommit")?;
-    ensure_eq!(job_use(root, 2)?.0, base, "the pages are all back");
+    // (an ordinary VMO is charged its whole size when it is made and keeps the charge through a decommit, OD199: the pages come back when the VMO goes)
+    ensure_eq!(
+        job_use(root, 2)?.0 - base,
+        GIB2 / 4096,
+        "a decommit keeps the charge of an ordinary VMO"
+    );
     // the last holder dies: a process that never started maps it, and is killed
     commit_all(v)?;
     let child = proc_create()?;

@@ -215,7 +215,8 @@ fn a_dying_spaces_tables_go_in_bounded_slices() {
 
 /// T297 round 2: the credit of a dying process's region records (`teardown_credits`) is what the space had paid when it left the process table, once:
 /// tearing the space down region by region (`destroy_user_chunk`) gives nothing back by itself, so crediting `regions_paid()` afterwards leaves the job
-/// with nothing charged and no record credited twice.
+/// with nothing charged and no record credited twice. This is the kcore half only: that the kernel's `teardown_credits` calls it for every dying process, and
+/// with the space it took out of the process table, is caught by the frame ledger's audit in the QEMU suite (L3), not here.
 #[test]
 fn a_teardown_credits_the_records_the_space_had_paid_exactly_once() {
     let mut mm = Mm {

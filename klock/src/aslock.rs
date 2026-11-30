@@ -114,7 +114,7 @@ impl AsCell {
 
     /// The table frames the space in this cell holds for its regions, read with no lock (see `tables`).
     pub fn published_tables(&self) -> u64 {
-        self.tables.load(Ordering::Relaxed)
+        self.tables.get()
     }
 
     /// Put `aspace` in a pooled cell nobody else holds (the pool's own reference is the only one), as process `pid`'s. Gives the space back if the cell is
