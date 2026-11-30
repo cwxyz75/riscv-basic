@@ -20587,7 +20587,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
         .a1 as u64;
         let root = root_job()?;
         let small = job(root, u64::MAX, u64::MAX, 2)?;
-        // (the domain's job: its tables are charged as pages, so not the small one; it maps nothing)
+        // (the domain's job: its tables are charged as kernel bytes, which a two-page job has too few of; it maps nothing)
         let iojob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         let r = (|| {
             // vmo_create_dma_in
@@ -24015,7 +24015,8 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let root = root_job()?;
     // the child's own image and its stack count against its job's pages too, and are charged whole when they are made (T297; its page tables and
     // kernel stack are kernel bytes, T254): 80 pages beyond them leave it room for some of its own, but not for a hog
-    let j = job(root, u64::MAX, u64::MAX, child_footprint()? + 80)?;
+    // (kernel bytes of their own, 1 MiB: the derived eighth of these pages would leave the launch only a few KiB to spare)
+    let j = job_kb(root, u64::MAX, u64::MAX, child_footprint()? + 80, 1 << 20)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 30, j)?;
     wait_ended(p, 3000)?;
     let got = sys::process_info(p).a1 as i64;
@@ -24170,7 +24171,8 @@ fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
     let r = (|| {
         // (a job of its own for each: the first to fill its job must not leave the others no room to start)
         for _ in 0..6 {
-            let j = job(root, u64::MAX, u64::MAX, 512)?;
+            // (kernel bytes of their own: the derived eighth of 512 pages would stop each at about 65 VMOs, not the pages' 400 or so)
+            let j = job_kb(root, u64::MAX, u64::MAX, 512, 2 << 20)?;
             jobs.push(j);
             let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 105, j)?;
             procs.push(p);

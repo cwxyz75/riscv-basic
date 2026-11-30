@@ -167,9 +167,19 @@ pub fn start_stack(
         Some(q) => (q.processes.min(16), (q.memory_mib * 256).min(40960)),
         None => (16, 40960),
     };
+    // (kernel bytes of their own, 1 MiB a process: each holds a kernel stack, page tables and records, about 70 KiB at its start (T254), which
+    // the derived eighth of a small profile's pages would not cover)
     let apps = sys::job_create(
         session,
-        &[app_procs, 32, app_pages, 20, 1000, 768 * 1024, 0],
+        &[
+            app_procs,
+            32,
+            app_pages,
+            20,
+            1000,
+            768 * 1024,
+            app_procs << 20,
+        ],
     );
     if apps.status != 0 {
         sys::handle_close(session);
@@ -178,7 +188,9 @@ pub fn start_stack(
     let apps = apps.a1 as u64;
     // The file server's own job under the session's, with limits (T294): the file data it keeps for the session's clients (8 MiB at most, with its
     // names and its own heap), is charged to it and bounded, not to the session job at large.
-    let memfsd_job = sys::job_create(session, &[1, 8, 8192, 0, u64::MAX, u64::MAX, 0]);
+    // (16 MiB of kernel bytes: a small file is a VMO, whose record, object and page-index leaf are about 2.8 KiB, T254; the derived 4 MiB would
+    // stop it at about 1400 files, well before its pages)
+    let memfsd_job = sys::job_create(session, &[1, 8, 8192, 0, u64::MAX, u64::MAX, 16 << 20]);
     if memfsd_job.status != 0 {
         sys::handle_close(apps);
         sys::handle_close(session);

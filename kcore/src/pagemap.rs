@@ -298,6 +298,12 @@ impl PageMap {
         Some(v)
     }
 
+    /// Give back the room removals left in the map of leaves (`FMap::trim`: it may allocate, best effort, never fails). The VMO calls it after a
+    /// removal freed a leaf (T254).
+    pub fn trim(&mut self) {
+        self.leaves.trim();
+    }
+
     /// Call `f` with every frame, and empty the map.
     pub fn drain_pfns(&mut self, mut f: impl FnMut(Pfn)) {
         for leaf in self.leaves.values() {

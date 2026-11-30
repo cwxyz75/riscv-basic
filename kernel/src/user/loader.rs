@@ -218,8 +218,14 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         kcore::job::PROCESS_RECORD_BYTES,
     );
     // (the table's root, a frame of kernel memory: its tables were charged as they were built)
-    let _ = jobs.charge_frames(JobId::ROOT, 1);
-    let _ = charge_thread(jobs, JobId::ROOT);
+    // (the root job has no limits, so only the boot commit could refuse these, on a machine with almost no RAM: it would leave init's stack
+    // and table uncharged and the credits at its end would not balance, so the boot stops there, saying why)
+    let charged =
+        jobs.charge_frames(JobId::ROOT, 1).is_ok() && charge_thread(jobs, JobId::ROOT).is_ok();
+    assert!(
+        charged,
+        "boot: the commit has no room for the first process's root table and kernel stack"
+    );
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     drop(k);
     // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by

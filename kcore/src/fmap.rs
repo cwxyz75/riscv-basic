@@ -4,7 +4,9 @@
 //!
 //! Layout: an outer `Vec` of chunks, each a sorted `Vec<(K, V)>` made once with room for `CHUNK` entries and never grown. A lookup is two binary
 //! searches. An insert into a full chunk splits it into a spare chunk; a removal that empties a chunk, or leaves two neighbours that fit in
-//! one, gives a chunk back to the spare list, so **removal never allocates**. Chunks are never empty. `forbid(unsafe_code)`.
+//! one, gives a chunk back to the spare list (which keeps one: the rest are dropped), so **removal never allocates**. Chunks are never empty.
+//! What removals leave in the vectors' capacity is given back by `trim` (and by the next `reserve`): the owner calls it where an allocation may
+//! be made, so a map that shrank holds what `entry_bytes` charges its entries (T254). `forbid(unsafe_code)`.
 
 #![allow(
     clippy::indexing_slicing,
@@ -23,12 +25,28 @@ pub const MAX_RESERVE: usize = 4;
 /// What one entry of an `FMap` whose entries (key and value together) are `entry` bytes holds of the kernel heap at most, as the allocator
 /// charges it (T254, OD153 Q3): its share of the chunks. A map of `n` entries keeps at most `4n / CHUNK + 1` chunks (`remove` merges neighbours
 /// that fit in half a chunk; a split leaves two halves), each a block of `CHUNK` entries (`charged_bytes` of it) and a slot of the outer vector,
-/// which at most doubles. What every map with an entry holds whatever its size (its first chunk, a spare chunk `reserve` keeps, the vectors'
-/// first blocks) is not an entry's: it is paid with the record that owns the map (a VMO's index with the VMO's record, `job::VMO_RECORD_BYTES`).
+/// which at most doubles (`reserve` and `trim` keep its room within twice the chunks and `MAX_RESERVE`). What every map with an entry holds
+/// whatever its size (its first chunk, a spare chunk `reserve` keeps, the vectors' first blocks) is not an entry's: it is paid with the record that
+/// owns the map (a VMO's index with the VMO's record, `job::VMO_RECORD_BYTES`). A map that shrank holds this once its owner has called `trim`.
 pub const fn entry_bytes(entry: usize) -> u64 {
     let per_chunk = crate::job::charged_bytes((CHUNK * entry) as u64)
         .saturating_add(2 * core::mem::size_of::<Vec<()>>() as u64);
     per_chunk.div_ceil((CHUNK / 4) as u64)
+}
+
+/// Cut `v`'s capacity to its length and `MAX_RESERVE` if it is more than that and more than twice its length (so a run of removals reallocates
+/// a number of times logarithmic in the size, and a small vector keeps no more than a fresh one would). Best effort: nothing changes if the
+/// smaller block cannot be had. The elements move; nothing else changes.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a vector's length is far below usize::MAX / 2
+fn shrink<T>(v: &mut Vec<T>) {
+    let want = v.len() + MAX_RESERVE;
+    if v.capacity() > want.max(2 * v.len()) {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(want).is_ok() {
+            smaller.append(v); // (room was reserved: no allocation)
+            *v = smaller;
+        }
+    }
 }
 
 /// An allocation failed.
@@ -88,10 +106,13 @@ impl<K: Ord + Copy, V> FMap<K, V> {
     /// Make sure the next `n` (at most `MAX_RESERVE`) inserts cannot fail and allocate nothing.
     pub fn reserve(&mut self, n: usize) -> Result<(), NoMem> {
         let n = n.min(MAX_RESERVE);
+        // (room removals left beyond what the model charges goes first: this is a place that may allocate)
+        self.trim();
         // (the outer vector and the spare list have room for a split of each of the `n` inserts)
         self.chunks.try_reserve(n).map_err(|_| NoMem)?;
+        // (the spare list: room for the `n` chunks, and for the one `give_back` keeps)
         self.spare
-            .try_reserve(MAX_RESERVE.max(n))
+            .try_reserve(n.max(1).saturating_sub(self.spare.len()))
             .map_err(|_| NoMem)?;
         while self.spare.len() < n {
             let mut c: Vec<(K, V)> = Vec::new();
@@ -224,10 +245,21 @@ impl<K: Ord + Copy, V> FMap<K, V> {
 
     fn give_back(&mut self, mut c: Vec<(K, V)>) {
         c.clear();
-        // (a full spare list drops the chunk: freeing allocates nothing)
-        if self.spare.len() < self.spare.capacity() {
+        // (one spare is kept, the rest dropped, so a map that shrank does not keep the chunks of its peak; a spare a `reserve` made is never
+        // dropped here, so its promise holds; freeing allocates nothing)
+        if self.spare.is_empty() && self.spare.len() < self.spare.capacity() {
             self.spare.push(c);
         }
+    }
+
+    /// Give back the room removals left in the outer vector and the spare list: each is cut to its length and `MAX_RESERVE` when it has more
+    /// than that and more than twice its length (T254: so the map holds what `entry_bytes` charges its entries and its owner's record). A pending reservation of up to
+    /// `MAX_RESERVE` inserts is kept. **It may allocate** (the smaller vector), so it is not part of a removal (KT9): the owner calls it after
+    /// removals, where an allocation may be made. Best effort and never fails: if the smaller vector cannot be had, the room stays until the next
+    /// `trim` or `reserve`.
+    pub fn trim(&mut self) {
+        shrink(&mut self.chunks);
+        shrink(&mut self.spare);
     }
 
     /// Change the key of an entry in place (never allocates). `new` must keep the order: it lies between the keys on either side of `old`, as when

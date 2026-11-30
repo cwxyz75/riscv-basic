@@ -214,6 +214,76 @@ fn a_regions_record_pays_for_its_entries() {
     }
 }
 
+/// Maps that grew and shrank (T254): a VMO mapped many times into one space and unmapped down to its first two mappings, and a VMO whose index
+/// grew to many leaves and was decommitted down to two. The vectors of the space's map of regions, the VMO's list of mappings and its page index
+/// keep no more room than their entries and records pay for once the regions and leaves are gone (`FMap::trim`), however large they once were.
+#[test]
+fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for peak in [100u64, 1000, 3000] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut vmos = Vmos::new();
+        let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        space.set_meter(JobId::ROOT);
+        vmos.reserve_one().unwrap();
+        let id = vmos.create(&mut jobs, 1);
+        // (the first two mappings before the count: the maps' first chunks and spares are the records')
+        for k in 0..2 {
+            space.reserve_regions(&mut jobs, 1).unwrap();
+            space
+                .map_region(&mut vmos, 0x10_0000 + k * 0x2000, 1, id, 0, READ)
+                .unwrap();
+        }
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        for i in 0..peak {
+            space.reserve_regions(&mut jobs, 1).unwrap();
+            space
+                .map_region(&mut vmos, 0x100_0000 + i * 0x2000, 1, id, 0, READ)
+                .unwrap();
+        }
+        for i in 0..peak {
+            space
+                .unmap_region(&mut mm, &mut vmos, &mut jobs, 0x100_0000 + i * 0x2000)
+                .unwrap();
+        }
+        let heap = held() - h0;
+        let paid = kernel_bytes(&jobs) - k0;
+        println!("{peak} mappings made and unmapped: heap {heap}, charged {paid}");
+        assert!(
+            heap <= paid,
+            "after a peak of {peak} mappings the maps hold {heap} heap bytes more than before, charged {paid}"
+        );
+    }
+    for peak in [100u64, 1000, 3000] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut vmos = Vmos::new();
+        vmos.reserve_one().unwrap();
+        let _warm = vmos.create(&mut jobs, 1);
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        vmos.reserve_one().unwrap();
+        // (a RESERVE VMO: an ordinary one keeps its leaves' charge, `leaf_floor`, so its index shrinking would show nothing)
+        let id = vmos
+            .create_with(&mut jobs, 64 * peak, JobId::ROOT, true)
+            .unwrap();
+        for chunk in 0..peak {
+            vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
+        }
+        assert_eq!(
+            vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, (peak - 2) * 64),
+            Ok(peak - 2)
+        );
+        let heap = held() - h0;
+        let paid = kernel_bytes(&jobs) - k0 + VMO_RECORD_BYTES as i64;
+        println!("a VMO of {peak} leaves decommitted to 2: heap {heap}, charged {paid}");
+        assert!(
+            heap <= paid,
+            "after a peak of {peak} leaves the index holds {heap} heap bytes, charged {paid}"
+        );
+    }
+}
+
 /// The FP and vector state of many threads in the kernel's maps (`kernel/src/arch/riscv64/fp.rs`: a map of states and a map of charges, by tid):
 /// at most `FP_STATE_BYTES` and `vec_state_bytes(vlenb)` each.
 #[test]

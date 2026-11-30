@@ -117,8 +117,9 @@ These keep the kernel from panicking and from running out of heap (OD50; the hea
 not per-process limits. A real bound needs per-job quotas (work items Q-OS9
 and T1). Per-job limits exist since S4.5 (processes, threads, memory pages, child jobs, objects and queued IPC
 bytes, enforced through the job tree: OD54-OD59), and every program the launcher starts runs in a job of its own;
-the system-wide caps above remain as the safety net for the kernel's own memory (kernel stacks and kernel
-heap use are not yet charged to a job, T1). Stated plainly so nobody relies on more than this.
+the system-wide caps above remain as the safety net for the kernel's own memory (kernel stacks, page tables and the kernel heap
+the records of a job's threads, processes, VMOs, regions and objects hold are charged to the job as kernel bytes since T254; the
+heap's own bookkeeping and the global structures are not). Stated plainly so nobody relies on more than this.
 
 The syscall layer must reject `nbytes > MAX_MSG_BYTES` and `nhandles > MAX_MSG_HANDLES`
 with TOO_BIG *before* copying anything from user memory, so a user-chosen length never
@@ -867,12 +868,14 @@ Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended y
 ## Jobs and limits (S4.5, OD56-OD58)
 
 A **job** is an account that processes, threads and memory are charged to; jobs form a tree with
-the kernel's **root job** (no limits) on top. A job has limits on six resources: live
-**processes**, live **threads**, **pages** of memory (committed VMO pages and page-table frames),
+the kernel's **root job** (no limits) on top. A job has limits on seven resources: live
+**processes**, live **threads**, **pages** of memory (committed VMO pages),
 **jobs** (how many may exist below it, at any depth), **objects** (kernel objects alive that its
-processes created) and **ipc bytes** (data queued in the channels and sockets its processes
-created) (`u64::MAX` means no limit). The limits travel as six little-endian `u64`s in user
-memory, in this order: processes, threads, pages, jobs, objects, ipc bytes. A charge is applied to the job and **every ancestor**, so a job can never use more than
+processes created), **ipc bytes** (data queued in the channels and sockets its processes
+created) and **kernel bytes** (the kernel memory its records, kernel stacks and page tables hold, below)
+(`u64::MAX` means no limit; a kernel-bytes limit of 0 is the derived default, an eighth of the page limit in bytes). The limits travel as
+seven little-endian `u64`s (`abi::JOB_LIMITS_WORDS`) in user memory, in this order: processes, threads, pages, jobs, objects, ipc bytes,
+kernel bytes. A charge is applied to the job and **every ancestor**, so a job can never use more than
 any ancestor allows, whatever its own limits say. Every process belongs to the job it was created
 in; the kernel's first process (`init`) is in the root job.
 
@@ -886,10 +889,10 @@ is no call that returns the caller's own job, and `job_root` is for the process 
 started. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
 
 What is charged: a process from `process_create` to its teardown; a thread from the moment it is
-created (`process_start` or `thread_spawn`) until it ends; a VMO page from the moment it is first
-committed (a write, a read through a mapping, a fault) until the VMO is freed; **page tables** exactly
-(T297, OD192): one page for a process's root table and one for every table below it that the
-process's regions need, each charged to the process's job when the region that needs it is mapped
+created (`process_start` or `thread_spawn`) until it ends, with its kernel stack as kernel bytes that take the machine's commit (T254); a
+VMO's pages when it is made (a RESERVE VMO's as `vmo_commit` commits them, T297) until it is freed; **page tables** exactly
+(T297, OD192), as kernel bytes (4096 a table) that also take the machine's commit (T254): one table for a process's root and one for
+every table below it that the process's regions need, each charged to the process's job when the region that needs it is mapped
 (the tables are built then, so that a touch never needs a frame for one) and credited when the last
 region that needs it is unmapped, or the process ends. A table two regions share is charged once, and a
 mapping that was split keeps the tables of what stays (the kernel's own objects are bounded by the global caps,

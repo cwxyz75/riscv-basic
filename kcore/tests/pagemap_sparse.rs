@@ -214,10 +214,11 @@ fn removal_allocates_nothing_and_bytes_are_one_leaf_per_touched_chunk() {
     }
     assert_eq!(allocs(), a, "removal allocated");
     assert_eq!((m.leaf_count(), m.len()), (0, 0));
-    // a page at 2 GiB (page 2^19) costs one leaf, not an outer vector
+    // a page at 2 GiB (page 2^19) costs one leaf, not an outer vector (the insert's `reserve` also gives back the room the removals left, T254,
+    // so the difference may be below zero)
     let b = bytes();
     m.insert(1 << 19, 7).unwrap();
-    assert!(((bytes() - b) as u64) < 16 * 1024);
+    assert!(bytes() - b < 16 * 1024);
 }
 
 #[test]

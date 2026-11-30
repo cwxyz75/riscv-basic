@@ -455,7 +455,11 @@ impl Vmo {
 
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
-    fn credit_leaves(&self, jobs: &mut Jobs, before: usize) {
+    fn credit_leaves(&mut self, jobs: &mut Jobs, before: usize) {
+        if self.committed.leaf_count() < before {
+            // (a leaf went: the room its map's vectors kept goes too, T254)
+            self.committed.trim();
+        }
         // (the floor stays charged: only leaves above it go back)
         let freed = (before as u64)
             .max(self.leaf_floor)
@@ -913,6 +917,8 @@ impl Vmos {
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.remove(&key);
+            // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
+            v.maps.trim();
         }
     }
 
@@ -4068,6 +4074,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         };
         let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
         if self.region_paid > have {
+            // (the room the map's vectors kept for the regions that went goes with their records, T254)
+            self.regions.trim();
             jobs.credit(
                 job,
                 Resource::KernelBytes,
