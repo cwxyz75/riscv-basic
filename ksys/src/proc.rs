@@ -1000,6 +1000,8 @@ pub struct ReplaceCall {
     pub tpid: u64,
     pub start: u64,
     pub end: u64,
+    /// The token of the replacement's mark (`AddressSpace::replace_begin_in`): its end and its abort touch only the regions it marked.
+    token: u32,
     cursor: u64,
     /// The target's `refaults` when the clearing pass began: a fault that mapped a page of the range since makes the pass start again.
     seen: u64,
@@ -1016,6 +1018,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
         kcore::aspace::RegionError::Quota => Status::Quota,
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
         kcore::aspace::RegionError::Busy => Status::ShouldWait,
+        kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
     }
@@ -1049,13 +1052,14 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
     let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let space = target.aspace.held_mut();
-    space
+    let token = space
         .replace_begin_in(&mut **mem, a[2], a[4])
         .map_err(replace_status)?;
     Ok(ReplaceCall {
         tpid,
         start: a[2],
         end: a[2] + a[4],
+        token,
         cursor: a[2],
         seen: space.refaults(),
         restarts: 0,
@@ -1106,10 +1110,11 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     Ok(call.cursor >= call.end)
 }
 
-/// The end of a replacement, in one section: the checks of the mapping again, the new region's page tables built and charged (those of the old regions
-/// serve it, so a replacement of what was mapped builds few or none), then the swap (`AddressSpace::replace_finish_in`). `None`: a page of the range was
-/// faulted back in since the clearing pass began (go back to `process_replace_step`). `Some(Err)`: refused, with the replacement's tables given back;
-/// the caller then calls `process_replace_abort`.
+/// The end of a replacement, in one section: the checks of the mapping again and every check of the swap (`AddressSpace::replace_prepare_in`), then
+/// the new region's page tables built and charged (those of the old regions serve it, so a replacement of what was mapped builds few or none; J6, OD201:
+/// the last thing that can fail), then the swap, which cannot (`AddressSpace::replace_swap_in`). `None`: a page of the range was faulted back in since
+/// the clearing pass began (go back to `process_replace_step`). `Some(Err)`: refused, nothing of the end changed (no table was built); the caller then
+/// calls `process_replace_abort`.
 pub fn process_replace_end<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
@@ -1127,7 +1132,7 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
     Some(r)
 }
 
-/// `process_replace_end` after its checks: the tables, then the swap. A frame of its own (KT13).
+/// `process_replace_end` after its checks: the swap's checks, the tables, then the swap. A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
 #[inline(never)]
 fn replace_swap<M: PhysMem, X: Machine>(
@@ -1136,12 +1141,7 @@ fn replace_swap<M: PhysMem, X: Machine>(
     (vid, vmo_page): (u64, u64),
     (perms, max_perms): (Perms, Perms),
 ) -> Option<Result<(), Status>> {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        ..
-    } = c;
+    let PCtx { procs, mem, .. } = c;
     let Some(target) = procs.get_mut(&call.tpid) else {
         return Some(Err(Status::BadState));
     };
@@ -1151,29 +1151,29 @@ fn replace_swap<M: PhysMem, X: Machine>(
         return None;
     }
     let pages = (call.end - call.start) / 4096;
-    // (T297, OD201: the tables the new region is touched through, built and charged before anything of the swap; a large mapping's were built in
-    // slices before the call began, and only a table a sibling's unmap freed since is missing)
-    let (jobs, mm) = mem.jobs_mm();
-    if let Err(x) = space.reserve_tables(mm, jobs, job, call.start, pages) {
-        return Some(Err(region_status(x)));
-    }
-    if let Err(x) = space.replace_finish_in(
+    let fam = match space.replace_prepare_in(
         &mut **mem,
-        (call.start, call.end - call.start),
+        (call.start, call.end - call.start, call.token),
         (vid, vmo_page),
         perms,
-        max_perms,
     ) {
-        // (the tables no region needs go again, with a shootdown: a hart may have walked them, TLB2)
-        let (jobs, mm) = mem.jobs_mm();
-        if space.release_tables(mm, jobs, job, call.start, pages) > 0 {
-            machine.shootdown();
-            machine.flush_tlb();
-        }
-        return Some(Err(replace_status(x)));
+        Ok(f) => f,
+        Err(x) => return Some(Err(replace_status(x))),
+    };
+    // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
+    // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
+    let (jobs, mm) = mem.jobs_mm();
+    if let Err(x) = space.reserve_tables(mm, jobs, job, call.start, pages) {
+        space.replace_unprepare_in(&mut **mem, vid, fam);
+        return Some(Err(region_status(x)));
     }
-    // a mapping that touches one of the same VMO with the same permissions becomes part of it
-    space.merge_near_in(&mut **mem, call.start, call.end);
+    // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
+    space.replace_swap_in(
+        &mut **mem,
+        (call.start, call.end),
+        (vid, vmo_page, fam),
+        (perms, max_perms),
+    );
     Some(Ok(()))
 }
 
@@ -1184,7 +1184,7 @@ pub fn process_replace_abort<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, cal
         target
             .aspace
             .held_mut()
-            .replace_abort_in(&mut **mem, call.start, call.end);
+            .replace_abort_in(&mut **mem, (call.start, call.end), call.token);
     }
 }
 

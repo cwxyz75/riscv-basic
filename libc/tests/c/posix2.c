@@ -289,6 +289,24 @@ int posix2_test(void) {
         }
         int gst = 0;
         CHECK(gpid > 0 && waitpid(gpid, &gst, 0) == gpid && WIFSIGNALED(gst) && WTERMSIG(gst) == SIGSEGV, "a touch of a guard page is SIGSEGV");
+        fflush(stdout);
+        gpid = vfork();
+        if (gpid == 0) {
+            execlp("ctest", "ctest", "guard2", (char *)0);
+            _exit(127);
+        }
+        gst = 0;
+        CHECK(gpid > 0 && waitpid(gpid, &gst, 0) == gpid && WIFSIGNALED(gst) && WTERMSIG(gst) == SIGSEGV,
+              "a touch of a written page protected to none is SIGSEGV");
+        /* T306: a MAP_FIXED over more mappings than the kernel replaces at once (64) is made in parts (the kernel's TOO_BIG) */
+        unsigned char *many = mmap(NULL, 130 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int parts = many != MAP_FAILED;
+        for (int i = 1; parts && i < 130; i += 2) parts = munmap(many + i * 4096, 4096) == 0;
+        for (int i = 0; parts && i < 130; i += 2) many[i * 4096] = 1;
+        parts = parts && mmap(many, 130 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == many;
+        for (int i = 0; parts && i < 130; i++) parts = many[i * 4096] == 0;
+        if (parts) many[129 * 4096] = 3;
+        CHECK(parts && many[129 * 4096] == 3 && munmap(many, 130 * 4096) == 0, "a MAP_FIXED over 65 mappings is made in parts, all of it new");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
     {
@@ -349,10 +367,16 @@ int posix2_test(void) {
     return failures;
 }
 
-/* T306: `ctest guard` touches a PROT_NONE page, which must end it with SIGSEGV (posix2 checks the status); returning is a failure. */
-int guard_test(void) {
-    volatile unsigned char *g = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+/* T306: `ctest guard` touches a PROT_NONE page, which must end it with SIGSEGV (posix2 checks the status); returning is a failure.
+ * `ctest guard2` (`mapped`) first maps the page read-write and writes it, so that it has a translation, then protects it to none: the
+ * protect must take the translation away (a read through it would succeed). */
+int guard_test(int mapped) {
+    volatile unsigned char *g = mmap(NULL, 4096, mapped ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g == MAP_FAILED) return 1;
+    if (mapped) {
+        g[0] = 7;
+        if (g[0] != 7 || mprotect((void *)g, 4096, PROT_NONE) != 0) return 3;
+    }
     (void)g[0];
     return 2;
 }

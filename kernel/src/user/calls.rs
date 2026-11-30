@@ -282,7 +282,13 @@ fn replace_section<R>(
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> Result<R, Status>,
 ) -> Result<R, Status> {
     locked_state(|s| -> Result<R, Status> {
-        let me = caller_pid(s)?;
+        // (a step and the abort act on the target the begin named and use no caller: they run to the end, or put the regions back, even for a
+        // caller that is being killed meanwhile)
+        let me = if all {
+            caller_pid(s)?
+        } else {
+            caller_pid(s).unwrap_or(0)
+        };
         let mut machine = KernelMachine::default();
         let _as = if all {
             AsLocks::all(s)?

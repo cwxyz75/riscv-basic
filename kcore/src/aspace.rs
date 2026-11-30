@@ -194,7 +194,13 @@ pub enum RegionError {
     Quota,
     /// Part of the range is being unmapped or replaced by a call under way (T306): SHOULD_WAIT, nothing changed; try again.
     Busy,
+    /// A replacement would take more than `REPLACE_MAX_OLD` regions away in its one swapping section (T306, X4): TOO_BIG, nothing changed.
+    Wide,
 }
+
+/// The most regions one `process_map` with REPLACE takes away (T306): its swap removes them in one section under every address-space lock, so their
+/// number is bounded (X4) as an unmap step's is; a range over more is TOO_BIG (the C library replaces it in parts).
+pub const REPLACE_MAX_OLD: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmoGone;
@@ -4153,7 +4159,8 @@ struct Region {
     /// Being replaced (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
     /// replacement is made, never a hole), but its translations are being cleared in steps, so a fault that maps a page of it counts in
     /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (SHOULD_WAIT).
-    replacing: bool,
+    /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
+    replacing: u32,
 }
 
 /// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`). The cell's side
@@ -4217,6 +4224,8 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
     /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
     refaults: u64,
+    /// The last replacement token handed out (`replace_begin_in`; never 0).
+    replace_token: u32,
 }
 
 /// The next owner id.
@@ -4258,6 +4267,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            replace_token: 0,
         }
     }
 
@@ -4294,6 +4304,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            replace_token: 0,
         }
     }
 
@@ -4431,7 +4442,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: self.next_gen,
                 dying: false,
                 fam: vmos.family_key(),
-                replacing: false,
+                replacing: 0,
             },
         );
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
@@ -4789,7 +4800,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: upper_gen,
                 dying,
                 fam: vmos.family_key(),
-                replacing: false,
+                replacing: 0,
             },
         );
         vmos.maps_set_pages(vmo, (self.owner, start), lower_pages);
@@ -4908,7 +4919,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if r.dying {
             return Err(RegionError::NoRegion);
         }
-        if r.replacing {
+        if r.replacing != 0 {
             return Err(RegionError::Busy);
         }
         let end = start.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
@@ -5377,8 +5388,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 cur + x.pages * PAGE_SIZE == next
                     && !x.dying
                     && !y.dying
-                    && !x.replacing
-                    && !y.replacing
+                    && x.replacing == 0
+                    && y.replacing == 0
                     && x.vmo == y.vmo
                     && x.vmo_page + x.pages == y.vmo_page
                     && x.perms == y.perms
@@ -5568,8 +5579,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .regions
             .range(..start)
             .next_back()
-            .is_some_and(|(&s, r)| s + r.pages * PAGE_SIZE > start && r.replacing);
-        below || self.regions.range(start..end).any(|(_, r)| r.replacing)
+            .is_some_and(|(&s, r)| s + r.pages * PAGE_SIZE > start && r.replacing != 0);
+        below
+            || self
+                .regions
+                .range(start..end)
+                .any(|(_, r)| r.replacing != 0)
     }
 
     /// How many faults have mapped a page of a region being replaced (see `refaults`); a replacement compares it across its steps.
@@ -5584,12 +5599,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if let Some((&s, r)) = self.regions.range(..start).next_back() {
             if s + r.pages * PAGE_SIZE > start {
                 n += 1;
-                busy |= r.dying || r.replacing;
+                busy |= r.dying || r.replacing != 0;
             }
         }
         for (_, r) in self.regions.range(start..end) {
             n += 1;
-            busy |= r.dying || r.replacing;
+            busy |= r.dying || r.replacing != 0;
         }
         (n, busy)
     }
@@ -5597,19 +5612,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// `process_map` with REPLACE (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30, NT's `MEM_REPLACE_PLACEHOLDER`), first part: the regions in
     /// `[start, start + len)` are split at its edges and marked **replacing**, and the records the call will need at its peak are charged. Nothing a
     /// sibling sees changes: a replacing region is still the mapping its faults find. Then `replace_clear_step` clears its translations a batch at a
-    /// time and `replace_finish_in` swaps the regions for the new one in one section; `replace_abort_in` puts everything back. `Busy`: part of the
-    /// range is being unmapped or replaced already. Nothing changes on `Err`.
+    /// time, and `replace_prepare_in` and `replace_swap_in` swap the regions for the new one in one section; `replace_abort_in` puts everything
+    /// back. Returns the replacement's token, which the end and the abort name. `Busy`: part of the range is being unmapped or replaced already;
+    /// `Wide`: more than `REPLACE_MAX_OLD` regions overlap it. Nothing changes on `Err`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k regions overlap the range and are among the `have` there are
     pub fn replace_begin_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         len: u64,
-    ) -> Result<(), RegionError> {
+    ) -> Result<u32, RegionError> {
         let end = Self::range_end(start, len)?;
         let (k, busy) = self.overlapping(start, end);
         if busy {
             return Err(RegionError::Busy);
+        }
+        if k > REPLACE_MAX_OLD {
+            return Err(RegionError::Wide);
         }
         // the most regions at once: the splits at the edges while the old regions are there, or, with none there (k = 0, and then no split), the new one
         let splits = self.splits_needed(start, end);
@@ -5624,18 +5643,48 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .and_then(|()| self.split_at_in(mem, end));
         if let Err(e) = split {
             // (a split that was made is merged back: the halves agree on everything)
-            self.merge_near_in(mem, start, end);
+            self.merge_edges_in(mem, start, end);
             self.settle_regions(mem.jobs());
             return Err(e);
         }
+        self.replace_token = match self.replace_token.wrapping_add(1) {
+            0 => 1,
+            t => t,
+        };
+        let token = self.replace_token;
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             if let Some(r) = self.regions.get_mut(&s) {
-                r.replacing = true;
+                r.replacing = token;
             }
             from = s.saturating_add(1);
         }
-        Ok(())
+        Ok(token)
+    }
+
+    /// Merge back what a replacement split at `start` and `end` (T306), with no allocation (`merge_near_in` needs a list, and a refused
+    /// replacement must leave the regions as they were even with no memory): at each edge, the region that ends there and the one that starts
+    /// there, if they agree.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    pub fn merge_edges_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        for edge in [start, end] {
+            let before = self
+                .regions
+                .range(..edge)
+                .next_back()
+                .filter(|(&s, r)| s + r.pages * PAGE_SIZE == edge)
+                .map(|(&s, _)| s);
+            if let Some(b) = before {
+                if self.mergeable(b, edge) {
+                    self.merge_pair(mem, b, edge);
+                }
+            }
+        }
     }
 
     /// One step of a replacement's clearing (T306): drop at most `ptes` translations of `[*cursor, end)`, looking at no more than `scan` page-table
@@ -5676,41 +5725,48 @@ impl<F: PageTableFormat> AddressSpace<F> {
         cleared
     }
 
-    /// The end of a replacement (T306), in one section: the replacing regions of `[start, start + len)`, whose translations are all gone (the caller
-    /// checked `refaults` and did the shootdown after the last clearing step), are removed and the new region (as `map_region_max` makes one) takes
-    /// their place, so a sibling's fault finds the old mapping before this section and the new one after it, never a hole. Every refusal is found
-    /// before anything changes: `Busy` when a region in the range is not one this replacement marked (a sibling mapped into a hole of it meanwhile),
-    /// the region limit and record charge, the new VMO's checks, and the room for the entries. The old regions' references on their VMOs are given
-    /// back here (a VMO's last frees its frames): no hart can hold a translation of them (none was mapped since the shootdown). The caller has built
-    /// the new region's page tables. On `Err` the replacing regions are as they were (`replace_abort_in` puts them back).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `map_region_max`; k <= the regions there are
-    pub fn replace_finish_in<M: PhysMem>(
+    /// The end of a replacement (T306), first part, in the swapping section: every check that can refuse, before anything changes (OD201: nothing
+    /// fails once a table is built). The regions of `[start, start + len)` must all be ones replacement `token` marked and lie inside it (`Busy`:
+    /// a sibling mapped into a hole of the range meanwhile); then the region limit and the record charge, the new VMO's checks, the room for the
+    /// entries and the new region's reference on the VMO. Returns the VMO's family key. Then the caller builds the new region's tables (or
+    /// `replace_unprepare_in` gives the reference and the records back) and `replace_swap_in` makes the swap. Nothing changes on `Err`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k <= the regions there are
+    pub fn replace_prepare_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        (start, len): (u64, u64),
+        (start, len, token): (u64, u64, u32),
         (vmo, vmo_page): (u64, u64),
         perms: Perms,
-        max_perms: Perms,
-    ) -> Result<(), RegionError> {
+    ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
-        let k = self.replacing_count(start, end)?;
+        let k = self.replacing_count(start, end, token)?;
         let have = self.regions.len();
         if have - k + 1 > self.region_limit as usize {
             return Err(self.region_full());
         }
         // (the records: what the begin charged may have been settled by a sibling's call since)
         self.reserve_regions(mem.jobs(), 1usize.saturating_sub(k))?;
-        let fam = self.replace_ready_in(mem, (start, len / PAGE_SIZE), (vmo, vmo_page), perms)?;
-        // nothing fails from here
-        self.replace_swap_in(mem, (start, end), (vmo, vmo_page, fam), (perms, max_perms));
-        Ok(())
+        self.replace_ready_in(mem, (start, len / PAGE_SIZE), (vmo, vmo_page), perms)
+    }
+
+    /// A prepared replacement whose tables were refused (T306): the new region's reference on its VMO and the records go back. The caller's handle
+    /// holds the VMO, so the release frees nothing.
+    pub fn replace_unprepare_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        vmo: u64,
+        fam: u64,
+    ) {
+        let sec = mem.fam_keyed(vmo, fam);
+        let _ = sec.vmos.release(sec.mm, sec.jobs, vmo);
+        self.settle_regions(sec.jobs);
     }
 
     /// How many regions a replacement of `[start, end)` takes away: each region there must be one it marked and lie inside the range, else
     /// `Busy` (a sibling mapped into a hole of it meanwhile). A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     #[inline(never)]
-    fn replacing_count(&self, start: u64, end: u64) -> Result<usize, RegionError> {
+    fn replacing_count(&self, start: u64, end: u64, token: u32) -> Result<usize, RegionError> {
         let mut k = 0usize;
         if let Some((&s, r)) = self.regions.range(..start).next_back() {
             if s + r.pages * PAGE_SIZE > start {
@@ -5718,7 +5774,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
         }
         for (&s, r) in self.regions.range(start..end) {
-            if !r.replacing || r.dying || s + r.pages * PAGE_SIZE > end {
+            if r.replacing != token || r.dying || s + r.pages * PAGE_SIZE > end {
                 return Err(RegionError::Busy);
             }
             k += 1;
@@ -5726,7 +5782,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         Ok(k)
     }
 
-    /// `replace_finish_in`'s checks of the new VMO and its room (a frame of its own, KT13): the mapping's checks, an entry for the new region and
+    /// `replace_prepare_in`'s checks of the new VMO and its room (a frame of its own, KT13): the mapping's checks, an entry for the new region and
     /// one in the VMO's list of mappings, and the new region's reference on the VMO (taken before an old region can let the same VMO go). The
     /// VMO's family key, or the refusal with the records settled.
     #[inline(never)]
@@ -5772,11 +5828,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
-    /// `replace_finish_in` after its checks (a frame of its own, KT13): the old regions of `[start, end)` go, with their VMO references, and the
-    /// new one is inserted in the room reserved for it.
+    /// The swap of a replacement (T306), after `replace_prepare_in` and the new region's tables, in the same section: the old regions of `[start,
+    /// end)` go, with their VMO references (a VMO's last frees its frames: the caller checked that no page of the range was mapped since the clearing
+    /// pass began, and every hart was flushed after the last step, TLB2), the new one is inserted in the room reserved for it, and it merges with a
+    /// neighbour that agrees. Infallible. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start < end, both page aligned (checked by the caller)
     #[inline(never)]
-    fn replace_swap_in<M: PhysMem>(
+    pub fn replace_swap_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         (start, end): (u64, u64),
@@ -5800,7 +5858,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 gen: self.next_gen,
                 dying: false,
                 fam,
-                replacing: false,
+                replacing: 0,
             },
         );
         self.next_gen = self.next_gen.saturating_add(1);
@@ -5810,6 +5868,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             MapRef { pages, vmo_page },
         );
         self.settle_regions(mem.jobs());
+        self.merge_edges_in(mem, start, end);
     }
 
     /// A replacement that is refused or given up (T306): the regions of `[start, end)` it marked are ordinary again and merged back where it split them,
@@ -5818,22 +5877,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn replace_abort_in<M: PhysMem>(
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
-        start: u64,
-        end: u64,
+        (start, end): (u64, u64),
+        token: u32,
     ) {
         let mut from = start;
         while let Some(s) = self
             .regions
             .range(from..end)
-            .find(|(_, r)| r.replacing)
+            .find(|(_, r)| r.replacing == token)
             .map(|(&s, _)| s)
         {
             if let Some(r) = self.regions.get_mut(&s) {
-                r.replacing = false;
+                r.replacing = 0;
             }
             from = s.saturating_add(1);
         }
-        self.merge_near_in(mem, start, end);
+        self.merge_edges_in(mem, start, end);
         self.settle_regions(mem.jobs());
     }
 
@@ -6019,7 +6078,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         own: bool,
     ) -> Result<MappedPages, FaultMapError> {
         let replacing = match self.regions.get(&plan.start) {
-            Some(r) if r.gen == plan.gen => r.replacing,
+            Some(r) if r.gen == plan.gen => r.replacing != 0,
             _ => return Err(FaultMapError::Stale),
         };
         if replacing {

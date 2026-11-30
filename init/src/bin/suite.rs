@@ -24351,6 +24351,13 @@ extern "C" fn guard_writer(_arg: usize) -> ! {
     sys::thread_exit(43)
 }
 
+extern "C" fn guard_reader(_arg: usize) -> ! {
+    // SAFETY: the page at GUARD_AT was written and then protected to none by the test, so this load faults; the handler gives read access back
+    // and retries.
+    let v = unsafe { core::ptr::read_volatile(GUARD_AT.load(Ordering::SeqCst) as *const u32) };
+    sys::thread_exit(v as i32)
+}
+
 /// T306 (NT's `PAGE_NOACCESS`): a range mapped with no permissions is a guard. A store to it is an exception that a handler sees, at its
 /// address, and costs no page: a child in a job with room for a few pages of its own maps 16 MiB of a RESERVE VMO with no permissions and
 /// stores into it, and its handler (us) sees the fault, the job's pages unmoved. Then in our own process: the handler commits the page, gives it
@@ -24444,6 +24451,46 @@ fn prot_none_is_a_guard_page() -> Outcome {
         unsafe { core::ptr::read_volatile(at as *const u32) },
         0x6a6a,
         "the value is there"
+    );
+    for h in [eh, th, t] {
+        sys::handle_close(h);
+    }
+    // a page with a translation protected to none: the translation goes (a load faults), the contents stay
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, 0)),
+        Some(S::Ok),
+        "take the access away"
+    );
+    let r = ok(
+        sys::thread_on_stack(me, guard_reader as *const () as usize as u64, top, 0),
+        "the reading thread",
+    )?;
+    let t = r.a1 as u64;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch)?;
+    ensure_eq!(
+        (kind, addr),
+        (u64::from(rt::abi::arch::fault::PAGE_FAULT), at),
+        "a load of a page protected to none faults"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, PF_R)),
+        Some(S::Ok),
+        "give read access back"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY the load"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the reader goes on and ends"
+    );
+    ensure_eq!(
+        sys::thread_info(t).a1,
+        0x6a6a,
+        "it read the value the page kept"
     );
     // (the channel goes: a later accidental fault in the suite ends it with a code instead of waiting for a handler nobody runs)
     for h in [eh, th, ch, t] {

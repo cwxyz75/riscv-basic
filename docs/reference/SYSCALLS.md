@@ -834,8 +834,14 @@ as they were. A sibling thread sees the old mapping or the new one, never a hole
 every hart's TLB flushed after each (TLB2), and a sibling that faults an old page back in meanwhile is served from the old mapping and makes the
 clearing start again; the swap itself is one locked section, after which the old mappings' VMO references are given back (a VMO whose last
 reference that was frees its frames then, after the shootdown). The page tables of a large replacement are built in slices first, as for any
-mapping. Over a range with nothing mapped it is an ordinary fixed mapping. **SHOULD_WAIT** besides the cases above: part of the range is being
-unmapped or replaced by another call, or siblings faulted the old pages back in eight passes running; nothing changes, try again. The old
+mapping. Over a range with nothing mapped it is an ordinary fixed mapping. The swap is made only of the mappings this call marked when it began:
+**SHOULD_WAIT** besides the cases above: part of the range is being unmapped or replaced by another call when this one begins; a sibling mapped
+into a hole of the range while the old translations were cleared (the call's end finds a mapping it did not mark, and puts everything back); or the
+clearing would start a ninth time (siblings faulted old pages back in during eight passes in a row). In every case nothing changes and the call
+may be made again: it is a bounded refusal that only the program's own threads, contending for the range, can cause (the C library tries again a
+bounded number of times, then reports `EAGAIN`). **TOO_BIG**: the range holds more than 64 mappings (`REPLACE_MAX_OLD`: the swap removes them in
+one locked section, X4); nothing changes, and the range may be replaced in parts (the C library's `MAP_FIXED` halves it). The errors come in
+`process_map`'s order, with SHOULD_WAIT and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY. The old
 mappings' VMO pages stay with their VMOs (a VMO still mapped elsewhere, or with a handle open, keeps them): giving them back is `vmo_decommit`'s,
 which is what the C library's `MAP_FIXED` and `munmap` do. Tests: `kcore/tests/region_ops_model.rs`, `ksys/tests/shootdown_model.rs`,
 `ksys/tests/proc_calls.rs`, `map_fixed_replace_is_atomic`.
@@ -844,15 +850,16 @@ Tests: `process_map_*` in `init`, `prot_none_is_a_guard_page`.
 ### process_unmap(process, vaddr, length) -> status
 
 With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this); SHOULD_WAIT (part
-of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, try again).
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); SHOULD_WAIT (part
+of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, try again; checked before any split); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
 Change the permissions of `[vaddr, vaddr + length)` to `flags` (R = 1, W = 2, X = 4; write or execute implies read; MM7). No permission bits
 (T306) take every access away: the range's translations go (with the shootdown of any downgrade) and its pages stay with the VMO, so a later protect
-that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory);
-SHOULD_WAIT (part of the range is being replaced by a `process_map` with REPLACE, T306: try again). Nothing changes on an error. Tests:
+that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
+SHOULD_WAIT (part of the range is being replaced by a `process_map` with REPLACE, T306: try again; checked after the range and the flags, before
+any split); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory). Nothing changes on an error. Tests:
 `process_protect_*` in `init`, `kcore/tests/region_ops_model.rs`, `ksys/tests/proc_calls.rs`.
 
 ### process_map_info(process, vaddr, buffer) -> status, next

@@ -483,7 +483,11 @@ pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_in
 ///   pieces of its mappings, and decommits what a `munmap` (or a `MAP_FIXED` over it) took, which credits the job; the handle is closed with the
 ///   last piece of its VMO.
 /// - **`MAP_FIXED` is atomic** (`process_map` with REPLACE, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): a sibling thread sees the old mapping or the
-///   new one, never a hole, and a mapping that is refused (`ENOMEM`) leaves the old one and its contents as they were.
+///   new one, never a hole, and a mapping that is refused (`ENOMEM`) leaves the old one and its contents as they were. A range over more than
+///   the kernel replaces at once (`TOO_BIG`: more than 64 mappings in it) is replaced in parts, each of them atomic; a refusal of a later part
+///   leaves the earlier parts replaced (POSIX allows it of a failed `MAP_FIXED`), and the table records them.
+/// - **`EAGAIN`**: a call on a range another thread of the process keeps replacing, unmapping or protecting is tried again a bounded number of
+///   times (the kernel's SHOULD_WAIT), then refused with `EAGAIN`; nothing changed.
 const PAGE: usize = 4096;
 
 /// The most `vmo_commit` takes in one call (`SYSCALLS.md`: larger is TOO_BIG).
@@ -533,18 +537,27 @@ fn mem_errno(status: i32) -> c_int {
         Some(Status::NoMemory) | Some(Status::Quota) | Some(Status::TooBig) => 12,
         Some(Status::AccessDenied) => 13,
         Some(Status::InvalidArgs) => 22,
+        Some(Status::ShouldWait) => 11, // (EAGAIN: `again` gave up)
         _ => 12,
     }
 }
 
-/// A call made again while the kernel answers SHOULD_WAIT (a range another thread is replacing, T306: that call ends soon).
+/// How many times `again` makes a call the kernel answers SHOULD_WAIT.
+const AGAIN_TRIES: u32 = 256;
+
+/// A call made again while the kernel answers SHOULD_WAIT (a range another thread is replacing, T306: that call ends soon), at most `AGAIN_TRIES`
+/// times with a yield between; then the SHOULD_WAIT is the answer (`EAGAIN`: the program's own threads keep the range busy).
 fn again(mut f: impl FnMut() -> rt::Ret) -> rt::Ret {
+    let mut tries = 1;
     loop {
         let r = f();
-        if rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::ShouldWait)
+        if tries >= AGAIN_TRIES
+            || rt::abi::status::Status::from_code(r.status)
+                != Some(rt::abi::status::Status::ShouldWait)
         {
             return r;
         }
+        tries += 1;
         rt::sys::thread_yield();
     }
 }
@@ -586,11 +599,27 @@ fn room(maps: &mut alloc::vec::Vec<Piece>, n: usize) -> bool {
     maps.try_reserve(n).is_ok()
 }
 
+/// What a `cut` of `[lo, hi)` gives back is listed in: room for one entry a piece the range touches, made before the kernel call (`None`: no
+/// memory, `ENOMEM` with nothing changed), so that the cut after it cannot fail.
+fn gone_room(maps: &[Piece], lo: usize, hi: usize) -> Option<alloc::vec::Vec<(u64, u64, u64)>> {
+    let n = maps
+        .iter()
+        .filter(|p| p.base < hi && p.base + p.len > lo)
+        .count();
+    let mut gone = alloc::vec::Vec::new();
+    gone.try_reserve_exact(n).ok()?;
+    Some(gone)
+}
+
 /// Take `[lo, hi)` out of the table (the range is unmapped already, or replaced): the pieces in it go, those across its edges are cut, and the
 /// VMO pages behind what went are given back, by decommit while another piece of the VMO is left, by closing its handle when none is. The table
-/// has room for two more pieces (`room`).
-fn cut(maps: &mut alloc::vec::Vec<Piece>, lo: usize, hi: usize) {
-    let mut gone: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new();
+/// has room for two more pieces (`room`) and `gone` for every piece the range touches (`gone_room`, with the table as it is now).
+fn cut(
+    maps: &mut alloc::vec::Vec<Piece>,
+    mut gone: alloc::vec::Vec<(u64, u64, u64)>,
+    lo: usize,
+    hi: usize,
+) {
     let mut i = 0;
     while i < maps.len() {
         let p = maps[i];
@@ -600,11 +629,8 @@ fn cut(maps: &mut alloc::vec::Vec<Piece>, lo: usize, hi: usize) {
             continue;
         }
         let (a, b) = (s.max(lo), e.min(hi));
-        let take = (p.vmo, p.off + (a - s) as u64, (b - a) as u64);
-        // (`gone` has no room promised: when it cannot grow, the pages stay committed until the VMO goes, which is memory, not correctness)
-        if gone.try_reserve(1).is_ok() {
-            gone.push(take);
-        }
+        // (the room was made by `gone_room`: this push does not allocate)
+        gone.push((p.vmo, p.off + (a - s) as u64, (b - a) as u64));
         let head = (a > s).then_some(Piece { len: a - s, ..p });
         let tail = (b < e).then_some(Piece {
             base: b,
@@ -700,44 +726,63 @@ pub extern "C" fn mmap(
     }
     let mut maps = MAPS.lock();
     // (a replacement may cut a piece in two, and adds one: room first, so nothing fails once the mapping is made)
-    if !room(&mut maps, 3) {
+    let gone = if fixed {
+        gone_room(&maps, addr as usize, (addr as usize).saturating_add(size))
+    } else {
+        Some(alloc::vec::Vec::new())
+    };
+    let (true, Some(gone)) = (room(&mut maps, 3), gone) else {
         drop(maps);
         rt::sys::handle_close(vmo);
         crate::errno::set(12);
         return failed;
-    }
-    let r = if fixed {
-        // (atomic: what is there stays until the new mapping takes its place, and stays as it was if the new one is refused)
-        again(|| {
-            rt::sys::process_map(
-                me,
-                vmo,
-                addr as u64,
-                0,
-                size as u64,
-                pf | rt::abi::map_flags::REPLACE,
-            )
-        })
-    } else {
-        rt::sys::process_map(
-            me,
-            vmo,
-            0,
-            0,
-            size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
-        )
     };
+    if fixed {
+        // (atomic: what is there stays until the new mapping takes its place, and stays as it was if the new one is refused)
+        let (done, st) = replace(me, vmo, addr as usize, 0, size, pf);
+        if done > 0 {
+            // (a part of a range too big to replace at once: what was replaced is the new mapping's, the rest of its VMO goes)
+            if done < size {
+                again(|| rt::sys::vmo_decommit(vmo, done as u64, (size - done) as u64));
+            }
+            let base = addr as usize;
+            cut(&mut maps, gone, base, base + done);
+            insert(
+                &mut maps,
+                Piece {
+                    base,
+                    len: done,
+                    off: 0,
+                    vmo,
+                    committed: pf != 0,
+                },
+            );
+        }
+        if st != 0 {
+            drop(maps);
+            if done == 0 {
+                rt::sys::handle_close(vmo);
+            }
+            crate::errno::set(mem_errno(st));
+            return failed;
+        }
+        return addr;
+    }
+    let r = rt::sys::process_map(
+        me,
+        vmo,
+        0,
+        0,
+        size as u64,
+        pf | rt::abi::map_flags::ANYWHERE,
+    );
     if r.status != 0 {
         drop(maps);
         rt::sys::handle_close(vmo);
         crate::errno::set(mem_errno(r.status));
         return failed;
     }
-    let base = if fixed { addr as usize } else { r.a1 as usize };
-    if fixed {
-        cut(&mut maps, base, base + size);
-    }
+    let base = r.a1 as usize;
     insert(
         &mut maps,
         Piece {
@@ -749,6 +794,34 @@ pub extern "C" fn mmap(
         },
     );
     base as *mut c_void
+}
+
+/// `MAP_FIXED`: `[at, at + len)` replaced by VMO `vmo` from `off` (`process_map` with REPLACE). A range the kernel will not replace at once
+/// (TOO_BIG: it takes too many mappings away in one section) is replaced in halves, in order. Returns how many bytes from `at` were replaced and the
+/// status of the refusal that stopped it (0 when the whole range was).
+fn replace(me: u64, vmo: u64, at: usize, off: usize, len: usize, pf: u64) -> (usize, i32) {
+    let r = again(|| {
+        rt::sys::process_map(
+            me,
+            vmo,
+            at as u64,
+            off as u64,
+            len as u64,
+            pf | rt::abi::map_flags::REPLACE,
+        )
+    });
+    if rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::TooBig)
+        || len <= PAGE
+    {
+        return (if r.status == 0 { len } else { 0 }, r.status);
+    }
+    let half = len / PAGE / 2 * PAGE;
+    let (a, st) = replace(me, vmo, at, off, half, pf);
+    if st != 0 {
+        return (a, st);
+    }
+    let (b, st) = replace(me, vmo, at + half, off + half, len - half, pf);
+    (half + b, st)
 }
 
 #[no_mangle]
@@ -766,19 +839,20 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
         return -1;
     };
     let mut maps = MAPS.lock();
-    // (the cut below may split a piece in two)
-    if !room(&mut maps, 2) {
+    // (the cut below may split a piece in two, and lists what it gives back)
+    let lo = addr as usize;
+    let gone = gone_room(&maps, lo, lo.saturating_add(size));
+    let (true, Some(gone)) = (room(&mut maps, 2), gone) else {
         crate::errno::set(12);
         return -1;
-    }
+    };
     let r = again(|| rt::sys::process_unmap_range(me, addr as u64, size as u64));
     if r.status != 0 {
         crate::errno::set(mem_errno(r.status));
         return -1;
     }
     // the pages unmapped are given back (a partial munmap frees what it took, not only the last one)
-    let lo = addr as usize;
-    cut(&mut maps, lo, lo.saturating_add(size));
+    cut(&mut maps, gone, lo, lo.saturating_add(size));
     0
 }
 

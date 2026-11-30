@@ -95,12 +95,13 @@ impl Perms {
     };
 
     /// No access at all (T306, NT's `PAGE_NOACCESS`): a region may have it (a guard page), a page-table entry never does (an entry with R, W and X
-    /// clear and V set is a pointer to the next level on RISC-V, so a page of such a region has no valid entry).
+    /// clear and V set is a pointer to the next level on RISC-V, so a page of such a region has no valid entry). A user region's, as every region's
+    /// permissions are, so that it compares equal to what `process_map` makes of no permission bits.
     pub const NONE: Perms = Perms {
         read: false,
         write: false,
         exec: false,
-        user: false,
+        user: true,
     };
 
     pub const fn user(self) -> Perms {
