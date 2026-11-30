@@ -1299,15 +1299,34 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
 /// What `Status` says: per child (running, restarts, last exit code), then down and the generation.
 type SupStatus = ([(bool, u32, i32); 3], bool, u64);
 
-fn sup_status(f: &Full) -> Option<SupStatus> {
-    let req = [1, 0, 0, 0, 1, 0, 0, 0];
+/// One request on `netsup`'s control channel under a **fresh transaction id** (OD208): the reply is the one that carries it; a reply that
+/// carries another (a late answer to an earlier call that timed out) is discarded. `None` on a timeout.
+fn sup_call(f: &Full, op: u8, extra: &[u8]) -> Option<Vec<u8>> {
+    static TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x5000);
+    let txid = TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut req = txid.to_le_bytes().to_vec();
+    req.extend_from_slice(&[op, 0, 0, 0]);
+    req.extend_from_slice(extra);
     sys::channel_write(f.ctl, req.as_ptr(), req.len(), core::ptr::null(), 0);
-    if sys::object_wait(f.ctl, sig::READABLE, sys::clock_get() + 3000).status != 0 {
-        return None;
+    let until = sys::clock_get() + 3000;
+    loop {
+        if sys::object_wait(f.ctl, sig::READABLE, until).status != 0 {
+            return None;
+        }
+        let mut b = [0u8; 128];
+        let r = sys::channel_read(f.ctl, b.as_mut_ptr(), 128, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            continue;
+        }
+        if r.a1 >= 4 && b[..4] == txid.to_le_bytes() {
+            return Some(b[..r.a1].to_vec());
+        }
     }
-    let mut b = [0u8; 128];
-    let r = sys::channel_read(f.ctl, b.as_mut_ptr(), 128, core::ptr::null_mut(), 0);
-    if r.status != 0 || r.a1 < 8 + 27 + 9 {
+}
+
+fn sup_status(f: &Full) -> Option<SupStatus> {
+    let b = sup_call(f, 1, &[])?;
+    if b.len() < 8 + 27 + 9 {
         return None;
     }
     let mut kids = [(false, 0u32, 0i32); 3];
@@ -1343,14 +1362,8 @@ struct SupDevice {
 }
 
 fn sup_device(f: &Full) -> Option<SupDevice> {
-    let req = [3, 0, 0, 0, 1, 0, 0, 0];
-    sys::channel_write(f.ctl, req.as_ptr(), req.len(), core::ptr::null(), 0);
-    if sys::object_wait(f.ctl, sig::READABLE, sys::clock_get() + 3000).status != 0 {
-        return None;
-    }
-    let mut b = [0u8; 128];
-    let r = sys::channel_read(f.ctl, b.as_mut_ptr(), 128, core::ptr::null_mut(), 0);
-    if r.status != 0 || r.a1 < 44 + 60 {
+    let b = sup_call(f, 1, &[])?;
+    if b.len() < 44 + 60 {
         return None;
     }
     let u64_at = |o: usize| Some(u64::from_le_bytes(b[o..o + 8].try_into().ok()?));
@@ -1367,12 +1380,9 @@ fn sup_device(f: &Full) -> Option<SupDevice> {
 }
 
 /// Ask `netsup` to kill and restart a child (0 driver, 1 stack, 2 DHCP client).
-fn sup_restart(f: &Full, child: u8) {
-    let req = [2, 0, 0, 0, 2, 0, 0, 0, child];
-    sys::channel_write(f.ctl, req.as_ptr(), req.len(), core::ptr::null(), 0);
-    let _ = sys::object_wait(f.ctl, sig::READABLE, sys::clock_get() + 3000);
-    let mut b = [0u8; 16];
-    sys::channel_read(f.ctl, b.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+/// `false`: no reply to this request in time (a failed supervisor: nothing resends the request).
+fn sup_restart(f: &Full, child: u8) -> bool {
+    sup_call(f, 2, &[child]).is_some()
 }
 
 fn configure_static(cfg: &mut rt::net::Net) -> Outcome {
@@ -1647,7 +1657,7 @@ pub fn net_children_restart() -> Outcome {
         let (domains0, io_pages0) = (sys::debug_stat(159), sys::debug_stat(160));
         // Q11: kill the driver under a ping loop: pings resume within three seconds, the generation is one higher, the endpoint
         // that was open before still works
-        sup_restart(&f, 0);
+        ensure!(sup_restart(&f, 0), "netsup answers the restart");
         let t0 = sys::clock_get();
         let mut seq = 2u16;
         let mut resumed = None;
@@ -1709,7 +1719,7 @@ pub fn net_children_restart() -> Outcome {
             "traffic flowed by interrupt: nothing was found only by the safety poll"
         );
         // Q13: kill the DHCP client: the address stays (it was applied already) and a new client resumes from the lease
-        sup_restart(&f, 2);
+        ensure!(sup_restart(&f, 2), "netsup answers the restart");
         nap(1500)?;
         let i = net.info(t(3000)).map_err(|_| msg_at(line!()))?;
         ensure!(
@@ -1722,7 +1732,7 @@ pub fn net_children_restart() -> Outcome {
         );
         // Q12: kill the stack: the client's endpoint is closed, the registry says UNAVAILABLE and then answers, the address is
         // back with no new DISCOVER (the blob), and pings work again
-        sup_restart(&f, 1);
+        ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let t1 = sys::clock_get();
         let mut closed = false;
         while sys::clock_get() < t1 + 3000 {
@@ -1754,7 +1764,7 @@ pub fn net_children_restart() -> Outcome {
         }
         ensure!(ok, "pings work again after the stack's restart");
         // review of S8 (finding 1): after the stack restarted, a later driver restart must still reach the new stack
-        sup_restart(&f, 0);
+        ensure!(sup_restart(&f, 0), "netsup answers the restart");
         let t3 = sys::clock_get();
         let mut ok = false;
         while sys::clock_get() < t3 + 8000 {
@@ -2352,7 +2362,7 @@ pub fn net_streams_survive_a_stack_restart() -> Outcome {
             .map_err(|_| msg_at(line!()))?;
         let mut six = [0u8; 6];
         read_exact(&mut s, &mut six, t(3000)).map_err(|_| msg_at(line!()))?;
-        sup_restart(&f, 1);
+        ensure!(sup_restart(&f, 1), "netsup answers the restart");
         let mut one = [0u8; 8];
         ensure_eq!(
             s.read(&mut one, t(5000)).err(),
@@ -3492,6 +3502,70 @@ pub fn net_stream_cookies() -> Outcome {
             "the socket of the repeated Connect is closed by the stack"
         );
         quiet(stream_ch)?;
+        // Connect, repeated while the first is still Connecting (nothing answers at this address): one connection, and the handle of
+        // the repeat is closed; an Abort ends the attempt with exactly one ConnectFailed, and a repeat after that answer (a refused
+        // request, repeated) gets the same ConnectFailed again, not AlreadyConnected or a second attempt.
+        let pending = net
+            .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        let pch = pending.channel();
+        let again = |cookie: u32| -> Result<u64, Detail> {
+            let sock = ok(sys::socket_create(), "socket_create")?;
+            let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
+            let msg = pn::encode_connect(cookie, [10, 0, 2, 77], 9, 0, 0);
+            raw_request(pch, &msg, &[theirs])?;
+            Ok(mine)
+        };
+        let m1 = again(1)?;
+        ensure_eq!(
+            sys::object_wait(m1, sig::PEER_CLOSED, t(3000)).status,
+            0,
+            "the socket of a Connect repeated while Connecting is closed"
+        );
+        raw_request(pch, &pn::encode_abort(), &[])?;
+        let failed = message(pch)?;
+        match pn::decode_ep_event(&failed) {
+            Some(EpEvent::Notice {
+                code: pn::notice::CONNECT_FAILED,
+                cookie: 1,
+                ..
+            }) => {}
+            _ => return Err(detail("an aborted Connect ends with one ConnectFailed")),
+        }
+        quiet(pch)?;
+        let m2 = again(1)?;
+        ensure_eq!(
+            message(pch)?,
+            failed,
+            "a repeat after the failure gets the same ConnectFailed again"
+        );
+        ensure_eq!(
+            sys::object_wait(m2, sig::PEER_CLOSED, t(3000)).status,
+            0,
+            "and its socket is closed"
+        );
+        quiet(pch)?;
+        // forget-on-cancel: an accept the client cancels (closes its channel) is forgotten, and a new cookie works at once
+        let (c5, s5) = post_accept_by_hand(lch, 50)?;
+        sys::handle_close(c5);
+        sys::handle_close(s5);
+        nap(50)?;
+        let (c6, s6) = post_accept_by_hand(lch, 51)?;
+        let mut e = net
+            .begin_connect([10, 0, 2, 15], 8100, 0, 0, 0, t(5000))
+            .map_err(|_| msg_at(line!()))?;
+        e.finish_connect(t(8000)).map_err(|_| msg_at(line!()))?;
+        match pn::decode_ep_event(&message(lch)?) {
+            Some(EpEvent::ConnInfo {
+                code: pn::notice::ACCEPTED,
+                cookie: 51,
+                ..
+            }) => {}
+            _ => return Err(detail("after a cancel, a new cookie is accepted")),
+        }
+        for h in [c6, s6, m1, m2] {
+            sys::handle_close(h);
+        }
         for h in [c1, s1, c4, s4, smine] {
             sys::handle_close(h);
         }

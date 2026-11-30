@@ -195,3 +195,40 @@ fn an_account_without_room_refuses_and_forgets_answered_ones_first() {
     assert_eq!(s.request(k, 3, 0), CookieBegin::New);
     assert_eq!(s.conns.cookies_held(k).unwrap().0, 2);
 }
+
+#[test]
+fn a_refused_request_repeated_gets_the_same_refusal_again() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    assert_eq!(s.request(k, 5, 2), CookieBegin::New);
+    // the request is refused: the failure notice is the answer, and it is remembered like any other
+    s.answer(k, 5, b"failed-quota");
+    assert_eq!(
+        s.request(k, 5, 2),
+        CookieBegin::Replay(b"failed-quota".to_vec())
+    );
+    assert_eq!(
+        s.request(k, 5, 2),
+        CookieBegin::Replay(b"failed-quota".to_vec())
+    );
+    assert_eq!(s.connections, 1, "never acted on twice");
+}
+
+#[test]
+fn a_cancelled_pending_cookie_is_forgotten_and_a_new_one_works_but_an_answered_one_stays() {
+    let mut s = Stack::new(POOL);
+    let k = s.open();
+    assert_eq!(s.request(k, 1, 0), CookieBegin::New);
+    assert_eq!(s.request(k, 2, 0), CookieBegin::New);
+    s.answer(k, 2, b"two");
+    let before = s.held();
+    s.conns.forget_cookie(&mut s.accounts, k, 1);
+    s.conns.forget_cookie(&mut s.accounts, k, 2);
+    assert_eq!(
+        before - s.held(),
+        ENTRY_BYTES + RESERVE,
+        "only the pending one went"
+    );
+    assert_eq!(s.request(k, 3, 0), CookieBegin::New, "a new cookie works");
+    assert_eq!(s.request(k, 2, 0), CookieBegin::Replay(b"two".to_vec()));
+}
