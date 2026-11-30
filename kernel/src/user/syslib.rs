@@ -46,7 +46,7 @@ fn page_contents() -> Page {
 }
 
 /// Make the library's VMOs, once (the first process start, which is the boot loader's start of `init`).
-pub(super) fn ensure(k: &mut kmem::Kmem) {
+pub(super) fn ensure(k: &mut kmem::MemParts<'_>) {
     if slot().is_none() {
         build_lib(k);
     }
@@ -65,7 +65,7 @@ pub(super) fn ensure(k: &mut kmem::Kmem) {
 // KT13: boot or test only, on a stack nothing else is under (the ELF parse, once, at the boot loader's first start)
 #[cold]
 #[inline(never)]
-fn build_lib(k: &mut kmem::Kmem) {
+fn build_lib(k: &mut kmem::MemParts<'_>) {
     let parsed = elf::parse(IMAGE).expect("libsys.so is a valid ELF object");
     let mut segs = Vec::new();
     let mut text_end = 0;

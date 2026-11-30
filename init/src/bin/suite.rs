@@ -126,6 +126,145 @@ fn detail(what: &str) -> Detail {
     d
 }
 
+/// T304 (T204): the takes of the three memory locks (`VMO`, `JOBS`, `FRAME`) on the calling hart, as `debug_stat` 241 to 243 give them, with the
+/// hart they were read on (`None` when the three readings were not all on one hart).
+fn mem_takes_here() -> Option<(u64, [u64; 3])> {
+    let r = [
+        sys::debug_stat(241),
+        sys::debug_stat(242),
+        sys::debug_stat(243),
+    ];
+    let hart = r[0] >> 56;
+    if r.iter().any(|v| v >> 56 != hart) {
+        return None;
+    }
+    let low = (1u64 << 56) - 1;
+    Some((hart, [r[0] & low, r[1] & low, r[2] & low]))
+}
+
+/// The memory-lock takes `f` cost on the hart it ran on, over up to eight attempts: each attempt whose readings before and after were on one
+/// hart gives its takes (`VMO`, `JOBS`, `FRAME`); `accept` says whether an attempt is good enough to stop at. The attempts allow for a thread
+/// moved between harts and for another thread's takes on the same hart (a timer's work, a heap growth), which can only add takes: the takes of
+/// the calls themselves are the least an attempt reads. `Err` when no attempt stayed on one hart.
+fn mem_takes_of(
+    mut f: impl FnMut() -> Outcome,
+    accept: impl Fn(&[u64; 3]) -> bool,
+) -> Result<[u64; 3], Detail> {
+    let mut best: Option<[u64; 3]> = None;
+    for _ in 0..8 {
+        let Some((h0, before)) = mem_takes_here() else {
+            continue;
+        };
+        f()?;
+        let Some((h1, after)) = mem_takes_here() else {
+            continue;
+        };
+        if h0 != h1 {
+            continue;
+        }
+        let d = [
+            after[0].wrapping_sub(before[0]),
+            after[1].wrapping_sub(before[1]),
+            after[2].wrapping_sub(before[2]),
+        ];
+        if best.is_none_or(|b| d.iter().sum::<u64>() < b.iter().sum::<u64>()) {
+            best = Some(d);
+        }
+        if accept(&d) {
+            return Ok(d);
+        }
+    }
+    best.ok_or_else(|| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_str(&mut d, "no attempt stayed on one hart");
+        d
+    })
+}
+
+/// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
+/// event, and a thousand `event_signal`s, cost no take of `VMO`, `JOBS` or `FRAME` on the caller's hart (`debug_stat` 241 to 243, counted by
+/// the locks' own acquire hook, so a side door to memory is seen too). A release kernel counts nothing and answers 0.
+fn handle_calls_take_no_memory_lock() -> Outcome {
+    let e = event()?;
+    // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    let none = |d: &[u64; 3]| *d == [0, 0, 0];
+    let handles = mem_takes_of(
+        || {
+            for _ in 0..1000 {
+                let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+                ok(sys::handle_close(d), "close")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        handles,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 handle_duplicate and handle_close"
+    );
+    let signals = mem_takes_of(
+        || {
+            for i in 0..1000u32 {
+                ok(sys::event_signal(e, 1 << 24, (i & 1) << 24), "event_signal")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        signals,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 event_signal"
+    );
+    let reads = mem_takes_of(
+        || {
+            for _ in 0..1000 {
+                sys::object_signals(e);
+                ok(sys::object_info(e), "object_info")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        reads,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 object_signals and object_info"
+    );
+    ok(sys::handle_close(e), "close the event")?;
+    Ok(())
+}
+
+/// T304: `channel_create` takes `JOBS` (its objects are charged to the caller's job) and neither `VMO` nor `FRAME`; closing the two ends takes
+/// none of them.
+fn channel_create_takes_only_the_job_ledger() -> Outcome {
+    let (a, b) = channel()?;
+    ok(sys::handle_close(a), "close")?;
+    ok(sys::handle_close(b), "close")?;
+    let d = mem_takes_of(
+        || {
+            for _ in 0..100 {
+                let (a, b) = channel()?;
+                ok(sys::handle_close(a), "close")?;
+                ok(sys::handle_close(b), "close")?;
+            }
+            Ok(())
+        },
+        |d| d[0] == 0 && d[2] == 0,
+    )?;
+    ensure_eq!(d[0], 0, "takes of VMO by 100 channel_create");
+    ensure_eq!(d[2], 0, "takes of FRAME by 100 channel_create");
+    ensure!(
+        d[1] >= 100,
+        "100 channel_create took JOBS {} times, not at least once each",
+        d[1]
+    );
+    Ok(())
+}
+
 fn channel() -> Result<(u64, u64), Detail> {
     let r = ok(sys::channel_create(), "channel_create")?;
     Ok((r.a1 as u64, r.a2 as u64))
@@ -26677,6 +26816,14 @@ pub fn app_main() -> i32 {
             a_process_holds_twenty_thousand_handles,
         ),
         ("event_syscalls", event_syscalls),
+        (
+            "handle_calls_take_no_memory_lock",
+            handle_calls_take_no_memory_lock,
+        ),
+        (
+            "channel_create_takes_only_the_job_ledger",
+            channel_create_takes_only_the_job_ledger,
+        ),
         ("channel_round_trip", channel_round_trip),
         ("channel_sends_handles", channel_sends_handles),
         ("channel_syscall_errors", channel_syscall_errors),

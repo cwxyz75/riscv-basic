@@ -28,7 +28,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         return Err(LoadError::KernelHalfChanged);
     }
     // (the caller took the big kernel lock: the closures below run under it, and must not take it again after the memory locks `k` holds)
-    let mut k = kmem::get();
+    let mut k_g = kmem::get();
+    let mut k = k_g.parts();
     super::syslib::ensure(&mut k);
     let table =
         PageTable::new_with_kernel_half(k.mm, &kmem::kernel_table()).ok_or(LoadError::NoMemory)?;
@@ -227,14 +228,14 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    drop(k);
+    drop(k_g);
     // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by
     // default) and registered, as `thread_spawn` does (its first act is to take the object lock). Boot: running out of memory here is a failure to start.
     let tid = with_state(|s| {
         let (entry, arg) = (process.entry, process.arg);
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its job objects' NO_PROCESSES falls, T308)
-        kcore::ipc::sync_job_signals(&mut s.objs, kmem::jobs().jobs, JobId::ROOT);
+        kcore::ipc::sync_job_signals(&mut s.objs, kmem::jobs().jobs(), JobId::ROOT);
         s.reserve_thread(pid)
             .expect("memory for the first thread's record");
         let token = new_start(s, pid, entry, stack_top, arg, None);

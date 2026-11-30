@@ -50,7 +50,8 @@ fn commit_wake_held(sync: bool) {
         // bindings made through a handle that was just removed end (L21c); the ports they leave are touched, so the commit below looks at them
         let gone = objs.take_gone();
         if !gone.is_empty() {
-            let j = kmem::jobs();
+            let mut j_g = kmem::jobs();
+            let j = j_g.parts();
             crate::heap::nofail(|| ipc::end_bindings_made_through(objs, j.jobs, &gone));
         }
         let dirty = objs.take_dirty();
@@ -137,24 +138,23 @@ fn cleanup_dead_held() {
         for obj in dead.drain(..) {
             match obj {
                 // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
-                ipc::KObj::Vmo(id) => {
-                    let k = kmem::get();
+                ipc::KObj::Vmo(id) => kmem::with_mem(|k| {
                     let _ = k.vmos.release(k.mm, k.jobs, id);
-                }
+                }),
                 ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => {
                     crate::heap::nofail(|| request_kill(p.pid, -2000))
                 }
-                ipc::KObj::Job(j) => kmem::jobs().jobs.release(j.id),
+                ipc::KObj::Job(j) => kmem::jobs().jobs().release(j.id),
                 // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
                 // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
                 ipc::KObj::IoDomain(d) => {
                     crate::iommu::closed(d.domain);
-                    kmem::jobs().jobs.release(d.job);
+                    kmem::jobs().jobs().release(d.job);
                 }
                 // the last handle to an exception was closed without a decision: it is NEXT (EX2)
                 ipc::KObj::Exception(e) => crate::heap::nofail(|| {
                     act_on_resolution(with_state(|s| {
-                        ksys::exception::exception_dropped(s, kmem::jobs().jobs, &e)
+                        ksys::exception::exception_dropped(s, kmem::jobs().jobs(), &e)
                     }))
                 }),
                 // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)

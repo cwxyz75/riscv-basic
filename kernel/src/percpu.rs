@@ -102,6 +102,10 @@ pub struct PerHart {
     pub cur_as: core::sync::atomic::AtomicPtr<klock::aslock::AsCell>,
     /// Times this hart took the big kernel lock from free (outermost takes): the measure of how often a hart needs it.
     pub bkl_takes: AtomicU64,
+    /// Takes of the three memory locks on this hart (T304): `VMO`, `JOBS`, `FRAME`, in that order (`debug_stat` 241 to 243). Counted by the
+    /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
+    /// without the suite counts nothing.
+    pub mem_takes: [AtomicU64; 3],
     /// How deep this hart is inside `heap::nofail` (class N: the allocator's reserve may be used, KT9). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
@@ -266,6 +270,7 @@ impl PerHart {
             cur_lib_end: AtomicU64::new(0),
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             bkl_takes: AtomicU64::new(0),
+            mem_takes: [const { AtomicU64::new(0) }; 3],
             nofail_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             prev: AtomicU64::new(0),

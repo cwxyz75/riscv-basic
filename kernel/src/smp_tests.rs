@@ -1313,7 +1313,7 @@ fn smp_churn_stress() -> Result<(), String> {
     thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
     let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
-    let vmos_before = crate::irq::without(|| crate::kmem::get().vmos.count());
+    let vmos_before = crate::irq::without(|| crate::kmem::vmos().vmos().count());
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
         procs.push(user::start(user::CRASH_ELF, (seed << 8) | 42).map_err(|e| format!("{e:?}"))?);
@@ -1378,7 +1378,7 @@ fn smp_churn_stress() -> Result<(), String> {
             thread::thread_count()
         ));
     }
-    let vmos_after = crate::irq::without(|| crate::kmem::get().vmos.count());
+    let vmos_after = crate::irq::without(|| crate::kmem::vmos().vmos().count());
     if vmos_after != vmos_before {
         return Err(format!("VMOs {vmos_before} -> {vmos_after}"));
     }

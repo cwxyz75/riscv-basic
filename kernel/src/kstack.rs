@@ -257,7 +257,8 @@ fn make_slot(s: &mut Slots) -> Option<u32> {
 #[allow(clippy::indexing_slicing)] // INVARIANT: i < frames.len()
 #[inline(never)]
 fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     for i in 0..frames.len() {
         match k.mm.db.alloc() {
             Some(f) => frames[i] = f,
@@ -277,7 +278,8 @@ fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the addresses are inside the kernel-stack window
 #[inline(never)]
 fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let mut pt = crate::kmem::kernel_table();
     let top = slot_base(slot) + KSTACK_SLOT_BYTES;
     for (i, &f) in frames.iter().enumerate() {
@@ -319,7 +321,8 @@ fn alloc_in(metered: bool) -> Option<KStack> {
     let (slot, poisoned) = match reused {
         Some(x) => x,
         None => {
-            let jobs = crate::kmem::jobs();
+            let mut jobs_g = crate::kmem::jobs();
+            let jobs = jobs_g.parts();
             let mut s = slots();
             match s.free.pop() {
                 Some(x) => x,
@@ -362,7 +365,8 @@ impl KStack {
 /// page-table entry exists; the slot goes on the free list.
 #[allow(clippy::expect_used)] // INVARIANT: boot code: the first slot must exist for the boot thread to get a stack
 pub fn init() {
-    let jobs = crate::kmem::jobs();
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.parts();
     let mut s = slots();
     let slot = make_slot(&mut s).expect("memory for the first kernel stack slot");
     s.free.push((slot, 0));
@@ -432,7 +436,8 @@ fn formula(made: usize) -> usize {
 pub fn frames_walked() -> (usize, usize) {
     let s = slots();
     let _kpt = crate::kmem::KPT.lock();
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let walked = crate::kmem::kernel_table()
         .frames_in_range(
             k.mm,

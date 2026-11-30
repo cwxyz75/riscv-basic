@@ -38,7 +38,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 &[],
-                kmem::jobs().jobs,
+                kmem::jobs().jobs(),
             )
         });
         notify();
@@ -54,7 +54,7 @@ impl KernelEnd {
                 self.handle,
                 MAX_MSG_BYTES,
                 MAX_MSG_HANDLES,
-                kmem::jobs().jobs,
+                kmem::jobs().jobs(),
             );
             s.objs.clear_dequeued_calls(); // (a kernel end's read lends nothing: L22)
             match got {
@@ -76,7 +76,8 @@ impl KernelEnd {
     /// with the default VMO rights). Used to hand a program image to a launcher.
     pub fn write_with_vmo(&self, data: &[u8], image: &[u8]) -> Result<(), Status> {
         let r = locked_state(|s| {
-            let k = kmem::get();
+            let mut k_g = kmem::get();
+            let k = k_g.parts();
             let pages = (image.len() as u64).div_ceil(4096).max(1);
             // (charged to the root job whole, now: a machine with no commit left refuses it)
             let id = k
@@ -135,7 +136,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 handles,
-                kmem::jobs().jobs,
+                kmem::jobs().jobs(),
             )
         });
         notify();
@@ -206,8 +207,9 @@ impl Drop for KernelSocket {
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub fn kernel_socket_pair() -> Result<(KernelSocket, Handle), Status> {
     any_state(|s| {
-        let (kernel, user) =
-            ipc::socket_create_in(&mut s.objs, &mut s.ktable, &mut quota(JobId::ROOT))?;
+        let (kernel, user) = with_quota(JobId::ROOT, |q| {
+            ipc::socket_create_in(&mut s.objs, &mut s.ktable, q)
+        })?;
         Ok((KernelSocket { handle: kernel }, user))
     })
 }
@@ -224,7 +226,8 @@ pub fn ktable_close(h: Handle) {
 
 pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
     locked_state(|s| {
-        let k = kmem::get();
+        let mut k_g = kmem::get();
+        let k = k_g.parts();
         let pages = (bytes.len() as u64).div_ceil(4096).max(1);
         let id = k
             .vmos
@@ -272,7 +275,13 @@ impl KernelSocket {
     /// Up to `max` bytes the process wrote to its end.
     pub fn read(&self, max: usize) -> Result<Vec<u8>, Status> {
         let r = any_state(|s| {
-            ipc::socket_read_in(&mut s.objs, &s.ktable, self.handle, max, kmem::jobs().jobs)
+            ipc::socket_read_in(
+                &mut s.objs,
+                &s.ktable,
+                self.handle,
+                max,
+                kmem::jobs().jobs(),
+            )
         });
         notify();
         r
@@ -281,7 +290,13 @@ impl KernelSocket {
     /// Bytes for the process to read; returns how many were accepted.
     pub fn write(&self, data: &[u8]) -> Result<usize, Status> {
         let r = any_state(|s| {
-            ipc::socket_write_in(&mut s.objs, &s.ktable, self.handle, data, kmem::jobs().jobs)
+            ipc::socket_write_in(
+                &mut s.objs,
+                &s.ktable,
+                self.handle,
+                data,
+                kmem::jobs().jobs(),
+            )
         });
         notify();
         r
