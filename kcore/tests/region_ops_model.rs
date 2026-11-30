@@ -3,12 +3,19 @@
 //! it shows with which permissions and ceiling. After every operation: the regions say what the model says, page by page; no two
 //! neighbouring regions could have been merged; every translation has the model's permissions and the VMO's own frame; each frame's
 //! count is the VMO's reference plus its mappings. At the end everything is returned.
+//!
+//! T306: a mapping or a protect may ask for **no access** (a guard page): such a page has no valid translation ever (an entry with R, W
+//! and X clear would be a pointer to the next level), a touch of it is refused (`Denied`) and maps nothing, and a protect up and down
+//! round-trips its contents (the VMO keeps the frame). And a **replace** (`process_map` with REPLACE): the regions of a range are marked,
+//! their translations cleared in steps with a sibling's touches in between (which map the old page again and make the pass start over),
+//! and swapped for the new mapping in one step; or the replacement is given up, and everything is as it was.
 mod common;
 use common::{FakeMem, Rng};
 use kcore::aspace::{Access, AddressSpace, FaultError, ProtectError, RegionError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::Jobs;
 use kcore::pagetable::{PageTable, Perms};
+use kcore::vmofam::Single;
 use kcore::Mm;
 
 const PAGE: u64 = 4096;
@@ -43,12 +50,87 @@ fn random_max(rng: &mut Rng) -> Perms {
 }
 
 fn random_perms(rng: &mut Rng) -> Perms {
-    match rng.below(4) {
+    match rng.below(5) {
         0 => pm(true, false, false),
         1 => pm(true, true, false),
         2 => pm(true, false, true),
+        3 => Perms {
+            user: false,
+            ..Perms::NONE
+        }, // a guard page (T306), as `pm` makes them
         _ => pm(true, true, true), // never allowed: write with execute
     }
+}
+
+/// T306: replace `[s, s + n)` (page numbers in the window) with `n` pages of VMO `vid` from `vp`, as `process_map` with REPLACE does it: begin,
+/// clearing steps of two translations with a sibling's touch of the range now and then (`touches`: the pages, and whether each was a write), and
+/// the end, or the abort when `abort`. Returns whether the swap was made.
+#[allow(clippy::too_many_arguments)]
+fn replace(
+    a: &mut AddressSpace,
+    mm: &mut Mm<FakeMem>,
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    rng: &mut Rng,
+    (s, n): (u64, u64),
+    (vid, vp, perms, max): (u64, u64, Perms, Perms),
+    abort: bool,
+) -> bool {
+    let (start, end) = (BASE + s * PAGE, BASE + (s + n) * PAGE);
+    let token = a
+        .replace_begin_in(&mut Single::new(mm, vmos, jobs), start, n * PAGE)
+        .unwrap();
+    let mut free = mm.db.free_count();
+    let mut cursor = start;
+    let mut seen = a.refaults();
+    let mut passes = 0;
+    loop {
+        if a.refaults() != seen {
+            cursor = start;
+            seen = a.refaults();
+            passes += 1;
+            assert!(passes < 50, "the clearing ends");
+        }
+        let _ = a.replace_clear_step(mm, &mut cursor, end, 2, 64);
+        // (a step only drops translations: the frames stay with the old regions' VMOs until the swap)
+        assert_eq!(mm.db.free_count(), free, "a clearing step frees no frame");
+        // a sibling touches the range now and then: it sees the old mapping (a fault in a no-access page is refused and maps nothing)
+        if rng.chance(20) {
+            let p = s + rng.below(n);
+            let _ = a.handle_fault(mm, vmos, jobs, BASE + p * PAGE, Access::Read);
+            free = mm.db.free_count();
+        }
+        if cursor >= end && a.refaults() == seen {
+            break;
+        }
+    }
+    let mut mem = Single::new(mm, vmos, jobs);
+    if abort {
+        a.replace_abort_in(&mut mem, (start, end), token);
+        return false;
+    }
+    finish(
+        a,
+        &mut mem,
+        (start, n * PAGE, token),
+        (vid, vp),
+        (perms, max),
+    )
+    .unwrap();
+    true
+}
+
+/// The end of a replacement as `process_replace_end` makes it, without the page tables: every check (`replace_prepare_in`), then the swap.
+fn finish(
+    a: &mut AddressSpace,
+    mem: &mut Single<'_, FakeMem>,
+    (start, len, token): (u64, u64, u32),
+    (vid, vp): (u64, u64),
+    (perms, max): (Perms, Perms),
+) -> Result<(), RegionError> {
+    let fam = a.replace_prepare_in(mem, (start, len, token), (vid, vp), perms)?;
+    a.replace_swap_in(mem, (start, start + len), (vid, vp, fam), (perms, max));
+    Ok(())
 }
 
 #[test]
@@ -69,7 +151,55 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
             let ctx = format!("seed {seed} step {step}");
             let s = rng.below(WIN);
             let n = 1 + rng.below((WIN - s).min(8));
-            match rng.below(6) {
+            match rng.below(8) {
+                6 | 7 => {
+                    // replace a range (T306): what is there, holes and all, gives way to the new mapping; or the replacement is given up
+                    let vi = rng.below(3) as usize;
+                    let vp = rng.below(VPAGES - n + 1);
+                    let max = random_max(&mut rng);
+                    let mut perms = random_perms(&mut rng);
+                    if perms.write && perms.exec {
+                        perms.exec = false;
+                    }
+                    perms.write &= max.write;
+                    perms.exec &= max.exec;
+                    let abort = rng.chance(25);
+                    let before = a.regions_info();
+                    let made = replace(
+                        &mut a,
+                        &mut mm,
+                        &mut vmos,
+                        &mut jobs,
+                        &mut rng,
+                        (s, n),
+                        (
+                            ids[vi],
+                            vp,
+                            Perms {
+                                user: true,
+                                ..perms
+                            },
+                            Perms { user: true, ..max },
+                        ),
+                        abort,
+                    );
+                    if made {
+                        for k in 0..n {
+                            model[(s + k) as usize] = Some(Pg {
+                                vmo: vi,
+                                vmo_page: vp + k,
+                                perms,
+                                max,
+                            });
+                        }
+                    } else {
+                        assert_eq!(
+                            a.regions_info(),
+                            before,
+                            "{ctx}: a replacement given up leaves every region as it was"
+                        );
+                    }
+                }
                 0 | 1 => {
                     // map
                     let vi = rng.below(3) as usize;
@@ -177,6 +307,9 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
                     );
                     match model[p as usize] {
                         None => assert_eq!(r, Err(FaultError::NoRegion), "{ctx}"),
+                        Some(g) if g.perms.is_none() => {
+                            assert_eq!(r, Err(FaultError::Denied), "{ctx}: a touch of a guard page")
+                        }
                         Some(g) if write && !g.perms.write => {
                             assert_eq!(
                                 r,
@@ -232,6 +365,9 @@ fn range_unmap_protect_split_and_merge_agree_with_a_per_page_model() {
                 let t = a.table().translate(&mm, BASE + p * PAGE);
                 match (t, model[p as usize]) {
                     (None, _) => {}
+                    (Some(_), Some(g)) if g.perms.is_none() => {
+                        panic!("{ctx}: page {p} has no access and a valid translation")
+                    }
                     (Some(t), Some(g)) => {
                         assert_eq!(
                             Perms {
@@ -382,4 +518,290 @@ fn range_operations_at_the_region_limit_need_exactly_the_room_they_use() {
         Err(RegionError::TooMany),
         "a tail trim that needs a split with no room left (end at the region's own end needs none, so this is a head split)"
     );
+}
+
+/// T306 (T208 (4)): a thread's stack is freed by its VMO. A stack whose program protected its foot to no access (a guard page) and a page in its middle
+/// read-only is four regions; freeing the regions of its VMO in its range takes all four, with their pages, and leaves a neighbour of another VMO
+/// alone. Freeing only the region at its base (what the kernel did) would leave three.
+#[test]
+fn a_stack_split_by_protects_goes_whole_by_its_vmo() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let total = mm.db.free_count();
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let stack = vmos.create(&mut jobs, 8);
+    let other = vmos.create(&mut jobs, 1);
+    let rw = Perms {
+        user: true,
+        ..pm(true, true, false)
+    };
+    a.map_region(&mut vmos, BASE, 8, stack, 0, rw).unwrap();
+    a.map_region(&mut vmos, BASE + 8 * PAGE, 1, other, 0, rw)
+        .unwrap();
+    for p in 0..9 {
+        a.handle_fault(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            BASE + p * PAGE,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    a.protect_range(&mut mm, &mut vmos, &mut jobs, BASE, PAGE, Perms::NONE)
+        .unwrap();
+    a.protect_range(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        BASE + 4 * PAGE,
+        PAGE,
+        Perms {
+            user: true,
+            ..pm(true, false, false)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        a.region_count(),
+        5,
+        "the stack is four regions now, beside its neighbour"
+    );
+    assert!(
+        a.table().translate(&mm, BASE).is_none(),
+        "the guard page has no translation"
+    );
+    let gone = a.unmap_vmo_regions_in(
+        &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+        stack,
+        BASE,
+        BASE + 8 * PAGE,
+    );
+    assert_eq!(gone, 4, "every region of the stack");
+    assert_eq!(a.region_count(), 1, "the neighbour stays");
+    assert!(a.has_region_at(BASE + 8 * PAGE));
+    for p in 0..8 {
+        assert!(a.table().translate(&mm, BASE + p * PAGE).is_none());
+    }
+    vmos.release(&mut mm, &mut jobs, stack).unwrap();
+    vmos.audit_maps(&[&a]).unwrap();
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, 9 * PAGE)
+        .unwrap();
+    vmos.release(&mut mm, &mut jobs, other).unwrap();
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(mm.db.free_count(), total, "no frame lost");
+}
+
+/// T306: a replacement that needs more regions than the limit allows is refused before anything changes, one that fits at the limit is made, and one
+/// over a range being replaced, or being replaced over, is `Busy`: an unmap, a protect and a second replacement of it wait.
+#[test]
+fn a_replacement_at_the_region_limit_and_over_a_busy_range_changes_nothing() {
+    use abi::limits::MAX_REGIONS;
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 4);
+    let rw = pm(true, true, false);
+    let at = |i: usize| BASE + (i as u64) * 4 * PAGE;
+    for i in 0..MAX_REGIONS {
+        a.map_region(&mut vmos, at(i), 2, id, 0, rw).unwrap();
+    }
+    let before = a.regions_info();
+    // inside one region: two splits, no room
+    assert_eq!(
+        a.replace_begin_in(
+            &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+            at(3) + PAGE,
+            PAGE
+        ),
+        Err(RegionError::TooMany)
+    );
+    // a hole: one more region, no room
+    assert_eq!(
+        a.replace_begin_in(
+            &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+            at(3) + 2 * PAGE,
+            PAGE
+        ),
+        Err(RegionError::TooMany)
+    );
+    assert_eq!(a.regions_info(), before, "nothing changed");
+    // a whole region at the limit: one for one
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let token = a.replace_begin_in(&mut mem, at(5), 2 * PAGE).unwrap();
+    // while it is under way the range is busy for everyone else
+    assert_eq!(
+        a.unmap_begin_in(&mut mem, at(5), PAGE),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(a.unmap_region_begin(at(5)), Err(RegionError::Busy));
+    assert_eq!(
+        a.protect_begin_in(&mut mem, at(5), PAGE, pm(true, false, false)),
+        Err(ProtectError::Busy)
+    );
+    assert_eq!(
+        a.replace_begin_in(&mut mem, at(5) + PAGE, PAGE),
+        Err(RegionError::Busy)
+    );
+    let mut cursor = at(5);
+    a.replace_clear_step(&mut mm, &mut cursor, at(5) + 2 * PAGE, 64, 4096);
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    finish(
+        &mut a,
+        &mut mem,
+        (at(5), 2 * PAGE, token),
+        (id, 2),
+        (pm(true, false, false), rw),
+    )
+    .unwrap();
+    assert_eq!(a.region_count(), MAX_REGIONS);
+    let r = a.region_at_or_after(at(5)).unwrap();
+    assert_eq!(
+        (r.start, r.pages, r.vmo_page),
+        (at(5), 2, 2),
+        "the new mapping"
+    );
+    assert_eq!(r.perms, pm(true, false, false));
+    vmos.audit_maps(&[&a]).unwrap();
+}
+
+/// T306 (review): a replacement swaps only the regions it marked. A sibling maps into a hole of the range while the first replacement clears, a second
+/// replacement marks that mapping; the first one's end is then `Busy` (it would take the second's region), and the first's abort leaves the second's
+/// mark alone; the second ends as usual.
+#[test]
+fn a_replacement_swaps_and_puts_back_only_the_regions_it_marked() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 8);
+    let rw = pm(true, true, false);
+    a.map_region(&mut vmos, BASE, 2, id, 0, rw).unwrap();
+    // the first replacement: pages 0..4, of which 2..4 is a hole
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let first = a.replace_begin_in(&mut mem, BASE, 4 * PAGE).unwrap();
+    let mut cursor = BASE;
+    a.replace_clear_step(&mut mm, &mut cursor, BASE + 4 * PAGE, 64, 4096);
+    // a sibling maps into the hole, touches it, and replaces it
+    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, id, 4, rw)
+        .unwrap();
+    let _ = a.handle_fault(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        BASE + 2 * PAGE,
+        Access::Write,
+    );
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let second = a
+        .replace_begin_in(&mut mem, BASE + 2 * PAGE, 2 * PAGE)
+        .unwrap();
+    assert_ne!(first, second);
+    let mut cursor = BASE + 2 * PAGE;
+    a.replace_clear_step(&mut mm, &mut cursor, BASE + 4 * PAGE, 64, 4096);
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let ro = pm(true, false, false);
+    assert_eq!(
+        finish(&mut a, &mut mem, (BASE, 4 * PAGE, first), (id, 0), (ro, rw)),
+        Err(RegionError::Busy),
+        "the first replacement does not take the second's region"
+    );
+    a.replace_abort_in(&mut mem, (BASE, BASE + 4 * PAGE), first);
+    // the second's mark is still there: an unmap of its range waits
+    assert_eq!(
+        a.unmap_region_begin(BASE + 2 * PAGE),
+        Err(RegionError::Busy)
+    );
+    finish(
+        &mut a,
+        &mut mem,
+        (BASE + 2 * PAGE, 2 * PAGE, second),
+        (id, 6),
+        (ro, rw),
+    )
+    .unwrap();
+    let r = a.region_at_or_after(BASE + 2 * PAGE).unwrap();
+    assert_eq!((r.start, r.pages, r.vmo_page), (BASE + 2 * PAGE, 2, 6));
+    let r = a.region_at_or_after(BASE).unwrap();
+    assert_eq!(
+        (r.start, r.pages, r.perms),
+        (BASE, 2, rw),
+        "the first range's old region, as it was"
+    );
+    vmos.audit_maps(&[&a]).unwrap();
+}
+
+/// T306 (review, X4): a replacement takes at most `REPLACE_MAX_OLD` regions in its one swapping section; over more it is TOO_BIG before anything
+/// changes.
+#[test]
+fn a_replacement_over_too_many_regions_is_refused() {
+    use kcore::aspace::REPLACE_MAX_OLD;
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 4);
+    let rw = pm(true, true, false);
+    let n = REPLACE_MAX_OLD as u64 + 1;
+    for i in 0..n {
+        a.map_region(&mut vmos, BASE + i * 2 * PAGE, 1, id, 0, rw)
+            .unwrap();
+    }
+    let before = a.regions_info();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        a.replace_begin_in(&mut mem, BASE, n * 2 * PAGE),
+        Err(RegionError::Wide)
+    );
+    assert_eq!(a.regions_info(), before, "nothing changed");
+    let t = a
+        .replace_begin_in(&mut mem, BASE, (n - 1) * 2 * PAGE)
+        .unwrap();
+    a.replace_abort_in(&mut mem, (BASE, BASE + (n - 1) * 2 * PAGE), t);
+    assert_eq!(a.regions_info(), before, "the abort put everything back");
+}
+
+/// T306 (review, M9): a sibling maps the next pages of the same VMO into a hole beside a replacing region (no merge then); the replacement's end
+/// is `Busy` and its abort merges the two, so the regions are the minimal cover again.
+#[test]
+fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 8);
+    let rw = pm(true, true, false);
+    a.map_region(&mut vmos, BASE, 2, id, 0, rw).unwrap();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let t = a.replace_begin_in(&mut mem, BASE, 4 * PAGE).unwrap();
+    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, id, 2, rw)
+        .unwrap();
+    assert_eq!(a.region_count(), 2, "no merge with a replacing region");
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        finish(&mut a, &mut mem, (BASE, 4 * PAGE, t), (id, 4), (rw, rw)),
+        Err(RegionError::Busy)
+    );
+    a.replace_abort_in(&mut mem, (BASE, BASE + 4 * PAGE), t);
+    assert_eq!(a.region_count(), 1, "the abort merged them");
+    let r = a.region_at_or_after(BASE).unwrap();
+    assert_eq!((r.start, r.pages, r.vmo_page), (BASE, 4, 0));
+    vmos.audit_maps(&[&a]).unwrap();
 }

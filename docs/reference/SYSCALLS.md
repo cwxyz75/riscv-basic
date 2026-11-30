@@ -248,7 +248,7 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (2), read from the data page |
+| abi_version | | `a1` the ABI version (3), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -811,33 +811,62 @@ A handle to the calling process, with MANAGE, INSPECT, WAIT and DUPLICATE (not T
 ### process_map(process, vmo, vaddr, vmo_offset, length, flags) -> status
 
 Map `length` bytes of `vmo` starting at byte `vmo_offset` into `process` at `vaddr`, with **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again. A mapping (or clone) of more than 128 MiB builds its page tables a slice at a time with the locks let go between (T297, OD201): a sibling that keeps unmapping, or mapping into, the range meanwhile can make it start again, and after eight restarts it is SHOULD_WAIT too (nothing changes, try again).
-permissions `flags` (R = 1, W = 2, X = 4; read is always implied; W and X together is
-INVALID_ARGS, INVARIANTS M2). Pages are committed on first touch, **except** that a VMO charged to a job that is
+permissions `flags` (R = 1, W = 2, X = 4; write or execute implies read; W and X together is
+INVALID_ARGS, INVARIANTS M2). **No permission bits** (T306, NT's `PAGE_NOACCESS`) map a guard range: the region is there (it costs its record and
+remembers its ceiling, so `process_protect` can raise it) but none of its pages is ever translated, and any access to it is a page fault, an exception
+to the process's handler, never a commit (so a RESERVE VMO mapped this way costs nothing until it is committed and given access). Pages are committed on first touch, **except** that a VMO charged to a job that is
 neither the caller's nor the target process's must already be committed over the mapped range (BAD_STATE
 otherwise; slice V, INVARIANTS V1): a process cannot be killed, or a stranger charged, by memory it was handed.
 Rights: MANAGE on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W, EXECUTE if X.
 Errors, in order: BAD_HANDLE (process, then vmo); WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the
 process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 and bit 9 (512) are named for mechanisms this kernel does not have; nothing is mapped); INVALID_ARGS (`vaddr`, `vmo_offset` or `length` not page aligned or
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
-VMO; overlap with an existing mapping; a fixed range that touches the **stack arena**, `abi::user::STACK_ARENA_BASE` (`0x30_0000_0000`) to
+VMO; overlap with an existing mapping, unless REPLACE; REPLACE with ANYWHERE; a fixed range that touches the **stack arena**, `abi::user::STACK_ARENA_BASE` (`0x30_0000_0000`) to
 `STACK_ARENA_END` (`0x38_0000_0000`), whose regions are the kernel's: the stacks `thread_spawn` provisions and a static-PIE's main stack, OD157 (1),
 `the_stack_arena_is_the_kernels`); QUOTA (the job's kernel bytes for the page tables, 4096 for each, built and charged exactly now, and for the region's record; or its region limit); NO_MEMORY (the machine's commit limit, or no frame for a table). Mapping into a running process takes effect at once.
 
 **ANYWHERE (MM7):** the flag `ANYWHERE` (8; `vaddr` must be 0, else INVALID_ARGS) asks the kernel to choose (every argument error is found first, so a call refused for its arguments draws nothing from the entropy pool; one that fails later, for V1 or for want of memory, has drawn up to nine values): a page-aligned place in the mapping arena (`0x9_0000_0000`, above the runtime heap's range, up to the stack arena), picked at random (the kernel entropy pool: HD1): eight random positions are tried, then the first fit from a random start, wrapping once; the address comes back in `a1`. NO_MEMORY when nothing fits. A mapping that touches another of the same VMO at the next offset with the same permissions becomes part of it. The mapping remembers what it may later be raised to (`process_protect`): read, write if the VMO handle had WRITE, execute if it had EXECUTE. Nothing the kernel places (an ANYWHERE mapping, a static-PIE image, the system library, a main or `thread_spawn` stack) lands above the stack arena, from `abi::user::STACK_ARENA_END` (`0x38_0000_0000`) to the top of the user half: a program that needs a fixed address it knows to be free uses that range (T272).
-Tests: `process_map_*` in `init`.
+**REPLACE (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30, OD213; NT's `MEM_REPLACE_PLACEHOLDER`):** the flag `REPLACE` (16; never with ANYWHERE,
+INVALID_ARGS) lets a fixed mapping land on a range that is mapped: the mappings in `[vaddr, vaddr + length)` are split at its edges and removed,
+and the new one takes their place, **all or nothing**: every refusal (the arguments, the rights, V1, the job's region limit and kernel bytes, the
+machine's commit, the page tables the new mapping needs) is found while the old mappings are still there, and leaves them, and their contents,
+as they were. A sibling thread sees the old mapping or the new one, never a hole: the old translations are cleared a batch of 64 at a time with
+every hart's TLB flushed after each (TLB2), and a sibling that faults an old page back in meanwhile is served from the old mapping and makes the
+clearing start again; the swap itself is one locked section, after which the old mappings' VMO references are given back (a VMO whose last
+reference that was frees its frames then, after the shootdown). The page tables of a large replacement are built in slices first, as for any
+mapping. Over a range with nothing mapped it is an ordinary fixed mapping. The swap is made only of the mappings this call marked when it began:
+**SHOULD_WAIT** besides the cases above: part of the range is being unmapped or replaced by another call when this one begins; a sibling mapped
+into a hole of the range while the old translations were cleared (the call's end finds a mapping it did not mark, and puts everything back); or the
+clearing would start a ninth time (siblings faulted old pages back in during eight passes in a row). In every case nothing changes and the call
+may be made again: it is a bounded refusal that only the program's own threads, contending for the range, can cause (the C library tries again a
+bounded number of times, then reports `EAGAIN`). **TOO_BIG**: the range holds more than 64 mappings (`REPLACE_MAX_OLD`: the swap removes them in
+one locked section, X4); nothing changes, and the range may be replaced in parts (the C library's `MAP_FIXED` halves it). The errors come in
+`process_map`'s order, with SHOULD_WAIT and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY, except for a mapping of more than
+128 MiB: its page tables are built in slices before the replacement begins, so their QUOTA or NO_MEMORY comes first (and such a range that is
+TOO_BIG builds and gives back its tables before the refusal). The old
+mappings' VMO pages stay with their VMOs (a VMO still mapped elsewhere, or with a handle open, keeps them): giving them back is `vmo_decommit`'s,
+which is what the C library's `MAP_FIXED` and `munmap` do. Tests: `kcore/tests/region_ops_model.rs`, `ksys/tests/shootdown_model.rs`,
+`ksys/tests/proc_calls.rs`, `map_fixed_replace_is_atomic`.
+Tests: `process_map_*` in `init`, `prot_none_is_a_guard_page`.
 
 ### process_unmap(process, vaddr, length) -> status
 
 With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped); SHOULD_WAIT (part
+of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, try again; checked before any split); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
-Change the permissions of `[vaddr, vaddr + length)` to `flags` (R = 1, W = 2, X = 4; read is always implied; MM7). The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory). Nothing changes on an error. Tests: `process_protect_*` in `init`, `kcore/tests/region_ops_model.rs`.
+Change the permissions of `[vaddr, vaddr + length)` to `flags` (R = 1, W = 2, X = 4; write or execute implies read; MM7). No permission bits
+(T306) take every access away: the range's translations go (with the shootdown of any downgrade) and its pages stay with the VMO, so a later protect
+that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
+SHOULD_WAIT (part of the range is being replaced by a `process_map` with REPLACE, T306: try again; checked after the range and the flags, before
+any split); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory). Nothing changes on an error. Tests:
+`process_protect_*` in `init`, `kcore/tests/region_ops_model.rs`, `ksys/tests/proc_calls.rs`.
 
 ### process_map_info(process, vaddr, buffer) -> status, next
 
-Describe the mapping that contains `vaddr`, or the first one above it (MM7): six 64-bit words are written to `buffer` in the caller's memory: base, length in bytes, permissions, the permissions it may be raised to (bit 0 read, bit 1 write, bit 2 execute), the VMO's id, and the byte offset into the VMO. `a1` is the base of the next mapping above this one, or 0. With no mapping at or above `vaddr` the record is all zeros and `a1` is 0. Rights: INSPECT on `process`. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE; INVALID_ARGS (a bad buffer). Tests: `process_protect_*` in `init`.
+Describe the mapping that contains `vaddr`, or the first one above it (MM7): six 64-bit words are written to `buffer` in the caller's memory: base, length in bytes, permissions (0 for a guard range mapped or protected with none, T306), the permissions it may be raised to (bit 0 read, bit 1 write, bit 2 execute), the VMO's id, and the byte offset into the VMO. `a1` is the base of the next mapping above this one, or 0. With no mapping at or above `vaddr` the record is all zeros and `a1` is 0. Rights: INSPECT on `process`. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE; INVALID_ARGS (a bad buffer). Tests: `process_protect_*` in `init`.
 
 ### process_start(process, entry, sp, bootstrap, arg, features) -> status
 
@@ -1466,8 +1495,9 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 2 (it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
-  seven words, the seventh the kernel-bytes limit: OD213 (8), T254). The version changes only when a call is added
+- `sys_abi_version()` returns the ABI version, now 3 (it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+  seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
+  permission bits, T306). The version changes only when a call is added
   or a limit is raised, never when something is removed or made stricter.
 - **Additive only.** A released function keeps its name, its argument registers and its results. A call is added as a new function; a changed one is a new function
   beside the old. A capability that is taken away stays as a function that returns `NOT_SUPPORTED`.

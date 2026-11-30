@@ -277,6 +277,22 @@ pub fn app_main() -> i32 {
             unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
             return 0;
         }
+        143 => {
+            // T306: a guard range (NT's PAGE_NOACCESS): 4096 pages of a RESERVE VMO mapped with no permissions, in a job that could not pay for
+            // a few of them, then a store into it: an exception (the parent is the handler), never a commit. A failure before it is a code.
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create_flags(4096, 0, rt::abi::vmo_flags::RESERVE);
+            if v.status != 0 {
+                return -1;
+            }
+            const BASE: usize = 0x560_0000;
+            if rt::sys::process_map(me, v.a1 as u64, BASE as u64, 0, 4096 * 4096, 0).status != 0 {
+                return -2;
+            }
+            // SAFETY: deliberately a store to a page with no access: the kernel must refuse it and hand the thread to the handler.
+            unsafe { core::ptr::write_volatile((BASE + 7 * 4096) as *mut u8, 1) };
+            return 0;
+        }
         111 => {
             // T297: a RESERVE VMO: a page the process committed is there to be written, and a page nobody committed is not: a clean fault ends the
             // process (exit code -1001), at the second write; a failure before it is a different code.
@@ -758,6 +774,8 @@ pub fn app_main() -> i32 {
         40 => return unmap_while_siblings_touch(),
         102 => return decommit_while_siblings_touch(),
         103 => return protect_while_siblings_write(),
+        // T306: REPLACE swaps a mapping two sibling threads read; they see the old contents or the new, never a hole or a freed frame
+        142 => return replace_while_siblings_read(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -2428,4 +2446,131 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
         }
         rt::io::nap(1);
     }
+}
+
+// ---- T306: REPLACE against sibling readers ----
+
+/// Pages of the mapping `replace_while_siblings_read` replaces.
+const R_PAGES: u64 = 8;
+/// Its rounds (a third of the other sibling tests': a round replaces eight pages and waits for six read passes, 10 s of the suite at 300).
+const R_ROUNDS: u64 = 100;
+/// The round whose mapping is at X: `pattern(round)` in the first word of every page.
+static R_ROUND: AtomicU64 = AtomicU64::new(0);
+/// Read passes over the mapping finished, by both workers.
+static R_PASSES: AtomicU64 = AtomicU64::new(0);
+/// The first round in which a worker read a word that was neither the mapping it began under nor a later one.
+static R_FAIL: AtomicU64 = AtomicU64::new(0);
+
+/// A worker: reads the first word of every page of the mapping at X, over and over. Each word must be the pattern of a round from the one
+/// the pass began under (the old mapping, while the replacement is under way) to the one after it ended: a hole would fault (and end the
+/// process with -1001), and a stale translation of a freed frame would read the junk written into it.
+extern "C" fn replace_reader(_id: usize) -> ! {
+    let mut spins = 0u64;
+    loop {
+        let before = R_ROUND.load(Ordering::Acquire);
+        let mut seen = [0u64; R_PAGES as usize];
+        for (p, s) in seen.iter_mut().enumerate() {
+            // SAFETY: the range [X, X + R_PAGES pages) is mapped readable throughout: REPLACE swaps the mapping in place, never leaving a hole.
+            *s = unsafe { core::ptr::read_volatile((X + p as u64 * 4096) as *const u64) };
+        }
+        let after = R_ROUND.load(Ordering::Acquire);
+        for &got in &seen {
+            let round = (got & 0xffff_ffff_ffff) / 0x0101_0101;
+            // (the round is stored just after the swap: a pass may see the new mapping before it says so)
+            let ok = got >> 48 == 0x5eed
+                && got == pattern(round)
+                && round >= before
+                && round <= after + 1;
+            if !ok {
+                let _ =
+                    R_FAIL.compare_exchange(0, before.max(1), Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        R_PASSES.fetch_add(1, Ordering::AcqRel);
+        spins = spins.wrapping_add(1);
+        relax(spins);
+    }
+}
+
+/// T306: `process_map` with REPLACE swaps a mapping that two sibling threads are reading, round after round: they read the old contents or
+/// the new, never a hole (a fault ends the process with -1001) and never a frame the old VMO gave back (its handle is closed, so the
+/// replacement frees it, and junk is written into fresh VMOs to reuse it). Exit code 0, the first failing round, or 9xx.
+fn replace_while_siblings_read() -> i32 {
+    let me = rt::sys::process_self().a1 as u64;
+    let fill = |round: u64| -> Option<u64> {
+        let v = rt::sys::vmo_create(R_PAGES);
+        if v.status != 0 {
+            return None;
+        }
+        let vmo = v.a1 as u64;
+        for p in 0..R_PAGES {
+            if rt::sys::vmo_write(vmo, p * 4096, pattern(round).to_le_bytes().as_ptr(), 8).status
+                != 0
+            {
+                return None;
+            }
+        }
+        Some(vmo)
+    };
+    let Some(first) = fill(0) else { return 910 };
+    if rt::sys::process_map(me, first, X, 0, R_PAGES * 4096, 1).status != 0 {
+        return 912;
+    }
+    rt::sys::handle_close(first);
+    #[allow(clippy::needless_range_loop)]
+    for k in 0..2 {
+        // SAFETY: only the address of the static stack is taken; each worker owns its own.
+        let top = unsafe { core::ptr::addr_of_mut!(WORKER_STACKS.0[k]) } as u64 + 8192;
+        let t = rt::sys::thread_on_stack(
+            me,
+            replace_reader as *const () as usize as u64,
+            top,
+            k as u64,
+        );
+        if t.status != 0 {
+            return 900 + (-(t.status as i64)) as i32;
+        }
+    }
+    for round in 1..=R_ROUNDS {
+        let Some(vmo) = fill(round) else { return 911 };
+        let passes = R_PASSES.load(Ordering::Acquire);
+        // (the workers are reading while the mapping is swapped: wait until they are under way)
+        if !spin_until(&R_PASSES, passes + 2) {
+            return 920;
+        }
+        let r = loop {
+            let r = rt::sys::process_map(
+                me,
+                vmo,
+                X,
+                0,
+                R_PAGES * 4096,
+                1 | rt::abi::map_flags::REPLACE,
+            );
+            // (SHOULD_WAIT: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
+            if r.status != rt::abi::status::Status::ShouldWait.code() {
+                break r;
+            }
+            rt::sys::thread_yield();
+        };
+        if r.status != 0 {
+            return 913;
+        }
+        R_ROUND.store(round, Ordering::Release);
+        rt::sys::handle_close(vmo);
+        // junk in fresh frames: the old VMO's are the next ones handed out
+        let junk = rt::sys::vmo_create(R_PAGES).a1 as u64;
+        for p in 0..R_PAGES {
+            let _ = rt::sys::vmo_write(junk, p * 4096, [0xee; 8].as_ptr(), 8);
+        }
+        let passes = R_PASSES.load(Ordering::Acquire);
+        if !spin_until(&R_PASSES, passes + 4) {
+            return 921;
+        }
+        rt::sys::handle_close(junk);
+        if R_FAIL.load(Ordering::Acquire) != 0 {
+            return R_FAIL.load(Ordering::Acquire) as i32;
+        }
+    }
+    R_FAIL.load(Ordering::Acquire) as i32
 }

@@ -254,6 +254,9 @@ pub mod child_flags {
 pub mod map_flags {
     /// The kernel picks a free place at random (`vaddr` must be 0); the address is returned in `a1`.
     pub const ANYWHERE: u64 = 8;
+    /// The range may already be mapped (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): whatever is mapped there is replaced by the new mapping in one
+    /// call, all or nothing, as NT's `MEM_REPLACE_PLACEHOLDER`; the C library's `MAP_FIXED` uses it. Not with ANYWHERE.
+    pub const REPLACE: u64 = 16;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;

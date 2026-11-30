@@ -2225,3 +2225,253 @@ fn a_large_clone_is_planned_and_found_stale_when_its_source_changed() {
     while !ksys::tables_undo_step(&mut pctx!(w), &mut plan) {}
     assert_eq!(w.held(JobId::ROOT).2, before.2);
 }
+
+// ---- T306: no access, REPLACE ----
+
+const REPLACE: u64 = abi::map_flags::REPLACE;
+const ANYWHERE: u64 = abi::map_flags::ANYWHERE;
+
+/// A read by a thread of process `pid` at `va`, or `None` when it faults.
+fn try_byte(w: &mut W, pid: u64, va: u64) -> Option<u8> {
+    let t = w.procs.get_mut(&pid).unwrap();
+    copy_from_user(
+        t.aspace.held_mut(),
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        va,
+        1,
+    )
+    .ok()
+    .map(|b| b[0])
+}
+
+#[test]
+fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
+    let (mut w, ph) = world();
+    let buf = info_buffer(&mut w);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    // mapped with no permission bits: a region (map_info says so, perms 0, the ceiling the handle's), no translation, every access faults
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, 0]);
+    let (rec, _) = info(&mut w, buf, ph, VA);
+    assert_eq!((rec[0], rec[1], rec[2], rec[3]), (VA, 4 * 4096, 0, 0b111));
+    assert_eq!(
+        try_byte(&mut w, 2, VA),
+        None,
+        "a read of a no-access page faults"
+    );
+    let t = w.procs.get_mut(&2).unwrap();
+    assert!(
+        copy_to_user(
+            t.aspace.held_mut(),
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            VA,
+            b"x"
+        )
+        .is_err(),
+        "so does a write"
+    );
+    assert_eq!(
+        w.vmos.committed_pages(id),
+        Some(0),
+        "and nothing was committed for it"
+    );
+    // up: the pages are readable and writable
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, R | W, 0, 0]);
+    put(&mut w, 2, VA + 4096, 7);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 7);
+    // down to nothing over part of it: the translation goes (a shootdown, as for any downgrade), the contents stay with the VMO
+    let shot = w.tlb.shootdowns;
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, 0, 0, 0]);
+    assert_eq!(
+        w.tlb.shootdowns,
+        shot + 1,
+        "taking access away is shot down"
+    );
+    assert!(w.procs[&2]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, VA + 4096)
+        .is_none());
+    assert_eq!(try_byte(&mut w, 2, VA + 4096), None);
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        3,
+        "split at the page"
+    );
+    // and back: the same page, the same byte, one region again
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R | W, 0, 0]);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 7);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+    // the bits that are not permissions are still refused
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, 4096, 8, 0, 0]),
+        Status::InvalidArgs
+    );
+    // (`unmap` of a no-access region goes like any other)
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 0);
+}
+
+#[test]
+fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
+    let (mut w, ph) = world();
+    let (v, old) = w.vmo_and_id(6, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 6 * 4096, R | W]);
+    for p in 0..6 {
+        put(&mut w, 2, VA + p * 4096, p as u8 + 1);
+    }
+    // a range in the middle: three regions, the middle the new VMO's (zeros), the edges as they were
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n, VA + 2 * 4096, 0, 2 * 4096, R | REPLACE],
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 3);
+    let got: Vec<u8> = (0..6).map(|p| byte(&mut w, 2, VA + p * 4096)).collect();
+    assert_eq!(got, [1, 2, 0, 0, 5, 6]);
+    assert_eq!(
+        w.vmos.committed_pages(old),
+        Some(6),
+        "the old VMO keeps its pages: the handle and the edges hold it (munmap's decommit is the library's)"
+    );
+    // over a hole and the end of a mapping at once, with no access: the range is one region of the new VMO
+    let n2 = w.vmo(4, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n2, VA + 5 * 4096, 0, 4 * 4096, REPLACE],
+    );
+    assert_eq!(try_byte(&mut w, 2, VA + 5 * 4096), None);
+    assert_eq!(byte(&mut w, 2, VA + 4 * 4096), 5);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 4);
+    // over nothing at all: a plain map
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n2, VA + 32 * 4096, 0, 4096, R | REPLACE],
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 5);
+    // the arguments: never with ANYWHERE, never in the stack arena, the checks of any map
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n2, 0, 0, 4096, R | REPLACE | ANYWHERE]
+        ),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n2, abi::user::STACK_ARENA_BASE, 0, 4096, R | REPLACE]
+        ),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, n2, VA, 0, 8 * 4096, R | REPLACE]),
+        Status::InvalidArgs,
+        "past the VMO's end"
+    );
+    // a refusal (the region limit, at what the space holds, so the split cannot be made) changes nothing
+    w.jobs.set_region_limit(JobId::ROOT, 5).unwrap();
+    let before = w.procs[&2].aspace.held_ref().regions_info();
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n, VA + 4096, 0, 4096, R | W | REPLACE]
+        ),
+        Status::Quota
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().regions_info(), before);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 2);
+}
+
+#[test]
+fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
+    let (mut w, ph) = world();
+    let v = w.vmo(4, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
+    put(&mut w, 2, VA + 4096, 9);
+    let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
+    let mut c = PCtx {
+        objs: &mut w.objs,
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        machine: &mut w.tlb,
+    };
+    let call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    // (between the sections of the replacement: another call that touches the range waits, one beside it does not)
+    for (n, args) in [
+        (nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]),
+        (nr::PROCESS_UNMAP, [ph, VA + 2 * 4096, 4096, 0, 0, 0]),
+        (nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R, 0, 0]),
+        (nr::PROCESS_MAP, a),
+    ] {
+        assert_eq!(
+            proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
+            Status::ShouldWait,
+            "call {n} {args:x?}"
+        );
+    }
+    proc_call(nr::PROCESS_PROTECT, [ph, VA, 4096, R, 0, 0], &mut c)
+        .expect("handled")
+        .expect("beside the range");
+    ksys::process_replace_abort(&mut c, &call);
+    // given up: the old mapping as it was, and the calls go through
+    assert_eq!(byte(&mut w, 2, VA + 4096), 9);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, R, 0, 0]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+    w.ok(nr::PROCESS_MAP, a);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 0);
+}
+
+#[test]
+fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_pages() {
+    // (T306 item 3, the C library's partial munmap of a mapping a forked child shares: the pages moved to the hidden node stay, and stay
+    // charged, while the child can read them; the source's own commitment of the range, and what its leaf holds, go)
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    // (both processes in the job: a child is made of a VMO of the caller's own job)
+    w.procs.get_mut(&1).unwrap().job = j;
+    w.procs.get_mut(&2).unwrap().job = j;
+    let (v, id) = w.vmo_and_id_with(4, j, true);
+    let pages = |w: &W| w.jobs.usage(j).unwrap().get(Resource::Pages);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+    assert_eq!(pages(&w), 4);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    put(&mut w, 1, VA + 4096, 8);
+    let (child, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    let child = child.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, child, VA, 0, 4 * 4096, R]);
+    let shared = pages(&w);
+    // the source writes one page (its own copy, within the source's commitment), then gives back the first two: its commitment of the two
+    // pages goes, and the copy; the frames the hidden node holds for the child stay charged
+    put(&mut w, 1, VA, 70);
+    assert_eq!(
+        w.vmos.committed_pages(id),
+        Some(1),
+        "the source's leaf holds the page it wrote"
+    );
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 2 * 4096, 0, 0, 0]);
+    assert_eq!(w.vmos.committed_pages(id), Some(0));
+    assert_eq!(
+        pages(&w),
+        shared - 2,
+        "the decommit gave back the source's commitment of the two pages (the copy was made within it) and nothing the hidden node holds"
+    );
+    assert_eq!(
+        byte(&mut w, 2, VA),
+        7,
+        "the child keeps what the snapshot showed"
+    );
+    assert_eq!(byte(&mut w, 2, VA + 4096), 8);
+}

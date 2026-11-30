@@ -271,7 +271,42 @@ int posix2_test(void) {
         CHECK(mmap(f, 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == EINVAL && f[0] == 9, "a refused MAP_FIXED leaves the old mapping alone");
         munmap(f, 4096);
         CHECK(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 3, 0) == MAP_FAILED && errno == ENOSYS, "a file mapping is not supported");
-        CHECK(mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOSYS, "PROT_NONE is not supported");
+        /* T306: PROT_NONE is a guard range (NT's PAGE_NOACCESS): a touch faults, which ends the program with SIGSEGV (`ctest guard`, a
+           child: the fault would end this one), and mprotect gives it access, zeroed, and takes it away again without losing the contents */
+        unsigned char *gp = mmap(NULL, 2 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(gp != MAP_FAILED, "PROT_NONE maps a guard range");
+        int up = gp != MAP_FAILED && mprotect(gp + 4096, 4096, PROT_READ | PROT_WRITE) == 0 && gp[4096] == 0;
+        if (up) gp[4096] = 5;
+        CHECK(up && gp[4096] == 5, "mprotect gives part of it access: zeroed and writable");
+        CHECK(up && mprotect(gp + 4096, 4096, PROT_NONE) == 0 && mprotect(gp, 2 * 4096, PROT_READ) == 0 && gp[4096] == 5 && gp[0] == 0,
+              "taking access away and giving it back keeps the contents");
+        CHECK(gp != MAP_FAILED && munmap(gp, 2 * 4096) == 0, "the guard range goes");
+        fflush(stdout);
+        pid_t gpid = vfork();
+        if (gpid == 0) {
+            execlp("ctest", "ctest", "guard", (char *)0);
+            _exit(127);
+        }
+        int gst = 0;
+        CHECK(gpid > 0 && waitpid(gpid, &gst, 0) == gpid && WIFSIGNALED(gst) && WTERMSIG(gst) == SIGSEGV, "a touch of a guard page is SIGSEGV");
+        fflush(stdout);
+        gpid = vfork();
+        if (gpid == 0) {
+            execlp("ctest", "ctest", "guard2", (char *)0);
+            _exit(127);
+        }
+        gst = 0;
+        CHECK(gpid > 0 && waitpid(gpid, &gst, 0) == gpid && WIFSIGNALED(gst) && WTERMSIG(gst) == SIGSEGV,
+              "a touch of a written page protected to none is SIGSEGV");
+        /* T306: a MAP_FIXED over more mappings than the kernel replaces at once (64) is made in parts (the kernel's TOO_BIG) */
+        unsigned char *many = mmap(NULL, 130 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int parts = many != MAP_FAILED;
+        for (int i = 1; parts && i < 130; i += 2) parts = munmap(many + i * 4096, 4096) == 0;
+        for (int i = 0; parts && i < 130; i += 2) many[i * 4096] = 1;
+        parts = parts && mmap(many, 130 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == many;
+        for (int i = 0; parts && i < 130; i++) parts = many[i * 4096] == 0;
+        if (parts) many[129 * 4096] = 3;
+        CHECK(parts && many[129 * 4096] == 3 && munmap(many, 130 * 4096) == 0, "a MAP_FIXED over 65 mappings is made in parts, all of it new");
         CHECK(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL, "a zero length is EINVAL");
     }
     {
@@ -330,6 +365,51 @@ int posix2_test(void) {
     }
     printf("posix2: %d failures\n", failures);
     return failures;
+}
+
+/* T306: `ctest guard` touches a PROT_NONE page, which must end it with SIGSEGV (posix2 checks the status); returning is a failure.
+ * `ctest guard2` (`mapped`) first maps the page read-write and writes it, so that it has a translation, then protects it to none: the
+ * protect must take the translation away (a read through it would succeed). */
+int guard_test(int mapped) {
+    volatile unsigned char *g = mmap(NULL, 4096, mapped ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g == MAP_FAILED) return 1;
+    if (mapped) {
+        g[0] = 7;
+        if (g[0] != 7 || mprotect((void *)g, 4096, PROT_NONE) != 0) return 3;
+    }
+    (void)g[0];
+    return 2;
+}
+
+/* T306 (OD211, NT's MEM_DECOMMIT): a partial munmap gives the pages it took back to the job, not only the last munmap of a mapping. Run by
+ * the suite in a job of 2048 pages beyond the program's own (`ctest trim`): 1200 pages are mapped, and 1200 more do not fit; a MAP_FIXED over
+ * part of the first that the job cannot pay for is refused and leaves its pages as they were; 1000 pages are trimmed from it, and then 1200
+ * fit. The return value says which check failed (0: none). */
+int trim_test(void) {
+    enum { PAGES = 1200, CUT = 1000 };
+    const size_t big = (size_t)PAGES * 4096;
+    unsigned char *a = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) return 1;
+    for (size_t p = 0; p < PAGES; p++) a[p * 4096] = (unsigned char)(p % 200 + 1);
+    errno = 0;
+    if (mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED || errno != ENOMEM) return 2;
+    errno = 0;
+    if (mmap(a + 100 * 4096, (size_t)CUT * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED ||
+        errno != ENOMEM)
+        return 3;
+    for (size_t p = 0; p < PAGES; p++)
+        if (a[p * 4096] != (unsigned char)(p % 200 + 1)) return 4;
+    if (munmap(a + (size_t)(PAGES - CUT) * 4096, (size_t)CUT * 4096) != 0) return 5;
+    for (size_t p = 0; p < PAGES - CUT; p++)
+        if (a[p * 4096] != (unsigned char)(p % 200 + 1)) return 6;
+    unsigned char *b = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED) return 7; /* the trimmed pages were not given back */
+    b[big - 1] = 1;
+    /* a MAP_FIXED that fits replaces part of it, and the rest is as it was */
+    unsigned char *c = mmap(b + 4096, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (c != b + 4096 || c[0] != 0 || b[big - 1] != 1) return 8;
+    if (munmap(b, big) != 0 || munmap(a, (size_t)(PAGES - CUT) * 4096) != 0) return 9;
+    return 0;
 }
 
 /* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a

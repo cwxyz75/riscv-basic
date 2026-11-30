@@ -751,6 +751,26 @@ fn pscenarios() -> Vec<PScenario> {
             },
         },
         PScenario {
+            // T306: a REPLACE over part of a mapping (split, swap, the old VMO kept by its other half), then over a hole (nothing to swap)
+            name: "process_map_replace",
+            run: |w, go| {
+                let (ph, v) = w.handles(4);
+                let (_, n) = w.handles(4);
+                w.call(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, RWX])
+                    .unwrap();
+                let _ = go(
+                    w,
+                    nr::PROCESS_MAP,
+                    [ph, n, VA + 4096, 0, 2 * 4096, 3 | abi::map_flags::REPLACE],
+                );
+                let _ = go(
+                    w,
+                    nr::PROCESS_MAP,
+                    [ph, n, VA + 8 * 4096, 0, 4 * 4096, abi::map_flags::REPLACE],
+                );
+            },
+        },
+        PScenario {
             name: "process_map_info",
             run: |w, go| {
                 let (ph, v) = w.handles(2);

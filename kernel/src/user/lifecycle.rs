@@ -549,13 +549,20 @@ fn teardown_credits(pid: u64, process: &Process) {
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
 /// kernel stack, so the stack it stood on in user mode is nobody's; the shootdown comes before the frames can be reused.
+/// The stack goes by its VMO (T306): every region of the stack's VMO in its range, so a stack its program protected in part (a guard page at its
+/// foot, say, which splits the region) is freed whole, not only the region that starts at its base.
 pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     let Some(st) = p.stacks.remove(&tid) else {
         return;
     };
     let _as = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
     let mut mem = crate::vmofam::Session::call();
-    let _ = p.aspace.held_mut().unmap_region_in(&mut mem, st.region);
+    p.aspace.held_mut().unmap_vmo_regions_in(
+        &mut mem,
+        st.vmo,
+        st.region,
+        st.region.saturating_add(st.len),
+    );
     let job = p.job;
     let (jobs, mm) = mem.jobs_mm();
     p.aspace

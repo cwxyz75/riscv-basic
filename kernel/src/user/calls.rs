@@ -260,6 +260,9 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
 /// it needs (a table belongs to no region, and the charge is per table). Small mappings go straight to `process_table_call`.
 #[inline(never)]
 fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
+    if n == nr::PROCESS_MAP && a[5] & abi::map_flags::REPLACE != 0 {
+        return process_replace_call(a);
+    }
     for _ in 0..MAP_ATTEMPTS {
         match map_attempt(n, a) {
             Attempt::Done(r) => return r,
@@ -268,6 +271,101 @@ fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
         }
     }
     bad(Status::ShouldWait)
+}
+
+/// One section of a replacement (T306) under the locks it needs: `all` takes every address space (`AsLocks::all`: the handles name the target), else
+/// only the target's; `f` gets the call's context.
+#[inline(never)]
+fn replace_section<R>(
+    all: bool,
+    tpid: u64,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> Result<R, Status>,
+) -> Result<R, Status> {
+    locked_state(|s| -> Result<R, Status> {
+        // (a step and the abort act on the target the begin named and use no caller: they run to the end, or put the regions back, even for a
+        // caller that is being killed meanwhile)
+        let me = if all {
+            caller_pid(s)?
+        } else {
+            caller_pid(s).unwrap_or(0)
+        };
+        let mut machine = KernelMachine::default();
+        let _as = if all {
+            AsLocks::all(s)?
+        } else {
+            AsLocks::one(s, tpid)
+        };
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        f(&mut ctx)
+    })
+}
+
+/// `process_map` with REPLACE (T306, NT's `MEM_REPLACE_PLACEHOLDER`): a large mapping's page tables in slices first (as `process_map_call`), then the
+/// regions in the range are marked replacing under every address space's lock (every check is there), their translations go a batch at a time under the
+/// target's lock with a shootdown before it is let go and the switch point between batches (a sibling that touches the range meanwhile maps the old
+/// page again, and the pass starts over), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
+/// puts the old regions back as they were (all or nothing, KERNEL-V1-SPEC 3.5 as amended 2026-11-30).
+#[inline(never)]
+fn process_replace_call(a: [u64; 6]) -> Reply {
+    // (the tables: a large mapping's in slices, each a section of its own; `map_plan` checks nothing that the begin does not check again)
+    let planned = locked_state(|s| map_plan(s, nr::PROCESS_MAP, a));
+    let mut plan = match planned {
+        Ok(p) => p.map(|(p, _)| p),
+        Err(e) => return bad(e),
+    };
+    if let Some(p) = plan.as_mut() {
+        if let Err(e) = map_build(p) {
+            map_undo(p);
+            return bad(e);
+        }
+    }
+    let r = replace_run(a);
+    if r.is_err() {
+        if let Some(p) = plan.as_mut() {
+            map_undo(p);
+        }
+    }
+    r.map(|()| (None, None)).map_err(|s| (s, None, None))
+}
+
+/// `process_replace_call` after its tables: the begin, the clearing steps and the end, or the abort. A frame of its own (KT13).
+#[inline(never)]
+fn replace_run(a: [u64; 6]) -> Result<(), Status> {
+    let mut call = replace_section(true, 0, |ctx| ksys::process_replace_begin(ctx, a))?;
+    let r = loop {
+        match replace_section(false, call.tpid, |ctx| {
+            ksys::process_replace_step(ctx, &mut call)
+        }) {
+            Ok(true) => {}
+            Ok(false) => {
+                irq::without(|| {}); // (the switch point between two batches)
+                continue;
+            }
+            Err(e) => break Err(e),
+        }
+        match replace_section(true, call.tpid, |ctx| {
+            Ok(ksys::process_replace_end(ctx, &a, &call))
+        }) {
+            Ok(Some(r)) => break r,
+            Ok(None) => irq::without(|| {}), // (a page came back: clear again)
+            Err(e) => break Err(e),
+        }
+    };
+    if r.is_err() {
+        // (the old regions as they were; a target that ended is its teardown's)
+        let _ = replace_section(false, call.tpid, |ctx| {
+            ksys::process_replace_abort(ctx, &call);
+            Ok(())
+        });
+    }
+    r
 }
 
 /// How one try of a mapping ended.
