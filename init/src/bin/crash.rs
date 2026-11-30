@@ -277,6 +277,28 @@ pub fn app_main() -> i32 {
             unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
             return 0;
         }
+        111 => {
+            // T297: a RESERVE VMO: a page the process committed is there to be written, and a page nobody committed is not: a clean fault ends the
+            // process (exit code -1001), at the second write; a failure before it is a different code.
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create_flags(4, 0, rt::abi::vmo_flags::RESERVE);
+            if v.status != 0 {
+                return -1;
+            }
+            let v = v.a1 as u64;
+            const BASE: usize = 0x560_0000;
+            if rt::sys::process_map(me, v, BASE as u64, 0, 4 * 4096, 3).status != 0 {
+                return -2;
+            }
+            if rt::sys::vmo_commit(v, 0, 4096).status != 0 {
+                return -3;
+            }
+            // SAFETY: the first page is mapped read-write in this process, and committed.
+            unsafe { core::ptr::write_volatile(BASE as *mut u8, 1) };
+            // SAFETY: deliberately a write to a page nobody committed: the kernel must refuse and end this process.
+            unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
+            return 0;
+        }
         110 => {
             // MM9: a reader of a pager's VMO. The parent sends the VMO; map it and read a byte of page 3 (which waits for the pager), and
             // exit with that byte.
@@ -438,20 +460,24 @@ pub fn app_main() -> i32 {
             }
         }
         30 => {
-            // S4.5: a memory hog. Write one page after another (new VMOs as needed) until the
-            // job's page limit says no; the exit code is how many pages it got.
+            // S4.5: a memory hog. Commit and write one page after another (new RESERVE VMOs as needed: an ordinary one is charged its whole
+            // size when it is made, T297) until the job's page limit says no; the exit code is how many pages it got.
             let mut pages = 0i32;
             loop {
-                let v = rt::sys::vmo_create(256);
+                let v = rt::sys::vmo_create_flags(256, 0, rt::abi::vmo_flags::RESERVE);
                 if v.status != 0 {
                     return if v.status == -15 { pages } else { -1 };
                 }
                 let vmo = v.a1 as u64;
                 let buf = [1u8; 4096];
                 for page in 0..256u64 {
+                    let c = rt::sys::vmo_commit(vmo, page * 4096, 4096).status;
+                    if c != 0 {
+                        return if c == -15 { pages } else { -2 };
+                    }
                     let w = rt::sys::vmo_write(vmo, page * 4096, buf.as_ptr(), 4096);
                     if w.status != 0 {
-                        return if w.status == -15 { pages } else { -2 };
+                        return if w.status == -15 { pages } else { -3 };
                     }
                     pages += 1;
                 }
