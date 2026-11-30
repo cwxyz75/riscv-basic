@@ -621,6 +621,7 @@ impl SlotTable {
     /// Make room for `n` more slots (at most `SLOT_CHUNK`): after `Ok`, `push` of that many does not allocate.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= chunks.len() * SLOT_CHUNK (a chunk is made before it is needed); n <= SLOT_CHUNK
     fn try_reserve(&mut self, n: usize) -> Result<(), abi::status::Status> {
+        debug_assert!(n <= SLOT_CHUNK, "a chunk ahead covers at most a chunk");
         let room = self.chunks.len() * SLOT_CHUNK - self.len;
         if n <= room {
             return Ok(());
