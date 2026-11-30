@@ -5892,8 +5892,42 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             from = s.saturating_add(1);
         }
-        self.merge_edges_in(mem, start, end);
+        self.merge_range_in(mem, start, end);
         self.settle_regions(mem.jobs());
+    }
+
+    /// Merge every pair of neighbours that agree from the region that ends at or covers `start` to the one that starts at `end`, with no
+    /// allocation (a key cursor): what an abandoned replacement split, and a mapping a sibling made next to a replacing region meanwhile (it could
+    /// not merge then), so the regions are the minimal cover again (M9).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    pub fn merge_range_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        let mut cur = match self.regions.range(..start).next_back() {
+            Some((&s, r)) if s + r.pages * PAGE_SIZE >= start => s,
+            _ => match self.regions.range(start..).next() {
+                Some((&s, _)) => s,
+                None => return,
+            },
+        };
+        while let Some(next) = self
+            .regions
+            .range(cur.saturating_add(1)..)
+            .next()
+            .map(|(&s, _)| s)
+        {
+            if next > end {
+                break;
+            }
+            if self.mergeable(cur, next) {
+                self.merge_pair(mem, cur, next);
+            } else {
+                cur = next;
+            }
+        }
     }
 
     /// Handle a page fault at `va` for `access`: map the page if the region allows

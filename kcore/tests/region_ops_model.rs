@@ -54,7 +54,10 @@ fn random_perms(rng: &mut Rng) -> Perms {
         0 => pm(true, false, false),
         1 => pm(true, true, false),
         2 => pm(true, false, true),
-        3 => Perms::NONE,          // a guard page (T306)
+        3 => Perms {
+            user: false,
+            ..Perms::NONE
+        }, // a guard page (T306), as `pm` makes them
         _ => pm(true, true, true), // never allowed: write with execute
     }
 }
@@ -770,4 +773,35 @@ fn a_replacement_over_too_many_regions_is_refused() {
         .unwrap();
     a.replace_abort_in(&mut mem, (BASE, BASE + (n - 1) * 2 * PAGE), t);
     assert_eq!(a.regions_info(), before, "the abort put everything back");
+}
+
+/// T306 (review, M9): a sibling maps the next pages of the same VMO into a hole beside a replacing region (no merge then); the replacement's end
+/// is `Busy` and its abort merges the two, so the regions are the minimal cover again.
+#[test]
+fn an_abandoned_replacement_merges_what_a_sibling_mapped_beside_it() {
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 50),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    let id = vmos.create(&mut jobs, 8);
+    let rw = pm(true, true, false);
+    a.map_region(&mut vmos, BASE, 2, id, 0, rw).unwrap();
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    let t = a.replace_begin_in(&mut mem, BASE, 4 * PAGE).unwrap();
+    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, id, 2, rw)
+        .unwrap();
+    assert_eq!(a.region_count(), 2, "no merge with a replacing region");
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    assert_eq!(
+        finish(&mut a, &mut mem, (BASE, 4 * PAGE, t), (id, 4), (rw, rw)),
+        Err(RegionError::Busy)
+    );
+    a.replace_abort_in(&mut mem, (BASE, BASE + 4 * PAGE), t);
+    assert_eq!(a.region_count(), 1, "the abort merged them");
+    let r = a.region_at_or_after(BASE).unwrap();
+    assert_eq!((r.start, r.pages, r.vmo_page), (BASE, 4, 0));
+    vmos.audit_maps(&[&a]).unwrap();
 }

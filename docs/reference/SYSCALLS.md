@@ -841,7 +841,9 @@ clearing would start a ninth time (siblings faulted old pages back in during eig
 may be made again: it is a bounded refusal that only the program's own threads, contending for the range, can cause (the C library tries again a
 bounded number of times, then reports `EAGAIN`). **TOO_BIG**: the range holds more than 64 mappings (`REPLACE_MAX_OLD`: the swap removes them in
 one locked section, X4); nothing changes, and the range may be replaced in parts (the C library's `MAP_FIXED` halves it). The errors come in
-`process_map`'s order, with SHOULD_WAIT and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY. The old
+`process_map`'s order, with SHOULD_WAIT and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY, except for a mapping of more than
+128 MiB: its page tables are built in slices before the replacement begins, so their QUOTA or NO_MEMORY comes first (and such a range that is
+TOO_BIG builds and gives back its tables before the refusal). The old
 mappings' VMO pages stay with their VMOs (a VMO still mapped elsewhere, or with a handle open, keeps them): giving them back is `vmo_decommit`'s,
 which is what the C library's `MAP_FIXED` and `munmap` do. Tests: `kcore/tests/region_ops_model.rs`, `ksys/tests/shootdown_model.rs`,
 `ksys/tests/proc_calls.rs`, `map_fixed_replace_is_atomic`.
