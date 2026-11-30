@@ -15,6 +15,9 @@ use proto::net::{self as pn, EpEvent, Info, Request};
 /// The registry's "the service behind this name is gone, try again" (`proto::file::status::UNAVAILABLE`).
 const UNAVAILABLE: i32 = -109;
 
+/// The shortest half of a wait (ticks) worth a retry; a deadline closer than twice this is waited for once.
+const MIN_HALF: u64 = 50;
+
 /// A request/reply connection to the stack.
 pub struct Net {
     ch: u64,
@@ -111,10 +114,43 @@ impl Net {
                 NetError::Sys(w.status)
             });
         }
+        // The wait for the reply is in two halves: a request unanswered at the middle is sent again, once, with the same id, the retry
+        // mark and no handles (they went with the first): the stack answers one it already did with the first outcome and does
+        // nothing twice (OD189).
+        let now = sys::clock_get();
+        let mut wait_until = if deadline > now + 2 * MIN_HALF {
+            now + (deadline - now) / 2
+        } else {
+            deadline
+        };
+        let mut retried = false;
         loop {
-            let wait =
-                sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+            let wait = sys::object_wait(
+                self.ch,
+                signals::READABLE | signals::PEER_CLOSED,
+                wait_until,
+            );
             if wait.status != 0 {
+                if !retried && wait_until < deadline {
+                    retried = true;
+                    wait_until = deadline;
+                    let again = proto::retry::marked(&req);
+                    let w = sys::channel_write(
+                        self.ch,
+                        again.as_ptr(),
+                        again.len(),
+                        core::ptr::null(),
+                        0,
+                    );
+                    if w.status != 0 {
+                        return Err(if w.status == Status::PeerClosed.code() {
+                            NetError::Closed
+                        } else {
+                            NetError::Sys(w.status)
+                        });
+                    }
+                    continue;
+                }
                 return Err(NetError::TimedOut);
             }
             let mut buf = alloc::vec![0u8; 4096];

@@ -87,6 +87,11 @@ impl Service for Registry {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
+    }
+
     fn closed(&mut self, _conn: Conn) {}
 
     /// A listener closed: its name goes stale (the entry stays, so a restart can replace it).

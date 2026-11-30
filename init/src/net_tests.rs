@@ -3238,3 +3238,106 @@ pub fn net_httpd_for_the_host() -> Outcome {
 fn counter_ns(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000_000 / u128::from(sys::debug_stat(105).max(1))) as u64
 }
+
+/// T296 (OD189): the stack's `SetConfig`, `ClearConfig` and `Open` on a lost reply. Each is sent, its reply dropped, another client
+/// changes the state, and the same request is sent again with the retry mark: the stack answers with the first reply and does not
+/// do it a second time (the other client's change stands; an `Open` of the same port is not `ADDR_IN_USE`).
+pub fn net_request_ids() -> Outcome {
+    use super::request_ids_tests::{fresh, message, quiet, status_of};
+    use proto::net::{self as pn, Request};
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s8: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let set_req = |txid: u32| {
+            pn::encode_request(
+                txid,
+                0,
+                &Request::SetConfig {
+                    addr: [10, 0, 2, 15],
+                    mask: [255, 255, 255, 0],
+                    gateway: [10, 0, 2, 2],
+                    dns: [10, 0, 2, 3],
+                },
+            )
+        };
+        let open_req = |txid: u32| {
+            pn::encode_request(
+                txid,
+                0,
+                &Request::Open {
+                    kind: pn::kind::UDP,
+                    local_port: 5555,
+                    local_addr: [0; 4],
+                    oflags: 0,
+                },
+            )
+        };
+        let mut cfg = f.connect(b"net-config")?;
+        let mut other = f.connect(b"net-config")?;
+        let ch = cfg.channel();
+        // SetConfig: dropped reply; the other client clears; the retry must not set it again
+        let set = set_req(9001);
+        raw_request(ch, &set, &[])?;
+        let first = message(ch)?;
+        ensure_eq!(status_of(&first)?, 0, "configured");
+        other.clear_config(t(3000)).map_err(|_| msg_at(line!()))?;
+        raw_request(ch, &proto::retry::marked(&set), &[])?;
+        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
+        quiet(ch)?;
+        ensure!(
+            !cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
+            "the retry did not set the configuration again"
+        );
+        // control: the same request afresh does it again
+        ensure_eq!(fresh(ch, &set_req(9002), &[])?, 0, "control: set afresh");
+        ensure!(
+            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
+            "control: and configured"
+        );
+        // ClearConfig: dropped reply; the other client sets; the retry must not clear again
+        let clear = pn::encode_request(9003, 0, &Request::ClearConfig);
+        raw_request(ch, &clear, &[])?;
+        let first = message(ch)?;
+        ensure_eq!(status_of(&first)?, 0, "cleared");
+        other
+            .set_config(
+                [10, 0, 2, 15],
+                [255, 255, 255, 0],
+                [10, 0, 2, 2],
+                [10, 0, 2, 3],
+                t(3000),
+            )
+            .map_err(|_| msg_at(line!()))?;
+        raw_request(ch, &proto::retry::marked(&clear), &[])?;
+        ensure_eq!(message(ch)?, first, "the retry gets the first reply");
+        quiet(ch)?;
+        ensure!(
+            cfg.info(t(3000)).map_err(|_| msg_at(line!()))?.configured,
+            "the retry did not clear the configuration again"
+        );
+        // Open (UDP port 5555): the endpoint is made once; a second bind of the port would be ADDR_IN_USE
+        let net = f.connect(b"net")?;
+        let nch = net.channel();
+        let open = open_req(9004);
+        let (mine, theirs) = channel()?;
+        raw_request(nch, &open, &[theirs])?;
+        let first = message(nch)?;
+        ensure_eq!(status_of(&first)?, 0, "the endpoint is made");
+        raw_request(nch, &proto::retry::marked(&open), &[])?;
+        ensure_eq!(message(nch)?, first, "the retry gets the first reply");
+        quiet(nch)?;
+        let (_m2, t2) = channel()?;
+        ensure_eq!(
+            fresh(nch, &open_req(9005), &[t2])?,
+            pn::status::ADDR_IN_USE,
+            "control: the port is taken, so a second open is refused"
+        );
+        sys::handle_close(mine);
+        Ok(())
+    })();
+    f.close();
+    r
+}

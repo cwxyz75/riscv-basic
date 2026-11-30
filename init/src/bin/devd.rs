@@ -78,6 +78,11 @@ impl Service for Devd {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
         let ep = handles.first().copied();
         let close_ep = |h: Option<u64>| {

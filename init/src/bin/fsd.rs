@@ -139,6 +139,11 @@ impl Service for Server {
         &mut self.core
     }
 
+    /// The id a retry of a request is looked up by (OD189, `docs/reference/REQUEST-IDS.md`).
+    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        proto::file::request_key(msg)
+    }
+
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
         if self.core.conn(key).is_some_and(|c| c.listener) {
             return self.forwarded_open(msg, handles);

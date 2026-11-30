@@ -1,6 +1,7 @@
 //! The file protocol (S4-SPEC section 7): framing of requests and replies, operation and
 //! status numbers, rights, and path validation. The server logic lives in `memfs`.
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32, rd_u64};
 use alloc::vec::Vec;
 
@@ -124,6 +125,47 @@ pub mod op {
                 | READLINK
         )
     }
+}
+
+/// Every request of the file protocol and how it is made safe to repeat after a timeout (OD189, OD193; the reasons are in
+/// `docs/reference/REQUEST-IDS.md`, which a test holds this table to).
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("file::OPEN", op::OPEN, Retry::Id),
+    ("file::CLONE", op::CLONE, Retry::Id),
+    ("file::ACCOUNT", op::ACCOUNT, Retry::Id),
+    ("file::PUBLISH", op::PUBLISH, Retry::Id),
+    ("file::UNPUBLISH", op::UNPUBLISH, Retry::Id),
+    ("file::VIEW", op::VIEW, Retry::Id),
+    ("file::READDIR", op::READDIR, Retry::ReadOnly),
+    ("file::MKDIR", op::MKDIR, Retry::Id),
+    ("file::UNLINK", op::UNLINK, Retry::Id),
+    ("file::RENAME", op::RENAME, Retry::Id),
+    ("file::STAT", op::STAT, Retry::ReadOnly),
+    ("file::READ", op::READ, Retry::ReadOnly),
+    ("file::WRITE", op::WRITE, Retry::Id),
+    ("file::GETSIZE", op::GETSIZE, Retry::ReadOnly),
+    ("file::SETSIZE", op::SETSIZE, Retry::Id),
+    ("file::FSTAT", op::FSTAT, Retry::ReadOnly),
+    ("file::GETVMO", op::GETVMO, Retry::ReadOnly),
+    ("file::ATTR_SET", op::ATTR_SET, Retry::Id),
+    ("file::ATTR_GET", op::ATTR_GET, Retry::ReadOnly),
+    ("file::ATTR_REMOVE", op::ATTR_REMOVE, Retry::Id),
+    ("file::ATTR_LIST", op::ATTR_LIST, Retry::ReadOnly),
+    ("file::MAKE_INDEX", op::MAKE_INDEX, Retry::Id),
+    ("file::QUERY", op::QUERY, Retry::ReadOnly),
+    ("file::SYMLINK", op::SYMLINK, Retry::Id),
+    ("file::READLINK", op::READLINK, Retry::ReadOnly),
+    ("file::SYNC", op::SYNC, Retry::Idempotent),
+];
+
+/// How `op` is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
 }
 
 /// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything

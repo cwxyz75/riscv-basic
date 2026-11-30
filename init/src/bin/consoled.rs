@@ -59,6 +59,10 @@ struct Console {
     scroll: Vec<u8>,
     tty_sock: u64,
     ctl_ch: Option<u64>,
+    /// The outcomes of the control channel's recent requests that need an id (`SetForeground`: its handles travel once; OD189).
+    ctl_ids: svc::Standalone,
+    /// The same for the backend provider's channel (an attach carries the new socket).
+    term_ids: svc::Standalone,
     tty: Tty,
     /// Bytes taken from `tty` that the serial socket has not accepted yet.
     serial_buf: Vec<u8>,
@@ -354,12 +358,40 @@ impl Console {
         }
         let (nb, nh) = (r.a1, r.a2);
         let hs = &handles[..nh];
+        // a request that needs an id is remembered, and a retry of one is answered from the table without acting again (OD189)
+        let mut id = None;
+        if let Some(k) = ctl::request_key(&bytes[..nb]) {
+            if k.retry {
+                proto::retry::clear(&mut bytes[..nb]);
+            }
+            if k.track {
+                match self.ctl_ids.begin(k.id, k.fp, k.retry) {
+                    svc::Begin::New => id = Some(k.id),
+                    svc::Begin::Replay(again) => {
+                        for &h in hs {
+                            sys::handle_close(h);
+                        }
+                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                        return;
+                    }
+                    svc::Begin::InFlight => {
+                        for &h in hs {
+                            sys::handle_close(h);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         match ctl::decode(&bytes[..nb], nh) {
             Ok((txid, Control::SetForeground)) => {
                 self.clear_jobs();
                 self.fg_active = true;
                 self.jobs.extend_from_slice(hs);
                 self.reply(ch, txid, 0);
+                if id.is_some() {
+                    let _ = self.ctl_ids.record(txid, &ctl::encode_reply(txid, 0));
+                }
             }
             Ok((txid, Control::ClearForeground)) => {
                 self.clear_jobs();
@@ -395,6 +427,10 @@ impl Console {
                 }
                 let txid = proto::file::peek_txid(&bytes[..nb]).unwrap_or(0);
                 self.reply(ch, txid, proto::file::status::BAD_REQUEST);
+                if id.is_some() {
+                    let reply = ctl::encode_reply(txid, proto::file::status::BAD_REQUEST);
+                    let _ = self.ctl_ids.record(txid, &reply);
+                }
             }
         }
     }
@@ -425,10 +461,38 @@ impl Console {
             }
         }
         let (nb, nh) = (r.a1, r.a2);
+        // an attach (its socket travels once) is remembered by its id, and a retry of one gets the first outcome (OD189)
+        let mut id = None;
+        if let Some(k) = proto::console::term::request_key(&bytes[..nb]) {
+            if k.retry {
+                proto::retry::clear(&mut bytes[..nb]);
+            }
+            if k.track {
+                match self.term_ids.begin(k.id, k.fp, k.retry) {
+                    svc::Begin::New => id = Some(k.id),
+                    svc::Begin::Replay(again) => {
+                        for &h in &handles[..nh] {
+                            sys::handle_close(h);
+                        }
+                        sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                        return true;
+                    }
+                    svc::Begin::InFlight => {
+                        for &h in &handles[..nh] {
+                            sys::handle_close(h);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
         match proto::console::term::decode(&bytes[..nb], nh) {
             Some((txid, proto::console::term::OP_ATTACH)) => {
                 self.attach(handles[0]);
                 self.reply(ch, txid, 0);
+                if id.is_some() {
+                    let _ = self.term_ids.record(txid, &ctl::encode_reply(txid, 0));
+                }
                 true
             }
             Some((txid, proto::console::term::OP_DETACH)) => {
@@ -513,6 +577,8 @@ pub fn app_main() -> i32 {
         scroll: Vec::new(),
         tty_sock,
         ctl_ch: Some(ctl_ch),
+        ctl_ids: svc::Standalone::new(4096),
+        term_ids: svc::Standalone::new(4096),
         tty: Tty::new(OUT_CAP),
         serial_buf: Vec::new(),
         deliver: Vec::new(),

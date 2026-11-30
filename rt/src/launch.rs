@@ -50,10 +50,25 @@ pub fn spawn_via(
     }
     // A reply to an earlier request (one that arrived after its caller gave up) is discarded, with
     // the process handle it may carry (closing the last handle to a started process ends it).
-    let deadline = sys::clock_get() + ANSWER_TIMEOUT;
+    // Unanswered at the half of the time, the request is sent again, once, with the same id, the retry mark and no handles (they
+    // went with the first): the launcher answers a spawn it already did with the first outcome and starts nothing twice (OD189).
+    let start = sys::clock_get();
+    let deadline = start + ANSWER_TIMEOUT;
+    let mut wait_until = start + ANSWER_TIMEOUT / 2;
+    let mut retried = false;
     loop {
-        let wait = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+        let wait = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until);
         if wait.status != 0 {
+            if !retried {
+                retried = true;
+                wait_until = deadline;
+                let again = proto::retry::marked(&req);
+                let w = sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                if w.status != 0 {
+                    return Err(w.status);
+                }
+                continue;
+            }
             return Err(wait.status);
         }
         let mut buf = [0u8; 16];

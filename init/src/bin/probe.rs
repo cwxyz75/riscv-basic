@@ -174,6 +174,128 @@ fn accounts(p: &prog::Prog) -> i32 {
     0
 }
 
+/// `probe retry` (T296, OD189): ask the shell to start `probe accounts once` with this program's output, drop the reply, ask again
+/// with the same id and the retry mark (no handles), and say what came back. The shell answers a request it already did with the
+/// first outcome and starts nothing: one "clones" line from the child, then this program's line, and no reply to wait for.
+fn retry_spawn(p: &prog::Prog) -> i32 {
+    use rt::abi::rights::Rights;
+    use rt::abi::signals;
+    let (Some(ch), Some(out)) = (p.env.handle(proto::startup::Role::ServiceSpawn), p.stdout) else {
+        return 1;
+    };
+    let Ok(msg) = proto::spawn::encode(9, b"probe", &[b"probe", b"accounts", b"once"], &[]) else {
+        return 2;
+    };
+    let mut hs = [0u64; 3];
+    for h in hs.iter_mut() {
+        let d = sys::handle_duplicate(out, Rights::SAME.0);
+        if d.status != 0 {
+            return 3;
+        }
+        *h = d.a1 as u64;
+    }
+    if sys::channel_write(ch, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()).status != 0 {
+        return 4;
+    }
+    let deadline = sys::clock_get() + 30_000;
+    let ready = signals::READABLE | signals::PEER_CLOSED;
+    if sys::object_wait(ch, ready, deadline).status != 0 {
+        return 5;
+    }
+    let mut first = [0u8; 16];
+    let mut ph = [0u64; 1];
+    let r = sys::channel_read(ch, first.as_mut_ptr(), first.len(), ph.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 6;
+    }
+    let first = &first[..r.a1];
+    // the reply is "lost": send the request again, marked, with no handles
+    let again = proto::retry::marked(&msg);
+    if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status != 0 {
+        return 7;
+    }
+    if sys::object_wait(ch, ready, deadline).status != 0 {
+        return 8;
+    }
+    let mut second = [0u8; 16];
+    let r2 = sys::channel_read(
+        ch,
+        second.as_mut_ptr(),
+        second.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    if r2.status != 0 {
+        return 9;
+    }
+    let same = &second[..r2.a1] == first;
+    // the child ends; nothing more arrives for the retry
+    sys::object_wait(ph[0], signals::TERMINATED, deadline);
+    sys::handle_close(ph[0]);
+    let extra = sys::object_wait(ch, signals::READABLE, sys::clock_get() + 300).status == 0;
+    let status = proto::spawn::decode_reply(first).map_or(-1, |r| r.1);
+    let line = format!(
+        "retry: status {status} same reply {} extra reply {}\n",
+        if same { "yes" } else { "no" },
+        if extra { "yes" } else { "no" }
+    );
+    if let Err(c) = p.out(line.as_bytes()) {
+        return c;
+    }
+    // a signal to ourselves: delivered once, however many times the request is sent
+    let pid = p
+        .env
+        .var(b"PID")
+        .and_then(|v| core::str::from_utf8(v).ok()?.parse::<u32>().ok());
+    let (Some(pid), Some(sigch)) = (pid, p.env.handle(proto::startup::Role::SignalChannel)) else {
+        return 10;
+    };
+    let sig = proto::spawn::encode_signal(10, pid, 10);
+    if sys::channel_write(ch, sig.as_ptr(), sig.len(), core::ptr::null(), 0).status != 0 {
+        return 11;
+    }
+    if sys::object_wait(ch, ready, deadline).status != 0 {
+        return 12;
+    }
+    let mut a = [0u8; 16];
+    let ra = sys::channel_read(ch, a.as_mut_ptr(), a.len(), core::ptr::null_mut(), 0);
+    let again = proto::retry::marked(&sig);
+    if ra.status != 0
+        || sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status != 0
+        || sys::object_wait(ch, ready, deadline).status != 0
+    {
+        return 13;
+    }
+    let mut b = [0u8; 16];
+    let rb = sys::channel_read(ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+    if rb.status != 0 {
+        return 14;
+    }
+    let mut delivered = 0;
+    while sys::object_wait(sigch, signals::READABLE, sys::clock_get() + 300).status == 0 {
+        let mut one = [0u8; 4];
+        if sys::channel_read(sigch, one.as_mut_ptr(), one.len(), core::ptr::null_mut(), 0).status
+            != 0
+        {
+            break;
+        }
+        delivered += 1;
+    }
+    let line = format!(
+        "signal: status {} same reply {} delivered {delivered}\n",
+        proto::spawn::decode_reply(&a[..ra.a1]).map_or(-1, |r| r.1),
+        if a[..ra.a1] == b[..rb.a1] {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    match p.out(line.as_bytes()) {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let p = match prog::start() {
@@ -185,6 +307,9 @@ pub fn app_main() -> i32 {
     // account's limit, whatever the server's pool is.
     if p.args().first().map(|a| &a[..]) == Some(&b"accounts"[..]) {
         return accounts(&p);
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"retry"[..]) {
+        return retry_spawn(&p);
     }
     let Some(cwd) = p.env.namespace(b".") else {
         return match p.out(b"probe: no working directory\n") {

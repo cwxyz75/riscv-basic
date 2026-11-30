@@ -9,6 +9,7 @@
 //! (`argv`, whose first is what the program sees as its own name: an applet name for `busybox`, say) and `nenv` environment
 //! strings, each `len:u16` and that many bytes. Reply: `txid:u32, status:i32` (the launcher's reply shape).
 
+use crate::retry::Retry;
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
 
@@ -24,6 +25,24 @@ pub const TERM_BYTES: usize = 16;
 pub const TERM_GET_MODE: u16 = 1;
 pub const TERM_GET_SIZE: u16 = 2;
 pub const TERM_SET_MODE: u16 = 3;
+/// Every request of the spawn protocol and how it is made safe to repeat after a timeout (OD189, OD193). `OP_TERM` is read-only for
+/// `TERM_GET_MODE` and `TERM_GET_SIZE` and idempotent for `TERM_SET_MODE` (the foreground job sets it for its own terminal).
+pub const REQUESTS: &[(&str, u16, Retry)] = &[
+    ("spawn::OP_SPAWN", OP_SPAWN, Retry::Id),
+    ("spawn::OP_SIGNAL", OP_SIGNAL, Retry::Id),
+    ("spawn::OP_TERM", OP_TERM, Retry::Idempotent),
+];
+
+/// How `op` is made safe to repeat (`None`: not an operation).
+pub fn retry_class(op: u16) -> Option<Retry> {
+    crate::retry::class_in(REQUESTS, op)
+}
+
+/// The key a server looks a request up by (see [`crate::retry`]); `track` says whether it needs an id.
+pub fn request_key(msg: &[u8]) -> Option<crate::retry::Key> {
+    crate::retry::key_for(msg, retry_class)
+}
+
 pub const HEADER: usize = 12;
 /// The handles a request carries: stdin, stdout, stderr.
 pub const HANDLES: usize = 3;

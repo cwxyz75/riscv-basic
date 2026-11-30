@@ -229,10 +229,26 @@ fn start(
         }
         return Err(5);
     }
-    let deadline = sys::clock_get() + 120_000;
+    // Unanswered at the half of the time, the request is sent again, once, with the same id, the retry mark and no handles (they
+    // went with the first): the shell answers a spawn it already did with the first outcome and starts nothing twice (OD189).
+    let start = sys::clock_get();
+    let deadline = start + 120_000;
+    let mut wait_until = start + 60_000;
+    let mut retried = false;
     loop {
-        let wt = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline);
+        let wt = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until);
         if wt.status != 0 {
+            if !retried {
+                retried = true;
+                wait_until = deadline;
+                let again = proto::retry::marked(&req);
+                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
+                    != 0
+                {
+                    return Err(5);
+                }
+                continue;
+            }
             return Err(110); // ETIMEDOUT
         }
         let mut buf = [0u8; 16];
@@ -271,9 +287,24 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
     if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
         return Err(3);
     }
-    let deadline = sys::clock_get() + 30_000;
+    // (unanswered at the half of the time: sent again once with the same id and the retry mark; OD189)
+    let start = sys::clock_get();
+    let deadline = start + 30_000;
+    let mut wait_until = start + 15_000;
+    let mut retried = false;
     loop {
-        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline).status != 0 {
+        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until).status != 0 {
+            if !retried {
+                retried = true;
+                wait_until = deadline;
+                let again = proto::retry::marked(&req);
+                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
+                    != 0
+                {
+                    return Err(3);
+                }
+                continue;
+            }
             return Err(110);
         }
         let mut buf = [0u8; 16];
@@ -375,9 +406,24 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
         return Err(25);
     }
-    let deadline = sys::clock_get() + 30_000;
+    // (unanswered at the half of the time: sent again once with the same id and the retry mark; OD189)
+    let start = sys::clock_get();
+    let deadline = start + 30_000;
+    let mut wait_until = start + 15_000;
+    let mut retried = false;
     loop {
-        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline).status != 0 {
+        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until).status != 0 {
+            if !retried {
+                retried = true;
+                wait_until = deadline;
+                let again = proto::retry::marked(&req);
+                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
+                    != 0
+                {
+                    return Err(25);
+                }
+                continue;
+            }
             return Err(110);
         }
         let mut buf = [0u8; 16];

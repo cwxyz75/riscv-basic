@@ -128,14 +128,33 @@ impl Fs {
             }
             return Err(w.status);
         }
-        self.read_reply()
+        // A request that gets no reply in half the time is sent again, once, with the same id and the retry mark and without its
+        // handle (which went with the first and cannot go twice): the server answers a request it already did with the first
+        // outcome and does nothing twice (OD189). A reply to the first that was only late is read as the answer; the second one,
+        // if the server sends it, is discarded as stale by the next call.
+        match self.read_reply_within(REPLY_TIMEOUT / 2) {
+            Err(e) if e == abi::status::Status::TimedOut.code() => {
+                let again = proto::retry::marked(&req);
+                let w =
+                    sys::channel_write(self.ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
+                if w.status != 0 {
+                    return Err(w.status);
+                }
+                self.read_reply_within(REPLY_TIMEOUT / 2)
+            }
+            r => r,
+        }
     }
 
     /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after
     /// its call had given up) is discarded, with any handle it carried, instead of being taken for
     /// this one's answer.
     pub fn read_reply(&mut self) -> Result<Answer, i32> {
-        let deadline = sys::clock_get() + REPLY_TIMEOUT;
+        self.read_reply_within(REPLY_TIMEOUT)
+    }
+
+    fn read_reply_within(&mut self, ticks: u64) -> Result<Answer, i32> {
+        let deadline = sys::clock_get() + ticks;
         loop {
             let a = self.read_reply_any(deadline)?;
             if a.txid == self.txid {
