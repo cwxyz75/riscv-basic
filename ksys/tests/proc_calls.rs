@@ -87,8 +87,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -216,10 +214,12 @@ fn process_map_maps_into_the_target_and_charges_its_tables() {
     let pages_before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, W | R]);
     let used = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let built = w.procs[&2].aspace.held_ref().table_pages();
+    assert!(built >= 1, "the region's tables were built");
     assert_eq!(
         used - pages_before,
-        4,
-        "the worst-case table estimate (four pages for four pages of data) is charged to the target's job"
+        built,
+        "exactly the tables built are charged to the target's job (T297)"
     );
     // the target's memory shows it, the caller's does not
     let t = w.procs.get_mut(&2).unwrap();
@@ -389,7 +389,7 @@ fn process_map_over_the_page_limit_charges_nothing() {
         .create(
             JobId::ROOT,
             Limits {
-                pages: 3,
+                pages: 1,
                 ..Limits::UNLIMITED
             },
         )
@@ -399,10 +399,14 @@ fn process_map_over_the_page_limit_charges_nothing() {
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
         Status::Quota,
-        "four table pages do not fit in three"
+        "the page tables of the region (two) do not fit in one"
     );
     assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
-    assert!(w.procs[&2].table_charge.is_empty());
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().table_pages(),
+        0,
+        "no table was built"
+    );
 }
 
 #[test]
@@ -422,7 +426,8 @@ fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
         "a failed unmap asks for nothing"
     );
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
-    assert_eq!((w.tlb.shootdowns, w.tlb.flushes), (1, 1));
+    // (one for the pages, one more for the tables the unmap freed: a table can be reused at once, TLB2)
+    assert_eq!((w.tlb.shootdowns, w.tlb.flushes), (2, 2));
     assert_eq!(
         w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
         before,

@@ -25384,12 +25384,23 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     ensure!(base >= 1, "the process's root table is charged ({base})");
     let v = ok(sys::vmo_create_in(1, j), "a VMO")?.a1 as u64;
     let mut mapped = 0u64;
+    // (T297: the tables are charged exactly, when the region is mapped: the first mapping in an empty space builds the level-1 and the level-0 table,
+    // each one after it in another 2 MiB of the same gigabyte builds a level-0 table)
+    let mut seen = job_use(j, 2)?.0;
     loop {
         let r = sys::process_map(p, v, 0x1_0000_0000 + mapped * 0x20_0000, 0, 4096, PF_R);
         if r.status != 0 {
             ensure_eq!(st(r), Some(S::Quota), "the mapping that did not fit");
+            ensure_eq!(job_use(j, 2)?.0, seen, "a refused mapping charges nothing");
             break;
         }
+        let now = job_use(j, 2)?.0;
+        ensure_eq!(
+            now - seen,
+            if mapped == 0 { 2 } else { 1 },
+            "the tables the mapping needs are charged exactly, at the call"
+        );
+        seen = now;
         mapped += 1;
         ensure!(mapped < 40, "mappings were never refused");
     }

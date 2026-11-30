@@ -162,11 +162,6 @@ fn make_record(
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    let mut table_charge = kcore::fmap::FMap::new();
-    if table_charge.try_insert(u64::MAX, 1).is_err() {
-        us.as_pool.push(cell);
-        return Err(Status::NoMemory);
-    }
     let Ok(handles) = FBox::try_new(HandleTable::new(MAX_HANDLES)) else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
@@ -195,8 +190,6 @@ fn make_record(
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge,
-        charge_end: kcore::fmap::FMap::new(),
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
         privileged: false,

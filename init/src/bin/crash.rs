@@ -412,7 +412,8 @@ pub fn app_main() -> i32 {
                 if rt::sys::process_map(me, v, at, 0, 4096, 3).status != 0 {
                     break;
                 }
-                at += 8192;
+                // (a gigabyte apart: each mapping builds two page tables, charged to the job's pages, which end the loop. T297)
+                at += 1 << 30;
             }
             loop {
                 rt::sys::thread_yield();

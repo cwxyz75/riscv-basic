@@ -4,12 +4,13 @@
 //! which VMO pages have been touched, and the rule "a fault inside a region whose
 //! permissions allow the access succeeds and maps that page; anything else is
 //! refused". Frame accounting is checked independently by formula:
-//! frames in use = table frames + committed VMO pages + mapped pages that outlive
+//! frames in use = table frames (the tables of every page of every region, built when the region is mapped, T297) + committed VMO pages + mapped pages that outlive
 //! their VMO (the mapping holds its own reference).
 mod common;
 use common::{FakeMem, Rng, TestFmt48, SEEDS, STEPS};
 use kcore::aspace::{Access, AddressSpace, FaultError, Vmos};
 use kcore::frame::FrameDb;
+use kcore::job::JobId;
 use kcore::pagetable::{PageTable, PageTableFormat, Perms, Sv39};
 use kcore::Mm;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,10 +113,26 @@ fn random_model<F: PageTableFormat>() {
                     let perms =
                         [Perms::R, Perms::RW, Perms::RX, Perms::RW.user()][rng.below(4) as usize];
                     let fits = vmo_page + pages <= vpages;
+                    // (T297: a region's tables are built when it is mapped, and given back when a failed map is undone or the region goes)
+                    let slot_taken = model_regions.contains_key(&slot);
+                    if !slot_taken {
+                        aspace
+                            .reserve_tables(&mut mm, &mut jobs, JobId::ROOT, slot_va(slot), pages)
+                            .unwrap();
+                    }
                     let result =
                         aspace.map_region(&mut vmos, slot_va(slot), pages, vmo, vmo_page, perms);
                     if model_regions.contains_key(&slot) || !fits {
                         assert!(result.is_err(), "{ctx}: bad map_region accepted");
+                        if !slot_taken {
+                            aspace.release_tables(
+                                &mut mm,
+                                &mut jobs,
+                                JobId::ROOT,
+                                slot_va(slot),
+                                pages,
+                            );
+                        }
                     } else {
                         assert_eq!(result, Ok(()), "{ctx}");
                         let holders = u32::from(creator.contains(&vmo))
@@ -209,6 +226,13 @@ fn random_model<F: PageTableFormat>() {
                     match model_regions.remove(&slot) {
                         Some(r) => {
                             assert_eq!(result, Ok(()), "{ctx}");
+                            aspace.release_tables(
+                                &mut mm,
+                                &mut jobs,
+                                JobId::ROOT,
+                                slot_va(slot),
+                                r.pages,
+                            );
                             for p in 0..r.pages {
                                 let va = slot_va(slot) + p * 4096;
                                 mapped.remove(&va);
@@ -255,13 +279,20 @@ fn random_model<F: PageTableFormat>() {
             let mut below_root = 0;
             for j in 1..F::LEVELS {
                 let mask = (1u64 << (9 * (F::LEVELS - j))) - 1;
-                let prefixes: BTreeSet<u64> = mapped
-                    .keys()
+                // (the tables of every page of every region: they are built when the region is, whether a page is touched or not)
+                let prefixes: BTreeSet<u64> = model_regions
+                    .iter()
+                    .flat_map(|(&slot, r)| (0..r.pages).map(move |p| slot_va(slot) + p * 4096))
                     .map(|va| (va >> (12 + 9 * j)) & mask)
                     .collect();
                 below_root += prefixes.len();
             }
             let tables = 1 + below_root;
+            assert_eq!(
+                aspace.table_pages() as usize,
+                below_root,
+                "{ctx}: the tables charged are the tables built"
+            );
             // Frames referenced by both a VMO and a mapping count once, so count distinct frames.
             let mut data_frames = BTreeSet::new();
             for &(v, p) in &committed {

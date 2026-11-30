@@ -113,6 +113,7 @@ pub(super) fn map_into(
     mm: &mut kcore::Mm<kmem::DirectMap>,
     vmos: &mut kcore::aspace::Vmos,
     jobs: &mut kcore::job::Jobs,
+    job: kcore::job::JobId,
     aspace: &mut AddressSpace,
 ) -> Result<(ksys::LibRange, u64), Status> {
     let lib = slot().as_ref().ok_or(Status::BadState)?;
@@ -123,11 +124,16 @@ pub(super) fn map_into(
     )
     .ok_or(Status::NoMemory)?;
     for (i, s) in lib.segs.iter().enumerate() {
-        if let Err(e) = aspace.map_region(vmos, base + s.first * 4096, s.pages, s.vmo, 0, s.perms) {
-            // undo what is mapped: the regions start at known places
-            for done in lib.segs.iter().take(i) {
-                let _ = aspace.unmap_region(mm, vmos, jobs, base + done.first * 4096);
-            }
+        let mapped = map_segment(mm, vmos, jobs, job, aspace, (base + s.first * 4096, s));
+        if let Err(e) = mapped {
+            unmap_segments(
+                mm,
+                vmos,
+                jobs,
+                job,
+                aspace,
+                (base, lib.span, lib.segs.get(..i).unwrap_or_default()),
+            );
             return Err(match e {
                 kcore::aspace::RegionError::Quota => Status::Quota,
                 _ => Status::NoMemory,
@@ -144,6 +150,42 @@ pub(super) fn map_into(
     ))
 }
 
+/// Undo the segments of the library mapped so far: the regions start at known places; their tables go too (T297). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `map_into`: the segments lie inside the span placed for the library
+#[inline(never)]
+fn unmap_segments(
+    mm: &mut kcore::Mm<kmem::DirectMap>,
+    vmos: &mut kcore::aspace::Vmos,
+    jobs: &mut kcore::job::Jobs,
+    job: kcore::job::JobId,
+    aspace: &mut AddressSpace,
+    (base, span, done): (u64, u64, &[Seg]),
+) {
+    for d in done {
+        let _ = aspace.unmap_region(mm, vmos, jobs, base + d.first * 4096);
+    }
+    aspace.release_tables(mm, jobs, job, base, span / 4096);
+}
+
+/// One segment of the library: its page tables built and charged to `job`, then the region mapped (T297); on a failure its tables are given back.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn map_segment(
+    mm: &mut kcore::Mm<kmem::DirectMap>,
+    vmos: &mut kcore::aspace::Vmos,
+    jobs: &mut kcore::job::Jobs,
+    job: kcore::job::JobId,
+    aspace: &mut AddressSpace,
+    (at, s): (u64, &Seg),
+) -> Result<(), kcore::aspace::RegionError> {
+    aspace.reserve_tables(mm, jobs, job, at, s.pages)?;
+    aspace
+        .map_region(vmos, at, s.pages, s.vmo, 0, s.perms)
+        .inspect_err(|_| {
+            aspace.release_tables(mm, jobs, job, at, s.pages);
+        })
+}
+
 /// The mapper `process_start` calls (`ksys::StartMap`).
 pub(super) struct KernelLib<'a> {
     pub mm: &'a mut kcore::Mm<kmem::DirectMap>,
@@ -155,16 +197,19 @@ impl ksys::StartMap for KernelLib<'_> {
         &mut self,
         aspace: &mut AddressSpace,
         jobs: &mut kcore::job::Jobs,
+        job: kcore::job::JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
-        map_into(self.mm, self.vmos, jobs, aspace)
+        map_into(self.mm, self.vmos, jobs, job, aspace)
     }
     fn unmap(
         &mut self,
         aspace: &mut AddressSpace,
         jobs: &mut kcore::job::Jobs,
+        job: kcore::job::JobId,
         range: ksys::LibRange,
         span: u64,
     ) {
         let _ = aspace.unmap_range(self.mm, self.vmos, jobs, range.base, span);
+        aspace.release_tables(self.mm, jobs, job, range.base, span / 4096);
     }
 }

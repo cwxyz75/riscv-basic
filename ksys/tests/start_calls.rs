@@ -42,8 +42,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         stopped: false,
         threads_alive: 0,
         job,
-        table_charge: kcore::fmap::FMap::new(),
-        charge_end: kcore::fmap::FMap::new(),
         stacks: Default::default(),
         stack_hint: 0,
         privileged: false,
@@ -278,6 +276,7 @@ impl ksys::StartMap for FakeLib {
         &mut self,
         _: &mut kcore::aspace::AddressSpace,
         _: &mut kcore::job::Jobs,
+        _: kcore::job::JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
         if let Some(e) = self.fail {
             return Err(e);
@@ -296,6 +295,7 @@ impl ksys::StartMap for FakeLib {
         &mut self,
         _: &mut kcore::aspace::AddressSpace,
         _: &mut kcore::job::Jobs,
+        _: kcore::job::JobId,
         _: ksys::LibRange,
         _: u64,
     ) {
@@ -330,11 +330,10 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
         w.us.starts[&token].a2, 0x4_0000_0000,
         "the first thread gets the base in a2"
     );
-    // the page tables for the span are charged like a `process_map`'s, and recorded to be credited with the process
-    assert_eq!(t.table_charge[&0x4_0000_0000], 4);
+    // (the fake library maps nothing, so no page table is built or charged: the real one's tables are charged exactly, T297)
     assert_eq!(
         w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
-        pages_before + 4 + ksys::KSTACK_PAGES
+        pages_before + ksys::KSTACK_PAGES
     );
 }
 

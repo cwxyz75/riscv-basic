@@ -526,6 +526,189 @@ impl<F: PageTableFormat> PageTable<F> {
         None
     }
 
+    /// `unmap`, but a table left empty stays: the caller (an address space) holds the tables of its regions for as long as the regions are there, so that
+    /// a touch never needs a frame for one (T297, OD192); `prune_tables` gives them back when the region goes.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `unmap`
+    pub fn unmap_keep<M: PhysMem>(&mut self, mm: &mut Mm<M>, va: u64) -> Option<(Pfn, Perms)> {
+        if !va.is_multiple_of(PAGE_SIZE) || !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (0..F::LEVELS).rev() {
+            let slot = (table << 12) + index(va, level) * 8;
+            let pte = mm.mem.read_u64(slot);
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                if level != 0 {
+                    return None; // a huge page is not ours to unmap one 4 KiB page at a time
+                }
+                mm.mem.write_u64(slot, 0);
+                return Some((F::pfn_of(pte), F::perms_of(pte)));
+            }
+            if level == 0 {
+                return None;
+            }
+            table = F::pfn_of(pte);
+        }
+        None
+    }
+
+    /// The level of the first entry on `va`'s walk that is not valid: the tables below it (that many, one per level) are missing. 0 when the walk reaches
+    /// the level-0 table, or a leaf is in the way (nothing to build: a map there fails by itself).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot is a table frame plus index * 8 with index < 512; the level decreases only while above 0
+    fn missing_below<M: PhysMem>(&self, mm: &Mm<M>, va: u64) -> u32 {
+        let mut table = self.root;
+        let mut level = F::LEVELS - 1;
+        loop {
+            let pte = mm.mem.read_u64((table << 12) + index(va, level) * 8);
+            if !F::is_valid(pte) {
+                return level;
+            }
+            if F::is_leaf(pte, level) || level == 0 {
+                return 0;
+            }
+            table = F::pfn_of(pte);
+            level -= 1;
+        }
+    }
+
+    /// The bytes one table of `level` spans.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: level < 4, so the shift is at most 48
+    fn table_span(level: u32) -> u64 {
+        PAGE_SIZE << (9 * (level + 1))
+    }
+
+    /// How many table frames mapping the pages `[va, va + pages)` would have to build: the tables the walk of each page needs that are not there,
+    /// each counted once (T297: a region's tables are charged exactly and built when it is mapped).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the range was checked against the address space; levels are below MAX_LEVELS
+    pub fn tables_missing<M: PhysMem>(&self, mm: &Mm<M>, va: u64, pages: u64) -> u64 {
+        let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let mut counted = [u64::MAX; MAX_LEVELS];
+        let mut n = 0u64;
+        let mut block = va & !(Self::table_span(0) - 1);
+        while block < end {
+            let missing = self.missing_below(mm, block.max(va));
+            for level in 0..missing {
+                let base = block & !(Self::table_span(level) - 1);
+                if counted[level as usize] != base {
+                    counted[level as usize] = base;
+                    n += 1;
+                }
+            }
+            block = block.saturating_add(Self::table_span(0));
+            if block == 0 {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Build every table the pages `[va, va + pages)` need (`tables_missing` of them), all or nothing: `NoMemory` (nothing changed) when the frames are
+    /// not there. Returns how many it built.
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `map`; the frames were counted against the free count first
+    pub fn build_tables<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        pages: u64,
+    ) -> Result<u64, MapError> {
+        let want = self.tables_missing(mm, va, pages);
+        if (mm.db.free_count() as u64) < want {
+            return Err(MapError::NoMemory);
+        }
+        let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let mut built = 0u64;
+        let mut block = va & !(Self::table_span(0) - 1);
+        while block < end {
+            let at = block.max(va);
+            let mut table = self.root;
+            let mut level = F::LEVELS - 1;
+            loop {
+                let slot = (table << 12) + index(at, level) * 8;
+                let pte = mm.mem.read_u64(slot);
+                if F::is_valid(pte) {
+                    if F::is_leaf(pte, level) || level == 0 {
+                        break;
+                    }
+                    table = F::pfn_of(pte);
+                    level -= 1;
+                    continue;
+                }
+                if level == 0 {
+                    break;
+                }
+                let fresh = mm.db.alloc().expect("free count was checked");
+                mm.mem.zero_frame(fresh);
+                mm.mem.write_u64(slot, F::table_entry(fresh));
+                built += 1;
+                table = fresh;
+                level -= 1;
+            }
+            block = block.saturating_add(Self::table_span(0));
+            if block == 0 {
+                break;
+            }
+        }
+        debug_assert_eq!(built, want, "the tables built are the tables counted");
+        Ok(built)
+    }
+
+    /// Free the tables on the walks of the pages `[va, va + pages)` that hold nothing and that `keep` does not want (`keep(lo, hi)`: does anything need
+    /// the span `[lo, hi)` the table covers?), the lowest level first. Returns how many it freed. The leaves must be unmapped already.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `unmap`
+    pub fn prune_tables<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        pages: u64,
+        keep: &dyn Fn(u64, u64) -> bool,
+    ) -> u64 {
+        let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let top = F::LEVELS - 1;
+        let mut freed = 0u64;
+        let mut block = va & !(Self::table_span(0) - 1);
+        while block < end {
+            let at = block.max(va);
+            // frames[l] is the table of level l on the walk of `at` and slots[l] the slot above it that leads to it; `lowest` is the lowest level that has one
+            let mut frames = [0 as Pfn; MAX_LEVELS];
+            let mut slots = [0u64; MAX_LEVELS];
+            frames[top as usize] = self.root;
+            let mut lowest = top;
+            for level in (1..=top).rev() {
+                let slot = (frames[level as usize] << 12) + index(at, level) * 8;
+                let pte = mm.mem.read_u64(slot);
+                if !F::is_valid(pte) || F::is_leaf(pte, level) {
+                    break;
+                }
+                frames[(level - 1) as usize] = F::pfn_of(pte);
+                slots[(level - 1) as usize] = slot;
+                lowest = level - 1;
+            }
+            // (the root is never freed)
+            for level in lowest..top {
+                let table = frames[level as usize];
+                let base = at & !(Self::table_span(level) - 1);
+                if keep(base, base.saturating_add(Self::table_span(level))) {
+                    break;
+                }
+                let empty = (0..512).all(|i| !F::is_valid(mm.mem.read_u64((table << 12) + i * 8)));
+                if !empty {
+                    break;
+                }
+                mm.mem.write_u64(slots[level as usize], 0);
+                let _ = mm.db.dec(table);
+                freed += 1;
+            }
+            block = block.saturating_add(Self::table_span(0));
+            if block == 0 {
+                break;
+            }
+        }
+        freed
+    }
+
     /// Change the permissions of the 4 KiB leaf at `va` in place (the frame stays): returns the old permissions, or `None` if nothing is
     /// mapped there (or a huge page is: not ours to change one page at a time). The caller flushes the translations that a
     /// permission it took away may still be cached under, on every hart.
