@@ -588,6 +588,9 @@ struct VmoSlot {
     dying: Option<DyingVmo>,
     /// The next slot with a dying VMO (index + 1, 0 for none).
     dying_next: u32,
+    /// The next free slot (index + 1, 0 for none), while this one is on the free list (`Vmos::free_head`): the free list is threaded through the
+    /// free slots themselves, so it never allocates (T305 A). A slot on it holds no VMO and is not dying.
+    free_next: u32,
 }
 
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
@@ -616,6 +619,11 @@ struct SlotTable {
 
 /// Slots in a chunk of a `SlotTable`.
 const SLOT_CHUNK: usize = 64;
+
+/// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for (OD203, T305 A; `kcore/tests/vmo_table_alloc.rs`
+/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, so it stays below a chunk up to about 65,000 VMOs and grows past it
+/// slowly (48 KiB at 2,048 chunks).
+pub const VMO_SLOT_CHUNK_BYTES: usize = SLOT_CHUNK * core::mem::size_of::<VmoSlot>();
 
 impl SlotTable {
     fn len(&self) -> usize {
@@ -667,6 +675,7 @@ impl SlotTable {
                 vmo: None,
                 dying: None,
                 dying_next: 0,
+                free_next: 0,
             });
             self.len = self.len.saturating_add(1);
         }
@@ -702,7 +711,10 @@ pub struct Vmos {
     /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is never valid again. A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
     slots: SlotTable,
-    free: alloc::vec::Vec<u32>,
+    /// The first free slot (index + 1, 0 for none); each free slot names the next (`VmoSlot::free_next`). Threaded through the slots, not a `Vec` of
+    /// indices, so that the free list asks the heap for nothing however many VMOs come and go (T305 A, after OD203: a `Vec` of 4 bytes a slot
+    /// doubled as the table once did). A slot retired at the end of its generation (CNT1) is never put on it.
+    free_head: u32,
     live: usize,
     /// Pages held by live DMA VMOs.
     dma_pages: u64,
@@ -744,33 +756,22 @@ impl Vmos {
 
     /// Make room for one more VMO, in memory: after `Ok`, `create`, `create_in` and `create_physical` do not allocate for their
     /// own bookkeeping, and destroying any VMO never does (KT9).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len()
     pub fn reserve_one(&mut self) -> Result<(), abi::status::Status> {
         self.reserve_n(1)
     }
 
     /// `reserve_one` for `n` VMOs at once (a SNAPSHOT child makes two: itself and the hidden node).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len(); n is 1 or 2
+    /// The free list needs no room (it is threaded through the free slots), so the slot table's chunk ahead is all there is to make.
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        let no_memory = |_| abi::status::Status::NoMemory;
-        self.slots.try_reserve(n)?;
-        self.free
-            .try_reserve(self.slots.len() + n - self.free.len())
-            .map_err(no_memory)
+        self.slots.try_reserve(n)
     }
 
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the index is below 2^32 (slots are bounded by the object quota)
     fn place(&mut self, vmo: Vmo) -> u64 {
         // (the VMO is moved into its slot, not wrapped in a temporary first: it is a quarter of a KiB, KT13)
-        let i = match self.free.pop() {
-            Some(i) if (i as usize) < self.slots.len() => i as usize,
-            other => {
-                // (`other` is never a free index past the table: a free index is a slot)
-                if let Some(i) = other {
-                    self.free.push(i);
-                }
-                self.new_slot()
-            }
+        let i = match self.pop_free() {
+            Some(i) => i,
+            None => self.new_slot(),
         };
         self.live += 1;
         let Some(slot) = self.slots.get_mut(i) else {
@@ -893,10 +894,36 @@ impl Vmos {
         Some((i, retire))
     }
 
+    /// Put slot `i` (empty, not dying) on the free list, unless it is retired (CNT1: its generation is exhausted, so it is never handed out again).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices fit u32 with one to spare (bounded by the object quota)
     fn free_slot(&mut self, i: usize, retire: bool) {
-        if !retire {
-            self.free.push(i as u32);
+        if retire {
+            return;
         }
+        let head = self.free_head;
+        if let Some(slot) = self.slots.get_mut(i) {
+            debug_assert!(
+                slot.vmo.is_none() && slot.dying.is_none(),
+                "a free slot is empty"
+            );
+            slot.free_next = head;
+            self.free_head = i as u32 + 1;
+        }
+    }
+
+    /// Take the first slot off the free list: its index.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free_head - 1 is a slot of the table (a free slot is never removed from it)
+    fn pop_free(&mut self) -> Option<usize> {
+        let i = (self.free_head as usize).checked_sub(1)?;
+        let slot = self.slots.get_mut(i);
+        debug_assert!(
+            slot.as_ref()
+                .is_some_and(|s| s.vmo.is_none() && s.dying.is_none()),
+            "the free list's head is an empty slot of the table"
+        );
+        let slot = slot?;
+        self.free_head = core::mem::replace(&mut slot.free_next, 0);
+        Some(i)
     }
 
     // ---- the lists of mappings (T207 ML1): kept by `AddressSpace`, which calls these with its own owner id ----
