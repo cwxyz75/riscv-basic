@@ -23,6 +23,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
             vmo: 2,
             page: 3,
         }),
+        FaultError::Uncommitted,
     ];
     all.into_iter()
         .map(|e| {
@@ -34,6 +35,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
                 FaultError::Quota => "Quota",
                 FaultError::MapFailed(_) => "MapFailed",
                 FaultError::NeedPager(_) => "NeedPager",
+                FaultError::Uncommitted => "Uncommitted",
             };
             (name, e)
         })

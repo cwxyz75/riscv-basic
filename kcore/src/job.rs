@@ -174,6 +174,9 @@ pub enum JobError {
     Exceeded,
     /// `MAX_JOBS` jobs exist.
     TooManyJobs,
+    /// The charge is within every job's limit but would take the machine's committed pages past its commit limit (RAM less the kernel's
+    /// reserve, OD192): the machine has no memory to give.
+    NoCommit,
 }
 
 impl JobError {
@@ -182,7 +185,7 @@ impl JobError {
     pub const fn status(self) -> abi::status::Status {
         match self {
             JobError::Exceeded => abi::status::Status::Quota,
-            JobError::TooManyJobs => abi::status::Status::NoMemory,
+            JobError::TooManyJobs | JobError::NoCommit => abi::status::Status::NoMemory,
             JobError::NoSuchJob => abi::status::Status::BadState,
         }
     }
@@ -243,9 +246,9 @@ pub struct Jobs {
     recs: Vec<Option<Rec>>,
     free: Vec<u32>,
     live: usize,
-    /// Page charges that no frame backs yet: the pages the address spaces have prepaid (`aspace::Reservation`), summed (T294: the frame ledger's
-    /// audit subtracts them from the root's page usage to get the pages that hold frames).
-    prepaid: u64,
+    /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
+    /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it.
+    commit_limit: u64,
 }
 
 impl Default for Jobs {
@@ -273,23 +276,32 @@ impl Jobs {
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: Vec::with_capacity(MAX_JOBS),
             live: 1,
-            prepaid: 0,
+            commit_limit: UNLIMITED,
         }
     }
 
-    /// Pages charged to jobs as usage that sit in address spaces' prepaid pools, not in any VMO (and so back no frame yet).
-    pub fn prepaid(&self) -> u64 {
-        self.prepaid
+    /// The machine's commit limit in pages.
+    pub fn commit_limit(&self) -> u64 {
+        self.commit_limit
     }
 
-    /// `n` pages joined a prepaid pool (called by `aspace::Reservation`).
-    pub(crate) fn prepaid_add(&mut self, n: u64) {
-        self.prepaid = self.prepaid.saturating_add(n);
+    /// Set the machine's commit limit (at boot: RAM frames less the kernel's reserve). Usage above a new limit is not an error: later charges fail
+    /// until usage is back under it.
+    pub fn set_commit_limit(&mut self, pages: u64) {
+        self.commit_limit = pages;
     }
 
-    /// `n` pages left a prepaid pool (spent on a frame, or given back).
-    pub(crate) fn prepaid_sub(&mut self, n: u64) {
-        self.prepaid = self.prepaid.saturating_sub(n);
+    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1).
+    pub fn committed(&self) -> u64 {
+        self.rec(JobId::ROOT).map_or(0, |r| r.usage.pages)
+    }
+
+    /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
+    pub fn commit_room(&self) -> u64 {
+        match self.commit_limit {
+            UNLIMITED => UNLIMITED,
+            l => l.saturating_sub(self.committed()),
+        }
     }
 
     fn rec(&self, id: JobId) -> Option<&Rec> {
@@ -512,6 +524,10 @@ impl Jobs {
             }
             cur = rec.parent;
         }
+        // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
+        if r == Resource::Pages && n > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
         let mut cur = Some(id);
         while let Some(c) = cur {
             let rec = self.rec_mut(c).expect("checked above");
@@ -525,6 +541,9 @@ impl Jobs {
     /// chain (`u64::MAX` if nothing limits it).
     pub fn room(&self, id: JobId, r: Resource) -> u64 {
         let mut room = UNLIMITED;
+        if r == Resource::Pages {
+            room = self.commit_room();
+        }
         let mut cur = Some(id);
         while let Some(c) = cur {
             let Some(rec) = self.rec(c) else { return 0 };

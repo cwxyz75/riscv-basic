@@ -73,7 +73,7 @@ fn a_chunked_teardown_gives_back_exactly_what_a_whole_one_does() {
             steps += 1;
             assert!(steps < 10_000, "budget {budget}: the teardown does not end");
         }
-        a.finish_destroy_user(&mut mm, &mut jobs);
+        a.finish_destroy_user(&mut mm);
         let got = finish(&mut mm, &mut vmos, &mut jobs, &ids);
         assert_eq!(
             got, want,

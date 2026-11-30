@@ -139,7 +139,7 @@ impl W {
         h.0
     }
     fn vmo(&mut self, pages: u64, job: JobId) -> u64 {
-        let id = self.vmos.create_in(&mut self.jobs, pages, job);
+        let id = self.vmos.create_in(&mut self.jobs, pages, job).unwrap();
         let p = self.procs.get_mut(&1).unwrap();
 
         ipc::vmo_object_create_in(
@@ -153,7 +153,14 @@ impl W {
     }
     /// Like `vmo`, with the VMO's id too (the tests that look inside the store).
     fn vmo_and_id(&mut self, pages: u64, job: JobId) -> (u64, u64) {
-        let id = self.vmos.create_in(&mut self.jobs, pages, job);
+        self.vmo_and_id_with(pages, job, false)
+    }
+    /// `vmo_and_id`, a RESERVE VMO if `reserve` (charged for what is committed, and a decommit gives the charge back, OD192).
+    fn vmo_and_id_with(&mut self, pages: u64, job: JobId, reserve: bool) -> (u64, u64) {
+        let id = self
+            .vmos
+            .create_with(&mut self.jobs, pages, job, reserve)
+            .unwrap();
         let p = self.procs.get_mut(&1).unwrap();
         let h = ipc::vmo_object_create_in(
             &mut self.objs,
@@ -344,19 +351,15 @@ fn process_map_argument_errors() {
 fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused() {
     let (mut w, ph) = world();
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let v = w.vmo(2, other);
-    // charged to a job that is neither the caller's nor the target's: it must already be committed
+    // an ordinary VMO is paid for whole when it is made: a stranger's maps without being committed (OD192)
+    let plain = w.vmo(2, other);
+    w.ok(nr::PROCESS_MAP, [ph, plain, VA + 0x20_0000, 0, 2 * 4096, R]);
+    // a RESERVE one is charged for what is committed: charged to a job that is neither the caller's nor the target's, it must already be committed
+    let (v, id) = w.vmo_and_id_with(2, other, true);
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]),
         Status::BadState
     );
-    let id = match w
-        .objs
-        .get(w.procs[&1].handles.get(abi::Handle(v)).unwrap().obj)
-    {
-        Some(ipc::KObj::Vmo(id)) => *id,
-        _ => unreachable!(),
-    };
     w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 2).unwrap();
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
     // a target that has ended, or been killed
@@ -935,7 +938,7 @@ fn decommit_takes_the_pages_from_every_mapping_and_asks_for_the_shootdown_only_w
 ) {
     let (mut w, ph) = world();
     let ph1 = w.handle_to(1);
-    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
     // committed but mapped nowhere: nothing to drop, no shootdown
     w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
     let before = w.mm.db.free_count();
@@ -974,7 +977,7 @@ fn a_mapping_in_another_job_stops_a_decommit_and_a_shrink_but_not_a_grow() {
     // process 2 lives in another job than the VMO's
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.procs.get_mut(&2).unwrap().job = other;
-    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, true);
     w.vmos.set_resizable(id);
     w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);

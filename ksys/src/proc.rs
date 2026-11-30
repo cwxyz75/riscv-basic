@@ -286,19 +286,22 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
         return Err(Status::BadState);
     }
     if count > 0 {
-        // V1 (INVARIANTS): a process of another job than the VMO's holds its mapping on the promise that touching it never fails on the
-        // VMO's job and never ends it; taking pages from under such a mapping would break that (a touch would charge the VMO's job, or
-        // fault past a new end). The holder's own job may take pages back; a stranger's mapping stops the call.
+        // V1 (INVARIANTS): a process of another job than the VMO's holds its mapping on the promise that touching it never ends it; taking pages
+        // from under such a mapping would break that when a touch past a new end, or of a page of a RESERVE or pager's VMO that goes, is a fault.
+        // An ordinary VMO that is only decommitted is paid for whole and keeps its charge (its pages read as zeros and fault in again), so the
+        // promise holds without the check (OD192). The holder's own job may take pages back; a stranger's mapping stops the call.
         let vmo_job = c.vmos.job_of(id).ok_or(Status::BadHandle)?;
-        if c.vmos.maps_other_job(id, first, count, vmo_job, &|o| {
-            c.procs.get(&o).map(|p| p.job)
-        }) {
+        if (new_size.is_some() || c.vmos.is_tracked(id))
+            && c.vmos.maps_other_job(id, first, count, vmo_job, &|o| {
+                c.procs.get(&o).map(|p| p.job)
+            })
+        {
             return Err(Status::BadState);
         }
     }
     match c
         .vmos
-        .range_begin(id, first, first.saturating_add(count), new_size)
+        .range_begin(c.jobs, id, first, first.saturating_add(count), new_size)
     {
         Ok(true) => Ok(Some(RangeCall { id })),
         Ok(false) => Ok(None),
@@ -428,15 +431,11 @@ pub fn vmo_range_finish<M: PhysMem, X: Machine>(
     batch: &mut RangeBatch,
 ) -> Result<bool, Status> {
     let PCtx {
-        mm,
-        vmos,
-        jobs,
-        machine,
-        ..
+        mm, vmos, machine, ..
     } = c;
-    let _ = (n, &machine);
+    let _ = (n, call, &machine);
     let got = batch.frames.get(..batch.n).unwrap_or(&[]);
-    vmos.range_free(mm, jobs, call.id, got);
+    vmos.range_free(mm, got);
     match batch.err {
         Some(e) => Err(range_status(e)),
         None => Ok(batch.done),

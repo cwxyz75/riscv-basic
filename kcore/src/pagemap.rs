@@ -6,7 +6,8 @@
 use crate::fmap::FMap;
 use crate::frame::Pfn;
 
-const CHUNK: u64 = 64;
+/// Pages in one leaf.
+pub const CHUNK: u64 = 64;
 const NONE: u64 = u64::MAX;
 /// A page that is explicitly empty: it reads as zeros whatever an ancestor holds, and has no frame (MM8: a decommit in a VMO that inherits).
 const HOLE: u64 = u64::MAX - 1;

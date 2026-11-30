@@ -283,9 +283,10 @@ real exhaustion of the machine, QUOTA only a job at its limit (OD188); SHOULD_WA
 | `Denied`: the region does not allow the access | INVALID_ARGS |
 | `VmoGone`: the region's VMO was destroyed and the page never mapped | INVALID_ARGS |
 | `MapFailed`: the page table refused the mapping for a reason other than memory | INVALID_ARGS |
-| `NoMemory`: no frame for a commit or a copy-on-write copy, or for a page-table frame | NO_MEMORY |
+| `NoMemory`: no frame for a commit or a copy-on-write copy, or for a page-table frame (committed memory always has its frame: OD192, so only a kernel allocation outside the commit, or a test machine below its commit limit, meets this) | NO_MEMORY |
 | `Quota`: the job of the VMO (or a job above it) is at its page or kernel-byte limit (OD188) | QUOTA |
 | `NeedPager`: a page of a pager's VMO that nobody has supplied | SHOULD_WAIT |
+| `Uncommitted`: a page of a RESERVE VMO that `vmo_commit` has not committed (OD192) | INVALID_ARGS |
 
 **Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
 reply of `channel_call` find what they would deliver, check the destinations against it, copy it out, and only then remove it from the

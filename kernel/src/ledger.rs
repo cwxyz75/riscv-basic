@@ -6,19 +6,24 @@
 //! kernel's own table, the kernel stacks' pages, the heap (grown pages, slabs, pool) and the IOMMU's structures; one more term, the
 //! `baseline`, is what boot left that none of those count (read once, before the first process runs).
 //!
-//! **The charged side** (the root job's usage, which holds every job's): `Pages` is the frames the VMOs hold, the DMA VMOs' pages, what
-//! the address spaces have prepaid (no frame yet), the page-table estimate each process was charged (an upper bound of the tables it
-//! holds: charging them exactly, at `process_map`, is T297's item 6), and four pages for each user thread (its kernel stack).
+//! **The charged side** (the root job's usage, which holds every job's): `Pages` is the pages the VMOs are charged (an ordinary VMO its whole size
+//! from the call that made it, a RESERVE VMO the pages `vmo_commit` committed, a pager's VMO the pages supplied: OD192, T297; a frame is taken when a
+//! page is touched, with nothing more charged, so a frame may not be there yet), the DMA VMOs' pages, the page-table estimate each process was
+//! charged (an upper bound of the tables it holds), and four pages for each user thread (its kernel stack). The machine commits no more than
+//! its commit limit (RAM less the kernel's reserve, `init`), so every page charged can be backed.
 //!
-//! Three identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
+//! Four identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
 //! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
 //! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
 //! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
 //! waited out (`heap::pool_moves`):
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
-//! * **L2, no frame without a payer**: `pages_used == vmo + dma + prepaid + table_charge + 4 * threads`.
+//! * **L2, no frame without a payer**: `pages_used == charged + dma + table_charge + 4 * threads`.
 //! * **L3, a table is never bigger than its charge**: for each process, the table frames it holds are at most the pages it was charged for them.
+//! * **L4, every committed page can be backed**: the pages charged and not yet backed by a frame (`pages_used` less the frames VMOs, DMA VMOs, tables
+//!   and kernel stacks hold) are at most the free frames. (The kernel's own memory, the heap above all, is outside the commit: it fits in the reserve.)
+//!   And no VMO's frames pass what the VMOs are charged: `vmo <= charged`.
 //!
 //! The kernel's heap is in bytes, not frames, and its high-water and retained capacity make an absolute bound meaningless; what each kind of
 //! record holds is charged (`kcore::job::THREAD_RECORD_BYTES` and the like) and the suite's `kernel_records_are_charged_for_what_they_hold`
@@ -43,8 +48,11 @@ pub struct Terms {
     pub heap: u64,
     pub iommu: u64,
     pub pages_used: u64,
-    pub prepaid: u64,
+    /// The pages the VMOs are charged for (`Vmos::charged_pages`).
+    pub charged: u64,
     pub table_charge: u64,
+    /// Frames free (in the database or in a hart's cache).
+    pub free: u64,
     pub threads: u64,
     pub kernel_bytes: u64,
     pub processes: u64,
@@ -63,8 +71,9 @@ impl Terms {
         heap: 0,
         iommu: 0,
         pages_used: 0,
-        prepaid: 0,
+        charged: 0,
         table_charge: 0,
+        free: 0,
         threads: 0,
         kernel_bytes: 0,
         processes: 0,
@@ -174,12 +183,13 @@ fn read_books(t: &mut Terms, s: &ksys::UserState) {
     let free = k.mm.db.free_count() as u64;
     t.vmo = k.vmos.frames_held();
     t.dma = k.vmos.dma_frames();
-    t.prepaid = k.jobs.prepaid();
+    t.charged = k.vmos.charged_pages();
     let u = k.jobs.usage(JobId::ROOT).unwrap_or_default();
     t.pages_used = u.get(Resource::Pages);
     t.threads = u.get(Resource::Threads);
     t.kernel_bytes = u.get(Resource::KernelBytes);
     t.in_use = total - free - kmem::cached_frames() as u64;
+    t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();
 }
 
@@ -210,7 +220,25 @@ pub fn init() {
         }
     };
     BASELINE_FRAMES.store(t.in_use as i64 - owned(&t), Ordering::Relaxed);
+    set_commit_limit(&t);
     READY.store(true, Ordering::Release);
+}
+
+/// The kernel's own reserve, outside the commit (OD192): an eighth of RAM, and at least this many frames. The heap, the kernel's table, the IOMMU's
+/// structures and what boot left live in it; L4 says when it is not enough.
+const RESERVE_MIN_FRAMES: u64 = 4096;
+const RESERVE_DIVISOR: u64 = 8;
+
+/// The machine's commit limit, from the books at the end of boot (KERNEL-V1-SPEC 4.7, OD192): what is charged now, and every free frame no charge is
+/// waiting for, less the kernel's reserve. A page charged after this can be backed, and a call that would pass it is refused (NO_MEMORY).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40
+fn set_commit_limit(t: &Terms) {
+    let total = t.in_use + t.free;
+    let reserve = (total / RESERVE_DIVISOR).max(RESERVE_MIN_FRAMES);
+    let backed = t.vmo + t.dma + t.user_tables + t.kstack;
+    let unbacked = t.pages_used.saturating_sub(backed);
+    let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
+    kmem::get().jobs.set_commit_limit(t.pages_used + room);
 }
 
 /// Frames the terms account for (everything but the baseline).
@@ -230,6 +258,9 @@ pub fn check(t: &Terms) -> Result<(), u64> {
     if t.table_over != 0 {
         return Err(3);
     }
+    if l4(t) > 0 {
+        return Err(5);
+    }
     Ok(())
 }
 
@@ -243,7 +274,16 @@ fn l1(t: &Terms) -> i64 {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
 fn l2(t: &Terms) -> i64 {
     t.pages_used as i64
-        - (t.vmo + t.dma + t.prepaid + t.table_charge + t.threads * ksys::KSTACK_PAGES) as i64
+        - (t.charged + t.dma + t.table_charge + t.threads * ksys::KSTACK_PAGES) as i64
+}
+
+/// Pages charged with no frame yet, beyond the frames free (a positive number is a commit that could not be backed), and frames VMOs hold beyond what
+/// they are charged (also positive when it is wrong): the larger of the two.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts below 2^40 as i64
+fn l4(t: &Terms) -> i64 {
+    let backed = t.vmo + t.dma + t.user_tables + t.kstack;
+    let unbacked = t.pages_used as i64 - backed as i64;
+    (unbacked - t.free as i64).max(t.vmo as i64 - t.charged as i64)
 }
 
 /// Say what one reading found, to the console (a function for each identity, so that no frame of this module is large).
@@ -251,6 +291,7 @@ fn report(t: &Terms, code: u64) {
     match code {
         1 => report_l1(t),
         2 => report_l2(t),
+        5 => report_l4(t),
         _ => report_l3(t),
     }
 }
@@ -291,8 +332,8 @@ fn report_l2(t: &Terms) {
     );
     let _ = writeln!(
         c,
-        "ledger:   VMOs {}, DMA {}, prepaid {}",
-        t.vmo, t.dma, t.prepaid
+        "ledger:   VMOs charged {} (they hold {} frames), DMA {}",
+        t.charged, t.vmo, t.dma
     );
     let _ = writeln!(
         c,
@@ -300,6 +341,25 @@ fn report_l2(t: &Terms) {
         t.table_charge,
         t.threads,
         ksys::KSTACK_PAGES
+    );
+}
+
+#[inline(never)]
+fn report_l4(t: &Terms) {
+    use core::fmt::Write;
+    let mut c = crate::console::Console;
+    let _ = writeln!(
+        c,
+        "ledger: L4: {} pages charged against {} frames held by VMOs, DMA, tables and stacks, {} frames free: {:+} beyond",
+        t.pages_used,
+        t.vmo + t.dma + t.user_tables + t.kstack,
+        t.free,
+        l4(t)
+    );
+    let _ = writeln!(
+        c,
+        "ledger:   VMOs charged {} and hold {} frames",
+        t.charged, t.vmo
     );
 }
 

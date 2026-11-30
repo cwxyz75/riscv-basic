@@ -396,6 +396,7 @@ fn error_code(e: FaultError) -> u64 {
         FaultError::MapFailed(_) => 4,
         // (the kernel's own table has no pagers)
         FaultError::NeedPager(_) => 5,
+        FaultError::Uncommitted => 7,
     }
 }
 
@@ -412,6 +413,7 @@ pub fn expect_refused(access: impl FnOnce()) -> Option<Refused> {
         2 => FaultError::VmoGone,
         3 => FaultError::NoMemory,
         6 => FaultError::Quota,
+        7 => FaultError::Uncommitted,
         4 => FaultError::MapFailed(kcore::pagetable::MapError::AlreadyMapped),
         _ => return None,
     };
