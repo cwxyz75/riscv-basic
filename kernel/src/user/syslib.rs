@@ -123,6 +123,13 @@ pub(super) fn map_into(
         lib.span,
     )
     .ok_or(Status::NoMemory)?;
+    // (the segments' region records, charged to the process's job before anything is mapped: T297)
+    if let Err(e) = aspace.reserve_regions(jobs, lib.segs.len()) {
+        return Err(match e {
+            kcore::aspace::RegionError::Quota => Status::Quota,
+            _ => Status::NoMemory,
+        });
+    }
     for (i, s) in lib.segs.iter().enumerate() {
         let mapped = map_segment(mm, vmos, jobs, job, aspace, (base + s.first * 4096, s));
         if let Err(e) = mapped {
@@ -134,6 +141,7 @@ pub(super) fn map_into(
                 aspace,
                 (base, lib.span, lib.segs.get(..i).unwrap_or_default()),
             );
+            aspace.settle_regions(jobs);
             return Err(match e {
                 kcore::aspace::RegionError::Quota => Status::Quota,
                 _ => Status::NoMemory,

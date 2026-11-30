@@ -512,7 +512,9 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
 ) -> Result<UnmapCall, Status> {
     let tpid = managed_target(c.objs, c.procs, c.me, a[0])?;
     ready_target(c.procs, c.jobs, tpid)?;
-    let PCtx { procs, vmos, .. } = c;
+    let PCtx {
+        procs, vmos, jobs, ..
+    } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     // length 0: the region that starts at `vaddr`, whole (the original call). Otherwise (MM7) every page of `[vaddr, vaddr + length)`:
     // holes are fine, regions are split at the edges.
@@ -534,15 +536,20 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     if !in_user_range(a[1], a[2]) || in_stack_arena(a[1], a[2]) {
         return Err(Status::InvalidArgs);
     }
-    target
-        .aspace
-        .held_mut()
-        .unmap_begin(vmos, a[1], a[2])
-        .map_err(|x| match x {
+    // (the records of the halves a split makes are charged before anything changes: T297)
+    let aspace = target.aspace.held_mut();
+    let splits = aspace.splits_for(a[1], a[2]);
+    aspace
+        .reserve_regions(jobs, splits)
+        .map_err(region_status)?;
+    if let Err(x) = aspace.unmap_begin(vmos, a[1], a[2]) {
+        aspace.settle_regions(jobs);
+        return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
-        })?;
+        });
+    }
     Ok(UnmapCall {
         tpid,
         start: a[1],
@@ -599,6 +606,7 @@ pub fn process_unmap_end<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: U
     if let Some(target) = procs.get_mut(&call.tpid) {
         let pages = call.end.saturating_sub(call.start) / 4096;
         let job = target.job;
+        target.aspace.held_mut().settle_regions(jobs);
         let freed = target
             .aspace
             .held_mut()
@@ -1099,14 +1107,20 @@ fn map_commit<M: PhysMem>(
     }
     // The page tables the region's pages are touched through are built and charged now, exactly (T297, OD192): a touch needs no frame for one.
     let job = target.job;
+    // (and its region's record, charged as kernel bytes: T297)
     target
         .aspace
         .held_mut()
+        .reserve_regions(jobs, 1)
+        .map_err(region_status)?;
+    if let Err(x) = target
+        .aspace
+        .held_mut()
         .reserve_tables(mm, jobs, job, vaddr, length / 4096)
-        .map_err(|x| match x {
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            _ => Status::NoMemory,
-        })?;
+    {
+        target.aspace.held_mut().settle_regions(jobs);
+        return Err(region_status(x));
+    }
     if let Err(x) = target.aspace.held_mut().map_region_max(
         vmos,
         vaddr,
@@ -1121,6 +1135,7 @@ fn map_commit<M: PhysMem>(
             .held_mut()
             // (no shootdown: the tables were built under this AS lock and nothing could walk them before it is let go, so no hart caches them)
             .release_tables(mm, jobs, job, vaddr, length / 4096);
+        target.aspace.held_mut().settle_regions(jobs);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
@@ -1509,14 +1524,22 @@ fn clone_tables<M: PhysMem>(
     jobs: &mut Jobs,
     (vaddr, pages, job): (u64, u64, JobId),
 ) -> Result<(), Status> {
-    target
-        .aspace
-        .held_mut()
+    let aspace = target.aspace.held_mut();
+    aspace.reserve_regions(jobs, 1).map_err(region_status)?;
+    aspace
         .reserve_tables(mm, jobs, job, vaddr, pages)
-        .map_err(|x| match x {
-            kcore::aspace::RegionError::Quota => Status::Quota,
-            _ => Status::NoMemory,
+        .map_err(|x| {
+            aspace.settle_regions(jobs);
+            region_status(x)
         })
+}
+
+/// The status a refused charge of a region or its tables is: QUOTA for the job's limit, NO_MEMORY for the machine's.
+fn region_status(x: kcore::aspace::RegionError) -> Status {
+    match x {
+        kcore::aspace::RegionError::Quota => Status::Quota,
+        _ => Status::NoMemory,
+    }
 }
 
 /// The region mapped in `target` at `vaddr`; on an error its page tables are given back (T297). A frame of its own (KT13).
@@ -1540,6 +1563,7 @@ fn clone_place<M: PhysMem>(
             .aspace
             .held_mut()
             .release_tables(mm, jobs, job, vaddr, region.pages);
+        target.aspace.held_mut().settle_regions(jobs);
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
@@ -1576,7 +1600,7 @@ fn clone_map<M: PhysMem, X: Machine>(
             let _ = vmos.release(mm, jobs, c);
         }
     };
-    // (the page tables of the region, built and charged to the target's job now: T297)
+    // (the region's record and its page tables, charged to the target's job now: T297)
     if let Err(x) = clone_tables(target, mm, jobs, (vaddr, region.pages, target_job)) {
         undo(mm, vmos, jobs);
         return Err(x);

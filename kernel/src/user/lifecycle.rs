@@ -234,11 +234,12 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             // (the frame ledger counts it until its job is credited: T294)
             // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
             // touch builds no table)
-            let charge = {
+            let (charge, regions) = {
                 let _as = klock::aslock::AsCell::hold(&p.aspace);
-                p.aspace.held_ref().table_pages().saturating_add(1)
+                let a = p.aspace.held_ref();
+                (a.table_pages().saturating_add(1), a.regions_paid())
             };
-            crate::ledger::dying_begin(pid, p.aspace.root(), charge);
+            crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
             if !p.live_tids.is_empty() {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
@@ -328,6 +329,8 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
 const TEARDOWN_CHUNK: u64 = 64;
+/// The page tables one slice of a teardown frees (the tables of a huge sparse mapping go in slices too: T297, X4).
+const TEARDOWN_TABLES: u64 = 64;
 
 /// Free the memory of a process that is gone from the table (L19). **No big kernel lock**: the process is private to this thread (nothing can fault in
 /// its space, no call can name it), so what is left is the memory locks, taken for one chunk of at most `TEARDOWN_CHUNK` pages at a time and let go
@@ -374,8 +377,25 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace) {
         }
         irq::window();
     }
+    crate::ledger::dying_tables_freeing(pid);
+    loop {
+        // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
+        let was = irq::save_and_disable();
+        let done = {
+            let k = kmem::mem();
+            let done = aspace.destroy_tables_chunk(k.mm, TEARDOWN_TABLES);
+            crate::smp::shootdown();
+            done
+        };
+        irq::restore(was);
+        irq::without(|| {});
+        if done {
+            break;
+        }
+        irq::window();
+    }
     {
-        // the tables go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
+        // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
         {
             let k = kmem::mem();
@@ -436,10 +456,13 @@ fn teardown_vmos(process: &mut Process) {
 fn teardown_credits(pid: u64, process: &Process) {
     let k = kmem::mem();
     // (the root and the tables of its regions, as `teardown_take` counted them)
+    let (pages, regions) = crate::ledger::dying_charge(pid);
+    k.jobs.credit(process.job, Resource::Pages, pages);
+    // (the records of the regions it still had: T297)
     k.jobs.credit(
         process.job,
-        Resource::Pages,
-        crate::ledger::dying_charge(pid),
+        Resource::KernelBytes,
+        regions.saturating_mul(kcore::job::REGION_RECORD_BYTES),
     );
     k.jobs.credit(
         process.job,

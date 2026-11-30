@@ -144,7 +144,9 @@ fn publish<M: PhysMem>(
         }
     };
     // (a pooled cell is held by the pool alone, so arming cannot fail)
-    let armed = AsCell::arm(&mut record.aspace, pid, AddressSpace::new_owned(table, pid));
+    let mut aspace = AddressSpace::new_owned(table, pid);
+    aspace.set_meter(job); // (its regions' records and tables are charged to the process's job: T297)
+    let armed = AsCell::arm(&mut record.aspace, pid, aspace);
     debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");
     record.obj = Some(obj);
     procs.insert_reserved(pid, record);

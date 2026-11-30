@@ -99,13 +99,18 @@ const DYING: usize = 128;
 static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// 1 once the process's tables are being freed in slices (what they hold is at most what they were charged until they are all gone).
+static D_FREEING: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+/// The region records it was charged as kernel bytes (credited with its job at `dying_end`).
+static D_REGIONS: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
 
 /// Process `pid` leaves the process table (`teardown_take`, under the object lock) with the root of its table and the table frames it was charged.
-pub fn dying_begin(pid: u64, root: u64, charge: u64) {
+pub fn dying_begin(pid: u64, root: u64, (charge, regions): (u64, u64)) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == 0 {
             D_ROOT[i].store(root, Ordering::Release);
             D_CHARGE[i].store(charge, Ordering::Release);
+            D_REGIONS[i].store(regions, Ordering::Release);
             D_PID[i].store(pid, Ordering::Release);
             return;
         }
@@ -114,13 +119,25 @@ pub fn dying_begin(pid: u64, root: u64, charge: u64) {
 }
 
 /// The table frames dying process `pid` was charged (the root and the tables of its regions), until its job is credited.
-pub fn dying_charge(pid: u64) -> u64 {
+pub fn dying_charge(pid: u64) -> (u64, u64) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == pid {
-            return D_CHARGE[i].load(Ordering::Acquire);
+            return (
+                D_CHARGE[i].load(Ordering::Acquire),
+                D_REGIONS[i].load(Ordering::Acquire),
+            );
         }
     }
-    0
+    (0, 0)
+}
+
+/// The tables of dying process `pid` begin to be freed, a slice at a time (`teardown_mappings`, under the memory locks).
+pub fn dying_tables_freeing(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_FREEING[i].store(1, Ordering::Release);
+        }
+    }
 }
 
 /// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
@@ -137,6 +154,8 @@ pub fn dying_end(pid: u64) {
     for i in 0..DYING {
         if D_PID[i].load(Ordering::Acquire) == pid {
             D_CHARGE[i].store(0, Ordering::Release);
+            D_REGIONS[i].store(0, Ordering::Release);
+            D_FREEING[i].store(0, Ordering::Release);
             D_ROOT[i].store(0, Ordering::Release);
             D_PID[i].store(0, Ordering::Release);
         }
@@ -173,7 +192,8 @@ fn read_dying(t: &mut Terms) {
         t.user_tables += frames;
         t.table_charge += charged;
         // (exact: the tables a dying process still has are the tables it was charged for, until they are freed all at once)
-        if root != 0 && frames != charged {
+        let freeing = D_FREEING[i].load(Ordering::Acquire) != 0;
+        if root != 0 && (frames > charged || (!freeing && frames != charged)) {
             t.table_over += frames.abs_diff(charged);
         }
     }

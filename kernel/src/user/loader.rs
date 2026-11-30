@@ -33,6 +33,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let table =
         PageTable::new_with_kernel_half(k.mm, &kmem::kernel_table()).ok_or(LoadError::NoMemory)?;
     let mut aspace = AddressSpace::new(table);
+    aspace.set_meter(JobId::ROOT); // (T297: its regions' records and tables are charged, to the root job)
     let mut vmo_ids: Vec<u64> = Vec::new();
     // HD2: a static-PIE is placed at a random base in the mapping arena (the span reserved by the first fit among random tries), its stack at a random
     // place in the stack arena (a guard page below and above), and its relocations applied to the copy of each segment before it is mapped. An `ET_EXEC` image
@@ -74,6 +75,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .map_err(|_| LoadError::NoMemory)?;
             // (the page tables are built and charged to the root job as `process_map` does it, exactly: T297)
             aspace
+                .reserve_regions(k.jobs, 1)
+                .map_err(|_| LoadError::NoMemory)?;
+            aspace
                 .reserve_tables(k.mm, k.jobs, JobId::ROOT, first * 4096, end - first)
                 .map_err(|_| LoadError::NoMemory)?;
             aspace
@@ -85,6 +89,9 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             .create_in(k.jobs, STACK_PAGES, JobId::ROOT)
             .map_err(|_| LoadError::NoMemory)?;
         vmo_ids.push(stack);
+        aspace
+            .reserve_regions(k.jobs, 1)
+            .map_err(|_| LoadError::NoMemory)?;
         aspace
             .reserve_tables(
                 k.mm,

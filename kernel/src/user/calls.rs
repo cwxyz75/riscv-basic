@@ -314,7 +314,11 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
             let _ = part(true);
             Ok((None, None))
         }
-        Err(e) => bad(e),
+        Err(e) => {
+            // (the end runs on every path: what the unmap did not finish is given back, and a target that is gone has nothing to give: T297)
+            let _ = part(true);
+            bad(e)
+        }
     }
 }
 

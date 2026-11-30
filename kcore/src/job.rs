@@ -29,6 +29,9 @@ pub const THREAD_RECORD_BYTES: u64 = 4096;
 pub const PROCESS_RECORD_BYTES: u64 = 1024;
 /// The same for one VMO record (the slot and its page index), charged with the VMO object.
 pub const VMO_RECORD_BYTES: u64 = 512;
+/// The same for one region of an address space (its entry in the region map and its entry in the VMO's list of mappings: about 200 bytes measured), charged
+/// to the process's job while the region exists (T297).
+pub const REGION_RECORD_BYTES: u64 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JobId(u32);

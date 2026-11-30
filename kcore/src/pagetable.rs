@@ -346,6 +346,45 @@ impl<F: PageTableFormat> PageTable<F> {
         let _ = mm.db.dec(self.root);
     }
 
+    /// Free up to `budget` tables of the lower (user) half, deepest first, clearing the entries that led to them, and say whether none is left (the
+    /// root stays: `destroy_user` frees it, and anything left, in a short last step). For a table whose user leaves are all unmapped already: a
+    /// dying process's teardown runs it in slices so that no section is proportional to the tables it built (T297, X4).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: indices are below 512; level decreases only while it is above 0; the budget is checked before it is spent
+    pub fn free_user_tables_step<M: PhysMem>(&mut self, mm: &mut Mm<M>, budget: u64) -> bool {
+        // Frees what is below `table` (at `level`) while the budget lasts; whether nothing valid is left below it.
+        fn below<F: PageTableFormat, M: PhysMem>(
+            mm: &mut Mm<M>,
+            table: Pfn,
+            level: u32,
+            slots: u64,
+            budget: &mut u64,
+        ) -> bool {
+            if level == 0 {
+                return true;
+            }
+            for i in 0..slots {
+                let slot = (table << 12) + i * 8;
+                let pte = mm.mem.read_u64(slot);
+                if !F::is_valid(pte) || F::is_leaf(pte, level) {
+                    continue;
+                }
+                let child = F::pfn_of(pte);
+                if !below::<F, M>(mm, child, level - 1, 512, budget) {
+                    return false;
+                }
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                mm.mem.write_u64(slot, 0);
+                let _ = mm.db.dec(child);
+            }
+            true
+        }
+        let mut left = budget;
+        below::<F, M>(mm, self.root, F::LEVELS - 1, 256, &mut left)
+    }
+
     pub fn root(&self) -> Pfn {
         self.root
     }

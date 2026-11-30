@@ -552,12 +552,14 @@ fn stack_map<M: PhysMem>(
         .held_mut()
         .set_region_limit(jobs.region_limit(t.job));
     let job = t.job;
-    // (the stack's page tables, built and charged now, exactly: T297)
-    if let Err(e) = t
-        .aspace
-        .held_mut()
-        .reserve_tables(mm, jobs, job, region, stack_len / 4096)
-    {
+    // (the stack's region record and page tables, built and charged now, exactly: T297)
+    let charged = t.aspace.held_mut().reserve_regions(jobs, 1).and_then(|()| {
+        t.aspace
+            .held_mut()
+            .reserve_tables(mm, jobs, job, region, stack_len / 4096)
+            .inspect_err(|_| t.aspace.held_mut().settle_regions(jobs))
+    });
+    if let Err(e) = charged {
         let _ = vmos.release(mm, jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::Quota => Status::Quota,
@@ -572,6 +574,7 @@ fn stack_map<M: PhysMem>(
         t.aspace
             .held_mut()
             .release_tables(mm, jobs, job, region, stack_len / 4096);
+        t.aspace.held_mut().settle_regions(jobs);
         let _ = vmos.release(mm, jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
