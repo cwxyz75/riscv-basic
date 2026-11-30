@@ -578,6 +578,12 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
+    // 232 (T254): the frames of kernel stacks and page tables the jobs pay for in kernel bytes (`Jobs::kernel_frames`, the ledger's L6), so a
+    // test that weighs the kernel heap against what a job was charged in kernel bytes can take out what is frames, not heap. Memory locks after
+    // the object lock, as every call takes them.
+    if a[1] == 232 {
+        return kmem::get().jobs.kernel_frames();
+    }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
     // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)
     if a[1] == 132 {

@@ -398,6 +398,7 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let bh = w.channel();
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let before = w.held(JobId::ROOT);
+    let frames0 = w.jobs.kernel_frames();
     let mut lib = fake_lib!(w, segs, None);
     let token = ksys::process_start(
         &mut w.us,
@@ -417,16 +418,17 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
         "the first thread gets the base in a2"
     );
     // two regions, and the tables of two walks: the text's and the data page's (a leaf, a middle and the top-level slot's table each, the root's being
-    // the process's own); each page of tables and each record is charged to the job, exactly (T297)
+    // the process's own); each page of tables and each record is charged to the job, exactly (T297), the tables in kernel bytes (T254)
     let after = w.held(JobId::ROOT);
     let tables = after.2 - before.2;
     assert_eq!(tables, 4, "{tables} tables for two far-apart segments");
     assert_eq!(after.3 - before.3, 2, "two records paid");
     assert_eq!(after.4 - before.4, 2, "two regions");
+    assert_eq!(after.0 - before.0, 0, "pages: none (T254)");
     assert_eq!(
-        after.0 - before.0,
+        w.jobs.kernel_frames() - frames0,
         ksys::KSTACK_PAGES + tables,
-        "pages: the kernel stack and the tables"
+        "kernel frames: the kernel stack and the tables"
     );
     // (the same start with no library, in a world of its own, says what the thread alone costs in kernel bytes)
     let mut bare = world();
@@ -436,8 +438,8 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let b1 = bare.held(JobId::ROOT);
     assert_eq!(
         (after.1 - before.1) - (b1.1 - b0.1),
-        2 * kcore::job::REGION_RECORD_BYTES,
-        "kernel bytes: the two records, and nothing else but what a start costs"
+        2 * kcore::job::REGION_RECORD_BYTES + tables * 4096,
+        "kernel bytes: the two records and the tables, and nothing else but what a start costs"
     );
     assert_eq!(
         before.5 - after.5,
@@ -471,18 +473,25 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
 }
 
 /// T297: the records of a library's segments are charged, the first segment is mapped and its tables built, and then the second segment's tables are
-/// refused (the job's page limit): the first segment is unmapped, its tables and both records given back, and nothing is left charged or built.
+/// refused (the job's kernel-bytes limit, T254): the first segment is unmapped, its tables and both records given back, and nothing is left charged
+/// or built.
 #[test]
 fn a_library_whose_second_segment_is_refused_gives_everything_back() {
+    // what a start with no library costs in kernel bytes, in a world of its own
+    let mut bare = world();
+    let bbh = bare.channel();
+    let b0 = bare.held(JobId::ROOT);
+    bare.start(bare.ph, CODE, SP, bbh, 0).unwrap();
+    let start = bare.held(JobId::ROOT).1 - b0.1;
     let mut w = world();
     let bh = w.channel();
-    // a job with room for the stack, the first segment's tables and no more
+    // a job with room for the start, the two records, the first segment's three tables, and a byte short of the second segment's table
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: ksys::KSTACK_PAGES + 3,
+                kernel_bytes: start + 2 * kcore::job::REGION_RECORD_BYTES + 4 * 4096 - 1,
                 ..Limits::UNLIMITED
             },
         )

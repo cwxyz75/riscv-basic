@@ -134,8 +134,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     aspace.set_owner(k.vmos, pid);
     if let Err(e) = built {
         // (the tables it was charged for go with it)
-        k.jobs
-            .credit(JobId::ROOT, Resource::Pages, aspace.table_pages());
+        k.jobs.credit_frames(JobId::ROOT, aspace.table_pages());
         aspace.destroy_user(k.mm, k.vmos, k.jobs);
         for id in vmo_ids {
             let _ = k.vmos.release(k.mm, k.jobs, id);
@@ -202,8 +201,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     });
     if !made {
         let aspace = klock::aslock::AsCell::take(process.aspace);
-        k.jobs
-            .credit(JobId::ROOT, Resource::Pages, aspace.table_pages());
+        k.jobs.credit_frames(JobId::ROOT, aspace.table_pages());
         aspace.destroy_user(k.mm, k.vmos, k.jobs);
         for id in process.vmos {
             let _ = k.vmos.release(k.mm, k.jobs, id);
@@ -219,8 +217,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         Resource::KernelBytes,
         kcore::job::PROCESS_RECORD_BYTES,
     );
-    // (the table's root: its tables were charged as they were built)
-    let _ = jobs.charge(JobId::ROOT, Resource::Pages, 1);
+    // (the table's root, a frame of kernel memory: its tables were charged as they were built)
+    let _ = jobs.charge_frames(JobId::ROOT, 1);
     let _ = charge_thread(jobs, JobId::ROOT);
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     drop(k);

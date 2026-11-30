@@ -3625,7 +3625,7 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
         sys::vmo_write(parent, 0, b"p".as_ptr(), 1),
         "write the parent",
     )?;
-    // (a job whose one page allows 512 kernel bytes cannot hold a leaf of 528, and 64 pages are more than its one)
+    // (a job whose one page allows 512 kernel bytes cannot hold a leaf, `kcore::pagemap::LEAF_BYTES`, and 64 pages are more than its one)
     let tiny = job(root, 1, 1, 1)?;
     let before = job_use(tiny, 8)?;
     ensure_eq!(
@@ -3803,7 +3803,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         // SAFETY: base..base + 2 GiB is mapped read-write in this process, and the page was committed.
         unsafe { core::ptr::write_volatile((base + i * STEP) as *mut u64, i + 1) };
     }
-    // (the pages, and a page table each: they are charged to this process's job, and the frames to the VMO's)
+    // (the pages are charged to this process's job, and the frames to the VMO's; the page tables are kernel bytes, T254)
     let touched = job_use(root, 2)?.0 - before;
     ensure!(touched >= n, "a page per touch is charged");
     for i in 0..n {
@@ -6523,7 +6523,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job and socket", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
                 if j.status == 0 {
                     sys::handle_close(j.a1 as u64);
                 }
@@ -6597,7 +6597,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job set sched", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
                 if j.status == 0 {
                     // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
                     let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
@@ -9292,7 +9292,7 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     let pages = job_use(programs, 2)?.0;
     ensure!(
         pages >= 8,
-        "its image, stack and tables are charged there ({pages} pages)"
+        "its image and stack are charged there ({pages} pages)"
     );
     let kb = job_use(programs, 8)?.0;
     ensure!(
@@ -22320,18 +22320,38 @@ fn root_job() -> Result<u64, Detail> {
     Ok(ok(sys::job_root(), "job_root")?.a1 as u64)
 }
 
+/// A job with these limits; its kernel bytes are the derived default (the page limit times 512).
 fn job(parent: u64, procs: u64, threads: u64, pages: u64) -> Result<u64, Detail> {
+    job_kb(parent, procs, threads, pages, rt::sys::KERNEL_BYTES_DERIVED)
+}
+
+/// `job` with a kernel-bytes limit of its own (OD213 (8), T254: kernel stacks, page tables and records are kernel bytes, not pages).
+fn job_kb(
+    parent: u64,
+    procs: u64,
+    threads: u64,
+    pages: u64,
+    kernel_bytes: u64,
+) -> Result<u64, Detail> {
     Ok(ok(
         sys::job_create(
             parent,
-            &[procs, threads, pages, u64::MAX, u64::MAX, u64::MAX],
+            &[
+                procs,
+                threads,
+                pages,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                kernel_bytes,
+            ],
         ),
         "job_create",
     )?
     .a1 as u64)
 }
 
-/// (used, limit) of a job's resource: 0 processes, 1 threads, 2 pages.
+/// (used, limit) of a job's resource: 0 processes, 1 threads, 2 pages, 8 kernel bytes.
 fn job_use(j: u64, which: u64) -> Result<(u64, u64), Detail> {
     let r = ok(sys::job_info(j, which), "job_info")?;
     Ok((r.a1 as u64, r.a2 as u64))
@@ -23422,7 +23442,15 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             ev,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0
+            ]
         )),
         Some(S::WrongType),
         "job_create on an event"
@@ -23443,7 +23471,10 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_set_region_limit on handle 0"
     );
     ensure_eq!(
-        st(sys::job_create(0, &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX])),
+        st(sys::job_create(
+            0,
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+        )),
         Some(S::BadHandle),
         "job_create on handle 0"
     );
@@ -23452,7 +23483,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             gone,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::BadHandle),
         "job_create on a closed handle"
@@ -23501,7 +23532,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             inspect,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "inspect may not create"
@@ -23509,7 +23540,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             kill,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "kill may not set limits"
@@ -23522,7 +23553,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             manage,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
@@ -23531,13 +23562,24 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             setter,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0
+            ]
         )),
         Some(S::Ok),
         "SET_LIMITS may set limits"
     );
     ensure_eq!(
-        st(sys::job_create(setter, &[1, 1, 1, 1, u64::MAX, u64::MAX])),
+        st(sys::job_create(
+            setter,
+            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0]
+        )),
         Some(S::AccessDenied),
         "SET_LIMITS alone may not create jobs"
     );
@@ -23603,7 +23645,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // set_limits works on a live job: raise it and a parent can make processes again
     ok(
-        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "raise",
     )?;
     let a = ok(sys::process_create_in(j), "first")?.a1 as u64;
@@ -23615,7 +23657,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // lowering the limit below usage keeps what exists and refuses more
     ok(
-        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "lower",
     )?;
     ensure_eq!(job_use(j, 0)?, (2, 1), "usage above a lowered limit stays");
@@ -23644,7 +23686,7 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     job_settled(j, 1, 0)?;
     // with one thread allowed, a second running process cannot be started
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "one thread",
     )?;
     let (q, _mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 15, j)?; // spins
@@ -23971,8 +24013,8 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
 
 fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let root = root_job()?;
-    // the child's own image, its stack and the page tables of the system library (AB7) count against its job too, and are charged whole when they are
-    // made (T297): 80 pages beyond them leave it room for some of its own, but not for a hog
+    // the child's own image and its stack count against its job's pages too, and are charged whole when they are made (T297; its page tables and
+    // kernel stack are kernel bytes, T254): 80 pages beyond them leave it room for some of its own, but not for a hog
     let j = job(root, u64::MAX, u64::MAX, child_footprint()? + 80)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 30, j)?;
     wait_ended(p, 3000)?;
@@ -23996,7 +24038,9 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
 fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 128)?; // 128 pages: 64 KiB of kernel bytes
+    // 128 pages, and 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for
+    // the child's objects beyond them
+    let j = job_kb(root, u64::MAX, u64::MAX, 128, 192 * 1024)?;
     let before = sys::debug_stat(109);
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 99, j)?;
     // wait until its kernel-byte use stops growing
@@ -24017,8 +24061,8 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     let (used, limit) = job_use(j, 8)?;
     ensure_eq!(
         limit,
-        128 * 512,
-        "the limit is an eighth of the pages, in bytes"
+        192 * 1024,
+        "the limit is the job's own kernel-bytes limit"
     );
     ensure!(
         steady >= 10,
@@ -24197,29 +24241,31 @@ fn heap_settles() -> Outcome {
 }
 
 /// T294 (OD187): the kernel memory a record holds is charged to its job, record by record. For each kind of record (threads, VMOs, mappings,
-/// processes: crash modes 104 to 107), a child in a job of 128 pages (64 KiB of kernel bytes) makes them until a
-/// call says no; the kernel heap it then holds (the heap leak oracle, `debug_stat` 109, before against after) may exceed what the job was charged
-/// (`job_info` 8) by at most 24 KiB, beyond what a child that does nothing holds (the launch itself). A kind whose records are not charged
-/// (the constants of `kcore::job`) holds far more than that, since the child makes as many as its pages allow.
+/// processes: crash modes 104 to 107), a child in a job with 64 KiB of kernel bytes beyond its launch makes them until a call says no; the kernel
+/// heap it then holds (the heap leak oracle, `debug_stat` 109, before against after) may exceed what the job was charged in kernel bytes that are
+/// heap (`job_info` 8, less the frames of kernel stacks and page tables, which are kernel bytes but not heap: `debug_stat` 232, T254) by at most
+/// 24 KiB, beyond what a child that does nothing holds (the launch itself). A kind whose records are not charged (the constants of `kcore::job`)
+/// holds far more than that, since the child makes as many as its kernel bytes allow.
 fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
     const SLACK: i64 = 24 * 1024;
     let root = root_job()?;
     let mut bad = alloc::string::String::new();
     let mut base = (0i64, 0i64);
-    // (the child's image and stack are charged whole when they are made, T297: the pages of a job are `128` more than what a child that does nothing
-    // is charged, which the first of the five measures)
-    let mut room = 0u64;
+    // (the child's image and stack are charged whole when they are made, T297, and its kernel stack, tables and records are kernel bytes, T254: a
+    // job has `pages` and `kb` more than what a child that does nothing is charged, which the first of the five measures)
+    let mut room = (0u64, 0u64);
     // (the threads are limited by count: a stack that cannot be charged is a refused spawn, but one is charged whole)
-    for (mode, what, threads, pages) in [
-        (108u64, "nothing", u64::MAX, 1024),
-        (104, "threads", 24, 4096),
-        (105, "VMOs", u64::MAX, 128),
-        (106, "mappings", u64::MAX, 128),
-        (107, "processes", u64::MAX, 128),
+    for (mode, what, threads, pages, kb) in [
+        (108u64, "nothing", u64::MAX, 1024, 1u64 << 20),
+        (104, "threads", 24, 4096, 1 << 20),
+        (105, "VMOs", u64::MAX, 128, 64 * 1024),
+        (106, "mappings", u64::MAX, 128, 64 * 1024),
+        (107, "processes", u64::MAX, 128, 64 * 1024),
     ] {
-        let j = job(root, u64::MAX, threads, pages + room)?;
+        let j = job_kb(root, u64::MAX, threads, pages + room.0, kb + room.1)?;
         heap_settles()?;
         let before = sys::debug_stat(109);
+        let frames_before = sys::debug_stat(232);
         let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), mode, j)?;
         // wait until its use stops growing
         let (mut last, mut steady) = ((0u64, 0u64), 0);
@@ -24238,6 +24284,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         }
         ensure!(steady >= 10, "{what}: the child stopped asking for memory");
         let held = before.wrapping_sub(sys::debug_stat(109)) as i64;
+        // (the frames of kernel stacks and page tables made meanwhile: kernel bytes the job paid, but not heap)
+        let frames = sys::debug_stat(232).wrapping_sub(frames_before) as i64;
         let kb = last.0 as i64;
         // (a child that ended on its own measured nothing)
         let ended = sys::object_wait(p, sig::TERMINATED, sys::clock_get()).status == 0;
@@ -24246,11 +24294,11 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
             "{what}: the child ended on its own (exit code {})",
             sys::process_info(p).a1 as i64
         );
-        let paid = kb;
+        let paid = kb - frames * 4096;
         if mode == 108 {
             base = (held, paid);
-            room = last.1;
-            println!("records: a child that does nothing: heap {held}, kernel bytes {kb}");
+            room = (last.1, last.0);
+            println!("records: a child that does nothing: heap {held}, kernel bytes {kb} ({frames} frames)");
         } else if held - base.0 > paid - base.1 + SLACK {
             bad.push_str(&alloc::format!(
                 "{what}: the child holds {} heap bytes beyond one that does nothing, for {} kernel bytes charged beyond it: more than {SLACK} uncharged; ",
@@ -24285,7 +24333,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
 fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
     const N: usize = 40;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 4 * N as u64)?;
+    // (each is a record, an object and a root table in kernel bytes, T254: room for them all)
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * N as u64, 1 << 20)?;
     let mut made = Vec::new();
     for _ in 0..N {
         made.push(proc_create_in(j)?);
@@ -24412,7 +24461,8 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
 
 fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let root = root_job()?;
-    let parent = job(root, u64::MAX, u64::MAX, 8)?;
+    // (pages are what is measured: the kernel bytes the VMOs' records and leaves take have a limit of their own, T254)
+    let parent = job_kb(root, u64::MAX, u64::MAX, 8, 1 << 20)?;
     let a = job(parent, u64::MAX, u64::MAX, u64::MAX)?; // its own limit allows everything
     let b = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
     // (RESERVE VMOs: an ordinary one is charged whole when it is made, and 100 pages are refused at once; here the pages are committed one at a time)
@@ -24450,7 +24500,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ok(
         sys::job_set_limits(
             parent,
-            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX],
+            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, 1 << 20],
         ),
         "lower the parent",
     )?;
@@ -24514,7 +24564,8 @@ fn jobs_do_not_leak() -> Outcome {
     // 1,200 jobs, each with a process and some memory, more than ten times the 256 the ledger
     // can hold at once: every record must be freed for this to get through
     for i in 0..1_200u32 {
-        let j = job(top, 2, 2, 8).map_err(|mut d| {
+        // (a process's record and root table and the VMO's record are kernel bytes, T254: 64 KiB of them)
+        let j = job_kb(top, 2, 2, 8, 64 * 1024).map_err(|mut d| {
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!(" at round {i}"));
             d
         })?;
@@ -24533,11 +24584,11 @@ fn jobs_do_not_leak() -> Outcome {
     Ok(())
 }
 
-/// T249, T297: the page index of a RESERVE VMO is charged to its job as kernel bytes, one 528-byte leaf per 64 pages committed, and given back with the
+/// T249, T297: the page index of a RESERVE VMO is charged to its job as kernel bytes, one leaf (`kcore::pagemap::LEAF_BYTES`) per 64 pages committed, and given back with the
 /// VMO (an ordinary VMO pays for all its leaves when it is made, OD192). A job too small for a leaf has the commit refused (QUOTA) with its usage
 /// unchanged.
 fn the_page_index_is_charged_to_the_job() -> Outcome {
-    const LEAF: u64 = 528;
+    const LEAF: u64 = kcore::pagemap::LEAF_BYTES;
     let root = root_job()?;
     let j = job(root, 4, 4, 64)?;
     let (before, _) = job_use(j, 8)?;
@@ -24567,8 +24618,8 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     ensure_eq!(job_use(j, 8)?.0, base + 4 * LEAF, "four leaves credited");
     sys::handle_close(v);
     job_settled(j, 8, before)?;
-    // a job whose two pages allow 1024 kernel bytes holds the VMO (its object and its record, T294) but not a leaf besides
-    let tiny = job(root, 1, 1, 2)?;
+    // a job with room for the VMO (its object and its record, T294, what the first one cost) but not a leaf besides
+    let tiny = job_kb(root, 1, 1, 2, (base - before) + LEAF - 1)?;
     let t = ok(
         sys::vmo_create_flags(64, tiny, reserve),
         "a RESERVE VMO in a tiny job",
@@ -24692,7 +24743,7 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     }
     // once a thread is allowed the same start goes through (the code is one `jr` to itself)
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "allow one thread",
     )?;
     ok(
@@ -24709,8 +24760,8 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     Ok(())
 }
 
-/// Slice T: a thread's kernel stack (four frames) is billed to the job that owns the thread while the thread
-/// lives, and credited back when it ends.
+/// Slice T, T254: a thread's kernel stack (four frames) and its record are billed to the job that owns the thread as kernel bytes while the
+/// thread lives, and credited back when it ends; its pages are not touched.
 fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -24720,28 +24771,42 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let v = vmo(4)?;
     let base = map_child_stack(p, v)?;
     sys::handle_close(v);
-    // The child is stopped for the measured window (T238): it may still be starting up, and every page it touches is charged to the job, so a page
-    // it touched between the read of the use below and the thread's creation was counted against the thread's room (seen at two harts: 68 pages
-    // after the refusal, 69 by the second call, NO_MEMORY at a limit of 72). A stopped thread parks at its next return to user mode and touches
-    // nothing more; one already in a fault finishes it first, which the reads below wait out. A thread made in a stopped process is charged when
-    // it is made and runs no user code (SYSCALLS.md, `process_suspend`), which is all this test needs of it.
+    // The child is stopped for the measured window (T238): it may still be starting up, and what it touches is charged to the job (a page, a leaf
+    // of a page index in kernel bytes), so what it touched between the read of the use below and the thread's creation was counted against the
+    // thread's room. A stopped thread parks at its next return to user mode and touches nothing more; one already in a fault finishes it first,
+    // which the reads below wait out. A thread made in a stopped process is charged when it is made and runs no user code (SYSCALLS.md,
+    // `process_suspend`), which is all this test needs of it.
     ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop the child");
-    let mut used = job_use(j, 2)?.0;
+    let read = || -> Result<(u64, u64), Detail> { Ok((job_use(j, 8)?.0, job_use(j, 2)?.0)) };
+    let mut now = read()?;
     for _ in 0..50 {
         nap(5)?;
-        let now = job_use(j, 2)?.0;
-        if now == used {
+        let again = read()?;
+        if again == now {
             break;
         }
-        used = now;
+        now = again;
     }
+    let (used, pages) = now;
     let used0 = used;
-    let limits = |pages: u64| [u64::MAX, u64::MAX, pages, u64::MAX, u64::MAX, u64::MAX];
-    // three pages of room: the four-page stack does not fit, and nothing changes
+    // what a thread costs its job: its record and its kernel stack's frames (`kcore::job::THREAD_RECORD_BYTES`, `KSTACK_BYTES`)
+    let cost = kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES;
+    let limits = |kb: u64| {
+        [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            kb,
+        ]
+    };
+    // a byte short of room: the thread does not fit, and nothing changes
     ensure_eq!(
-        st(sys::job_set_limits(j, &limits(used + 3))),
+        st(sys::job_set_limits(j, &limits(used + cost - 1))),
         Some(S::Ok),
-        "set the page limit"
+        "set the kernel-bytes limit"
     );
     let entry = child_entry(p)?;
     ensure_eq!(
@@ -24751,7 +24816,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     );
     // (nothing is charged: with the caller's stack already mapped the only charge is the thread's, all or nothing, and the stopped child
     // charges nothing more: T238)
-    let after = job_use(j, 2)?.0;
+    let after = job_use(j, 8)?.0;
     ensure_eq!(after, used, "a refused thread charges nothing");
     ensure_eq!(
         job_use(j, 1)?.0,
@@ -24759,9 +24824,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
         "and no thread slot either (the main thread only)"
     );
     ensure_eq!(
-        st(sys::job_set_limits(j, &limits(used + 4))),
+        st(sys::job_set_limits(j, &limits(used + cost))),
         Some(S::Ok),
-        "four pages of room"
+        "exactly the room"
     );
     let r = sys::thread_on_stack(p, entry, base + 4 * 4096, 16);
     if r.status != 0 {
@@ -24771,21 +24836,22 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             format_args!(
                 "the thread now fits: status {} (use was {used} before the refusal, {after} after, and is {} now; limit {})",
                 r.status,
-                job_use(j, 2)?.0,
-                used + 4
+                job_use(j, 8)?.0,
+                used + cost
             ),
         );
         return Err(d);
     }
     let t = r.a1 as u64;
-    let got = job_use(j, 2)?.0;
-    if got != used + 4 {
+    let got = job_use(j, 8)?.0;
+    if got != used + cost || job_use(j, 2)?.0 != pages {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
             &mut d,
             format_args!(
-                "the stack's four pages are charged: got {got}, want {} (before the refusal {used0}, after {after}); thread signals {:#x}, info status {}, cpu_ns {}, process signals {:#x}, use now {}",
-                used + 4,
+                "the stack's frames and the record are charged in kernel bytes, and no page: got {got}, want {} (before the refusal {used0}, after {after}; pages {pages} then, {} now); thread signals {:#x}, info status {}, cpu_ns {}, process signals {:#x}, use now {}",
+                used + cost,
+                job_use(j, 2)?.0,
                 sys::object_signals(t).a1,
                 sys::thread_info(t).status,
                 sys::thread_cpu_ns(t).a1,
@@ -24806,7 +24872,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             &mut d,
             format_args!(
                 "kill: status {}, want 0; process_info status {} a1 (exit code) {} a2 {:#x}; process signals {:#x}; thread signals {:#x}, \
-                 thread_info status {} a1 {:#x} a2 {:#x}; pages {} threads {}",
+                 thread_info status {} a1 {:#x} a2 {:#x}; kernel bytes {} threads {}",
                 k.status,
                 info.status,
                 info.a1 as i64,
@@ -24816,7 +24882,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
                 ti.status,
                 ti.a1,
                 ti.a2,
-                job_use(j, 2)?.0,
+                job_use(j, 8)?.0,
                 job_use(j, 1)?.0
             ),
         );
@@ -24825,6 +24891,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     wait_ended(p, 1000)?;
     sys::handle_close(t);
     sys::handle_close(p);
+    job_settled(j, 8, 0)?;
     job_settled(j, 2, 0)?;
     job_settled(j, 1, 0)?;
     sys::handle_close(j);
@@ -25719,51 +25786,56 @@ fn thousands_of_threads_come_and_go() -> Outcome {
     Ok(())
 }
 
+/// Page-table frames are memory too: a program must not be able to spend its machine's frames on tables for scattered mappings while its page
+/// count stays tiny (found by the review). T254: they are kernel bytes, a page of them each, charged exactly when the region is mapped (T297),
+/// beside the region's record; the job's pages do not move.
 fn page_tables_are_charged_to_the_job() -> Outcome {
-    // Page-table frames are memory too: a program must not be able to spend its machine's frames
-    // on tables for scattered mappings while its page count stays tiny (found by the review).
+    const TABLE: u64 = 4096;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 40)?;
+    // 24 pages of kernel bytes: the process, the VMO, and a score of scattered mappings at most
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, 24 * TABLE)?;
     let p = proc_create_in(j)?;
-    let (base, _) = job_use(j, 2)?;
-    ensure!(base >= 1, "the process's root table is charged ({base})");
+    let (base, _) = job_use(j, 8)?;
+    ensure!(
+        base >= TABLE,
+        "the process's root table is charged in kernel bytes ({base})"
+    );
     let v = ok(sys::vmo_create_in(1, j), "a VMO")?.a1 as u64;
+    let pages = job_use(j, 2)?.0;
+    let record = kcore::job::REGION_RECORD_BYTES;
     let mut mapped = 0u64;
     // (T297: the tables are charged exactly, when the region is mapped: the first mapping in an empty space builds the level-1 and the level-0 table,
     // each one after it in another 2 MiB of the same gigabyte builds a level-0 table)
-    let mut seen = job_use(j, 2)?.0;
+    let mut seen = job_use(j, 8)?.0;
     loop {
         let r = sys::process_map(p, v, 0x1_0000_0000 + mapped * 0x20_0000, 0, 4096, PF_R);
         if r.status != 0 {
             ensure_eq!(st(r), Some(S::Quota), "the mapping that did not fit");
-            ensure_eq!(job_use(j, 2)?.0, seen, "a refused mapping charges nothing");
+            ensure_eq!(job_use(j, 8)?.0, seen, "a refused mapping charges nothing");
             break;
         }
-        let now = job_use(j, 2)?.0;
+        let now = job_use(j, 8)?.0;
         ensure_eq!(
             now - seen,
-            if mapped == 0 { 2 } else { 1 },
-            "the tables the mapping needs are charged exactly, at the call"
+            if mapped == 0 { 2 * TABLE } else { TABLE } + record,
+            "the tables the mapping needs are charged exactly, at the call, in kernel bytes, with the region's record"
         );
         seen = now;
         mapped += 1;
         ensure!(mapped < 40, "mappings were never refused");
     }
     ensure!(
-        (1..40).contains(&mapped),
-        "{mapped} scattered mappings fit in a 40-page job"
+        (1..24).contains(&mapped),
+        "{mapped} scattered mappings fit in 24 pages of kernel bytes"
     );
-    let (used, _) = job_use(j, 2)?;
-    ensure!(
-        used > mapped,
-        "each mapping costs more than nothing ({used} pages for {mapped})"
-    );
+    ensure_eq!(job_use(j, 2)?.0, pages, "and the job's pages did not move");
+    let (used, _) = job_use(j, 8)?;
     // unmapping gives the charge back
     ok(sys::process_unmap(p, 0x1_0000_0000), "unmap the first")?;
-    let (after, _) = job_use(j, 2)?;
+    let (after, _) = job_use(j, 8)?;
     ensure!(
         after < used,
-        "unmapping credited its table pages ({used} -> {after})"
+        "unmapping credited its tables ({used} -> {after})"
     );
     ok(
         sys::process_map(p, v, 0x1_0000_0000, 0, 4096, PF_R),
@@ -25771,6 +25843,7 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     )?;
     sys::handle_close(p); // never started: gone at once, everything it was charged is credited
     sys::handle_close(v);
+    job_settled(j, 8, 0)?;
     job_settled(j, 2, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
@@ -25780,7 +25853,10 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
 fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let root = root_job()?;
     let top = ok(
-        sys::job_create(root, &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX]),
+        sys::job_create(
+            root,
+            &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX, 0],
+        ),
         "top",
     )?
     .a1 as u64;
@@ -25789,13 +25865,13 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let c = job(top, u64::MAX, u64::MAX, u64::MAX)?;
     ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
     ensure_eq!(
-        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX])),
+        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0])),
         Some(S::Quota),
         "a fourth, anywhere below top"
     );
     sys::handle_close(c);
     ok(
-        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX]),
+        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0]),
         "room after one went",
     )?;
     // (the 256-job cap is no longer the only bound: a program given a job cannot use it up)
@@ -25812,7 +25888,7 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     let j = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX],
+            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX, 0],
         ),
         "a job with 11 objects",
     )?
@@ -25828,7 +25904,10 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     job_settled(j, 4, 0)?;
     // bytes: a 40 KiB queue budget; the hog gets about that much in and is then refused
     ok(
-        sys::job_set_limits(j, &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024]),
+        sys::job_set_limits(
+            j,
+            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024, 0],
+        ),
         "a 40 KiB budget",
     )?;
     let (p, _m) = launch_image_in(image, 34, j)?;
@@ -25862,7 +25941,10 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     // until some unrelated charging call settled the credits)
     let root = root_job()?;
     let top = ok(
-        sys::job_create(root, &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX]),
+        sys::job_create(
+            root,
+            &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, 0],
+        ),
         "top",
     )?
     .a1 as u64;

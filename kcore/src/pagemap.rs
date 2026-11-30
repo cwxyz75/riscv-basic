@@ -1,5 +1,5 @@
 //! The committed pages of a VMO: page number to frame, **sparse** (T207 PR 1). The map is an `FMap` from a chunk number (`page / 64`) to a leaf
-//! of 64 slots, so the cost is one 528-byte leaf per *touched* chunk and nothing per untouched page: a page at 2 GiB costs one leaf, not an
+//! of 64 slots, so the cost is one leaf (`LEAF_BYTES`) per *touched* chunk and nothing per untouched page: a page at 2 GiB costs one leaf, not an
 //! outer vector of 196 KiB. Growth is **fallible** (KT9: class R): an insert that needs a new leaf reserves its room first and returns
 //! `NoMemory` with nothing changed; removal never allocates (a leaf whose last entry goes is freed).
 
@@ -11,8 +11,11 @@ pub const CHUNK: u64 = 64;
 const NONE: u64 = u64::MAX;
 /// A page that is explicitly empty: it reads as zeros whatever an ancestor holds, and has no frame (MM8: a decommit in a VMO that inherits).
 const HOLE: u64 = u64::MAX - 1;
-/// What one leaf costs the kernel heap: the 64 slots (the key and the count live in the map's own entry).
-pub const LEAF_BYTES: u64 = CHUNK * 8 + 16;
+/// What one leaf costs the kernel heap, as the allocator charges it (T254, OD153 Q3): the block of its 64 slots at its size class, and its entry
+/// (the key, the box and the count) at its share of the map's chunks (`fmap::entry_bytes`). The map's own first chunk is the VMO record's
+/// (`job::VMO_RECORD_BYTES`).
+pub const LEAF_BYTES: u64 = crate::job::charged_bytes(CHUNK * 8)
+    + crate::fmap::entry_bytes(core::mem::size_of::<(u64, Leaf)>());
 
 /// What the map says about a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

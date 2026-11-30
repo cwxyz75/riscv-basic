@@ -112,9 +112,10 @@ impl W {
 #[test]
 fn a_process_is_made_in_the_created_state_and_charged() {
     let mut w = world(400);
-    let (procs, pages) = (
+    let (procs, pages, frames) = (
         w.used(JobId::ROOT, Resource::Processes),
         w.used(JobId::ROOT, Resource::Pages),
+        w.jobs.kernel_frames(),
     );
     let h = w.create(true, [0; 6]).unwrap();
     let e = w.us.procs[&1].handles.get(abi::Handle(h)).unwrap();
@@ -132,14 +133,19 @@ fn a_process_is_made_in_the_created_state_and_charged() {
     assert_eq!(
         p.aspace.held_ref().table_pages(),
         0,
-        "a new process holds no table but its root, charged as one page"
+        "a new process holds no table but its root, charged as one kernel frame"
     );
     assert_eq!(w.used(JobId::ROOT, Resource::Processes), procs + 1);
-    assert_eq!(w.used(JobId::ROOT, Resource::Pages), pages + 1);
+    assert_eq!(
+        (w.used(JobId::ROOT, Resource::Pages), w.jobs.kernel_frames()),
+        (pages, frames + 1),
+        "the root table is a kernel frame, not a page (T254)"
+    );
 }
 
 /// T294: the kernel's record of a process is charged to its job as kernel bytes, with the process, and given back with it (`PROCESS_RECORD_BYTES`,
-/// beside the bytes of the process object); a job with too little kernel memory refuses the process and keeps nothing of it.
+/// beside the bytes of the process object and its root table's frame, T254); a job with too little kernel memory refuses the process and keeps
+/// nothing of it.
 #[test]
 fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
     let mut w = world(400);
@@ -147,16 +153,16 @@ fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
     w.create(true, [0; 6]).unwrap();
     assert_eq!(
         w.used(JobId::ROOT, Resource::KernelBytes) - kb,
-        kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES,
-        "the record and the object body"
+        kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES + 4096,
+        "the record, the object body and the root table"
     );
-    // one page of memory is 512 bytes of kernel memory: not room for the record
+    // room for the record and the root table, but not the object body as well
     let tiny = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: kcore::job::PROCESS_RECORD_BYTES + 4096,
                 ..Limits::UNLIMITED
             },
         )
@@ -171,6 +177,22 @@ fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
         ),
         (0, 0, 0),
         "a refusal keeps nothing"
+    );
+    // and the root table alone is refused too: room for the record and the body, a byte short of the frame
+    w.jobs
+        .set_limits(
+            tiny,
+            Limits {
+                kernel_bytes: kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES + 4095,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let frames = w.jobs.kernel_frames();
+    assert_eq!(w.create(true, [th, 0, 0, 0, 0, 0]), Err(Status::Quota));
+    assert_eq!(
+        (w.used(tiny, Resource::KernelBytes), w.jobs.kernel_frames()),
+        (0, frames)
     );
 }
 
@@ -229,9 +251,14 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
     assert_eq!(
         (
             w.used(child, Resource::Processes),
-            w.used(child, Resource::Pages)
+            w.used(child, Resource::Pages),
+            w.used(child, Resource::KernelBytes)
         ),
-        (1, 1)
+        (
+            1,
+            0,
+            kcore::job::PROCESS_RECORD_BYTES + kcore::ipc::OBJECT_BYTES + 4096
+        )
     );
 }
 

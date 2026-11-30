@@ -596,12 +596,7 @@ fn fp_first_use(frame: &mut TrapFrame) -> bool {
     let job = crate::user::job_of_thread(tid);
     let s = state();
     // (the state is the job's kernel memory: a job at its limit cannot give a thread more; the instruction then faults like any illegal one)
-    if !charge_state(
-        &mut s.fp_charge,
-        tid,
-        job,
-        (core::mem::size_of::<FpThread>() + core::mem::size_of::<FpRegs>()) as u64,
-    ) {
+    if !charge_state(&mut s.fp_charge, tid, job, kcore::fp::FP_STATE_BYTES) {
         return false;
     }
     let FpState {
@@ -623,9 +618,12 @@ fn vec_first_use(frame: &mut TrapFrame) -> Option<bool> {
     let tid = crate::thread::current();
     let job = crate::user::job_of_thread(tid);
     let s = state();
-    let bytes =
-        (core::mem::size_of::<VecThread>() + core::mem::size_of::<VecRegs>() + vlenb() * 32) as u64;
-    if !charge_state(&mut s.vec_charge, tid, job, bytes) {
+    if !charge_state(
+        &mut s.vec_charge,
+        tid,
+        job,
+        kcore::fp::vec_state_bytes(vlenb()),
+    ) {
         return None;
     }
     let FpState {
@@ -739,12 +737,7 @@ fn drop_claim(s: &mut FpState, tid: u64, fp: bool) {
 /// state); a thread that has not run gets it at its first entry (`mark_present`). False when the job cannot be charged.
 pub fn write_fp(tid: u64, job: Option<kcore::job::JobId>, w: &[u64; 33]) -> bool {
     let s = state();
-    if !charge_state(
-        &mut s.fp_charge,
-        tid,
-        job,
-        (core::mem::size_of::<FpThread>() + core::mem::size_of::<FpRegs>()) as u64,
-    ) {
+    if !charge_state(&mut s.fp_charge, tid, job, kcore::fp::FP_STATE_BYTES) {
         return false;
     }
     drop_claim(s, tid, true);
@@ -784,12 +777,7 @@ pub fn read_vec(tid: u64) -> Option<alloc::vec::Vec<u8>> {
 pub fn write_vec(tid: u64, job: Option<kcore::job::JobId>, bytes: &[u8]) -> bool {
     let n = vlenb();
     let s = state();
-    if !charge_state(
-        &mut s.vec_charge,
-        tid,
-        job,
-        (core::mem::size_of::<VecThread>() + core::mem::size_of::<VecRegs>() + n * 32) as u64,
-    ) {
+    if !charge_state(&mut s.vec_charge, tid, job, kcore::fp::vec_state_bytes(n)) {
         return false;
     }
     drop_claim(s, tid, false);

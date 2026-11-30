@@ -21,7 +21,12 @@ fn root_handle(w: &mut World, rights: Rights) -> u64 {
         .0
 }
 
+/// The seven-word record (`abi::JOB_LIMITS_WORDS`) with the six counted limits and the kernel-bytes limit derived (0).
 fn limits(l: [u64; 6]) -> Vec<u8> {
+    limits7([l[0], l[1], l[2], l[3], l[4], l[5], 0])
+}
+
+fn limits7(l: [u64; abi::JOB_LIMITS_WORDS]) -> Vec<u8> {
     l.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -147,6 +152,40 @@ fn job_set_limits_needs_set_limits_and_checks_rights_before_the_pointer() {
     w.poke(BASE, &limits([7, NONE, NONE, NONE, NONE, NONE]));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 0, 0, 0, 0]);
     assert_eq!(w.ok(nr::JOB_INFO, [child, 0, 0, 0, 0, 0]).1, Some(7));
+}
+
+/// T254 (OD213 (8)): the seventh word is the job's kernel-bytes limit; 0 is the derived default (the page limit times 512, no limit with no
+/// page limit), which `job_info` 8 reports as the limit in force; `job_set_limits` sets it and sets it back.
+#[test]
+fn the_kernel_bytes_limit_is_the_seventh_word_and_zero_derives_it() {
+    let mut w = world();
+    let root = root_handle(&mut w, Rights::JOB);
+    w.poke(BASE, &limits([NONE, NONE, 100, NONE, NONE, NONE]));
+    let child = w.ok(nr::JOB_CREATE, [root, BASE, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(
+        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        Some(100 * 512),
+        "derived: the page limit times 512"
+    );
+    w.poke(BASE, &limits7([NONE, NONE, 100, NONE, NONE, NONE, 123_456]));
+    w.ok(nr::JOB_SET_LIMITS, [child, BASE, 0, 0, 0, 0]);
+    assert_eq!(
+        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        Some(123_456),
+        "its own, whatever the page limit"
+    );
+    assert_eq!(w.ok(nr::JOB_INFO, [child, 2, 0, 0, 0, 0]).1, Some(100));
+    w.poke(BASE, &limits([NONE; 6]));
+    w.ok(nr::JOB_SET_LIMITS, [child, BASE, 0, 0, 0, 0]);
+    assert_eq!(
+        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        Some(NONE),
+        "derived from no page limit: no limit"
+    );
+    // a child made with a limit of its own
+    w.poke(BASE, &limits7([NONE, NONE, 1, NONE, NONE, NONE, 1 << 20]));
+    let own = w.ok(nr::JOB_CREATE, [root, BASE, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(w.ok(nr::JOB_INFO, [own, 8, 0, 0, 0, 0]).1, Some(1 << 20));
 }
 
 #[test]

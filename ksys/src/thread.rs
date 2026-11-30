@@ -81,25 +81,27 @@ pub fn total_threads(us: &UserState) -> usize {
     us.procs.values().map(|p| p.threads_alive).sum()
 }
 
-/// What one more thread costs a job (slice T, T1): a thread slot, and the four pages of its kernel stack (billed to the job that owns the
-/// thread, for as long as it lives). All or nothing.
+/// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
+/// machine's commit (`Jobs::charge_frames`), and its records as kernel bytes (`THREAD_RECORD_BYTES`), billed to the job that owns the thread for
+/// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's.
 pub fn charge_thread(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
     jobs.charge(job, Resource::Threads, 1)?;
-    if let Err(e) = jobs.charge(job, Resource::Pages, KSTACK_PAGES) {
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
         jobs.credit(job, Resource::Threads, 1);
         return Err(e);
     }
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
+    if let Err(e) = jobs.charge_frames(job, KSTACK_PAGES) {
         jobs.credit(job, Resource::Threads, 1);
-        jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+        jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
         return Err(e);
     }
     Ok(())
 }
 
+/// Give back what `charge_thread` took (J2: once, when the thread ends).
 pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
     jobs.credit(job, Resource::Threads, 1);
-    jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+    jobs.credit_frames(job, KSTACK_PAGES);
     jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
 }
 

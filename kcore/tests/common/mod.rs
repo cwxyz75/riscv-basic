@@ -20,13 +20,19 @@ impl PhysMem for FakeMem {
             .map_or(0xdead_beef_dead_beef, |f| f[((pa & 0xfff) / 8) as usize])
     }
     fn write_u64(&mut self, pa: u64, value: u64) {
+        // (the fake machine's own allocation of a frame's words is not the code under test: a counting allocator leaves it out)
+        EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let frame = self
             .frames
             .entry(pa >> 12)
             .or_insert_with(|| Box::new([0xa5a5_a5a5_a5a5_a5a5; 512]));
         frame[((pa & 0xfff) / 8) as usize] = value;
+        EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+/// Non-zero while the fake machine allocates for itself (a counting allocator does not count it: `record_bytes.rs`).
+pub static EXEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// xorshift64*: deterministic, good enough for choosing operations.
 pub struct Rng(pub u64);

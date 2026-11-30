@@ -37,7 +37,9 @@ pub static EXEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 impl PhysMem for FakeMem {
     fn read_u64(&self, pa: u64) -> u64 {
+        EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.touched.borrow_mut().insert(pa >> 12);
+        EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.frames
             .get(&(pa >> 12))
             .map_or(0xdead_beef_dead_beef, |f| f[((pa & 0xfff) / 8) as usize])

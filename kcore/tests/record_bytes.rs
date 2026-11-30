@@ -1,0 +1,302 @@
+//! T254 (OD195 (1), OD201 (1), OD153 Q3): the kernel bytes a record is charged are no less than the kernel heap it holds, as the kernel's allocator
+//! would give it (each block at its size class or its run of frames, `kcore::job::charged_bytes`). A counting global allocator adds up the blocks
+//! the code under test holds (the fake machine's own frames are left out, `common::EXEMPT`), and each test builds many records of one kind and
+//! compares what they hold with what they are charged:
+//!
+//! * a VMO's record (`VMO_RECORD_BYTES`: its slot in the store, its page index's own map, its list of mappings) and its index leaves (`LEAF_BYTES`);
+//! * a region's record (`REGION_RECORD_BYTES`: its entry in the space's map of regions and its entry in its VMO's list of mappings);
+//! * a thread's FP and vector state (`fp::FP_STATE_BYTES`, `fp::vec_state_bytes`: the boxed registers and the two map entries);
+//! * the bounds the derivations use: `job::btree_entry_bytes` against `alloc`'s own `BTreeMap`.
+//!
+//! The thread's and the process's records are built by the syscall layer: `ksys/tests/record_bytes.rs`.
+mod common;
+use common::{FakeMem, EXEMPT};
+use kcore::aspace::{AddressSpace, Vmos};
+use kcore::frame::FrameDb;
+use kcore::job::{
+    btree_entry_bytes, charged_bytes, JobId, Jobs, Resource, REGION_RECORD_BYTES, VMO_RECORD_BYTES,
+};
+use kcore::pagemap::LEAF_BYTES;
+use kcore::pagetable::{PageTable, Perms};
+use kcore::Mm;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+
+// The heap held now by the code under test, each block as the kernel's allocator would charge it.
+thread_local! {
+    // (per thread: what the harness and other tests allocate on their own threads meanwhile is not counted)
+    static HELD: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Add `d` to this thread's count (nothing while the thread is being torn down).
+fn add(d: i64) {
+    let _ = HELD.try_with(|h| h.set(h.get() + d));
+}
+/// One measurement at a time (`common::EXEMPT` is global, and the test harness runs tests on several threads).
+static ONE: Mutex<()> = Mutex::new(());
+
+struct Counting;
+
+fn counts() -> bool {
+    EXEMPT.load(Ordering::Relaxed) == 0
+}
+
+// SAFETY: every call is passed to the system allocator unchanged; the counter is the thread's own cell.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if counts() {
+            add(charged_bytes(l.size() as u64) as i64);
+        }
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if counts() {
+            add(-(charged_bytes(l.size() as u64) as i64));
+        }
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        if counts() {
+            add(charged_bytes(new as u64) as i64 - charged_bytes(l.size() as u64) as i64);
+        }
+        System.realloc(p, l, new)
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn held() -> i64 {
+    HELD.with(Cell::get)
+}
+
+fn kernel_bytes(jobs: &Jobs) -> i64 {
+    jobs.usage(JobId::ROOT).unwrap().get(Resource::KernelBytes) as i64
+}
+
+fn mm() -> Mm<FakeMem> {
+    Mm {
+        db: FrameDb::new(3000, 40_000),
+        mem: FakeMem::default(),
+    }
+}
+
+const READ: Perms = Perms {
+    read: true,
+    write: false,
+    exec: false,
+    user: true,
+};
+
+/// VMOs of one page, each committed and mapped once into a process's space (the space's own map of regions is the process's record, not the
+/// VMO's: it is made before the count starts), and one VMO of 64 leaves: what the store, the indexes and the lists of mappings hold is at most the
+/// records (`VMO_RECORD_BYTES`, charged with the object), the leaves and the regions they are charged.
+#[test]
+fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for n in [8u64, 64, 300] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut vmos = Vmos::new();
+        let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        space.set_meter(JobId::ROOT);
+        // (the space's map of regions, and the store's first chunk, before the count: a region made and unmapped leaves them in place)
+        let warm = vmos.create(&mut jobs, 1);
+        space.reserve_regions(&mut jobs, 1).unwrap();
+        space
+            .map_region(&mut vmos, 0x10_0000, 1, warm, 0, READ)
+            .unwrap();
+        let mut ids = Vec::with_capacity(n as usize);
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        for i in 0..n {
+            vmos.reserve_one().unwrap();
+            let id = vmos.create(&mut jobs, 1);
+            vmos.commit(&mut mm, &mut jobs, id, 0, 1).unwrap();
+            // (mapped twice: the second mapping's `reserve` makes the list's spare chunk, which every list with an entry keeps)
+            for k in 0..2 {
+                space.reserve_regions(&mut jobs, 1).unwrap();
+                space
+                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, id, 0, READ)
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        let heap = held() - h0;
+        let paid = kernel_bytes(&jobs) - k0 + (n * VMO_RECORD_BYTES) as i64;
+        println!(
+            "{n} one-page VMOs, committed and mapped: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} VMOs hold {heap} heap bytes and are charged {paid} (VMO_RECORD_BYTES {VMO_RECORD_BYTES}, LEAF_BYTES {LEAF_BYTES}, REGION_RECORD_BYTES {REGION_RECORD_BYTES})"
+        );
+    }
+    // the leaves of one large VMO: each is charged LEAF_BYTES, which pays for its slots and its share of the index's chunks
+    let mut mm = mm();
+    let mut jobs = Jobs::new();
+    let mut vmos = Vmos::new();
+    let pages = 64 * 200;
+    // (the store's first block, before the count: a VMO made earlier left it)
+    vmos.reserve_one().unwrap();
+    let _warm = vmos.create(&mut jobs, 1);
+    let (h0, k0) = (held(), kernel_bytes(&jobs));
+    vmos.reserve_one().unwrap();
+    let id = vmos.create(&mut jobs, pages);
+    for chunk in 0..200 {
+        vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
+    }
+    let heap = held() - h0;
+    let paid = kernel_bytes(&jobs) - k0 + VMO_RECORD_BYTES as i64;
+    println!("a VMO of 200 leaves: heap {heap}, charged {paid}");
+    assert!(
+        heap <= paid,
+        "200 leaves hold {heap} heap bytes, charged {paid} (LEAF_BYTES {LEAF_BYTES})"
+    );
+}
+
+/// Regions of one space, each of its own VMO or many of one VMO: the space's map of regions and the VMOs' lists of mappings hold at most the
+/// records the regions are charged (`REGION_RECORD_BYTES`), once the space has its first region (the map's own first chunk is the process's).
+#[test]
+fn a_regions_record_pays_for_its_entries() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for (n, shared) in [(64u64, true), (300, true), (64, false), (300, false)] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut vmos = Vmos::new();
+        let mut space = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        space.set_meter(JobId::ROOT);
+        let one = vmos.create(&mut jobs, 1);
+        let mut own = Vec::new();
+        // (each VMO's first two mappings, in another space: a list's first chunk and its spare are its VMO's record, `a_vmos_record_and_leaves_pay_for_what_it_holds`)
+        let mut first = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        first.set_meter(JobId::ROOT);
+        for i in 0..n {
+            vmos.reserve_one().unwrap();
+            let v = vmos.create(&mut jobs, 1);
+            for k in 0..2 {
+                first.reserve_regions(&mut jobs, 1).unwrap();
+                first
+                    .map_region(&mut vmos, 0x20_0000 + (2 * i + k) * 0x2000, 1, v, 0, READ)
+                    .unwrap();
+            }
+            own.push(v);
+        }
+        first.reserve_regions(&mut jobs, 1).unwrap();
+        first
+            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .unwrap();
+        // (the space's first region: the map's first chunk is the process's record)
+        space.reserve_regions(&mut jobs, 1).unwrap();
+        space
+            .map_region(&mut vmos, 0x10_0000, 1, one, 0, READ)
+            .unwrap();
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        for i in 0..n {
+            let v = if shared { one } else { own[i as usize] };
+            space.reserve_regions(&mut jobs, 1).unwrap();
+            space
+                .map_region(&mut vmos, 0x20_0000 + i * 0x2000, 1, v, 0, READ)
+                .unwrap();
+        }
+        let heap = held() - h0;
+        let paid = kernel_bytes(&jobs) - k0;
+        println!(
+            "{n} regions ({}): heap {heap}, charged {paid}",
+            if shared { "one VMO" } else { "a VMO each" }
+        );
+        assert!(
+            heap <= paid,
+            "{n} regions hold {heap} heap bytes and are charged {paid} (REGION_RECORD_BYTES {REGION_RECORD_BYTES})"
+        );
+    }
+}
+
+/// The FP and vector state of many threads in the kernel's maps (`kernel/src/arch/riscv64/fp.rs`: a map of states and a map of charges, by tid):
+/// at most `FP_STATE_BYTES` and `vec_state_bytes(vlenb)` each.
+#[test]
+fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
+    use kcore::fp::{FpRegs, FpThread, Tokens, VecRegs, VecThread, FP_STATE_BYTES};
+    use std::collections::BTreeMap;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for n in [16u64, 64, 500] {
+        let mut tokens = Tokens::new();
+        let mut states: BTreeMap<u64, FpThread> = BTreeMap::new();
+        let mut charges: BTreeMap<u64, (JobId, u64)> = BTreeMap::new();
+        let h0 = held();
+        for tid in 0..n {
+            charges.insert(tid, (JobId::ROOT, FP_STATE_BYTES));
+            assert!(states
+                .entry(tid)
+                .or_default()
+                .enable_with(&mut tokens, FpRegs::ZERO));
+        }
+        let heap = held() - h0;
+        println!("{n} FP states: heap {heap}, charged {}", n * FP_STATE_BYTES);
+        assert!(
+            heap <= (n * FP_STATE_BYTES) as i64,
+            "{n} FP states hold {heap} (FP_STATE_BYTES {FP_STATE_BYTES})"
+        );
+        for vlenb in [16usize, 32, 64] {
+            let per = kcore::fp::vec_state_bytes(vlenb);
+            let mut states: BTreeMap<u64, VecThread> = BTreeMap::new();
+            let mut charges: BTreeMap<u64, (JobId, u64)> = BTreeMap::new();
+            let h0 = held();
+            for tid in 0..n {
+                charges.insert(tid, (JobId::ROOT, per));
+                assert!(states
+                    .entry(tid)
+                    .or_default()
+                    .enable_with(&mut tokens, VecRegs::zero(vlenb)));
+            }
+            let heap = held() - h0;
+            assert!(
+                heap <= (n * per) as i64,
+                "{n} vector states of vlenb {vlenb} hold {heap} (vec_state_bytes {per})"
+            );
+        }
+    }
+}
+
+/// `btree_entry_bytes` bounds what an entry of `alloc`'s `BTreeMap` holds, for entries small and large, maps filled in order and out of order, and
+/// after half the entries are removed (the nodes stay at least half full but for the root).
+#[test]
+fn a_btree_entry_is_no_more_than_its_bound() {
+    use std::collections::BTreeMap;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    fn check<V: Default>(n: u64, step: u64) {
+        let bound = btree_entry_bytes(8, std::mem::size_of::<V>());
+        let mut m: BTreeMap<u64, V> = BTreeMap::new();
+        let h0 = held();
+        for i in 0..n {
+            m.insert((i * step) % (n * 7 + 1), V::default());
+        }
+        let heap = held() - h0;
+        let len = m.len() as i64;
+        assert!(
+            heap <= len * bound as i64,
+            "{len} entries of {} bytes hold {heap} (bound {bound} each)",
+            std::mem::size_of::<V>()
+        );
+        let keys: Vec<u64> = m.keys().copied().step_by(2).collect();
+        for k in keys {
+            m.remove(&k);
+        }
+        let heap = held() - h0;
+        let len = m.len() as i64;
+        assert!(
+            heap <= len.max(1) * bound as i64 + charged_bytes(bound * 4) as i64,
+            "after removals: {len} entries hold {heap} (bound {bound})"
+        );
+    }
+    for n in [12u64, 64, 1000] {
+        for step in [1u64, 7919] {
+            check::<u64>(n, step);
+            check::<[u64; 4]>(n, step);
+            check::<[u64; 20]>(n, step);
+            check::<(u64, u64)>(n, step);
+        }
+    }
+}

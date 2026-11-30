@@ -515,8 +515,8 @@ fn teardown_vmos(process: &mut Process) {
 fn teardown_credits(pid: u64, process: &Process) {
     let k = kmem::mem();
     // (the root and the tables of its regions, as `teardown_take` counted them)
-    let (pages, regions) = crate::ledger::dying_charge(pid);
-    k.jobs.credit(process.job, Resource::Pages, pages);
+    let (tables, regions) = crate::ledger::dying_charge(pid);
+    k.jobs.credit_frames(process.job, tables);
     // (the records of the regions it still had: T297)
     k.jobs.credit(
         process.job,

@@ -111,6 +111,14 @@ struct KThread {
     detached: bool,
 }
 
+// T254: what a thread's entry in `Kernel::threads` and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
+// record (`kcore::job::KERNEL_THREAD_BYTES`, part of `THREAD_RECORD_BYTES`; the host measures the rest).
+const _: () = assert!(
+    kcore::job::btree_entry_bytes(core::mem::size_of::<Tid>(), core::mem::size_of::<KThread>())
+        + kcore::job::charged_bytes(core::mem::size_of::<Context>() as u64)
+        <= kcore::job::KERNEL_THREAD_BYTES
+);
+
 struct Kernel {
     threads: BTreeMap<Tid, KThread>,
     exits: Waiters2,

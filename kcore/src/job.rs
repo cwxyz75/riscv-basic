@@ -21,17 +21,27 @@ pub const MAX_JOBS: usize = 256;
 /// "No limit" for any resource.
 pub const UNLIMITED: u64 = u64::MAX;
 
-/// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, start state, wait and handle bookkeeping), charged to the
-/// thread's job as `KernelBytes` for as long as the thread lives (T294). Measured by the suite's `kernel_records_are_charged_for_what_they_hold`, which fails when this is
-/// too low.
+/// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, its node in the donation graph, start
+/// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`), charged to the thread's job as `KernelBytes` for
+/// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
+/// Held by `ksys/tests/record_bytes.rs` (a counting allocator; the next class down, 2048, fails it) and, on the machine, by the suite's
+/// `kernel_records_are_charged_for_what_they_hold` (T254).
 pub const THREAD_RECORD_BYTES: u64 = 4096;
-/// The same for one process record (its address space, tables, handle and region bookkeeping), charged with the process.
-pub const PROCESS_RECORD_BYTES: u64 = 1024;
-/// The same for one VMO record (the slot and its page index), charged with the VMO object.
-pub const VMO_RECORD_BYTES: u64 = 512;
-/// The same for one region of an address space (its entry in the region map and its entry in the VMO's list of mappings: about 200 bytes measured), charged
-/// to the process's job while the region exists (T297).
-pub const REGION_RECORD_BYTES: u64 = 256;
+/// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
+/// (a `BTreeMap` of `KThread`s) and its boxed context. `kernel/src/thread.rs` asserts at compile time that the two fit (`btree_entry_bytes`,
+/// `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
+pub const KERNEL_THREAD_BYTES: u64 = 1024;
+/// The same for one process record (the record, its handle table, its address space and the first chunk and spare of its map of regions),
+/// charged with the process; its page tables are kernel frames (`charge_frames`). Held by `ksys/tests/record_bytes.rs` (1024 fails it).
+pub const PROCESS_RECORD_BYTES: u64 = 2048;
+/// The same for one VMO record (its slot in the store, and what its page index and its list of mappings hold with their first entries: the
+/// first chunk and spare of each), charged with the VMO object; each leaf of its index is `pagemap::LEAF_BYTES` more. Held by
+/// `kcore/tests/record_bytes.rs` (1024 fails it).
+pub const VMO_RECORD_BYTES: u64 = 2048;
+/// The same for one region of an address space, charged to the process's job while the region exists (T297): its entry in the space's map of
+/// regions and its entry in its VMO's list of mappings, each its share of its map's chunks (`fmap::entry_bytes`, T254), from the entries' types.
+/// What a map holds with its first entry (its first chunk and spare) is the owner's: the process's record and the VMO's.
+pub const REGION_RECORD_BYTES: u64 = crate::aspace::REGION_ENTRIES_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JobId(u32);
@@ -57,8 +67,10 @@ pub enum Resource {
     Objects,
     /// Bytes queued in the channels, sockets and ports created by this job's processes.
     IpcBytes,
-    /// Kernel memory the job causes beyond pages it maps (MM5, KERNEL-V1-SPEC 4.7): stacks, page tables, object bodies, handle tables,
-    /// register state, queued data, in bytes. Its limit is not set separately: it is an eighth of the page limit in bytes.
+    /// Kernel memory the job causes beyond pages it maps (MM5, KERNEL-V1-SPEC 4.7): kernel stacks and page tables (OD152, charged with
+    /// `Jobs::charge_frames`, which also takes the machine's commit), object bodies, handle tables, register state and records, each at the
+    /// allocator's size for it (`charged_bytes`, OD153), in bytes. Its limit is `Limits::kernel_bytes`, or by default an eighth of the page limit
+    /// in bytes (OD213 (8)).
     KernelBytes,
 }
 
@@ -93,9 +105,16 @@ pub struct Limits {
     pub jobs: u64,
     pub objects: u64,
     pub ipc_bytes: u64,
+    /// The job's own limit on kernel bytes (OD213 (8), as NT's quota limits carry a pool limit apart from the page-file limit), or
+    /// [`KERNEL_BYTES_DERIVED`] (0) for the default: an eighth of the page limit in bytes (none without a page limit).
+    pub kernel_bytes: u64,
 }
 
+/// `Limits::kernel_bytes` for "the default": an eighth of the page limit, in bytes.
+pub const KERNEL_BYTES_DERIVED: u64 = 0;
+
 impl Limits {
+    /// No limit on anything (the kernel-bytes limit is the derived one, which is none when pages have none).
     pub const UNLIMITED: Limits = Limits {
         processes: UNLIMITED,
         threads: UNLIMITED,
@@ -103,6 +122,7 @@ impl Limits {
         jobs: UNLIMITED,
         objects: UNLIMITED,
         ipc_bytes: UNLIMITED,
+        kernel_bytes: KERNEL_BYTES_DERIVED,
     };
 
     fn get(&self, r: Resource) -> u64 {
@@ -113,23 +133,64 @@ impl Limits {
             Resource::Jobs => self.jobs,
             Resource::Objects => self.objects,
             Resource::IpcBytes => self.ipc_bytes,
-            // an eighth of the pages the job may hold, in bytes (no limit on pages, no limit here)
-            Resource::KernelBytes => match self.pages {
-                UNLIMITED => UNLIMITED,
-                p => p.saturating_mul(PAGE_BYTES / KERNEL_BYTES_FRACTION),
+            // the job's own (OD213 (8)), or an eighth of the pages the job may hold, in bytes (no limit on pages, no limit here)
+            Resource::KernelBytes => match (self.kernel_bytes, self.pages) {
+                (KERNEL_BYTES_DERIVED, UNLIMITED) => UNLIMITED,
+                (KERNEL_BYTES_DERIVED, p) => p.saturating_mul(PAGE_BYTES / KERNEL_BYTES_FRACTION),
+                (k, _) => k,
             },
         }
     }
 
-    /// The limit that applies to `r`: the stored one, or for `KernelBytes` the one derived from the page limit.
+    /// The limit that applies to `r`: the stored one, or for `KernelBytes` without one of its own the one derived from the page limit.
     pub fn effective(&self, r: Resource) -> u64 {
         self.get(r)
     }
 }
 
-/// Bytes in a page, and the fraction of a job's page limit its kernel-memory limit is (one eighth).
+/// Bytes in a page, and the fraction of a job's page limit its kernel-memory limit is by default (one eighth).
 const PAGE_BYTES: u64 = 4096;
 const KERNEL_BYTES_FRACTION: u64 = 8;
+
+/// Bytes in a frame: what one frame of a kernel stack or of a page table costs a job in kernel bytes (`Jobs::charge_frames`).
+pub const FRAME_BYTES: u64 = PAGE_BYTES;
+
+/// What a kernel-heap request of `request` bytes is charged as kernel bytes (OD153 Q3; KERNEL-V1-SPEC 4.7, "the slabs backing them by size
+/// class"): the slab's class for it, the smallest of `slab::CLASS_SIZES` (16 bytes to 2 KiB) that holds it, or for a larger request the whole
+/// run of frames the heap gives it (`slab::run_order`: a power of two of frames). Every kernel-bytes charge of a heap object is this of its size,
+/// so the slack inside a slab slot is paid for by the job that holds the slot. 0 for 0 (nothing is allocated).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `i` counts the eight classes
+pub const fn charged_bytes(request: u64) -> u64 {
+    if request == 0 {
+        return 0;
+    }
+    let mut i = 0;
+    while i < crate::slab::CLASS_SIZES.len() {
+        #[allow(clippy::indexing_slicing)] // INVARIANT: i < CLASS_SIZES.len()
+        let class = crate::slab::CLASS_SIZES[i] as u64;
+        if class >= request {
+            return class;
+        }
+        i += 1;
+    }
+    match request.checked_next_power_of_two() {
+        Some(b) if b < FRAME_BYTES => FRAME_BYTES,
+        Some(b) => b,
+        None => u64::MAX,
+    }
+}
+
+/// What one entry of a `BTreeMap` with keys of `key` bytes and values of `value` bytes holds of the kernel heap at most, as the allocator charges it
+/// (T254): its share of the nodes. The map (`alloc`'s, with B = 6) keeps up to 11 entries in a node and at least 5 in every node but the root; a
+/// node is a parent pointer, its index and length and the keys and values, and an internal node also 12 edges; there is at most one internal node
+/// for every 5 leaves. A quarter of an internal node per entry bounds all of that. The root's slack (a map of one entry holds a whole node) is the
+/// map's own, like the map. `kcore/tests/record_bytes.rs` checks the bound against the real map.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: compile-time sizes of map entries, far below usize::MAX / 11
+pub const fn btree_entry_bytes(key: usize, value: usize) -> u64 {
+    let leaf = 16 + 11 * (key + value);
+    let internal = leaf + 12 * core::mem::size_of::<usize>();
+    charged_bytes(internal as u64).div_ceil(4)
+}
 
 /// What a job (and everything below it) uses now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -250,8 +311,13 @@ pub struct Jobs {
     free: Vec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
-    /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it.
+    /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it, and so is every frame a job
+    /// pays for in kernel bytes (`charge_frames`).
     commit_limit: u64,
+    /// The frames of kernel memory jobs pay for in kernel bytes (kernel stacks and page tables, OD152): kernel bytes to the job, and frames of the
+    /// machine's commit, as the pages of a VMO are (KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30: every frame in use is inside the commit). The
+    /// ledger's own account: it is no job's usage, and `committed` adds it to the root job's pages.
+    kernel_frames: u64,
 }
 
 impl Default for Jobs {
@@ -280,6 +346,7 @@ impl Jobs {
             free: Vec::with_capacity(MAX_JOBS),
             live: 1,
             commit_limit: UNLIMITED,
+            kernel_frames: 0,
         }
     }
 
@@ -294,9 +361,18 @@ impl Jobs {
         self.commit_limit = pages;
     }
 
-    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1).
+    /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), and the frames of kernel stacks and page tables jobs
+    /// pay for in kernel bytes (`kernel_frames`).
     pub fn committed(&self) -> u64 {
-        self.rec(JobId::ROOT).map_or(0, |r| r.usage.pages)
+        self.rec(JobId::ROOT)
+            .map_or(0, |r| r.usage.pages)
+            .saturating_add(self.kernel_frames)
+    }
+
+    /// The frames of kernel stacks and page tables charged with `charge_frames` and not yet credited (J6: the ledger's L6 holds them to the
+    /// stacks of the user threads and the tables of the processes).
+    pub fn kernel_frames(&self) -> u64 {
+        self.kernel_frames
     }
 
     /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
@@ -358,7 +434,9 @@ impl Jobs {
         // a job below `parent` counts against the parent's limit on jobs, and every ancestor's
         self.charge(parent, Resource::Jobs, 1)?;
         let inherited = self.rec(parent).expect("checked").sched;
-        let rec = Rec {
+        let slot = self.free_slot();
+        // (built in its slot, not passed by value: a record is half a KiB, KT13)
+        self.recs[slot] = Some(Rec {
             parent: Some(parent),
             limits,
             sched: inherited,
@@ -367,23 +445,21 @@ impl Jobs {
             io_used: [0; IO_RESOURCES],
             usage: Usage::default(),
             uses: 1,
-        };
-        let id = self.place_rec(rec);
+        });
+        let id = JobId(slot as u32);
         self.live += 1;
         self.rec_mut(parent).expect("checked").uses += 1;
         Ok(id)
     }
 
-    /// Put a new job's record in a free slot of the table, or a new one at its end (a frame of its own: KT13).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: a free index is a slot of the table; the table is not empty after a push
-    #[inline(never)]
-    fn place_rec(&mut self, rec: Rec) -> JobId {
+    /// A free slot of the table for a new job's record, or a new one at its end (empty until the caller fills it).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the table is not empty after a push
+    fn free_slot(&mut self) -> usize {
         if let Some(i) = self.free.pop() {
-            self.recs[i as usize] = Some(rec);
-            JobId(i)
+            i as usize
         } else {
-            self.recs.push(Some(rec));
-            JobId(self.recs.len() as u32 - 1)
+            self.recs.push(None);
+            self.recs.len() - 1
         }
     }
 
@@ -516,8 +592,48 @@ impl Jobs {
     }
 
     /// Charge `n` of `r` to `id` and every ancestor; all or nothing.
-    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: the record was checked to exist just above
     pub fn charge(&mut self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        self.check(id, r, n)?;
+        // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
+        if r == Resource::Pages && n > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
+        self.apply(id, r, n);
+        Ok(())
+    }
+
+    /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes
+    /// (`FRAME_BYTES` each) as `KernelBytes` to the job and every ancestor, and the frames to the machine's commit (`kernel_frames`), all or
+    /// nothing (J1). `Exceeded` (QUOTA) when a job would pass its kernel-bytes limit, `NoCommit` (NO_MEMORY) when the machine would pass its commit
+    /// limit; nothing changes on `Err`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: kernel_frames + frames <= commit_limit (checked) or the limit is UNLIMITED and the frames are bounded by RAM
+    pub fn charge_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
+        let bytes = frames.saturating_mul(FRAME_BYTES);
+        self.check(id, Resource::KernelBytes, bytes)?;
+        if frames > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
+        self.apply(id, Resource::KernelBytes, bytes);
+        self.kernel_frames += frames;
+        Ok(())
+    }
+
+    /// Give back what `charge_frames` took (J2: once, by the caller's bookkeeping).
+    pub fn credit_frames(&mut self, id: JobId, frames: u64) {
+        debug_assert!(
+            self.kernel_frames >= frames,
+            "credit of more kernel frames than were charged"
+        );
+        self.kernel_frames = self.kernel_frames.saturating_sub(frames);
+        self.credit(
+            id,
+            Resource::KernelBytes,
+            frames.saturating_mul(FRAME_BYTES),
+        );
+    }
+
+    /// Would `n` more of `r` fit every limit along `id`'s chain? (`Exceeded`, `NoSuchJob`.)
+    fn check(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let rec = self.rec(c).ok_or(JobError::NoSuchJob)?;
@@ -527,17 +643,18 @@ impl Jobs {
             }
             cur = rec.parent;
         }
-        // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
-        if r == Resource::Pages && n > self.commit_room() {
-            return Err(JobError::NoCommit);
-        }
+        Ok(())
+    }
+
+    /// Add `n` of `r` along `id`'s chain (after `check`).
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: `check` found every record of the chain; a sum within a limit, or of an unlimited resource bounded by what exists
+    fn apply(&mut self, id: JobId, r: Resource, n: u64) {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let rec = self.rec_mut(c).expect("checked above");
             *rec.usage.slot(r) += n;
             cur = rec.parent;
         }
-        Ok(())
     }
 
     /// How much more of `r` a charge to `id` could take right now: the smallest room along the
@@ -659,10 +776,103 @@ mod tests {
             processes: p,
             threads: t,
             pages: g,
-            jobs: UNLIMITED,
-            objects: UNLIMITED,
-            ipc_bytes: UNLIMITED,
+            ..Limits::UNLIMITED
         }
+    }
+
+    /// T254 (OD153 Q3): `charged_bytes` is the allocator's own answer for every request around every class edge and every run size: the class
+    /// `slab::class_for` picks, or the run of frames `slab::run_order` gives. The two tables cannot drift apart.
+    #[test]
+    fn charged_bytes_is_the_allocators_class_or_run() {
+        use crate::slab::{class_for, run_order, CLASS_SIZES};
+        let mut sizes = std::vec![1u64, 2, 15];
+        for &c in CLASS_SIZES.iter() {
+            sizes.extend([c as u64 - 1, c as u64, c as u64 + 1]);
+        }
+        for order in 0..12u32 {
+            let b = 4096u64 << order;
+            sizes.extend([b - 1, b, b + 1]);
+        }
+        for size in sizes {
+            let want = match class_for(size as usize, 1) {
+                Some(i) => CLASS_SIZES[i] as u64,
+                None => 4096u64 << run_order(size as usize, 1).unwrap(),
+            };
+            assert_eq!(charged_bytes(size), want, "a request of {size} bytes");
+            assert!(charged_bytes(size) >= size);
+        }
+        assert_eq!(charged_bytes(0), 0, "no request, no allocation");
+        assert_eq!(charged_bytes(u64::MAX), u64::MAX);
+    }
+
+    /// T254 (OD152, J1): a frame of kernel memory is kernel bytes to the job and a frame of the machine's commit, all or nothing: a job at its
+    /// kernel-bytes limit is refused (`Exceeded`) whatever the commit, a machine at its commit limit is refused (`NoCommit`) whatever the job, and
+    /// neither refusal moves either account. The pages of the job are not touched.
+    #[test]
+    fn kernel_frames_take_kernel_bytes_and_the_commit_all_or_nothing() {
+        let mut j = Jobs::new();
+        let a = j
+            .create(
+                JobId::ROOT,
+                Limits {
+                    kernel_bytes: 5 * FRAME_BYTES,
+                    ..lim(UNLIMITED, UNLIMITED, 1)
+                },
+            )
+            .unwrap();
+        j.set_commit_limit(10);
+        assert_eq!(j.charge_frames(a, 4), Ok(()));
+        assert_eq!(j.usage(a).unwrap().kernel_bytes, 4 * FRAME_BYTES);
+        assert_eq!(j.usage(a).unwrap().pages, 0, "no page of the job's");
+        assert_eq!((j.kernel_frames(), j.committed()), (4, 4));
+        // the job's limit: QUOTA, nothing moves
+        assert_eq!(j.charge_frames(a, 2), Err(JobError::Exceeded));
+        assert_eq!(
+            (j.kernel_frames(), j.usage(a).unwrap().kernel_bytes),
+            (4, 4 * FRAME_BYTES)
+        );
+        // the machine's: NO_MEMORY, nothing moves (the root job has no limit; the commit has six frames of room)
+        assert_eq!(j.charge_frames(JobId::ROOT, 7), Err(JobError::NoCommit));
+        assert_eq!(
+            j.charge(JobId::ROOT, Resource::Pages, 7),
+            Err(JobError::NoCommit),
+            "pages and frames share the commit"
+        );
+        assert_eq!((j.kernel_frames(), j.committed()), (4, 4));
+        assert_eq!(j.charge(JobId::ROOT, Resource::Pages, 6), Ok(()));
+        assert_eq!(
+            j.charge_frames(a, 1),
+            Err(JobError::NoCommit),
+            "the job has room, the machine has none"
+        );
+        j.credit(JobId::ROOT, Resource::Pages, 6);
+        assert_eq!(j.charge_frames(a, 1), Ok(()));
+        // a kernel-bytes limit of its own is not the derived one (a page limit of 1 would allow 512 bytes)
+        assert_eq!(j.usage(a).unwrap().kernel_bytes, 5 * FRAME_BYTES);
+        j.credit_frames(a, 5);
+        assert_eq!((j.kernel_frames(), j.committed()), (0, 0));
+        assert_eq!(j.usage(JobId::ROOT).unwrap().kernel_bytes, 0);
+    }
+
+    /// OD213 (8): the kernel-bytes limit is the job's own when set, and an eighth of the page limit when it is `KERNEL_BYTES_DERIVED`.
+    #[test]
+    fn the_kernel_bytes_limit_is_its_own_or_derived() {
+        let derived = lim(UNLIMITED, UNLIMITED, 64);
+        assert_eq!(derived.effective(Resource::KernelBytes), 64 * 512);
+        assert_eq!(
+            Limits::UNLIMITED.effective(Resource::KernelBytes),
+            UNLIMITED
+        );
+        let own = Limits {
+            kernel_bytes: 1 << 20,
+            ..derived
+        };
+        assert_eq!(own.effective(Resource::KernelBytes), 1 << 20);
+        let own_unlimited = Limits {
+            kernel_bytes: UNLIMITED,
+            ..derived
+        };
+        assert_eq!(own_unlimited.effective(Resource::KernelBytes), UNLIMITED);
     }
 
     #[test]

@@ -1086,9 +1086,17 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
 /// Start the session manager and wait for it (T128). `init` keeps the kernel's first-process authority and gives `sessiond`
 /// handles to the root job, the root resource, the boot image and the serial line, and nothing else: it never holds a profile
 /// text, a password or a verifier. `sessiond` ends the system by exiting 0 (a `halt`); any other code is a failure.
-/// What the root services may hold together (processes, threads, pages, jobs, objects, queued bytes): the session manager and the
-/// authentication service, 64 MiB of memory between them.
-const SERVICES_LIMITS: [u64; 6] = [8, 64, 16384, 64, 4000, 1536 * 1024];
+/// What the root services may hold together (processes, threads, pages, jobs, objects, queued bytes, kernel bytes): the session manager and the
+/// authentication service, 64 MiB of memory between them, and the default eighth of it (8 MiB) of kernel memory: their stacks, tables and records.
+const SERVICES_LIMITS: rt::sys::Limits = [
+    8,
+    64,
+    16384,
+    64,
+    4000,
+    1536 * 1024,
+    rt::sys::KERNEL_BYTES_DERIVED,
+];
 
 fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     use rt::abi::rights::Rights;

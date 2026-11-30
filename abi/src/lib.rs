@@ -350,6 +350,10 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
+/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes and
+/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none.
+pub const JOB_LIMITS_WORDS: usize = 7;
+
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
     /// Most packets one `port_wait_many` returns (AB4).

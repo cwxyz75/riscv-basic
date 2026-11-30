@@ -36,7 +36,7 @@
 
 use crate::fbox::FBox;
 use crate::frame::Pfn;
-use crate::job::{IoResource, JobError, JobId, Jobs, Resource};
+use crate::job::{charged_bytes, IoResource, JobError, JobId, Jobs, Resource};
 use alloc::vec::Vec;
 use iommucore::cmdq::{CmdQueue, Command};
 use iommucore::ddt::{device_id_bits, Ddt, DeviceContext, TableRoot};
@@ -277,8 +277,8 @@ fn debug_mapping_1(s: &Mapping, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("next", &s.next);
 }
 
-/// The kernel bytes one mapping record is charged (IOMMU-SPEC 5.3).
-pub const MAPPING_BYTES: u64 = core::mem::size_of::<Mapping>() as u64;
+/// The kernel bytes one mapping record is charged (IOMMU-SPEC 5.3): its box at the allocator's size for it (`job::charged_bytes`, T254).
+pub const MAPPING_BYTES: u64 = crate::job::charged_bytes(core::mem::size_of::<Mapping>() as u64);
 
 /// A mapping record not yet in a domain (made by the caller with no lock held, IOMMU-SPEC 11.2).
 #[derive(Debug)]
@@ -567,14 +567,14 @@ pub enum VectorState {
 }
 
 /// The kernel bytes a domain is charged at creation (IOMMU-SPEC 5.3): its body with the fault ring, the root table, the MSI page table
-/// and the I/O address allocator's two bitmaps.
-pub const DOMAIN_BYTES: u64 = core::mem::size_of::<Domain>() as u64
-    + (FAULT_RING * core::mem::size_of::<FaultRecord>()) as u64
-    + (FILE_FRAMES * 8) as u64
+/// and the I/O address allocator's two bitmaps; each block of the heap at the allocator's size for it (`job::charged_bytes`, T254).
+pub const DOMAIN_BYTES: u64 = charged_bytes(core::mem::size_of::<Domain>() as u64)
+    + charged_bytes((FAULT_RING * core::mem::size_of::<FaultRecord>()) as u64)
+    + charged_bytes((FILE_FRAMES * 8) as u64)
     + ROOT_FRAMES * PAGE_SIZE
     + PAGE_SIZE
-    + 2 * IO_WINDOW_PAGES.div_ceil(64) * 8
-    + IO_VECTOR_PAGES * core::mem::size_of::<VSlot>() as u64;
+    + 2 * charged_bytes(IO_WINDOW_PAGES.div_ceil(64) * 8)
+    + charged_bytes(IO_VECTOR_PAGES * core::mem::size_of::<VSlot>() as u64);
 
 /// The interrupt file of vector `index` of `dom` (its frame must have been taken).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < 256, so the offset is below a frame

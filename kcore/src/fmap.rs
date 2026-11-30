@@ -20,6 +20,17 @@ pub const CHUNK: usize = 16;
 /// The most inserts one `reserve` can promise room for.
 pub const MAX_RESERVE: usize = 4;
 
+/// What one entry of an `FMap` whose entries (key and value together) are `entry` bytes holds of the kernel heap at most, as the allocator
+/// charges it (T254, OD153 Q3): its share of the chunks. A map of `n` entries keeps at most `4n / CHUNK + 1` chunks (`remove` merges neighbours
+/// that fit in half a chunk; a split leaves two halves), each a block of `CHUNK` entries (`charged_bytes` of it) and a slot of the outer vector,
+/// which at most doubles. What every map with an entry holds whatever its size (its first chunk, a spare chunk `reserve` keeps, the vectors'
+/// first blocks) is not an entry's: it is paid with the record that owns the map (a VMO's index with the VMO's record, `job::VMO_RECORD_BYTES`).
+pub const fn entry_bytes(entry: usize) -> u64 {
+    let per_chunk = crate::job::charged_bytes((CHUNK * entry) as u64)
+        .saturating_add(2 * core::mem::size_of::<Vec<()>>() as u64);
+    per_chunk.div_ceil((CHUNK / 4) as u64)
+}
+
 /// An allocation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoMem;

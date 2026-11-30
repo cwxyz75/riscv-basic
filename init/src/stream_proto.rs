@@ -14,7 +14,7 @@ const MAX: u64 = u64::MAX;
 /// A job with an IPC byte limit and nothing else limited.
 fn ipc_job(root: u64, ipc: u64) -> Result<u64, Detail> {
     Ok(ok(
-        sys::job_create(root, &[MAX, MAX, MAX, MAX, MAX, ipc]),
+        sys::job_create(root, &[MAX, MAX, MAX, MAX, MAX, ipc, 0]),
         "an IPC-limited job",
     )?
     .a1 as u64)
@@ -899,7 +899,7 @@ pub fn stream_budgets_with_the_launcher_defaults() -> Outcome {
     // the launcher's defaults: 256 objects, 192 KiB of IPC bytes
     let j = Ok::<u64, Detail>(
         ok(
-            sys::job_create(root, &[MAX, MAX, MAX, MAX, 256, 192 * KIB]),
+            sys::job_create(root, &[MAX, MAX, MAX, MAX, 256, 192 * KIB, 0]),
             "a job with the launcher's defaults",
         )?
         .a1 as u64,
