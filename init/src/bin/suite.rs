@@ -10881,6 +10881,15 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
 /// always allowed; a limit no account could hold, and a payload that is not a limit, are refused.
 fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
+    // from a root connection: the server's pool is 8 MiB of file bytes, and no account can be made with more
+    ensure_eq!(
+        code(root.account(2, 2, 1024, 8 * 1024 * 1024 + 1, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "a limit over the server's pool"
+    );
+    root.account(2, 2, 1024, 8 * 1024 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?
+        .close();
     let mut parent = root
         .account(8, 8, 32 * 1024, 64 * 1024, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -10933,6 +10942,102 @@ fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
     sys::handle_close(mine);
     small.close();
     for c in [none, same, parent, root] {
+        c.close();
+    }
+    Ok(())
+}
+
+/// T294, OD198 (sqlite3-style): a program makes a file and ends, and a second program extends it. The file of the account that went passes to the
+/// nearest living account above it (the starter's), so the second program is not stopped by the first one's limit, the bytes stay charged
+/// once to the starter, and the starter's own limit still holds for them.
+fn memfsd_a_file_of_an_ended_program_passes_to_its_starter() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut starter = root
+        .account(16, 16, 64 * 1024, 256 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut st_tmp = starter
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = alloc::vec![0x42u8; 16 * 1024];
+    // the first program, limited to 64 KiB, makes a file of exactly that, and is at its limit
+    let mut p1 = st_tmp
+        .account(4, 8, 32 * 1024, 64 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = p1
+        .open(b"db", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..4u64 {
+        ensure_eq!(
+            f.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "the first program writes: chunk {i}"
+        );
+    }
+    ensure_eq!(
+        code(f.write(4 * 16 * 1024, &chunk)),
+        Some(pst::QUOTA),
+        "and is at its own limit"
+    );
+    // it ends
+    f.close();
+    p1.close();
+    // a second program, with room of its own, extends the file through the starter's directory
+    let mut p2 = st_tmp
+        .account(4, 8, 32 * 1024, 256 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut g = p2
+        .open(b"db", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut extended = false;
+    // (the first program's closes reach the server a moment after the shell sees it end)
+    for _ in 0..200 {
+        if g.write(4 * 16 * 1024, &chunk) == Ok(16 * 1024) {
+            extended = true;
+            break;
+        }
+        rt::io::nap(10);
+    }
+    ensure!(
+        extended,
+        "the second program extends the file the first one left: it is not held to the first one's 64 KiB"
+    );
+    for i in 5..12u64 {
+        ensure_eq!(
+            g.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "and goes on: chunk {i}"
+        );
+    }
+    // charged once, to the starter: its 256 KiB are 192 KiB of this file and 64 KiB of room
+    let mut mine = st_tmp
+        .open(b"mine", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    for i in 0..4u64 {
+        ensure_eq!(
+            mine.write(i * 16 * 1024, &chunk),
+            Ok(16 * 1024),
+            "the starter has the 64 KiB that are left: chunk {i}"
+        );
+    }
+    ensure_eq!(
+        code(mine.write(4 * 16 * 1024, &chunk)),
+        Some(pst::QUOTA),
+        "no more: the file counts once, to the starter"
+    );
+    // deleting the file credits it exactly once
+    g.close();
+    ensure_eq!(st_tmp.unlink(b"db"), Ok(()), "delete the file");
+    let mut back = false;
+    for _ in 0..100 {
+        if mine.write(4 * 16 * 1024, &chunk) == Ok(16 * 1024) {
+            back = true;
+            break;
+        }
+        rt::io::nap(10);
+    }
+    ensure!(back, "the starter has the file's bytes back, once");
+    mine.close();
+    for c in [p2, st_tmp, starter, root] {
         c.close();
     }
     Ok(())
@@ -16760,6 +16865,85 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     let (p1, mut root) = spawn_fsd(blk)?;
     servers.0.push(p1);
     launcher_programs_have_accounts_on(&mut root)?;
+    root.close();
+    wait_ended(p1, 5000)?;
+    servers.done(p1);
+    sys::handle_close(p1);
+    sys::handle_close(mgr_ch);
+    wait_ended(mgr, 3000)?;
+    sys::handle_close(mgr);
+    job_use_settles(mj, 0, 0, 3000)?;
+    job_use_settles(mj, 1, 0, 3000)?;
+    job_use_settles(mj, 2, 0, 3000)?;
+    guard.0 = 0;
+    sys::handle_close(mj);
+    sys::handle_close(res);
+    Ok(())
+}
+
+/// OD197: the volume server (fsd) holds no file bytes of its own, so it checks the `c` of an Account request against the account's and
+/// otherwise ignores it: above the parent's is `BAD_REQUEST`, a payload that is not a limit is `BAD_REQUEST`, and a small limit does not stop
+/// a write.
+fn fsd_validates_the_file_bytes_of_an_account_and_ignores_them() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    if !pci_disks_present()? {
+        return Ok(()); // OS_DISK=0
+    }
+    let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+    let mut guard = KillOnDrop(mj);
+    let mut servers = KillProcsOnDrop(Vec::new());
+    let blk = open_disk(mgr_ch, 1, 1)?;
+    {
+        let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+        fsfmt::mkfs(&mut dev, FSD_UUID, "fsdfileb").map_err(|_| msg_at(line!()))?;
+    }
+    let (p1, mut root) = spawn_fsd(blk)?;
+    servers.0.push(p1);
+    let mut parent = root
+        .account(8, 8, 32 * 1024, 4096, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(parent.account(2, 2, 1024, 4097, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "a limit one over the parent's"
+    );
+    ensure_eq!(
+        code(parent.account(2, 2, 1024, 1 << 33, RW_DIR)),
+        Some(pst::BAD_REQUEST),
+        "a limit no account could hold"
+    );
+    let none = parent
+        .account(2, 2, 1024, 0, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    none.close();
+    let c = sys::channel_create();
+    ensure_eq!(c.status, 0, "channel");
+    let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+    let r = parent
+        .call(
+            pop::ACCOUNT,
+            0,
+            RW_DIR,
+            2 | (2 << 32),
+            1024,
+            &[1, 2, 3],
+            Some(theirs),
+        )
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(r.status, pst::BAD_REQUEST, "a payload of three bytes");
+    sys::handle_close(mine);
+    // the server keeps no file bytes of this kind: a write far past the account's 4096 goes through
+    let mut f = parent
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = fsd_pattern(32 * 1024);
+    ensure_eq!(
+        f.write(0, &chunk),
+        Ok(chunk.len()),
+        "the limit is ignored by a server that holds no file data"
+    );
+    f.close();
+    parent.close();
     root.close();
     wait_ended(p1, 5000)?;
     servers.done(p1);
@@ -26184,6 +26368,10 @@ pub fn app_main() -> i32 {
             memfsd_account_file_bytes_stop_a_child_and_not_its_starter,
         ),
         (
+            "memfsd_a_file_of_an_ended_program_passes_to_its_starter",
+            memfsd_a_file_of_an_ended_program_passes_to_its_starter,
+        ),
+        (
             "account_file_bytes_above_the_parents_are_bad_request",
             account_file_bytes_above_the_parents_are_bad_request,
         ),
@@ -26656,6 +26844,10 @@ pub fn app_main() -> i32 {
         (
             "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
             fsd_a_full_volume_is_no_space_and_the_space_comes_back,
+        ),
+        (
+            "fsd_validates_the_file_bytes_of_an_account_and_ignores_them",
+            fsd_validates_the_file_bytes_of_an_account_and_ignores_them,
         ),
         (
             "launcher_gives_each_program_its_own_account_on_fsd",

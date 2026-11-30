@@ -41,13 +41,17 @@ pub struct Limits {
     pub max_meta: usize,
 }
 
-/// One owner's file bytes (T294). It lives while something holds it: a connection, a file it owns, or an owner opened under it.
+/// One owner's file bytes (T294). It lives while it is *living*: a connection holds it, or an owner opened under it is living. When it stops
+/// being so, its files and their charge pass to the nearest living owner above it (OD198), and it is gone.
 struct Owner {
     parent: Option<OwnerId>,
     /// Bytes of file data its files may hold, children's included.
     limit: usize,
     used: usize,
-    holds: u32,
+    /// Connections holding it (the caller of `owner_open` is the first, until it releases it).
+    conns: u32,
+    /// Living owners opened directly under it.
+    kids: u32,
 }
 
 /// What a node costs against `max_meta` beyond its name.
@@ -367,7 +371,8 @@ impl Fs {
                 parent: None,
                 limit: usize::MAX,
                 used: 0,
-                holds: 1,
+                conns: 1,
+                kids: 0,
             },
         )];
         Fs {
@@ -415,12 +420,13 @@ impl Fs {
                 parent: Some(parent),
                 limit,
                 used: 0,
-                holds: 1,
+                conns: 1,
+                kids: 0,
             },
         ));
         self.next_owner = next;
         if let Some(p) = self.ow_mut(parent) {
-            p.holds += 1;
+            p.kids += 1;
         }
         Ok(id)
     }
@@ -443,24 +449,46 @@ impl Fs {
     /// One more hold on an owner (a connection).
     pub fn owner_hold(&mut self, id: OwnerId) {
         if let Some(o) = self.ow_mut(id) {
-            o.holds += 1;
+            o.conns += 1;
         }
     }
 
-    /// Let go of an owner; one nothing holds goes, and lets go of its parent in turn. (Its files, if it had any, held it.)
+    /// Let go of an owner (a connection closes). An owner that nothing living holds any more is gone, and so is each owner above it that it
+    /// was the last living thing under. Its files, and the bytes they are charged, pass to the nearest owner above that is still living
+    /// (OD198: the way an orphaned process is given to its grandparent): the creator pays, as in Unix, and a file is never left with a dead
+    /// owner's limit. Every owner above already counts those bytes, so the charge moves between no owners and nothing is counted twice.
     pub fn owner_release(&mut self, id: OwnerId) {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let Some(o) = self.ow_mut(c) else {
+        let Some(o) = self.ow_mut(id) else {
+            return;
+        };
+        o.conns = o.conns.saturating_sub(1);
+        let mut gone: Vec<OwnerId> = Vec::new();
+        let mut cur = id;
+        let heir = loop {
+            let Some(o) = self.ow(cur) else {
                 return;
             };
-            o.holds = o.holds.saturating_sub(1);
-            if o.holds > 0 || c == ROOT_OWNER {
-                return;
+            let Some(parent) = o.parent else {
+                break cur; // the root is always living
+            };
+            if o.conns + o.kids > 0 {
+                break cur;
             }
-            cur = o.parent;
-            if let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) {
+            gone.push(cur);
+            if let Ok(i) = self.owners.binary_search_by_key(&cur, |e| e.0) {
                 self.owners.remove(i);
+            }
+            if let Some(p) = self.ow_mut(parent) {
+                p.kids = p.kids.saturating_sub(1);
+            }
+            cur = parent;
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for n in self.nodes.iter_mut().flatten() {
+            if gone.contains(&n.owner) {
+                n.owner = heir;
             }
         }
     }
@@ -666,7 +694,6 @@ impl Fs {
         };
         self.live += 1;
         self.meta += cost;
-        self.owner_hold(self.actor);
         let now = self.now;
         let d = self.node_mut(dir)?;
         d.mtime = now;
@@ -864,11 +891,9 @@ impl Fs {
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
                 self.meta -= n.cost + n.attr_cost;
-                // credit before release: the release can remove an owner nothing else holds, and the credit then has no one to credit
                 if let Data::File(b) = &n.data {
                     self.owner_credit(n.owner, held(b.len));
                 }
-                self.owner_release(n.owner);
                 match &n.data {
                     Data::File(b) => {
                         self.bytes -= b.len;

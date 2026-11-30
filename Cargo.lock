@@ -754,6 +754,8 @@ dependencies = [
 name = "shell-core"
 version = "0.1.0"
 dependencies = [
+ "abi",
+ "proto",
  "svc",
 ]
 
