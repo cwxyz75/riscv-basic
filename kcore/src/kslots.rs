@@ -196,23 +196,41 @@ impl SlotSet {
         for (to, from) in batch.iter_mut().zip(self.free.drain(..n)) {
             *to = from;
         }
-        self.trim_batch(pages, batch.get(..n).unwrap_or(&[]));
+        self.trim_batch(pages, batch.get(..n).unwrap_or(&[]), true);
         n
     }
 
-    /// Trim the free slot `slot` now, whatever the marks say (the self-test of the shootdown, `fault-kstack-trim-no-shootdown`). `false` if it is
-    /// not free and mapped.
-    pub fn trim_slot(&mut self, pages: &mut impl SlotPages, slot: u32) -> bool {
+    /// Trim the free slot `slot` now, whatever the marks say, and park it: unmapped, flushed and its frames given back like a trimmed slot, but
+    /// on no list, so nothing maps it again until [`SlotSet::unpark`] (the self-test of the shootdown, `fault-kstack-trim-no-shootdown`: a
+    /// sibling hart keeps reading the slot's address after the trim, and a fresh mapping there would answer it). `false` if it is not free and
+    /// mapped. The other free slots keep their order; never allocates.
+    pub fn trim_slot_parked(&mut self, pages: &mut impl SlotPages, slot: u32) -> bool {
         let Some(i) = self.free.iter().position(|&(s, _)| s == slot) else {
             return false;
         };
-        let one = self.free.swap_remove(i);
-        self.trim_batch(pages, &[one]);
+        let one = self.free.remove(i);
+        self.trim_batch(pages, &[one], false);
         true
     }
 
-    /// Unmap every slot of `batch`, one flush for all of them, then the frames back and the slots onto the unmapped list.
-    fn trim_batch(&mut self, pages: &mut impl SlotPages, batch: &[(u32, u32)]) {
+    /// A slot parked by [`SlotSet::trim_slot_parked`] goes on the unmapped list. Never allocates.
+    pub fn unpark(&mut self, slot: u32) {
+        debug_assert!(
+            slot < self.next
+                && !self.unmapped.contains(&slot)
+                && !self.free.iter().any(|&(s, _)| s == slot),
+            "slot {slot} parked"
+        );
+        debug_assert!(
+            self.unmapped.len() < self.unmapped.capacity(),
+            "the unmapped list has room for every slot made"
+        );
+        self.unmapped.push(slot);
+    }
+
+    /// Unmap every slot of `batch`, one flush for all of them, then the frames back and the slots onto the unmapped list (or onto none:
+    /// `listed` false, a parked slot).
+    fn trim_batch(&mut self, pages: &mut impl SlotPages, batch: &[(u32, u32)], listed: bool) {
         if batch.is_empty() {
             return;
         }
@@ -221,7 +239,7 @@ impl SlotSet {
         }
         pages.flush();
         pages.release();
-        for &(slot, _) in batch {
+        for &(slot, _) in batch.iter().filter(|_| listed) {
             debug_assert!(
                 self.unmapped.len() < self.unmapped.capacity(),
                 "the unmapped list has room for every slot made"

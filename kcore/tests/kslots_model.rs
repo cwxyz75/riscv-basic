@@ -233,16 +233,36 @@ fn slots_are_handed_out_once_hold_frames_and_trim_after_a_flush() {
                     }
                 }
                 7 => {
-                    // (the self-test's trim of one slot)
-                    if let Some(&(s, _)) = set.free_slots().first() {
+                    // (the self-test's trim of one slot, parked and then put on the unmapped list; the other free slots keep their order)
+                    let pick = rng.below(set.free_len().max(1) as u64) as usize;
+                    if let Some(&(s, _)) = set.free_slots().get(pick) {
+                        let mut rest: Vec<(u32, u32)> = set.free_slots().to_vec();
+                        rest.remove(pick);
                         let before = allocs();
-                        assert!(set.trim_slot(&mut m, s));
+                        assert!(set.trim_slot_parked(&mut m, s));
                         assert_eq!(
                             allocs(),
                             before,
                             "seed {seed}: a trim of one slot allocated"
                         );
                         assert_eq!(m.st[s as usize], St::Tables);
+                        assert_eq!(
+                            set.free_slots(),
+                            &rest[..],
+                            "seed {seed}: the free list's order"
+                        );
+                        assert!(
+                            !set.unmapped_slots().contains(&s),
+                            "seed {seed}: a parked slot is listed"
+                        );
+                        // (parked: no alloc may map it)
+                        if let Ok(t) = set.take_mapped(&mut m) {
+                            assert_ne!(t, s, "seed {seed}: a parked slot was mapped again");
+                            set.free(t, 0);
+                        }
+                        let before = allocs();
+                        set.unpark(s);
+                        assert_eq!(allocs(), before, "seed {seed}: an unpark allocated");
                     }
                 }
                 _ => {

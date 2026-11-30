@@ -92,9 +92,14 @@ static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 /// held, in the same section as the frames it counts are mapped or freed.
 static MAPPED: AtomicU32 = AtomicU32::new(0);
 
-/// Say whether the set wants a trim (under the slot lock, after every change of the free list).
+/// Say whether the set wants a trim (under the slot lock, after every change of the free list). When it starts to (the flag goes from false to
+/// true), the other harts of the scheduler are told to look at their run state (`smp::kick_others`: a message each, no lock), so a hart idling
+/// in `wfi` or the firmware's suspend wakes, passes through its idle loop and trims, even while the hart whose free crossed the mark stays busy.
 fn note(s: &Slots) {
-    TRIM_WANTED.store(s.set.wants_trim(), Ordering::Relaxed);
+    let want = s.set.wants_trim();
+    if TRIM_WANTED.swap(want, Ordering::Relaxed) != want && want {
+        crate::smp::kick_others();
+    }
 }
 
 /// One kernel stack: a slot of the window. Dereferences to the stack's words (lowest address first).
@@ -334,7 +339,10 @@ fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
 struct Trim<'j> {
     jobs: &'j mut kcore::job::Jobs,
     held: [u64; TRIM_BATCH * PAGES as usize],
+    /// Frames in hand.
     n: usize,
+    /// Slots unmapped (their frames in hand).
+    slots: u32,
 }
 
 impl<'j> Trim<'j> {
@@ -343,6 +351,7 @@ impl<'j> Trim<'j> {
             jobs,
             held: [0; TRIM_BATCH * PAGES as usize],
             n: 0,
+            slots: 0,
         }
     }
 }
@@ -352,7 +361,9 @@ impl SlotPages for Trim<'_> {
         Mapped::NoTables
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the addresses are inside the kernel-stack window; n counts the frames in hand, at most the array's
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the addresses are inside the kernel-stack window; n counts the frames in hand, at most the array's
+    #[allow(clippy::panic)] // INVARIANT: a free slot's pages are all mapped and a batch's frames fit the array; otherwise frames would leak unseen
     fn unmap(&mut self, slot: u32, poisoned: u32) {
         // (a write after the free is caught here too, before the frames go: the check reads the pages, which are mapped until the lines below)
         check_poison(slot, stack_va(slot) as usize, poisoned);
@@ -361,13 +372,17 @@ impl SlotPages for Trim<'_> {
         let k = k_g.parts();
         let mut pt = crate::kmem::kernel_table();
         for i in 0..PAGES {
-            if let Some((pfn, _)) = pt.unmap_keep(k.mm, stack_va(slot) + i * PAGE_SIZE) {
-                if let Some(h) = self.held.get_mut(self.n) {
-                    *h = pfn;
-                    self.n += 1;
-                }
-            }
+            let va = stack_va(slot) + i * PAGE_SIZE;
+            let Some((pfn, _)) = pt.unmap_keep(k.mm, va) else {
+                panic!("trim: page {va:#x} of free kernel stack slot {slot} was not mapped");
+            };
+            let Some(h) = self.held.get_mut(self.n) else {
+                panic!("trim: more frames in hand than a batch has ({})", self.n);
+            };
+            *h = pfn;
+            self.n += 1;
         }
+        self.slots += 1;
     }
 
     fn flush(&mut self) {
@@ -379,7 +394,7 @@ impl SlotPages for Trim<'_> {
         }
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the frames in hand are whole slots' (PAGES each), and at least as many slots hold frames
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the frames in hand are whole slots' (PAGES each, `unmap`), and at least as many slots hold frames
     fn release(&mut self) {
         let _kpt = crate::kmem::KPT.lock();
         let mut k_g = crate::kmem::frames();
@@ -387,10 +402,11 @@ impl SlotPages for Trim<'_> {
         for &f in self.held.get(..self.n).unwrap_or(&[]) {
             let _ = k.mm.db.dec(f);
         }
-        let slots = (self.n as u64 / PAGES) as u32;
+        let slots = self.slots;
         let now = MAPPED.fetch_sub(slots, Ordering::Relaxed) - slots;
         self.jobs.set_stack_frames(u64::from(now) * PAGES);
         self.n = 0;
+        self.slots = 0;
     }
 }
 
@@ -433,16 +449,10 @@ fn alloc_in(metered: bool) -> Option<KStack> {
                     x
                 }
                 None => {
-                    if !jobs.jobs.commit_fits(PAGES) {
-                        if metered {
-                            s.refused = s.refused.saturating_add(1);
-                            return None;
-                        }
-                        s.over_commit = s.over_commit.saturating_add(1);
-                        debug_assert!(
-                            s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
-                            "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
-                        );
+                    let past = !jobs.jobs.commit_fits(PAGES);
+                    if past && metered {
+                        s.refused = s.refused.saturating_add(1);
+                        return None;
                     }
                     let slot = match s.set.take_mapped(&mut Map) {
                         Ok(slot) => slot,
@@ -452,6 +462,13 @@ fn alloc_in(metered: bool) -> Option<KStack> {
                             return None;
                         }
                     };
+                    if past {
+                        s.over_commit = s.over_commit.saturating_add(1);
+                        debug_assert!(
+                            s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
+                            "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
+                        );
+                    }
                     jobs.jobs
                         .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
                     (slot, 0)
@@ -479,29 +496,45 @@ pub fn trim() -> usize {
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
+    let own = jobs.jobs.stack_own();
     let n = s.set.trim(&mut Trim::new(jobs.jobs));
-    s.trimmed = s.trimmed.saturating_add(n as u64);
-    s.over_commit = s.over_commit.saturating_sub(n as u64);
+    trimmed(&mut s, n, own, jobs.jobs.stack_own());
     note(&s);
     n
 }
 
-/// (self-test) Free `stack` and trim its slot at once, whatever the marks say: the path of [`trim`] for one slot. `false` if another thread
-/// took the slot between the free and the trim.
+/// Count `n` slots trimmed, and take off the stacks made past the commit as many as the trim gave back to it (the kernel's own charge fell from
+/// `own` to `now` frames: less than `n` slots' worth when charged threads' stacks outnumber the slots, `Jobs::stack_own`).
+fn trimmed(s: &mut Slots, n: usize, own: u64, now: u64) {
+    s.trimmed = s.trimmed.saturating_add(n as u64);
+    let back = (own.saturating_sub(now) / PAGES).min(n as u64);
+    s.over_commit = s.over_commit.saturating_sub(back);
+}
+
+/// (self-test) Free `stack` and trim its slot, whatever the marks say, under one take of `JOBS` and the slot lock (no other hart can take the
+/// slot between the free and the trim): the path of [`trim`] for one slot. The slot is parked, on no list, so no allocation maps it again until
+/// [`unpark`]: the test's sibling keeps reading its address after the trim, and only a fault is the right answer there.
 #[cfg(not(feature = "release"))]
-pub fn free_and_trim(stack: KStack) -> bool {
-    let slot = stack.slot;
-    drop(stack);
+pub fn free_and_trim(stack: KStack) {
+    let (slot, bottom) = (stack.slot, stack.bottom());
+    core::mem::forget(stack); // (freed here, by hand, as `Drop` does, but inside the locks)
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
-    let done = s.set.trim_slot(&mut Trim::new(jobs.jobs), slot);
-    if done {
-        s.trimmed = s.trimmed.saturating_add(1);
-        s.over_commit = s.over_commit.saturating_sub(1);
-    }
+    let poisoned = poison(bottom);
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+    s.set.free(slot, poisoned);
+    let own = jobs.jobs.stack_own();
+    let done = s.set.trim_slot_parked(&mut Trim::new(jobs.jobs), slot);
+    debug_assert!(done, "the slot just freed is free");
+    trimmed(&mut s, usize::from(done), own, jobs.jobs.stack_own());
     note(&s);
-    done
+}
+
+/// (self-test) The slot `free_and_trim` parked goes on the unmapped list.
+#[cfg(not(feature = "release"))]
+pub fn unpark(slot: u32) {
+    slots().set.unpark(slot);
 }
 
 impl KStack {

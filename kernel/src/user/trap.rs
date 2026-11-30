@@ -525,7 +525,7 @@ fn commit_stat(which: u64) -> Option<u64> {
 
 /// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
 /// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
-/// stack window's walk oracle (T265: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
+/// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
 /// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and `FRAME` after the object lock, as the memory
 /// locks are taken after it.
 #[inline(never)]

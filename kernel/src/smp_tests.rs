@@ -1027,8 +1027,9 @@ fn trim_toucher(round: usize) {
 
 /// T303 (OD210, TLB2, SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): a kernel-stack slot that is trimmed is flushed from every hart before its
 /// frames are freed. A thread pinned to another hart reads a word of a stack over and over, so its hart caches the translation; the test frees
-/// the stack and trims its slot (`kstack::free_and_trim`, the trim's own path for one slot); a read the sibling begins after the trim has
-/// finished must fault. Through a stale translation it would read a frame that was given back (the `fault-kstack-trim-no-shootdown` control).
+/// the stack and trims its slot (`kstack::free_and_trim`, the trim's own path for one slot, which parks the slot until the sibling is joined);
+/// a read the sibling begins after the trim has finished must fault. This checks the state after the trim (no hart translates the page); that
+/// the frames are freed only after the flush is the order of `SlotSet::trim_batch`, held by the host model (`kcore/tests/kslots_model.rs`). Through a stale translation it would read a frame that was given back (the `fault-kstack-trim-no-shootdown` control).
 /// Eight rounds. Needs two online harts (with one, nothing can hold a stale translation).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_trimmed_kernel_stack_is_gone_from_every_hart() -> Result<(), String> {
@@ -1063,14 +1064,12 @@ fn a_trimmed_kernel_stack_is_gone_from_every_hart() -> Result<(), String> {
                 TOUCH_STATE.load(Ordering::SeqCst)
             ));
         }
-        let trimmed = crate::kstack::free_and_trim(stack);
+        let slot = stack.slot();
+        crate::kstack::free_and_trim(stack);
         TOUCH_TRIMMED.store(round, Ordering::SeqCst);
         thread::join(t);
-        if !trimmed {
-            return Err(format!(
-                "round {round}: the slot was taken before it could be trimmed"
-            ));
-        }
+        // (parked until the sibling is gone: a slot mapped again at the address would answer its reads)
+        crate::kstack::unpark(slot);
         match TOUCH_STATE.load(Ordering::SeqCst) {
             TOUCH_FAULTED => {}
             TOUCH_STALE => {
