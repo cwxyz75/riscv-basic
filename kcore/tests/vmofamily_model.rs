@@ -845,8 +845,9 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
 
 /// T305 B: a family's running totals (`Vmos::totals`, what a section's end publishes without walking the family) agree with a walk of every slot
 /// (`recount`) after every step of a random mix of the calls that change pages: VMOs small and big (a big one's pages go back in batches, dying),
-/// committed, written, decommitted, children made, released, and the dying drained a batch at a time. Release build: the comparison here, not the
-/// debug assertion in `totals`, is what is checked.
+/// committed, written, decommitted, children made, released, and the dying drained a batch at a time. The comparison here holds in a release build
+/// too, where the debug assertion in `totals` is gone; four steps in five go by unsettled, so a slot changed many times (made, released, dying,
+/// drained, reused) is on the list once.
 #[test]
 fn the_running_totals_agree_with_a_recount() {
     let mut mm = Mm {
@@ -906,11 +907,13 @@ fn the_running_totals_agree_with_a_recount() {
                 let _ = vmos.drain_dying(&mut mm, &mut jobs, 16);
             }
         }
-        assert_eq!(
-            vmos.totals(),
-            vmos.recount(),
-            "step {step}: the running totals"
-        );
+        if step % 5 == 0 {
+            assert_eq!(
+                vmos.totals(),
+                vmos.recount(),
+                "step {step}: the running totals"
+            );
+        }
     }
     for (id, _) in live {
         vmos.release(&mut mm, &mut jobs, id).unwrap();
@@ -921,4 +924,38 @@ fn the_running_totals_agree_with_a_recount() {
     }
     assert_eq!(vmos.totals(), vmos.recount(), "the end");
     assert_eq!(vmos.totals().frames, 0);
+}
+
+/// J6 (L1): a big DMA VMO whose last holder went drains in batches, its frames leaving the DMA backstop (`dma`) as they are freed; while it
+/// drains, every frame it still holds is counted once, in `dma`, not again in `frames` (the ledger sums the two).
+#[test]
+fn a_dying_dma_vmo_is_counted_once() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 1000),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    vmos.set_dma_total_cap(1000);
+    let free0 = mm.db.free_count() as u64;
+    let id = vmos.create_dma_in(&mut mm, &mut jobs, 300, job).unwrap();
+    let held = |mm: &Mm<FakeMem>| free0 - mm.db.free_count() as u64;
+    let t = vmos.totals();
+    assert_eq!(t.frames + t.dma, held(&mm), "a live DMA VMO");
+    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    loop {
+        let t = vmos.totals();
+        assert_eq!(t, vmos.recount());
+        assert_eq!(
+            t.frames + t.dma,
+            held(&mm),
+            "a dying DMA VMO's frames, counted once"
+        );
+        if !vmos.drain_dying(&mut mm, &mut jobs, 16) {
+            break;
+        }
+    }
+    let t = vmos.totals();
+    assert_eq!((t.frames, t.dma, held(&mm)), (0, 0, 0));
 }

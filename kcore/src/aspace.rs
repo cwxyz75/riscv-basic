@@ -754,11 +754,12 @@ impl VmoSlot {
         if let Some(v) = self.vmo.as_ref().filter(|v| v.kind == VmoKind::Plain) {
             c = (v.committed.len() as u64, v.charge);
         }
-        if let Some(d) = self.dying.as_ref() {
-            c.0 = c.0.saturating_add(d.committed.len() as u64);
-            if !d.dma {
-                c.1 = c.1.saturating_add(d.charge);
-            }
+        // (a dying DMA VMO's frames are in `Vmos::dma_pages` until `drain_dying` frees them, which the ledger counts apart: not here too)
+        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
+            c = (
+                c.0.saturating_add(d.committed.len() as u64),
+                c.1.saturating_add(d.charge),
+            );
         }
         c
     }
@@ -880,8 +881,8 @@ impl SlotTable {
         Some(s)
     }
 
-    /// Bring the running totals up to date: each slot on the dirty list is counted again and the difference applied; the list is emptied. As long as
-    /// the slots changed, not the table (T305 B).
+    /// Bring the running totals up to date: each slot on the dirty list is counted again and the difference applied; the list is emptied. Its cost
+    /// is the slots changed since the last settle, not the table's size (T305 B).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0; a slot's counted values are in the totals, so the subtraction holds
     fn settle(&mut self) {
         let size = self.chunk();
@@ -894,6 +895,10 @@ impl SlotTable {
                 .get_mut(i / size)
                 .and_then(|c| c.get_mut(i % size))
             else {
+                debug_assert!(
+                    false,
+                    "a dirty slot is a slot of the table (slots are never removed)"
+                );
                 break;
             };
             at = s.dirty_next;
@@ -3513,9 +3518,11 @@ impl Vmos {
             .map(|v| v.committed.len() as u64)
             .sum::<u64>()
             .saturating_add(
+                // (not a dying DMA VMO's: its frames are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
+                    .filter(|d| !d.dma)
                     .map(|d| d.committed.len() as u64)
                     .sum::<u64>(),
             )
