@@ -1,0 +1,44 @@
+# The file protocol's statuses (OD206)
+
+Every status of `proto::file::status`: its number (a negative `i32` in a reply's `status` field; zero is success, and the kernel's own
+negative statuses of SYSCALLS.md are a separate range, -1 to -99), its name, what it says, the errno the C library gives for it
+(`libc/src/fd.rs`, `errno_of`) and which servers return it. S4-SPEC section 7's list stops at -108; this document is the list, and
+where the two differ this one is right (S4-SPEC, amendment of 2026-11-30). `make docs-check` holds it to the code
+(`scripts/file_status.py`): every constant of `proto::file::status` is a row, a row's number is the constant's, a row for a constant
+the crate does not have is an error, the errno of a row is the one `errno_of` gives (`EIO` for a status it has no arm for), and the
+servers of a row are exactly the servers of `init/src/bin` that speak the file protocol and name the constant.
+
+The "Returned by" column lists the servers of the file protocol; `consoled` and the shell's spawn channel also send some of these values on their own protocols and are deliberately not listed.
+
+A status a library produces for itself (libc's `LOOP`, a path that climbs above its root) is not a status of the protocol and is not
+listed. `rt::fs` passes a server's status through unchanged; the shell maps a few of them for its own messages.
+
+| Number | Status | Meaning | Errno (libc) | Returned by |
+|---|---|---|---|---|
+| -100 | `NOT_FOUND` | The name or path does not exist. | `ENOENT` 2 | devd, fsd, memfsd, procd, registryd |
+| -101 | `EXISTS` | The name already exists (an exclusive create, a link, a publish). | `EEXIST` 17 | fsd, memfsd, registryd |
+| -102 | `NOT_EMPTY` | A directory to remove has entries. | `ENOTEMPTY` 39 | fsd, memfsd |
+| -103 | `IS_DIRECTORY` | The operation needs a file and the name is a directory. | `EISDIR` 21 | devd, fsd, memfsd, procd |
+| -104 | `NOT_DIRECTORY` | The operation needs a directory and the name is not one. | `ENOTDIR` 20 | devd, fsd, memfsd, procd |
+| -105 | `NAME_TOO_LONG` | A component is longer than `MAX_COMPONENT`. | `ENAMETOOLONG` 36 | fsd, memfsd |
+| -106 | `QUOTA` | An account's or a job's limit is reached (OD188). | `EDQUOT` 122 | devd, fsd, memfsd, procd, registryd |
+| -107 | `BAD_ELF` | The file to start is not a loadable program (launcher). | `EIO` 5 | launcher |
+| -108 | `BAD_REQUEST` | A malformed request, argument or path the server refuses. | `EINVAL` 22 | devd, fsd, launcher, memfsd, procd, registryd |
+| -109 | `UNAVAILABLE` | The service behind a published name is gone: try again later. | `EIO` 5 | registryd |
+| -110 | `NO_ATTR` | No attribute of that name (FS-SPEC 9.1). | `EIO` 5 | fsd, memfsd |
+| -111 | `NO_INDEX` | No index of that name. | `EIO` 5 | fsd, memfsd |
+| -112 | `BAD_VALUE` | An attribute value or query term that does not fit its type, or is too long. | `EIO` 5 | fsd, memfsd |
+| -113 | `BAD_TARGET` | A symlink target that is malformed, absolute, or could climb above the connection root. | `EINVAL` 22 | fsd, memfsd |
+| -114 | `IO_ERROR` | The storage under the server failed or a block did not verify; the server never retries it. | `EIO` 5 | devd, fsd |
+| -115 | `SYMLINK` | A walk met a symlink: `a` is the components consumed, the payload the target; the client resolves and retries. | `ELOOP` 40 | fsd, memfsd |
+| -116 | `BAD_NAME` | A name that is not UTF-8 or has a control character (FS-SPEC F6). | `EILSEQ` 84 | fsd, memfsd |
+| -117 | `NO_SPACE` | The volume has no room left (memfsd's full store is `QUOTA`); `QUOTA` stays for an account's or a job's limit. | `ENOSPC` 28 | fsd |
+
+## Notes
+
+- **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
+  never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
+- **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`
+  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`; the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM`; the rest is `EIO`.
+- **`EIO` for the last group** (`BAD_ELF`, `UNAVAILABLE`, the attribute and index statuses, `IO_ERROR`) is the library's fall-through:
+  libc has no attribute or index interface, and `rt::fs` callers see the status itself.

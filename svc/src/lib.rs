@@ -15,11 +15,13 @@ extern crate alloc;
 
 pub mod accounts;
 pub mod conns;
+pub mod cookies;
 pub mod directory;
 pub mod ids;
 
 pub use accounts::{AccountId, Accounts, Limits, DEFAULT_LIMITS, ROOT};
 pub use conns::{ConnTable, Held};
+pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Lookup, View};
 pub use ids::{Begin, IdTable, Standalone};
 
