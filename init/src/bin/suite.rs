@@ -23819,34 +23819,92 @@ fn a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done() -
 /// the chain does not nest teardowns on the kernel stack (one level per link overflowed it), and the job's NO_PROCESSES rises when the last is
 /// gone.
 fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome {
-    const LINKS: usize = 100;
+    // (as long a chain as the machine has address spaces for, up to 100, less a few left for the rest of the system: a process is an
+    // address-space cell, 64 on the 256 MiB machine)
+    const MOST: usize = 100;
+    const SPARE: usize = 4;
+    const LEAST: usize = 16;
     let root = root_job()?;
-    let j = job(root, LINKS as u64, u64::MAX, u64::MAX)?;
-    let mut chain = Vec::with_capacity(LINKS);
-    for _ in 0..LINKS {
-        chain.push(proc_create_in(j)?);
+    let j = job(root, MOST as u64, u64::MAX, u64::MAX)?;
+    let mut chain = Vec::with_capacity(MOST);
+    let mut refused = None;
+    while chain.len() < MOST {
+        let r = sys::process_create_in(j);
+        match st(r) {
+            Some(S::Ok) => chain.push(r.a1 as u64),
+            other => {
+                refused = Some(other);
+                break;
+            }
+        }
     }
-    ensure_eq!(job_use(j, 0)?.0, LINKS as u64, "the chain's processes");
-    // link i holds link i + 1: its only handle moves into link i's exception channel, whose user end is then closed
-    for w in chain.windows(2) {
-        let ch = ok(
-            sys::process_exception_channel(w[0]),
-            "a link's exception channel",
-        )?
-        .a1 as u64;
-        let r = st(sys::channel_write(ch, b"n".as_ptr(), 1, &w[1], 1));
+    for _ in 0..SPARE {
+        if let Some(h) = chain.pop() {
+            sys::handle_close(h);
+        }
+    }
+    let n = chain.len();
+    let built = (|| {
+        ensure!(
+            n >= LEAST,
+            "only {n} links (process creation refused with {refused:?})"
+        );
+        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain's processes");
+        Ok(())
+    })();
+    if let Err(d) = built {
+        for &h in &chain {
+            sys::handle_close(h);
+        }
+        sys::handle_close(j);
+        sys::handle_close(root);
+        return Err(d);
+    }
+    // link i holds link i + 1: its only handle moves into link i's exception channel, whose user end is then closed (every channel is asked
+    // for first, while the suite still holds every link)
+    let mut channels = Vec::with_capacity(n);
+    let mut moved = 0;
+    let linked = (|| {
+        for &l in &chain[..n - 1] {
+            channels.push(
+                ok(
+                    sys::process_exception_channel(l),
+                    "a link's exception channel",
+                )?
+                .a1 as u64,
+            );
+        }
+        for i in 0..n - 1 {
+            let r = st(sys::channel_write(
+                channels[i],
+                b"n".as_ptr(),
+                1,
+                &chain[i + 1],
+                1,
+            ));
+            ensure_eq!(r, Some(S::Ok), "move the next link into the channel");
+            moved = i + 1;
+        }
+        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain still lives");
+        Ok(())
+    })();
+    for &ch in &channels {
         sys::handle_close(ch);
-        ensure_eq!(r, Some(S::Ok), "move the next link into the channel");
     }
-    ensure_eq!(job_use(j, 0)?.0, LINKS as u64, "the chain still lives");
-    // the first link's last handle: the whole chain goes
+    // the first link's last handle: the whole chain goes (on a failure, the links never moved are closed too)
     sys::handle_close(chain[0]);
-    job_quiet(j)?;
-    job_is(j, 0, 0)?;
-    job_is(j, 2, 0)?;
+    for &h in &chain[moved + 1..] {
+        sys::handle_close(h);
+    }
+    let gone = linked.and_then(|_| {
+        job_quiet(j)?;
+        job_is(j, 0, 0)?;
+        job_is(j, 2, 0)
+    });
     sys::handle_close(j);
     sys::handle_close(root);
-    Ok(())
+    println!("a_chain_of_processes_each_holding_the_next_ends_without_nesting: {n} links");
+    gone
 }
 
 fn proc_create_in(job: u64) -> Result<u64, Detail> {
