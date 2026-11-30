@@ -153,7 +153,7 @@ fn publish<M: PhysMem>(
 /// cell is held by the pool alone, so arming cannot fail. A frame of its own (KT13).
 #[inline(never)]
 fn arm_space(record: &mut FBox<Process>, table: PageTable, (pid, job): (u64, kcore::job::JobId)) {
-    let mut aspace = AddressSpace::new_owned(table, pid);
+    let mut aspace = AddressSpace::new_owned_in(table, pid, record.aspace.counter());
     aspace.set_meter(job);
     let armed = AsCell::arm(&mut record.aspace, pid, aspace);
     debug_assert!(armed.is_ok(), "a pooled address-space cell is shared");

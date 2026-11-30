@@ -60,3 +60,42 @@ fn a_cell_with_a_live_holder_cannot_be_taken() {
     let _ = AsCell::take(c); // the holder still has a clone
     drop(h);
 }
+
+/// T297 round 3: the count of table frames the frame audit reads is the cell's own, shared with the space and agreeing with it, and a pooled cell keeps it
+/// through arm and vacate without allocating a new one.
+#[test]
+fn the_tables_counter_is_the_cells_and_survives_arm_and_vacate() {
+    let mut mm = Mm {
+        db: kcore::frame::FrameDb::new(64, 40),
+        mem: mem::Mem::default(),
+    };
+    let mut jobs = kcore::job::Jobs::new();
+    let mut pooled = Arc::new(AsCell::vacant());
+    let id = Arc::as_ptr(&pooled.counter());
+    assert_eq!(pooled.published_tables(), 0);
+    for pid in [7u64, 8] {
+        let table = PageTable::new(&mut mm).unwrap();
+        let space = AddressSpace::new_owned_in(table, pid, pooled.counter());
+        AsCell::arm(&mut pooled, pid, space).ok().unwrap();
+        assert!(
+            Arc::as_ptr(&pooled.counter()) == id,
+            "one counter for the cell's life"
+        );
+        {
+            let _h = AsCell::hold(&pooled);
+            pooled
+                .held_mut()
+                .reserve_tables(&mut mm, &mut jobs, kcore::job::JobId::ROOT, 0x40_0000, 1)
+                .unwrap();
+            assert_eq!(pooled.published_tables(), pooled.held_ref().table_pages());
+            assert!(pooled.published_tables() >= 1);
+        }
+        let space = AsCell::vacate(&mut pooled);
+        assert!(Arc::as_ptr(&pooled.counter()) == id);
+        assert!(
+            space.table_pages() >= 1,
+            "the space taken out still reads its count"
+        );
+        space.finish_destroy_user(&mut mm);
+    }
+}
