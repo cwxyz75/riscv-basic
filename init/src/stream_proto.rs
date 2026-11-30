@@ -138,19 +138,15 @@ fn charged_to(client_creates: bool) -> Outcome {
         "the other job's ledger did not move for the bytes ({o0} -> {o1})"
     );
     // the other side lets go of its end (it exits): what was queued toward it is freed, the creator's own direction stays
+    // (T308: `finish_ref` waits for the process's TERMINATED, after which what its end held is credited: one reading)
     other.finish_ref();
-    let mut settled = false;
-    for _ in 0..200 {
-        let u = ipc_used(creator_job)?;
-        if u <= c0 + 64 * KIB + 8 * KIB {
-            settled = true;
-            break;
-        }
-        nap(5)?;
-    }
-    ensure!(settled, "the bytes queued toward the closed end were freed");
+    let u = ipc_used(creator_job)?;
+    ensure!(
+        u <= c0 + 64 * KIB + 8 * KIB,
+        "the bytes queued toward the closed end were freed ({u})"
+    );
     creator.finish_ref();
-    job_use_settles(creator_job, 5, 0, 2000).or_else(|_| {
+    job_is(creator_job, 5, 0).or_else(|_| {
         // (a few hundred bytes of channel messages may linger a moment; the bound is what matters)
         let u = ipc_used(creator_job)?;
         ensure!(u <= 8 * KIB, "the creator's job ledger came back: {u}");
@@ -468,8 +464,8 @@ pub fn a_dead_client_frees_everything() -> Outcome {
     sys::handle_close(end);
     sys::handle_close(hand.proc);
     sys::handle_close(hand.ch);
-    job_use_settles(j, 5, 0, 2000)?;
-    job_use_settles(j, 4, 0, 2000)?;
+    job_settled(j, 5, 0)?;
+    job_settled(j, 4, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -573,7 +569,7 @@ pub fn a_kill_storm_on_a_stream_loses_no_range() -> Outcome {
         sys::handle_close(hand.proc);
         sys::handle_close(hand.ch);
     }
-    job_use_settles(j, 5, 0, 2000)?;
+    job_settled(j, 5, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -772,8 +768,8 @@ pub fn a_kill_storm_on_a_channel_loses_no_message() -> Outcome {
         sys::handle_close(hand.proc);
         sys::handle_close(hand.ch);
     }
-    job_use_settles(j, 5, 0, 2000)?;
-    job_use_settles(j, 4, 0, 2000)?;
+    job_settled(j, 5, 0)?;
+    job_settled(j, 4, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())

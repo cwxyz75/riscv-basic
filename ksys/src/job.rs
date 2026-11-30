@@ -113,6 +113,9 @@ fn job_info<M: PhysMem>(
     c: &mut Ctx<'_, M>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::INSPECT)?;
+    // (T308: the credits of objects destroyed since the last charge are applied first, so a reading after an event that ends something, a
+    // process's TERMINATED or its job's NO_PROCESSES, is exact and waits for no later charge to settle it)
+    ipc::settle(c.objs, c.jobs);
     let res = match a[1] {
         0 => Resource::Processes,
         1 => Resource::Threads,

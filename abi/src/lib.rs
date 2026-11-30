@@ -174,14 +174,15 @@ pub mod rights {
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
         );
         /// A job: create children and processes in it, set limits (MANAGE), end everything in it
-        /// (KILL), read usage (MANAGE).
+        /// (KILL), read usage (MANAGE), wait for its processes to be gone (WAIT: `NO_PROCESSES`, T308).
         pub const JOB: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::MANAGE.0
                 | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::SET_LIMITS.0,
+                | Self::SET_LIMITS.0
+                | Self::WAIT.0,
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
         pub const RESOURCE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
@@ -324,6 +325,10 @@ pub mod signals {
     /// A thread has stopped because of `thread_suspend` (level: cleared when its suspend count falls to 0; never set with TERMINATED; EX1). A
     /// thread blocked in a call has stopped where it is.
     pub const SUSPENDED: u32 = 1 << 7;
+    /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
+    /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
+    /// a job's.
+    pub const NO_PROCESSES: u32 = 1 << 8;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -335,6 +340,7 @@ pub mod signals {
         | INTERRUPT
         | STOPPED
         | SUSPENDED
+        | NO_PROCESSES
         | USER_MASK;
 }
 

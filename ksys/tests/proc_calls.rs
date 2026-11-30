@@ -1479,7 +1479,10 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     // a job handle other than the source's job: a SNAPSHOT is refused, a PRIVATE child may be charged elsewhere
     let jh = {
         let p = w.procs.get_mut(&1).unwrap();
-        let obj = w.objs.create(ipc::KObj::Job(other));
+        let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
+            id: other,
+            no_processes: false,
+        }));
         p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap().0
     };
     assert_eq!(
@@ -1509,7 +1512,10 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
         let p = w.procs.get_mut(&1).unwrap();
         let mut n = 0;
         while p.handles.room() > 0 {
-            let obj = w.objs.create(ipc::KObj::Job(JobId::ROOT));
+            let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
+                id: JobId::ROOT,
+                no_processes: false,
+            }));
             p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap();
             n += 1;
         }

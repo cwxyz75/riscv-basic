@@ -149,6 +149,13 @@ pub struct VectorRef {
 /// A device domain (IOMMU-SPEC 4): the domain's id in the kernel's store (`kcore::iodomain::DomainId::raw`), the job that pays for it
 /// (the object holds a use of it until its last handle goes: 4.5), and whether a fault record waits in its ring (DEVICE_FAULT, 7.4).
 /// The last handle destroys the domain (`needs_cleanup`).
+/// A job object (S4.5): the ledger id, of which it holds one use, and whether the job and every job below it have no process (the level signal
+/// NO_PROCESSES, T308), kept by `sync_job_signals` whenever a process is made or its teardown's last credit is done.
+pub struct JobObj {
+    pub id: JobId,
+    pub no_processes: bool,
+}
+
 pub struct IoDomainObj {
     pub domain: u64,
     pub job: JobId,
@@ -200,8 +207,8 @@ pub enum KObj {
     Pager(u64),
     Socket(SocketEnd),
     Port(PortObj),
-    /// A job (S4.5): the ledger id; the object holds one use of it.
-    Job(JobId),
+    /// A job (S4.5): the ledger id (the object holds one use of it) and its NO_PROCESSES signal.
+    Job(JobObj),
     /// An interrupt source (S6a-2): its PLIC source number and whether it fired and awaits `ack`.
     Interrupt(IrqObj),
     /// The root resource (S6): the authority to mint device memory, DMA buffers and interrupts.
@@ -213,6 +220,13 @@ pub enum KObj {
 }
 
 impl Object for KObj {
+    fn track_key(&self) -> Option<u64> {
+        match self {
+            KObj::Job(j) => Some(u64::from(j.id.index())),
+            _ => None,
+        }
+    }
+
     fn for_each_watched(&self, f: &mut dyn FnMut(ObjId)) {
         if let KObj::Port(p) = self {
             for b in &p.bindings {
@@ -1082,12 +1096,14 @@ pub fn channel_has_txid(reg: &Kobjs, obj: ObjId, txid: u32) -> bool {
 fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     Some(match reg.get(obj)? {
         KObj::Event(e) => e.signals,
-        KObj::Vmo(_)
-        | KObj::Job(_)
-        | KObj::Resource
-        | KObj::Debug
-        | KObj::Exception(_)
-        | KObj::Pager(_) => 0,
+        KObj::Job(j) => {
+            if j.no_processes {
+                signals::NO_PROCESSES
+            } else {
+                0
+            }
+        }
+        KObj::Vmo(_) | KObj::Resource | KObj::Debug | KObj::Exception(_) | KObj::Pager(_) => 0,
         KObj::Interrupt(i) => {
             if i.fired {
                 signals::INTERRUPT
@@ -2189,18 +2205,46 @@ pub fn job_object_create(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
+    reg.reserve_tracked()?;
     q.objects(reg, 1)?;
-    let obj = reg.create_charged(KObj::Job(id), q.job);
+    let no_processes = q.jobs.usage(id).is_none_or(|u| u.processes == 0);
+    let obj = reg.create_charged(KObj::Job(JobObj { id, no_processes }), q.job);
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
+}
+
+/// Bring the NO_PROCESSES of the job objects of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a
+/// process is made in `job` (`process_create`, the kernel's loader) and after the last credit of the teardown of a process of `job` (while the
+/// job's record still lives: the teardown lets its use of the job go after this), with the object lock held. The job and everything below it
+/// have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a process's count moves only those
+/// jobs; a teardown credits the process's own count last, after the rest of its credits, in one section with this sync and the release of its
+/// use of the job, so the signal never rises before what the process was charged is back or while a job record it held lives on. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
+/// job and the job objects on that line (each found in the ordered list), not to all job objects (SCHED-SMP X4).
+pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
+    let mut cur = Some(job);
+    while let Some(id) = cur {
+        let want = jobs.usage(id).is_none_or(|u| u.processes == 0);
+        let key = u64::from(id.index());
+        let mut after = None;
+        while let Some(o) = reg.tracked_next(key, after) {
+            after = Some(o);
+            if matches!(reg.get(o), Some(KObj::Job(j)) if j.no_processes != want) {
+                // (`get_mut` logs the object as touched: the wait table looks at it at the next commit)
+                if let Some(KObj::Job(j)) = reg.get_mut(o) {
+                    j.no_processes = want;
+                }
+            }
+        }
+        cur = jobs.parent(id);
+    }
 }
 
 /// The job behind a job handle that carries `need`.
 pub fn job_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<JobId, Status> {
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
-        Some(KObj::Job(id)) => {
+        Some(KObj::Job(j)) => {
             if entry.rights.contains(need) {
-                Ok(*id)
+                Ok(j.id)
             } else {
                 Err(Status::AccessDenied)
             }

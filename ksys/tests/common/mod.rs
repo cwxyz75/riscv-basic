@@ -270,7 +270,7 @@ pub fn cleanup_keep(w: &mut World) -> kcore::object::Dirty {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
-                KObj::Job(id) => w.jobs.release(id),
+                KObj::Job(j) => w.jobs.release(j.id),
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
                     if let Some(v) = i.vector {
@@ -350,7 +350,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
         if let Some(KObj::Job(j)) = w.objs.get(id) {
-            jobs.push(*j);
+            jobs.push(j.id);
         }
         if let Some(j) = w.objs.job_of(id) {
             let bytes = w.objs.get(id).map_or(0, |o| o.charged_bytes());

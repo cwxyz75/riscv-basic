@@ -184,8 +184,8 @@ pub fn finish(pid: u64, tid: Tid) -> i32 {
 }
 
 /// Take a process apart: close its handle table, sweep what nothing can reach any more,
-/// mark its process object TERMINATED, free its address space and memory, and wake
-/// everything that was waiting on any of that. Returns its exit code. Runs with interrupts
+/// free its address space and memory, credit its job, mark its process object TERMINATED (last: T308, so a waiter on it reads a job whose
+/// credits for the process are all done), and wake everything that was waiting on any of that. Returns its exit code. Runs with interrupts
 /// off, never holds a borrow across `notify`, and is safe to call from the dying thread
 /// itself (it first switches to the kernel page table, whose upper half every process
 /// shares).
@@ -200,12 +200,13 @@ pub(super) fn teardown(pid: u64) -> i32 {
     dying::note(pid, dying::Stage::Taken);
     // A process that vanished without a recorded code is not mistaken for `exit(-1)`.
     let code = process.exit_code.or(process.killed).unwrap_or(i32::MIN);
+    let (obj, job) = (process.obj, process.job);
     // The process is private to this thread now: let the big lock go **completely** for the two long steps. A thread that comes here from a trap holds it at
     // depth 1 (and a nested critical section is at depth 2, which never reaches a switch point), so without this the slices below would be slices of
     // one hold. The slices take it themselves, one at a time (`irq::without` ends in a switch point at depth 1); nothing here holds a borrow of the state.
     let depth = crate::bkl::release_all();
     crate::chaos::point(crate::chaos::Point::Teardown);
-    teardown_objects(&mut process, code);
+    teardown_objects(&mut process);
     // (IOMMU6, IOMMU-SPEC 10.2) the device domains whose last handle was the process's are detached and emptied now, before its memory
     // goes: the cleanup begins each destruction under the object lock, the drain completes it with no lock held
     crate::chaos::point(crate::chaos::Point::Teardown);
@@ -219,8 +220,56 @@ pub(super) fn teardown(pid: u64) -> i32 {
     #[cfg(debug_assertions)]
     crate::ledger::debug_check();
     kmem::flush_tlb();
+    teardown_end(obj, code, job);
     notify(); // peers of what this process held now see PEER_CLOSED; waiters see TERMINATED
     code
+}
+
+/// The process is over (T308, `SYSCALLS.md`: "TERMINATED only after the last of its threads has gone and its memory is freed"): every credit of its
+/// teardown is done (`teardown_credits`, the dying-VMO drain before it, the cleanup of the objects its handles held before that), so its object
+/// raises TERMINATED now, the job objects of its job and its ancestors bring NO_PROCESSES up to date, and the kernel's waiter for teardowns (the
+/// boot thread after init) is woken. The big lock is held.
+/// The process's own count is credited here, last, in one section with the sync of the signals of the job's line and the release of its use of
+/// the job (the sync needs the job's record, which that use may be the last to hold; letting the record go credits its parent's job count), so a
+/// count of 0 is never seen while a job record a process held lives on; TERMINATED follows in the same section.
+#[inline(never)]
+fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
+    any_state(|s| {
+        let jobs = kmem::jobs();
+        jobs.jobs.credit(job, Resource::Processes, 1);
+        ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
+        jobs.jobs.release(job);
+        if let Some(obj) = obj {
+            ipc::process_mark_terminated(&mut s.objs, obj, code);
+        }
+    });
+    teardown_settled();
+}
+
+/// The kernel thread waiting in `wait_for_teardowns` (0: none). One waiter at a time: the boot thread after init.
+static TEARDOWN_WAITER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A teardown's last credit is done: wake the waiter, if any (its condition is looked at again under the big lock).
+fn teardown_settled() {
+    let t = TEARDOWN_WAITER.load(Ordering::Acquire);
+    if t != 0 {
+        thread::wake(t);
+    }
+}
+
+/// Wait until `done()` holds, looked at again after each teardown's last credit (T308: an event, not a poll), or until `deadline` (nanoseconds on
+/// `thread::now_ns`'s clock). `done` runs with the big lock held, as the teardown's end does, so a teardown that ends between the look and the
+/// sleep is not missed. Returns whether `done()` held. For one kernel thread at a time (the boot thread's wait after init).
+#[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
+pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
+    let me = thread::current();
+    let held = thread::wait_deadline_registered(
+        done,
+        || TEARDOWN_WAITER.store(me, Ordering::Release),
+        deadline,
+    );
+    TEARDOWN_WAITER.store(0, Ordering::Release);
+    held
 }
 
 // (the three steps of `teardown` are functions of their own, never merged into one frame: the optimised kernel's stack budget, KT13, T173)
@@ -262,7 +311,7 @@ const TEARDOWN_HANDLES: usize = 256;
 const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
-pub(super) fn teardown_objects(process: &mut Process, code: i32) {
+pub(super) fn teardown_objects(process: &mut Process) {
     // (T297 fixer, soak 2026-11-30: a process that never started, with no handle and no end of a kernel channel, drops no reference by ending, so it can
     // leave nothing unreachable for the sweep to collect, and a process of that kind costs no pass over every live object: a program that makes processes
     // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
@@ -327,11 +376,9 @@ pub(super) fn teardown_objects(process: &mut Process, code: i32) {
     while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
         irq::window();
     }
-    // 3. the process is over
+    // 3. what the process printed and did not end with a newline (its object is TERMINATED at the end of the teardown, after its memory and its
+    // job's credits: `teardown_end`, T308)
     locked_state(|s| {
-        if let Some(obj) = process.obj {
-            ipc::process_mark_terminated(&mut s.objs, obj, code);
-        }
         if !s.line.is_empty() {
             let line = core::mem::take(&mut s.line);
             let _ = writeln!(Console, "{line}");
@@ -486,8 +533,8 @@ fn teardown_credits(pid: u64, process: &Process) {
         Resource::KernelBytes,
         kcore::job::PROCESS_RECORD_BYTES,
     );
-    k.jobs.credit(process.job, Resource::Processes, 1);
-    k.jobs.release(process.job);
+    // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
+    // a process count of 0 then means every job record a process held is let go too)
     crate::ledger::dying_end(pid); // (in this section: the audit reads under the same locks)
 }
 

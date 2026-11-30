@@ -128,6 +128,10 @@ fn cleanup_dead_held() {
                 s.objs.recycle(dead);
                 s.end_cleaning(me)
             });
+            // (T308: the teardowns a kill from this cleanup asked for, now that it is over: each runs its own cleanup, which a teardown inside
+            // this one would have skipped as a recursion, leaving the process's objects to be released after its job was credited and it was
+            // TERMINATED)
+            run_deferred_teardowns();
             return;
         }
         for obj in dead.drain(..) {
@@ -140,7 +144,7 @@ fn cleanup_dead_held() {
                 ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => {
                     crate::heap::nofail(|| request_kill(p.pid, -2000))
                 }
-                ipc::KObj::Job(id) => kmem::jobs().jobs.release(id),
+                ipc::KObj::Job(j) => kmem::jobs().jobs.release(j.id),
                 // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
                 // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
                 ipc::KObj::IoDomain(d) => {
@@ -180,6 +184,33 @@ fn cleanup_dead_held() {
         }
         with_state(|s| s.objs.recycle(dead)); // (the emptied vector goes back, so the next destruction does not allocate: KT9)
     }
+}
+
+/// The teardowns `request_kill` left to the cleaner (T308). A frame of its own, not the cleanup's (KT13). Each teardown ends in a cleanup of its
+/// own, which comes back here: a thread already running the list further up its stack returns at once and leaves what it added to the outer
+/// loop, which takes the list whole until it is empty. So a teardown run from here nests at most one level, whatever the chain of processes
+/// whose objects kill the next (a thousand never-started processes of one dying parent, popped one at a time, overflowed the kernel stack; a
+/// chain of processes each holding the last handle to the next, through an exception channel's queue, nested one level per link). The price:
+/// a process killed by the cleanup of a teardown run from here is torn down after that teardown's TERMINATED (J8 says so). If the thread's
+/// mark cannot be made (no memory), the list is run here, nested, as a kill did before T308.
+#[inline(never)]
+fn run_deferred_teardowns() {
+    let me = thread::current();
+    if !with_state(|s| {
+        !s.deferred_runners.contains(&me) && s.deferred_runners.try_insert(me).unwrap_or(true)
+    }) {
+        return; // (this thread runs the list further up; its loop takes what was added)
+    }
+    loop {
+        let pids = with_state(|s| core::mem::take(&mut s.deferred_teardowns));
+        if pids.is_empty() {
+            break;
+        }
+        for &pid in &pids {
+            teardown(pid);
+        }
+    }
+    with_state(|s| s.deferred_runners.remove(&me));
 }
 
 /// End process `pid` with `code`, from any other thread: a process with no thread yet is
@@ -287,6 +318,19 @@ fn request_kill_held(pid: u64, code: i32) {
         }
         r
     });
+    // (T308: a kill made from inside `cleanup_dead` (a process whose last handle went, an exception dropped) leaves the teardown to the cleaner,
+    // which runs it when its loop is over; with no room to note it, it is done here, as before, and its objects may then be released after it
+    // is TERMINATED)
+    let deferred = direct
+        && with_state(|s| {
+            s.is_cleaning(thread::current()) && s.deferred_teardowns.try_reserve(1).is_ok() && {
+                s.deferred_teardowns.push(pid);
+                true
+            }
+        });
+    if deferred {
+        return;
+    }
     if direct {
         teardown(pid);
     } else {

@@ -378,7 +378,7 @@ fn armed_cleanup(w: &mut World) {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(id) => w.jobs.release(id),
+            kcore::ipc::KObj::Job(j) => w.jobs.release(j.id),
             _ => {}
         }
     }
@@ -713,7 +713,7 @@ impl PW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(id) => self.jobs.release(id),
+                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
                     _ => {}
                 }
             }
@@ -917,7 +917,7 @@ impl UW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(id) => self.jobs.release(id),
+                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
                     _ => {}
                 }
             }
