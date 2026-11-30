@@ -200,8 +200,20 @@ struct Blob {
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
+/// The most owners alive at once (client accounts, programs' accounts: the server's accounts are fewer than this, and an owner is a few words).
+pub const MAX_OWNERS: usize = 4096;
+
+/// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
+const NO_OWNER: OwnerId = OwnerId::MAX;
+
 /// Bytes per chunk.
 const CHUNK: usize = 16 * 1024;
+
+/// What a file of `len` bytes holds: whole chunks. The pool's limit and every owner's quota count this, not the length (T294: a one-byte file
+/// holds a chunk, and the server's memory is what it holds).
+fn held(len: usize) -> usize {
+    len.div_ceil(CHUNK).saturating_mul(CHUNK)
+}
 
 impl Blob {
     fn new() -> Blob {
@@ -316,7 +328,7 @@ pub struct Fs {
     /// User indexes: attribute name to type.
     indexes: BTreeMap<Vec<u8>, AttrType>,
     /// The owners of file bytes, the root owner (the pool) first.
-    owners: BTreeMap<OwnerId, Owner>,
+    owners: Vec<(OwnerId, Owner)>,
     next_owner: OwnerId,
     /// The owner new nodes are made for (`set_actor`).
     actor: OwnerId,
@@ -348,8 +360,7 @@ impl Fs {
             attr_cost: 0,
             owner: ROOT_OWNER,
         };
-        let mut owners = BTreeMap::new();
-        owners.insert(
+        let owners = alloc::vec![(
             ROOT_OWNER,
             Owner {
                 parent: None,
@@ -357,7 +368,7 @@ impl Fs {
                 used: 0,
                 holds: 1,
             },
-        );
+        )];
         Fs {
             limits,
             nodes: alloc::vec![Some(root)],
@@ -382,14 +393,19 @@ impl Fs {
     }
 
     /// A new owner under `parent` (a client account's), holding the new owner once (the caller releases it when it has made the connection that
-    /// holds it): its limit is [`Fs::child_limit`] of its parent's. `Err(Quota)` when there is no memory for the record, `NotFound` for an owner
-    /// that is gone.
+    /// holds it): its limit is [`Fs::child_limit`] of its parent's. `Err(Quota)` when the table of owners is full (`MAX_OWNERS`) or has no
+    /// memory for the record, `NotFound` for an owner that is gone.
     pub fn owner_open(&mut self, parent: OwnerId) -> Result<OwnerId, Error> {
-        let limit = Self::child_limit(self.owners.get(&parent).ok_or(Error::NotFound)?.limit);
+        let limit = Self::child_limit(self.ow(parent).ok_or(Error::NotFound)?.limit);
         let id = self.next_owner;
         // (an owner id is never reused, so a file's owner is never mistaken for a later one)
         let next = id.checked_add(1).ok_or(Error::Quota)?;
-        self.owners.insert(
+        // (ids only grow, so the table stays sorted by pushing; the room for the record is asked for, so no memory is not an abort)
+        if self.owners.len() >= MAX_OWNERS {
+            return Err(Error::Quota);
+        }
+        self.owners.try_reserve(1).map_err(|_| Error::Quota)?;
+        self.owners.push((
             id,
             Owner {
                 parent: Some(parent),
@@ -397,17 +413,27 @@ impl Fs {
                 used: 0,
                 holds: 1,
             },
-        );
+        ));
         self.next_owner = next;
-        if let Some(p) = self.owners.get_mut(&parent) {
+        if let Some(p) = self.ow_mut(parent) {
             p.holds += 1;
         }
         Ok(id)
     }
 
+    fn ow(&self, id: OwnerId) -> Option<&Owner> {
+        let i = self.owners.binary_search_by_key(&id, |e| e.0).ok()?;
+        self.owners.get(i).map(|e| &e.1)
+    }
+
+    fn ow_mut(&mut self, id: OwnerId) -> Option<&mut Owner> {
+        let i = self.owners.binary_search_by_key(&id, |e| e.0).ok()?;
+        self.owners.get_mut(i).map(|e| &mut e.1)
+    }
+
     /// One more hold on an owner (a connection).
     pub fn owner_hold(&mut self, id: OwnerId) {
-        if let Some(o) = self.owners.get_mut(&id) {
+        if let Some(o) = self.ow_mut(id) {
             o.holds += 1;
         }
     }
@@ -416,7 +442,7 @@ impl Fs {
     pub fn owner_release(&mut self, id: OwnerId) {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(o) = self.owners.get_mut(&c) else {
+            let Some(o) = self.ow_mut(c) else {
                 return;
             };
             o.holds = o.holds.saturating_sub(1);
@@ -424,22 +450,21 @@ impl Fs {
                 return;
             }
             cur = o.parent;
-            self.owners.remove(&c);
+            if let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) {
+                self.owners.remove(i);
+            }
         }
     }
 
-    /// The owner that nodes made from now on belong to (an unknown owner is the root's).
+    /// The owner that nodes made from now on belong to.
     pub fn set_actor(&mut self, id: OwnerId) {
-        self.actor = if self.owners.contains_key(&id) {
-            id
-        } else {
-            ROOT_OWNER
-        };
+        // (an owner that is gone is no owner: nothing is charged to it and no write under it has room)
+        self.actor = if self.ow(id).is_some() { id } else { NO_OWNER };
     }
 
     /// `(used, limit)` of an owner's file bytes, its sub-owners' included.
     pub fn owner_usage(&self, id: OwnerId) -> Option<(usize, usize)> {
-        self.owners.get(&id).map(|o| (o.used, o.limit))
+        self.ow(id).map(|o| (o.used, o.limit))
     }
 
     /// Owners alive, the root's included.
@@ -451,7 +476,7 @@ impl Fs {
     fn owner_room(&self, id: OwnerId, grow: usize) -> bool {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(o) = self.owners.get(&c) else {
+            let Some(o) = self.ow(c) else {
                 return false; // fail closed: an owner that is gone has no room
             };
             if o.used.checked_add(grow).is_none_or(|u| u > o.limit) {
@@ -465,7 +490,7 @@ impl Fs {
     fn owner_charge(&mut self, id: OwnerId, n: usize) {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(o) = self.owners.get_mut(&c) else {
+            let Some(o) = self.ow_mut(c) else {
                 return;
             };
             o.used += n;
@@ -476,7 +501,7 @@ impl Fs {
     fn owner_credit(&mut self, id: OwnerId, n: usize) {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            let Some(o) = self.owners.get_mut(&c) else {
+            let Some(o) = self.ow_mut(c) else {
                 return;
             };
             o.used = o.used.saturating_sub(n);
@@ -493,7 +518,7 @@ impl Fs {
         self.live
     }
 
-    /// Bytes of file data held.
+    /// Bytes of file data held, in whole chunks: what the pool's limit and the owners' quotas count.
     pub fn bytes_used(&self) -> usize {
         self.bytes
     }
@@ -832,12 +857,12 @@ impl Fs {
                 self.meta -= n.cost + n.attr_cost;
                 // credit before release: the release can remove an owner nothing else holds, and the credit then has no one to credit
                 if let Data::File(b) = &n.data {
-                    self.owner_credit(n.owner, b.len);
+                    self.owner_credit(n.owner, held(b.len));
                 }
                 self.owner_release(n.owner);
                 match &n.data {
                     Data::File(b) => {
-                        self.bytes -= b.len;
+                        self.bytes -= held(b.len);
                     }
                     // Defence in depth: whatever a dying directory still names dies with it.
                     Data::Dir(m) => {
@@ -926,9 +951,10 @@ impl Fs {
             if let Data::File(b) = &mut self.node_mut(id)?.data {
                 let _ = b.resize(size); // shrinking frees; it cannot fail
             }
-            self.bytes -= cur - size;
+            let back = held(cur) - held(size);
+            self.bytes -= back;
             let owner = self.node(id)?.owner;
-            self.owner_credit(owner, cur - size);
+            self.owner_credit(owner, back);
         }
         self.node_mut(id)?.mtime = now;
         Ok(())
@@ -946,11 +972,12 @@ impl Fs {
         if new_len > self.limits.max_file {
             return Err(Error::TooBig);
         }
-        let grow = new_len - cur;
+        // what is held grows by whole chunks (T294)
+        let grow = held(new_len) - held(cur);
         if self.bytes + grow > self.limits.max_bytes {
             return Err(Error::Quota);
         }
-        // the owner of the file pays, and so does every owner above it (T294)
+        // the owner of the file pays, and so does every owner above it
         let owner = self.node(id)?.owner;
         if !self.owner_room(owner, grow) {
             return Err(Error::Quota);

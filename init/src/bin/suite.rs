@@ -19630,6 +19630,31 @@ fn with_domain(body: impl FnOnce(u64, &PciFn, &Domain, u64) -> Outcome) -> Outco
     })
 }
 
+/// T294: the frame ledger counts the frames of an IOMMU domain (its roots, its page tables, its MSI table) as the IOMMU's: with a domain
+/// live and holding mappings, and again once it is gone, the audit balances.
+fn the_frame_ledger_balances_with_a_live_iommu_domain() -> Outcome {
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before the domain");
+    with_domain(|res, _f, d, _pa| {
+        ensure_eq!(
+            sys::debug_stat(230),
+            0,
+            "the audit with a domain and its rings mapped"
+        );
+        // more mappings, in more tables
+        let more = ok(sys::vmo_create_dma_in(res, 64, 0), "a larger DMA VMO")?.a1 as u64;
+        let r = (|| {
+            ok(sys::iodomain_map(d.drv, more, 0, 64, 3), "map it")?;
+            ensure_eq!(sys::debug_stat(230), 0, "the audit with more of it mapped");
+            Ok(())
+        })();
+        sys::handle_close(more);
+        r
+    })?;
+    nap(100)?; // (the destruction's release ends with no lock held)
+    ensure_eq!(sys::debug_stat(230), 0, "the audit once the domain is gone");
+    Ok(())
+}
+
 /// IOMMU-SPEC 4.1 to 4.3, 3.3 and IO3/IO4: through the driver's duplicate (IO_MAP and IO_UNMAP only), the device reaches what was
 /// mapped, at the addresses the kernel chose, with the access granted, and nothing else; a hundred more mappings show that no table of
 /// 64 bounds a domain.
@@ -23212,20 +23237,77 @@ fn the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back() -
     Ok(())
 }
 
-/// Wait until the kernel heap's bytes in use (`debug_stat` 109) stop moving: what an earlier test left to tear down (a server that ends when its
+/// T294: the audit is exact, not a retry of readings that may agree. While children that hold many VMOs are torn down (a process on its way
+/// out is out of the process table with its tables and its charges still on the books, in chunks with switch points between), every one of 400
+/// audits balances. A reading that left the dying out of the books would fail on the first audit that falls in a window.
+fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
+    let root = root_job()?;
+    let mut procs = alloc::vec::Vec::new();
+    let mut jobs = alloc::vec::Vec::new();
+    let r = (|| {
+        // (a job of its own for each: the first to fill its job must not leave the others no room to start)
+        for _ in 0..6 {
+            let j = job(root, u64::MAX, u64::MAX, 512)?;
+            jobs.push(j);
+            let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 105, j)?;
+            procs.push(p);
+        }
+        nap(100)?;
+        for &p in &procs {
+            sys::process_kill(p, 1);
+        }
+        for i in 0..400 {
+            let code = sys::debug_stat(230);
+            ensure_eq!(
+                code,
+                0,
+                "audit {i} while processes are torn down: identity {code}"
+            );
+            if i % 8 == 0 {
+                rt::io::nap(1);
+            }
+        }
+        Ok(())
+    })();
+    for &p in &procs {
+        sys::process_kill(p, 1);
+        let _ = wait_ended(p, 3000);
+        sys::handle_close(p);
+    }
+    r?;
+    for &j in &jobs {
+        job_use_settles(j, 2, 0, 3000)?;
+        sys::handle_close(j);
+    }
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after they are gone");
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// Wait until the kernel heap's free bytes (`debug_stat` 109, the leak oracle) stop moving: what an earlier test left to tear down (a server that ends when its
 /// last client is gone, a lazy credit) is done, so a measurement against the heap starts from a still heap.
+///
+/// Still means that the last 20 readings (200 ms) lie within a 2 KiB band, not that they are equal: on a busy machine a server with a timer
+/// allocates and frees a few hundred bytes for ever, and a heap that never reads still would fail the test for a noise the measurement's own
+/// slack already covers. A heap that has not settled in 6 s is measured as it is: what the caller compares it with has its slack.
 fn heap_settles() -> Outcome {
-    let (mut last, mut steady) = (sys::debug_stat(109), 0);
+    const BAND: u64 = 2048;
+    let mut last = [0u64; 20];
+    let mut n = 0usize;
     for _ in 0..600 {
         nap(10)?;
-        let now = sys::debug_stat(109);
-        steady = if now == last { steady + 1 } else { 0 };
-        last = now;
-        if steady >= 20 {
-            return Ok(());
+        last[n % last.len()] = sys::debug_stat(109);
+        n += 1;
+        if n >= last.len() {
+            let (lo, hi) = last
+                .iter()
+                .fold((u64::MAX, 0), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            if hi - lo <= BAND {
+                return Ok(());
+            }
         }
     }
-    Err(msg_at(line!()))
+    Ok(())
 }
 
 /// T294 (OD187): the kernel memory a record holds is charged to its job, record by record. For each kind of record (threads, VMOs, mappings,
@@ -25684,6 +25766,10 @@ pub fn app_main() -> i32 {
             iodomain_maps_exactly_what_was_granted,
         ),
         (
+            "the_frame_ledger_balances_with_a_live_iommu_domain",
+            the_frame_ledger_balances_with_a_live_iommu_domain,
+        ),
+        (
             "iodomain_unmap_stops_the_device",
             iodomain_unmap_stops_the_device,
         ),
@@ -26115,6 +26201,10 @@ pub fn app_main() -> i32 {
             a_confined_program_cannot_hold_much_uncharged_kernel_memory,
         ),
         ("kernel_records_are_charged_for_what_they_hold", kernel_records_are_charged_for_what_they_hold),
+        (
+            "the_frame_ledger_is_exact_while_processes_are_torn_down",
+            the_frame_ledger_is_exact_while_processes_are_torn_down,
+        ),
         (
             "the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back",
             the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back,

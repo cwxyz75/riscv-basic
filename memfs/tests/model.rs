@@ -19,11 +19,19 @@ impl Rng {
     }
 }
 
+/// The server's chunk: a file holds (and is charged for) whole chunks (T294).
+const CH: usize = 16 * 1024;
+
+/// What a file of `len` bytes holds.
+fn held(len: usize) -> usize {
+    len.div_ceil(CH) * CH
+}
+
 fn small() -> Limits {
     Limits {
         max_nodes: 6,
-        max_bytes: 100,
-        max_file: 60,
+        max_bytes: 5 * CH,
+        max_file: 3 * CH,
         max_meta: 1 << 20,
     }
 }
@@ -108,7 +116,7 @@ fn reads_writes_holes_and_truncation() {
     assert_eq!(fs.write(f, 8, b"X"), Ok(1));
     assert_eq!(fs.read(f, 0, 100), Ok(b"hello\0\0\0X".to_vec()));
     assert_eq!(fs.size(f), Ok(9));
-    assert_eq!(fs.bytes_used(), 9);
+    assert_eq!(fs.bytes_used(), CH, "nine bytes hold a chunk");
     // overwrite in the middle does not change the size
     assert_eq!(fs.write(f, 1, b"EY"), Ok(2));
     assert_eq!(fs.read(f, 0, 3), Ok(b"hEY".to_vec()));
@@ -122,32 +130,48 @@ fn reads_writes_holes_and_truncation() {
     assert_eq!(fs.write(f, u64::MAX - 1, b"xyz"), Err(Error::BadRange));
     fs.set_size(f, 3).unwrap();
     assert_eq!(fs.read(f, 0, 10), Ok(b"hEY".to_vec()));
-    assert_eq!(fs.bytes_used(), 3, "shrinking gives the bytes back");
+    assert_eq!(
+        fs.bytes_used(),
+        CH,
+        "shrinking within the chunk gives nothing back"
+    );
     fs.set_size(f, 6).unwrap();
     assert_eq!(fs.read(f, 0, 10), Ok(b"hEY\0\0\0".to_vec()));
-    assert_eq!(fs.bytes_used(), 6);
+    assert_eq!(fs.bytes_used(), CH);
+    fs.set_size(f, CH as u64 + 1).unwrap();
+    assert_eq!(
+        fs.bytes_used(),
+        2 * CH,
+        "one byte over a chunk holds another"
+    );
+    fs.set_size(f, 0).unwrap();
+    assert_eq!(fs.bytes_used(), 0, "and an empty file holds none");
 }
 
 #[test]
 fn quotas_fail_cleanly_and_change_nothing() {
     let mut fs = Fs::new(small());
     let f = fs.create_file(ROOT, b"f").unwrap();
-    // one file at most 60 bytes
-    assert_eq!(fs.write(f, 0, &[1u8; 61]), Err(Error::TooBig));
+    // one file at most three chunks
+    assert_eq!(fs.write(f, 0, &vec![1u8; 3 * CH + 1]), Err(Error::TooBig));
     assert_eq!(fs.size(f), Ok(0), "nothing was written");
-    assert_eq!(fs.write(f, 0, &[1u8; 60]), Ok(60));
-    assert_eq!(fs.write(f, 60, b"x"), Err(Error::TooBig));
-    assert_eq!(fs.set_size(f, 61), Err(Error::TooBig));
-    // total 100 bytes: a second file can have 40
+    assert_eq!(fs.write(f, 0, &vec![1u8; 3 * CH]), Ok(3 * CH));
+    assert_eq!(fs.write(f, 3 * CH as u64, b"x"), Err(Error::TooBig));
+    assert_eq!(fs.set_size(f, 3 * CH as u64 + 1), Err(Error::TooBig));
+    // total five chunks: a second file can have two, and a byte over two chunks is a third
     let g = fs.create_file(ROOT, b"g").unwrap();
-    assert_eq!(fs.write(g, 0, &[2u8; 41]), Err(Error::Quota));
+    assert_eq!(fs.write(g, 0, &vec![2u8; 2 * CH + 1]), Err(Error::Quota));
     assert_eq!(fs.size(g), Ok(0));
-    assert_eq!(fs.set_size(g, 41), Err(Error::Quota), "holes count");
-    assert_eq!(fs.write(g, 0, &[2u8; 40]), Ok(40));
-    assert_eq!(fs.bytes_used(), 100);
-    // freeing bytes makes room again
+    assert_eq!(
+        fs.set_size(g, 2 * CH as u64 + 1),
+        Err(Error::Quota),
+        "holes count"
+    );
+    assert_eq!(fs.write(g, 0, &vec![2u8; 2 * CH]), Ok(2 * CH));
+    assert_eq!(fs.bytes_used(), 5 * CH);
+    // freeing chunks makes room again
     fs.set_size(f, 10).unwrap();
-    assert_eq!(fs.write(g, 40, &[3u8; 20]), Ok(20));
+    assert_eq!(fs.write(g, 2 * CH as u64, &vec![3u8; CH]), Ok(CH));
     // nodes: root + f + g = 3 live, limit 6
     fs.create_file(ROOT, b"h").unwrap();
     fs.create_file(ROOT, b"i").unwrap();
@@ -165,7 +189,7 @@ fn quotas_fail_cleanly_and_change_nothing() {
     // deleting a file returns its bytes
     let before = fs.bytes_used();
     fs.unlink(ROOT, b"g").unwrap();
-    assert_eq!(fs.bytes_used(), before - 60);
+    assert_eq!(fs.bytes_used(), before - 3 * CH);
 }
 
 #[test]
@@ -181,7 +205,7 @@ fn unlinked_nodes_live_while_open_and_names_can_be_reused() {
         Ok(b"data".to_vec()),
         "still readable through the connection"
     );
-    assert_eq!(fs.bytes_used(), 4, "and still counted");
+    assert_eq!(fs.bytes_used(), CH, "and still counted");
     // the name is free again, with a different node
     let f2 = fs.create_file(ROOT, b"f").unwrap();
     assert_ne!(f2, f);
@@ -490,7 +514,7 @@ fn random_operations_agree_with_the_model() {
             let total: usize = model
                 .entries
                 .values()
-                .map(|v| v.as_ref().map_or(0, |b| b.len()))
+                .map(|v| v.as_ref().map_or(0, |b| held(b.len())))
                 .sum();
             assert_eq!(fs.bytes_used(), total, "bytes {ctx}");
             assert_eq!(fs.node_count(), model.entries.len() + 1, "nodes {ctx}");

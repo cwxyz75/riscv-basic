@@ -149,6 +149,41 @@ pub struct KmemAs {
     _vmos: Held<'static, Vmos>,
 }
 
+/// The locks the frame ledger's audit reads under (T294): `VMO`, `JOBS`, the kernel page table's lock (`KPT`) and `FRAME`, in that order. With
+/// `KPT` held no stack slot is being made and the heap window is not growing, so the kernel's table frames, the stack slots and the heap's
+/// grown pages agree with the frames the database has handed out.
+pub struct KmemAudit {
+    pub mm: &'static mut Mm<DirectMap>,
+    pub vmos: &'static mut Vmos,
+    pub jobs: &'static mut kcore::job::Jobs,
+    // (dropped in this order: FRAME, then KPT, then JOBS, then VMO)
+    _frame: Held<'static, Mm<DirectMap>>,
+    _kpt: klock::Guard<'static, (), crate::bkl::Machine>,
+    _jobs: Held<'static, kcore::job::Jobs>,
+    _vmos: Held<'static, Vmos>,
+}
+
+/// Take the locks of [`KmemAudit`].
+#[track_caller]
+pub fn audit_locks() -> KmemAudit {
+    let mut vmo = VMOS.lock();
+    let mut jobs = JOBS.lock();
+    let kpt = KPT.lock();
+    let mut frame = FRAMES.lock();
+    // SAFETY: as in `get`: every reference points into the storage of the lock whose guard is stored in the same struct, declared after the references.
+    unsafe {
+        KmemAudit {
+            mm: inside(&mut frame),
+            vmos: inside(&mut vmo),
+            jobs: inside(&mut jobs),
+            _frame: frame,
+            _kpt: kpt,
+            _jobs: jobs,
+            _vmos: vmo,
+        }
+    }
+}
+
 /// The shared side of the per-hart frame caches: each call is one take of `FRAME`.
 struct SharedFrames;
 

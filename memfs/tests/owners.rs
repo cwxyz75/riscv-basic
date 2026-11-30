@@ -184,3 +184,55 @@ fn deleting_the_file_of_an_owner_nothing_else_holds_still_credits_every_owner_ab
     );
     assert_eq!(fs.bytes_used(), 0);
 }
+
+#[test]
+fn a_file_is_charged_the_chunks_it_holds_not_its_length() {
+    let mut fs = small();
+    let a = fs.owner_open(ROOT_OWNER).unwrap();
+    fs.set_actor(a);
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    fs.write(f, 0, b"x").unwrap();
+    assert_eq!(
+        fs.owner_usage(a).unwrap().0,
+        16 * 1024,
+        "one byte holds a chunk"
+    );
+    assert_eq!(fs.bytes_used(), 16 * 1024);
+    // the owner's 768 KiB is 48 chunks: 48 one-byte files, and the 49th is refused
+    let mut made = 1;
+    loop {
+        let n = format!("f{made}");
+        let g = fs.create_file(ROOT, n.as_bytes()).unwrap();
+        match fs.write(g, 0, b"x") {
+            Ok(_) => made += 1,
+            Err(e) => {
+                assert_eq!(e, Error::Quota);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        made, 48,
+        "tiny files cannot hold more than their chunks cost"
+    );
+}
+
+#[test]
+fn the_table_of_owners_is_bounded_and_a_gone_owner_has_no_room() {
+    let mut fs = small();
+    let mut made = 0;
+    loop {
+        match fs.owner_open(ROOT_OWNER) {
+            Ok(_) => made += 1,
+            Err(e) => {
+                assert_eq!(e, Error::Quota);
+                break;
+            }
+        }
+    }
+    assert_eq!(made, memfs::MAX_OWNERS - 1, "the root is one of them");
+    // an actor that is gone owns what it makes and has no room to write it
+    fs.set_actor(u32::MAX - 7);
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    assert_eq!(fs.write(f, 0, b"x"), Err(Error::Quota));
+}

@@ -8,10 +8,13 @@
 //!
 //! **The charged side** (the root job's usage, which holds every job's): `Pages` is the frames the VMOs hold, the DMA VMOs' pages, what
 //! the address spaces have prepaid (no frame yet), the page-table estimate each process was charged (an upper bound of the tables it
-//! holds: exact charging comes with T297), and four pages for each user thread (its kernel stack).
+//! holds: charging them exactly, at `process_map`, is T297's item 6), and four pages for each user thread (its kernel stack).
 //!
-//! Three identities, each exact when nothing moves (a snapshot read while another hart works can be torn, so the audit takes the first of
-//! a few snapshots that agree; a real violation does not go away between them):
+//! Three identities, each exact (no retry of readings until some agree): a reading is taken under the object lock and the three memory locks,
+//! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
+//! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
+//! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
+//! waited out (`heap::pool_moves`):
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`.
 //! * **L2, no frame without a payer**: `pages_used == vmo + dma + prepaid + table_charge + 4 * threads`.
@@ -24,7 +27,7 @@
 
 use crate::kmem::{self, DirectMap};
 use crate::user;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use kcore::job::{JobId, Resource};
 use kcore::pagetable::PageTable;
 
@@ -72,6 +75,53 @@ impl Terms {
 /// The frames boot left that no term counts (set once by [`init`]).
 static BASELINE_FRAMES: AtomicI64 = AtomicI64::new(0);
 
+/// The baseline is taken: the debug check has something to compare with.
+static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// How many processes can be between `teardown_take` and the credit of their job at once (the address-space pool bounds the processes alive).
+const DYING: usize = 1024;
+
+/// The processes on their way out of the books (the teardown has taken them out of the process table, and their memory and their charges are
+/// still counted): each slot is a pid (0: free), the root of the process's table (0: its tables are freed) and the table frames it was charged.
+/// A slot is written under the object lock (`dying_begin`) or under the memory locks (the other two), and the audit reads them with all of
+/// those held, so no reading falls between a process leaving the table and its charges and frames leaving the books (T294).
+static D_PID: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+static D_ROOT: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+static D_CHARGE: [AtomicU64; DYING] = [const { AtomicU64::new(0) }; DYING];
+
+/// Process `pid` leaves the process table (`teardown_take`, under the object lock) with the root of its table and the table frames it was charged.
+pub fn dying_begin(pid: u64, root: u64, charge: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == 0 {
+            D_ROOT[i].store(root, Ordering::Release);
+            D_CHARGE[i].store(charge, Ordering::Release);
+            D_PID[i].store(pid, Ordering::Release);
+            return;
+        }
+    }
+    panic!("more processes ending than the frame ledger records");
+}
+
+/// The tables of dying process `pid` are freed (`finish_destroy_user`, under the memory locks, in the same section).
+pub fn dying_tables_freed(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_ROOT[i].store(0, Ordering::Release);
+        }
+    }
+}
+
+/// The job of dying process `pid` is credited (`teardown_credits`, under the memory locks, in the same section): it leaves the books.
+pub fn dying_end(pid: u64) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == pid {
+            D_CHARGE[i].store(0, Ordering::Release);
+            D_ROOT[i].store(0, Ordering::Release);
+            D_PID[i].store(0, Ordering::Release);
+        }
+    }
+}
+
 /// Read the processes' side of the books.
 #[inline(never)]
 fn read_processes(t: &mut Terms, s: &ksys::UserState) {
@@ -87,10 +137,37 @@ fn read_processes(t: &mut Terms, s: &ksys::UserState) {
     }
 }
 
-/// Read the frame database and the job books.
+/// The processes on their way out: their table frames (while they have any) and what they were charged for them. The memory locks are held.
+#[inline(never)]
+fn read_dying(t: &mut Terms) {
+    for i in 0..DYING {
+        if D_PID[i].load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let root = D_ROOT[i].load(Ordering::Acquire);
+        let charged = D_CHARGE[i].load(Ordering::Acquire);
+        let frames = if root == 0 {
+            0
+        } else {
+            PageTable::from_root(root).table_frames(&DirectMap, true)
+        };
+        t.user_tables += frames;
+        t.table_charge += charged;
+        if frames > charged {
+            t.table_over += frames - charged;
+        }
+    }
+}
+
+/// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap window, under the memory
+/// locks and the kernel table's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms) {
-    let k = kmem::get();
+    let k = kmem::audit_locks();
+    read_dying(t);
+    t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
+    t.kstack = crate::kstack::leaf_frames_held() as u64;
+    t.heap = crate::heap::grown_frames() as u64;
     let total = k.mm.db.total() as u64;
     let free = k.mm.db.free_count() as u64;
     t.vmo = k.vmos.frames_held();
@@ -101,28 +178,38 @@ fn read_books(t: &mut Terms) {
     t.threads = u.get(Resource::Threads);
     t.kernel_bytes = u.get(Resource::KernelBytes);
     t.in_use = total - free - kmem::cached_frames() as u64;
+    t.iommu = ksys::iodomain::io_frames();
 }
 
-/// Read every term once.
-pub fn read() -> Terms {
+/// Read every term once, with the heap's frame moves between its pool and a hart's cache checked to have stood still across the reading
+/// (`heap::pool_moves`: a frame in hand is in neither count, and the read has no lock the move takes). `None`: one was in hand or moved.
+pub fn read() -> Option<Terms> {
+    let before = crate::heap::pool_moves();
+    if before.1 != 0 {
+        return None;
+    }
     let mut t = Terms::ZERO;
-    user::locked_state(|s| {
+    user::any_state(|s| {
         read_processes(&mut t, s);
         read_books(&mut t);
     });
-    t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
-    t.kstack = crate::kstack::leaf_frames_held() as u64;
-    t.heap = crate::heap::leaf_frames_held() as u64;
-    t.iommu = crate::iommu::directory_frames() as u64;
-    t
+    // (the slabs' and the pool's frames are under the heap's own lock, which is not taken inside the memory locks: the frames moving between the
+    // pool and a hart's cache are the moves `pool_moves` is checked against)
+    t.heap += crate::heap::pool_frames() as u64;
+    (crate::heap::pool_moves() == before).then_some(t)
 }
 
 /// Take the baselines: what boot left that no term counts. Called once, on the boot hart, after the kernel's own tests and before the first
 /// process is made.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
 pub fn init() {
-    let t = read();
+    let t = loop {
+        if let Some(t) = read() {
+            break t;
+        }
+    };
     BASELINE_FRAMES.store(t.in_use as i64 - owned(&t), Ordering::Relaxed);
+    READY.store(true, Ordering::Release);
 }
 
 /// Frames the terms account for (everything but the baseline).
@@ -226,29 +313,49 @@ fn report_l3(t: &Terms) {
     );
 }
 
-/// How many snapshots the audit takes before it gives up.
-const TRIES: usize = 100;
-
-/// Read until one reading balances (another hart may be in the middle of a call: a reading taken then can be torn, a state that is wrong
-/// stays wrong); when none does, the last reading goes to the console and the number of the identity it breaks (1 to 3) is the answer.
-/// Takes the object lock for each reading, so it is not called with that lock held.
+/// Audit: read the books and check the three identities; 0 when they balance, else the number of the one that does not (the reading goes
+/// to the console). Exact: a reading is taken under the object lock and the memory locks with the processes on their way out among its terms,
+/// and kept only if no frame was in hand between the heap's pool and a hart's cache (a move that takes no lock of its own, and that the
+/// reading waits out rather than averages away). Takes the object lock, so it is not called with that lock held.
 pub fn audit() -> Result<(), u64> {
-    let mut last = (Terms::ZERO, 0);
-    for i in 0..TRIES {
-        let t = read();
-        match check(&t) {
-            Ok(()) => return Ok(()),
-            Err(code) => last = (t, code),
+    let mut tries = 0u32;
+    let t = loop {
+        if let Some(t) = read() {
+            break t;
         }
-        for _ in 0..(i * 1000) {
-            core::hint::spin_loop();
+        tries += 1;
+        assert!(
+            tries < 10_000_000,
+            "the frame ledger found no still moment to read in"
+        );
+        core::hint::spin_loop();
+    };
+    match check(&t) {
+        Ok(()) => Ok(()),
+        Err(code) => {
+            report(&t, code);
+            Err(code)
         }
     }
-    report(&last.0, last.1);
-    Err(last.1)
 }
 
-/// `debug_stat` 230: audit the ledger; 0 when it balances, else the number of the identity that does not (the reading goes to the console).
+/// `debug_stat` 230: audit the ledger; 0 when it balances, else the number of the identity that does not.
 pub fn stat() -> u64 {
     audit().err().unwrap_or(0)
+}
+
+/// The debug build's own check (T294): every `CHECK_EVERY`th process teardown ends with an audit, and a book that does not balance stops the
+/// kernel with the identity that fails (the reading is on the console). Release kernels do not run it. The caller holds the big kernel lock
+/// and not the object state.
+#[cfg(debug_assertions)]
+pub fn debug_check() {
+    const CHECK_EVERY: u64 = 16;
+    static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
+    if READY.load(Ordering::Acquire)
+        && TEARDOWNS.fetch_add(1, Ordering::Relaxed) % CHECK_EVERY == CHECK_EVERY - 1
+    {
+        if let Err(code) = audit() {
+            panic!("frame ledger: identity L{code} does not hold after a process teardown");
+        }
+    }
 }
