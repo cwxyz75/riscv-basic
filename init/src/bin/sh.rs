@@ -1404,9 +1404,14 @@ impl Os {
         .map(|src| mint_account(src, &l, from_shell));
         match minted {
             Some(Ok(a)) => accts.mem = Some(a),
-            Some(Err(e)) if refuses_room(e) => {
+            Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
                 drop_stdio(stdio);
-                return Err(HostError::Other(format!("quota (memory filesystem: {e})")));
+                let what = if e == proto::file::status::BAD_REQUEST {
+                    "bad account limits"
+                } else {
+                    "quota"
+                };
+                return Err(HostError::Other(format!("{what} (memory filesystem: {e})")));
             }
             _ => {}
         }
@@ -1446,8 +1451,9 @@ impl Os {
 
     /// A connection to `sub` (empty: the root) of the volume `name` (`vol-<volume>`), in the program's account on that volume.
     /// The account is made once per program: from the volume's root as the registry opens it for a program the shell starts, from
-    /// the starter's account on it for a program a program starts. A volume that makes no account (an old server) gives a plain
-    /// connection, which the launcher puts in an account of its own.
+    /// the starter's account on it for a program a program starts. A volume that makes no account (an old server, answering
+    /// `AccessDenied`) gives a plain connection, which the launcher puts in an account of its own; a `BAD_REQUEST` is the server refusing
+    /// the limits, and ends the start (T294).
     fn vol_conn(
         &mut self,
         accts: &mut Accts,
@@ -1485,7 +1491,7 @@ impl Os {
             match minted {
                 Some(Ok(p)) => accts.vols.push((name.to_vec(), p)),
                 // no room for the account (or no memory): the program does not get an unaccounted connection
-                Some(Err(e)) if refuses_room(e) => return Err(e),
+                Some(Err(e)) if shell_core::account_refusal_ends_start(e) => return Err(e),
                 _ => {}
             }
         }
@@ -1804,10 +1810,15 @@ impl Os {
                     match self.vol_conn(accts, parent.as_deref_mut(), &name, b"", want, 4000) {
                         Ok(f) => Some(f),
                         // a volume server with no room for the program's account is a refusal to start it, not a missing mount
-                        Err(e) if refuses_room(e) => {
+                        Err(e) if shell_core::account_refusal_ends_start(e) => {
                             sys::handle_close(vmo);
                             close_all(&forward);
-                            return Err(HostError::Other(format!("quota (volume: {e})")));
+                            let what = if e == proto::file::status::BAD_REQUEST {
+                                "bad account limits"
+                            } else {
+                                "quota"
+                            };
+                            return Err(HostError::Other(format!("{what} (volume: {e})")));
                         }
                         Err(_) => None,
                     };

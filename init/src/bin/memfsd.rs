@@ -55,7 +55,7 @@ struct Conn {
     is_dir: bool,
     /// Who pays for the file bytes this connection's requests create (T294): the owner of its account, held while the connection lives. An
     /// `Account` request makes a new one under it (with the `c` of the request, or none of its own), so one client cannot fill the file memory the others need
-    /// and a write past the limit is answered `QUOTA`. (A file is charged to the owner that made it, so the limit binds the files an account creates.)
+    /// and a write past the limit is answered `QUOTA`. (A file is charged to the owner that made it, so the limit binds the files an account creates, until that account is gone: they then pass to the nearest living one above, OD198.)
     owner: memfs::OwnerId,
 }
 

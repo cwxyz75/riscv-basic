@@ -322,7 +322,7 @@ impl Fs {
     /// connections it did not make): everything first, and if that is denied, each right alone (refused with `AccessDenied` before
     /// anything changes; a probe that succeeds is closed again and the server gives its account back), then all that were allowed.
     /// A server that does not serve accounts refuses every probe (`AccessDenied` or `BAD_REQUEST`), and so does a connection with no
-    /// rights: both are `Err` and the caller keeps what it has.
+    /// rights: both are `Err` and the caller keeps what it has (the shell, which knows its servers serve accounts, takes a `BAD_REQUEST` as a refusal of the limits instead).
     pub fn account_same_rights(&mut self, limits: &svc::Limits) -> Result<Fs, i32> {
         let denied = abi::status::Status::AccessDenied.code();
         let (conns, inflight, held) = (limits.conns, limits.inflight, limits.held_bytes);

@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 pub type NodeId = u32;
 
 /// A principal that pays for file bytes (T294): the server's whole pool, or an account below it. Files belong to the owner that was acting when
-/// they were created, and its bytes count against its limit and every ancestor's.
+/// they were created, and its bytes count against its limit and every ancestor's; when it is gone they pass to the nearest living owner above it (OD198).
 pub type OwnerId = u32;
 
 /// The owner of the server's whole pool: its limit is unlimited until `Fs::set_held_limit`.
@@ -41,13 +41,17 @@ pub struct Limits {
     pub max_meta: usize,
 }
 
-/// One owner's file bytes (T294). It lives while something holds it: a connection, a file it owns, or an owner opened under it.
+/// One owner's file bytes (T294). It lives while it is *living*: a connection holds it, or an owner opened under it is living. When it stops
+/// being so, its files and their charge pass to the nearest living owner above it (OD198), and it is gone.
 struct Owner {
     parent: Option<OwnerId>,
     /// Bytes of file data its files may hold, children's included.
     limit: usize,
     used: usize,
-    holds: u32,
+    /// Connections holding it (the caller of `owner_open` is the first, until it releases it).
+    conns: u32,
+    /// Living owners opened directly under it.
+    kids: u32,
 }
 
 /// What a node costs against `max_meta` beyond its name.
@@ -200,8 +204,8 @@ struct Blob {
     chunks: Vec<alloc::boxed::Box<[u8]>>,
 }
 
-/// Owners alive at once beyond the node limit (each node pins at most one owner, and connections hold the rest): the table of owners is
-/// `max_nodes` plus this, so no number of empty files can fill it before the nodes are gone.
+/// Owners alive at once: the table of owners is `max_nodes` plus this (a living owner is held by a connection or by a living owner under
+/// it, so the connections bound it; the node limit is a round bound that no number of connections' accounts need reach).
 pub const OWNER_SPARE: usize = 1024;
 
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
@@ -367,7 +371,8 @@ impl Fs {
                 parent: None,
                 limit: usize::MAX,
                 used: 0,
-                holds: 1,
+                conns: 1,
+                kids: 0,
             },
         )];
         Fs {
@@ -415,12 +420,13 @@ impl Fs {
                 parent: Some(parent),
                 limit,
                 used: 0,
-                holds: 1,
+                conns: 1,
+                kids: 0,
             },
         ));
         self.next_owner = next;
         if let Some(p) = self.ow_mut(parent) {
-            p.holds += 1;
+            p.kids += 1;
         }
         Ok(id)
     }
@@ -443,25 +449,63 @@ impl Fs {
     /// One more hold on an owner (a connection).
     pub fn owner_hold(&mut self, id: OwnerId) {
         if let Some(o) = self.ow_mut(id) {
-            o.holds += 1;
+            o.conns += 1;
         }
     }
 
-    /// Let go of an owner; one nothing holds goes, and lets go of its parent in turn. (Its files, if it had any, held it.)
+    /// Let go of an owner (a connection closes). An owner that nothing living holds any more is gone, and so is each owner above it that it
+    /// was the last living thing under. Its files, and the bytes they are charged, pass to the nearest owner above that is still living
+    /// (OD198: the way an orphaned process is given to its grandparent): the creator pays, as in Unix, and a file is never left with a dead
+    /// owner's limit. Every owner above already counts those bytes, so the charge moves between no owners and nothing is counted twice.
     pub fn owner_release(&mut self, id: OwnerId) {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let Some(o) = self.ow_mut(c) else {
-                return;
+        let Some(o) = self.ow_mut(id) else {
+            return;
+        };
+        o.conns = o.conns.saturating_sub(1);
+        // the heir: the first owner on the way up that something living still holds (the root always is). (No allocation: this cannot fail.)
+        let mut heir = id;
+        while let Some(o) = self.ow(heir) {
+            // (an owner above the first has its child on the way go: that one hold does not count)
+            let going = u32::from(heir != id);
+            match o.parent {
+                Some(parent) if o.conns + o.kids.saturating_sub(going) == 0 => heir = parent,
+                _ => break,
+            }
+        }
+        if heir == id {
+            return; // still living
+        }
+        // every file of an owner on the way (below the heir) passes to the heir
+        for n in self.nodes.iter_mut().flatten() {
+            let mut c = id;
+            while c != heir {
+                if n.owner == c {
+                    n.owner = heir;
+                    break;
+                }
+                c = match self.owners.binary_search_by_key(&c, |e| e.0) {
+                    Ok(i) => self.owners[i].1.parent.unwrap_or(heir),
+                    Err(_) => break,
+                };
+            }
+        }
+        // and they go
+        let mut c = id;
+        while c != heir {
+            if self.actor == c {
+                self.actor = NO_OWNER;
+            }
+            let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) else {
+                break;
             };
-            o.holds = o.holds.saturating_sub(1);
-            if o.holds > 0 || c == ROOT_OWNER {
-                return;
+            let (_, gone) = self.owners.remove(i);
+            let Some(parent) = gone.parent else {
+                break;
+            };
+            if let Some(p) = self.ow_mut(parent) {
+                p.kids = p.kids.saturating_sub(1);
             }
-            cur = o.parent;
-            if let Ok(i) = self.owners.binary_search_by_key(&c, |e| e.0) {
-                self.owners.remove(i);
-            }
+            c = parent;
         }
     }
 
@@ -666,7 +710,6 @@ impl Fs {
         };
         self.live += 1;
         self.meta += cost;
-        self.owner_hold(self.actor);
         let now = self.now;
         let d = self.node_mut(dir)?;
         d.mtime = now;
@@ -864,11 +907,9 @@ impl Fs {
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
                 self.meta -= n.cost + n.attr_cost;
-                // credit before release: the release can remove an owner nothing else holds, and the credit then has no one to credit
                 if let Data::File(b) = &n.data {
                     self.owner_credit(n.owner, held(b.len));
                 }
-                self.owner_release(n.owner);
                 match &n.data {
                     Data::File(b) => {
                         self.bytes -= b.len;

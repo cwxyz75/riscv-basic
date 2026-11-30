@@ -182,6 +182,17 @@ pub fn may_pass_on(held: Option<&[Held]>, name: &[u8], source: &[u8], writable: 
     }
 }
 
+/// Does a file server's refusal to make a program's account end the start of the program (T294, OD197)? Yes for want of room (`QUOTA`, no
+/// memory, no answer in time) and for limits the server found wrong (`BAD_REQUEST`: a request looser than the starter's account, or a
+/// file-bytes limit it cannot hold): the program is never run outside the account that was meant for it, and the status is what the
+/// user is told. Anything else (`AccessDenied`, `NOT_FOUND`) leaves the connection as it was. Every file server the shell makes accounts on (memfsd, and the volume servers behind `vol-*`) serves `Account`; one that did not would have to answer something other than `BAD_REQUEST`.
+pub fn account_refusal_ends_start(status: i32) -> bool {
+    status == proto::file::status::QUOTA
+        || status == proto::file::status::BAD_REQUEST
+        || status == abi::status::Status::NoMemory.code()
+        || status == abi::status::Status::TimedOut.code()
+}
+
 /// File bytes a program may hold at a file server unless it is known to write more.
 pub const FILE_BYTES_DEFAULT: u32 = 1024 * 1024;
 /// File bytes of the programs that write files (`busybox`, `ctest`, `sqlite3`).
@@ -292,6 +303,27 @@ mod tests {
                 ..svc::DEFAULT_LIMITS
             }
         );
+    }
+
+    #[test]
+    fn an_account_refusal_for_room_or_for_bad_limits_ends_the_start() {
+        use proto::file::status as fs;
+        for e in [
+            fs::QUOTA,
+            fs::BAD_REQUEST,
+            abi::status::Status::NoMemory.code(),
+            abi::status::Status::TimedOut.code(),
+        ] {
+            assert!(account_refusal_ends_start(e), "{e}");
+        }
+        for e in [
+            0,
+            fs::NOT_FOUND,
+            abi::status::Status::AccessDenied.code(),
+            fs::IO_ERROR,
+        ] {
+            assert!(!account_refusal_ends_start(e), "{e}");
+        }
     }
 
     #[test]

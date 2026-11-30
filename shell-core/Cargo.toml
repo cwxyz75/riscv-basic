@@ -6,3 +6,5 @@ description = "OS track: the pure half of the shell (S4-SPEC section 8): line gr
 
 [dependencies]
 svc = { path = "../svc" }
+proto = { path = "../proto" }
+abi = { path = "../abi" }
