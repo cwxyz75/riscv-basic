@@ -5523,40 +5523,21 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
     // the child says it is ready, waits for a message on its bootstrap channel, then takes an illegal instruction (its room was made when it
     // started: covered)
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
-    // (its start-up charges some kernel bytes lazily, its vector state at its first vector instruction among them: the job's use is read once
-    // the child has said it is ready, and has stopped moving, not after a nap that a loaded machine can outlast, red smoke 46568123135)
-    child_ready(mine)?;
-    let mut used = job_use(j, 8)?.0;
-    let mut steady = 0u32;
-    for _ in 0..100 {
-        nap(2)?;
-        let now = job_use(j, 8)?.0;
-        if now == used {
-            steady += 1;
-            if steady >= 2 {
-                break;
+    // (its start-up charges some kernel bytes lazily, its vector state at its first vector instruction among them: the limit is set once the
+    // child has said it is ready and its use has stopped moving, and checked to be its use after it is set, not after a nap that a loaded
+    // machine can outlast, red smoke 46568123135)
+    let used = match child_ready(p, mine).and_then(|()| pin_kernel_bytes(j)) {
+        Ok(u) => u,
+        Err(d) => {
+            // (the child would wait for ever in its job: it goes, and the handles with it)
+            sys::process_kill(p, -1);
+            let _ = wait_ended(p, 500);
+            for h in [mine, p, jch, j, root] {
+                sys::handle_close(h);
             }
-        } else {
-            steady = 0;
-            used = now;
+            return Err(d);
         }
-    }
-    ensure!(steady >= 2, "the job's kernel bytes never settled");
-    // the job at its kernel-byte limit: no more kernel bytes can be charged to it
-    let limits = [
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        used,
-    ];
-    ensure_eq!(
-        st(sys::job_set_limits(j, &limits)),
-        Some(S::Ok),
-        "set the limit"
-    );
+    };
     ensure_eq!(
         st(sys::process_create_in(j)),
         Some(S::Quota),
@@ -5600,20 +5581,67 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
     Ok(())
 }
 
-/// The child at the other end of `mine` has said it is ready: its one-byte word is read.
-fn child_ready(mine: u64) -> Outcome {
-    ensure_eq!(
-        sys::object_wait(mine, sig::READABLE, sys::clock_get() + 500).status,
-        0,
-        "the child says it is ready"
+/// Child `p` at the other end of `mine` has said it is ready (`b"r"`), and its word is read.
+fn child_ready(p: u64, mine: u64) -> Outcome {
+    let r = wait_signal(
+        mine,
+        sig::READABLE | sig::PEER_CLOSED,
+        20_000,
+        "the child says it is ready",
+    )?;
+    let code = sys::process_info(p).a1 as i64;
+    ensure!(
+        r.a1 as u32 & sig::READABLE != 0,
+        "the child ended before it was ready (exit code {code})"
     );
     let mut word = [0u8; 1];
-    ensure_eq!(
-        sys::channel_read(mine, word.as_mut_ptr(), 1, core::ptr::null_mut(), 0).status,
-        0,
-        "read the child's word"
-    );
+    let read = sys::channel_read(mine, word.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    ensure_eq!(read.status, 0, "read the child's word");
+    ensure_eq!(word[0], b'r', "the child's word");
     Ok(())
+}
+
+/// Set job `j`'s kernel-byte limit to its use, once the use has held still for two naps, and check that the use is still the limit after the
+/// limit is set (a charge that came in between is taken into a new limit): from then on no kernel bytes can be charged to `j`. The limit.
+fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
+    let mut used = job_use(j, 8)?.0;
+    let mut steady = 0u32;
+    for _ in 0..100 {
+        nap(2)?;
+        let now = job_use(j, 8)?.0;
+        if now == used {
+            steady += 1;
+            if steady >= 2 {
+                break;
+            }
+        } else {
+            steady = 0;
+            used = now;
+        }
+    }
+    ensure!(steady >= 2, "the job's kernel bytes never held still");
+    for _ in 0..10 {
+        let limits = [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            used,
+        ];
+        ensure_eq!(
+            st(sys::job_set_limits(j, &limits)),
+            Some(S::Ok),
+            "set the limit"
+        );
+        let now = job_use(j, 8)?.0;
+        if now == used {
+            return Ok(used);
+        }
+        used = now;
+    }
+    Err(detail("the job's kernel bytes moved past every limit set"))
 }
 
 /// NEXT reaches the job's channel, and closing the exception handle is NEXT; the last level's NEXT ends the process as it always did.
