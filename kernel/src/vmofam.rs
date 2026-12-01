@@ -176,13 +176,24 @@ pub fn frames_moved(delta: i64) {
         "a section's frame operation with no family's section open on this hart"
     );
     if at == 0 {
-        // (a kernel bug, caught above in a debug kernel: the frames are counted as in transit, so the audit's sum stays exact)
+        // (a kernel bug, caught above in a debug kernel: the frames are counted as in transit, so the audit's sum stays exact at this moment; nothing
+        // takes them back from `TRANSIT` later, so the skew is permanent: the audit then reports it, which is the point)
         TRANSIT.fetch_add(delta, Ordering::AcqRel);
         return;
     }
     // SAFETY: `mem_open` is the open section's cell (`Session::open_cell` sets it and `end` clears it while the family's lock is held): alive, as
     // that section's cell is (see `end`).
     let cell = unsafe { CellPtr(at as *const FamCell).cell() };
+    // (a frame given back here was counted in the family's published frames, unless the section holds `JOBS`, which keeps the audit out until
+    // its end stores the totals again: a dying DMA VMO's frames, which are counted as DMA, and a frame in transit go back only so)
+    debug_assert!(
+        delta >= 0
+            || cell.frames.load(Ordering::Relaxed) >= delta.unsigned_abs()
+            || crate::percpu::this()
+                .held
+                .with(|h| h.holds(klock::Class::Jobs)),
+        "a section gave back frames its family had not published, without JOBS (the audit could see the gap)"
+    );
     if delta >= 0 {
         cell.frames
             .fetch_add(delta.unsigned_abs(), Ordering::AcqRel);
@@ -359,7 +370,8 @@ impl Ledger {
         if let Some(g) = self.held.take() {
             if self.fault {
                 if let Some(j) = g.as_ref() {
-                    FAULT_CHARGES.fetch_add(j.charges() - self.charges_at, Ordering::Relaxed);
+                    FAULT_CHARGES
+                        .fetch_add(j.charges().wrapping_sub(self.charges_at), Ordering::Relaxed);
                 }
             }
         }
@@ -395,7 +407,7 @@ pub struct Session {
     frame: Option<FrameHeld>,
     /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take of `FRAME`
     /// to its end), through which each frame operation is one under `FRAME`.
-    claimed: bool,
+    claimed: Option<crate::kmem::SectionClaim>,
     /// A call's session: a pager need its sections found goes to the store's slot when the section ends (`pager_after_call` reads it there);
     /// otherwise it stays here for the owner (`take_need`).
     call: bool,
@@ -434,7 +446,7 @@ impl Session {
             },
             kas: None,
             frame: None,
-            claimed: false,
+            claimed: None,
             call,
             need: None,
             transit: 0,
@@ -487,22 +499,21 @@ impl Session {
 
     /// Claim this hart's view of the frame database for this session (a family's lock or `FRAME` is held: interrupts are off).
     fn claim(&mut self) {
-        if !self.claimed {
-            crate::kmem::section_mm_claim();
-            self.claimed = true;
+        if self.claimed.is_none() {
+            self.claimed = Some(crate::kmem::section_mm_claim());
         }
     }
 
     /// The view this session claimed, borrowed from it.
+    #[allow(clippy::expect_used)] // INVARIANT: called after `claim` (an open section or a whole-run take of `FRAME`), before `drop_tail`
     fn view(&mut self) -> &mut Mm<DirectMap> {
-        crate::kmem::section_mm(&mut self.claimed)
+        crate::kmem::section_mm(self.claimed.as_mut().expect("a claimed view"))
     }
 
     /// Let the locks after the family go (the view given back first): `FRAME`, the kernel's space, `JOBS`.
     fn drop_tail(&mut self) {
-        if self.claimed {
-            crate::kmem::section_mm_release();
-            self.claimed = false;
+        if let Some(claim) = self.claimed.take() {
+            crate::kmem::section_mm_release(claim);
         }
         self.frame = None;
         self.kas = None;
@@ -701,7 +712,7 @@ impl Session {
         let open = self.open.as_mut().expect("an open section");
         Sec {
             vmos: open.guard.as_mut().expect("a family's store"),
-            mm: crate::kmem::section_mm(&mut self.claimed),
+            mm: crate::kmem::section_mm(self.claimed.as_mut().expect("a claimed view")),
             jobs: &mut self.jobs,
         }
     }
@@ -804,12 +815,12 @@ impl MemAccess<DirectMap> for Session {
         self.view()
     }
 
-    #[allow(clippy::expect_used)] // INVARIANT: take_tail took them
+    #[allow(clippy::expect_used)] // INVARIANT: take_tail took them and claimed the view
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<DirectMap>) {
         self.take_tail();
         (
             self.jobs.jobs().expect("JOBS"),
-            crate::kmem::section_mm(&mut self.claimed),
+            crate::kmem::section_mm(self.claimed.as_mut().expect("a claimed view")),
         )
     }
 

@@ -2307,6 +2307,9 @@ impl Vmos {
         frames: &[Pfn],
         taken: u64,
     ) {
+        // (the ledger first, T311: a frame in transit that goes back here was never the family's published frames, so the audit, which takes the
+        // ledger, must not run until the section's end stores the totals again)
+        let _ = jobs.ledger();
         for (i, &pfn) in frames.iter().enumerate() {
             let page = spage + i as u64;
             let hole = self
@@ -3362,6 +3365,9 @@ impl Vmos {
             return self.dying_head != 0;
         };
         let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor);
+        // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
+        // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
+        let _ = jobs.ledger();
         let (mut n, mut freed) = (0usize, 0u64);
         while n < budget {
             let Some((pg, _)) = d.committed.next_entry_at_or_after(0) else {

@@ -357,30 +357,40 @@ fn mm_slot() -> &'static MmSlot {
         .expect("a hart index below MAX_HARTS")
 }
 
-/// Claim this hart's section view for a memory section (its family's lock or `FRAME` is held: interrupts are off, so the claim stays on this
-/// hart until `section_mm_release`). Two claims at once on one hart would be two mutable views of one value: refused with a panic.
-pub(crate) fn section_mm_claim() {
-    let was = mm_slot().claimed.swap(true, Ordering::Relaxed);
-    assert!(!was, "two memory sections at once on one hart");
+/// A memory section's claim on its hart's section view (`section_mm_claim`): neither `Copy` nor `Clone` nor `Send`, so at most one exists on a hart
+/// (a second claim panics), it stays on that hart, and the view (`section_mm`) is reached only by borrowing it.
+pub(crate) struct SectionClaim {
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
-/// Give this hart's section view back (the section's end, before its locks go).
-pub(crate) fn section_mm_release() {
+/// Claim this hart's section view for a memory section (its family's lock or `FRAME` is held: interrupts are off, so the claim stays on this
+/// hart until `section_mm_release`). Two claims at once on one hart would be two mutable views of one value: refused with a panic.
+pub(crate) fn section_mm_claim() -> SectionClaim {
+    let was = mm_slot().claimed.swap(true, Ordering::Relaxed);
+    assert!(!was, "two memory sections at once on one hart");
+    SectionClaim {
+        _not_send: core::marker::PhantomData,
+    }
+}
+
+/// Give this hart's section view back (the section's end, before its locks go): the claim is consumed.
+pub(crate) fn section_mm_release(claim: SectionClaim) {
+    let SectionClaim { _not_send: _ } = claim;
     mm_slot().claimed.store(false, Ordering::Relaxed);
 }
 
-/// This hart's section view, for the section that claimed it, for as long as `_claim` is borrowed (the session, which gives the claim back at its
-/// section's end, so no reference outlives it).
+/// This hart's section view, for the section that holds `_claim`, for as long as the claim is borrowed (the claim is consumed only by
+/// `section_mm_release`, so no reference outlives it).
 #[allow(clippy::expect_used)] // INVARIANT: `init` filled every slot before any session (boot order)
-pub(crate) fn section_mm<T: ?Sized>(_claim: &mut T) -> &mut Mm<DirectMap> {
+pub(crate) fn section_mm(_claim: &mut SectionClaim) -> &mut Mm<DirectMap> {
     let slot = mm_slot();
     assert!(
         slot.claimed.load(Ordering::Relaxed),
         "a section's view reached without its claim"
     );
-    // SAFETY: this hart's slot, claimed by the caller's section (checked above; a second claim on this hart panics), with interrupts off while
-    // the claim holds (the family's lock or `FRAME` is held), so this is the only reference; it borrows the session (`_claim`), whose section's
-    // end gives the claim back only after every borrow of it has ended.
+    // SAFETY: this hart's slot, claimed by the caller's section (checked above; a second claim on this hart panics, and the claim is a token
+    // that is neither copied nor sent), with interrupts off while the claim holds (the family's lock or `FRAME` is held), so this is the only
+    // reference; it borrows the claim (`_claim`), which `section_mm_release` consumes only after every borrow of it has ended.
     unsafe { (*slot.mm.get()).as_mut() }.expect("kmem::init made the views")
 }
 

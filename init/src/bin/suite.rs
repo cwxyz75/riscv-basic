@@ -504,6 +504,44 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
     });
     sys::handle_close(v);
     r?;
+    // a first touch of committed memory: the VMO is charged its whole size when made (OD192), so a write fault on a page it has no frame for
+    // takes FRAME for the frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS
+    let fresh = vmo(WINDOW * WINDOWS)?;
+    let at = map_anywhere(
+        me,
+        fresh,
+        WINDOW * WINDOWS * 4096,
+        PF_R | PF_W,
+        "the untouched VMO",
+    );
+    let r = at.and_then(|at| {
+        let mut next = 0u64;
+        let d = mem_takes_of(
+            || {
+                ensure!(next < WINDOWS, "out of untouched windows");
+                let va = at + next * WINDOW * 4096;
+                next += 1;
+                // SAFETY: inside the mapping just made, writable.
+                unsafe { core::ptr::write_volatile(va as *mut u8, 4) };
+                Ok(())
+            },
+            |d| d[1] == 0 && d[2] >= 1 && d[0] > 0,
+        )?;
+        println!("first touch of committed memory: takes of VMO, JOBS, FRAME {d:?}");
+        ensure_eq!(
+            d[1],
+            0,
+            "takes of JOBS by a first touch of committed memory"
+        );
+        ensure!(
+            d[2] >= 1,
+            "a first touch took no FRAME: no frame was made ({d:?})"
+        );
+        let _ = sys::process_unmap(me, at);
+        Ok(())
+    });
+    sys::handle_close(fresh);
+    r?;
     // the positive control: a takeover credits, so it takes JOBS (once, on the faulting hart, at the least an attempt reads)
     let src = vmo(WINDOW * WINDOWS)?;
     let r = (|| {
@@ -575,6 +613,17 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
     );
     nap(10)?;
     ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    Ok(())
+}
+
+/// T311 (OD224 Q2(a)): no page fault charged anything over the whole suite (`debug_stat` 265, the charges made by faults' sections since boot).
+/// Run after every other test, outside the list.
+fn no_page_fault_charged_anything() -> Outcome {
+    ensure_eq!(
+        sys::debug_stat(265),
+        0,
+        "charges made by page faults over the suite"
+    );
     Ok(())
 }
 
@@ -29245,11 +29294,18 @@ pub fn app_main() -> i32 {
             }
         }
     }
+    // (after every test: a fault that charged anywhere in the suite)
+    if !timed(
+        "no_page_fault_charged_anything",
+        no_page_fault_charged_anything,
+    ) {
+        failed += 1;
+    }
     println!("iofaults: suite {}", sys::debug_stat(150) - suite_faults);
     println!(
         "init: {} of {} user tests failed",
         failed,
-        tests.len() + LUA_UPSTREAM.len()
+        tests.len() + LUA_UPSTREAM.len() + 1
     );
     failed
 }
