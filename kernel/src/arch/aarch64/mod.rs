@@ -205,6 +205,9 @@ pub mod fp {
     pub fn entry_count() -> usize {
         unimplemented!()
     }
+    pub fn tokens_exhausted() -> (bool, bool) {
+        unimplemented!()
+    }
 }
 
 pub mod irq {
