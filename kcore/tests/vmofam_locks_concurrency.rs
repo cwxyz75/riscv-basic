@@ -30,7 +30,8 @@
 //! published but the frames in transit not yet counted) open until two more audits have finished (`Sys::await_audit`), holding neither `JOBS`
 //! nor `FRAME` while it waits, so the audit looks into the window on every schedule, not only on the schedules that happen to run it there:
 //! the controls are deterministic (T311's first form yielded once in the window; one mutant escaped 300 random schedules about one run in
-//! fifteen). The audit reads under its locks and compares after letting them go, so a caught mutant poisons no lock and the panic reported is
+//! fifteen). That rests on this workload: every schedule has a window no other can offset (family A's `JOBS`-free allocations, all +1 and
+//! from one thread; the supply's two section ends, one at a time); a second thread with `JOBS`-free frees could cancel a window. The audit reads under its locks and compares after letting them go, so a caught mutant poisons no lock and the panic reported is
 //! the audit's.
 //!
 //! Run by `make os-test` with `RUSTFLAGS="--cfg shuttle"`; without the cfg this file is empty.
@@ -453,6 +454,10 @@ impl Sys {
     fn await_audit(&self) {
         let n = self.audits.load(Ordering::Relaxed);
         while self.audits.load(Ordering::Relaxed) < n + 2 {
+            assert!(
+                !self.done.load(Ordering::Relaxed),
+                "a mutant's window opened after the auditing thread stopped: the control no longer reaches its window while it runs"
+            );
             thread::yield_now();
         }
     }
