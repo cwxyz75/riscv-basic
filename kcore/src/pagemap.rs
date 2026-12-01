@@ -17,6 +17,57 @@ const HOLE: u64 = u64::MAX - 1;
 pub const LEAF_BYTES: u64 = crate::job::charged_bytes(CHUNK * 8)
     + crate::fmap::entry_bytes(core::mem::size_of::<(u64, Leaf)>());
 
+/// The heap's frame bytes one object of `request` bytes may hold: its slab class's share of a frame (the frame less the slab's header, divided
+/// among the objects), or whole frames for a run. Above `LEAF_BYTES`' figure, which is what a job is charged in kernel bytes: this one is the
+/// commit the heap needs for it (OD228).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: evaluated at compile time over the fixed sizes below (an overflow or a zero divisor fails the build); a slab class holds at least one object past its header
+const fn frame_share(request: u64) -> u64 {
+    let size = crate::job::charged_bytes(request);
+    let frame = crate::frame::PAGE_SIZE;
+    if size > crate::slab::MAX_SMALL as u64 {
+        return size.div_ceil(frame) * frame;
+    }
+    let objects = frame / size - (crate::slab::HEADER_BYTES as u64).div_ceil(size);
+    frame.div_ceil(objects)
+}
+
+/// The bytes of one chunk of the map of leaves (`fmap::CHUNK` entries).
+const MAP_CHUNK_BYTES: u64 = (crate::fmap::CHUNK * core::mem::size_of::<(u64, Leaf)>()) as u64;
+
+/// What one **promised** leaf (a leaf a VMO's job paid for ahead, OD228) may take of the heap's frames when a page builds it: its slots at
+/// their class's share of a frame, its entry's share of the map's chunks (at most `4n / CHUNK + 1` of them, `fmap::entry_bytes`), and its
+/// share of the list of chunks (a `Vec` header a chunk, the list at most doubled: 48 bytes a chunk).
+pub const PROMISE_LEAF_BYTES: u64 = frame_share(CHUNK * 8)
+    + ((frame_share(MAP_CHUNK_BYTES) + 48) * 4).div_ceil(crate::fmap::CHUNK as u64);
+
+/// What a map takes of the heap's frames with its first leaf whatever its size (OD228): its first chunk, the spare chunk it keeps, and the
+/// first block of its list of chunks.
+pub const PROMISE_MAP_BYTES: u64 = 2 * frame_share(MAP_CHUNK_BYTES) + frame_share(128);
+
+/// Promised builds under way (OD228): a leaf a VMO's job paid for ahead is being built (`Vmo::put`). The kernel heap pays for what such a
+/// build allocates from the headroom kept for promises, and only the hart that holds the job ledger's lock builds (so the count is that
+/// hart's), which the heap checks too.
+pub static PROMISED_BUILDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Run `f`, the build of a promised leaf: what it allocates is paid for by the promise (`PROMISED_BUILDS`).
+pub fn promised_build<R>(f: impl FnOnce() -> R) -> R {
+    PROMISED_BUILDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let r = f();
+    PROMISED_BUILDS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Is a promised build under way (on the hart that holds the job ledger's lock)?
+pub fn building_promised() -> bool {
+    PROMISED_BUILDS.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The frames of commit the heap needs for `bytes` of promised index (`PROMISE_LEAF_BYTES` a leaf, `PROMISE_MAP_BYTES` a map): what
+/// `Jobs::charge_heap_grant` charges.
+pub const fn promise_frames(bytes: u64) -> u64 {
+    bytes.div_ceil(crate::frame::PAGE_SIZE)
+}
+
 /// What the map says about a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {

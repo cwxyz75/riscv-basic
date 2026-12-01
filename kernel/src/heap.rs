@@ -34,6 +34,14 @@
 //! headroom is commit with a free frame behind it, and the leaf's floor is the reserve less what was drawn, so a take the commit promised is
 //! never refused for a frame class N took.
 //!
+//! **Promised headroom (OD228).** A VMO's page index is paid for when the VMO is made (its leaves as kernel bytes, J1), and a touch that
+//! builds a leaf later charges nothing and must not fail. So the same call charges the commit for the heap's frames of those leaves
+//! (`kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, `Jobs::charge_heap_grant`), and the end of its memory section (`at_section_end`, with
+//! `JOBS` still held) moves the grant into `Own::Heap` as headroom only a **promised build** may take: an allocation made inside
+//! `kcore::pagemap::promised_build` on the hart that holds `JOBS`. The promised part is reset at every section's end to what the machine's
+//! VMOs are promised and have not built (the families' totals, `vmofam::promised_bytes`), so what touches built or VMOs gave back becomes
+//! ordinary headroom, which the marks and the surplus are about. A promised build that finds no headroom at all draws the class-N reserve.
+//!
 //! The heap's frames are counted by the heap (`Held::frames_held`: slabs and runs); leak checks add them to the free count.
 //! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would spin for ever.
 #![deny(
@@ -124,6 +132,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// have work; is a charge worth trying before the lock is taken), and by the diagnostics.
 static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
 static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
+/// The promised part of the headroom (OD228), as the hints above (`debug_stat` 258).
+static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
 
 /// Slab frames taken inline (`debug_stat` 251), and small requests the slabs could not serve: refused (252).
 static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
@@ -133,7 +143,11 @@ static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// reserve moved (`kmem::set_heap_drawn`, one take of `PALLOC`, after `HEAP`).
 fn settle(h: &Heaps, drawn_before: u64) {
     HEADROOM_HINT.store(
-        usize::try_from(h.acct.headroom()).unwrap_or(usize::MAX),
+        usize::try_from(h.acct.ordinary()).unwrap_or(usize::MAX),
+        Ordering::Relaxed,
+    );
+    PROMISED_HINT.store(
+        usize::try_from(h.acct.promised()).unwrap_or(usize::MAX),
         Ordering::Relaxed,
     );
     let drawn = h.acct.drawn();
@@ -158,12 +172,18 @@ fn settle(h: &Heaps, drawn_before: u64) {
 struct Inline<'a> {
     acct: &'a mut HeapAccount,
     class: Class,
+    /// A promised build (OD228): paid from the headroom kept for promises.
+    promised: bool,
 }
 
 impl FrameSource for Inline<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow
     fn alloc_frame(&mut self) -> Option<u64> {
-        let paid = self.acct.pay(1, self.class)?;
+        let paid = if self.promised {
+            self.acct.pay_promised(1)
+        } else {
+            self.acct.pay(1, self.class)?
+        };
         match crate::kmem::frame_alloc() {
             Some(pfn) => {
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
@@ -221,6 +241,15 @@ pub(crate) fn is_class_n() -> bool {
             .with(|h| h.holds(klock::Class::Tt) || h.holds(klock::Class::Rq))
 }
 
+/// Is the allocation on this hart a promised build (OD228): the build of an index leaf a VMO's job paid for ahead (`kcore::pagemap::
+/// promised_build`), which only the hart that holds `JOBS` makes? Interrupts are off.
+fn promised_here() -> bool {
+    kcore::pagemap::building_promised()
+        && crate::percpu::this()
+            .held
+            .with(|h| h.holds(klock::Class::Jobs))
+}
+
 /// The class of an allocation on this hart now. Interrupts are off.
 fn class_here() -> Class {
     if is_class_n() {
@@ -262,6 +291,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     let mut got = unsafe { mag.pop(class) };
     if got.is_none() {
         let paying = class_here();
+        let promised = promised_here();
         // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
         // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
         // themselves, not what the harts that could have charged took meanwhile; OD227 point 7)
@@ -279,6 +309,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
             let mut frames = Inline {
                 acct,
                 class: paying,
+                promised,
             };
             for i in 0..magazine_batch(class) {
                 let Some(a) = slab.alloc(&mut DirectMem, &mut frames, class) else {
@@ -314,6 +345,7 @@ pub fn return_magazines() {
         let mut frames = Inline {
             acct,
             class: Class::R,
+            promised: false,
         };
         for class in 0..slab::CLASSES {
             // SAFETY: this hart's own magazines, interrupts off.
@@ -350,6 +382,7 @@ fn small_free(addr: usize) {
             let mut frames = Inline {
                 acct,
                 class: Class::R,
+                promised: false,
             };
             // drain a batch, and the object being freed with it
             for _ in 0..magazine_batch(class) {
@@ -373,10 +406,15 @@ fn small_free(addr: usize) {
 /// Take a run of `2^order` frames for the heap under its lock: paid for first (headroom, or the class-N reserve for class N), then taken from
 /// the leaf (`kmem::run_take`, under `PALLOC`); what paid for it goes back if no block is free. `None`: refused.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER, so 2^order frames fit a usize; run_frames counts frames the heap holds
-fn take_run(h: &mut Heaps, order: usize, class: Class) -> Option<u64> {
+fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option<u64> {
     let n = 1u64 << order;
     let drawn = h.acct.drawn();
-    let got = h.acct.pay(n, class).and_then(|paid| {
+    let paid = if promised {
+        Some(h.acct.pay_promised(n))
+    } else {
+        h.acct.pay(n, class)
+    };
+    let got = paid.and_then(|paid| {
         let p = crate::kmem::run_take(order, class);
         if p.is_none() {
             h.acct.unpay(n, paid);
@@ -407,6 +445,7 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
     let class = class_here();
+    let promised = promised_here();
     // (KT9, T177: what must not fail is small; a run under a scheduler lock or in `nofail` is a design error a debug kernel stops at)
     debug_assert!(
         class == Class::R || order == 0,
@@ -438,16 +477,16 @@ fn large_alloc(layout: Layout) -> *mut u8 {
                 if paid < want {
                     HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
                 }
-                if h.acct.headroom() < n {
+                if h.acct.ordinary() < n {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            take_run(h, order, class)
+            take_run(h, order, class, promised)
         });
         drop(jobs_g);
         p
     } else {
-        with_heaps(|h| take_run(h, order, class))
+        with_heaps(|h| take_run(h, order, class, promised))
     };
     irq::restore(was);
     let Some(pfn) = pfn else {
@@ -766,9 +805,14 @@ pub fn inline_stats() -> (u64, u64) {
     )
 }
 
-/// Frames of charged headroom now (a hint: read without the lock).
+/// Frames of ordinary charged headroom now (a hint: read without the lock).
 pub fn headroom() -> usize {
     HEADROOM_HINT.load(Ordering::Relaxed)
+}
+
+/// Frames of headroom kept for promised index leaves now (OD228; a hint: read without the lock).
+pub fn promised() -> usize {
+    PROMISED_HINT.load(Ordering::Relaxed)
 }
 
 /// Frames drawn from the class-N reserve now, and the most ever drawn at once (`debug_stat` 253, 254).
@@ -869,9 +913,31 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     }
 }
 
+/// The end of a memory section (`vmofam`, with `JOBS` held and nothing after it but `FRAME`; OD228): the commit the section charged for promised
+/// index leaves (`Jobs::take_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs are now
+/// promised (`promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the headroom is
+/// settled as `at_jobs` would settle it.
+pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
+    if !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let was = irq::save_and_disable();
+    with_heaps(|h| {
+        let drawn = h.acct.drawn();
+        h.acct.grant(jobs.take_heap_grant());
+        h.acct
+            .set_promised(kcore::pagemap::promise_frames(promised_bytes));
+        settle(h, drawn);
+    });
+    at_jobs(jobs);
+    irq::restore(was);
+}
+
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
 fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
     let drawn = h.acct.drawn();
+    // (a grant for promised index leaves not yet handed over is the heap's now: OD228)
+    h.acct.grant(jobs.take_heap_grant());
     let mut short = false;
     if drawn > 0 {
         let paid = if CHARGED {
@@ -882,7 +948,7 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
         h.acct.repay(paid);
         short |= paid < drawn;
     }
-    let have = h.acct.headroom();
+    let have = h.acct.ordinary();
     let target = HEADROOM_TARGET as u64;
     if have < target {
         let want = target - have;

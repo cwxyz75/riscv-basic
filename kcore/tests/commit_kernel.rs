@@ -10,8 +10,14 @@
 //! the unused parts of the reserve have a free frame waiting (L4 as an identity, not a report); and **no touch of committed memory, no paid
 //! heap take and no class-N take within the reserve ever finds the leaf refusing** (its floor is the reserve less what was drawn).
 //!
-//! Two mutations must each break one of those within the same sequences: a heap take that skips its charge, and a class-R take below the
-//! floor (an unpaid class-R take served from the reserve as if it were class N).
+//! OD228: a VMO's index leaves are **promised** when it is made (the commit is charged for their heap frames, `Jobs::charge_heap_grant`, and the
+//! grant becomes the heap's promised headroom at the section's end), and built later by a touch with no charge of its own. The sequences make
+//! and forsake promises and build promised leaves; **every promised build is paid from its promise** (never refused, never from the reserve
+//! or another take's headroom), at any fullness of the commit.
+//!
+//! Four mutations must each break one of those within the same sequences: a heap take that skips its charge, a class-R take below the floor
+//! (an unpaid class-R take served from the reserve as if it were class N), a promise made without its grant, and a promised build paid as an
+//! ordinary class-R take.
 use kcore::heapacct::{HeapAccount, Paid};
 use kcore::job::{JobError, JobId, Jobs, Own, Resource};
 use kcore::palloc::{Class, Palloc};
@@ -29,6 +35,7 @@ const LIMIT: u64 = FRAMES as u64 - RESERVE;
 /// The headroom marks (`heap::HEADROOM_TARGET`, `HEADROOM_HIGH`), small so the sequences meet them.
 const TARGET: u64 = 16;
 const HIGH: u64 = 48;
+const STEPS: usize = 5000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mutation {
@@ -37,6 +44,10 @@ enum Mutation {
     SkipCharge,
     /// A class-R heap take with no headroom and no commit takes the reserve, as class N would.
     ClassRBelowFloor,
+    /// A VMO's index is promised without the grant (the commit is not charged for the heap's frames of its leaves).
+    SkipGrant,
+    /// A promised build pays as an ordinary class-R take (`pay`, not `pay_promised`).
+    BuildAsOrdinary,
 }
 
 struct World {
@@ -53,6 +64,8 @@ struct World {
     tables: Vec<u64>,
     /// the oracle's own count of the class-N takes the reserve serves (a take is within it while this stays at most `CLASS_N`)
     class_n_out: u64,
+    /// leaves promised and not yet built (OD228), in frames
+    promises: u64,
     m: Mutation,
 }
 
@@ -71,6 +84,7 @@ impl World {
             heap: vec![],
             tables: vec![],
             class_n_out: 0,
+            promises: 0,
             m,
         }
     }
@@ -161,11 +175,95 @@ impl World {
             self.acct.top_up(got);
         } else if h > HIGH {
             let over = self.acct.surplus(TARGET);
-            if !skip {
-                self.jobs.credit_own(Own::Heap, over);
-            }
+            // (the mutation charged nothing for its top-ups, so it credits only what was charged: the grants of promises given back)
+            let over = if skip {
+                over.min(self.jobs.own(Own::Heap))
+            } else {
+                over
+            };
+            self.jobs.credit_own(Own::Heap, over);
         }
         self.set_floor();
+    }
+
+    /// The end of a section (`heap::at_section_end`): the grant the section charged is the heap's, and the promised part is what is promised now.
+    fn section_end(&mut self) {
+        let g = self.jobs.take_heap_grant();
+        self.acct.grant(g);
+        self.acct.set_promised(self.promises);
+        self.set_floor();
+    }
+
+    /// A VMO is made with `n` frames of index promised (`aspace::charge_whole`): its grant charged, or the VMO refused.
+    fn promise(&mut self, n: u64) {
+        if self.m != Mutation::SkipGrant && self.jobs.charge_heap_grant(n).is_err() {
+            return;
+        }
+        self.promises += n;
+        self.section_end();
+    }
+
+    /// A touch builds a promised leaf (one frame, under `JOBS`): it must be paid from the promise.
+    fn build(&mut self) -> Result<(), String> {
+        if self.promises == 0 {
+            return Ok(());
+        }
+        let paid = if self.m == Mutation::BuildAsOrdinary {
+            self.acct
+                .pay(1, Class::R)
+                .ok_or("a promised build was refused")?
+        } else {
+            self.acct.pay_promised(1)
+        };
+        if paid != Paid::Promised(1) && self.m != Mutation::BuildAsOrdinary {
+            return Err(format!(
+                "a promised build was not paid from its promise: {paid:?}"
+            ));
+        }
+        let leaf_class = if paid == Paid::Reserve {
+            self.class_n_out += 1;
+            Class::N
+        } else {
+            Class::R
+        };
+        self.set_floor();
+        let f = self
+            .leaf
+            .alloc(0, leaf_class)
+            .ok_or("a promised build found no frame")?;
+        self.heap.push(f);
+        self.promises -= 1;
+        self.section_end();
+        Ok(())
+    }
+
+    /// VMOs whose leaves were promised and not built go: the promise is ordinary headroom again.
+    fn forsake(&mut self, n: u64) {
+        self.promises -= n.min(self.promises);
+        self.section_end();
+    }
+
+    /// The end of every sequence: a promise made with the heap's ordinary headroom gone and the commit then filled with touched pages, and
+    /// every promised leaf built. Every promise must still be paid from itself (the random steps alone may never empty the ordinary headroom
+    /// while a promise is outstanding).
+    fn finale(&mut self) -> Result<(), String> {
+        self.release(u64::MAX);
+        let h = self.heap.len() as u64;
+        self.heap_give(h);
+        self.safe_point();
+        let ordinary = self.acct.ordinary();
+        if ordinary > 0 {
+            self.heap_take(ordinary, Class::R, false)?;
+        }
+        self.promise(8);
+        self.commit(LIMIT.saturating_sub(self.jobs.committed()));
+        while self.unbacked > 0 {
+            self.touch()?;
+        }
+        while self.promises > 0 {
+            self.build()?;
+        }
+        Ok(())
     }
 
     fn commit(&mut self, n: u64) {
@@ -248,9 +346,9 @@ impl World {
 fn run(seed: u64, m: Mutation) -> Result<(), String> {
     let mut w = World::new(m);
     let mut rng = Rng(seed);
-    for step in 0..5000 {
+    for step in 0..STEPS {
         let n = 1 + rng.below(40);
-        let r = match rng.below(12) {
+        let r = match rng.below(13) {
             0 | 1 => {
                 w.commit(n);
                 Ok(())
@@ -273,12 +371,28 @@ fn run(seed: u64, m: Mutation) -> Result<(), String> {
                 w.safe_point();
                 Ok(())
             }
+            // OD228: a VMO made with its index promised, touches that build promised leaves, VMOs that go with leaves unbuilt
+            10 => match rng.below(3) {
+                0 => {
+                    w.promise(1 + rng.below(8));
+                    Ok(())
+                }
+                1 => (0..n.min(8)).try_for_each(|_| w.build()),
+                _ => {
+                    w.forsake(rng.below(6));
+                    Ok(())
+                }
+            },
             _ => w.table(),
         };
         r.and_then(|()| w.check())
             .map_err(|e| format!("seed {seed} step {step}: {e}"))?;
     }
+    w.finale()
+        .and_then(|()| w.check())
+        .map_err(|e| format!("seed {seed} finale: {e}"))?;
     // everything given back: nothing is charged, every frame but the tables is free
+    w.forsake(u64::MAX);
     w.release(u64::MAX);
     let h = w.heap.len() as u64;
     w.heap_give(h);
@@ -358,5 +472,58 @@ fn a_class_r_take_below_the_floor_is_caught() {
     assert_eq!(
         caught, SEEDS,
         "every seed catches class R in the reserve: {caught}"
+    );
+}
+
+/// OD228: a machine whose commit is full still builds every leaf a VMO was promised, from the promise, with no draw on the reserve.
+#[test]
+fn a_promised_build_on_a_full_commit_is_paid_from_its_promise() {
+    let mut w = World::new(Mutation::None);
+    w.promise(6);
+    assert_eq!(w.acct.promised(), 6);
+    w.commit(LIMIT - 6);
+    for _ in 0..LIMIT - 6 {
+        w.touch().unwrap();
+    }
+    assert_eq!(w.jobs.committed(), LIMIT, "the commit is full");
+    w.heap_take(1, Class::R, true).unwrap();
+    assert!(
+        w.heap.is_empty(),
+        "an ordinary take does not reach the promise"
+    );
+    for _ in 0..6 {
+        w.build().unwrap();
+    }
+    assert_eq!((w.heap.len(), w.acct.drawn()), (6, 0));
+    w.check().unwrap();
+    w.promise(1);
+    assert_eq!(
+        w.promises, 0,
+        "no room for another promise: the VMO is refused"
+    );
+}
+
+/// The mutation: a promise without its grant. The same sequences must catch it (a promised build that has to draw the reserve, a touch that
+/// finds no frame, or L4 broken).
+#[test]
+fn a_promise_without_its_grant_is_caught() {
+    let caught = (1..=SEEDS)
+        .filter(|&s| run(s, Mutation::SkipGrant).is_err())
+        .count() as u64;
+    assert_eq!(
+        caught, SEEDS,
+        "every seed catches the ungranted promise: {caught}"
+    );
+}
+
+/// The mutation: a promised build paid as an ordinary class-R take. The same sequences must catch it (the build is refused on a full commit).
+#[test]
+fn a_promised_build_paid_as_an_ordinary_take_is_caught() {
+    let caught = (1..=SEEDS)
+        .filter(|&s| run(s, Mutation::BuildAsOrdinary).is_err())
+        .count() as u64;
+    assert_eq!(
+        caught, SEEDS,
+        "every seed catches the ordinary build: {caught}"
     );
 }
