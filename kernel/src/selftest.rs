@@ -1010,7 +1010,7 @@ fn a_heap_run_takes_zeroed_frames() -> Outcome {
 }
 
 /// T271 PR B (OD227 point 7, INVARIANTS K6): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
-/// `ChunkVec` of 8 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
+/// `ChunkVec` of 16 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
 /// `chunkvec::BLOCK_ORDER` (the run counts above it stand still), where one `Vec` would have doubled to a run of 2048 frames. The debug
 /// kernel's allocator would panic at such a run outside `heap::transient`; this shows the tables need none.
 fn a_large_table_asks_for_no_run_above_the_stated_order() -> Outcome {

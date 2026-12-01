@@ -117,6 +117,13 @@ impl<T> ChunkVec<T> {
     };
 
     pub const fn new() -> ChunkVec<T> {
+        // (an element larger than a block would make every leaf a run above the stated order)
+        const {
+            assert!(
+                core::mem::size_of::<T>() <= BLOCK_BYTES,
+                "a ChunkVec element larger than a block"
+            )
+        };
         ChunkVec {
             head: Vec::new(),
             rest: None,
@@ -365,6 +372,34 @@ impl<T> ChunkVec<T> {
             v: self,
             leaf: 0,
             started: false,
+        }
+    }
+
+    /// Take the first `n` elements (all of them if there are fewer) out to `f`, oldest first, and move the rest down: two passes over the
+    /// vector, nothing allocated (a queue's batch from its front, where `remove(0)` would move the rest once per element).
+    pub fn drain_front(&mut self, n: usize, mut f: impl FnMut(T)) {
+        let len = self.len();
+        let n = n.min(len);
+        if n == 0 {
+            return;
+        }
+        // (front F then rest R; reversing R, then the whole, gives R in order followed by F reversed, which pops in order)
+        self.reverse_range(n, len);
+        self.reverse_range(0, len);
+        for _ in 0..n {
+            if let Some(x) = self.pop() {
+                f(x);
+            }
+        }
+    }
+
+    /// Reverse the elements in `from..to` (within the length).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: from < to on every step, both at most the length
+    fn reverse_range(&mut self, mut from: usize, mut to: usize) {
+        while from + 1 < to {
+            to -= 1;
+            self.swap(from, to);
+            from += 1;
         }
     }
 
@@ -1051,6 +1086,25 @@ mod tests {
     /// The allocator's rules (OD227 points 3 and 7): above the stated order only in a transient scope; where `JOBS` cannot be taken, a
     /// refusable run no larger than the headroom's low mark (a class-N run is the one-frame rule's, not this one's). Every block of a
     /// `ChunkVec` passes both, wherever it is made.
+    #[test]
+    fn drain_front_takes_the_oldest_and_keeps_the_order() {
+        let leaf = ChunkVec::<u64>::LEAF;
+        for len in [0usize, 1, 5, leaf - 1, leaf, leaf + 3, 3 * leaf + 7] {
+            for n in [0usize, 1, 2, leaf / 2, leaf, leaf + 1, len, len + 4] {
+                let mut v: ChunkVec<u64> = (0..len as u64).collect();
+                let mut got = StdVec::new();
+                v.drain_front(n, |x| got.push(x));
+                let k = n.min(len);
+                assert_eq!(got, (0..k as u64).collect::<StdVec<_>>(), "len {len} n {n}");
+                assert_eq!(
+                    v.to_vec(),
+                    (k as u64..len as u64).collect::<StdVec<_>>(),
+                    "len {len} n {n}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_run_rules() {
         let low = 512;

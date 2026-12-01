@@ -158,7 +158,7 @@ pub struct Registry<T: Object> {
     bound_by: crate::fmap::FMap<(ObjId, ObjId), u32>,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
     /// one of them end.
-    gone: Vec<(ObjId, u64, u64)>,
+    gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
     /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
     work: ChunkVec<ObjId>,
     /// References the last `release_step` looked at (T206: the unit counter the host tests hold to the budget; a unit is one reference released).
@@ -281,7 +281,7 @@ impl<T: Object> Registry<T> {
             dirty: Vec::with_capacity(DIRTY_RESERVE),
             dirty_overflow: false,
             bound_by: crate::fmap::FMap::new(),
-            gone: Vec::new(),
+            gone: ChunkVec::new(),
             dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
             last_units: 0,
@@ -302,13 +302,20 @@ impl<T: Object> Registry<T> {
         r
     }
 
-    /// The tables' first room (a frame of its own: KT13). Everything a destruction pushes to is sized for `PREALLOC_SLOTS` objects at
-    /// once, so that destroying an object, which cannot be allowed to fail, never allocates (KT9); `reserve_for` grows them past it before
-    /// an object is made, a block of the stated order at a time (OD227 point 7). A failure here is a failure to start (boot, the tests).
+    /// The tables' first room (a frame of its own: KT13): the slots, the free list, the credits and the two work lists sized for
+    /// `PREALLOC_SLOTS` objects, as before the tables were chunked; the graveyard and its twin start empty (each element is an object, so
+    /// their room at boot would be megabytes nothing uses) and `reserve_for` grows every table, those two included, to the live count before
+    /// an object is made, a block of the stated order at a time (OD227 point 7), so destroying an object never allocates (KT9). A failure
+    /// here is a failure to start (boot, the tests).
     #[inline(never)]
     #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
     fn prealloc(&mut self) {
-        if self.reserve_tables(PREALLOC_SLOTS).is_err() {
+        let ok = reserve_to(&mut self.slots, PREALLOC_SLOTS).is_ok()
+            && reserve_to(&mut self.free, PREALLOC_SLOTS).is_ok()
+            && reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
+            && reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
+            && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok();
+        if !ok {
             panic!("the object registry's first room");
         }
     }
@@ -393,7 +400,7 @@ impl<T: Object> Registry<T> {
         !self.dirty.is_empty() || self.dirty_overflow || !self.gone.is_empty()
     }
 
-    pub fn take_gone(&mut self) -> Vec<(ObjId, u64, u64)> {
+    pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
         core::mem::take(&mut self.gone)
     }
 

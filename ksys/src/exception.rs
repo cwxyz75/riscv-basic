@@ -7,6 +7,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
+use kcore::chunkvec::ChunkVec;
 use kcore::fbox::FBox;
 use kcore::handle::Entry;
 use kcore::ipc::{self, ExcLevel, ExceptionObj, KObj, Quota};
@@ -543,11 +544,11 @@ fn cover(
     us: &mut UserState,
     jobs: &mut Jobs,
     target: Result<u64, kcore::job::JobId>,
-) -> Result<Vec<(Tid, u32)>, Status> {
+) -> Result<ChunkVec<(Tid, u32)>, Status> {
     let tids = in_reach(us, jobs, target)?;
     for (i, &(tid, _)) in tids.iter().enumerate() {
         if let Err(e) = cover_one(us, jobs, tid, target) {
-            uncover(us, jobs, tids.get(..i).unwrap_or(&[]));
+            uncover(us, jobs, tids.iter().take(i));
             return Err(e);
         }
     }
@@ -594,14 +595,15 @@ fn in_reach(
     us: &UserState,
     jobs: &Jobs,
     target: Result<u64, kcore::job::JobId>,
-) -> Result<Vec<(Tid, u32)>, Status> {
+) -> Result<ChunkVec<(Tid, u32)>, Status> {
     let inside = |pid: u64, p: &Process| match target {
         Ok(t) => pid == t,
         Err(j) => jobs.is_within(p.job, j),
     };
     let n = reach_count(us, jobs, target);
-    let mut tids: Vec<(Tid, u32)> = Vec::new();
-    tids.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    // (one per thread in reach: in blocks of at most the stated order, OD227 point 7)
+    let mut tids: ChunkVec<(Tid, u32)> = ChunkVec::new();
+    tids.try_reserve(n).map_err(|_| Status::NoMemory)?;
     for (pid, p) in us.procs.iter() {
         if !inside(*pid, p) {
             continue;
@@ -634,7 +636,7 @@ fn reach_count(us: &UserState, jobs: &Jobs, target: Result<u64, kcore::job::JobI
 }
 
 /// Undo `cover`: a room it made goes again (and the thread object it made with it: the record forgets it), a room it deepened is as deep as before.
-fn uncover(us: &mut UserState, jobs: &mut Jobs, tids: &[(Tid, u32)]) {
+fn uncover<'a>(us: &mut UserState, jobs: &mut Jobs, tids: impl Iterator<Item = &'a (Tid, u32)>) {
     let UserState {
         objs,
         ktable,
@@ -795,7 +797,8 @@ pub fn exception_channel(
     let (existing, job, pid_or_job) = exc_target(us, me, target)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
     let made = cover(us, jobs, pid_or_job)?;
-    exc_make(us, jobs, me, (existing, job, pid_or_job)).inspect_err(|_| uncover(us, jobs, &made))
+    exc_make(us, jobs, me, (existing, job, pid_or_job))
+        .inspect_err(|_| uncover(us, jobs, made.iter()))
 }
 
 /// What an exception channel is made for: the target's current channel (whose user end must have closed), the job the channel is charged to,

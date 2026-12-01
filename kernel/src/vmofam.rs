@@ -23,9 +23,9 @@
 use crate::kmem::{DirectMap, FrameHeld, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use kcore::aspace::{AddressSpace, PagerNeed, VmoTotals, Vmos};
+use kcore::chunkvec::ChunkVec;
 use kcore::frame::Pfn;
 use kcore::job::Jobs;
 use kcore::vmofam::{FamSlots, MemAccess, Sec};
@@ -113,11 +113,11 @@ impl CellPtr {
 struct Store {
     tags: FamSlots,
     /// The cell of each tag's slot (`FamSlots::index_of`); `NONE` for a free slot.
-    cells: Vec<CellPtr>,
+    cells: ChunkVec<CellPtr>,
     /// The families whose copy log has entries (COW1), and those with VMOs dying in batches: each at most once (the cell's `queued_*`), and with
     /// room for every live family, so a push never allocates (KT9).
-    copies: Vec<CellPtr>,
-    drains: Vec<CellPtr>,
+    copies: ChunkVec<CellPtr>,
+    drains: ChunkVec<CellPtr>,
     /// The page a pager must supply that a call's access found absent (`pager_after_call` reads it).
     need: Option<PagerNeed>,
     zero: Option<Pfn>,
@@ -155,9 +155,9 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
     *VOID.lock() = Some(Vmos::new_family(VOID_TAG, 0, None));
     *STORE.lock() = Some(Store {
         tags: FamSlots::new(),
-        cells: Vec::new(),
-        copies: Vec::new(),
-        drains: Vec::new(),
+        cells: ChunkVec::new(),
+        copies: ChunkVec::new(),
+        drains: ChunkVec::new(),
         need: None,
         zero,
         kernel: CellPtr::NONE,
@@ -176,7 +176,8 @@ fn new_family() -> Result<CellPtr, Status> {
         let st = store(&mut g);
         st.tags.reserve()?;
         let live = st.tags.live() + 1;
-        let room = |v: &mut Vec<CellPtr>| v.try_reserve(live.saturating_sub(v.len()));
+        // (in blocks of at most the stated order, OD227 point 7: the lists grow with the families, up to 2^20)
+        let room = |v: &mut ChunkVec<CellPtr>| v.try_reserve(live.saturating_sub(v.len()));
         room(&mut st.copies).map_err(|_| Status::NoMemory)?;
         room(&mut st.drains).map_err(|_| Status::NoMemory)?;
         st.cells.try_reserve(1).map_err(|_| Status::NoMemory)?;

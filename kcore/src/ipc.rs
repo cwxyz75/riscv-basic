@@ -1850,7 +1850,11 @@ fn bind_add(
 /// Handles to bound objects were removed (`Registry::take_gone`): every binding of every port made through one of them ends (L21c, T61: closing,
 /// replacing or sending the handle a binding was made through ends it). The ports are touched, so that their waiters look again.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bindings.len() (loop bound); `next` is at most the length and counts the bindings before it
-pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjId, u64, u64)]) {
+pub fn end_bindings_made_through(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    gone: &crate::chunkvec::ChunkVec<(ObjId, u64, u64)>,
+) {
     if gone.is_empty() {
         return;
     }
@@ -1858,7 +1862,7 @@ pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjI
     // (inserted one at a time: `collect` into a set sorts first, and the standard stable sort keeps a 4 KiB buffer on the stack, KT13)
     let mut set: alloc::collections::BTreeSet<(ObjId, u64, u64)> =
         alloc::collections::BTreeSet::new();
-    for &g in gone {
+    for &g in gone.iter() {
         set.insert(g);
     }
     let gone = set;

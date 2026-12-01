@@ -262,8 +262,13 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     let mut got = unsafe { mag.pop(class) };
     if got.is_none() {
         let paying = class_here();
-        // (a refill needs a frame or two: with no headroom left, it is charged now if this hart may take `JOBS`, OD227)
-        if HEADROOM_HINT.load(Ordering::Relaxed) < 2 && !headroom_backing_off() && may_take_jobs() {
+        // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
+        // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
+        // themselves, not what the harts that could have charged took meanwhile; OD227 point 7)
+        if HEADROOM_HINT.load(Ordering::Relaxed) < HEADROOM_LOW
+            && !headroom_backing_off()
+            && may_take_jobs()
+        {
             rebalance_headroom();
         }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
@@ -410,19 +415,30 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     );
     #[cfg(debug_assertions)]
     run_rules(order, layout.size());
-    let pfn = if (HEADROOM_HINT.load(Ordering::Relaxed) as u64) < n && may_take_jobs() {
-        // (too little headroom, and this hart may take `JOBS`: what is lacking is charged in the same section as the take, so the frame
-        // ledger's audit, which holds `JOBS` and `HEAP`, sees both or neither; OD227)
+    let hint = HEADROOM_HINT.load(Ordering::Relaxed) as u64;
+    let low = HEADROOM_LOW as u64;
+    let pfn = if (hint < n || (hint < n + low && !headroom_backing_off())) && may_take_jobs() {
+        // (too little headroom for the run with the low mark left after it, and this hart may take `JOBS`: what is lacking, up to the
+        // target after the run, is charged in the same section as the take, so the frame ledger's audit, which holds `JOBS` and `HEAP`, sees
+        // both or neither; as far as the commit allows, so a refusal is the commit's; and the low mark is left for the holds of `JOBS` and
+        // the locks after it, which cannot charge, OD227 point 7)
         let mut jobs_g = crate::kmem::jobs();
         let jobs = jobs_g.jobs();
         let p = with_heaps(|h| {
-            let short = h.acct.shortfall(n);
-            if short > 0 {
-                if !CHARGED || jobs.charge_own(kcore::job::Own::Heap, short).is_ok() {
-                    let drawn = h.acct.drawn();
-                    h.acct.top_up(short);
-                    settle(h, drawn);
+            let want = h.acct.shortfall(n + HEADROOM_TARGET as u64);
+            if want > 0 {
+                let paid = if CHARGED {
+                    jobs.charge_own_upto(kcore::job::Own::Heap, want)
                 } else {
+                    want
+                };
+                let drawn = h.acct.drawn();
+                h.acct.top_up(paid);
+                settle(h, drawn);
+                if paid < want {
+                    HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+                }
+                if h.acct.headroom() < n {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }

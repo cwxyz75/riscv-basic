@@ -195,12 +195,13 @@ impl SlotSet {
     pub fn trim(&mut self, pages: &mut impl SlotPages) -> usize {
         let n = self.free.len().saturating_sub(self.keep()).min(TRIM_BATCH);
         let mut batch = [(0u32, 0u32); TRIM_BATCH];
-        // (the oldest first: from the front, a few at most)
-        for to in batch.iter_mut().take(n) {
-            if let Some(from) = self.free.remove(0) {
+        // (the oldest first: from the front, in one pass)
+        let mut at = batch.iter_mut();
+        self.free.drain_front(n, |from| {
+            if let Some(to) = at.next() {
                 *to = from;
             }
-        }
+        });
         self.trim_batch(pages, batch.get(..n).unwrap_or(&[]), true);
         n
     }

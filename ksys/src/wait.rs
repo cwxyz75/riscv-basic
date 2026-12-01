@@ -335,7 +335,7 @@ pub fn futex_wake<B: Buckets>(
     table: &FutexTable<B>,
     me: u64,
     a: [u64; 6],
-    wake: impl FnOnce(&[u64]),
+    wake: impl FnMut(&[u64]),
 ) -> Result<usize, Status> {
     let (addr, count) = futex_wake_args(a)?;
     table

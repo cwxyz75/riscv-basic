@@ -9,8 +9,8 @@
 //! `FUTEX`, SCHED-SMP-SPEC 3.3, never two at once), so `futex_wake` needs no big kernel lock and wakes on
 //! different words do not meet. `Futexes` is one bucket and is the unit the model tests check.
 
+use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 /// A futex: a process and an address in its address space.
@@ -18,9 +18,74 @@ pub type Key = (u64, u64);
 /// A sleeper (a kernel thread id).
 pub type Waiter = u64;
 
+/// One futex's sleepers, oldest first: a vector in blocks of at most the stated order (every thread can wait on one word: OD227 point 7) read
+/// from `head`, which is moved down once it is half the length (so a pop is O(1) amortised and the vector stays within twice the sleepers).
+#[derive(Default)]
+struct Queue {
+    items: ChunkVec<Waiter>,
+    head: usize,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.items.len().saturating_sub(self.head)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Move the sleepers down to the front (nothing allocated: the length only falls).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: head <= len
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        let len = self.items.len();
+        for i in self.head..len {
+            if let Some(&w) = self.items.get(i) {
+                if let Some(to) = self.items.get_mut(i - self.head) {
+                    *to = w;
+                }
+            }
+        }
+        self.items.truncate(len - self.head);
+        self.head = 0;
+    }
+
+    /// Room for one more; the push after it allocates nothing.
+    fn try_reserve(&mut self, n: usize) -> Result<(), NoMem> {
+        if self.head > 0 && self.head.saturating_mul(2) >= self.items.len() {
+            self.compact();
+        }
+        self.items.try_reserve(n).map_err(|_| NoMem)
+    }
+
+    /// After `try_reserve`.
+    fn push_back(&mut self, w: Waiter) {
+        self.items.push(w);
+    }
+
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: head < len before the step
+    fn pop_front(&mut self) -> Option<Waiter> {
+        let w = *self.items.get(self.head)?;
+        self.head += 1;
+        if self.head == self.items.len() {
+            self.items.clear();
+            self.head = 0;
+        }
+        Some(w)
+    }
+
+    fn retain(&mut self, f: impl FnMut(&Waiter) -> bool) {
+        self.compact();
+        self.items.retain(f);
+    }
+}
+
 #[derive(Default)]
 pub struct Futexes {
-    queues: FMap<Key, VecDeque<Waiter>>,
+    queues: FMap<Key, Queue>,
     sleeping_on: FMap<Waiter, Key>,
     /// The priority-inheritance futexes of this bucket (L23): a different protocol on the same keys, under the same lock.
     pub pi: crate::pifutex::PiFutexes,
@@ -42,11 +107,11 @@ impl Futexes {
         let fresh = !self.forget(who);
         self.sleeping_on.reserve(1)?;
         match self.queues.get_mut(&key) {
-            Some(q) => q.try_reserve(1).map_err(|_| NoMem)?,
+            Some(q) => q.try_reserve(1)?,
             None => {
                 self.queues.reserve(1)?;
-                let mut q = VecDeque::new();
-                q.try_reserve(1).map_err(|_| NoMem)?;
+                let mut q = Queue::default();
+                q.try_reserve(1)?;
                 self.queues.insert_reserved(key, q);
             }
         }
@@ -57,14 +122,15 @@ impl Futexes {
         Ok(fresh)
     }
 
-    /// Wake up to `count` sleepers on `key`, oldest first; they leave the table. `Err` (nothing woken) if the list of them cannot be made.
-    pub fn wake(&mut self, key: Key, count: u64) -> Result<Vec<Waiter>, NoMem> {
-        let mut woken = Vec::new();
+    /// Wake up to `count` sleepers on `key`, oldest first; they leave the table. `Err` (nothing woken) if the list of them cannot be made
+    /// (in blocks of at most the stated order, as the queue).
+    pub fn wake(&mut self, key: Key, count: u64) -> Result<ChunkVec<Waiter>, NoMem> {
+        let mut woken = ChunkVec::new();
         let Some(q) = self.queues.get_mut(&key) else {
             return Ok(woken);
         };
         let n = usize::try_from(count).unwrap_or(usize::MAX).min(q.len());
-        woken.try_reserve_exact(n).map_err(|_| NoMem)?;
+        woken.try_reserve(n)?;
         while (woken.len() as u64) < count {
             let Some(w) = q.pop_front() else { break };
             self.sleeping_on.remove(&w);
@@ -197,25 +263,24 @@ impl<B: Buckets> FutexTable<B> {
         self.buckets.with(bucket_of(key), |f| f.wait(key, who))
     }
 
-    /// Wake up to `count` sleepers on `key`, oldest first, and run `then` on them **with the lock still held**, so that the wake of a
-    /// sleeper that has left the queue is issued before the lock is let go (SCHED-SMP-SPEC 3.8: `FUTEX` is before the run-queue locks).
+    /// Wake up to `count` sleepers on `key`, oldest first, and run `then` on them (a slice at a time, in order) **with the lock still held**,
+    /// so that the wake of a sleeper that has left the queue is issued before the lock is let go (SCHED-SMP-SPEC 3.8: `FUTEX` is before the
+    /// run-queue locks).
     pub fn wake_with(
         &self,
         key: Key,
         count: u64,
-        then: impl FnOnce(&[Waiter]),
+        mut then: impl FnMut(&[Waiter]),
     ) -> Result<usize, NoMem> {
         self.buckets.with(bucket_of(key), |f| {
             let woken = f.wake(key, count)?;
-            if !woken.is_empty() {
-                then(&woken);
-            }
+            woken.slices().filter(|s| !s.is_empty()).for_each(&mut then);
             Ok(woken.len())
         })
     }
 
     /// Wake up to `count` sleepers on `key`, oldest first; they leave the table.
-    pub fn wake(&self, key: Key, count: u64) -> Result<Vec<Waiter>, NoMem> {
+    pub fn wake(&self, key: Key, count: u64) -> Result<ChunkVec<Waiter>, NoMem> {
         self.buckets.with(bucket_of(key), |f| f.wake(key, count))
     }
 
@@ -294,25 +359,25 @@ mod tests {
             "another process, same address"
         );
         assert_eq!(
-            f.wake((7, 0x2000), 5).unwrap(),
+            f.wake((7, 0x2000), 5).unwrap().to_vec(),
             Vec::<u64>::new(),
             "another address"
         );
         assert_eq!(
-            f.wake((9, 0x1000), 5).unwrap(),
+            f.wake((9, 0x1000), 5).unwrap().to_vec(),
             Vec::<u64>::new(),
             "another process"
         );
         assert_eq!(
-            f.wake((7, 0x1000), 2).unwrap(),
+            f.wake((7, 0x1000), 2).unwrap().to_vec(),
             [1, 2],
             "oldest first, only as many as asked"
         );
         assert!(f.contains(3) && !f.contains(1));
-        assert_eq!(f.wake((7, 0x1000), 0).unwrap(), Vec::<u64>::new());
-        assert_eq!(f.wake((7, 0x1000), 9).unwrap(), [3]);
+        assert_eq!(f.wake((7, 0x1000), 0).unwrap().to_vec(), Vec::<u64>::new());
+        assert_eq!(f.wake((7, 0x1000), 9).unwrap().to_vec(), [3]);
         assert_eq!(f.len(), 1);
-        assert_eq!(f.wake((8, 0x1000), 1).unwrap(), [9]);
+        assert_eq!(f.wake((8, 0x1000), 1).unwrap().to_vec(), [9]);
         assert!(f.is_empty());
     }
 
@@ -324,7 +389,7 @@ mod tests {
         f.wait((1, 4), 12).unwrap();
         assert!(f.forget(11));
         assert!(!f.forget(11), "already gone");
-        assert_eq!(f.wake((1, 4), 9).unwrap(), [10, 12]);
+        assert_eq!(f.wake((1, 4), 9).unwrap().to_vec(), [10, 12]);
     }
 
     #[test]
@@ -348,8 +413,12 @@ mod tests {
             !f.wait((1, 8), 5).unwrap(),
             "a second wait by the same thread is reported"
         );
-        assert_eq!(f.wake((1, 4), 9).unwrap(), Vec::<u64>::new(), "it moved");
-        assert_eq!(f.wake((1, 8), 9).unwrap(), [5]);
+        assert_eq!(
+            f.wake((1, 4), 9).unwrap().to_vec(),
+            Vec::<u64>::new(),
+            "it moved"
+        );
+        assert_eq!(f.wake((1, 8), 9).unwrap().to_vec(), [5]);
     }
 
     #[test]
@@ -371,7 +440,7 @@ mod tests {
         for (i, &k) in keys.iter().enumerate() {
             assert!(t.contains(k, i as u64));
             assert_eq!(
-                t.wake(k, 5).unwrap(),
+                t.wake(k, 5).unwrap().to_vec(),
                 [i as u64],
                 "only its own word's sleeper"
             );
@@ -413,5 +482,41 @@ mod tests {
             t.wake_with((1, 4), 5, |_| panic!("nobody left")).unwrap(),
             0
         );
+    }
+
+    /// OD227 point 7: a queue longer than a block (every thread waits on one word) keeps its order through wakes of one, removals and new
+    /// sleepers, and hands a wake of all of them out a block at a time.
+    #[test]
+    fn a_queue_longer_than_a_block_stays_in_order() {
+        let mut f = Futexes::new();
+        let key = (1, 0x40);
+        let n = 3 * crate::chunkvec::ChunkVec::<Waiter>::LEAF as u64 + 5;
+        let mut model: alloc::collections::VecDeque<u64> = alloc::collections::VecDeque::new();
+        for w in 0..n {
+            f.wait(key, w).unwrap();
+            model.push_back(w);
+        }
+        for round in 0..n / 2 {
+            assert_eq!(
+                f.wake(key, 1).unwrap().to_vec(),
+                [model.pop_front().unwrap()]
+            );
+            if round % 7 == 0 {
+                let gone = model[model.len() / 2];
+                assert!(f.forget(gone));
+                model.retain(|&w| w != gone);
+            }
+            if round % 3 == 0 {
+                let w = n + round;
+                f.wait(key, w).unwrap();
+                model.push_back(w);
+            }
+        }
+        let mut seen = Vec::new();
+        let woken = f.wake(key, u64::MAX).unwrap();
+        assert!(woken.slices().count() > 1, "handed out a block at a time");
+        woken.slices().for_each(|s| seen.extend_from_slice(s));
+        assert_eq!(seen, model.into_iter().collect::<Vec<_>>());
+        assert!(f.is_empty());
     }
 }

@@ -594,10 +594,27 @@ def count_sites(needle, table, tag, what):
     return out
 
 
+# The counts above find the sites by their path, so the two scopes are never imported by name nor the heap module renamed (a bare
+# `transient(` would not be counted).
+SCOPE_IMPORT_RE = re.compile(r"\buse\s+(?:crate|super)::(?:[a-z_]+::)*heap\s*(?:as\b|::\s*(?:\{[^}]*\b(?:nofail|transient)\b|(?:nofail|transient)\b))")
+
+
+def check_scope_imports():
+    out = []
+    for d, _, files in os.walk(os.path.join(ROOT, "kernel", "src")):
+        for f in files:
+            if f.endswith(".rs"):
+                text = open(os.path.join(d, f)).read()
+                for m in SCOPE_IMPORT_RE.finditer(text):
+                    rel = os.path.relpath(os.path.join(d, f), ROOT)
+                    out.append(f"OD227: {rel} imports a heap scope by name or renames the heap module ({m.group(0)!r}): call `heap::nofail(` and `heap::transient(` by that path, so their sites are counted")
+    return out
+
+
 def check_nofail():
     """T177: the number of `heap::nofail(` sites per file is the audited one; OD227: and of `heap::transient(`."""
     return count_sites("heap::nofail(", NOFAIL, "T177", "a new class-N allocation needs a row and a reason (scripts/check_docs.py NOFAIL)") + count_sites(
-        "heap::transient(", TRANSIENT, "OD227", "a new buffer above the stated order needs a row and a reason (scripts/check_docs.py TRANSIENT)")
+        "heap::transient(", TRANSIENT, "OD227", "a new buffer above the stated order needs a row and a reason (scripts/check_docs.py TRANSIENT)") + check_scope_imports()
 
 
 # AR1 (OD143, KERNEL-V1-SPEC 2.6): the architecture boundary. No inline assembly, control-register access, TLB or

@@ -444,7 +444,7 @@ impl PiFutexes {
         d: &mut Donations,
         dead: Tid,
         word_of: impl Fn(Key) -> Option<u32>,
-    ) -> (Vec<(Key, Vec<Tid>)>, Vec<Change>) {
+    ) -> (Vec<(Key, ChunkVec<Tid>)>, Vec<Change>) {
         let mut out = Vec::new();
         let mut changes = Vec::new();
         for key in self.owned_keys(dead) {
@@ -458,7 +458,7 @@ impl PiFutexes {
             let Some(rec) = self.recs.remove(&key) else {
                 continue;
             };
-            let woken: Vec<Tid> = rec.waiters.into_iter().collect();
+            let woken = rec.waiters; // (as it was queued: in blocks of at most the stated order, OD227 point 7)
             for &t in &woken {
                 self.waiter_died(d, t, &mut changes);
             }
