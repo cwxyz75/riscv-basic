@@ -1,11 +1,26 @@
-//! The buddy allocator (MM2) against a bitmap reference: random allocations and frees of mixed orders never overlap, are aligned to their
-//! order, keep every free-list invariant (`audit`) after every step, and merge back completely when everything is freed. Then `FrameDb`
-//! over several ranges with partial contiguous allocations and shared frames, against a plain reference-count map.
+//! The allocator layer (T271: the buddy lists of `kcore::buddy` under the leaf allocator `kcore::palloc`) against a bitmap reference:
+//! random allocations and frees of mixed orders never overlap, are aligned to their order, keep every free-list invariant (`audit`, which
+//! is told which frames are in use by the bitmap: the allocator itself knows nothing of reference counts) after every step, and merge back
+//! completely when everything is freed. Then the database layer, `FrameDb` over several ranges with partial contiguous allocations and
+//! shared frames, against a plain reference-count map, its audit holding the two layers to each other.
 mod common;
 use common::{Rng, SEEDS, STEPS};
-use kcore::buddy::{Buddy, Meta};
-use kcore::frame::FrameDb;
+use kcore::buddy::{Buddy, Link};
+use kcore::frame::{FrameDb, Record};
 use std::collections::BTreeMap;
+
+fn links(n: usize) -> &'static mut [Link] {
+    Box::leak(vec![Link::default(); n].into_boxed_slice())
+}
+
+fn records(n: usize) -> &'static [Record] {
+    Box::leak(
+        (0..n)
+            .map(|_| Record::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
 
 fn ranges_for(seed: u64) -> (u64, usize) {
     // bases that are aligned to little, some and a lot, and counts that are not powers of two
@@ -22,9 +37,9 @@ fn random_blocks_never_overlap_stay_aligned_and_merge_back_completely() {
     for seed in 0..SEEDS {
         let (base, count) = ranges_for(seed);
         let mut rng = Rng::new(seed);
-        let mut meta = vec![Meta::default(); count];
+        let mut meta = vec![Link::default(); count];
         let mut b = Buddy::new(base, count, &mut meta);
-        b.audit(&meta).unwrap();
+        b.audit(&meta, &|_| false).unwrap();
         let initial = b.free_blocks(&meta);
         assert_eq!(b.free_count(), count, "seed {seed}");
         let mut used = vec![false; count]; // the reference: which frames are allocated
@@ -41,7 +56,6 @@ fn random_blocks_never_overlap_stay_aligned_and_merge_back_completely() {
                             let i = (f - base) as usize;
                             assert!(!used[i], "{ctx}: frame {f} handed out twice");
                             used[i] = true;
-                            meta[i].refs = 1;
                         }
                         assert_eq!(b.free_count(), free_before - (1 << order), "{ctx}");
                         live.push((pfn, order));
@@ -60,11 +74,11 @@ fn random_blocks_never_overlap_stay_aligned_and_merge_back_completely() {
                 for f in pfn..pfn + (1 << order) {
                     let i = (f - base) as usize;
                     used[i] = false;
-                    meta[i].refs = 0;
                 }
                 b.free_block(&mut meta, pfn, order);
             }
-            b.audit(&meta).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            b.audit(&meta, &|i| used[i])
+                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
             let free_frames = used.iter().filter(|u| !**u).count();
             assert_eq!(
                 b.free_count(),
@@ -73,12 +87,9 @@ fn random_blocks_never_overlap_stay_aligned_and_merge_back_completely() {
             );
         }
         for (pfn, order) in live {
-            for f in pfn..pfn + (1 << order) {
-                meta[(f - base) as usize].refs = 0;
-            }
             b.free_block(&mut meta, pfn, order);
         }
-        b.audit(&meta).unwrap();
+        b.audit(&meta, &|_| false).unwrap();
         assert_eq!(
             b.free_blocks(&meta),
             initial,
@@ -89,10 +100,10 @@ fn random_blocks_never_overlap_stay_aligned_and_merge_back_completely() {
 
 #[test]
 fn a_range_cut_at_unaligned_edges_uses_the_largest_blocks_that_fit() {
-    let mut meta = vec![Meta::default(); 11];
+    let mut meta = vec![Link::default(); 11];
     let b = Buddy::new(5, 11, &mut meta); // frames 5..16
     assert_eq!(b.free_blocks(&meta), vec![(5, 0), (6, 1), (8, 3)]);
-    b.audit(&meta).unwrap();
+    b.audit(&meta, &|_| false).unwrap();
 }
 
 #[test]
@@ -100,14 +111,14 @@ fn frame_db_over_two_ranges_with_partial_runs_and_shared_frames_agrees_with_a_co
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
         let ranges = [(1000u64, 700usize), (8192, 1500)];
-        let storage: &'static mut [Meta] =
-            Box::leak(vec![Meta::default(); FrameDb::meta_len(&ranges)].into_boxed_slice());
-        let mut db = FrameDb::with_ranges(&ranges, storage).unwrap();
-        assert!(FrameDb::with_ranges(
+        let mut db = FrameDb::with_ranges(
             &ranges,
-            Box::leak(vec![Meta::default(); 10].into_boxed_slice())
+            links(FrameDb::meta_len(&ranges)),
+            records(FrameDb::meta_len(&ranges)),
         )
-        .is_none());
+        .unwrap();
+        assert!(FrameDb::with_ranges(&ranges, links(10), records(2200)).is_none());
+        assert!(FrameDb::with_ranges(&ranges, links(2200), records(10)).is_none());
         assert_eq!(db.total(), 2200);
         let mut refs: BTreeMap<u64, u32> = BTreeMap::new(); // the reference: frame -> holders
         let mut from_second = false; // some frame came from the second range
@@ -132,7 +143,7 @@ fn frame_db_over_two_ranges_with_partial_runs_and_shared_frames_agrees_with_a_co
                         None => {
                             // refused: no aligned free block of the rounded-up order exists in any range
                             let order = n.next_power_of_two().trailing_zeros() as usize;
-                            let any = db.free_blocks().iter().any(|&(_, o)| o >= order);
+                            let any = db.free_blocks().unwrap().iter().any(|&(_, o)| o >= order);
                             assert!(
                                 !any,
                                 "{ctx}: refused {n} frames with an order-{order} block free"
@@ -204,9 +215,8 @@ fn frame_db_over_two_ranges_with_partial_runs_and_shared_frames_agrees_with_a_co
 #[test]
 fn every_frame_of_every_range_can_be_taken_one_at_a_time_and_given_back() {
     let ranges = [(1000u64, 700usize), (8192, 1500)];
-    let storage: &'static mut [Meta] =
-        Box::leak(vec![Meta::default(); FrameDb::meta_len(&ranges)].into_boxed_slice());
-    let mut db = FrameDb::with_ranges(&ranges, storage).unwrap();
+    let n = FrameDb::meta_len(&ranges);
+    let mut db = FrameDb::with_ranges(&ranges, links(n), records(n)).unwrap();
     let mut got = Vec::new();
     while let Some(f) = db.alloc() {
         got.push(f);
@@ -231,9 +241,9 @@ fn every_frame_of_every_range_can_be_taken_one_at_a_time_and_given_back() {
 #[test]
 fn the_largest_order_and_frame_zero() {
     let count = (1usize << 19) + 5;
-    let mut meta = vec![Meta::default(); count];
+    let mut meta = vec![Link::default(); count];
     let mut b = Buddy::new(0, count, &mut meta);
-    b.audit(&meta).unwrap();
+    b.audit(&meta, &|_| false).unwrap();
     assert_eq!(
         b.free_blocks(&meta),
         vec![(0, 18), (1 << 18, 18), (1 << 19, 2), ((1 << 19) + 4, 0)]
@@ -246,7 +256,7 @@ fn the_largest_order_and_frame_zero() {
     for f in [a, c] {
         b.free_block(&mut meta, f, 18);
     }
-    b.audit(&meta).unwrap();
+    b.audit(&meta, &|_| false).unwrap();
     assert_eq!(
         b.free_blocks(&meta),
         vec![(0, 18), (1 << 18, 18), (1 << 19, 2), ((1 << 19) + 4, 0)],
@@ -264,23 +274,20 @@ fn the_largest_order_and_frame_zero() {
 
 #[test]
 fn ranges_that_overlap_overflow_or_have_too_little_storage_are_refused() {
-    let leak = |n: usize| -> &'static mut [Meta] {
-        Box::leak(vec![Meta::default(); n].into_boxed_slice())
-    };
     assert!(
-        FrameDb::with_ranges(&[(10, 100), (50, 100)], leak(200)).is_none(),
+        FrameDb::with_ranges(&[(10, 100), (50, 100)], links(200), records(200)).is_none(),
         "overlap"
     );
     assert!(
-        FrameDb::with_ranges(&[(u64::MAX - 5, 100)], leak(100)).is_none(),
+        FrameDb::with_ranges(&[(u64::MAX - 5, 100)], links(100), records(100)).is_none(),
         "overflow"
     );
     assert!(
-        FrameDb::with_ranges(&[(10, 100), (110, 100)], leak(150)).is_none(),
+        FrameDb::with_ranges(&[(10, 100), (110, 100)], links(150), records(200)).is_none(),
         "too little storage"
     );
     assert!(
-        FrameDb::with_ranges(&[(10, 100), (110, 100)], leak(200)).is_some(),
+        FrameDb::with_ranges(&[(10, 100), (110, 100)], links(200), records(200)).is_some(),
         "adjacent ranges are fine"
     );
 }

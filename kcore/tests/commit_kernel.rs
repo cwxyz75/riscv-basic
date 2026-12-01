@@ -1,7 +1,7 @@
 //! T255 (OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)): the machine's commit with the kernel's own charge. The kernel heap grows by
 //! charging its frames to the kernel's own account (`Jobs::charge_own`, no job's usage, no limit but the commit limit) before it takes them, and
 //! gives the charge back when it frees them; jobs commit pages that a later touch takes a frame for. A random sequence of commits, touches,
-//! releases, heap growths, pool stockings and returns, over a frame database of `FRAMES` frames whose commit limit leaves the kernel's reserve
+//! releases, heap growths, headroom top-ups taken by slabs (OD225) and returns, over a frame database of `FRAMES` frames whose commit limit leaves the kernel's reserve
 //! out, and the kernel's own uncharged use of that reserve (its tables) up to the reserve. After every step: what is committed (jobs' pages and
 //! the heap's frames) never passes the limit; the heap holds exactly what it is charged; every page committed and not yet touched has a free
 //! frame waiting (L4 as an identity, not a report); and **no touch of committed memory and no charged growth ever finds the database empty**.
@@ -23,7 +23,7 @@ struct World {
     unbacked: u64,
     /// frames backing touched pages
     touched: Vec<Pfn>,
-    /// the heap's frames (grown pages, slabs and pool alike)
+    /// the heap's frames (grown pages and slabs alike)
     heap: Vec<Pfn>,
     /// the kernel's own uncharged frames (its tables): at most the reserve
     tables: Vec<Pfn>,
@@ -62,7 +62,7 @@ impl World {
         Ok(())
     }
 
-    /// `heap::rebalance_pool`: as much as the commit allows.
+    /// `heap::rebalance_headroom` and the inline refills it stands ahead of: as much as the commit allows, each unit then a slab's frame.
     fn stock(&mut self, n: u64) -> Result<(), String> {
         let got = if self.skip_charge {
             n
@@ -73,7 +73,7 @@ impl World {
             let f = self
                 .db
                 .alloc()
-                .ok_or("a charged pool frame found no frame")?;
+                .ok_or("a charged headroom frame found no frame")?;
             self.heap.push(f);
         }
         Ok(())

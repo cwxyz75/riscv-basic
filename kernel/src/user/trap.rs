@@ -502,10 +502,11 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
 }
 
 /// `debug_stat` 233 to 240 (T255): the kernel's own charge against the commit. 233: the times frames became tight (`kmem::FRAMES_TIGHT`); 234: the
-/// heap's growths the commit refused; 235: the pool's stockings it cut short; 236: the kernel's reserve (frames outside the commit,
+/// heap's growths the commit refused; 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
 /// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's free bytes (both free lists, not the
-/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). A
-/// frame of its own (KT13). Memory locks after the object lock, as every call takes them.
+/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). 251 and
+/// 252 (T271): the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no slab could serve
+/// (they fell back to the free lists). A frame of its own (KT13). Memory locks after the object lock, as every call takes them.
 #[inline(never)]
 fn commit_stat(which: u64) -> Option<u64> {
     Some(match which {
@@ -517,6 +518,8 @@ fn commit_stat(which: u64) -> Option<u64> {
         238 => crate::heap::free_bytes() as u64,
         239 => crate::heap::grown_bytes() as u64,
         240 => crate::heap::reserve() as u64,
+        251 => crate::heap::inline_stats().0,
+        252 => crate::heap::inline_stats().1,
         _ => return None,
     })
 }

@@ -260,7 +260,8 @@ fn ram_matches_the_machine() -> Outcome {
         "the reserved part of RAM covers the image",
     )?;
     ensure(
-        st.meta_frames * 4096 >= st.managed_frames * kcore::buddy::META_BYTES as u64,
+        st.meta_frames * 4096
+            >= st.managed_frames * (kcore::buddy::LINK_BYTES + kcore::frame::RECORD_BYTES) as u64,
         "the frames set aside for the metadata hold one entry per managed frame",
     )?;
     ensure(
@@ -756,7 +757,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
 fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
-    irq_service(); // (the pool stocked, the magazines settled)
+    irq_service(); // (the headroom topped up, the magazines settled)
     let frames_before = crate::kmem::free_frames_accounted();
     let bytes_before = crate::thread::heap_free();
     let direct = crate::kmem::direct_base() as usize
@@ -767,7 +768,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
         let size = [8usize, 16, 24, 48, 100, 200, 400, 1000, 2000][round % 9];
         let pattern = (round % 251) as u8;
         if round % 40 == 0 {
-            irq_service(); // (a safe point: the pool is stocked again; a burst without one falls back to the free-list heap, which is allowed)
+            irq_service(); // (a safe point: the headroom is topped up again; a burst past it falls back to the free-list heap, which is allowed)
         }
         let b: Box<[u8]> = alloc::vec![pattern; size].into_boxed_slice();
         let addr = b.as_ptr() as usize;
@@ -807,7 +808,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
     }
     drop(later);
     drop(held); // (the vector's own buffer is heap too)
-    irq_service(); // (the pool above its high-water mark goes back to the frame database)
+    irq_service(); // (the headroom above its high mark is credited back to the commit)
     ensure_eq(
         crate::thread::heap_free(),
         bytes_before,
@@ -823,6 +824,53 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
         "and the frames are all accounted for",
     )?;
     Ok(())
+}
+
+/// T271 (OD224): a frame is taken and freed with `JOBS`, `FRAME` and `HEAP` all held, as the heap's inline refill and a commit under the memory
+/// locks do; the leaf's lock, `PALLOC`, ranks after all three. The lock-order checker is the oracle (a take out of order panics), and the
+/// frame comes back.
+fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
+    balanced(|| {
+        let mut j = kmem::jobs();
+        let _ = j.jobs();
+        let mut f = kmem::frames();
+        let _ = f.mm();
+        let got = crate::heap::locked(|_| {
+            let p = kmem::frame_alloc();
+            if let Some(p) = p {
+                kmem::frame_free_sole(p);
+            }
+            p
+        });
+        drop(f);
+        drop(j);
+        ensure(got.is_some(), "a frame under JOBS, FRAME and HEAP")
+    })
+}
+
+/// T271 (OD225): a slab's frames come inline, from the frame cache and the leaf under `HEAP`, with no pool between: a burst of small objects
+/// with no safe point in it refills slabs inline (`debug_stat` 251 moves) and none falls back to the free lists (252 does not), the headroom
+/// standing ahead of it.
+fn slabs_refill_inline_without_a_pool() -> Outcome {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    irq_service(); // (the magazines settled)
+                   // (the headroom at its target, 64 units: the burst below needs about 32 slab frames, three 1024-byte objects to a frame)
+    crate::heap::top_up_headroom();
+    let (refills, fallbacks) = crate::heap::inline_stats();
+    let mut held: Vec<Box<[u8]>> = Vec::with_capacity(96);
+    for i in 0..96usize {
+        held.push(alloc::vec![(i % 251) as u8; 1000].into_boxed_slice());
+    }
+    let (refills_after, fallbacks_after) = crate::heap::inline_stats();
+    drop(held);
+    irq_service();
+    ensure(refills_after > refills, "a slab was refilled inline")?;
+    ensure_eq(
+        fallbacks_after,
+        fallbacks,
+        "and no small object fell back to the free lists",
+    )
 }
 
 fn irq_service() {
@@ -848,6 +896,14 @@ pub const TESTS: &[Test] = &[
     (
         "slab_serves_small_objects_and_everything_comes_back",
         slab_serves_small_objects_and_everything_comes_back,
+    ),
+    (
+        "a_frame_is_taken_under_the_memory_locks_and_the_heap",
+        a_frame_is_taken_under_the_memory_locks_and_the_heap,
+    ),
+    (
+        "slabs_refill_inline_without_a_pool",
+        slabs_refill_inline_without_a_pool,
     ),
     ("paging_enabled", paging_enabled),
     ("runs_in_the_upper_half", runs_in_the_upper_half),
