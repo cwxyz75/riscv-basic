@@ -137,6 +137,13 @@ fn settle(h: &Heaps, drawn_before: u64) {
         Ordering::Relaxed,
     );
     let drawn = h.acct.drawn();
+    // (class N cannot be refused, so a draw past the reserve would take frames the commit promised: L4 at the next audit; a debug kernel stops
+    // at the draw itself)
+    debug_assert!(
+        drawn <= crate::kmem::class_n_reserve() || crate::kmem::class_n_reserve() == 0,
+        "class N drew {drawn} frames, past its reserve of {}",
+        crate::kmem::class_n_reserve()
+    );
     DRAWN_HINT.store(
         usize::try_from(drawn).unwrap_or(usize::MAX),
         Ordering::Relaxed,
@@ -224,11 +231,12 @@ fn class_here() -> Class {
 }
 
 /// May this hart take `JOBS` now (it holds no lock at or after `JOBS` in the order, K5)? Then an allocation that lacks headroom may charge
-/// the commit itself (OD227). Interrupts are off.
+/// the commit itself (OD227). Not inside `irq::window()`: a trap nested there never services the heap on the syscall's stack (T206, KT13).
+/// Interrupts are off.
 fn may_take_jobs() -> bool {
-    crate::percpu::this()
-        .held
-        .with(|h| h.check(klock::Class::Jobs, 0).is_ok())
+    let me = crate::percpu::this();
+    !me.syscall_window.load(Ordering::Relaxed)
+        && me.held.with(|h| h.check(klock::Class::Jobs, 0).is_ok())
 }
 
 /// The heap's charges the commit refused at an allocation (`debug_stat` 234), and the headroom top-ups it cut short (235).
@@ -488,6 +496,43 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
             }),
             None => large_alloc(layout),
         }
+    }
+
+    /// A block that stays in its slab class or its run's order keeps its place (a run is rounded up to a power of two of frames, so a vector
+    /// that grows within it needs no second run, which under `JOBS` only the headroom could pay for); anything else moves, as the default
+    /// does. The arena's blocks always move.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if READY.load(Ordering::Acquire) && !in_arena(ptr as usize) {
+            let align = layout.align();
+            let same = match (
+                slab::class_for(layout.size(), align),
+                slab::class_for(new_size, align),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => {
+                    slab::run_order(layout.size(), align).is_some()
+                        && slab::run_order(layout.size(), align) == slab::run_order(new_size, align)
+                }
+                _ => false,
+            };
+            if same {
+                return ptr;
+            }
+        }
+        let Ok(new) = Layout::from_size_align(new_size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `new` is a valid layout of the caller's non-zero size (GlobalAlloc::realloc's contract).
+        let p = unsafe { self.alloc(new) };
+        if !p.is_null() {
+            // SAFETY: both blocks are live and distinct (the new one was just allocated), each at least `min` bytes; the old one is freed with
+            // the layout it was allocated with, and not used after.
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, p, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -754,9 +799,10 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     if !READY.load(Ordering::Relaxed) {
         return;
     }
-    let owed = HEADROOM_HINT.load(Ordering::Relaxed) < HEADROOM_LOW
-        || DRAWN_HINT.load(Ordering::Relaxed) != 0;
-    if owed && !headroom_backing_off() {
+    let h = HEADROOM_HINT.load(Ordering::Relaxed);
+    let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
+    // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
+    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH {
         with_heaps(|h| rebalance(h, jobs));
     }
 }

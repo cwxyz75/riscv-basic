@@ -26711,7 +26711,9 @@ fn fill_with_messages(x: u64, buf: &[u8]) -> (usize, Option<Option<S>>) {
 /// kernel runs dry, and the kernel never is. The exhaustion boot (`make os-ktest-exhaust`, `OS_SHARD=x`, a small machine) runs this test alone,
 /// after the kernel's own. A job with no limit commits VMOs until the commit says NO_MEMORY (each is charged whole when it is made and touches no
 /// frame), and touches every page of them (`vmo_write` of a byte a page), so the frames the commit promised are taken and the free frames fall to
-/// the kernel's reserve: frames become tight (`debug_stat` 233 rises, T255 FC1); then it takes the kernel's heap with calls that take no commit: messages of 64 KiB in as many channels as the IPC backstop allows,
+/// the kernel's reserve and the heap's charged headroom; then it takes the kernel's heap with calls that take no commit, which use the headroom
+/// up, so the free frames fall to the reserve and become tight by the peak (`debug_stat` 233 rises, T255 FC1; T271 PR B: the headroom is commit
+/// with free frames behind it): messages of 64 KiB in as many channels as the IPC backstop allows,
 /// RESERVE VMOs of a page (a record each: OD192 point 3) until a create is refused, and events until one is. The frame ledger's audit balances
 /// there, at the peak (L4 with the commit backed). The heap has had to take frames and could not pay for them: a charge or a headroom top-up the
 /// commit refused is counted (`debug_stat` 234 and 235, T271 PR B), the refusals are NO_MEMORY and came from the heap's own gate (its charged
@@ -26776,7 +26778,6 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
             }
         }
     }
-    let tight = sys::debug_stat(233).wrapping_sub(tight0);
     let mut peak = u64::MAX;
     if odd.is_none() && nv < vmos.len() {
         heap_at_drain = (sys::debug_stat(238), sys::debug_stat(239));
@@ -26830,6 +26831,7 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
         // the frame ledger at the peak: every frame owned and paid for, every commit backed (read into a local: nothing is allocated here)
         peak = sys::debug_stat(230);
     }
+    let tight = sys::debug_stat(233).wrapping_sub(tight0);
     let refused = (sys::debug_stat(234) + sys::debug_stat(235)).wrapping_sub(refused0);
     let heap_at_end = (sys::debug_stat(238), sys::debug_stat(239));
     // the memory back before anything is judged (a failure message needs pages of its own)
