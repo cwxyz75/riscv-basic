@@ -554,10 +554,31 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
 #[inline(never)]
 fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
-    match s.procs.get(&me).and_then(|p| family_stat(s, p, a)) {
+    match s
+        .procs
+        .get(&me)
+        .and_then(|p| family_stat(s, p, a).or_else(|| process_stat(s, p, a)))
+    {
         Some(v) => v,
         None => debug_stat_value(s, me, a),
     }
+}
+
+/// `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
+/// process table whose record names that very object, as the kernel reports it (all ones for a handle that is not a process's, or a process that is gone
+/// or whose record names another object). The suite compares it with `object_info`'s koid of the handle: a process id is the process object's koid
+/// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
+#[inline(never)]
+fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+    if a[1] != 270 {
+        return None;
+    }
+    Some(
+        ipc::process_of(&s.objs, &p.handles, Handle(a[2]), Rights::NONE)
+            .ok()
+            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj == Some(obj)))
+            .map_or(u64::MAX, |(_, pid, _, _)| pid),
+    )
 }
 
 /// `debug_stat` 247 to 249 (T305 B, the VMO families): 247 the times a hart found a family's lock taken since boot, over every family; 248 the

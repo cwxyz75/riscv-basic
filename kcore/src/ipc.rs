@@ -78,6 +78,9 @@ pub struct ProcessObj {
     /// Destroying this object (the last handle closing) kills a still-running process. False
     /// for processes the kernel itself started: their `process_self` handles are only views.
     pub kill_on_close: bool,
+    /// For a process the loader started (no creator holds a handle to its object): the handle in the kernel's own table that keeps the object
+    /// alive and reachable for the sweep while the process lives; the teardown closes it. `None` for a process a creator holds.
+    pub kernel_hold: Option<Handle>,
 }
 
 /// A user thread, as a kernel object: what a thread handle names.
@@ -2537,6 +2540,7 @@ pub fn process_object_create_in(
             exit_code: 0,
             cpu_ns: 0,
             kill_on_close,
+            kernel_hold: None,
         }),
         q.job,
     );
@@ -2546,6 +2550,62 @@ pub fn process_object_create_in(
             .expect("room was checked"),
         obj,
     ))
+}
+
+/// A process object **whose process id is its own koid** (KERNEL-V1-SPEC 3.3: the id of a process is the koid of its process object), with a
+/// handle in `table` (default process rights). Returns the handle, the object and the id (the koid), which the caller keys the process by.
+/// The admission is `process_object_create_in`'s: at the end of the koids (CNT1) it is NO_MEMORY and nothing was made, so a process id is never
+/// issued twice and `u64::MAX` is never one.
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top; the object just made is live
+pub fn process_object_create_own_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    kill_on_close: bool,
+    q: &mut Quota,
+) -> Result<(Handle, ObjId, u64), Status> {
+    create_room(reg, table, 1)?;
+    q.objects(reg, 1)?;
+    // (the object about to be made gets exactly this koid: `create_charged` takes the counter's next value)
+    let pid = reg.next_koid();
+    let obj = reg.create_charged(
+        KObj::Process(ProcessObj {
+            pid,
+            terminated: false,
+            stopped: false,
+            exit_code: 0,
+            cpu_ns: 0,
+            kill_on_close,
+            kernel_hold: None,
+        }),
+        q.job,
+    );
+    debug_assert_eq!(
+        reg.koid(obj),
+        Some(pid),
+        "a process id is its object's koid"
+    );
+    Ok((
+        table
+            .insert(reg, obj, Rights::PROCESS)
+            .expect("room was checked"),
+        obj,
+        pid,
+    ))
+}
+
+/// Record that `hold` (a handle in the kernel's table) keeps the process object `obj` alive for the loader's process (see `ProcessObj::kernel_hold`).
+pub fn process_set_kernel_hold(reg: &mut Kobjs, obj: ObjId, hold: Handle) {
+    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+        p.kernel_hold = Some(hold);
+    }
+}
+
+/// Take the kernel's hold on the process object `obj` (once): the handle the teardown closes.
+pub fn process_take_kernel_hold(reg: &mut Kobjs, obj: ObjId) -> Option<Handle> {
+    match reg.get_mut(obj) {
+        Some(KObj::Process(p)) => p.kernel_hold.take(),
+        _ => None,
+    }
 }
 
 /// The process object behind a process handle that carries `need`: its id and state.

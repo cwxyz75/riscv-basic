@@ -334,6 +334,14 @@ pub(super) fn teardown_objects(process: &mut Process) {
                 if let Some(end) = process.kernel_end.take() {
                     let _ = s.ktable.close(&mut s.objs, end);
                 }
+                // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
+                // for a process whose creator has closed its handle: OD158 (5))
+                if let Some(h) = process
+                    .obj
+                    .and_then(|o| ipc::process_take_kernel_hold(&mut s.objs, o))
+                {
+                    let _ = s.ktable.close(&mut s.objs, h);
+                }
                 if let Some(end) = process.exc_channel.take() {
                     let _ = s.ktable.close(&mut s.objs, end);
                 }

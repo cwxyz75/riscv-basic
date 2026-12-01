@@ -34,7 +34,21 @@ fn world(frames: usize) -> W {
     let first = ksys::process_create(&mut us, &mut mm, &mut jobs, &kernel, true, 0, 0, [0; 6]);
     // (no creator yet: process 0 does not exist)
     assert_eq!(first, Err(Status::BadState));
-    ksys::put_process(&mut us.procs, 1, blank(&mut mm, &kernel, JobId::ROOT));
+    // (the creator is process 1 and has its object, as every process does: its id is that object's koid, the first the registry issues)
+    let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
+    let (_, obj, pid) = ipc::process_object_create_own_in(
+        &mut us.objs,
+        &mut creator.handles,
+        false,
+        &mut Quota {
+            jobs: &mut jobs,
+            job: Some(JobId::ROOT),
+        },
+    )
+    .unwrap();
+    assert_eq!(pid, 1);
+    creator.obj = Some(obj);
+    ksys::put_process(&mut us.procs, pid, creator);
     W {
         us,
         jobs,
@@ -196,28 +210,76 @@ fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
     );
 }
 
+/// The koid of the object a handle of process 1 names (what `object_info` reports).
+fn koid_of(w: &W, h: u64) -> u64 {
+    let entry =
+        w.us.procs
+            .get(&1)
+            .unwrap()
+            .handles
+            .get(abi::Handle(h))
+            .unwrap();
+    w.us.objs.koid(entry.obj).unwrap()
+}
+
+/// KERNEL-V1-SPEC 3.3, OD158 (5): the process id is the process object's koid: the key the process is held under is the koid `object_info` reports for
+/// the creator's handle to it, and the process's record names that object.
 #[test]
-fn pids_are_never_reused_while_live_and_never_wrap() {
+fn a_created_process_s_id_is_its_objects_koid() {
+    let mut w = world(400);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        // (objects of other kinds between: the ids are koids, not a count of processes)
+        w.job_handle(JobId::ROOT, Rights::JOB);
+        let h = w.create(true, [0; 6]).unwrap();
+        let koid = koid_of(&w, h);
+        let p = w.us.procs.get(&1).unwrap();
+        let (obj, pid, _, _) =
+            ipc::process_of(&w.us.objs, &p.handles, abi::Handle(h), Rights::NONE).unwrap();
+        assert_eq!(pid, koid, "the object names its process by its own koid");
+        let rec =
+            w.us.procs
+                .get(&koid)
+                .expect("the process is held under its koid");
+        assert_eq!(rec.obj, Some(obj), "and its record names that object");
+        assert!(!seen.contains(&koid), "no two processes share an id");
+        seen.push(koid);
+    }
+    assert_eq!(w.us.procs.len(), 4, "the creator and three more");
+}
+
+/// CNT1: a process id is never issued twice and never wraps; it is a koid, so the refusal is the koid admission's. One koid before the end a creation
+/// still succeeds and gets that koid; after it every creation is NO_MEMORY, leaving nothing charged and nothing held.
+#[test]
+fn creation_at_the_koid_end_is_refused_and_leaves_nothing() {
     let mut w = world(400);
     w.create(true, [0; 6]).unwrap();
-    w.create(true, [0; 6]).unwrap();
-    let pids: Vec<u64> = w.us.procs.keys().copied().collect();
-    assert_eq!(pids.len(), 3);
-    // CNT1: the counter never wraps. At the top a creation is refused with NO_MEMORY and leaves nothing behind
-    w.us.next_pid = u64::MAX - 1;
-    w.create(true, [0; 6]).unwrap();
+    w.us.objs.fast_forward_koid(u64::MAX - 1);
+    let h = w.create(true, [0; 6]).unwrap();
+    assert_eq!(koid_of(&w, h), u64::MAX - 1, "the last koid but one");
     assert!(w.us.procs.contains_key(&(u64::MAX - 1)));
-    let before = w.us.procs.len();
-    assert_eq!(w.create(true, [0; 6]), Err(Status::NoMemory));
+    let snapshot = |w: &W| {
+        (
+            w.us.procs.len(),
+            w.used(JobId::ROOT, Resource::Processes),
+            w.used(JobId::ROOT, Resource::KernelBytes),
+            w.used(JobId::ROOT, Resource::Objects),
+            w.jobs.kernel_frames(),
+        )
+    };
+    let before = snapshot(&w);
+    for _ in 0..2 {
+        assert_eq!(w.create(true, [0; 6]), Err(Status::NoMemory));
+    }
     assert_eq!(
-        w.us.procs.len(),
+        snapshot(&w),
         before,
-        "the refused creation made nothing"
+        "the refused creations made no process and every charge was given back"
     );
     assert_eq!(
-        w.us.next_pid,
+        w.us.objs.next_koid(),
         u64::MAX,
-        "and the counter did not move past the end"
+        "the counter did not move past the end"
     );
 }
 

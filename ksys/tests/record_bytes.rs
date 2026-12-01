@@ -252,6 +252,8 @@ fn a_processs_record_pays_for_what_it_holds() {
     let mut jobs = Jobs::new();
     let mut vmos = Vmos::new();
     ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
+    // (a process's id is its object's koid: the processes made below get koids, which must not meet the id this world gave process 1 by hand)
+    us.objs.fast_forward_koid(1000);
     let code = vmos.create(&mut jobs, 1);
     // (the first round warms the process table and the pools every kernel has from boot; it is not measured)
     for (n, measured) in [

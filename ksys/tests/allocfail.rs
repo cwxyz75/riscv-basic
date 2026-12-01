@@ -1285,6 +1285,8 @@ fn uscenarios() -> Vec<UScenario> {
             created: false,
             setup: |w| {
                 w.us.fill_as_pool(1);
+                // (a process's id is its object's koid: the one made below gets a koid, which must not meet the ids this world gave its processes by hand)
+                w.us.objs.fast_forward_koid(1000);
                 let kernel = kcore::pagetable::PageTable::new(&mut w.mm).unwrap();
                 let h = ksys::process_create(
                     &mut w.us,
