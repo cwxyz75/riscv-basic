@@ -483,8 +483,11 @@ impl Session {
         } else {
             PROMISED.fetch_sub(was - promised, Ordering::AcqRel) - (was - promised)
         };
+        // (nothing to hand over and no promise changed: the heap's promised part is right as it is, and the section costs it nothing)
         if let Some(jobs) = self.jobs.as_mut().and_then(|g| g.as_mut()) {
-            crate::heap::at_section_end(jobs, total);
+            if promised != was || jobs.heap_grant() != 0 {
+                crate::heap::at_section_end(jobs, total);
+            }
         }
     }
 

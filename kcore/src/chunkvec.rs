@@ -140,6 +140,7 @@ impl<T> ChunkVec<T> {
         v
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         match self.rest.as_ref() {
             Some(r) => r.len,
@@ -249,8 +250,20 @@ impl<T> ChunkVec<T> {
     }
 
     /// Add `x` at the end; it allocates (and, out of memory, panics, as `Vec::push` aborts) only when no room was reserved.
-    #[allow(clippy::panic)] // INVARIANT: as `Vec::push`, which aborts out of memory; the kernel's tables reserve before they push
+    #[allow(clippy::panic)]
+    // INVARIANT: as `Vec::push`, which aborts out of memory; the kernel's tables reserve before they push
+    #[inline]
     pub fn push(&mut self, x: T) {
+        // (the common case, a vector that is all head with room in it, as cheap as a `Vec`'s push: the counts of the hot paths, KT5)
+        if self.rest.is_none() && self.head.len() < self.head.capacity().min(Self::LEAF) {
+            self.head.push(x); // (room: no allocation)
+            return;
+        }
+        self.push_slow(x);
+    }
+
+    #[allow(clippy::panic)] // INVARIANT: as `push`
+    fn push_slow(&mut self, x: T) {
         let len = self.len();
         if len == self.capacity() && self.try_reserve(1).is_err() {
             panic!("ChunkVec::push: out of memory");
@@ -262,7 +275,11 @@ impl<T> ChunkVec<T> {
         }
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<T> {
+        if self.rest.is_none() {
+            return self.head.pop();
+        }
         let len = self.len().checked_sub(1)?;
         let (n, _) = Self::place(len);
         let x = self.leaf_mut(n)?.pop();
@@ -272,7 +289,12 @@ impl<T> ChunkVec<T> {
         x
     }
 
+    /// The element at `i`. The head holds the first elements, so an index inside it is the head's (as cheap as a `Vec`'s: KT5).
+    #[inline]
     pub fn get(&self, i: usize) -> Option<&T> {
+        if i < self.head.len() {
+            return self.head.get(i);
+        }
         if i >= self.len() {
             return None;
         }
@@ -280,7 +302,11 @@ impl<T> ChunkVec<T> {
         self.leaf(n)?.get(k)
     }
 
+    #[inline]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        if i < self.head.len() {
+            return self.head.get_mut(i);
+        }
         if i >= self.len() {
             return None;
         }
@@ -347,11 +373,19 @@ impl<T> ChunkVec<T> {
     }
 
     /// Empty it; the blocks stay.
+    #[inline]
     pub fn clear(&mut self) {
         self.head.clear();
         if let Some(r) = self.rest.as_mut() {
-            for leaf in r.dir.iter_mut().flatten() {
-                leaf.clear();
+            // (the elements fill the leaves in order: the first empty leaf has only empty ones after it, so a clear costs what was held,
+            // not the room kept)
+            if r.len != 0 {
+                for leaf in r.dir.iter_mut().flatten() {
+                    if leaf.is_empty() {
+                        break;
+                    }
+                    leaf.clear();
+                }
             }
         }
         self.set_len(0);
@@ -368,10 +402,12 @@ impl<T> ChunkVec<T> {
 
     /// Take every element out, in order; what the iterator does not reach is dropped. The blocks stay.
     pub fn drain_all(&mut self) -> Drain<'_, T> {
+        let left = self.len();
         Drain {
             v: self,
             leaf: 0,
             started: false,
+            left,
         }
     }
 
@@ -839,11 +875,16 @@ pub struct Drain<'a, T> {
     v: &'a mut ChunkVec<T>,
     leaf: usize,
     started: bool,
+    /// Elements not yet taken (an empty vector's drain looks at no leaf).
+    left: usize,
 }
 
 impl<T> Iterator for Drain<'_, T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
+        if self.left == 0 {
+            return None;
+        }
         loop {
             let started = self.started;
             let leaf = self.v.leaf_mut(self.leaf)?;
@@ -852,6 +893,7 @@ impl<T> Iterator for Drain<'_, T> {
                 self.started = true;
             }
             if let Some(x) = leaf.pop() {
+                self.left -= 1;
                 return Some(x);
             }
             self.leaf += 1;
@@ -862,7 +904,20 @@ impl<T> Iterator for Drain<'_, T> {
 
 impl<T> Drop for Drain<'_, T> {
     fn drop(&mut self) {
-        self.v.clear();
+        if self.left == 0 {
+            // (every element was taken: the leaves are empty, only the length is left to say so)
+            self.v.set_len(0);
+        } else {
+            // (a drain stopped part-way has emptied the leaves before the one it was in, so the leaves are not filled in order: every one is
+            // cleared, not only up to the first empty one as `clear` does)
+            self.v.head.clear();
+            if let Some(r) = self.v.rest.as_mut() {
+                for leaf in r.dir.iter_mut().flatten() {
+                    leaf.clear();
+                }
+            }
+            self.v.set_len(0);
+        }
     }
 }
 
@@ -1081,6 +1136,42 @@ mod tests {
         a.append(&mut b);
         assert!(b.is_empty());
         assert!(a.iter().copied().eq(0..40_000));
+    }
+
+    /// A drain stopped in a later leaf leaves the leaves before it empty and the ones after it full; dropping it must still empty every one
+    /// (`clear` stops at the first empty leaf, which only holds for leaves filled in order), and a full drain or a clear of a vector whose
+    /// room is many leaves leaves it empty and reusable.
+    #[test]
+    fn a_drain_stopped_past_the_head_empties_every_leaf() {
+        let leaf = ChunkVec::<u32>::LEAF as u32;
+        let mut v: ChunkVec<u32> = ChunkVec::new();
+        for i in 0..leaf * 4 {
+            v.push(i);
+        }
+        let mut d = v.drain_all();
+        for i in 0..leaf * 2 + 3 {
+            assert_eq!(d.next(), Some(i));
+        }
+        drop(d);
+        assert!(v.is_empty());
+        for i in 0..leaf * 3 {
+            v.push(i);
+        }
+        assert!(
+            v.iter().copied().eq(0..leaf * 3),
+            "no element of the old run is left behind"
+        );
+        assert_eq!(v.drain_all().count() as u32, leaf * 3);
+        assert!(v.is_empty() && v.iter().next().is_none());
+        v.push(7);
+        v.clear();
+        assert!(v.is_empty());
+        for i in 0..leaf + 5 {
+            v.push(i);
+        }
+        assert!(v.iter().copied().eq(0..leaf + 5));
+        v.clear();
+        assert_eq!(v.drain_all().next(), None);
     }
 
     /// The allocator's rules (OD227 points 3 and 7): above the stated order only in a transient scope; where `JOBS` cannot be taken, a
