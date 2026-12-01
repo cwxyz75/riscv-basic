@@ -533,6 +533,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         257 => crate::heap::arena_stats().0 as u64,
         258 => crate::heap::promised() as u64,
         259 => crate::vmofam::promised_bytes(),
+        260 => crate::heap::promise_paid(),
         _ => return None,
     })
 }

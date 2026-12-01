@@ -60,7 +60,7 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kcore::arena::Arena;
 use kcore::frame::PAGE_SIZE;
-use kcore::heapacct::HeapAccount;
+use kcore::heapacct::{HeapAccount, Paid};
 use kcore::palloc::Class;
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
 
@@ -134,6 +134,18 @@ static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
 static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
 /// The promised part of the headroom (OD228), as the hints above (`debug_stat` 258).
 static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
+/// Frames promised builds took from the promise since boot (OD228, `debug_stat` 260): a test sees the kernel's builds of promised leaves paid
+/// as promised, not as ordinary takes.
+static PROMISE_PAID: AtomicU64 = AtomicU64::new(0);
+
+/// A take that was paid for and got its frames: what it took from the promise is counted (`debug_stat` 260).
+fn note_paid(paid: Paid) {
+    if let Paid::Promised(k) = paid {
+        if k != 0 {
+            PROMISE_PAID.fetch_add(k, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Slab frames taken inline (`debug_stat` 251), and small requests the slabs could not serve: refused (252).
 static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
@@ -186,6 +198,7 @@ impl FrameSource for Inline<'_> {
         };
         match crate::kmem::frame_alloc() {
             Some(pfn) => {
+                note_paid(paid);
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
                 Some(crate::kmem::direct_base() + (pfn << 12))
             }
@@ -418,6 +431,8 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
         let p = crate::kmem::run_take(order, class);
         if p.is_none() {
             h.acct.unpay(n, paid);
+        } else {
+            note_paid(paid);
         }
         p
     });
@@ -813,6 +828,11 @@ pub fn headroom() -> usize {
 /// Frames of headroom kept for promised index leaves now (OD228; a hint: read without the lock).
 pub fn promised() -> usize {
     PROMISED_HINT.load(Ordering::Relaxed)
+}
+
+/// Frames promised builds have taken from the promise since boot (OD228, `debug_stat` 260).
+pub fn promise_paid() -> u64 {
+    PROMISE_PAID.load(Ordering::Relaxed)
 }
 
 /// Frames drawn from the class-N reserve now, and the most ever drawn at once (`debug_stat` 253, 254).
