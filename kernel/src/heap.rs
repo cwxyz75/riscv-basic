@@ -192,8 +192,13 @@ fn building_here() -> bool {
 fn note_take(n: u64, build: bool, paid: Paid) {
     if build {
         PROMISE_TAKES.fetch_add(n, Ordering::Relaxed);
-        if !matches!(paid, Paid::Promised(_)) {
-            PROMISE_UNPAID.fetch_add(n, Ordering::Relaxed);
+        // (of a take paid `Promised(k)`, the `n - k` units came from ordinary headroom: the promise fell short by as much)
+        let short = match paid {
+            Paid::Promised(k) => n.saturating_sub(k),
+            _ => n,
+        };
+        if short > 0 {
+            PROMISE_UNPAID.fetch_add(short, Ordering::Relaxed);
         }
     }
 }
@@ -389,7 +394,8 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                 acct,
                 class: paying,
                 promised: false,
-                // (not a promised build here; a frame taken for one this way would be counted unpaid, `debug_stat` 262)
+                // (never a promised build here, in a correct kernel; `building_here` reads the build apart from `promised_here`, so a take
+                // that should have been one would be counted unpaid, `debug_stat` 262)
                 build: building_here(),
                 pool: false,
             };

@@ -36,13 +36,20 @@ const MAP_CHUNK_BYTES: u64 = (crate::fmap::CHUNK * core::mem::size_of::<(u64, Le
 
 /// What one **promised** leaf (a leaf a VMO's job paid for ahead, OD228) may take of the heap's frames when a page builds it: its slots at
 /// their class's share of a frame, its entry's share of the map's chunks (at most `4n / CHUNK + 1` of them, `fmap::entry_bytes`), and its
-/// share of the list of chunks (a `Vec` header a chunk, the list at most doubled: 48 bytes a chunk).
+/// share of the list of chunks (a `Vec` header of 24 bytes a chunk, in a block that grows by doubling: the blocks taken on the way, which a
+/// run gives back as ordinary headroom, add up to at most twice the last, itself at most twice the list, so 96 bytes a chunk; OD229 review).
 pub const PROMISE_LEAF_BYTES: u64 = frame_share(CHUNK * 8)
-    + ((frame_share(MAP_CHUNK_BYTES) + 48) * 4).div_ceil(crate::fmap::CHUNK as u64);
+    + ((frame_share(MAP_CHUNK_BYTES) + 96) * 4).div_ceil(crate::fmap::CHUNK as u64);
 
 /// What a map takes of the heap's frames with its first leaf whatever its size (OD228): its first chunk, the spare chunk it keeps, and the
 /// first block of its list of chunks.
 pub const PROMISE_MAP_BYTES: u64 = 2 * frame_share(MAP_CHUNK_BYTES) + frame_share(128);
+
+/// Of `PROMISE_MAP_BYTES`, what stays promised once the map's first leaf is built: the spare chunk, which `FMap::reserve` takes with the
+/// second (the first insert uses the spare it made). It goes with the second leaf, when the map takes it (OD230: the promise follows what
+/// the builds take; released with the first leaf, the per-leaf rounding happens to cover it in `kcore/tests/promise_cover.rs`, but nothing
+/// bounds that rounding to do so).
+pub const PROMISE_MAP_SPARE_BYTES: u64 = frame_share(MAP_CHUNK_BYTES);
 
 /// Promised builds under way (OD228): a leaf a VMO's job paid for ahead is being built (`Vmo::put`). The kernel heap pays for what such a
 /// build allocates from the headroom kept for promises, and only the hart that holds the job ledger's lock builds (so the count is that
@@ -331,8 +338,8 @@ impl PageMap {
         self.clear_keeping(page, 0)
     }
 
-    /// `clear`, except that a leaf left empty whose number (`page / CHUNK`) is below `keep` stays, empty, in the map (OD229: a VMO keeps
-    /// the leaves of its floor once built, as a page table outlives the pages of a committed range, so a decommit never makes it promise a leaf
+    /// `clear`, except that a leaf left empty stays, empty, in the map while the map holds no more than `keep` leaves (OD229: a VMO keeps
+    /// the leaves of its floor once built, as a page table outlives the pages of a committed range, so a removal never makes it promise a leaf
     /// again). Never allocates.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is removed; used is at least 1 when a slot is not NONE
     pub fn clear_keeping(&mut self, page: u64, keep: u64) -> Entry {
@@ -347,7 +354,7 @@ impl PageMap {
         }
         *slot = NONE;
         leaf.used -= 1;
-        let gone = leaf.used == 0 && key >= keep;
+        let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         if v != HOLE {
             self.len -= 1;
         }
@@ -362,7 +369,7 @@ impl PageMap {
         self.remove_keeping(page, 0)
     }
 
-    /// `remove`, keeping an emptied leaf below `keep` as `clear_keeping` does. Never allocates.
+    /// `remove`, keeping an emptied leaf while the map holds no more than `keep` leaves, as `clear_keeping` does. Never allocates.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is removed; used is at least 1 in a leaf with a frame
     pub fn remove_keeping(&mut self, page: u64, keep: u64) -> Option<Pfn> {
         let key = page / CHUNK;
@@ -374,7 +381,7 @@ impl PageMap {
         }
         *slot = NONE;
         leaf.used -= 1;
-        let gone = leaf.used == 0 && key >= keep;
+        let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         self.len -= 1;
         if gone {
             self.leaves.remove(&key);
@@ -382,8 +389,9 @@ impl PageMap {
         Some(v)
     }
 
-    /// Free the empty leaves (those a removal kept, `clear_keeping`) numbered `from` and above: a shrink's, whose floor no longer reaches them.
-    /// Returns how many went. Never allocates; one walk of the leaves from `from`.
+    /// Free the empty leaves (those a removal kept, `clear_keeping`) numbered `from` and above: a shrink's, past its new end, where no page can
+    /// ever build them in place (OD230 review: kept, they would take floor places a touch inside the size needs). Returns how many went. Never
+    /// allocates; one walk of the leaves from `from`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a leaf number is a page number / CHUNK, far below u64::MAX
     pub fn shed_empty_from(&mut self, from: u64) -> usize {
         let mut at = from;
@@ -401,6 +409,13 @@ impl PageMap {
             gone += 1;
             at = key + 1;
         }
+    }
+
+    /// How many leaves the map holds numbered below `key` (a shrink's new end in leaves: those it keeps). One walk of the leaves from `key`.
+    pub fn leaves_below(&self, key: u64) -> usize {
+        self.leaves
+            .len()
+            .saturating_sub(self.leaves.range(key..).count())
     }
 
     /// Give back the room removals left in the map of leaves (`FMap::trim`: it may allocate, best effort, never fails). The VMO calls it after a
