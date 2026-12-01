@@ -91,6 +91,10 @@ pub struct AsCell {
     /// holds the memory locks, and so sees it agree with the tables there are (the count changes only in sections that hold them). Outside the locked
     /// value, so that no `&mut AddressSpace` aliases the read.
     tables: kcore::aspace::TableCount,
+    /// The harts that have run the space (`ran_on`, SCHED-SMP-SPEC 3.10): written by the installing hart with no lock, **before** its `satp` write, and
+    /// read by the unmapper after it changed the table (`kcore::ranon` has the protocol). It belongs to the cell, so a pooled cell starts every process
+    /// with an empty set (`arm` makes a new cell) and the quiet fault and the install paths reach it with no lock.
+    ran_on: kcore::ranon::RanOn,
 }
 
 impl AsCell {
@@ -98,6 +102,7 @@ impl AsCell {
         AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
+            ran_on: kcore::ranon::RanOn::new(),
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -143,6 +148,11 @@ impl AsCell {
             }
             None => panic!("an address space torn down while another holder has it"),
         }
+    }
+
+    /// The harts that have run the space (see the field): the install paths `note` themselves into it, the shootdowns read it.
+    pub fn ran_on(&self) -> &kcore::ranon::RanOn {
+        &self.ran_on
     }
 
     /// The page-table root of the space: fixed for its life, readable with no lock.

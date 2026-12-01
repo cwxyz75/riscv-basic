@@ -28,6 +28,8 @@ mod alloc_free {
 #[derive(Default)]
 struct Tlb {
     shootdowns: u32,
+    /// The hart sets the shootdowns were asked for, in order (OD158 (1): a space's `ran_on`, or the union over the spaces that changed).
+    asked: Vec<u64>,
     flushes: u32,
     /// Executable pages the instruction caches were synchronised for (PL7).
     icache_pages: u64,
@@ -35,8 +37,10 @@ struct Tlb {
     randoms: u32,
 }
 impl Machine for Tlb {
-    fn shootdown(&mut self) {
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
         self.shootdowns += 1;
+        self.asked.push(harts);
+        harts
     }
     fn flush_tlb(&mut self) {
         self.flushes += 1;
@@ -1425,6 +1429,10 @@ fn a_snapshot_child_keeps_the_contents_as_they_were_and_the_source_write_protect
     w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
     put(&mut w, 1, VA, 7);
     put(&mut w, 1, VA + 4096, 8);
+    // (process 1 ran on hart 1, process 2 on hart 2: the sets a shootdown for each may go to)
+    w.procs[&1].aspace.ran_on().note(1);
+    w.procs[&2].aspace.ran_on().note(2);
+    w.tlb.asked.clear();
     let shoot = w.tlb.shootdowns;
     let (child, _) = w.ok(
         nr::VMO_CREATE_CHILD,
@@ -1452,6 +1460,11 @@ fn a_snapshot_child_keeps_the_contents_as_they_were_and_the_source_write_protect
         Some(0),
         "the pages moved to the hidden node"
     );
+    assert_eq!(
+        w.tlb.asked,
+        vec![0b10],
+        "the SNAPSHOT's write-protect goes to the harts that ran the source's mappers only"
+    );
     // the child, mapped in the other process, sees the old bytes; a write through the source does not reach it
     w.ok(nr::PROCESS_MAP, [ph, child, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7);
@@ -1462,6 +1475,8 @@ fn a_snapshot_child_keeps_the_contents_as_they_were_and_the_source_write_protect
     put(&mut w, 2, VA + 4096, 80);
     assert_eq!(byte(&mut w, 2, VA + 4096), 80);
     assert_eq!(byte(&mut w, 1, VA + 4096), 8);
+    // (the copy log's sync after each write: the source's write went to the source's harts, the child's to the child's, and no more)
+    assert_eq!(w.tlb.asked, vec![0b10, 0b10, 0b100], "the shootdown of each write after the snapshot goes to the harts of the space that lost a translation");
     // a member gives a page back: it reads zero afterwards (and the other side is untouched); the source can too
     w.ok(nr::VMO_DECOMMIT, [child, 4096, 4096, 0, 0, 0]);
     assert_eq!(byte(&mut w, 2, VA + 4096), 0, "the child's page is gone");
@@ -2188,6 +2203,29 @@ fn a_large_mapping_refused_at_the_end_gives_every_slice_back_and_keeps_what_was_
         "the slices are given back, and the small region's own tables, record and frames are as they were"
     );
     assert!(w.procs[&2].aspace.held_ref().region_perms_at(mid).is_some());
+}
+
+/// T261 PR 3 (OD158 (1), TLB2): the tables an undone mapping gave back are fenced on the harts that ran the target's space, and no others.
+#[test]
+fn a_large_mapping_undone_fences_the_harts_that_ran_the_target() {
+    let (mut w, ph) = world_with(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 3;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let mut plan = ksys::tables_prepare(&mut pctx!(w), nr::PROCESS_MAP, &mut a)
+        .unwrap()
+        .expect("planned");
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    assert!(!ksys::tables_step(&mut pctx!(w), &mut plan).unwrap());
+    w.procs[&2].aspace.ran_on().note(3);
+    w.procs[&1].aspace.ran_on().note(1);
+    w.tlb.asked.clear();
+    while !ksys::tables_undo_step(&mut pctx!(w), &mut plan) {}
+    assert!(
+        !w.tlb.asked.is_empty() && w.tlb.asked.iter().all(|&h| h == 0b1000),
+        "the undo's shootdowns go to the target's harts only: {:?}",
+        w.tlb.asked
+    );
 }
 
 #[test]

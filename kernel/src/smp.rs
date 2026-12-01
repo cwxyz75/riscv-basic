@@ -222,6 +222,17 @@ pub fn online() -> usize {
         .count()
 }
 
+/// The online harts as a mask (a bit per hart index, as `kcore::ranon`'s masks are).
+pub fn online_mask() -> u64 {
+    (0..started().min(64)).fold(0u64, |m, i| {
+        if percpu::hart(i).online.load(Ordering::Acquire) {
+            m | (1u64 << i)
+        } else {
+            m
+        }
+    })
+}
+
 #[allow(dead_code)]
 pub const RESCHED: u32 = IPI_RESCHED;
 
@@ -323,7 +334,25 @@ pub fn shootdown() {
         return; // negative control: the test that guards this must fail
     }
     // a whole-address-space flush (start = 0, size = 0) of every ASID on those harts
-    remote_rfence(FID_REMOTE_SFENCE_VMA, "remote_sfence_vma");
+    remote_rfence(FID_REMOTE_SFENCE_VMA, "remote_sfence_vma", u64::MAX);
+}
+
+/// `shootdown` for a user address space, or several (OD158 (1), TLB2): only the harts in `harts` (the `ran_on` sets of the spaces that changed, read
+/// **after** their tables changed: `kcore::ranon`) that are online and are not this one. The same whole-TLB flush of every ASID on each of them, until
+/// the ranged form (T312). Returns the harts reached (a bit per index), which is what the caller records. The kernel half (a trimmed kernel stack, a freed
+/// kernel table) is not a user space's and keeps `shootdown`: every hart has it.
+pub fn shootdown_harts(harts: u64) -> u64 {
+    if cfg!(feature = "fault-skip-shootdown") {
+        return 0; // negative control: as `shootdown`
+    }
+    remote_rfence(FID_REMOTE_SFENCE_VMA, "remote_sfence_vma", harts)
+}
+
+/// `shootdown_harts` for the one user space `ran_on` belongs to, which has changed: the harts that ran it, read after the change; the harts reached are
+/// recorded on it (`debug_stat` 272 and 273).
+pub fn shootdown_of(ran_on: &kcore::ranon::RanOn) {
+    let reached = shootdown_harts(ran_on.targets_after_change());
+    ran_on.record_fence(reached);
 }
 
 /// Executable pages made visible by a fault, and the times the instruction caches were synchronised for them (PL7): counters for the
@@ -339,7 +368,7 @@ pub fn icache_sync(pages: u64) {
     ICACHE_PAGES.fetch_add(pages, Ordering::Relaxed);
     ICACHE_SYNCS.fetch_add(1, Ordering::Relaxed);
     crate::arch::icache_flush_local();
-    remote_rfence(FID_REMOTE_FENCE_I, "remote_fence_i");
+    remote_rfence(FID_REMOTE_FENCE_I, "remote_fence_i", u64::MAX);
 }
 
 /// Executable pages mapped by faults so far.
@@ -352,30 +381,36 @@ pub fn icache_syncs() -> u64 {
     ICACHE_SYNCS.load(Ordering::Relaxed)
 }
 
-/// One SBI RFENCE call (`fid`: remote `fence.i` or `sfence.vma` over everything) on every other online hart, synchronous in M-mode.
-fn remote_rfence(fid: usize, what: &str) {
+/// One SBI RFENCE call (`fid`: remote `fence.i` or `sfence.vma` over everything) on every other online hart whose index is in `only` (all ones: every
+/// one), synchronous in M-mode. Returns the harts it reached, a bit per index.
+fn remote_rfence(fid: usize, what: &str, only: u64) -> u64 {
     let me = percpu::this().index.load(Ordering::Relaxed);
-    // every other online hart, as the (mask, base) groups the firmware wants: one call per group of 64 ids, not per hart. No array: the first
+    // every other hart wanted and online, as the (mask, base) groups the firmware wants: one call per group of 64 ids, not per hart. No array: the first
     // hart of a group makes the call for the whole group (this runs on the deepest kernel path, the reap on a fresh thread: T173)
     let id_of = |i: usize| percpu::hart(i).hart_id.load(Ordering::Relaxed);
-    let online = |i: usize| i != me && percpu::hart(i).online.load(Ordering::Acquire);
+    // one read of the online set for the whole call: a hart that comes online part-way must not make another look covered by a group it was not in
+    let set = online_mask() & only & !(1u64 << me);
+    let wanted = |i: usize| i < 64 && set & (1u64 << i) != 0;
+    let mut reached = 0u64;
     for i in 0..started() {
-        if !online(i) {
+        if !wanted(i) {
             continue;
         }
         let base = id_of(i) & !63usize;
-        if (0..i).any(|j| online(j) && id_of(j) & !63usize == base) {
+        if (0..i).any(|j| wanted(j) && id_of(j) & !63usize == base) {
             continue;
         }
         let mut mask = 0usize;
         for j in i..started() {
-            if online(j) && id_of(j) & !63usize == base {
+            if wanted(j) && id_of(j) & !63usize == base {
                 mask |= 1usize << (id_of(j) & 63);
+                reached |= 1u64 << j;
             }
         }
         let r = sbi5(EID_RFENCE, fid, [mask, base, 0, 0, 0]);
         assert!(r.error == 0, "SBI {what} failed ({})", r.error);
     }
+    reached
 }
 
 /// Tell every other hart that is part of the scheduler to look at its run state (a kill, for

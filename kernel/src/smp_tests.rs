@@ -472,6 +472,10 @@ pub const TESTS: &[Test] = &[
     ),
     ("unmap_while_siblings_touch", unmap_while_siblings_touch),
     (
+        "a_shootdown_reaches_the_harts_the_space_ran_on",
+        a_shootdown_reaches_the_harts_the_space_ran_on,
+    ),
+    (
         "decommit_while_siblings_touch",
         decommit_while_siblings_touch,
     ),
@@ -954,6 +958,21 @@ fn unmap_while_siblings_touch() -> Result<(), String> {
     let code = user::finish(pid, tid);
     if code != 0 {
         return Err(format!("the process ended with {code}: a worker saw stale data (round {code}) or the protocol broke (9xx)"));
+    }
+    Ok(())
+}
+
+/// OD158 (1), TLB2: an unmap's shootdown goes to the harts that ran the address space (`ran_on`) less the caller, not to every hart: a process whose
+/// thread has run on one hart fences nobody, one whose siblings read the page on other harts fences exactly those (`debug_stat` 271 to 274 around the
+/// calls: crash mode 145 holds the checks and returns the number of the one that failed). QEMU drops its translations at every `satp` write, so this
+/// shows the paths run and fence the right harts, not that the mask is wide enough: `kcore/tests/asid_model.rs`, `ran_on_concurrency.rs` and
+/// `ksys/tests/shootdown_model.rs` are the oracles for that.
+fn a_shootdown_reaches_the_harts_the_space_ran_on() -> Result<(), String> {
+    use crate::user;
+    let (pid, tid) = user::start(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
+    let code = user::finish(pid, tid);
+    if code != 0 {
+        return Err(format!("the process ended with {code}: the check of that number in `ran_on_fences_only_the_harts_the_space_ran_on` (init/src/bin/crash.rs) failed (1xx: the one-hart part, 2xx: the siblings' part, 9xx: the protocol broke)"));
     }
     Ok(())
 }

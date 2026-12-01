@@ -68,6 +68,7 @@ pub mod park;
 pub mod pause;
 pub mod pifutex;
 pub mod powerseq;
+pub mod ranon;
 pub mod sched;
 pub mod sched2;
 pub mod sched_smp;

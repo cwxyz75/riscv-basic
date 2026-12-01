@@ -17,9 +17,15 @@ mod common;
 use common::FakeMem;
 
 #[derive(Default)]
-struct Tlb;
+struct Tlb {
+    /// The sets the shootdowns were asked for, in order.
+    asked: Vec<u64>,
+}
 impl Machine for Tlb {
-    fn shootdown(&mut self) {}
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
+        self.asked.push(harts);
+        harts
+    }
     fn flush_tlb(&mut self) {}
 }
 
@@ -30,6 +36,40 @@ struct W {
     us: UserState,
     pager: u64,
     chan: u64,
+    tlb: Tlb,
+}
+
+/// A running process `pid` with an empty address space.
+fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
+    Process {
+        live_tids: Default::default(),
+        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+            pid,
+            AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
+        )),
+        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+            .ok()
+            .expect("a handle table"),
+        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
+        vmos: Vec::new(),
+        entry: 0,
+        arg: 0,
+        exit_code: None,
+        kernel_end: None,
+        exc_channel: None,
+        start_sp: 0,
+        obj: None,
+        state: ProcState::Running,
+        detached: false,
+        killed: None,
+        stopped: false,
+        threads_alive: 0,
+        job: JobId::ROOT,
+        stacks: Default::default(),
+        stack_hint: 0,
+        privileged: false,
+        libsys: Default::default(),
+    }
 }
 
 fn world() -> W {
@@ -39,39 +79,7 @@ fn world() -> W {
     };
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
-    ksys::put_process(
-        &mut us.procs,
-        1,
-        Process {
-            live_tids: Default::default(),
-            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-                1,
-                AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap()),
-            )),
-            handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
-                .ok()
-                .expect("a handle table"),
-            tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-            vmos: Vec::new(),
-            entry: 0,
-            arg: 0,
-            exit_code: None,
-            kernel_end: None,
-            exc_channel: None,
-            start_sp: 0,
-            obj: None,
-            state: ProcState::Running,
-            detached: false,
-            killed: None,
-            stopped: false,
-            threads_alive: 0,
-            job: JobId::ROOT,
-            stacks: Default::default(),
-            stack_hint: 0,
-            privileged: false,
-            libsys: Default::default(),
-        },
-    );
+    ksys::put_process(&mut us.procs, 1, new_process(&mut mm, &kernel, 1));
     let mut jobs = Jobs::new();
     us.pagers.reserve_room(2048).unwrap();
     let (pager, chan) = pager_create(&mut us, &mut jobs, 1).unwrap();
@@ -82,6 +90,7 @@ fn world() -> W {
         us,
         pager,
         chan,
+        tlb: Tlb::default(),
     }
 }
 
@@ -174,7 +183,7 @@ impl W {
         pager_supply(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
-            &mut Tlb,
+            &mut self.tlb,
             1,
             [self.pager, vmo_h, off, len, src_h, soff],
         )
@@ -335,7 +344,7 @@ fn supply_checks_its_arguments_in_order() {
         pager_supply(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            &mut Tlb,
+            &mut w.tlb,
             1,
             [p, v, off, len, src, so],
         )
@@ -372,4 +381,53 @@ fn supply_checks_its_arguments_in_order() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(s(&mut w, pg, vh, 0, 2 * 4096, sh, 0), Ok(()));
+}
+
+/// T261 PR 3 (OD158 (1), TLB2): a supply takes the source's pages out of every address space that maps them, and the shootdown goes to the union of the
+/// harts that ran the spaces that lost a translation: not to the harts of a space that does not map the pages, and not to none.
+#[test]
+fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    for pid in [2, 3] {
+        let p = new_process(&mut w.mm, &kernel, pid);
+        ksys::put_process(&mut w.us.procs, pid, p);
+    }
+    let (src, sh) = w.source(2, 7);
+    let (_, vh) = w.pager_vmo(5, 4);
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    // process 1 and 2 map the source and touch it; process 3 does not. Each ran on its own harts.
+    for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4]), (3, [5, 6])] {
+        let p = w.us.procs.get_mut(&pid).unwrap();
+        for h in harts {
+            p.aspace.ran_on().note(h);
+        }
+        if pid != 3 {
+            let a = p.aspace.held_mut();
+            a.map_region(&mut w.vmos, 0x40_0000, 2, src, 0, user_rw)
+                .unwrap();
+            a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x40_0000, Access::Read)
+                .unwrap();
+        }
+    }
+    w.supply(vh, 0, 2 * 4096, sh, 0).unwrap();
+    assert_eq!(
+        w.tlb.asked,
+        vec![0b0001_1110],
+        "the harts of the two spaces that lost a translation, and not process 3's"
+    );
+    // the pages are gone from the source's mappings: a second supply (of what is left, nothing mapped) fences nobody
+    let (_, sh2) = w.source(1, 8);
+    w.tlb.asked.clear();
+    w.supply(vh, 2 * 4096, 4096, sh2, 0).unwrap();
+    assert!(
+        w.tlb.asked.is_empty(),
+        "no space mapped them: no shootdown at all, got {:?}",
+        w.tlb.asked
+    );
 }

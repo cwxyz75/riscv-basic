@@ -785,6 +785,8 @@ pub fn app_main() -> i32 {
         103 => return protect_while_siblings_write(),
         // T306: REPLACE swaps a mapping two sibling threads read; they see the old contents or the new, never a hole or a freed frame
         142 => return replace_while_siblings_read(),
+        // OD158 (1): a space's shootdown reaches the harts the space ran on, and only those (`debug_stat` 271 to 274)
+        145 => return ran_on_fences_only_the_harts_the_space_ran_on(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -1307,6 +1309,147 @@ extern "C" fn reader(_id: usize) -> ! {
         spins = spins.wrapping_add(1);
         relax(spins);
     }
+}
+
+// ---- OD158 (1), TLB2: `ran_on` ----
+
+static RO_GO: AtomicU64 = AtomicU64::new(0);
+static RO_READ_ACKS: AtomicU64 = AtomicU64::new(0);
+static RO_IDLE_ACKS: AtomicU64 = AtomicU64::new(0);
+static RO_STOP: AtomicU64 = AtomicU64::new(0);
+
+/// A sibling for `ran_on_fences_only_the_harts_the_space_ran_on`: while `RO_GO` is 1 it reads the page at X (its hart caches the translation) and says so
+/// once; when `RO_GO` is 0 it reads nothing (the page is about to go) and says so once; it spins until `RO_STOP`.
+extern "C" fn ro_reader(_id: usize) -> ! {
+    let (mut read, mut idle) = (false, false);
+    let mut spins = 0u64;
+    while RO_STOP.load(Ordering::Acquire) == 0 {
+        if RO_GO.load(Ordering::Acquire) == 1 {
+            for _ in 0..40 {
+                // SAFETY: X is mapped (read-only) by the main thread for as long as `RO_GO` is 1 (it clears it, and waits for both idle acks, before the unmap).
+                let _ = unsafe { core::ptr::read_volatile(X as *const u64) };
+            }
+            if !read {
+                read = true;
+                RO_READ_ACKS.fetch_add(1, Ordering::AcqRel);
+            }
+        } else if read && !idle {
+            idle = true;
+            RO_IDLE_ACKS.fetch_add(1, Ordering::AcqRel);
+        }
+        spins = spins.wrapping_add(1);
+        relax(spins);
+    }
+    rt::sys::thread_exit(0)
+}
+
+/// `ran_on` (OD158 (1), TLB2) as the machine shows it: the harts a shootdown of this space reaches are the harts that ran it, less the unmapper's own, and not
+/// every hart. `debug_stat` 271 is the set of harts that ran the caller's space, 272 the harts fenced for it in all, 273 the harts the last shootdown reached
+/// and 274 the online harts. Two parts: (1) a process whose only thread has been running (one hart, or a few if it moved), then (2) the same process with two
+/// siblings reading the page on other harts. Sticky bits only grow and the unmapper is in the set, so the harts the unmap reached number between
+/// `|ran before & online| - 1` and `|ran after & online| - 1`, and are all in the set after: a broadcast to every hart would exceed it on a four-hart
+/// machine when the space ran on two. Exit code 0, or the number of the check that failed. QEMU drops its translations at every `satp` write, so this shows
+/// the paths run and fence the right number of harts, not that they fence enough (the host models do that).
+fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
+    let me = rt::sys::process_self().a1 as u64;
+    // (one unmap of a mapped, touched page; the sets and the count around it)
+    let one_unmap = |tag: i32| -> Result<(u64, u64, u64, u64), i32> {
+        let v = rt::sys::vmo_create(1);
+        if v.status != 0 {
+            return Err(tag + 1);
+        }
+        let vmo = v.a1 as u64;
+        if rt::sys::process_map(me, vmo, X, 0, 4096, 1).status != 0 {
+            return Err(tag + 2);
+        }
+        // SAFETY: X was just mapped read-only for one page, and nothing unmaps it until this function does.
+        let _ = unsafe { core::ptr::read_volatile(X as *const u64) };
+        let (ran_before, fenced_before) = (rt::sys::debug_stat(271), rt::sys::debug_stat(272));
+        let st = rt::sys::process_unmap(me, X).status;
+        let (ran_after, last, fenced_after, online) = (
+            rt::sys::debug_stat(271),
+            rt::sys::debug_stat(273),
+            rt::sys::debug_stat(272),
+            rt::sys::debug_stat(274),
+        );
+        rt::sys::handle_close(vmo);
+        if st != 0 {
+            return Err(tag + 3);
+        }
+        let reached = last.count_ones() as u64;
+        let (lo, hi) = (
+            u64::from((ran_before & online).count_ones()).saturating_sub(1),
+            u64::from((ran_after & online).count_ones()).saturating_sub(1),
+        );
+        if ran_before == 0 || ran_after & ran_before != ran_before {
+            return Err(tag + 4); // (the set is sticky: it never loses a hart here, and a space that has run has one)
+        }
+        if last & !ran_after != 0 {
+            return Err(tag + 5); // (a hart outside the set was fenced)
+        }
+        if reached < lo || reached > hi {
+            return Err(tag + 6); // (not the set less the unmapper's own)
+        }
+        if fenced_after < fenced_before + reached {
+            return Err(tag + 7); // (the count of harts fenced did not grow by what the last shootdown reached)
+        }
+        Ok((ran_before, last, fenced_before, fenced_after))
+    };
+    // (1) the process as it is: its main thread only
+    if let Err(code) = one_unmap(100) {
+        return code;
+    }
+    // (2) two siblings that read the page, each on a hart of its own (one hart: only one sibling can, and nothing can be fenced)
+    #[allow(clippy::needless_range_loop)]
+    for k in 0..2 {
+        // SAFETY: only the address of the static stack is taken; each worker owns its own.
+        let top = unsafe { core::ptr::addr_of_mut!(WORKER_STACKS.0[k]) } as u64 + 8192;
+        let t = rt::sys::thread_on_stack(me, ro_reader as *const () as usize as u64, top, k as u64);
+        if t.status != 0 {
+            return 900 + (-(t.status as i64)) as i32;
+        }
+    }
+    let v = rt::sys::vmo_create(1);
+    if v.status != 0 || rt::sys::process_map(me, v.a1 as u64, X, 0, 4096, 1).status != 0 {
+        return 200;
+    }
+    RO_GO.store(1, Ordering::Release);
+    if !spin_until(&RO_READ_ACKS, 2) {
+        return 201;
+    }
+    // (the harts that can run the process at once: the siblings are in their loops, so the set must have grown to at least two harts when there are two to be had)
+    let online = rt::sys::debug_stat(274);
+    let want = online.count_ones().min(2);
+    let mut spins = 0u64;
+    while rt::sys::debug_stat(271).count_ones() < want {
+        spins += 1;
+        if spins > 2_000_000 {
+            return 202;
+        }
+        relax(spins);
+    }
+    RO_GO.store(0, Ordering::Release);
+    if !spin_until(&RO_IDLE_ACKS, 2) {
+        return 203;
+    }
+    let (ran_before, fenced_before) = (rt::sys::debug_stat(271), rt::sys::debug_stat(272));
+    if rt::sys::process_unmap(me, X).status != 0 {
+        return 204;
+    }
+    let (last, fenced_after) = (rt::sys::debug_stat(273), rt::sys::debug_stat(272));
+    if want >= 2 && (last == 0 || fenced_after <= fenced_before) {
+        return 205; // (a space that ran on several harts fenced none of them)
+    }
+    let lo = u64::from((ran_before & online).count_ones()).saturating_sub(1);
+    if u64::from(last.count_ones()) < lo {
+        return 206;
+    }
+    if last & !rt::sys::debug_stat(271) != 0 {
+        return 207;
+    }
+    RO_STOP.store(1, Ordering::Release);
+    rt::sys::handle_close(v.a1 as u64);
+    0
 }
 
 // ---- MM6/MM7: decommit and protect against sibling threads ----

@@ -44,6 +44,12 @@ struct Harts {
     /// The per-call control: the call with this number leaves out its shootdown (`Machine::skip_shootdown`).
     skip_call: Option<usize>,
     shootdowns: u32,
+    /// The harts that ran process 2's space in the round (the model's threads of it), and so cache its translations (a hart outside this set caches none).
+    ran: Vec<usize>,
+    /// The negative control of `ran_on` (OD158 (1)): a hart that runs the space does not put itself in its `ran_on` set before it caches (`note` left out).
+    skip_note: bool,
+    /// The harts the last shootdown reached.
+    last_reached: u64,
 }
 
 impl Harts {
@@ -53,21 +59,28 @@ impl Harts {
             skip_remote,
             skip_call: None,
             shootdowns: 0,
+            ran: (0..HARTS).collect(),
+            skip_note: false,
+            last_reached: 0,
         }
     }
 }
 
 impl Machine for Harts {
-    fn shootdown(&mut self) {
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
         self.shootdowns += 1;
         if self.skip_remote {
-            return;
+            return 0;
         }
+        // (every hart is online in this model; the caller's own TLB is flushed by `flush_tlb`)
+        let reached = kcore::ranon::targets(harts, (1 << HARTS) - 1, ME);
         for (h, t) in self.tlb.iter_mut().enumerate() {
-            if h != ME {
+            if reached & (1 << h) != 0 {
                 t.clear();
             }
         }
+        self.last_reached = reached;
+        reached
     }
     fn flush_tlb(&mut self) {
         self.tlb[ME].clear();
@@ -206,17 +219,29 @@ impl World {
             .unwrap();
         }
     }
-    /// Every hart walks process 2's table and caches every translation in it (the pessimistic TLB: it keeps whatever it ever saw).
+    /// Every hart that runs process 2 (`harts.ran`) installs its space, which puts it in the space's `ran_on` first, then walks its table and caches every
+    /// translation in it (the pessimistic TLB: it keeps whatever it ever saw). A hart outside `ran` never runs it and caches nothing.
     fn every_hart_caches_everything(&mut self) {
+        // (each round starts from a clean slate, as if every hart had gone offline and come back: flushed, and out of the set. Otherwise the set is sticky
+        // and the rounds drift to every hart in it, and the model stops telling a narrow set from a broadcast)
+        for h in 0..HARTS {
+            self.harts.tlb[h].clear();
+            self.procs[&2].aspace.ran_on().forget(h);
+        }
+        if !self.harts.skip_note {
+            for &h in &self.harts.ran {
+                self.procs[&2].aspace.ran_on().note(h);
+            }
+        }
         let mut leaves = Vec::new();
         self.procs[&2]
             .aspace
             .held_ref()
             .table()
             .for_each_leaf(&self.mm, &mut |va, t, _| leaves.push((va, t)));
-        for t in self.harts.tlb.iter_mut() {
+        for &h in &self.harts.ran {
             for &(va, tr) in &leaves {
-                t.insert((2, va), tr);
+                self.harts.tlb[h].insert((2, va), tr);
             }
         }
     }
@@ -247,6 +272,19 @@ impl World {
 
 const X: u64 = 0x40_0000;
 
+/// The harts that run process 2 in a round: a random nonempty set of the other harts, and the caller's own half the time (`ran_on` is by hart; a hart
+/// outside it never walks the space, so it caches none of it, and the shootdown need not reach it).
+fn pick_ran(next: &mut impl FnMut(u64) -> u64) -> Vec<usize> {
+    let others = 1 + next((1 << (HARTS - 1)) - 1);
+    let mut ran: Vec<usize> = (1..HARTS)
+        .filter(|h| others & (1 << (h - 1)) != 0)
+        .collect();
+    if next(2) == 0 {
+        ran.insert(0, ME);
+    }
+    ran
+}
+
 /// The seeds each test runs, and the rounds of each seed. Under Miri the file is the same model, smaller (T283): it is deterministic
 /// and loops on nothing but its rounds, but a round is about 1.5 ms of the host's debug build (the fake memory's every word is a
 /// map lookup, and a fault zeroes a frame word by word) and some 6000 times that under Miri, so the host's 40 seeds of 60 rounds
@@ -263,8 +301,19 @@ fn rounds(skip_remote: bool, seed: u64) -> Result<[u32; 3], String> {
 }
 
 fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result<[u32; 3], String> {
+    rounds_full(skip_remote, skip_call, false, seed)
+}
+
+/// `rounds_with` and, when `skip_note`, harts that cache the space without having put themselves in its `ran_on` first.
+fn rounds_full(
+    skip_remote: bool,
+    skip_call: Option<usize>,
+    skip_note: bool,
+    seed: u64,
+) -> Result<[u32; 3], String> {
     let (mut w, ph) = world(skip_remote);
     w.harts.skip_call = skip_call;
+    w.harts.skip_note = skip_note;
     // (mixed, not `seed | 1`: that made seed 2k the same sequence as 2k + 1, so half the seeds repeated the other half)
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = |n: u64| {
@@ -284,6 +333,7 @@ fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result
                 w.touch(X + p * 4096, next(2) == 0);
             }
         }
+        w.harts.ran = pick_ran(&mut next);
         w.every_hart_caches_everything();
         let kind = next(3);
         let (what, n, a) = match kind {
@@ -371,20 +421,55 @@ fn a_decommit_or_a_protect_without_its_shootdown_is_caught() {
 }
 
 #[test]
-fn an_unmap_reaches_every_other_hart() {
-    // the plain case of the QEMU test, step by step: two harts besides the caller hold the page; after the unmap none does
+fn a_hart_that_caches_the_space_without_noting_itself_in_ran_on_is_caught() {
+    // the negative control of `ran_on` (OD158 (1), TLB2): a hart that ran the space and is not in its set is not flushed, and shows a stale translation. The
+    // kernel's `RanOn::note` before the `satp` write is what the model's `every_hart_caches_everything` stands for; with it left out every seed is caught.
+    for seed in 1..=SEEDS {
+        let e = rounds_full(false, None, true, seed)
+            .expect_err("a hart missing from ran_on keeps a stale translation");
+        assert!(e.contains("caches"), "seed {seed}: {e}");
+    }
+}
+
+#[test]
+fn an_unmap_reaches_the_harts_that_ran_the_space_and_only_those() {
+    // the plain case of the QEMU test, step by step: harts 1 and 2 ran the space and hold the page; hart 3 never ran it. After the unmap neither holds it,
+    // and the shootdown reached exactly harts 1 and 2 (not hart 3, which has nothing to drop, and not the caller, which flushes itself)
     let (mut w, ph) = world(false);
     let v = w.vmo(1);
     w.call(nr::PROCESS_MAP, [ph, v, X, 0, 4096, R]);
     w.touch(X, false);
+    w.harts.ran = vec![1, 2];
     w.every_hart_caches_everything();
-    assert!(w.harts.tlb.iter().all(|t| t.len() == 1));
+    assert!(w.harts.tlb[1].len() == 1 && w.harts.tlb[2].len() == 1 && w.harts.tlb[3].is_empty());
+    assert_eq!(w.procs[&2].aspace.ran_on().peek(), 0b0110);
     w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
     assert_eq!(w.stale(), None);
     assert!(
         w.harts.tlb.iter().all(|t| t.is_empty()),
         "every hart dropped the page"
     );
+    assert_eq!(w.harts.last_reached, 0b0110, "the harts the space ran on");
+    assert_eq!(
+        w.procs[&2].aspace.ran_on().fenced(),
+        2 * u64::from(w.harts.shootdowns),
+        "two harts fenced by each shootdown, on the space's own account"
+    );
+}
+
+#[test]
+fn a_space_that_ran_on_one_hart_fences_nobody_else() {
+    // the one-hart process: the caller's hart is the only one in the set, so nothing is sent
+    let (mut w, ph) = world(false);
+    let v = w.vmo(1);
+    w.call(nr::PROCESS_MAP, [ph, v, X, 0, 4096, R]);
+    w.touch(X, false);
+    w.harts.ran = vec![ME];
+    w.every_hart_caches_everything();
+    w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
+    assert_eq!(w.stale(), None);
+    assert_eq!(w.harts.last_reached, 0);
+    assert_eq!(w.procs[&2].aspace.ran_on().fenced(), 0);
 }
 
 // ---- T306: `process_map` with REPLACE ----
@@ -573,6 +658,7 @@ fn replace_rounds(skip_call: Option<usize>, seed: u64) -> Result<[u32; 2], Strin
             .filter(|&&(_, at, pages)| at >= s && at + pages <= s + n)
             .map(|&(id, _, _)| w.vmos.committed_pages(id).unwrap())
             .sum();
+        w.harts.ran = pick_ran(&mut next);
         w.every_hart_caches_everything();
         let a = [
             ph,

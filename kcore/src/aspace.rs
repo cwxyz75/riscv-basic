@@ -6891,11 +6891,24 @@ pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
     mm: &mut Mm<M>,
     vmos: &mut Vmos,
 ) -> u64 {
+    invalidate_copies_by(spaces.map(|s| ((), s)), mm, vmos, |()| {})
+}
+
+/// `invalidate_copies` that says, as each space finishes, which ones lost a translation: `changed(key)` is called once for every space (with the
+/// `key` it came with) from which at least one translation went, **after** that space's entries were cleared, so the caller can read the hart set of
+/// that space then (`kcore::ranon`: the shootdown reaches the harts that ran the spaces that changed, not every hart).
+pub fn invalidate_copies_by<'a, K, F: PageTableFormat + 'a, M: PhysMem>(
+    spaces: impl Iterator<Item = (K, &'a mut AddressSpace<F>)>,
+    mm: &mut Mm<M>,
+    vmos: &mut Vmos,
+    mut changed: impl FnMut(K),
+) -> u64 {
     vmos.flag(&COPY_PENDING, false);
     let log = vmos.take_copy_log();
     let mut cleared = 0u64;
     if !log.is_empty() {
-        for space in spaces {
+        for (key, space) in spaces {
+            let mut here = 0u64;
             for &(node, first, count) in &log {
                 let end = first.saturating_add(count);
                 vmos.for_each_below(node, 0, &mut |d, base| {
@@ -6903,10 +6916,14 @@ pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
                     let lo = first.saturating_sub(base);
                     if end > base {
                         let n = end.saturating_sub(base).saturating_sub(lo);
-                        cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
+                        here = here.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
                     }
                 });
             }
+            if here > 0 {
+                changed(key);
+            }
+            cleared = cleared.saturating_add(here);
         }
     }
     vmos.restore_copy_log(log);

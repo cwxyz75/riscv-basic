@@ -12,6 +12,10 @@ pub(super) fn aspace_token_of(p: &Process) -> u64 {
 pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) -> u64 {
     asids.refresh(&mut p.tag);
     let me = crate::percpu::this();
+    // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
+    // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
+    // `user_thread_main` through `enter_token`)
+    p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
     if p.tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
@@ -147,6 +151,12 @@ pub fn activate_current_quiet(seen: u64) -> bool {
         crate::arch::tlb_flush_all();
         me.asid_seen.store(b.tag.gen, Ordering::Relaxed);
     }
+    // (OD158 (1), TLB2: in the space's `ran_on` before `satp` is written, as `install_token_of` does for the full path)
+    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
+    // below): the cell lives while a thread of the process does, and this thread is one.
+    unsafe { &*(b.aspace as *const klock::aslock::AsCell) }
+        .ran_on()
+        .note(me.index.load(Ordering::Relaxed));
     me.attention_seen.store(seen, Ordering::SeqCst);
     me.cur_pid.store(b.pid, Ordering::Relaxed);
     me.cur_lib_start.store(b.lib.0, Ordering::Relaxed);
@@ -564,12 +574,22 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     }
 }
 
-/// `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
+/// `debug_stat` 271 to 274: see the match below. `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
 /// process table whose record names that very object, as the kernel reports it (all ones for a handle that is not a process's, or a process that is gone
 /// or whose record names another object). The suite compares it with `object_info`'s koid of the handle: a process id is the process object's koid
 /// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
 #[inline(never)]
 fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+    // 271 to 274 (T261 PR 3, OD158 (1), TLB2: `ran_on`): the harts that have run the caller's own address space (a bit per hart index), the harts fenced in all
+    // by the shootdowns made for it, the harts the last of them reached (a bit per index) and the harts that are online now. A test reads them around
+    // one call to see that a shootdown reaches the harts the space ran on and not the others.
+    match a[1] {
+        271 => return Some(p.aspace.ran_on().peek()),
+        272 => return Some(p.aspace.ran_on().fenced()),
+        273 => return Some(p.aspace.ran_on().last_reached()),
+        274 => return Some(crate::smp::online_mask()),
+        _ => {}
+    }
     if a[1] != 270 {
         return None;
     }
@@ -903,7 +923,8 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         // thread runs on, and by this fault's own hart, not by whichever hart syncs the global copy log first, so that the duty is not lost to it. The
         // memory locks are let go first, as `cow_sync` does it.
         if space.take_replaced() > 0 {
-            crate::smp::shootdown();
+            // (the harts that ran this space, read now that its entries are gone: OD158 (1))
+            crate::smp::shootdown_of(cell.ran_on());
             kmem::flush_tlb();
         }
         // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
@@ -955,7 +976,8 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
     };
     if space.take_replaced() > 0 {
-        crate::smp::shootdown();
+        // (the harts that ran this space, read now that its entries are gone: OD158 (1))
+        crate::smp::shootdown_of(cell.ran_on());
         kmem::flush_tlb();
     }
     // (MM8, COW1) a first touch of a page of a VMO that has children logs a copy that every address space must drop before this thread sleeps or
