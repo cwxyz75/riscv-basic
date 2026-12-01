@@ -338,7 +338,7 @@ impl<'m> Host<'m> {
                 self.w.objs.recycle(dead);
                 break;
             }
-            for o in dead.drain(..) {
+            for o in dead.drain_all() {
                 match o {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);

@@ -7,10 +7,10 @@
 //! * `supply` and `fail` end the waits of the pages in a range (each waiter gets the result once) and forget the requests.
 //! * A pager that dies fails every wait of its VMOs; a thread whose process is killed `cancel`s its wait.
 
+use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
 use crate::sched::Tid;
 use abi::status::Status;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 /// A request for the pager: the pages of `vmo` from `page`, one page (the pager may supply more).
@@ -41,11 +41,11 @@ struct Wait {
 pub struct Pagers {
     pagers: FMap<u64, ()>,
     /// One entry per waiting thread, in no order: a vector with room for every thread (a tree would need nodes at a wait).
-    waits: Vec<(Tid, Wait)>,
+    waits: ChunkVec<(Tid, Wait)>,
     /// Requests not yet written to their pager's channel (it was full), oldest first, all pagers: at most one per page waited for.
-    unsent: VecDeque<Request>,
+    unsent: ChunkVec<Request>,
     /// The threads whose wait just ended, until the caller wakes them (`drain_woken`): room for every thread, each ending once.
-    woken: Vec<Tid>,
+    woken: ChunkVec<Tid>,
 }
 
 impl Pagers {
@@ -80,7 +80,10 @@ impl Pagers {
     /// Hand the threads whose wait ended to `sink`, and forget them (the tests' way to see them).
     pub fn drain_woken(&mut self, sink: &mut dyn FnMut(&[Tid])) {
         if !self.woken.is_empty() {
-            sink(&self.woken);
+            // (a block at a time: the list is in blocks of the stated order, OD227 point 7)
+            for part in self.woken.slices() {
+                sink(part);
+            }
             self.woken.clear();
         }
     }
@@ -138,7 +141,7 @@ impl Pagers {
         ));
         if !pending {
             let r = Request { pager, vmo, page };
-            self.unsent.push_back(r);
+            self.unsent.push(r);
             return Ok(Some(r));
         }
         Ok(None)
@@ -222,7 +225,7 @@ impl Pagers {
     /// pending until the pager answers it.
     pub fn cancel(&mut self, tid: Tid) -> Option<Outcome> {
         let i = self.waits.iter().position(|(t, _)| *t == tid)?;
-        let (_, w) = self.waits.swap_remove(i);
+        let (_, w) = self.waits.swap_remove(i)?;
         if w.result.is_none() {
             // abandoned (killed or interrupted): when nobody else waits for the page, its request goes too, so that nothing a dead waiter
             // asked for stays in the kernel's heap until the pager answers (a pager that never does would hold it for ever)

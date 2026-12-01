@@ -233,7 +233,8 @@ const COPY_CHUNK: usize = 16 * 1024;
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
 fn copy_in_chunked(cell: &klock::aslock::AsCell, ptr: u64, len: usize) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(len).ok()?;
+    // (a buffer for this call alone, as long as the user asked: OD227 point 7)
+    crate::heap::transient(|| out.try_reserve_exact(len)).ok()?;
     let mut done = 0usize;
     while done < len {
         let n = COPY_CHUNK.min(len - done);
@@ -1678,10 +1679,6 @@ fn dispatch_in(
         ..
     } = s;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
-    // (T271 PR B, OD227: the registry's tables are grown here, under the object lock alone, for the most objects one call makes (two: a
-    // channel's or a socket's ends), so the growth inside the call, under `JOBS`, where the heap cannot charge what it lacks, finds the room
-    // made; a doubling of a large registry is more than the heap's headroom. A refusal here is left to the call, which reports it)
-    let _ = objs.reserve_for(2);
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
@@ -1906,7 +1903,7 @@ fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
 fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     let seeds = crate::dtb::chosen_seeds();
     let mut copy = Vec::new();
-    copy.try_reserve_exact(blob.len()).ok()?;
+    crate::heap::transient(|| copy.try_reserve_exact(blob.len())).ok()?;
     copy.extend_from_slice(blob);
     for (off, len) in [seeds.rng_seed, seeds.kaslr_seed].into_iter().flatten() {
         if let Some(range) = copy.get_mut(off..off.saturating_add(len)) {

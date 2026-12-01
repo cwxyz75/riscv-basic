@@ -13,10 +13,10 @@
 //! The kernel owner's death (`owner_died`) poisons the word (`OWNER_DIED`, owner kept) and wakes every waiter, which reports BAD_STATE.
 //! The kernel never guesses a recovery.
 
+use crate::chunkvec::ChunkVec;
 use crate::donate::{Change, DonateError, Donations};
 use crate::fmap::FMap;
 use crate::sched::Tid;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 /// Where the priority changes of an operation go as it makes them (the kernel applies each list under the graph's lock): nothing is collected.
@@ -85,7 +85,8 @@ pub enum Outcome {
 struct Rec {
     owner: Tid,
     /// The queued waiters, best first.
-    waiters: VecDeque<Tid>,
+    /// (in blocks of the stated order: a futex every thread waits on is a long queue, OD227 point 7)
+    waiters: ChunkVec<Tid>,
 }
 
 /// A thread that queued: where, and how its wait ended if the owner ended it (a hand-over or a death: left for the woken thread to take, so
@@ -108,7 +109,7 @@ pub struct PiFutexes {
     waiting: FMap<Tid, Waiting>,
     /// Waiters a call ended without being asked to (a record the user's own stores made stale): the caller wakes them (`drain_wake`). Its
     /// capacity is at least the number of entries in `waiting`, kept by `lock`.
-    to_wake: Vec<Tid>,
+    to_wake: ChunkVec<Tid>,
 }
 
 /// Does the id fit in the lock word?
@@ -121,21 +122,23 @@ impl PiFutexes {
         PiFutexes {
             recs: FMap::new(),
             waiting: FMap::new(),
-            to_wake: Vec::new(),
+            to_wake: ChunkVec::new(),
         }
     }
 
     /// The waiters that a call ended on its own, handed to `f` (nothing allocated; the room stays).
-    pub fn drain_wake_into(&mut self, f: impl FnOnce(&[Tid])) {
+    pub fn drain_wake_into(&mut self, mut f: impl FnMut(&[Tid])) {
         if !self.to_wake.is_empty() {
-            f(&self.to_wake);
+            for part in self.to_wake.slices() {
+                f(part);
+            }
             self.to_wake.clear();
         }
     }
 
     /// Make room for one more queued thread (the reservation `lock` takes at the point of no return): the tables, the record's queue (a spare
     /// queue for a record that is to be made, which `lock` takes if it needs it), the wake list. Nothing is changed by a failure.
-    fn reserve_waiter(&mut self, key: Key, owner: Tid) -> Result<VecDeque<Tid>, PiError> {
+    fn reserve_waiter(&mut self, key: Key, owner: Tid) -> Result<ChunkVec<Tid>, PiError> {
         self.recs.reserve(1).map_err(|_| PiError::NoMemory)?;
         self.waiting.reserve(1).map_err(|_| PiError::NoMemory)?;
         let want = self.waiting.len().saturating_add(1);
@@ -144,7 +147,7 @@ impl PiFutexes {
                 .try_reserve(want.saturating_sub(self.to_wake.len()))
                 .map_err(|_| PiError::NoMemory)?;
         }
-        let mut spare = VecDeque::new();
+        let mut spare = ChunkVec::new();
         match self.recs.get_mut(&key) {
             Some(rec) if rec.owner == owner => {
                 rec.waiters.try_reserve(1).map_err(|_| PiError::NoMemory)?;
@@ -162,7 +165,8 @@ impl PiFutexes {
         let Some(rec) = self.recs.remove(&key) else {
             return;
         };
-        for t in rec.waiters {
+        let mut waiters = rec.waiters;
+        for t in waiters.drain_all() {
             if let Some(w) = self.waiting.get_mut(&t) {
                 w.outcome = Some(Outcome::Died);
             }
@@ -231,7 +235,7 @@ impl PiFutexes {
         key: Key,
         me: Tid,
         owner: Tid,
-        spare: alloc::collections::VecDeque<Tid>,
+        spare: ChunkVec<Tid>,
         sink: Sink<'_>,
     ) -> Result<Lock, PiError> {
         self.enqueue_waiter(d, key, me, owner, spare, sink);
@@ -257,7 +261,7 @@ impl PiFutexes {
         key: Key,
         me: Tid,
         owner: Tid,
-        mut spare: alloc::collections::VecDeque<Tid>,
+        mut spare: ChunkVec<Tid>,
         sink: Sink<'_>,
     ) {
         if self.recs.get(&key).is_some_and(|r| r.owner != owner) {
@@ -265,9 +269,9 @@ impl PiFutexes {
         }
         // queued in arrival order: the unlock picks the best effective priority at that time, first come among equals
         match self.recs.get_mut(&key) {
-            Some(rec) => rec.waiters.push_back(me),
+            Some(rec) => rec.waiters.push(me),
             None => {
-                spare.push_back(me);
+                spare.push(me);
                 self.recs.insert_reserved(
                     key,
                     Rec {
@@ -421,7 +425,8 @@ impl PiFutexes {
         let Some(rec) = self.recs.remove(&key) else {
             return false;
         };
-        for t in rec.waiters {
+        let mut waiters = rec.waiters;
+        for t in waiters.drain_all() {
             if let Some(w) = self.waiting.get_mut(&t) {
                 w.outcome = Some(Outcome::Died);
             }

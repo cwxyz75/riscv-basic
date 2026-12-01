@@ -422,7 +422,7 @@ fn k_total_frames() -> u64 {
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn heap_works() -> Outcome {
-    let mut v: Vec<u64> = Vec::new();
+    let mut v: kcore::chunkvec::ChunkVec<u64> = kcore::chunkvec::ChunkVec::new(); // (in blocks of at most the stated order, OD227 point 7)
     for i in 0..10_000 {
         v.push(i * 3);
     }
@@ -672,7 +672,7 @@ fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
     let accounted = kmem::free_frames_accounted();
     let layout = core::alloc::Layout::from_size_align(BYTES, 8).map_err(|_| "a layout")?;
     // SAFETY: a valid layout of non-zero size; the block is freed below with the same layout and not used after.
-    let p = unsafe { alloc::alloc::alloc(layout) };
+    let p = crate::heap::transient(|| unsafe { alloc::alloc::alloc(layout) });
     ensure(!p.is_null(), "8 MiB from the heap")?;
     let addr = p as u64;
     let base = kmem::direct_base();
@@ -806,7 +806,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
     let direct = crate::kmem::direct_base() as usize
         ..(crate::kmem::direct_base() + abi::layout::DIRECT_MAP_PHYS_LIMIT) as usize;
     // many objects of every size class, written with a pattern
-    let mut held: Vec<(Box<[u8]>, u8)> = Vec::new();
+    let mut held: kcore::chunkvec::ChunkVec<(Box<[u8]>, u8)> = kcore::chunkvec::ChunkVec::new(); // (in blocks of at most the stated order, OD227 point 7)
     for round in 0..6000usize {
         let size = [8usize, 16, 24, 48, 100, 200, 400, 1000, 2000][round % 9];
         let pattern = (round % 251) as u8;
@@ -842,8 +842,8 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
     )?;
     drop(big);
     // free in a different order than allocated (every other one first), so slabs go from full to partial to empty
-    let mut later = Vec::new();
-    for (i, o) in held.drain(..).enumerate() {
+    let mut later = kcore::chunkvec::ChunkVec::new();
+    for (i, o) in held.drain_all().enumerate() {
         if i % 2 == 0 {
             drop(o);
         } else {
@@ -1009,6 +1009,42 @@ fn a_heap_run_takes_zeroed_frames() -> Outcome {
     )
 }
 
+/// T271 PR B (OD227 point 7, INVARIANTS K6): a long-lived table that grows to megabytes asks the heap for no run above the stated order: a
+/// `ChunkVec` of 8 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
+/// `chunkvec::BLOCK_ORDER` (the run counts above it stand still), where one `Vec` would have doubled to a run of 2048 frames. The debug
+/// kernel's allocator would panic at such a run outside `heap::transient`; this shows the tables need none.
+fn a_large_table_asks_for_no_run_above_the_stated_order() -> Outcome {
+    let above = || -> u64 {
+        (kcore::chunkvec::BLOCK_ORDER as u64 + 1..=kcore::buddy::MAX_ORDER as u64)
+            .map(|o| crate::heap::run_stats(o).1)
+            .sum()
+    };
+    let before = above();
+    let mut words: kcore::chunkvec::ChunkVec<u64> = kcore::chunkvec::ChunkVec::new();
+    for i in 0..(2u64 << 20) {
+        if words.try_reserve(1).is_err() {
+            return Err("room for the words".into());
+        }
+        words.push(i);
+    }
+    let mut slots: kcore::chunkvec::ChunkVec<[u64; 40]> = kcore::chunkvec::ChunkVec::new();
+    slots
+        .try_reserve(16384)
+        .map_err(|_| String::from("room for the slots"))?;
+    ensure(
+        words.largest_block() <= kcore::chunkvec::BLOCK_BYTES
+            && slots.largest_block() <= kcore::chunkvec::BLOCK_BYTES,
+        "every block is at most the stated order's",
+    )?;
+    ensure_eq(words.get(1_234_567).copied(), Some(1_234_567), "a word")?;
+    drop((words, slots));
+    ensure_eq(
+        above(),
+        before,
+        "no run above the stated order was asked for",
+    )
+}
+
 /// T271 PR B (KERNEL-V1-SPEC 4.2): the early-boot arena served boot until frames existed and kept a margin: at most half of it used (its
 /// size is the measured high-water mark with a margin, `heap::ARENA_BYTES`), and nothing is taken from it once the heap has frames (its mark
 /// stands still across an allocation).
@@ -1073,6 +1109,10 @@ pub const TESTS: &[Test] = &[
     (
         "a_large_allocation_is_a_frame_run_that_comes_back_exactly",
         a_large_allocation_is_a_frame_run_that_comes_back_exactly,
+    ),
+    (
+        "a_large_table_asks_for_no_run_above_the_stated_order",
+        a_large_table_asks_for_no_run_above_the_stated_order,
     ),
     (
         "the_early_boot_arena_kept_its_margin",

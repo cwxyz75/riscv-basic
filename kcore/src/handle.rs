@@ -11,11 +11,11 @@
 //! from a reference the caller already owns (`insert`) move it; `duplicate` takes a new
 //! one from the registry; `close` and `drain` give them back.
 
+use crate::chunkvec::ChunkVec;
 use crate::object::{ObjId, Object, Registry};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
-use alloc::vec::Vec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
@@ -60,8 +60,9 @@ static NEXT_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 pub struct HandleTable {
     /// This table's identity, never reused.
     id: u64,
-    slots: Vec<Slot>,
-    free: Vec<u32>,
+    /// The slots and the free list are in blocks of the stated order (OD227 point 7): a table of 2^24 - 1 slots is megabytes.
+    slots: ChunkVec<Slot>,
+    free: ChunkVec<u32>,
     limit: usize,
     live: usize,
     /// The generation a new slot starts at (0; a test fast-forwards it to reach retirement without 2^40 reuses).
@@ -91,8 +92,8 @@ impl HandleTable {
     pub fn new(limit: usize) -> HandleTable {
         HandleTable {
             id: NEXT_TABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            slots: Vec::new(),
-            free: Vec::new(),
+            slots: ChunkVec::new(),
+            free: ChunkVec::new(),
             limit: limit.min(MAX_SLOTS),
             full_limit: limit.min(MAX_SLOTS),
             charged: 0,
@@ -144,15 +145,13 @@ impl HandleTable {
         Ok(())
     }
 
-    /// The memory the table's two vectors hold, in bytes: their capacity, not their length (they grow by doubling, and the memory is held
-    /// whether or not it is used), each block as the allocator charges it (`job::charged_bytes`: its size class, or its run of frames; T254).
+    /// The memory the table's two vectors hold, in bytes: their capacity, not their length (they grow by doubling, then a block at a time,
+    /// and the memory is held whether or not it is used), each block as the allocator charges it (`job::charged_bytes`: its size class, or
+    /// its run of frames; T254).
     pub fn slot_bytes(&self) -> u64 {
-        const SLOT: u64 = core::mem::size_of::<Slot>() as u64;
-        const FREE: u64 = core::mem::size_of::<u32>() as u64;
-        crate::job::charged_bytes((self.slots.capacity() as u64).saturating_mul(SLOT))
-            .saturating_add(crate::job::charged_bytes(
-                (self.free.capacity() as u64).saturating_mul(FREE),
-            ))
+        self.slots
+            .heap_bytes()
+            .saturating_add(self.free.heap_bytes())
     }
 
     /// Bytes of growth charged so far.
@@ -439,11 +438,9 @@ impl HandleTable {
     /// The objects of the handles in slots `from .. to` (a root scan a slice at a time: a handle made or moved while it goes shades its own object,
     /// so a slot the scan has passed or not reached makes no difference).
     pub fn objects_in(&self, from: usize, to: usize) -> impl Iterator<Item = ObjId> + '_ {
-        self.slots
-            .iter()
-            .skip(from)
-            .take(to.saturating_sub(from))
-            .filter_map(|s| s.entry.map(|e| e.obj))
+        // (by index: a skip over the blocks would walk them, and a scan in slices would be quadratic)
+        (from..to.min(self.slots.len()))
+            .filter_map(move |i| self.slots.get(i).and_then(|s| s.entry.map(|e| e.obj)))
     }
 
     /// Every live handle value in this table (for tests and audits).

@@ -566,7 +566,8 @@ pub fn run_all() -> Report {
         },
     );
     // Bad programs are refused before anything is built.
-    let mut corrupt = alloc::vec::Vec::from(user::SUITE_ELF);
+    // (a copy of one test's length, above the stated order: OD227 point 7)
+    let mut corrupt = crate::heap::transient(|| alloc::vec::Vec::from(user::SUITE_ELF));
     corrupt[0] = 0;
     let frames = free_frames();
     push(

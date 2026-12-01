@@ -308,8 +308,9 @@ struct Rec {
 }
 
 pub struct Jobs {
-    recs: Vec<Option<Rec>>,
-    free: Vec<u32>,
+    /// The records and the free list, in blocks of the stated order (OD227 point 7).
+    recs: crate::chunkvec::ChunkVec<Option<Rec>>,
+    free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
     /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it, and so is every frame a job
@@ -362,7 +363,7 @@ impl Default for Jobs {
 impl Jobs {
     /// A ledger with only the root job (held by the kernel).
     pub fn new() -> Jobs {
-        let mut recs = Vec::with_capacity(MAX_JOBS);
+        let mut recs = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         recs.push(Some(Rec {
             parent: None,
             limits: Limits::UNLIMITED,
@@ -376,7 +377,7 @@ impl Jobs {
         Jobs {
             recs,
             // (a release never allocates: the free list can hold every record there can be, KT9)
-            free: Vec::with_capacity(MAX_JOBS),
+            free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
             commit_limit: UNLIMITED,
             kernel_frames: 0,

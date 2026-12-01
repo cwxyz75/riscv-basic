@@ -457,7 +457,7 @@ impl World {
         let p = self.procs.get_mut(&1).unwrap();
         p.handles.close(&mut self.objs, abi::Handle(h)).unwrap();
         let mut dead = self.objs.drain_dead();
-        for o in dead.drain(..) {
+        for o in dead.drain_all() {
             if let ipc::KObj::Vmo(id) = o {
                 let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
             }

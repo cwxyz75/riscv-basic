@@ -13,6 +13,7 @@
 //! Neither [`SlotSet::free`] nor [`SlotSet::trim`] allocates (KT9: a stack is freed in the reap's tail with interrupts off): both lists keep room for
 //! every slot ever made, reserved by [`SlotSet::take_mapped`] before a new slot is made.
 
+use crate::chunkvec::ChunkVec;
 use alloc::vec::Vec;
 
 /// The free slots that are never trimmed: a burst of thread exits and creations reuses them with no map and no shootdown.
@@ -60,8 +61,9 @@ pub struct SlotSet {
     max: u32,
     next: u32,
     mapped: u32,
-    free: Vec<(u32, u32)>,
-    unmapped: Vec<u32>,
+    /// The two lists, in blocks of the stated order (OD227 point 7): a window of 32,768 slots has lists of 256 and 128 KiB.
+    free: ChunkVec<(u32, u32)>,
+    unmapped: ChunkVec<u32>,
 }
 
 impl SlotSet {
@@ -71,8 +73,8 @@ impl SlotSet {
             max,
             next: 0,
             mapped: 0,
-            free: Vec::new(),
-            unmapped: Vec::new(),
+            free: ChunkVec::new(),
+            unmapped: ChunkVec::new(),
         }
     }
 
@@ -97,13 +99,13 @@ impl SlotSet {
     }
 
     /// The free slots, each with the count of words its free poisoned (for the host model's checks).
-    pub fn free_slots(&self) -> &[(u32, u32)] {
-        &self.free
+    pub fn free_slots(&self) -> Vec<(u32, u32)> {
+        self.free.iter().copied().collect()
     }
 
     /// The unmapped slots (for the host model's checks).
-    pub fn unmapped_slots(&self) -> &[u32] {
-        &self.unmapped
+    pub fn unmapped_slots(&self) -> Vec<u32> {
+        self.unmapped.iter().copied().collect()
     }
 
     /// Both lists have room for every slot made, so a free or a trim never allocates (KT9).
@@ -193,8 +195,11 @@ impl SlotSet {
     pub fn trim(&mut self, pages: &mut impl SlotPages) -> usize {
         let n = self.free.len().saturating_sub(self.keep()).min(TRIM_BATCH);
         let mut batch = [(0u32, 0u32); TRIM_BATCH];
-        for (to, from) in batch.iter_mut().zip(self.free.drain(..n)) {
-            *to = from;
+        // (the oldest first: from the front, a few at most)
+        for to in batch.iter_mut().take(n) {
+            if let Some(from) = self.free.remove(0) {
+                *to = from;
+            }
         }
         self.trim_batch(pages, batch.get(..n).unwrap_or(&[]), true);
         n
@@ -208,7 +213,9 @@ impl SlotSet {
         let Some(i) = self.free.iter().position(|&(s, _)| s == slot) else {
             return false;
         };
-        let one = self.free.remove(i);
+        let Some(one) = self.free.remove(i) else {
+            return false;
+        };
         self.trim_batch(pages, &[one], false);
         true
     }

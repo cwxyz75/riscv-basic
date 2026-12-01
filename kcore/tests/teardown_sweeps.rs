@@ -143,7 +143,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             let obj = reg
                 .get(id)
                 .unwrap_or_else(|| panic!("{ctx}: a living object {id:?} was freed"));
-            kcore::object::Object::held(obj, &mut work);
+            kcore::object::Object::held(obj, &mut |r| work.push(r));
         }
     }
     reg.sweep_epoch() - start

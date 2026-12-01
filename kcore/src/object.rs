@@ -9,14 +9,15 @@
 //! channels, with no handle to either); [`Registry::sweep`] frees those by
 //! reachability from a set of roots (decision OD37).
 
+use crate::chunkvec::ChunkVec;
 use crate::job::JobId;
 use alloc::vec::Vec;
 
 /// Slots reserved when a registry is created (`abi::limits::MAX_OBJECTS`).
 const PREALLOC_SLOTS: usize = 16384;
 
-/// Make sure `v` can hold `want` elements without growing again (amortised: the capacity doubles).
-fn reserve_to<V>(v: &mut Vec<V>, want: usize) -> Result<(), abi::status::Status> {
+/// Make sure `v` can hold `want` elements without growing again (amortised: the head doubles, then a block at a time: OD227 point 7).
+fn reserve_to<V>(v: &mut ChunkVec<V>, want: usize) -> Result<(), abi::status::Status> {
     if v.capacity() < want {
         v.try_reserve(want.saturating_sub(v.len()))
             .map_err(|_| abi::status::Status::NoMemory)?;
@@ -58,8 +59,8 @@ impl ObjId {
 
 /// What the registry needs from the objects it stores.
 pub trait Object {
-    /// The ids this object holds references to (queued handles, for a channel).
-    fn held(&self, out: &mut Vec<ObjId>);
+    /// The ids this object holds references to (queued handles, for a channel), each given to `out`.
+    fn held(&self, out: &mut dyn FnMut(ObjId));
     /// How many ids `held` would push.
     fn held_count(&self) -> usize {
         0
@@ -123,17 +124,17 @@ struct Slot<T> {
 pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>();
 
 pub struct Registry<T: Object> {
-    slots: Vec<Slot<T>>,
+    slots: ChunkVec<Slot<T>>,
     /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
     next_koid: u64,
     /// The generation a new slot starts at (0; test builds start it near the limit, `set_first_generation`).
     first_gen: u64,
-    free: Vec<u32>,
+    free: ChunkVec<u32>,
     live: usize,
     /// `needs_sweep` once `live` passes this.
     threshold: usize,
     /// Destroyed objects that `needs_cleanup`, waiting for the owner.
-    graveyard: Vec<T>,
+    graveyard: ChunkVec<T>,
     /// Sum of `meter()` over live objects (kept by the owner through `meter_add` /
     /// `meter_sub` as data is queued and dequeued, and by destruction).
     meter: usize,
@@ -143,7 +144,7 @@ pub struct Registry<T: Object> {
     ipc_cap: usize,
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
-    credits: Vec<(JobId, usize, u64)>,
+    credits: ChunkVec<(JobId, usize, u64)>,
     /// Objects whose signals or liveness may have changed since the last `take_dirty`, with a
     /// *forced* flag (a handle to the object was removed: waiters must re-validate). Slice W step 1;
     /// nothing consumes it yet.
@@ -159,25 +160,25 @@ pub struct Registry<T: Object> {
     /// one of them end.
     gone: Vec<(ObjId, u64, u64)>,
     /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
-    work: Vec<ObjId>,
+    work: ChunkVec<ObjId>,
     /// References the last `release_step` looked at (T206: the unit counter the host tests hold to the budget; a unit is one reference released).
     last_units: usize,
     /// The dirty log's twin: `take_dirty` swaps it in (`recycle_dirty` gives the emptied log back), so taking the log allocates nothing.
     dirty_spare: Vec<(ObjId, bool)>,
     /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
-    spare: Vec<T>,
+    spare: ChunkVec<T>,
     /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices.
     phase: Phase,
     /// The number of the current (or last) sweep: an object whose `mark` equals it is reachable.
     epoch: u64,
     /// Marked objects whose references have not been followed yet (the worklist of the marking phase).
-    mark_work: Vec<ObjId>,
+    mark_work: ChunkVec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
     /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
     tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
-    scan: Vec<ObjId>,
+    scan: ChunkVec<ObjId>,
     /// Objects the current sweep has freed so far.
     swept: usize,
     /// The roots of the running sweep are still being shaded by the caller, a slice at a time (`sweep_begin_pending`): nothing is freed until it says done.
@@ -263,44 +264,52 @@ impl<T: Object> Default for Registry<T> {
 pub const RELEASE_UNITS: usize = 256;
 
 impl<T: Object> Registry<T> {
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
     pub fn new() -> Registry<T> {
-        Registry {
+        let mut r = Registry {
             next_koid: 1,
             first_gen: 0,
-            // Reserved once: growing a table this size by doubling needs a contiguous block
-            // twice as large as the old one, and an allocation failure is a kernel panic
-            // (found by the trust-boundary audit). Owners cap `live` at `MAX_OBJECTS`, and
-            // slots are reused, so the table never needs to grow.
-            slots: Vec::with_capacity(PREALLOC_SLOTS),
-            // (everything a destruction pushes to is sized for the most objects there can be, once, so that destroying an object, which cannot be
-            // allowed to fail, never allocates: KT9)
-            free: Vec::with_capacity(PREALLOC_SLOTS),
+            slots: ChunkVec::new(),
+            free: ChunkVec::new(),
             live: 0,
             threshold: SWEEP_MIN,
-            graveyard: Vec::new(),
+            graveyard: ChunkVec::new(),
             meter: 0,
             cap: abi::limits::MAX_OBJECTS,
             ipc_cap: abi::limits::MAX_IPC_BYTES,
-            credits: Vec::with_capacity(PREALLOC_SLOTS),
+            credits: ChunkVec::new(),
             dirty: Vec::with_capacity(DIRTY_RESERVE),
             dirty_overflow: false,
             bound_by: crate::fmap::FMap::new(),
             gone: Vec::new(),
             dequeued_calls: Vec::new(),
-            work: Vec::with_capacity(PREALLOC_SLOTS),
+            work: ChunkVec::new(),
             last_units: 0,
             dirty_spare: Vec::with_capacity(DIRTY_RESERVE),
-            spare: Vec::new(),
+            spare: ChunkVec::new(),
             phase: Phase::Idle,
             epoch: 0,
-            mark_work: Vec::with_capacity(PREALLOC_SLOTS),
+            mark_work: ChunkVec::new(),
             cursor: 0,
             tracked: crate::fmap::FMap::new(),
-            scan: Vec::with_capacity(64),
+            scan: ChunkVec::with_capacity(64),
             swept: 0,
             roots_pending: false,
             mark_incomplete: false,
             promised: 0,
+        };
+        r.prealloc();
+        r
+    }
+
+    /// The tables' first room (a frame of its own: KT13). Everything a destruction pushes to is sized for `PREALLOC_SLOTS` objects at
+    /// once, so that destroying an object, which cannot be allowed to fail, never allocates (KT9); `reserve_for` grows them past it before
+    /// an object is made, a block of the stated order at a time (OD227 point 7). A failure here is a failure to start (boot, the tests).
+    #[inline(never)]
+    #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
+    fn prealloc(&mut self) {
+        if self.reserve_tables(PREALLOC_SLOTS).is_err() {
+            panic!("the object registry's first room");
         }
     }
 
@@ -616,13 +625,13 @@ impl<T: Object> Registry<T> {
     }
 
     /// The credits still owed, without applying them (an audit reads them: a job's usage minus these is what live objects hold).
-    pub fn pending_credits(&self) -> &[(JobId, usize, u64)] {
-        &self.credits
+    pub fn pending_credits(&self) -> impl Iterator<Item = &(JobId, usize, u64)> + '_ {
+        self.credits.iter()
     }
 
     /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
-    pub fn drain_credits(&mut self) -> alloc::vec::Drain<'_, (JobId, usize, u64)> {
-        self.credits.drain(..)
+    pub fn drain_credits(&mut self) -> crate::chunkvec::Drain<'_, (JobId, usize, u64)> {
+        self.credits.drain_all()
     }
 
     /// The most objects that may be live.
@@ -657,8 +666,8 @@ impl<T: Object> Registry<T> {
     }
 
     /// The number of live objects: the leak counter of the tests.
-    /// Every live object's id (for tests and audits; O(slots)).
-    pub fn live_ids(&self) -> Vec<ObjId> {
+    /// Every live object's id (for tests and audits; O(slots); in blocks of the stated order, OD227 point 7).
+    pub fn live_ids(&self) -> ChunkVec<ObjId> {
         self.slots
             .iter()
             .enumerate()
@@ -751,7 +760,7 @@ impl<T: Object> Registry<T> {
             // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
             // rather than failing a destruction: KT9)
             if work.try_reserve(obj.held_count()).is_ok() {
-                obj.held(&mut work);
+                obj.held(&mut |r| work.push(r));
             }
             if let Some(peer) = obj.peer() {
                 if let Some(p) = self.get_mut(peer) {
@@ -829,6 +838,11 @@ impl<T: Object> Registry<T> {
         let want = self.live.saturating_add(self.promised).saturating_add(n);
         // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
         // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
+        self.reserve_tables(want)
+    }
+
+    /// Room in every table for `want` objects.
+    fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
         reserve_to(&mut self.slots, want)?;
         reserve_to(&mut self.free, want)?;
         reserve_to(&mut self.credits, want)?;
@@ -874,7 +888,7 @@ impl<T: Object> Registry<T> {
     /// The destroyed objects whose destruction needs work from the owner (since the last
     /// call), oldest first. Call after any operation that can destroy objects: `release`,
     /// `sweep`, closing handles, draining a table.
-    pub fn drain_dead(&mut self) -> Vec<T> {
+    pub fn drain_dead(&mut self) -> ChunkVec<T> {
         // (the graveyard keeps its capacity: the empty twin takes its place, and `recycle` brings the emptied one back)
         // (the twin was sized like the graveyard by `reserve_one`)
         core::mem::swap(&mut self.graveyard, &mut self.spare);
@@ -882,7 +896,7 @@ impl<T: Object> Registry<T> {
     }
 
     /// Give a vector from `drain_dead` back once it is empty, so the next destruction does not allocate.
-    pub fn recycle(&mut self, mut v: Vec<T>) {
+    pub fn recycle(&mut self, mut v: ChunkVec<T>) {
         v.clear();
         if v.capacity() > self.graveyard.capacity() {
             core::mem::swap(&mut self.graveyard, &mut v);
@@ -1083,7 +1097,7 @@ impl<T: Object> Registry<T> {
                 self.scan = refs;
                 continue;
             }
-            obj.held(&mut refs);
+            obj.held(&mut |r| refs.push(r));
             for &r in &refs {
                 self.shade(r);
             }
@@ -1097,7 +1111,8 @@ impl<T: Object> Registry<T> {
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
     fn free_some(&mut self, left: usize) -> bool {
         let end = self.slots.len().min(self.cursor.saturating_add(left));
-        let mut dropped_refs: Vec<ObjId> = Vec::new();
+        // (a doomed channel can hold thousands: blocks of the stated order, not one, OD227 point 7)
+        let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
         let mut peers: Vec<ObjId> = Vec::new();
         let mut abandoned = false;
         for index in self.cursor..end {
@@ -1140,7 +1155,12 @@ impl<T: Object> Registry<T> {
         clippy::expect_used,
         clippy::indexing_slicing
     )] // INVARIANT: the slot holds a live object (checked by the caller), so `live` is at least 1
-    fn doom_slot(&mut self, index: u32, dropped_refs: &mut Vec<ObjId>, peers: &mut Vec<ObjId>) {
+    fn doom_slot(
+        &mut self,
+        index: u32,
+        dropped_refs: &mut ChunkVec<ObjId>,
+        peers: &mut Vec<ObjId>,
+    ) {
         let slot = &mut self.slots[index as usize];
         let id = ObjId {
             index,
@@ -1169,7 +1189,7 @@ impl<T: Object> Registry<T> {
         // The references a doomed object holds go away with it. Those to other doomed
         // objects are moot; those to survivors must be given back, or the survivor
         // could never be freed.
-        obj.held(dropped_refs);
+        obj.held(&mut |r| dropped_refs.push(r));
         if let Some(peer) = obj.peer() {
             peers.push(peer);
         }

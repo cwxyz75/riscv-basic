@@ -408,6 +408,8 @@ fn large_alloc(layout: Layout) -> *mut u8 {
         "a class-N heap request of {} bytes: class N takes at most one frame",
         layout.size()
     );
+    #[cfg(debug_assertions)]
+    run_rules(order, layout.size());
     let pfn = if (HEADROOM_HINT.load(Ordering::Relaxed) as u64) < n && may_take_jobs() {
         // (too little headroom, and this hart may take `JOBS`: what is lacking is charged in the same section as the take, so the frame
         // ledger's audit, which holds `JOBS` and `HEAP`, sees both or neither; OD227)
@@ -647,6 +649,50 @@ pub fn nofail<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     me.nofail_depth.fetch_sub(1, Ordering::Relaxed);
     r
+}
+
+/// Run `f`, which may ask the heap for a block above the stated order (`kcore::chunkvec::BLOCK_ORDER`, OD227 point 7): a buffer that lives for
+/// one call (a program's image or a segment's copy, a self-test's), never a table that grows with the system, which is a `ChunkVec` and asks
+/// for no block above it. Outside such a scope a debug kernel panics at a run above the stated order (`run_rules`). Interrupts are off for
+/// `f`, so the count is this hart's for the whole of it: wrap the allocation, not the work. Each use is counted by the docs check
+/// (`scripts/check_docs.py`), so the exceptions cannot grow silently.
+pub fn transient<R>(f: impl FnOnce() -> R) -> R {
+    irq::off(|| {
+        let me = crate::percpu::this();
+        me.transient_depth.fetch_add(1, Ordering::Relaxed);
+        let r = f();
+        me.transient_depth.fetch_sub(1, Ordering::Relaxed);
+        r
+    })
+}
+
+/// A debug kernel's checks of a run of `order` (for a request of `size` bytes), with interrupts off (OD227):
+///
+/// * point 7: no run above the stated order outside `transient`: the long-lived tables are in blocks of at most it (`ChunkVec`), so a larger
+///   run is a table that grows as one block, which a fragmented machine may not have room for although the commit has;
+/// * point 3: no class-R run larger than the headroom's low mark where this hart may not take `JOBS`: such a run is paid from the headroom
+///   alone, and the headroom is only kept above the low mark (`at_jobs`), so a larger one could be refused while the commit has room. Every
+///   run of the stated order or less fits (16 frames against 512).
+#[cfg(debug_assertions)]
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a kernel bug (the run's caller), never a user's doing
+fn run_rules(order: usize, size: usize) {
+    use kcore::chunkvec::{run_rule, RunBreak};
+    let transient = crate::percpu::this()
+        .transient_depth
+        .load(Ordering::Relaxed)
+        != 0;
+    match run_rule(order, transient, class_here() == Class::R, may_take_jobs(), HEADROOM_LOW) {
+        Ok(()) => {}
+        Err(RunBreak::AboveOrder) => panic!(
+            "a heap run of order {order} ({size} bytes) outside heap::transient: a table that grows as one block past the stated order (OD227 point 7) {}",
+            crate::Trace
+        ),
+        Err(RunBreak::BeyondHeadroom) => panic!(
+            "a heap run of {size} bytes where JOBS cannot be taken: larger than the headroom's low mark, it could be refused with room in the commit (OD227) {}",
+            crate::Trace
+        ),
+    }
 }
 
 #[global_allocator]

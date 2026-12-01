@@ -131,7 +131,7 @@ fn check(set: &SlotSet, m: &Mock, live: &BTreeSet<u32>, seed: u64, step: usize) 
             "{at}: slot {s} in use or free holds no frames"
         );
     }
-    for &s in unmapped {
+    for &s in &unmapped {
         assert_eq!(m.st[s as usize], St::Tables, "{at}: unmapped slot {s}");
     }
     for s in set.next()..m.st.len() as u32 {

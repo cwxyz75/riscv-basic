@@ -37,7 +37,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         copies.push(if parsed.pie && !parsed.relocs.is_empty() {
             let bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
             let mut copy = Vec::new();
-            copy.try_reserve_exact(bytes.len())
+            crate::heap::transient(|| copy.try_reserve_exact(bytes.len()))
                 .map_err(|_| LoadError::NoMemory)?;
             copy.extend_from_slice(bytes);
             Some(copy)

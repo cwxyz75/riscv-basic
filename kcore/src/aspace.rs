@@ -469,7 +469,7 @@ struct Vmo {
     /// The node this one inherits from (MM8): a page it has not committed itself is found there, window `offset`.
     parent: Option<Link>,
     /// Nodes that have this one as their parent (a hidden node has two or more: with one left it is merged into it).
-    children: alloc::vec::Vec<u64>,
+    children: crate::chunkvec::ChunkVec<u64>,
     /// Pages `0 .. inherit` that this node has not committed are found in the parent; the rest read as zeros (a child that was shrunk and
     /// grown again, or decommitted past what its parent shows).
     inherit: u64,
@@ -798,10 +798,11 @@ struct DyingVmo {
 /// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
 /// memory as VMOs are made (2048 to 4096 slots is 1.3 MiB, and the old block is alive while the new one is made): a heap that is fragmented has no such
 /// hole while it has many times that much free, and `thread_spawn` found it so in a release kernel (T297). A chunk is `SLOT_CHUNK` slots, whatever
-/// the table's size, so the largest block it asks for is a few tens of KiB (the list of chunks is a pointer each).
+/// the table's size, so the largest block it asks for is a few tens of KiB (the list of chunks is a pointer and two words each, itself in blocks of
+/// the stated order: OD227 point 7).
 #[derive(Default)]
 struct SlotTable {
-    chunks: alloc::vec::Vec<alloc::vec::Vec<VmoSlot>>,
+    chunks: crate::chunkvec::ChunkVec<alloc::vec::Vec<VmoSlot>>,
     len: usize,
     /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
     /// must not hold a 27 KiB chunk).
@@ -824,8 +825,8 @@ const FAMILY_CHUNK: usize = 1;
 const SLOT_CHUNK: usize = 64;
 
 /// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for (OD203, T305 A; `kcore/tests/vmo_table_alloc.rs`
-/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, so it stays below a chunk up to about 65,000 VMOs and grows past it
-/// slowly (48 KiB at 2,048 chunks).
+/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, in blocks of at most 64 KiB (`chunkvec::BLOCK_BYTES`, OD227 point 7)
+/// however many VMOs there are.
 pub const VMO_SLOT_CHUNK_BYTES: usize = SLOT_CHUNK * core::mem::size_of::<VmoSlot>();
 
 impl SlotTable {
@@ -867,11 +868,14 @@ impl SlotTable {
             n <= SLOT_CHUNK,
             "a reservation covers at most a store's chunk"
         );
-        let no_memory = |_| abi::status::Status::NoMemory;
         while self.chunks.len() * size - self.len < n {
-            self.chunks.try_reserve(1).map_err(no_memory)?;
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| abi::status::Status::NoMemory)?;
             let mut chunk = alloc::vec::Vec::new();
-            chunk.try_reserve_exact(size).map_err(no_memory)?;
+            chunk
+                .try_reserve_exact(size)
+                .map_err(|_| abi::status::Status::NoMemory)?;
             self.chunks.push(chunk);
         }
         Ok(())
@@ -1559,7 +1563,7 @@ impl Vmos {
             committed,
             resizable: false,
             parent: None,
-            children: alloc::vec::Vec::new(),
+            children: crate::chunkvec::ChunkVec::new(),
             hidden: false,
             had_parent: false,
             maps: crate::fmap::FMap::new(),
@@ -1590,7 +1594,7 @@ impl Vmos {
             committed: PageMap::from_run(pages, first),
             resizable: false,
             parent: None,
-            children: alloc::vec::Vec::new(),
+            children: crate::chunkvec::ChunkVec::new(),
             hidden: false,
             had_parent: false,
             maps: crate::fmap::FMap::new(),
@@ -2471,10 +2475,10 @@ impl Vmos {
         source: u64,
         mode: ChildMode,
         reuse: bool,
-    ) -> Result<alloc::vec::Vec<u64>, VmoError> {
+    ) -> Result<crate::chunkvec::ChunkVec<u64>, VmoError> {
         let no_memory = |_| VmoError::NoMemory;
         // the lists the attach will push to, and the one a new hidden node will own (kept in the child until then)
-        let mut stash: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut stash: crate::chunkvec::ChunkVec<u64> = crate::chunkvec::ChunkVec::new();
         match mode {
             ChildMode::Private => {
                 let v = Self::vmo_in(&mut self.slots, source).ok_or(VmoError::Gone)?;
@@ -2489,7 +2493,7 @@ impl Vmos {
                 hv.children.try_reserve(1).map_err(no_memory)?;
             }
             ChildMode::Snapshot => {
-                stash.try_reserve_exact(2).map_err(no_memory)?;
+                stash.try_reserve(2).map_err(|_| VmoError::NoMemory)?;
                 // (the old parent's list has the source in it, which the hidden node replaces: no growth)
             }
         }
@@ -2502,7 +2506,7 @@ impl Vmos {
         &mut self,
         job: JobId,
         pages: u64,
-        stash: alloc::vec::Vec<u64>,
+        stash: crate::chunkvec::ChunkVec<u64>,
         (hidden_floor_paid, hidden_frames_paid): (u64, u64),
     ) -> u64 {
         self.place(Vmo {
@@ -2670,7 +2674,7 @@ impl Vmos {
     fn place_hidden(
         &mut self,
         source: u64,
-        children: alloc::vec::Vec<u64>,
+        children: crate::chunkvec::ChunkVec<u64>,
         (floor, charge): (u64, u64),
     ) -> u64 {
         let Some(v) = Self::vmo_in(&mut self.slots, source) else {

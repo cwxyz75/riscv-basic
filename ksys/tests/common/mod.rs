@@ -309,7 +309,7 @@ pub fn cleanup_keep(w: &mut World) -> kcore::object::Dirty {
         if dead.is_empty() && round > 0 {
             break;
         }
-        for o in dead.drain(..) {
+        for o in dead.drain_all() {
             match o {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
@@ -362,7 +362,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     for &id in &ids {
         let mut held = Vec::new();
         if let Some(obj) = w.objs.get(id) {
-            obj.held(&mut held);
+            obj.held(&mut |r| held.push(r));
             if let Some(p) = obj.peer() {
                 if !w.objs.is_alive(p) {
                     // (a peer end that has been destroyed is forgotten by the survivor: it must not still be named)
@@ -389,7 +389,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     }
     // the ledger: a job's usage, less the credits of destroyed objects that are still owed (the audit does not apply them: a call that forgot to settle must not pass),
     // is exactly what live objects charged to it or below hold
-    let owed: Vec<(JobId, usize, u64)> = w.objs.pending_credits().to_vec();
+    let owed: Vec<(JobId, usize, u64)> = w.objs.pending_credits().copied().collect();
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
