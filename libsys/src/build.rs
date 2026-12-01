@@ -47,6 +47,16 @@ pub fn source() -> String {
             ));
             continue;
         }
+        if number == abi::syscall::PORT_WAIT {
+            // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record, in a 32-byte frame on the caller's
+            // stack (the record, and `a3`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
+            // values are 0. The kernel has no `port_wait` of its own (its old number answers BAD_SYSCALL)
+            s.push_str(&std::format!(
+                "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    addi sp, sp, -32\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size {sym}, .-{sym}\n",
+                many = abi::syscall::PORT_WAIT_MANY,
+            ));
+            continue;
+        }
         s.push_str(&std::format!(
             "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    li a7, {number}\n    ecall\n    ret\n    .size {sym}, .-{sym}\n"
         ));
@@ -160,6 +170,20 @@ pub fn check(bytes: &[u8]) -> Result<(), String> {
             .ok_or_else(|| std::format!("the stub {sym} is outside the code segment"))?;
         if code.windows(4).step_by(2).any(|w| w == [0x73, 0, 0, 0]) {
             return Err(std::format!("the stub {sym} enters the kernel"));
+        }
+    }
+    // what the library computes itself (KERNEL-V1-SPEC 3.1: `clock_get` and `abi_version` make no kernel entry; OD158 (3), T313: the kernel no
+    // longer answers `clock_get`'s number): no `ecall` in their code
+    for sym in ["sys_clock_get", "sys_abi_version"] {
+        let s = img
+            .lookup(sym)
+            .ok_or_else(|| std::format!("no symbol {sym}"))?;
+        let code = bytes
+            .get(s.value as usize..(s.value + s.size) as usize)
+            .filter(|c| s.size > 0 && (s.value + s.size) as usize <= len && !c.is_empty())
+            .ok_or_else(|| std::format!("{sym} is outside the code segment"))?;
+        if code.windows(4).step_by(2).any(|w| w == [0x73, 0, 0, 0]) {
+            return Err(std::format!("{sym} enters the kernel"));
         }
     }
     img.lookup("sys_raw").ok_or("no symbol sys_raw")?;

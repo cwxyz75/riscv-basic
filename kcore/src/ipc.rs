@@ -395,17 +395,15 @@ pub fn settle(reg: &mut Kobjs, jobs: &mut Jobs) {
 }
 
 /// Room for `n` new objects with `n` handles each in `table` (OD188): QUOTA when the process's handle table is full (its own limit), NO_MEMORY
-/// when the machine has none to give (the table cannot allocate, or the kernel's object cap is reached). Nothing changes on `Err`.
+/// when the machine has none to give (the table cannot allocate, the kernel's object cap is reached, or the koids left would not cover `n`:
+/// `Registry::admit`, CNT1). Nothing changes on `Err`.
 fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Status> {
     if table.room() < n {
         return Err(Status::Quota);
     }
-    // (the promised objects count: their room is kept, T257)
-    if table.reserve(n).is_err()
-        || reg.live().saturating_add(reg.promised()).saturating_add(n) > reg.cap()
-    {
-        return Err(Status::NoMemory);
-    }
+    // (the promised objects count: their room is kept, T257; and so do the koids left, CNT1)
+    reg.admit(n)?;
+    table.reserve(n).map_err(|_| Status::NoMemory)?;
     Ok(())
 }
 

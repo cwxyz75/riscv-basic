@@ -166,6 +166,10 @@ pub struct FamSlots {
     next: crate::chunkvec::ChunkVec<u32>,
     free_head: u32,
     live: usize,
+    /// The generation a slot made from now on starts at (0, except in a test that reaches the end of the generations: `set_first_generation`).
+    first_gen: u32,
+    /// Slots retired at the end of their generations (CNT1; never reused).
+    retired: usize,
 }
 
 impl FamSlots {
@@ -196,7 +200,7 @@ impl FamSlots {
                 i
             }
             None => {
-                self.gens.push((0, false));
+                self.gens.push((self.first_gen, false));
                 self.next.push(0);
                 self.gens.len() - 1
             }
@@ -216,6 +220,7 @@ impl FamSlots {
         g.1 = false;
         self.live -= 1;
         if g.0 == TAG_GEN_MAX {
+            self.retired += 1;
             return; // (retired: its tags stay invalid for ever)
         }
         g.0 += 1;
@@ -245,6 +250,17 @@ impl FamSlots {
     /// Families alive.
     pub fn live(&self) -> usize {
         self.live
+    }
+
+    /// Slots retired at the end of their generations (CNT1).
+    pub fn retired(&self) -> usize {
+        self.retired
+    }
+
+    /// For test builds (`ff=vmotag:<n>`, CNT1): slots made from now on start at generation `gen` (at most the last one), so the retirement
+    /// of an exhausted slot is reached in a few reuses.
+    pub fn set_first_generation(&mut self, gen: u32) {
+        self.first_gen = gen.min(TAG_GEN_MAX);
     }
 
     /// For tests (CNT1): the slots made from now on start at generation `gen` (the retirement of an exhausted slot is reached in a few reuses).

@@ -68,6 +68,45 @@ fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
     )
 }
 
+/// T261 A5 (CNT1), the end-of-range counter boot (`shard=e`, `make os-ktest-counters-end`), after the suite: the suite's one test has driven
+/// user thread creation to its refusal, so the thread ids are within the margin of their end (`thread::user_thread_ids_left` is false). Kernel
+/// threads are still made from the margin: eight of them get distinct ids, each above every id issued before, and every one is joined. The FP
+/// and vector token counters have reached their end (the suite's FP and vector processes ran past it).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+pub fn counters_stop_at_the_end() -> Outcome {
+    ensure(
+        !thread::user_thread_ids_left(),
+        "the thread ids are not within the margin of their end: the boot's ff=tid or the suite's test did not get there",
+    )?;
+    ensure(
+        thread::tid_headroom(64),
+        "no room left for the kernel's own threads",
+    )?;
+    let before = thread::tids().into_iter().max().unwrap_or(0);
+    let made: Vec<_> = (0..8)
+        .map(|_| thread::spawn("end", NORMAL, |_| {}, 0))
+        .collect();
+    let joined = made.iter().filter(|&&t| thread::join(t)).count();
+    ensure(
+        made.windows(2).all(|w| w[0] < w[1]) && made[0] > before,
+        &format!("thread ids at the end {made:?}, after {before}: not distinct and increasing"),
+    )?;
+    ensure(joined == 8, &format!("{joined} of 8 joined"))?;
+    ensure(
+        made[7] > u64::MAX - 4096,
+        &format!(
+            "the last id {:#x} is not within the margin of the end",
+            made[7]
+        ),
+    )?;
+    // the suite's FP and vector processes ran past the end of the token counters
+    ensure_eq(
+        crate::fp::tokens_exhausted(),
+        (true, true),
+        "the FP and vector token counters reached their end",
+    )
+}
+
 /// T284, the host-stall injector's self-test, run only when the harness stops the emulator on purpose (`hoststall=<ms>:<period>` on
 /// the kernel line, from `OS_HOST_STALL`; at least 5 ms, so that an ordinary 1 ms sleep cannot pass for one): the guest must see a stall
 /// land. With every hart keeping a deadline near (`pause::watch`), it sleeps 1 ms at a time; a sleep across which the `time` counter

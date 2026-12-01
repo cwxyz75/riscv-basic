@@ -827,17 +827,14 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
 /// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
 pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
-/// How many times the kernel answered `clock_get` (AB7: the system library computes it in user mode, so a program's reads add nothing; a test reads this to see it).
-static CLOCK_TRAPS: AtomicU64 = AtomicU64::new(0);
+/// System calls the kernel refused as no call (BAD_SYSCALL, `debug_stat` 131): a number no call has, a retired one, or one the system library
+/// answers in user mode and the kernel does not (`clock_get`, `port_wait`: OD158 (3), T313). Counted after the reply, from its status, so that
+/// no call's own path pays for it.
+static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// Count one `clock_get` the kernel answered.
-pub fn note_clock_trap() {
-    CLOCK_TRAPS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// The `clock_get` calls the kernel has answered (`debug_stat` 131).
-pub fn clock_traps() -> u64 {
-    CLOCK_TRAPS.load(Ordering::Relaxed)
+/// The calls refused as no call since boot (`debug_stat` 131).
+pub fn unknown_calls() -> u64 {
+    UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
 
 /// How much of the reachability sweep one creating call does (MM10): up to this many slices of this many marked objects or slots each.
@@ -1357,6 +1354,9 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
             None => object_call(frame, n, a),
         }
     }
+    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code()) {
+        UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     settle_handle_table(growth_at_entry);
 }
@@ -1384,10 +1384,6 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
-        nr::CLOCK_GET => {
-            note_clock_trap();
-            frame.set_return(0, Some(thread::now_ns()), None)
-        }
         // (IOMMU6) the device-domain calls: phases under the object lock, `IOMMU` and the memory locks, and the fence waits with none
         nr::IODOMAIN_CREATE
         | nr::IODOMAIN_MAP
@@ -1466,13 +1462,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
             crate::iommu::first_wait(a[0]);
             object_wait(a)
         }
-        nr::PORT_WAIT => {
-            // (a poll moves the port's cursor, which counts as a touch)
-            let r = port_wait(a);
-            commit_wake();
-            r
-        }
         nr::PORT_WAIT_MANY => {
+            // (a poll moves the port's cursor, which counts as a touch)
             let r = port_wait_many(a);
             commit_wake();
             r

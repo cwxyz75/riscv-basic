@@ -457,13 +457,14 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     crate::latency::off_end(span, core::panic::Location::caller());
 }
 
-/// `clock_get`, `thread_yield` (L12c) and `futex_wake` (L14) from user mode without the big kernel lock. False: not one of those, or the return is not
+/// `thread_yield` (L12c), `futex_wake` (L14) and `futex_wait` (L19) from user mode without the big kernel lock (`clock_get` makes no kernel entry:
+/// the system library computes it, and the kernel answers its old number BAD_SYSCALL, OD158 (3)). False: not one of those, or the return is not
 /// quiet (a kill or stop to look for) or dirty FP or vector registers could not be saved without the lock (`fp::light_save`): the full path.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sepc + 4 steps past an ecall
 fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
     use abi::syscall as nr;
     let n = frame.arg(17) as usize;
-    if (n != nr::CLOCK_GET && n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
+    if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
         || !crate::fp::light_save(frame)
         || !crate::user::user_return_is_quiet()
         || !crate::user::call_from_library(frame.pc())
@@ -471,10 +472,7 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         return false;
     }
     frame.sepc += 4; // past the ecall
-    if n == nr::CLOCK_GET {
-        crate::user::note_clock_trap();
-        frame.set_return(0, Some(crate::thread::now_ns()), None);
-    } else if n == nr::FUTEX_WAIT {
+    if n == nr::FUTEX_WAIT {
         // L19, T213: the whole call with no big lock, from the translation of the word to the wake; false: nothing was done (or the wait ended
         // for a reason the full path reports), and the call starts again there
         if !crate::user::futex_wait_quiet(frame) {
@@ -533,7 +531,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     // An inter-hart interrupt (an external one carrying only message 1, `external_trap`) takes the lock only when it has scheduling to do; a secondary
     // hart's timer before the scheduler exists touches nothing shared.
     let light = cause == (1 << 63) | 5 && !ready;
-    // L12c, L14: `clock_get`, `thread_yield` and `futex_wake` from user mode need no big lock (a yield takes it only to switch), when the return is quiet
+    // L12c, L14, L19: `thread_yield`, `futex_wake` and `futex_wait` from user mode need no big lock (a yield takes it only to switch), when the return is quiet
     // (no kill or stop recorded) and the user's FP state is not dirty.
     if from_user && cause == 8 && ready && lock_free_syscall(frame) {
         // handled

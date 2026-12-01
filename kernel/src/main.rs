@@ -226,8 +226,16 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             Err(detail) => tally.record("a_host_stall_is_seen_by_the_guest", Err(&detail)),
         }
     }
+    // (T261 A5: the end-of-range counter boot, `shard=e`, runs none of the kernel's own scheduler and SMP tests: they make kernel threads
+    // without the user threads' margin, which the boot's thread ids do not have room for; it runs its own test after the suite)
     #[cfg(not(feature = "release"))]
-    for (name, test) in sched_tests::TESTS.iter().chain(sched_tests::PRIORITY_TESTS) {
+    let end_of_range = dtb::boot_arg_present("shard=e");
+    #[cfg(not(feature = "release"))]
+    for (name, test) in sched_tests::TESTS
+        .iter()
+        .chain(sched_tests::PRIORITY_TESTS)
+        .filter(|_| !end_of_range)
+    {
         match test() {
             Ok(()) => tally.record(name, Ok(())),
             Err(detail) => tally.record(name, Err(&detail)),
@@ -256,7 +264,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     #[cfg(feature = "fatal-trap-demo")]
     arch::illegal_instruction();
     #[cfg(not(feature = "release"))]
-    for (name, test) in smp_tests::TESTS.iter() {
+    for (name, test) in smp_tests::TESTS.iter().filter(|_| !end_of_range) {
         match test() {
             Ok(()) => tally.record(name, Ok(())),
             Err(detail) => tally.record(name, Err(&detail)),
@@ -274,6 +282,13 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         match outcome {
             Ok(()) => tally.record(name, Ok(())),
             Err(detail) => tally.record(name, Err(detail)),
+        }
+    }
+    #[cfg(not(feature = "release"))]
+    if end_of_range {
+        match sched_tests::counters_stop_at_the_end() {
+            Ok(()) => tally.record("counters_stop_at_the_end", Ok(())),
+            Err(detail) => tally.record("counters_stop_at_the_end", Err(&detail)),
         }
     }
     #[cfg(feature = "latency-trace")]

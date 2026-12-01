@@ -71,37 +71,7 @@ pub fn object_wait_report(
     }
 }
 
-// ---- port_wait ----
-
-/// `port_wait(port, deadline)`.
-pub fn port_wait_check(a: [u64; 6]) -> Result<(Handle, u64), Status> {
-    Ok((Handle(a[0]), a[1]))
-}
-
-/// One poll of the port: the key and observed signals of a ready binding, or `None`.
-pub fn port_poll(
-    us: &mut UserState,
-    jobs: &mut Jobs,
-    me: u64,
-    h: Handle,
-) -> Result<Option<(u64, u32)>, Status> {
-    let UserState { objs, procs, .. } = us;
-    let p = procs.get(&me).ok_or(Status::BadState)?;
-    ipc::port_poll_in(objs, &p.handles, h, jobs)
-}
-
-/// How `port_wait` reports: the binding it found, else INTERRUPTED if the interrupt flag was taken, else TIMED_OUT.
-pub fn port_wait_report(
-    got: Option<(u64, u32)>,
-    deadline: u64,
-    take_interrupt: impl FnOnce() -> bool,
-) -> Reply {
-    match got {
-        Some((key, observed)) => Ok((Some(key), Some(u64::from(observed)))),
-        None if deadline != 0 && take_interrupt() => fail(Status::Interrupted),
-        None => fail(Status::TimedOut),
-    }
-}
+// ---- port_wait_many (`port_wait` is the system library's wrapper of it, OD158 (3)) ----
 
 /// `port_wait_many(port, buffer, capacity, deadline)` (AB4): the handle and deadline, after the capacity (1 to `PORT_PACKETS_MAX`) is checked.
 pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64), Status> {

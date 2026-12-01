@@ -540,6 +540,7 @@ fn hart_idle_step() -> bool {
             crate::kmem::flush_frame_cache();
             crate::arch::tlb_flush_all();
             me.online.store(false, Ordering::SeqCst);
+            crate::user::publish_harts_online(); // (T236: the data page's count, after the flag and before the caller sees Offline)
             crate::pause::forget_armed(); // (T287: what it armed before going offline must not read as overdue when it comes back)
             me.hart_state.store(HART_OFFLINE, Ordering::Release);
             false
@@ -549,6 +550,7 @@ fn hart_idle_step() -> bool {
             crate::arch::icache_flush_local(); // (code may have changed while this hart was out of the `fence.i` set)
             sched().finish_online(hart(), now_ns());
             me.online.store(true, Ordering::SeqCst);
+            crate::user::publish_harts_online(); // (T236: as above, before the caller sees Online)
             me.hart_state.store(HART_ONLINE, Ordering::Release);
             false
         }
@@ -689,6 +691,12 @@ fn default_affinity() -> Option<usize> {
 /// creations that can be in flight between the check and the spawn (one per hart).
 pub fn user_thread_ids_left() -> bool {
     sched().tid_headroom(4096)
+}
+
+/// (self-test, the end-of-range boot, T261 A5) Is there room for `margin` more thread ids of any kind?
+#[cfg(not(feature = "release"))]
+pub fn tid_headroom(margin: u64) -> bool {
+    sched().tid_headroom(margin)
 }
 
 /// Create a thread that may run on any hart, whatever the default is.
@@ -1980,7 +1988,7 @@ pub fn wake_stat(which: u64) -> u64 {
         127 => u64::from(cfg!(feature = "sched-round-robin")),
         // (HD2: is `aslr=off` in force?)
         128 => u64::from(crate::entropy::aslr_off()),
-        131 => crate::user::clock_traps(),
+        131 => crate::user::unknown_calls(),
         // (KT9: 1 when this kernel has the allocation-failure hooks, `debug_stat` 200 to 202)
         203 => u64::from(cfg!(feature = "fault-alloc")),
         // (132, the T243 report, is answered by `user::trap::debug_stat_call` itself: it prints the user state its closure holds)
@@ -2010,7 +2018,7 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
         13 => {
             if crate::dtb::boot_arg_present("shard=a") {
                 1
@@ -2018,6 +2026,8 @@ pub fn wake_stat(which: u64) -> u64 {
                 2
             } else if crate::dtb::boot_arg_present("shard=x") {
                 5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
+            } else if crate::dtb::boot_arg_present("shard=e") {
+                6 // (the end-of-range counter boot, T261 A5: the suite runs its one test that drives the counters to their ends)
             } else if crate::dtb::boot_arg_present("shard=k") {
                 // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
                 if crate::dtb::boot_arg_present("kfast") {

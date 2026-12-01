@@ -66,7 +66,8 @@ impl Lib<'_> {
         let (status, a1): (usize, usize);
         let a2: usize;
         // SAFETY: `f` is the address of a function in the library the kernel mapped (read-only, executable): it makes the call and returns, touching only
-        // `a7` and the result registers (the ABI preserves the rest), which `clobber_abi` and the outputs declare.
+        // `a7` and the result registers (the ABI preserves the rest), which `clobber_abi` and the outputs declare, and a frame of its own below `sp` (given back before it returns;
+        // the block does not say `nostack`).
         unsafe {
             asm!(
                 "jalr {f}",
@@ -79,7 +80,7 @@ impl Lib<'_> {
                 in("a5") args[5],
                 in("a6") a6,
                 clobber_abi("C"),
-                options(nostack),
+                // (no `nostack`: a library function may use the stack, as `sys_port_wait` does, T313)
             );
         }
         Ret {

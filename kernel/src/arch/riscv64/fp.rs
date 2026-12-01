@@ -521,8 +521,9 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
         Some(match s.threads.get_mut(&tid) {
             Some(t) => {
                 // (asked before the load: afterwards the hart holds the thread's state whatever it held)
-                let was_held = s.harts[hart()].holds(t);
-                let fs = s.harts[hart()].return_to_user(t, &mut HartUnit);
+                // (a state with no token, CNT1, is never "held": the frame's Dirty says the unit has it, unsaved)
+                let was_held = s.harts[hart()].holds(t) || t.token() == Some(kcore::fp::NO_TOKEN);
+                let fs = s.harts[hart()].return_to_user_unsaved(t, &mut HartUnit, fsb == FS_DIRTY);
                 claim(t, &mut s.harts, tid, hart(), true);
                 // dirty state still in the unit (a trap that skipped `trap_entry`) is the thread's own
                 debug_assert!(
@@ -539,8 +540,9 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     } else {
         Some(match s.vthreads.get_mut(&tid) {
             Some(t) => {
-                let was_held = s.vharts[hart()].holds(t);
-                let vs = s.vharts[hart()].return_to_user(t, &mut VecHartUnit);
+                let was_held = s.vharts[hart()].holds(t) || t.token() == Some(kcore::fp::NO_TOKEN);
+                let vs =
+                    s.vharts[hart()].return_to_user_unsaved(t, &mut VecHartUnit, vsb == VS_DIRTY);
                 claim(t, &mut s.vharts, tid, hart(), false);
                 debug_assert!(
                     vsb != VS_DIRTY || was_held,
@@ -696,6 +698,15 @@ pub fn thread_gone(tid: u64) {
 }
 
 /// How many threads hold FP or vector state (the end-of-suite leak check: none may survive their process).
+/// (the end-of-range boot, T261 A5) Have the FP and the vector token counters handed out their last token (`kcore::fp::Tokens::exhausted`)?
+#[cfg(not(feature = "release"))]
+pub fn tokens_exhausted() -> (bool, bool) {
+    crate::irq::without(|| {
+        let s = state();
+        (s.tokens.exhausted(), s.vtokens.exhausted())
+    })
+}
+
 pub fn entry_count() -> usize {
     crate::irq::without(|| {
         let s = state();

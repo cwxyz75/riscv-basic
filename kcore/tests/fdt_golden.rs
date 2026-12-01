@@ -39,6 +39,69 @@ fn the_aia_board_has_no_plic_but_the_same_slots() {
     assert_eq!(fdt::virtio_mmio(&nodes).len(), 8);
 }
 
+/// OD158 (4), T261 B1: the cache-block sizes the data page publishes come from the harts' nodes. The expectations are what `dtc -I dtb -O dts`
+/// prints for the fixtures (`riscv,cbom-block-size = <0x40>` and `riscv,cboz-block-size = <0x40>` on every `cpu@N`). The two refusing trees are
+/// `virt-aia-smp4.dtb` through `dtc` with one line changed: `cpu@2` without its `riscv,cbom-block-size`, and `cpu@1` with
+/// `riscv,cboz-block-size = <0x80>`.
+#[test]
+fn cache_block_sizes_come_from_every_hart_and_must_agree() {
+    let want = fdt::CacheBlocks { cbom: 64, cboz: 64 };
+    for (name, blob) in [
+        ("virt", VIRT),
+        ("virt-aia", AIA),
+        (
+            "virt-aia-smp4",
+            &include_bytes!("fixtures/virt-aia-smp4.dtb")[..],
+        ),
+        (
+            "virt-rva23s64",
+            &include_bytes!("fixtures/virt-rva23s64.dtb")[..],
+        ),
+    ] {
+        let nodes = fdt::parse(blob).unwrap();
+        assert_eq!(fdt::cache_block_sizes(&nodes), Ok(want), "{name}");
+    }
+    let missing = fdt::parse(include_bytes!("fixtures/virt-aia-smp4-cbom-missing.dtb")).unwrap();
+    assert_eq!(
+        fdt::cache_block_sizes(&missing),
+        Err(fdt::CacheBlockError::Missing {
+            hart: 2,
+            prop: "riscv,cbom-block-size"
+        })
+    );
+    let differs = fdt::parse(include_bytes!("fixtures/virt-aia-smp4-cboz-differs.dtb")).unwrap();
+    assert_eq!(
+        fdt::cache_block_sizes(&differs),
+        Err(fdt::CacheBlockError::Differ {
+            hart: 1,
+            prop: "riscv,cboz-block-size",
+            size: 0x80,
+            first: 0x40
+        })
+    );
+    // a tree with no hart at all, and a hart whose size is not a power of two
+    let mut nodes = fdt::parse(VIRT).unwrap();
+    nodes.retain(|n| !n.path.starts_with("/cpus/cpu@"));
+    assert_eq!(
+        fdt::cache_block_sizes(&nodes),
+        Err(fdt::CacheBlockError::NoHarts)
+    );
+    let mut nodes = fdt::parse(VIRT).unwrap();
+    let cpu = nodes.iter_mut().find(|n| n.path == "/cpus/cpu@0").unwrap();
+    for (n, v) in cpu.props.iter_mut() {
+        if n == "riscv,cboz-block-size" {
+            *v = 48u32.to_be_bytes().to_vec();
+        }
+    }
+    assert_eq!(
+        fdt::cache_block_sizes(&nodes),
+        Err(fdt::CacheBlockError::Missing {
+            hart: 0,
+            prop: "riscv,cboz-block-size"
+        })
+    );
+}
+
 #[test]
 fn header_errors_are_reported() {
     assert_eq!(fdt::parse(&[]).err(), Some(FdtError::BadHeader));

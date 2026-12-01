@@ -37,12 +37,38 @@ fn page_contents() -> Page {
         time_mult: mult,
         time_shift: shift,
         page_size: 4096,
-        // RVA23 requires both extensions; the block sizes of the machines this runs on (QEMU `virt`) are 64 bytes
-        cbom_block: 64,
-        cboz_block: 64,
+        // (OD158 (4): from the device tree, every hart declaring the same, or the boot stopped: `dtb::require_extensions`)
+        cbom_block: u64::from(crate::dtb::cache_blocks().0),
+        cboz_block: u64::from(crate::dtb::cache_blocks().1),
         harts_online: crate::smp::online() as u64,
         flags: 0,
         time_base: base,
+    }
+}
+
+/// The direct-map address of the data page's `harts_online` word (0 until the page exists): the harts store their count there as they go
+/// offline and come back (T236, HT1), with no lock: one aligned store, which a program reads whole, the old count or the new.
+static HARTS_ONLINE_WORD: AtomicU64 = AtomicU64::new(0);
+
+/// Write the number of online harts into the data page (a hart that has just changed its own `online` flag, PM1; and the page's first
+/// write). Takes no lock: the offline path runs with interrupts off on a hart leaving the scheduler (no `VMO` or `FRAME` there).
+pub fn publish_harts_online() {
+    let at = HARTS_ONLINE_WORD.load(Ordering::Acquire);
+    if at == 0 {
+        return; // (no process has started yet: the page is written with the count when it is made)
+    }
+    // SAFETY: `at` is the direct-map address of an aligned word inside the data page's frame, which the library's VMO holds for ever (it is
+    // never released, decommitted or moved): the frame stays this page's. Programs map it read-only; the kernel's only writes are these
+    // whole-word atomic stores (one hart at a time changes, `hart_set_online`; the page's first write is over before the address is published).
+    let word = unsafe { &*(at as *const AtomicU64) };
+    // (two writers, the page's first write and a hart's change, may cross: each checks after its store that the count has not moved, so
+    // whichever stores last stores what the flags say; a flag changes before its hart stores)
+    loop {
+        let n = crate::smp::online() as u64;
+        word.store(n, Ordering::SeqCst);
+        if crate::smp::online() as u64 == n {
+            break;
+        }
     }
 }
 
@@ -87,6 +113,17 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
             k.vmos
                 .write(k.mm, k.jobs, id, 0, &page_contents().to_bytes())
                 .expect("memory for the library's data page");
+            // (T236: where its `harts_online` word is, for the harts' own stores as they go offline and come back; the VMO is the kernel's
+            // for ever and its page is committed, so the frame never changes)
+            let pfn = k
+                .vmos
+                .frame(id, 0)
+                .expect("the data page's frame, just written");
+            let word = kmem::direct_base() + (pfn << 12) + (libsys::page::HARTS_ONLINE * 8) as u64;
+            HARTS_ONLINE_WORD.store(word, Ordering::Release);
+            // (and the count again, after the address is published: a hart that changed between the page's write and the store above
+            // found no address, so its change is in this one)
+            publish_harts_online();
         }
         segs.push(ksys::LibSeg {
             vmo: id,

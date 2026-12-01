@@ -684,6 +684,68 @@ pub fn total_size(head: &[u8]) -> Option<usize> {
     Some(be32(head, 4)? as usize)
 }
 
+/// The cache-block sizes the harts declare (`riscv,cbom-block-size` for `cbo.clean`, `cbo.flush` and `cbo.inval`; `riscv,cboz-block-size` for
+/// `cbo.zero`), which the system library's data page publishes (AB7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBlocks {
+    pub cbom: u32,
+    pub cboz: u32,
+}
+
+/// Why the tree's cache-block sizes cannot be used (OD158 (4): the boot stops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheBlockError {
+    /// The tree describes no hart.
+    NoHarts,
+    /// Hart `hart` (its `reg`) has no such property, or one that is not one cell holding a power of two of at least 4 bytes.
+    Missing { hart: u32, prop: &'static str },
+    /// Hart `hart` declares `size` where the first hart declares `first`.
+    Differ {
+        hart: u32,
+        prop: &'static str,
+        size: u32,
+        first: u32,
+    },
+}
+
+/// The cache-block sizes every hart of the tree declares (OD158 (4)): every hart (`/cpus/...`, `device_type = "cpu"`) must have both
+/// properties, each one cell holding a power of two, and the same values as every other (OD132: the harts are alike). The first fault found
+/// is the error.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (`dtb::require_extensions` at boot keeps the two values)
+pub fn cache_block_sizes(nodes: &[Node]) -> Result<CacheBlocks, CacheBlockError> {
+    const PROPS: [&str; 2] = ["riscv,cbom-block-size", "riscv,cboz-block-size"];
+    let mut first: Option<[u32; 2]> = None;
+    for cpu in nodes.iter().filter(|n| crate::isa::is_cpu(n)) {
+        let hart = cpu.u32_prop("reg").unwrap_or(u32::MAX);
+        let mut sizes = [0u32; 2];
+        for (size, prop) in sizes.iter_mut().zip(PROPS) {
+            *size = cpu
+                .prop(prop)
+                .filter(|v| v.len() == 4)
+                .and_then(|_| cpu.u32_prop(prop))
+                .filter(|s| s.is_power_of_two() && *s >= 4)
+                .ok_or(CacheBlockError::Missing { hart, prop })?;
+        }
+        match first {
+            None => first = Some(sizes),
+            Some(f) => {
+                for ((&size, &want), prop) in sizes.iter().zip(f.iter()).zip(PROPS) {
+                    if size != want {
+                        return Err(CacheBlockError::Differ {
+                            hart,
+                            prop,
+                            size,
+                            first: want,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let [cbom, cboz] = first.ok_or(CacheBlockError::NoHarts)?;
+    Ok(CacheBlocks { cbom, cboz })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

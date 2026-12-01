@@ -95,17 +95,6 @@ fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Re
     .map_err(|e| (e, None, None))
 }
 
-/// The calling process and the job ledger (`JOBS` alone, T304), for a `ksys` function that charges or credits and copies no user memory.
-fn in_process_jobs<R>(
-    f: impl FnOnce(&mut UserState, &mut kcore::job::Jobs, u64) -> Result<R, Status>,
-) -> Result<R, ReplyErr> {
-    locked_state(|s| {
-        let me = caller_pid(s)?;
-        f(s, kmem::jobs().jobs(), me)
-    })
-    .map_err(|e| (e, None, None))
-}
-
 /// The calling process, its address space and the machine's memory (`AS`, then a family at a time, `JOBS`, `FRAME`: a call's session, T305 B),
 /// for a `ksys` function that copies user memory (interrupts off, lock held).
 fn in_process_mem<R>(
@@ -489,29 +478,6 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     }
 }
 
-/// `port_wait(port, deadline)`: wait until a binding is ready (the port's READABLE signal),
-/// then report one in turn.
-pub(super) fn port_wait(a: [u64; 6]) -> Reply {
-    let (h, deadline) = ksys::port_wait_check(a).map_err(|e| (e, None, None))?;
-    let got = port_wait_until(h, deadline)?;
-    ksys::port_wait_report(got, deadline, take_interrupt)
-}
-
-/// `port_wait`'s polls and sleeps: the binding that became ready, or none by the deadline.
-#[inline(never)]
-fn port_wait_until(h: Handle, deadline: u64) -> Result<Option<(u64, u32)>, ReplyErr> {
-    let poll = || in_process_jobs(|s, jobs, me| ksys::port_poll(s, jobs, me, h));
-    // Poll, and while nothing is ready and the deadline has not passed, sleep until the port
-    // is READABLE and poll again (the readiness seen by the sleep check can be gone by the time
-    // we poll, so one wait is not enough).
-    let mut got = poll()?;
-    while got.is_none() && port_may_wait(deadline) {
-        port_block(h, deadline)?;
-        got = poll()?;
-    }
-    Ok(got)
-}
-
 /// Whether a port wait that found nothing ready sleeps: a deadline that has not passed, and no kill or interrupt pending.
 #[inline(never)]
 fn port_may_wait(deadline: u64) -> bool {
@@ -521,7 +487,7 @@ fn port_may_wait(deadline: u64) -> bool {
         && !irq::without(interrupted_now)
 }
 
-/// One sleep of `port_wait` and `port_wait_many` on port `h`, until it is ready, the thread is killed or interrupted, or the deadline.
+/// One sleep of `port_wait_many` on port `h`, until it is ready, the thread is killed or interrupted, or the deadline.
 #[inline(never)]
 fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     admit_caller()?;
@@ -546,8 +512,9 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     Ok(())
 }
 
-/// `port_wait_many(port, buffer, capacity, deadline)` (AB4): `port_wait`'s wait, returning up to `capacity` ready bindings as records in
-/// `buffer` and their count in `a1`.
+/// `port_wait_many(port, buffer, capacity, deadline)` (AB4): wait until a binding is ready (the port's READABLE signal), then return up to
+/// `capacity` ready bindings, in turn, as records in `buffer` and their count in `a1` (`port_wait` is the system library's wrapper of one
+/// record, OD158 (3)).
 pub(super) fn port_wait_many(a: [u64; 6]) -> Reply {
     let (h, buf, cap, deadline) = ksys::port_wait_many_check(a).map_err(|e| (e, None, None))?;
     let got = port_wait_many_until(h, buf, cap, deadline)?;
