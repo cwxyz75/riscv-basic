@@ -2,7 +2,9 @@
 //! files that the kernel turns into one VMO for `init`.
 //!
 //! Layout: `"BIMG"`, `count:u32`, then `count` entries of `name_len:u16, name, offset:u32,
-//! size:u32`, then the data; every entry's data starts at a 16-byte aligned offset.
+//! size:u32`, then the data; every entry's data starts at a page (4096-byte) boundary, and every byte of the data area that is no
+//! file's is zero (T307, T29): a page-granular VMO child of one file's pages (`memfsd`'s `GETVMO`) shows that file and zeros, nothing
+//! of another file.
 
 use crate::{rd_u16, rd_u32};
 use alloc::vec::Vec;
@@ -10,6 +12,8 @@ use alloc::vec::Vec;
 pub const MAGIC: [u8; 4] = *b"BIMG";
 pub const MAX_ENTRIES: usize = 256;
 pub const MAX_NAME: usize = 255;
+/// Every entry's data starts at a multiple of this (a page).
+pub const ALIGN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -25,8 +29,12 @@ pub enum BootImageError {
     TooMany,
     BadName,
     DuplicateName,
-    /// Data outside the image, before the table's end, or not 16-byte aligned.
+    /// Data outside the image or before the table's end.
     BadExtent,
+    /// An entry's data does not start at a page boundary (`ALIGN`).
+    BadOffset,
+    /// A byte of the data area that is no file's is not zero (the whole image is checked: [`parse`] only).
+    BadPadding,
     /// Building: a size does not fit 32 bits.
     TooBig,
     /// Two entries share bytes.
@@ -75,7 +83,7 @@ pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
         }
         table += 2 + name.len() + 8;
     }
-    let mut offset = align16(table);
+    let mut offset = align_page(table);
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
@@ -88,7 +96,7 @@ pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         offsets.push(offset);
-        offset = align16(offset + data.len());
+        offset = align_page(offset + data.len());
     }
     for ((_, data), off) in files.iter().zip(offsets) {
         out.resize(off, 0);
@@ -98,13 +106,40 @@ pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
     Ok(out)
 }
 
-fn align16(n: usize) -> usize {
-    (n + 15) & !15
+/// `n` rounded up to a page.
+pub fn align_page(n: usize) -> usize {
+    n.div_ceil(ALIGN) * ALIGN
 }
 
-/// Parse and validate the table of an image.
+/// Parse and validate a whole image: the table, and that every byte after the table that is no file's is zero.
 pub fn parse(img: &[u8]) -> Result<Vec<Entry>, BootImageError> {
-    parse_prefix(img, img.len())
+    let entries = parse_prefix(img, img.len())?;
+    let table_end = table_len(img, entries.len());
+    let mut spans: Vec<(usize, usize)> = entries
+        .iter()
+        .map(|e| (e.offset as usize, e.offset as usize + e.size as usize))
+        .collect();
+    spans.sort();
+    let mut at = table_end;
+    for (start, end) in spans.into_iter().chain([(img.len(), img.len())]) {
+        if img
+            .get(at..start)
+            .is_some_and(|gap| gap.iter().any(|&b| b != 0))
+        {
+            return Err(BootImageError::BadPadding);
+        }
+        at = at.max(end);
+    }
+    Ok(entries)
+}
+
+/// The length of the table of a parsed image with `count` entries.
+fn table_len(img: &[u8], count: usize) -> usize {
+    let mut at = 8usize;
+    for _ in 0..count {
+        at += 10 + rd_u16(img, at).map_or(0, usize::from);
+    }
+    at
 }
 
 /// Like [`parse`] when only a *prefix* of the image is in memory (at least the whole table) and
@@ -147,7 +182,10 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         let end = (e.offset as usize)
             .checked_add(e.size as usize)
             .ok_or(BootImageError::BadExtent)?;
-        if (e.offset as usize) < at || e.offset % 16 != 0 || end > total_len {
+        if !(e.offset as usize).is_multiple_of(ALIGN) {
+            return Err(BootImageError::BadOffset);
+        }
+        if (e.offset as usize) < at || end > total_len {
             return Err(BootImageError::BadExtent);
         }
     }

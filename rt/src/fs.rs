@@ -610,7 +610,7 @@ impl Fs {
         }
     }
 
-    /// The boot image VMO (read-only) and the `(offset, length)` of this file in it.
+    /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
     pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), i32> {
         let a = self.call(file::op::GETVMO, 0, 0, 0, 0, &[], None)?;
         if a.status != 0 {

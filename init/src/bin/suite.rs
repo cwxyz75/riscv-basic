@@ -9246,6 +9246,46 @@ fn runtime_heap_stops_at_its_cap() -> Outcome {
     Ok(())
 }
 
+/// T307 (T58 (4)): an `rt` program whose job has little room is told no by its allocator (a null, here a failed `try_reserve`) and goes on to exit
+/// normally; every block it was given is written whole first, so a heap whose arena could be touched without being paid for (a RESERVE arena never
+/// committed, or a lazy charge) would end it with a fault instead. The heap is paid for when an arena is made (`vmo_create` charges the whole size,
+/// OD192). `hello hog touch` in a job of its footprint and 4 MiB.
+fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcome {
+    let image = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let root = root_job()?;
+    let j = job_kb(
+        root,
+        u64::MAX,
+        u64::MAX,
+        image_footprint(&bytes)? + 1024,
+        1 << 20,
+    )?;
+    let (p, mine) = launch_image_in(image, 0, j)?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let s = Startup {
+        args: vec![b"hello".to_vec(), b"hog".to_vec(), b"touch".to_vec()],
+        env: vec![],
+        namespace: vec![],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    };
+    send_startup(mine, &s, &[in_r, out_w])?;
+    wait_ended(p, 30_000)?;
+    let blocks = sys::process_info(p).a1 as i64;
+    ensure!(
+        (1..=4).contains(&blocks),
+        "the program wrote {blocks} blocks of 1 MiB and exited normally when the allocator said no (a fault is an exit code below -1000)"
+    );
+    job_settled(j, 2, 0)?;
+    for h in [p, in_w, out_r, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn runtime_refuses_a_bad_startup_message() -> Outcome {
     let (p, mine) = launch_image(HELLO_IMAGE.load(Ordering::Relaxed), 0)?;
     let ev = event()?;
@@ -11909,6 +11949,102 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         Some(pst::BAD_REQUEST),
         "nor is a writable file"
     );
+    Ok(())
+}
+
+/// T307 (T29): memfsd hands out each boot-image file's own VMO, not the whole image: its size is the file rounded up to a page, it holds the file
+/// at offset 0 and zeros after it (none of another file's bytes), it cannot be written, and a second `GETVMO` of the file duplicates the VMO memfsd
+/// made the first time (memfsd's object count rises once). The VMO is memfsd's (OD212) and costs it no pages: a child made from a handle without
+/// WRITE is not charged its size (OD213 (9)).
+fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, bi) = start_memfsd_in(Some(mj))?;
+    let (hoff, hlen) = image_entry(bi, b"bin/hello")?;
+    let mut prog = root
+        .open(b"bin/hello", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (a first request settles whatever memfsd allocates on its first reply)
+    let _ = prog.size();
+    let (objects0, pages0) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    let (v, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, hlen), "the file is at offset 0 of its VMO");
+    let size = sys::vmo_get_size(v).a1 as u64;
+    ensure_eq!(
+        size,
+        hlen.div_ceil(4096) * 4096,
+        "the file rounded up to a page, not the image"
+    );
+    let (objects1, pages1) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    ensure_eq!(objects1, objects0 + 1, "memfsd made one VMO");
+    ensure_eq!(
+        pages1,
+        pages0,
+        "and it costs memfsd no pages (a read-only child, OD213 (9))"
+    );
+    // the whole VMO: the file's bytes, then zeros
+    let mut whole = vec![0u8; size as usize];
+    for (i, chunk) in whole.chunks_mut(32 * 1024).enumerate() {
+        ensure_eq!(
+            st(sys::vmo_read(
+                v,
+                (i * 32 * 1024) as u64,
+                chunk.as_mut_ptr(),
+                chunk.len()
+            )),
+            Some(S::Ok),
+            "read the VMO"
+        );
+    }
+    let file = rt::spawn::read_image(bi, hoff, hlen).ok_or_else(|| msg_at(line!()))?;
+    ensure!(whole[..hlen as usize] == file[..], "the VMO holds the file");
+    ensure!(
+        whole[hlen as usize..].iter().all(|&b| b == 0),
+        "and zeros after it, none of another file's bytes"
+    );
+    let mut one = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(v, size, one.as_mut_ptr(), 1)),
+        Some(S::InvalidArgs),
+        "nothing past the file's pages"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b"X".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "read-only"
+    );
+    // a second request duplicates the VMO memfsd made
+    let (v2, _, _) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        job_use(mj, 4)?.0,
+        objects1,
+        "a second GETVMO of the file makes no new VMO"
+    );
+    ensure_eq!(job_use(mj, 2)?.0, pages0, "nor any page");
+    ensure_eq!(sys::vmo_get_size(v2).a1 as u64, size, "the same VMO");
+    // another file has another VMO, with its bytes only
+    let mut text = root
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (toff, tlen, sys::vmo_get_size(tv).a1),
+        (0, 13, 4096),
+        "a page of its own"
+    );
+    let mut page = vec![0u8; 4096];
+    sys::vmo_read(tv, 0, page.as_mut_ptr(), 4096);
+    ensure!(page.starts_with(b"hello"), "it is the file's bytes");
+    ensure!(page[13..].iter().all(|&b| b == 0), "and zeros");
+    ensure_eq!(job_use(mj, 4)?.0, objects1 + 1, "one more VMO");
+    for h in [v, v2, tv] {
+        sys::handle_close(h);
+    }
+    prog.close();
+    text.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
     Ok(())
 }
 
@@ -27904,6 +28040,10 @@ pub fn app_main() -> i32 {
             runtime_heap_stops_at_its_cap_after_giving_memory_back,
         ),
         (
+            "an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault",
+            an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault,
+        ),
+        (
             "runtime_refuses_a_bad_startup_message",
             runtime_refuses_a_bad_startup_message,
         ),
@@ -28009,6 +28149,10 @@ pub fn app_main() -> i32 {
         (
             "memfsd_hands_out_programs_the_launcher_can_run",
             memfsd_hands_out_programs_the_launcher_can_run,
+        ),
+        (
+            "memfsd_gives_each_file_its_own_vmo",
+            memfsd_gives_each_file_its_own_vmo,
         ),
         (
             "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",

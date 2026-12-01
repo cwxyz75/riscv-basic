@@ -178,13 +178,15 @@ fn startup_mutation_fuzz_never_panics_and_round_trips_what_it_accepts() {
 
 #[test]
 fn bootimg_golden_bytes() {
-    let want = hex("42 49 4d 47 02 00 00 00 \
-         01 00 61 20 00 00 00 02 00 00 00 \
-         02 00 62 63 30 00 00 00 03 00 00 00 \
-         00 \
-         68 69 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
-         78 79 7a 00 00 00 00 00 00 00 00 00 00 00 00 00");
-    assert_eq!(want.len(), 64);
+    let table = hex("42 49 4d 47 02 00 00 00 \
+         01 00 61 00 10 00 00 02 00 00 00 \
+         02 00 62 63 00 20 00 00 03 00 00 00");
+    let mut want = table.clone();
+    want.resize(0x1000, 0);
+    want.extend_from_slice(b"hi");
+    want.resize(0x2000, 0);
+    want.extend_from_slice(b"xyz");
+    want.resize(0x3000, 0);
     let files: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
     assert_eq!(bootimg::build(&files).unwrap(), want);
     let entries = bootimg::parse(&want).unwrap();
@@ -192,6 +194,64 @@ fn bootimg_golden_bytes() {
     assert_eq!(bootimg::find(&want, &entries, b"a"), Some(&b"hi"[..]));
     assert_eq!(bootimg::find(&want, &entries, b"bc"), Some(&b"xyz"[..]));
     assert_eq!(bootimg::find(&want, &entries, b"zz"), None);
+}
+
+/// T307 (T29): every entry of a built image starts at a page boundary and every byte between the files is zero, so a page-granular VMO child
+/// of one file's pages shows that file and zeros; an image with an entry at a 16-byte (not page) boundary, or with a non-zero byte between the
+/// files, is refused.
+#[test]
+fn bootimg_entries_start_on_pages_and_the_gaps_are_zero() {
+    let big = vec![0xa5u8; 5000];
+    let page = vec![0x5au8; 4096];
+    let files: [(&[u8], &[u8]); 5] = [
+        (b"one", b"1"),
+        (b"empty", b""),
+        (b"big", &big),
+        (b"page", &page),
+        (b"dir/last", b"end"),
+    ];
+    let img = bootimg::build(&files).unwrap();
+    let entries = bootimg::parse(&img).unwrap();
+    assert_eq!(img.len() % 4096, 0, "the image ends on a page");
+    let mut owned = vec![false; img.len()];
+    let table_end = 8 + entries.iter().map(|e| 10 + e.name.len()).sum::<usize>();
+    owned[..table_end].fill(true);
+    for (e, (name, data)) in entries.iter().zip(files.iter()) {
+        assert_eq!(&e.name[..], *name);
+        assert_eq!(e.offset % 4096, 0, "{name:?} starts on a page");
+        let (start, end) = (e.offset as usize, e.offset as usize + e.size as usize);
+        assert_eq!(&img[start..end], *data);
+        owned[start..end].fill(true);
+        // the file's pages, rounded up, hold the file and zeros
+        let rounded = bootimg::align_page(end).max(start);
+        assert!(
+            img[end..rounded].iter().all(|&b| b == 0),
+            "{name:?}: its last page is zero past the file"
+        );
+    }
+    for (i, b) in img.iter().enumerate() {
+        assert!(owned[i] || *b == 0, "byte {i:#x} is no file's and not zero");
+    }
+    // a 16-aligned offset is refused (the old layout)
+    let files2: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
+    let good = bootimg::build(&files2).unwrap();
+    let mut sixteen = good.clone();
+    sixteen[11..15].copy_from_slice(&0x1010u32.to_le_bytes());
+    assert_eq!(bootimg::parse(&sixteen), Err(BootImageError::BadOffset));
+    assert_eq!(
+        bootimg::parse_prefix(&sixteen[..64], sixteen.len()),
+        Err(BootImageError::BadOffset)
+    );
+    // a non-zero byte between the files (or after the last) is refused
+    for at in [0x40, 0x1002, 0x1fff, 0x2003, 0x2fff] {
+        let mut dirty = good.clone();
+        dirty[at] = 1;
+        assert_eq!(
+            bootimg::parse(&dirty),
+            Err(BootImageError::BadPadding),
+            "a byte at {at:#x}"
+        );
+    }
 }
 
 #[test]
@@ -202,19 +262,23 @@ fn bootimg_rejects_malformed_images() {
     m[0] = b'X';
     assert_eq!(bootimg::parse(&m), Err(BootImageError::BadMagic));
     for cut in 0..good.len() {
-        // a truncated image is refused (51 bytes is the end of the last file: the padding after
+        // a truncated image is refused (0x2003 bytes is the end of the last file: the padding after
         // it is not required)
-        if cut < 51 {
+        if cut < 0x2003 {
             assert!(bootimg::parse(&good[..cut]).is_err(), "cut at {cut}");
         }
     }
-    // offset pointing into the table (not 16-aligned and before its end)
+    // offset pointing into the table (page aligned, before its end)
     let mut o = good.clone();
-    o[11] = 8;
+    o[11..15].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(bootimg::parse(&o), Err(BootImageError::BadExtent));
+    // an offset that is not on a page
+    let mut u = good.clone();
+    u[11] = 8;
+    assert_eq!(bootimg::parse(&u), Err(BootImageError::BadOffset));
     // size past the end
     let mut s = good.clone();
-    s[15] = 0xff;
+    s[15..19].copy_from_slice(&0x3000u32.to_le_bytes());
     assert_eq!(bootimg::parse(&s), Err(BootImageError::BadExtent));
     // duplicate names
     // (the builder refuses them now, so make the bytes: rename the second entry "b" to "a")

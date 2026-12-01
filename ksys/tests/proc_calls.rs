@@ -1561,6 +1561,92 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     w.vmos.audit_families(true).unwrap();
 }
 
+/// OD213 (9), T307: a child made from a handle without WRITE is read-only (its handle has neither WRITE nor COMMIT, so nothing can write, commit,
+/// decommit or resize it, or map it writable) and is not charged its size, only its record as kernel bytes; a child made from a handle with
+/// WRITE has every VMO right and is charged its whole size, as before.
+#[test]
+fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let narrow = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let ro_src = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(&mut w.objs, abi::Handle(v), narrow)
+            .unwrap()
+            .0
+    };
+    let used = |w: &W| {
+        let u = w.jobs.usage(JobId::ROOT).unwrap();
+        (u.get(Resource::Pages), u.get(Resource::KernelBytes))
+    };
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    let before = used(&w);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro_src, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert_eq!(
+        used(&w),
+        (
+            before.0,
+            before.1 + ipc::OBJECT_BYTES + kcore::job::VMO_RECORD_BYTES
+        ),
+        "no pages and no index leaves: only the object and its record"
+    );
+    let r = rights_of(&w, c);
+    assert!(
+        !r.contains(Rights::WRITE) && !r.contains(Rights::COMMIT),
+        "{r:?}"
+    );
+    assert!(r.contains(narrow) && r.contains(Rights::EXECUTE), "{r:?}");
+    // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [c, 8 * 4096, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA, 0, 4096, W | R]),
+        Status::AccessDenied,
+        "no writable mapping"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, R]);
+    assert_eq!(byte(&mut w, 2, VA), 0);
+    // a child of the read-only child is read-only too (its handle has no WRITE)
+    let (gc, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(!rights_of(&w, gc.unwrap()).contains(Rights::WRITE));
+    assert_eq!(used(&w).0, before.0, "and costs no pages either");
+    // a SNAPSHOT from the narrow handle: the hidden node is charged for the frames it takes over, the child for nothing
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 2).unwrap();
+    let mid = used(&w);
+    let (s, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro_src, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert!(!rights_of(&w, s.unwrap()).contains(Rights::WRITE));
+    assert_eq!(
+        used(&w).0,
+        mid.0 + 2,
+        "two frames moved to the hidden node, and are charged to it"
+    );
+    // the full handle's child is charged its whole size and has every VMO right
+    let mid = used(&w);
+    let (full, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(used(&w).0, mid.0 + 4);
+    assert_eq!(rights_of(&w, full.unwrap()), Rights::VMO);
+}
+
 #[test]
 fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
     let (mut w, ph) = world();
