@@ -232,3 +232,54 @@ fn a_dma_run_pays_for_its_leaves_with_its_pages() {
         (0, 0, free)
     );
 }
+
+/// OD228: every byte of index the VMOs promise (`Vmos::promised_bytes`, which the heap keeps headroom for) was granted by the call that made the
+/// promise (`Jobs::heap_grant`, the commit's frames for it), call by call: a create, a SNAPSHOT that makes a hidden node and raises a RESERVE
+/// source's floor (the child, the node and the source each promise their map), and a grow of a VMO that promised nothing. Each over many sizes,
+/// so that a call's rounding up to a frame cannot hide a map left out. Touches build what was promised and grant nothing.
+#[test]
+fn every_promised_byte_of_index_was_granted_when_it_was_promised() {
+    use kcore::pagemap::promise_frames;
+    // what the call promised (bytes) is within what it granted (frames)
+    fn covered(before: (u64, u64), vmos: &Vmos, jobs: &Jobs, what: &str) {
+        let promised = vmos.promised_bytes().saturating_sub(before.0);
+        let granted = jobs.heap_grant() - before.1;
+        assert!(
+            promise_frames(promised) <= granted,
+            "{what}: {promised} bytes promised, {granted} frames granted"
+        );
+    }
+    for k in 1..=48u64 {
+        let (mut mm, mut vmos, mut jobs) = world();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let at = |vmos: &Vmos, jobs: &Jobs| (vmos.promised_bytes(), jobs.heap_grant());
+        let b = at(&vmos, &jobs);
+        let a = vmos.create_in(&mut jobs, 64 * k, job).unwrap();
+        covered(b, &vmos, &jobs, &format!("a create of {k} leaves"));
+        // a RESERVE source with a page committed (so the snapshot makes a hidden node), its floor raised by the snapshot
+        let r = vmos.create_with(&mut jobs, 64 * k, job, true).unwrap();
+        vmos.commit(&mut mm, &mut jobs, r, 0, 1).unwrap();
+        vmos.reserve_n(2).unwrap();
+        let b = at(&vmos, &jobs);
+        let c = vmos
+            .child_prepare(&mut jobs, r, 0, 64 * k, job, ChildMode::Snapshot)
+            .unwrap();
+        vmos.child_attach(&mut jobs, c, r, 0, 64 * k, ChildMode::Snapshot);
+        covered(b, &vmos, &jobs, &format!("a snapshot of {k} leaves"));
+        // a grow of a VMO made empty, which promised no map before
+        let g = vmos.create_in(&mut jobs, 0, job).unwrap();
+        vmos.set_resizable(g);
+        let b = at(&vmos, &jobs);
+        vmos.set_size(&mut mm, &mut jobs, g, 64 * k).unwrap();
+        covered(b, &vmos, &jobs, &format!("a grow to {k} leaves"));
+        // touches build what was promised: the promise falls, the grant does not move
+        let granted = jobs.heap_grant();
+        let promised = vmos.promised_bytes();
+        for p in 0..k {
+            vmos.write(&mut mm, &mut jobs, a, p * 64 * PAGE, &[1])
+                .unwrap();
+        }
+        assert!(vmos.promised_bytes() < promised, "the touches built leaves");
+        assert_eq!(jobs.heap_grant(), granted);
+    }
+}

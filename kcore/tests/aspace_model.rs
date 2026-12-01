@@ -715,7 +715,8 @@ fn the_machines_commit_limit_refuses_with_no_memory_and_a_job_limit_with_quota()
     use kcore::job::{JobId, Limits, UNLIMITED};
     let mut jobs = kcore::job::Jobs::new();
     let mut vmos = Vmos::new();
-    jobs.set_commit_limit(10);
+    // (10 pages, and the heap's frames for the two VMOs' promised index leaves, which their creates commit too: OD228)
+    jobs.set_commit_limit(10 + 2 * small_vmo_grant());
     let job = jobs
         .create(
             JobId::ROOT,
@@ -749,7 +750,16 @@ fn the_machines_commit_limit_refuses_with_no_memory_and_a_job_limit_with_quota()
     );
     vmos2.release(&mut mm, &mut jobs, a).unwrap();
     vmos2.release(&mut mm, &mut jobs, b).unwrap();
+    // (the heap's safe point: the grants it did not need are credited)
+    let g = jobs.take_heap_grant();
+    jobs.credit_own(kcore::job::Own::Heap, g);
     assert_eq!(jobs.committed(), 0);
+}
+
+/// The commit a VMO of at most 64 pages charges for the heap's frames of its promised index leaf and map (OD228).
+fn small_vmo_grant() -> u64 {
+    use kcore::pagemap::{promise_frames, PROMISE_LEAF_BYTES, PROMISE_MAP_BYTES};
+    promise_frames(PROMISE_LEAF_BYTES + PROMISE_MAP_BYTES)
 }
 
 /// A touch of a page of a committed VMO finds its frame when the machine's every other frame is gone: the commit limit is the frames the machine has
@@ -761,7 +771,7 @@ fn running_out_of_frames_cannot_happen_to_committed_memory() {
     let (mut mm, mut vmos, mut aspace) = setup(7);
     let mut jobs = kcore::job::Jobs::new();
     // (what the table of a 3-page mapping takes is not committed here: the commit limit is the frames the pages can have)
-    jobs.set_commit_limit(3);
+    jobs.set_commit_limit(3 + small_vmo_grant());
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let id = vmos.create_in(&mut jobs, 3, job).unwrap();
     assert_eq!(

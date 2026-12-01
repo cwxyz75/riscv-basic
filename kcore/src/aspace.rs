@@ -1542,16 +1542,21 @@ impl Vmos {
         } else {
             (pages, pages.div_ceil(crate::pagemap::CHUNK))
         };
-        Self::charge_whole(jobs, job, charge, floor)?;
+        Self::charge_whole(jobs, job, charge, floor, u64::from(floor > 0))?;
         Ok(self.create_node(jobs, pages, job, (reserve, charge, floor)))
     }
 
     /// Charge `pages` pages and `floor` index leaves to `job`, all or nothing: `Quota` for a job's limit, `NoMemory` for the machine's.
+    ///
+    /// `maps` is the nodes whose index map the call promises with those leaves (a node that holds no leaf promises its map's first blocks too,
+    /// `Vmo::promised_bytes`): one for a create, up to three for a SNAPSHOT (the child, its hidden node, a RESERVE source raised), so that every
+    /// byte the nodes promise was granted (OD228).
     pub(crate) fn charge_whole(
         jobs: &mut Jobs,
         job: JobId,
         pages: u64,
         floor: u64,
+        maps: u64,
     ) -> Result<(), VmoError> {
         if pages > 0 {
             jobs.charge(job, Resource::Pages, pages)
@@ -1566,7 +1571,7 @@ impl Vmos {
             // (OD228: the leaves are built by touches, which charge nothing, so the heap's frames for them are committed now, with the pages)
             let promise = floor
                 .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
-                .saturating_add(crate::pagemap::PROMISE_MAP_BYTES);
+                .saturating_add(maps.saturating_mul(crate::pagemap::PROMISE_MAP_BYTES));
             if let Err(e) = jobs.charge_heap_grant(crate::pagemap::promise_frames(promise)) {
                 jobs.credit(job, Resource::KernelBytes, bytes);
                 jobs.credit(job, Resource::Pages, pages);
@@ -2444,6 +2449,9 @@ impl Vmos {
             child_floor
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
+            u64::from(child_floor > 0)
+                .saturating_add(u64::from(hidden_floor > 0))
+                .saturating_add(u64::from(raise > 0)),
         )?;
         // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
@@ -3993,7 +4001,9 @@ impl Vmos {
                 let more = (v.committed.leaf_count() as u64)
                     .max(floor)
                     .saturating_sub(leaves);
-                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more)?;
+                // (a node that promised no leaf before promises its map now)
+                let maps = u64::from(leaves == 0 && more > 0);
+                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more, maps)?;
                 v.charge = v.charge.saturating_add(new.saturating_sub(v.pages));
                 v.leaf_floor = floor.max(v.leaf_floor);
             }

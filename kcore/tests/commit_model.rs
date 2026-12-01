@@ -8,7 +8,7 @@ mod common;
 use common::{FakeMem, Rng, SEEDS};
 use kcore::aspace::{ChildMode, VmoError, Vmos};
 use kcore::frame::FrameDb;
-use kcore::job::{JobId, Jobs, Limits, Resource};
+use kcore::job::{JobId, Jobs, Limits, Own, Resource};
 use kcore::Mm;
 
 const PAGE: u64 = 4096;
@@ -60,6 +60,13 @@ impl World {
             frames,
             refused: [0, 0],
         }
+    }
+
+    /// The kernel heap's safe point (OD228): the grants the calls charged for their promised index leaves are the heap's, and what it does not
+    /// need (here: all of it, the model builds leaves on the host heap) is credited back to the commit.
+    fn heap_safe_point(&mut self) {
+        let g = self.jobs.take_heap_grant();
+        self.jobs.credit_own(Own::Heap, g);
     }
 
     fn usage(&self, j: usize) -> u64 {
@@ -305,6 +312,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
             }
             // (a close may have taken the VMOs a child kept alive: only members that still exist are touched)
             w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+            w.heap_safe_point();
             w.members.retain(|m| w.vmos.exists(m.id));
             w.check(&ctx);
             if step % 20 == 19 {
@@ -316,6 +324,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
             let _ = w.vmos.release(&mut w.mm, &mut w.jobs, m.id);
         }
         w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+        w.heap_safe_point();
         assert_eq!(w.vmos.count(), 0, "seed {seed}: a VMO was left");
         assert_eq!(
             w.usage(0) + w.usage(1),
@@ -339,10 +348,19 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
     );
 }
 
+/// The commit an ordinary VMO of `pages` charges for the heap's frames of its promised index (OD228, `aspace::charge_whole`).
+fn grant_for(pages: u64) -> u64 {
+    use kcore::pagemap::{promise_frames, CHUNK, PROMISE_LEAF_BYTES, PROMISE_MAP_BYTES};
+    promise_frames(pages.div_ceil(CHUNK) * PROMISE_LEAF_BYTES + PROMISE_MAP_BYTES)
+}
+
 #[test]
 fn memory_charged_to_a_job_cannot_be_used_up_by_another_job_and_a_refusal_is_at_the_call() {
-    // two jobs fill the machine: the second finds NO_MEMORY at its create, not a fault later
+    // two jobs fill the machine: the second finds NO_MEMORY at its create, not a fault later (the machine is made larger by the heap's frames
+    // for the two VMOs' promised index leaves, which their creates commit too, OD228)
     let mut w = World::new();
+    w.jobs
+        .set_commit_limit(LIMIT + grant_for(150) + grant_for(110));
     let a = w
         .vmos
         .create_with(&mut w.jobs, 150, w.job_ids[0], false)

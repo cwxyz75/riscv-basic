@@ -137,6 +137,36 @@ static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
 /// Frames promised builds took from the promise since boot (OD228, `debug_stat` 260): a test sees the kernel's builds of promised leaves paid
 /// as promised, not as ordinary takes.
 static PROMISE_PAID: AtomicU64 = AtomicU64::new(0);
+/// The account's promised part moved since the last section end set it (a promised take or its undo, a grant `rebalance` took): the next
+/// section end sets it again even if no family's promise changed (`vmofam::Session::end` skips the heap otherwise).
+static PROMISE_MOVED: AtomicBool = AtomicBool::new(false);
+
+/// Has the promised part moved since a section end last set it (`PROMISE_MOVED`)?
+pub fn promise_moved() -> bool {
+    PROMISE_MOVED.load(Ordering::Relaxed)
+}
+
+/// Take frames with `take`: a promised build's take paid from the class-N reserve (its promise could not cover it) is made as class N, since
+/// the reserve was drawn for it, so the leaf's floor does not refuse it (OD228: a promised build is never refused). Interrupts are off.
+fn promise_take<R>(paid: Paid, take: impl FnOnce() -> R) -> R {
+    if paid != Paid::Reserve || !promised_here() {
+        return take();
+    }
+    let me = crate::percpu::this();
+    me.promise_draw.store(true, Ordering::Relaxed);
+    let r = take();
+    me.promise_draw.store(false, Ordering::Relaxed);
+    r
+}
+
+/// The class a run is taken as: class N when it was paid from the reserve (`promise_take`).
+fn class_for(paid: Paid, class: Class) -> Class {
+    if paid == Paid::Reserve {
+        Class::N
+    } else {
+        class
+    }
+}
 
 /// A take that was paid for and got its frames: what it took from the promise is counted (`debug_stat` 260).
 fn note_paid(paid: Paid) {
@@ -192,11 +222,12 @@ impl FrameSource for Inline<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow
     fn alloc_frame(&mut self) -> Option<u64> {
         let paid = if self.promised {
+            PROMISE_MOVED.store(true, Ordering::Relaxed);
             self.acct.pay_promised(1)
         } else {
             self.acct.pay(1, self.class)?
         };
-        match crate::kmem::frame_alloc() {
+        match promise_take(paid, crate::kmem::frame_alloc) {
             Some(pfn) => {
                 note_paid(paid);
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
@@ -249,6 +280,7 @@ static SLAB_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn is_class_n() -> bool {
     let me = crate::percpu::this();
     me.nofail_depth.load(Ordering::Relaxed) != 0
+        || me.promise_draw.load(Ordering::Relaxed)
         || me
             .held
             .with(|h| h.holds(klock::Class::Tt) || h.holds(klock::Class::Rq))
@@ -330,6 +362,9 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                 };
                 if i == 0 {
                     first = Some(a as usize);
+                    // (the promise pays for the object the build needs; the rest of the batch is an ordinary refill, refused when the
+                    // ordinary headroom cannot pay, so a promised build never draws the reserve for a whole batch)
+                    frames.promised = false;
                 } else {
                     // SAFETY: as above.
                     if !unsafe { mag.push(class, a as usize) } {
@@ -423,12 +458,15 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
     let n = 1u64 << order;
     let drawn = h.acct.drawn();
     let paid = if promised {
+        PROMISE_MOVED.store(true, Ordering::Relaxed);
         Some(h.acct.pay_promised(n))
     } else {
         h.acct.pay(n, class)
     };
     let got = paid.and_then(|paid| {
-        let p = crate::kmem::run_take(order, class);
+        let p = promise_take(paid, || {
+            crate::kmem::run_take(order, class_for(paid, class))
+        });
         if p.is_none() {
             h.acct.unpay(n, paid);
         } else {
@@ -947,6 +985,7 @@ pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
         h.acct.grant(jobs.take_heap_grant());
         h.acct
             .set_promised(kcore::pagemap::promise_frames(promised_bytes));
+        PROMISE_MOVED.store(false, Ordering::Relaxed);
         settle(h, drawn);
     });
     at_jobs(jobs);
@@ -956,8 +995,12 @@ pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
 fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
     let drawn = h.acct.drawn();
-    // (a grant for promised index leaves not yet handed over is the heap's now: OD228)
-    h.acct.grant(jobs.take_heap_grant());
+    // (a grant for promised index leaves not yet handed over is the heap's now: OD228; the next section end sets the promised part from it)
+    let grant = jobs.take_heap_grant();
+    if grant != 0 {
+        h.acct.grant(grant);
+        PROMISE_MOVED.store(true, Ordering::Relaxed);
+    }
     let mut short = false;
     if drawn > 0 {
         let paid = if CHARGED {
