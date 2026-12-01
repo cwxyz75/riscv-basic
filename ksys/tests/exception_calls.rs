@@ -345,10 +345,17 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
         .unwrap();
     exception::reap_closed_job_channels(&mut w.us);
     assert!(w.us.job_exc.is_empty(), "the entry goes");
+    // (thread 5 of the job's process holds the room for its exceptions, with the kernel's handle to its object, until it ends: T257)
+    assert_eq!(
+        w.us.ktable.objects().count(),
+        before + 1,
+        "and the kernel's end with it"
+    );
+    w.us.unregister_thread(5, &mut w.jobs);
     assert_eq!(
         w.us.ktable.objects().count(),
         before,
-        "and the kernel's end with it"
+        "the thread's room goes with the thread"
     );
 }
 
@@ -412,11 +419,14 @@ fn a_level_whose_queue_is_full_is_skipped_and_the_exception_is_not_delivered_twi
         exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
     // fill the process channel (nobody reads it): with no other level, a full queue means "not delivered"
     let mut tid = 100;
+    w.us.add_thread(tid, 2, None).unwrap();
     while exception::deliver(&mut w.us, &mut w.jobs, 2, tid, &FAULT, None) {
         tid += 1;
+        w.us.add_thread(tid, 2, None).unwrap();
         assert!(tid < 1000, "the queue never filled");
     }
     // a job channel now: the next fault goes there, once
+    w.us.add_thread(7, 2, None).unwrap();
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
     assert!(exception::deliver(
         &mut w.us,

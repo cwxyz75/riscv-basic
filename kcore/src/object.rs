@@ -184,6 +184,9 @@ pub struct Registry<T: Object> {
     roots_pending: bool,
     /// A reference of a live object could not be followed for lack of memory (T177): the running sweep must free nothing.
     mark_incomplete: bool,
+    /// Objects whose room was promised (`promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for` keeps room
+    /// for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
+    promised: usize,
 }
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
@@ -297,6 +300,7 @@ impl<T: Object> Registry<T> {
             swept: 0,
             roots_pending: false,
             mark_incomplete: false,
+            promised: 0,
         }
     }
 
@@ -821,8 +825,8 @@ impl<T: Object> Registry<T> {
     /// `reserve_one` for `n` objects made together (a channel or a socket makes two).
     pub fn reserve_for(&mut self, n: usize) -> Result<(), abi::status::Status> {
         // (a slot in the graveyard and in its twin for every live object, so that however many cleanup-needing objects die at once, and
-        // whichever of the two vectors is in place, burying them does not allocate)
-        let want = self.live.saturating_add(n);
+        // whichever of the two vectors is in place, burying them does not allocate; and for every promised object, T257)
+        let want = self.live.saturating_add(self.promised).saturating_add(n);
         // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
         // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
         reserve_to(&mut self.slots, want)?;
@@ -833,6 +837,38 @@ impl<T: Object> Registry<T> {
         reserve_to(&mut self.graveyard, want)?;
         reserve_to(&mut self.spare, want)?;
         Ok(())
+    }
+
+    /// Promise the room of one object to be made later with nothing allocated (`create_promised`): NO_MEMORY when the cap, counting the live and the
+    /// promised objects, is reached or the tables cannot grow. Nothing changes on `Err`.
+    pub fn promise(&mut self) -> Result<(), abi::status::Status> {
+        if self.live.saturating_add(self.promised).saturating_add(1) > self.cap {
+            return Err(abi::status::Status::NoMemory);
+        }
+        self.reserve_for(1)?;
+        self.promised = self.promised.saturating_add(1);
+        Ok(())
+    }
+
+    /// Give back a promise that will not be used.
+    pub fn unpromise(&mut self) {
+        debug_assert!(self.promised > 0, "a promise given back that was not made");
+        self.promised = self.promised.saturating_sub(1);
+    }
+
+    /// The objects promised and not made yet.
+    pub fn promised(&self) -> usize {
+        self.promised
+    }
+
+    /// Make an object in room `promise` made (charged to `job` by the caller, as `create_charged`): allocates nothing.
+    pub fn create_promised(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+        debug_assert!(
+            self.promised > 0,
+            "an object made on a promise that was not made"
+        );
+        self.promised = self.promised.saturating_sub(1);
+        self.create_charged(obj, job)
     }
 
     /// The destroyed objects whose destruction needs work from the owner (since the last

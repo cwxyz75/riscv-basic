@@ -168,3 +168,59 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
         }
     }
 }
+
+/// T257: the death of a PI futex's owner (the kernel's `pi_thread_gone`, which cannot be refused) finds each word it must poison with a lookup
+/// that allocates nothing: a mapped, user-writable page gives the word's address; a page that is not there (or not writable) gives `None` and
+/// nothing is done, and only then does the kernel try the full resolve, which may fault the page in and may be refused.
+#[test]
+fn the_owner_death_finds_its_word_without_allocating() {
+    use kcore::aspace::{AddressSpace, Vmos};
+    use kcore::pagetable::{PageTable, Perms};
+    use kcore::usercopy::{resolve_user_word_for_write, resolve_user_word_present};
+    let mut mm = kcore::Mm {
+        db: kcore::frame::FrameDb::new(3000, 400),
+        mem: common::FakeMem::default(),
+    };
+    let kernel = PageTable::new(&mut mm).unwrap();
+    let mut a = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
+    let (mut vmos, mut jobs) = (Vmos::new(), kcore::job::Jobs::new());
+    let base = abi::user::BASE;
+    let rw = vmos.create(&mut jobs, 2);
+    a.map_region(&mut vmos, base, 2, rw, 0, Perms::RW.user())
+        .unwrap();
+    let ro = vmos.create(&mut jobs, 1);
+    a.map_region(&mut vmos, base + 0x10_000, 1, ro, 0, Perms::R.user())
+        .unwrap();
+    // the owner locked the word on the first page: the page is there
+    let word = base + 0x48;
+    let pa = resolve_user_word_for_write(&mut a, &mut mm, &mut vmos, &mut jobs, word).unwrap();
+    let _ = kcore::usercopy::read_user_u32(&mut a, &mut mm, &mut vmos, &mut jobs, base + 0x10_000);
+    let at = allocs();
+    assert_eq!(resolve_user_word_present(&a, &mm, word), Some(pa));
+    assert_eq!(
+        resolve_user_word_present(&a, &mm, base + 4096 + 8),
+        None,
+        "a page never touched is not there"
+    );
+    assert_eq!(
+        resolve_user_word_present(&a, &mm, base + 0x10_000),
+        None,
+        "a read-only page is not a lock word's"
+    );
+    assert_eq!(
+        resolve_user_word_present(&a, &mm, word + 1),
+        None,
+        "unaligned"
+    );
+    assert_eq!(
+        resolve_user_word_present(&a, &mm, 0x10),
+        None,
+        "below the user half"
+    );
+    assert_eq!(allocs() - at, 0, "the lookups allocated");
+    // and with every allocation refused, the lookup still answers
+    FAILING.with(|f| f.set(true));
+    let r = resolve_user_word_present(&a, &mm, word);
+    FAILING.with(|f| f.set(false));
+    assert_eq!(r, Some(pa));
+}

@@ -32,6 +32,9 @@ pub struct Spawn {
     /// Does `a1` carry the tid (a spawned thread) or 0 (a process's first thread)?
     pub spawned: bool,
     pub image: Option<kcore::fbox::FBox<[u64; 32]>>,
+    /// The room for the thread's exceptions, made by the call when an exception channel covers its process (OD155 (4), T257): the spawner installs
+    /// it with the record. A spawner that cannot register the thread gives it back (`exception::room_release`).
+    pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -62,6 +65,7 @@ fn debug_spawn_1(s: &Spawn, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("rr", &s.rr);
     d.field("spawned", &s.spawned);
     d.field("image", &s.image);
+    d.field("exc_room", &s.exc_room.is_some());
 }
 
 /// The register image (GENERAL layout: x1 to x31, then pc) a new thread starts from: `sp` in x2, `tp` in x4, `arg` in a0 and `a1` in a1.
@@ -173,12 +177,72 @@ fn spawn_rest<M: PhysMem>(
     us.reserve_thread(args.tpid)?;
     charge_thread(mem.jobs(), args.tjob).map_err(crate::job_status)?;
     let made = spawn_object(us, mem.jobs(), me, args)?;
-    // the stack: a VMO of its own (nobody holds a handle), mapped read-write; its table pages are charged like any mapping's
+    spawn_tail(us, mem, (me, args), made, image)
+}
+
+/// The room for the new thread's exceptions, when a channel covers its process (T257), then its stack (a VMO of its own that nobody holds a handle
+/// to, mapped read-write, its table pages charged like any mapping's), then its registration. On a refusal what the call made goes back (the object,
+/// the room). A frame of its own (KT13).
+#[inline(never)]
+fn spawn_tail<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (me, args): (u64, &SpawnArgs),
+    made: Option<(Handle, ObjId)>,
+    image: kcore::fbox::FBox<[u64; 32]>,
+) -> Result<Spawn, Status> {
+    let room = spawn_room_or_undo(us, mem.jobs(), (me, args), made)?;
     let stack = match args.place {
-        Some(region) => Some(spawn_stack(us, mem, me, args, region, made)?),
+        Some(region) => match spawn_stack(us, mem, me, args, region, made) {
+            Ok(st) => Some(st),
+            Err(e) => {
+                room_back(us, mem.jobs(), room);
+                return Err(e);
+            }
+        },
         None => None,
     };
-    Ok(spawn_register(us, args, made, stack, image))
+    Ok(spawn_register(us, args, (made, stack), image, room))
+}
+
+/// `spawn_room` for `thread_spawn`, the object `made` for the thread undone on a refusal. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_room_or_undo(
+    us: &mut UserState,
+    jobs: &mut Jobs,
+    (me, args): (u64, &SpawnArgs),
+    made: Option<(Handle, ObjId)>,
+) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
+    spawn_room(us, jobs, args.tpid, made.is_none()).inspect_err(|_| {
+        let UserState { objs, procs, .. } = us;
+        undo_spawn(made, procs, objs, jobs, (me, args.tjob));
+    })
+}
+
+/// The room for the exceptions of a new thread of `pid` when an exception channel covers it (with a thread object to make if the thread will have
+/// none), else `None`. QUOTA or NO_MEMORY with nothing changed. A frame of its own (KT13).
+#[inline(never)]
+fn spawn_room(
+    us: &mut UserState,
+    jobs: &mut Jobs,
+    pid: u64,
+    with_object: bool,
+) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
+    if !crate::exception::covered(us, jobs, pid) {
+        return Ok(None);
+    }
+    crate::exception::room_make(us, jobs, pid, with_object).map(Some)
+}
+
+/// Give back a room `spawn_room` made (the call failed after it).
+fn room_back(
+    us: &mut UserState,
+    jobs: &mut Jobs,
+    room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+) {
+    if let Some(r) = room {
+        crate::exception::room_release(&mut us.objs, &mut us.ktable, Some(jobs), r);
+    }
 }
 
 /// A `thread_spawn` call, checked (`spawn_args`).
@@ -606,9 +670,9 @@ fn fill_start(
 fn spawn_register(
     us: &mut UserState,
     args: &SpawnArgs,
-    made: Option<(Handle, ObjId)>,
-    stack: Option<crate::SpawnStack>,
+    (made, stack): (Option<(Handle, ObjId)>, Option<crate::SpawnStack>),
     mut image: kcore::fbox::FBox<[u64; 32]>,
+    exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) -> Spawn {
     use abi::spawn as sp;
     let (tpid, flags) = (args.tpid, args.flags);
@@ -629,6 +693,7 @@ fn spawn_register(
         rr: flags & sp::ROUND_ROBIN != 0,
         spawned: true,
         image: Some(image),
+        exc_room,
     }
 }
 
@@ -675,7 +740,15 @@ pub fn process_start<M: PhysMem>(
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
     charge_thread(mem.jobs(), tjob).map_err(crate::job_status)?;
-    start_rest(us, mem, map, (me, tpid, tjob), a, image)
+    // (the room for the first thread's exceptions, when a channel covers the process already: T257)
+    let room = match spawn_room(us, mem.jobs(), tpid, true) {
+        Ok(r) => r,
+        Err(e) => {
+            credit_thread(mem.jobs(), tjob);
+            return Err(e);
+        }
+    };
+    start_rest(us, mem, map, (me, tpid, tjob), a, (image, room))
 }
 
 /// `process_start` once the thread is charged: the library (`start_lib`), the commit (`start_commit`) and the first thread's start.
@@ -686,11 +759,41 @@ fn start_rest<M: PhysMem>(
     map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
-    image: kcore::fbox::FBox<[u64; 32]>,
+    (image, room): (
+        kcore::fbox::FBox<[u64; 32]>,
+        Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    ),
 ) -> Result<Spawn, Status> {
+    // (on a refusal the room for the first thread's exceptions goes back: the steps undo their own work)
+    let lib = match start_lib_and_commit(us, mem, map, (me, tpid, tjob), a) {
+        Ok(lib) => lib,
+        Err(e) => {
+            room_back(us, mem.jobs(), room);
+            return Err(e);
+        }
+    };
+    Ok(start_register(
+        us,
+        mem.jobs(),
+        (tpid, tjob),
+        a,
+        (lib, image),
+        room,
+    ))
+}
+
+/// `start_rest`'s library (`start_lib`) and commit (`start_commit`). A frame of its own (KT13).
+#[inline(never)]
+fn start_lib_and_commit<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    (me, tpid, tjob): (u64, u64, JobId),
+    a: &[u64; 6],
+) -> Result<crate::LibRange, Status> {
     let (lib, span) = start_lib(us, mem, map, (tpid, tjob))?;
     start_commit(us, mem, map, (me, tpid, tjob), a, (lib, span))?;
-    Ok(start_register(us, mem.jobs(), (tpid, tjob), a, lib, image))
+    Ok(lib)
 }
 
 /// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER), the reserved `features`
@@ -866,8 +969,8 @@ fn start_register(
     jobs: &Jobs,
     (tpid, tjob): (u64, JobId),
     a: &[u64; 6],
-    lib: crate::LibRange,
-    mut image: kcore::fbox::FBox<[u64; 32]>,
+    (lib, mut image): (crate::LibRange, kcore::fbox::FBox<[u64; 32]>),
+    exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) -> Spawn {
     let (entry, sp, arg) = (a[1], a[2], a[4]);
     let prio = clamp_prio(jobs, tjob, 10);
@@ -887,6 +990,7 @@ fn start_register(
         rr: false,
         spawned: false,
         image: Some(image),
+        exc_room,
     }
 }
 
@@ -1029,8 +1133,8 @@ pub fn thread_state_target(
 
 /// A thread that ends takes its record, and with it its suspend state, its register images and its flags.
 #[inline(never)]
-pub fn thread_suspend_forget(us: &mut UserState, tid: kcore::sched::Tid) {
-    us.unregister_thread(tid);
+pub fn thread_suspend_forget(us: &mut UserState, jobs: &mut Jobs, tid: kcore::sched::Tid) {
+    us.unregister_thread(tid, jobs);
 }
 
 /// The spawner's registration of a new thread, once it has the tid (EX1, KT9): the record goes in with the room `thread_spawn` made, so the
@@ -1061,6 +1165,10 @@ pub fn thread_registered_by_spawner(us: &mut UserState, tid: kcore::sched::Tid, 
         us.n_suspended = us.n_suspended.saturating_add(1);
     }
     us.register_thread(tid, rec, sp.stack);
+    // (the room for its exceptions, with the kernel's handle to its object, or an object made now: T257)
+    if let Some(room) = sp.exc_room.take() {
+        crate::exception::room_install(us, tid, room, sp.obj);
+    }
     if let Some(o) = sp.obj {
         ipc::thread_set_tid(&mut us.objs, o, tid);
         if sp.suspended {

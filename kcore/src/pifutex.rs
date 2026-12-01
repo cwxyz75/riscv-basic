@@ -472,22 +472,6 @@ impl PiFutexes {
         }
     }
 
-    /// Everything of process `pid` leaves (the process is gone); returns the waiters (their donations are revoked).
-    pub fn forget_process(&mut self, d: &mut Donations, pid: u64) -> (Vec<Tid>, Vec<Change>) {
-        let keys: Vec<Key> = self.recs.keys().copied().filter(|k| k.0 == pid).collect();
-        let mut gone = Vec::new();
-        let mut changes = Vec::new();
-        for key in keys {
-            if let Some(rec) = self.recs.remove(&key) {
-                for t in rec.waiters {
-                    self.waiter_died(d, t, &mut changes);
-                    gone.push(t);
-                }
-            }
-        }
-        (gone, changes)
-    }
-
     /// Waiter `t`'s futex went with its owner: it wakes with `Died`, and its donation goes (the changes are added to `changes`; a frame of its own
     /// for its change list: KT13).
     fn waiter_died(&mut self, d: &mut Donations, t: Tid, changes: &mut Vec<Change>) {

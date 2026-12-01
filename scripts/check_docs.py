@@ -555,12 +555,9 @@ def check_atomics():
 # silently: a new use is a new row here, with the reason.
 NOFAIL = {
     "kernel/src/thread.rs": (2, "the scheduler's spawn tail and the kernel thread registration"),
-    "kernel/src/user/lifecycle.rs": (1, "a thread's exit from its PI futexes"),
-    "kernel/src/user/trap.rs": (1, "the calls that end or deliver something for a process that exists (kill, exception resume, thread resume, the pager calls): their own tables are prepaid, what they reach is the scheduler's and teardown's (class N)"),
-    "kernel/src/user/calls.rs": (2, "the kill of a process and of each process of a job (the caller's own exit, which does not return, is outside)"),
     "kernel/src/user/kobjects.rs": (1, "a kernel thread's admission to the wait table"),
     "kernel/src/user/waits.rs": (1, "the wake of the threads a pager step ended (a wake cannot be refused); the pager tables themselves are prepaid per thread (T248)"),
-    "kernel/src/user/wake.rs": (5, "the epilogue's wakes, kills and teardown arms: a wake or a teardown cannot be refused"),
+    "kernel/src/user/wake.rs": (3, "the scheduler's: the wakes of a commit and of a kill (a wake cannot be refused), and the end of the port bindings made through a removed handle"),
 }
 
 
