@@ -5520,11 +5520,29 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let jch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
-    // the child waits for a message on its bootstrap channel, then takes an illegal instruction (its room was made when it started: covered)
+    // the child says it is ready, waits for a message on its bootstrap channel, then takes an illegal instruction (its room was made when it
+    // started: covered)
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
-    nap(5)?;
+    // (its start-up charges some kernel bytes lazily, its vector state at its first vector instruction among them: the job's use is read once
+    // the child has said it is ready, and has stopped moving, not after a nap that a loaded machine can outlast, red smoke 46568123135)
+    child_ready(mine)?;
+    let mut used = job_use(j, 8)?.0;
+    let mut steady = 0u32;
+    for _ in 0..100 {
+        nap(2)?;
+        let now = job_use(j, 8)?.0;
+        if now == used {
+            steady += 1;
+            if steady >= 2 {
+                break;
+            }
+        } else {
+            steady = 0;
+            used = now;
+        }
+    }
+    ensure!(steady >= 2, "the job's kernel bytes never settled");
     // the job at its kernel-byte limit: no more kernel bytes can be charged to it
-    let (used, _) = job_use(j, 8)?;
     let limits = [
         u64::MAX,
         u64::MAX,
@@ -5579,6 +5597,22 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
     job_settled(j, 0, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
+    Ok(())
+}
+
+/// The child at the other end of `mine` has said it is ready: its one-byte word is read.
+fn child_ready(mine: u64) -> Outcome {
+    ensure_eq!(
+        sys::object_wait(mine, sig::READABLE, sys::clock_get() + 500).status,
+        0,
+        "the child says it is ready"
+    );
+    let mut word = [0u8; 1];
+    ensure_eq!(
+        sys::channel_read(mine, word.as_mut_ptr(), 1, core::ptr::null_mut(), 0).status,
+        0,
+        "read the child's word"
+    );
     Ok(())
 }
 
