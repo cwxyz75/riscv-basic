@@ -12974,6 +12974,59 @@ fn object_info_names_objects_and_peers() -> Outcome {
     Ok(())
 }
 
+/// The process id the kernel keeps the process behind process handle `h` under (`debug_stat` 270: all ones for a handle that names no process
+/// the kernel holds, or whose process record names another object).
+fn kernel_pid_of(h: u64) -> u64 {
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 270, h as usize, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        u64::MAX - 1 // (a refused call is not an answer: it equals no id and not the all-ones answer)
+    }
+}
+
+/// T261 PR 2 (OD158 (5), KERNEL-V1-SPEC 3.3): the process id is the process object's koid. Our own process was started by the kernel's loader, which
+/// gives it a process object like any other (the kernel holds the handle); a process we create is held under the koid `object_info` reports for our
+/// handle to it, a duplicate names the same id, and no two share one.
+fn a_process_id_is_its_objects_koid() -> Outcome {
+    let mine = me()?;
+    let koid = ok(sys::object_info(mine), "object_info of our own process")?.a1 as u64;
+    ensure!(koid != 0, "our process object has a koid");
+    ensure_eq!(
+        kernel_pid_of(mine),
+        koid,
+        "the loader's process: the kernel's id for us is our object's koid"
+    );
+    let mut seen = Vec::new();
+    seen.push(koid);
+    for round in 0..3 {
+        // (an object of another kind between: ids are koids, not a count of processes)
+        let e = event()?;
+        let p = proc_create()?;
+        let k = ok(sys::object_info(p), "object_info of a new process")?.a1 as u64;
+        ensure_eq!(
+            kernel_pid_of(p),
+            k,
+            "round {round}: a created process's id is its object's koid"
+        );
+        ensure!(
+            !seen.contains(&k),
+            "round {round}: no two processes share an id"
+        );
+        seen.push(k);
+        let d = ok(sys::handle_duplicate(p, Rights::SAME.0), "duplicate")?.a1 as u64;
+        ensure_eq!(kernel_pid_of(d), k, "a duplicate names the same id");
+        ensure_eq!(kernel_pid_of(e), u64::MAX, "an event is no process");
+        for h in [d, p, e] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
 fn user_cannot_forge_kernel_lines() -> Outcome {
     // The boot harness trusts `##DONE`, `##PANIC` and `##BOOT` lines only from the kernel;
     // the kernel prefixes any such line a user program writes. If these leaked, the whole
@@ -28975,6 +29028,10 @@ pub fn app_main() -> i32 {
         (
             "object_info_names_objects_and_peers",
             object_info_names_objects_and_peers,
+        ),
+        (
+            "a_process_id_is_its_objects_koid",
+            a_process_id_is_its_objects_koid,
         ),
         (
             "wait_is_woken_by_the_peer_closing",

@@ -79,7 +79,6 @@ pub struct UserState {
     pub as_pool: Vec<alloc::sync::Arc<klock::aslock::AsCell>>,
     /// The next call number.
     pub next_call: u64,
-    pub next_pid: u64,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
     /// The generation new handle tables start their slots at (0; `ff=handlegen:` in test builds).
@@ -257,7 +256,6 @@ impl UserState {
             procs: kcore::fmap::FMap::new(),
             as_pool: Vec::new(),
             next_call: 1,
-            next_pid: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
             root_scan: Vec::new(),

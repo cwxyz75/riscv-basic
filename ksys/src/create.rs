@@ -39,11 +39,6 @@ pub fn process_create<M: PhysMem>(
         give_back(jobs, job);
         return Err(Status::NoMemory);
     };
-    let Some(pid) = next_pid(us) else {
-        PageTable::destroy_user(table, mm);
-        give_back(jobs, job);
-        return Err(Status::NoMemory);
-    };
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
     let tag = us.asids.alloc();
@@ -55,7 +50,7 @@ pub fn process_create<M: PhysMem>(
             return Err(e);
         }
     };
-    let h = publish(us, mm, jobs, (me, pid, job), table, record)?;
+    let h = publish(us, mm, jobs, (me, job), table, record)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
     ipc::sync_job_signals(&mut us.objs, jobs, job);
     Ok(h)
@@ -101,34 +96,23 @@ fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
     jobs.release(job);
 }
 
-/// The new process's id, the counter moved past it (CNT1: a process id is never reused and the counter never wraps; at its limit, `None`, the
-/// creation is refused). A pid in use is skipped: the boot-time loader and the test worlds place processes without moving the counter.
-fn next_pid(us: &mut UserState) -> Option<u64> {
-    let mut pid = us.next_pid;
-    while us.procs.contains_key(&pid) {
-        pid = pid.saturating_add(1);
-    }
-    us.next_pid = pid.checked_add(1)?;
-    Some(pid)
-}
-
 /// The end of `process_create`: the process's object and the creator's handle to it, then the record armed with its address space and put in the
-/// table (allocates nothing after the object). On `Err` everything `process_create` took goes back. A frame of its own (KT13).
+/// table under the object's koid, which is the process's id (KERNEL-V1-SPEC 3.3, CNT1: the koid admission is the id's refusal, so a process id is never
+/// issued twice and the counter never wraps; allocates nothing after the object). On `Err` everything `process_create` took goes back. A frame of its own (KT13).
 #[inline(never)]
 fn publish<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
     jobs: &mut Jobs,
-    (me, pid, job): (u64, u64, kcore::job::JobId),
+    (me, job): (u64, kcore::job::JobId),
     table: PageTable,
     mut record: FBox<Process>,
 ) -> Result<u64, Status> {
     let UserState { objs, procs, .. } = us;
     let creator = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let (handle, obj) = match ipc::process_object_create_in(
+    let (handle, obj, pid) = match ipc::process_object_create_own_in(
         objs,
         &mut creator.handles,
-        pid,
         true,
         &mut Quota {
             jobs,
@@ -146,6 +130,11 @@ fn publish<M: PhysMem>(
             return Err(e);
         }
     };
+    // (every key of the table is the koid of a process object that was made, and koids are never issued twice: no entry is there already)
+    debug_assert!(
+        !procs.contains_key(&pid),
+        "a process id is a koid, issued once"
+    );
     arm_space(&mut record, table, (pid, job));
     record.obj = Some(obj);
     procs.insert_reserved(pid, record);
