@@ -155,9 +155,10 @@ fn vmo_commit_rows() {
         ),
         Status::TooBig
     );
-    let no_commit = w.narrow(v, Rights(Rights::READ.0 | Rights::WRITE.0));
+    // (an ordinary VMO is committed with WRITE, OD213 (6): a handle without it cannot)
+    let no_write = w.narrow(v, Rights(Rights::READ.0 | Rights::MAP.0));
     assert_eq!(
-        w.err(nr::VMO_COMMIT, [no_commit, 0, 4096, 0, 0, 0]),
+        w.err(nr::VMO_COMMIT, [no_write, 0, 4096, 0, 0, 0]),
         Status::AccessDenied
     );
     assert_eq!(
@@ -228,5 +229,53 @@ fn vmo_create_takes_bytes_and_rounds_up_to_pages() {
         w.err(nr::VMO_CREATE, [top + 1, 0, 0, 0, 0, 0]),
         Status::InvalidArgs,
         "a byte over the limit is a page over"
+    );
+}
+
+/// OD213 (6), Q-MEMFINISH Q6, T307 B: RESERVE is the opt-in to COMMIT. The handle `vmo_create` returns carries COMMIT for a RESERVE VMO only, and
+/// `vmo_commit` needs it there (the commit charges the VMO's job); an ordinary VMO, charged whole when it was made, is committed with WRITE, and its
+/// handle has no COMMIT. (A pager's VMO and a DMA VMO, whose handles never have COMMIT, are refused too: `suite.rs` `a_pager_serves_a_vmo_to_a_reader_in_another_process` and
+/// `ksys/tests/iodomain_calls.rs`.)
+#[test]
+fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_write() {
+    let mut w = world();
+    let rights_of = |w: &World, h: u64| w.handles.get(abi::Handle(h)).unwrap().rights;
+    let plain = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(rights_of(&w, plain), Rights::VMO);
+    assert!(!rights_of(&w, plain).contains(Rights::COMMIT));
+    let reserve = w
+        .ok(
+            nr::VMO_CREATE,
+            [4 * 4096, 0, abi::vmo_flags::RESERVE, 0, 0, 0],
+        )
+        .0
+        .unwrap();
+    assert_eq!(
+        rights_of(&w, reserve),
+        Rights(Rights::VMO.0 | Rights::COMMIT.0),
+        "a RESERVE VMO's handle has COMMIT"
+    );
+    // an ordinary VMO: WRITE is enough, COMMIT is not asked for
+    let write_only = w.narrow(plain, Rights::WRITE);
+    w.ok(nr::VMO_COMMIT, [write_only, 0, 4096, 0, 0, 0]);
+    // a RESERVE VMO: WRITE is not enough; COMMIT alone is
+    let reserve_write = w.narrow(reserve, Rights(Rights::VMO.0 & !Rights::COMMIT.0));
+    assert_eq!(
+        w.err(nr::VMO_COMMIT, [reserve_write, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied,
+        "no COMMIT, no commit of a RESERVE VMO (its job would pay)"
+    );
+    let commit_only = w.narrow(reserve, Rights::COMMIT);
+    w.ok(nr::VMO_COMMIT, [commit_only, 0, 4096, 0, 0, 0]);
+    // a duplicate keeps no more than its source had: COMMIT is never gained
+    assert_eq!(
+        w.call(
+            nr::HANDLE_DUPLICATE,
+            [plain, (Rights::VMO.0 | Rights::COMMIT.0) as u64, 0, 0, 0, 0]
+        )
+        .unwrap()
+        .unwrap_err()
+        .0,
+        Status::AccessDenied
     );
 }

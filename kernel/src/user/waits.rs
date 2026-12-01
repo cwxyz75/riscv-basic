@@ -86,20 +86,42 @@ pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) {
     })
 }
 
-/// The calling process and the machine's memory, for a `ksys` function that takes them (interrupts off, lock held).
-fn in_process<R>(
-    f: impl FnOnce(&mut UserState, &mut kmem::Kmem, u64) -> Result<R, Status>,
+/// The calling process alone, for a `ksys` function that touches no memory and no ledger (T304: no address space, none of the memory locks).
+fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Result<R, ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s)?;
+        f(s, me)
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// The calling process and the job ledger (`JOBS` alone, T304), for a `ksys` function that charges or credits and copies no user memory.
+fn in_process_jobs<R>(
+    f: impl FnOnce(&mut UserState, &mut kcore::job::Jobs, u64) -> Result<R, Status>,
+) -> Result<R, ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s)?;
+        f(s, kmem::jobs().jobs(), me)
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// The calling process, its address space and the machine's memory (`AS`, then a family at a time, `JOBS`, `FRAME`: a call's session, T305 B),
+/// for a `ksys` function that copies user memory (interrupts off, lock held).
+fn in_process_mem<R>(
+    f: impl FnOnce(&mut UserState, &mut dyn MemAccess<kmem::DirectMap>, u64) -> Result<R, Status>,
 ) -> Result<R, ReplyErr> {
     locked_state(|s| {
         let me = caller_pid(s)?;
         let _as = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
-        f(s, &mut kmem::get(), me)
+        let mut mem = crate::vmofam::Session::call();
+        f(s, &mut mem, me)
     })
     .map_err(|e| (e, None, None))
 }
 
 pub(super) fn object_wait(a: [u64; 6]) -> Reply {
-    let w = in_process(|s, _, me| ksys::object_wait_check(s, me, a))?;
+    let w = in_process(|s, me| ksys::object_wait_check(s, me, a))?;
     let (h, mask, deadline) = (w.handle, w.mask, w.deadline);
     if deadline != 0 {
         admit_caller()?;
@@ -174,8 +196,8 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let _as = AsLocks::one(s, me);
         let w = {
-            let k = kmem::get();
-            ksys::futex_wait_resolve(s, k.mm, k.vmos, k.jobs, me, a)?
+            let mut mem = crate::vmofam::Session::call();
+            ksys::futex_wait_resolve(s, &mut mem, me, a)?
         }; // (the memory locks are let go: `FUTEX` is before them in the order)
         let c = ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, me, who, &w);
         Ok((me, w.addr, c))
@@ -217,8 +239,8 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
         let me = caller_pid(s)?;
         let _as = AsLocks::one(s, me);
         let w = {
-            let k = kmem::get();
-            ksys::futex_pi_resolve(s, k.mm, k.vmos, k.jobs, me, addr)?
+            let mut mem = crate::vmofam::Session::call();
+            ksys::futex_pi_resolve(s, &mut mem, me, addr)?
         };
         let word = kmem::PhysWord(w.pa);
         let key = (me, w.addr);
@@ -289,9 +311,8 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let _as = AsLocks::one(s, me);
         let w = {
-            let k = kmem::get();
-            ksys::futex_pi_resolve(s, k.mm, k.vmos, k.jobs, me, addr)
-                .map_err(|e| (e, None, None))?
+            let mut mem = crate::vmofam::Session::call();
+            ksys::futex_pi_resolve(s, &mut mem, me, addr).map_err(|e| (e, None, None))?
         };
         let word = kmem::PhysWord(w.pa);
         let key = (me, w.addr);
@@ -331,17 +352,14 @@ pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
             };
             let (pa, value) = {
                 let _as = AsLocks::one(s, pid);
-                let k = kmem::get();
-                match ksys::futex_pi_resolve(s, k.mm, k.vmos, k.jobs, pid, key.1) {
+                // (a local session: a page of a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
+                let mut mem = crate::vmofam::Session::local();
+                match ksys::futex_pi_resolve(s, &mut mem, pid, key.1) {
                     Ok(w) => (
                         Some(w.pa),
                         Some(kcore::pifutex::Word::load(&kmem::PhysWord(w.pa))),
                     ),
-                    Err(_) => {
-                        // (a page of a pager's VMO that is not there sets the slot a syscall's copy reads: this thread is leaving and reads nothing)
-                        let _ = k.vmos.take_need();
-                        (None, None)
-                    }
+                    Err(_) => (None, None),
                 }
             };
             let mut poison = false;
@@ -394,8 +412,8 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     let me = thread::current();
     // (the room for this thread's wait was made when it was: T248; a pager found dead while registering ends the others' waits too)
     let begun = any_state(|s| {
-        let k = kmem::get();
-        ksys::pager::pager_wait_begin(s, k.vmos, k.jobs, me, need)
+        let mut mem = crate::vmofam::Session::call();
+        ksys::pager::pager_wait_begin(s, &mut mem, me, need)
     });
     wake_pager_waiters();
     begun?;
@@ -430,8 +448,8 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
             break;
         }
         with_state(|s| {
-            let k = kmem::get();
-            ksys::pager::pager_flush(s, k.vmos, k.jobs, need.pager);
+            let mut mem = crate::vmofam::Session::call();
+            ksys::pager::pager_flush(s, &mut mem, need.pager);
         });
         wake_pager_waiters();
         commit_wake();
@@ -454,7 +472,7 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     if !kcore::aspace::PAGER_NEED_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let need = irq::without(|| kmem::get().vmos.take_need());
+    let need = irq::without(crate::vmofam::take_need);
     let Some(need) = need else {
         return;
     };
@@ -477,7 +495,7 @@ pub(super) fn port_wait(a: [u64; 6]) -> Reply {
 /// `port_wait`'s polls and sleeps: the binding that became ready, or none by the deadline.
 #[inline(never)]
 fn port_wait_until(h: Handle, deadline: u64) -> Result<Option<(u64, u32)>, ReplyErr> {
-    let poll = || in_process(|s, k, me| ksys::port_poll(s, k.jobs, me, h));
+    let poll = || in_process_jobs(|s, jobs, me| ksys::port_poll(s, jobs, me, h));
     // Poll, and while nothing is ready and the deadline has not passed, sleep until the port
     // is READABLE and poll again (the readiness seen by the sleep check can be gone by the time
     // we poll, so one wait is not enough).
@@ -534,8 +552,7 @@ pub(super) fn port_wait_many(a: [u64; 6]) -> Reply {
 /// `port_wait_many`'s polls and sleeps: how many records it wrote.
 #[inline(never)]
 fn port_wait_many_until(h: Handle, buf: u64, cap: usize, deadline: u64) -> Result<usize, ReplyErr> {
-    let poll =
-        || in_process(|s, k, me| ksys::port_poll_many(s, k.mm, k.vmos, k.jobs, me, h, buf, cap));
+    let poll = || in_process_mem(|s, mem, me| ksys::port_poll_many(s, mem, me, h, buf, cap));
     let mut got = poll()?;
     while got == 0 && port_may_wait(deadline) {
         port_block(h, deadline)?;
@@ -564,12 +581,10 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
 fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
-    let call = in_process(|s, k, me| {
+    let call = in_process_mem(|s, mem, me| {
         ksys::channel_call_send_staged(
             s,
-            k.mm,
-            k.vmos,
-            k.jobs,
+            mem,
             me,
             thread::current() as u64,
             a,
@@ -610,13 +625,11 @@ fn call_reply(call: &ksys::Call) -> Reply {
         let mut deferred = None;
         let mut r = locked_state(|s| {
             let _as = AsLocks::caller(s);
-            let k = kmem::get();
+            let mut mem = crate::vmofam::Session::call();
             match caller_pid(s) {
                 Ok(pid) => ksys::channel_call_reply_deferred(
                     s,
-                    k.mm,
-                    k.vmos,
-                    k.jobs,
+                    &mut mem,
                     pid,
                     call,
                     &mut deferred,
@@ -643,7 +656,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
         if matches!(&r, Err((Status::ShouldWait, _, _))) {
-            if let Some(need) = irq::without(|| kmem::get().vmos.take_need()) {
+            if let Some(need) = irq::without(crate::vmofam::take_need) {
                 match pager_wait(need, true) {
                     Ok(()) => continue,
                     Err(e) => return Err((e, None, None)),

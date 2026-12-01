@@ -141,6 +141,110 @@ fn a_domain_charges_its_job_and_gives_it_all_back() {
     assert!(h.timeouts.is_empty());
 }
 
+/// T255 (OD216, OD215's leftover): the IOMMU's frames are inside the machine's commit. A domain's root and MSI table and its page tables are its
+/// job's kernel frames (`Jobs::io_frames`, inside `kernel_frames`); its interrupt files and the directory's pages are the kernel's own charge
+/// (`Own::Io`). After every call the frames the IOMMU holds (the database's count, less the DMA VMO's) are no more than both charges, the
+/// commit counts them, and when the domain is gone only the directory pages it linked are still held and charged. A map whose tables the
+/// commit cannot back is NO_MEMORY with nothing changed.
+#[test]
+fn the_iommus_frames_are_inside_the_commit() {
+    use kcore::job::Own;
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    let job = h.child_job([NONE; 6]);
+    let j = h.job_of(job);
+    let free = h.w.mm.db.free_count() as u64;
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, 600, job, 0, 0, 0])
+        .0
+        .unwrap();
+    let vmo_frames = free - h.w.mm.db.free_count() as u64;
+    let held = |h: &Host<'_>| free - vmo_frames - h.w.mm.db.free_count() as u64;
+    let charged = |h: &Host<'_>| h.w.jobs.io_frames() + h.w.jobs.own(Own::Io);
+    let vmo_bytes = h.kernel_bytes(j);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 21, job, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        h.w.jobs.io_frames(),
+        kcore::iodomain::DOMAIN_FRAMES,
+        "the root and the MSI table, paid by the job"
+    );
+    assert!(
+        held(&h) <= charged(&h),
+        "{} held, {} charged",
+        held(&h),
+        charged(&h)
+    );
+    h.map(d, v, 0, 600, RW);
+    assert!(
+        held(&h) <= charged(&h),
+        "{} held, {} charged",
+        held(&h),
+        charged(&h)
+    );
+    assert!(
+        h.w.jobs.io_frames() > kcore::iodomain::DOMAIN_FRAMES,
+        "its tables too"
+    );
+    let (x, _) = h.grant(d, 3);
+    assert!(
+        h.w.jobs.own(Own::Io) >= 1,
+        "an interrupt file's frame, the kernel's own"
+    );
+    assert!(
+        held(&h) <= charged(&h),
+        "{} held, {} charged",
+        held(&h),
+        charged(&h)
+    );
+    // a commit with no room for a map's tables: NO_MEMORY, nothing moves
+    let before = (
+        h.w.jobs.committed(),
+        h.io_used(j),
+        h.kernel_bytes(j),
+        held(&h),
+    );
+    let c = h.w.jobs.committed();
+    h.w.jobs.set_commit_limit(c);
+    assert_eq!(
+        h.err(nr::IODOMAIN_MAP, [d, v, 0, 8, RW, 0]),
+        Status::NoMemory
+    );
+    assert_eq!(
+        (
+            h.w.jobs.committed(),
+            h.io_used(j),
+            h.kernel_bytes(j),
+            held(&h)
+        ),
+        before
+    );
+    h.w.jobs.set_commit_limit(UNLIMITED);
+    h.close(x);
+    h.close(d);
+    assert_eq!(
+        h.w.jobs.io_frames(),
+        0,
+        "the job's IOMMU frames all given back"
+    );
+    assert_eq!(
+        h.kernel_bytes(j),
+        vmo_bytes,
+        "the domain's records given back"
+    );
+    assert_eq!(
+        h.w.jobs.own(Own::Io),
+        held(&h),
+        "what the kernel still holds is the directory's pages, and exactly that is charged"
+    );
+    h.close(v);
+    h.close(job);
+    assert!(h.timeouts.is_empty());
+}
+
 #[test]
 fn iodomain_map_rows() {
     let mem = IoMem::default();
@@ -522,6 +626,12 @@ fn vmo_create_dma_in_rows() {
     assert_eq!(
         e.rights,
         Rights((Rights::VMO.0 & !Rights::EXECUTE.0) | Rights::DMA.0)
+    );
+    // (no COMMIT: DMA memory is fixed, committed at creation, and a commit of it is refused, OD213 (6), T307 B)
+    assert!(!e.rights.contains(Rights::COMMIT));
+    assert_eq!(
+        h.err(nr::VMO_COMMIT, [v, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
     );
     let f = h.frames(v, 0, pages);
     for &p in &f {

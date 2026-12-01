@@ -8,6 +8,10 @@
 //! `fault-skip-shootdown` kernel) and must be caught; the per-call controls skip only the decommit's or only the protect's shootdown
 //! (`Machine::skip_shootdown`, as the `fault-decommit-no-shootdown` and `fault-protect-no-shootdown` kernels do).
 //!
+//! `process_map` with REPLACE (T306) has a model of its own (`replace_rounds`): random replacements over random layouts in a job of the
+//! target's own, with refusals set up (the job's region limit and kernel bytes, the machine's commit), all or nothing, the old frames freed
+//! only by a replacement that took their VMO whole, and no hart keeping an old translation; its control leaves out the replacement's shootdown.
+//!
 //! What it does not check: ASIDs and generations (TLB1: `kcore/tests/asid_model.rs`), process teardown (SMP5's second half: the QEMU
 //! test `teardown_with_threads_on_other_harts`), and the order inside a call (it compares the state after the call, so a frame freed
 //! before its shootdown within one locked section would not show; the kernel's argument for that is the locked region).
@@ -170,9 +174,7 @@ impl World {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut self.harts,
         };
         proc_call(n, a, &mut c)
@@ -382,5 +384,306 @@ fn an_unmap_reaches_every_other_hart() {
     assert!(
         w.harts.tlb.iter().all(|t| t.is_empty()),
         "every hart dropped the page"
+    );
+}
+
+// ---- T306: `process_map` with REPLACE ----
+
+/// The replacement model's window: 1024 pages from `X`, two leaf tables, so a replacement into one may need a table the mappings so far did not.
+const RWIN: u64 = 1024;
+
+impl World {
+    /// A VMO of `pages` pages in process 1's handle table: the handle, and the VMO's id.
+    fn vmo_with_id(&mut self, pages: u64) -> (u64, u64) {
+        let id = self
+            .vmos
+            .create_in(&mut self.jobs, pages, JobId::ROOT)
+            .unwrap();
+        let p = self.procs.get_mut(&1).unwrap();
+        let h = ipc::vmo_object_create_in(
+            &mut self.objs,
+            &mut p.handles,
+            id,
+            &mut Quota {
+                jobs: &mut self.jobs,
+                job: Some(JobId::ROOT),
+            },
+        )
+        .unwrap()
+        .0;
+        (h, id)
+    }
+    fn try_call(&mut self, n: usize, a: [u64; 6]) -> Result<(), abi::status::Status> {
+        let mut c = PCtx {
+            objs: &mut self.objs,
+            procs: &mut self.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            machine: &mut self.harts,
+        };
+        proc_call(n, a, &mut c)
+            .expect("handled")
+            .map(|_| ())
+            .map_err(|e| e.0)
+    }
+    /// What a thread of process 2 reads at `va` (one byte), or `None` when the access faults (nothing mapped, or no access).
+    fn peek(&mut self, va: u64) -> Option<u8> {
+        let t = self.procs.get_mut(&2).unwrap();
+        copy_from_user(
+            t.aspace.held_mut(),
+            &mut self.mm,
+            &mut self.vmos,
+            &mut self.jobs,
+            va,
+            1,
+        )
+        .ok()
+        .map(|v| v[0])
+    }
+    fn poke(&mut self, va: u64, b: u8) {
+        let t = self.procs.get_mut(&2).unwrap();
+        copy_to_user(
+            t.aspace.held_mut(),
+            &mut self.mm,
+            &mut self.vmos,
+            &mut self.jobs,
+            va,
+            &[b],
+        )
+        .unwrap();
+    }
+    /// Process 1 closes handle `h`; a VMO whose last reference that was is freed.
+    fn close(&mut self, h: u64) {
+        let p = self.procs.get_mut(&1).unwrap();
+        p.handles.close(&mut self.objs, abi::Handle(h)).unwrap();
+        let mut dead = self.objs.drain_dead();
+        for o in dead.drain(..) {
+            if let ipc::KObj::Vmo(id) = o {
+                let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
+            }
+        }
+        self.objs.recycle(dead);
+        let d = self.objs.take_dirty();
+        self.objs.recycle_dirty(d);
+    }
+}
+
+/// The replacement model (T306): `ROUNDS` replacements of a random range over a random layout of mappings in process 2, which is in a job of
+/// its own, with a refusal set up in most (the job's region limit at what the space holds, its kernel bytes at what it uses, the machine's
+/// commit at what is committed), every hart caching every translation before each. After each: no hart keeps a translation the table lost
+/// (TLB2), and either the replacement was made (the range reads the new VMO's zeros, or faults for no access; the rest reads as before; the
+/// frames that went are exactly those of the old VMOs the range took whole, whose handles were closed) or it was refused with QUOTA or
+/// NO_MEMORY and **nothing** changed (the regions, every byte process 2 reads, the job's usage, the frames). Returns how many were made and
+/// how many refused.
+fn replace_rounds(skip_call: Option<usize>, seed: u64) -> Result<[u32; 2], String> {
+    use abi::status::Status as S;
+    let (mut w, ph) = world(false);
+    w.harts.skip_call = skip_call;
+    let j = w
+        .jobs
+        .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+        .unwrap();
+    {
+        let p = w.procs.get_mut(&2).unwrap();
+        p.job = j;
+        p.aspace.held_mut().set_meter(j);
+    }
+    let commit = w.jobs.commit_limit();
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let mut seen = [0u32; 2];
+    for round in 1..=ROUNDS {
+        // the layout: up to three mappings at random places, each of a VMO of its own, most pages written with a mark of the page
+        let mut shown: Vec<Option<u8>> = vec![None; RWIN as usize];
+        let mut old = Vec::new();
+        for i in 0..1 + next(3) {
+            let pages = 1 + next(12);
+            // (the first, half the time, ends where the second leaf table begins: a range with an edge in it may need that table, and a
+            // refusal of the table comes at the end, after the split at the edge, which the abort must merge back)
+            let at = if i == 0 && next(2) == 0 {
+                RWIN / 2 - pages
+            } else {
+                next(RWIN - pages)
+            };
+            if shown[at as usize..(at + pages) as usize]
+                .iter()
+                .any(Option::is_some)
+            {
+                continue;
+            }
+            let (v, id) = w.vmo_with_id(pages);
+            w.call(
+                nr::PROCESS_MAP,
+                [ph, v, X + at * 4096, 0, pages * 4096, R | W],
+            );
+            for p in at..at + pages {
+                let mark = (p % 250) as u8 + 1;
+                if next(4) != 0 {
+                    w.poke(X + p * 4096, mark);
+                    shown[p as usize] = Some(mark);
+                } else {
+                    shown[p as usize] = Some(0);
+                }
+            }
+            // (the handle goes: the region holds the VMO's last reference, so a replacement that takes it whole frees its frames)
+            w.close(v);
+            old.push((id, at, pages));
+        }
+        // the range: over one of the mappings (whole, or with an edge inside it), or anywhere
+        let n = 1 + next(16);
+        let s = if next(3) != 0 {
+            let (_, at, pages) = old[next(old.len() as u64) as usize];
+            let from = at.saturating_sub(next(3));
+            if next(2) == 0 {
+                from.min(RWIN - n)
+            } else {
+                (at + next(pages)).min(RWIN - n)
+            }
+        } else {
+            next(RWIN - n)
+        };
+        let perms = [0, R, R | W][next(3) as usize];
+        let (nv, _) = w.vmo_with_id(n);
+        let refusal = next(4);
+        let count = w.procs[&2].aspace.held_ref().region_count() as u64;
+        let used = w.jobs.usage(j).unwrap();
+        match refusal {
+            1 => w.jobs.set_region_limit(j, count).unwrap(),
+            2 => {
+                let mut l = kcore::job::Limits::UNLIMITED;
+                l.kernel_bytes = used.get(kcore::job::Resource::KernelBytes).max(1);
+                w.jobs.set_limits(j, l).unwrap();
+            }
+            3 => {
+                let c = w.jobs.committed();
+                w.jobs.set_commit_limit(c);
+            }
+            _ => {}
+        }
+        let regions = w.procs[&2].aspace.held_ref().regions_info();
+        let (free, held) = (w.mm.db.free_count(), w.vmos.frames_held());
+        let tables = w.procs[&2].aspace.held_ref().table_pages();
+        let freed: u64 = old
+            .iter()
+            .filter(|&&(_, at, pages)| at >= s && at + pages <= s + n)
+            .map(|&(id, _, _)| w.vmos.committed_pages(id).unwrap())
+            .sum();
+        w.every_hart_caches_everything();
+        let a = [
+            ph,
+            nv,
+            X + s * 4096,
+            0,
+            n * 4096,
+            perms | abi::map_flags::REPLACE,
+        ];
+        let r = w.try_call(nr::PROCESS_MAP, a);
+        let what = format!(
+            "round {round}, replace [{s}, {}) {perms} (refusal {refusal})",
+            s + n
+        );
+        // (the refusal goes before anything is looked at)
+        w.jobs
+            .set_region_limit(j, abi::limits::MAX_REGIONS as u64)
+            .unwrap();
+        w.jobs.set_limits(j, kcore::job::Limits::UNLIMITED).unwrap();
+        w.jobs.set_commit_limit(commit);
+        if let Some(st) = w.stale() {
+            return Err(format!("{what}: {st}"));
+        }
+        for t in w.harts.tlb.iter_mut() {
+            t.clear();
+        }
+        match r {
+            Ok(()) => {
+                seen[0] += 1;
+                for p in s..s + n {
+                    shown[p as usize] = if perms == 0 { None } else { Some(0) };
+                }
+                let gone = held - w.vmos.frames_held();
+                if gone != freed {
+                    return Err(format!(
+                        "{what}: {gone} frames of VMOs went, the old mappings it took whole held {freed}"
+                    ));
+                }
+                let built = w.procs[&2].aspace.held_ref().table_pages() - tables;
+                if free as u64 + freed - built != w.mm.db.free_count() as u64 {
+                    return Err(format!(
+                        "{what}: the free frames went from {free} to {}, with {freed} given back and {built} tables built",
+                        w.mm.db.free_count()
+                    ));
+                }
+            }
+            Err(st) => {
+                seen[1] += 1;
+                if refusal == 0 || !matches!(st, S::Quota | S::NoMemory) {
+                    return Err(format!("{what}: refused with {st:?}"));
+                }
+                if w.procs[&2].aspace.held_ref().regions_info() != regions
+                    || w.mm.db.free_count() != free
+                    || w.vmos.frames_held() != held
+                    || w.procs[&2].aspace.held_ref().table_pages() != tables
+                    || w.jobs.usage(j).unwrap() != used
+                {
+                    return Err(format!(
+                        "{what}: refused with {st:?}, and something changed"
+                    ));
+                }
+            }
+        }
+        // (the pages of the layout and of the range, and two either side of it: the rest of the window is neither mapped nor in question,
+        // and a read of each of its thousand pages would make the Miri run a slow one)
+        let near = s.saturating_sub(2)..(s + n + 2).min(RWIN);
+        for p in (0..RWIN).filter(|&p| {
+            near.contains(&p)
+                || old
+                    .iter()
+                    .any(|&(_, at, pages)| (at..at + pages).contains(&p))
+        }) {
+            let got = w.peek(X + p * 4096);
+            if got != shown[p as usize] {
+                return Err(format!(
+                    "{what}: page {p} reads {got:?}, the model says {:?}",
+                    shown[p as usize]
+                ));
+            }
+        }
+        // everything goes for the next round
+        w.call(nr::PROCESS_UNMAP, [ph, X, RWIN * 4096, 0, 0, 0]);
+        w.close(nv);
+    }
+    Ok(seen)
+}
+
+#[test]
+fn a_replace_is_all_or_nothing_and_no_hart_keeps_an_old_translation() {
+    let mut seen = [0u32; 2];
+    for seed in 1..=SEEDS {
+        let s = replace_rounds(None, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        seen[0] += s[0];
+        seen[1] += s[1];
+    }
+    assert!(
+        seen.iter().all(|&n| n > 0),
+        "replacements made and refused: {seen:?}"
+    );
+}
+
+#[test]
+fn a_replace_without_its_shootdown_is_caught() {
+    // the kernel that leaves out the replacement's shootdown (`Machine::skip_shootdown` for PROCESS_MAP): some seed keeps an old translation
+    let caught = (1..=SEEDS)
+        .filter(|&seed| {
+            replace_rounds(Some(nr::PROCESS_MAP), seed).is_err_and(|e| e.contains("caches"))
+        })
+        .count();
+    assert!(
+        caught > 0,
+        "no seed caught a replacement without its shootdown"
     );
 }

@@ -277,6 +277,22 @@ pub fn app_main() -> i32 {
             unsafe { core::ptr::write_volatile((BASE + 4096) as *mut u8, 2) };
             return 0;
         }
+        143 => {
+            // T306: a guard range (NT's PAGE_NOACCESS): 4096 pages of a RESERVE VMO mapped with no permissions, in a job that could not pay for
+            // a few of them, then a store into it: an exception (the parent is the handler), never a commit. A failure before it is a code.
+            let me = rt::sys::process_self().a1 as u64;
+            let v = rt::sys::vmo_create_flags(4096, 0, rt::abi::vmo_flags::RESERVE);
+            if v.status != 0 {
+                return -1;
+            }
+            const BASE: usize = 0x560_0000;
+            if rt::sys::process_map(me, v.a1 as u64, BASE as u64, 0, 4096 * 4096, 0).status != 0 {
+                return -2;
+            }
+            // SAFETY: deliberately a store to a page with no access: the kernel must refuse it and hand the thread to the handler.
+            unsafe { core::ptr::write_volatile((BASE + 7 * 4096) as *mut u8, 1) };
+            return 0;
+        }
         111 => {
             // T297: a RESERVE VMO: a page the process committed is there to be written, and a page nobody committed is not: a clean fault ends the
             // process (exit code -1001), at the second write; a failure before it is a different code.
@@ -444,6 +460,143 @@ pub fn app_main() -> i32 {
                 rt::sys::thread_yield();
             }
         }
+        // T308: hold memory of every kind a teardown credits, say so on the bootstrap channel, and wait to be killed: a big VMO mapped and
+        // touched (its pages go back through the dying-VMO drain), a second one touched and unmapped so that only its handle holds it (released by
+        // the cleanup of the closed handles, then drained), small VMOs, sleeping threads with their stacks, events, a channel with messages queued
+        // in an endpoint of its own (ipc bytes), and enough duplicated handles to grow its handle table. 141 also makes a process it never starts:
+        // closing the child's handle table kills it, a teardown that the cleanup of the child's handles asks for.
+        140 | 141 => {
+            extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                loop {
+                    rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+                }
+            }
+            let me = rt::sys::process_self().a1 as u64;
+            let touch = |pages: u64, at: u64| -> Option<u64> {
+                let v = rt::sys::vmo_create(pages);
+                if v.status != 0 {
+                    return None;
+                }
+                let v = v.a1 as u64;
+                if rt::sys::process_map(me, v, at, 0, pages * 4096, 3).status != 0 {
+                    return None;
+                }
+                for i in 0..pages {
+                    // SAFETY: the page is inside the region just mapped read-write in this process.
+                    unsafe { core::ptr::write_volatile((at + i * 4096) as *mut u8, 1) };
+                }
+                Some(v)
+            };
+            if touch(200, 0x2_0000_0000).is_none() {
+                return -1;
+            }
+            if touch(100, 0x3_0000_0000).is_none()
+                || rt::sys::process_unmap(me, 0x3_0000_0000).status != 0
+            {
+                return -2;
+            }
+            for _ in 0..4 {
+                if rt::sys::vmo_create(1).status != 0 {
+                    return -3;
+                }
+            }
+            for _ in 0..3 {
+                let rec = rt::SpawnArgs {
+                    entry: sleeper as *const () as usize as u64,
+                    flags: rt::abi::spawn::DETACHED,
+                    ..Default::default()
+                };
+                if rt::sys::thread_spawn(me, &rec).status != 0 {
+                    return -4;
+                }
+            }
+            let ev = rt::sys::event_create();
+            if ev.status != 0 {
+                return -5;
+            }
+            for _ in 0..300 {
+                if rt::sys::handle_duplicate(ev.a1 as u64, 1u32 << 31).status != 0 {
+                    return -6;
+                }
+            }
+            let ch = rt::sys::channel_create();
+            if ch.status != 0 {
+                return -7;
+            }
+            let msg = [7u8; 100];
+            for _ in 0..3 {
+                if rt::sys::channel_write(ch.a1 as u64, msg.as_ptr(), 100, core::ptr::null(), 0)
+                    .status
+                    != 0
+                {
+                    return -8;
+                }
+            }
+            if rt::start_arg() == 141 && rt::sys::process_create().status != 0 {
+                return -9;
+            }
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            loop {
+                static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+            }
+        }
+        112 => {
+            // T305 B: a family worker (the suite's `unrelated_families_do_not_contend`). It is sent a VMO of 8 pages on the bootstrap
+            // channel, maps it, and until it is killed faults in fresh pages of it by touching each, writes a page into it and reads it
+            // back from a buffer on its own stack, and decommits it; every 16 rounds it reports the rounds made (a full channel drops the
+            // report). Exits 1 without its VMO, 2 when the map is refused, and as below when a call is.
+            const PAGES: u64 = 8;
+            if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0
+            {
+                return 1;
+            }
+            let (mut b, mut got) = ([0u8; 4], [0u64; 1]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 4, got.as_mut_ptr(), 1);
+            if r.status != 0 || r.a2 != 1 {
+                return 1;
+            }
+            let v = got[0];
+            let me = rt::sys::process_self().a1 as u64;
+            let m = rt::sys::process_map_anywhere(me, v, 0, PAGES * 4096, 3);
+            if m.status != 0 {
+                return 2;
+            }
+            let base = m.a1 as u64;
+            let mut buf = [0x5au8; 4096];
+            let mut n: u64 = 0;
+            loop {
+                for p in 0..PAGES {
+                    // SAFETY: the page is inside the read-write mapping of the VMO just made, which this process never unmaps.
+                    unsafe { core::ptr::write_volatile((base + p * 4096) as *mut u8, 1) };
+                }
+                // (the exit code names the call refused: 10 + its status's magnitude for the write, 40 + for the read, 70 + for the decommit)
+                let w = rt::sys::vmo_write(v, 0, buf.as_ptr(), buf.len()).status;
+                if w != 0 {
+                    return 10 + w.unsigned_abs() as i32;
+                }
+                let rd = rt::sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len()).status;
+                if rd != 0 {
+                    return 40 + rd.unsigned_abs() as i32;
+                }
+                // (SHOULD_WAIT: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
+                let d = rt::sys::vmo_decommit(v, 0, PAGES * 4096).status;
+                if d != 0 && d != rt::abi::status::Status::ShouldWait as i32 {
+                    return 70 + d.unsigned_abs() as i32;
+                }
+                n = n.wrapping_add(1);
+                if n.is_multiple_of(16) {
+                    rt::sys::channel_write(
+                        rt::BOOTSTRAP,
+                        n.to_le_bytes().as_ptr(),
+                        8,
+                        core::ptr::null(),
+                        0,
+                    );
+                }
+            }
+        }
         108 => {
             // nothing: the baseline a launched child costs
             loop {
@@ -495,7 +648,15 @@ pub fn app_main() -> i32 {
             }
             if rt::sys::job_create(
                 77,
-                &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                &[
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    0,
+                ],
             )
             .status
                 == -1
@@ -613,6 +774,8 @@ pub fn app_main() -> i32 {
         40 => return unmap_while_siblings_touch(),
         102 => return decommit_while_siblings_touch(),
         103 => return protect_while_siblings_write(),
+        // T306: REPLACE swaps a mapping two sibling threads read; they see the old contents or the new, never a hole or a freed frame
+        142 => return replace_while_siblings_read(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -1490,7 +1653,7 @@ fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
         return 1700;
     }
     let root = root.a1 as u64;
-    let j = rt::sys::job_create(root, &[u64::MAX; 6]);
+    let j = rt::sys::job_create(root, &[u64::MAX; 7]);
     rt::sys::handle_close(root);
     if j.status != 0 {
         return 1701;
@@ -2283,4 +2446,131 @@ fn send_with_two_events(ch: u64, bytes: &[u8]) -> bool {
         }
         rt::io::nap(1);
     }
+}
+
+// ---- T306: REPLACE against sibling readers ----
+
+/// Pages of the mapping `replace_while_siblings_read` replaces.
+const R_PAGES: u64 = 8;
+/// Its rounds (a third of the other sibling tests': a round replaces eight pages and waits for six read passes, 10 s of the suite at 300).
+const R_ROUNDS: u64 = 100;
+/// The round whose mapping is at X: `pattern(round)` in the first word of every page.
+static R_ROUND: AtomicU64 = AtomicU64::new(0);
+/// Read passes over the mapping finished, by both workers.
+static R_PASSES: AtomicU64 = AtomicU64::new(0);
+/// The first round in which a worker read a word that was neither the mapping it began under nor a later one.
+static R_FAIL: AtomicU64 = AtomicU64::new(0);
+
+/// A worker: reads the first word of every page of the mapping at X, over and over. Each word must be the pattern of a round from the one
+/// the pass began under (the old mapping, while the replacement is under way) to the one after it ended: a hole would fault (and end the
+/// process with -1001), and a stale translation of a freed frame would read the junk written into it.
+extern "C" fn replace_reader(_id: usize) -> ! {
+    let mut spins = 0u64;
+    loop {
+        let before = R_ROUND.load(Ordering::Acquire);
+        let mut seen = [0u64; R_PAGES as usize];
+        for (p, s) in seen.iter_mut().enumerate() {
+            // SAFETY: the range [X, X + R_PAGES pages) is mapped readable throughout: REPLACE swaps the mapping in place, never leaving a hole.
+            *s = unsafe { core::ptr::read_volatile((X + p as u64 * 4096) as *const u64) };
+        }
+        let after = R_ROUND.load(Ordering::Acquire);
+        for &got in &seen {
+            let round = (got & 0xffff_ffff_ffff) / 0x0101_0101;
+            // (the round is stored just after the swap: a pass may see the new mapping before it says so)
+            let ok = got >> 48 == 0x5eed
+                && got == pattern(round)
+                && round >= before
+                && round <= after + 1;
+            if !ok {
+                let _ =
+                    R_FAIL.compare_exchange(0, before.max(1), Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        R_PASSES.fetch_add(1, Ordering::AcqRel);
+        spins = spins.wrapping_add(1);
+        relax(spins);
+    }
+}
+
+/// T306: `process_map` with REPLACE swaps a mapping that two sibling threads are reading, round after round: they read the old contents or
+/// the new, never a hole (a fault ends the process with -1001) and never a frame the old VMO gave back (its handle is closed, so the
+/// replacement frees it, and junk is written into fresh VMOs to reuse it). Exit code 0, the first failing round, or 9xx.
+fn replace_while_siblings_read() -> i32 {
+    let me = rt::sys::process_self().a1 as u64;
+    let fill = |round: u64| -> Option<u64> {
+        let v = rt::sys::vmo_create(R_PAGES);
+        if v.status != 0 {
+            return None;
+        }
+        let vmo = v.a1 as u64;
+        for p in 0..R_PAGES {
+            if rt::sys::vmo_write(vmo, p * 4096, pattern(round).to_le_bytes().as_ptr(), 8).status
+                != 0
+            {
+                return None;
+            }
+        }
+        Some(vmo)
+    };
+    let Some(first) = fill(0) else { return 910 };
+    if rt::sys::process_map(me, first, X, 0, R_PAGES * 4096, 1).status != 0 {
+        return 912;
+    }
+    rt::sys::handle_close(first);
+    #[allow(clippy::needless_range_loop)]
+    for k in 0..2 {
+        // SAFETY: only the address of the static stack is taken; each worker owns its own.
+        let top = unsafe { core::ptr::addr_of_mut!(WORKER_STACKS.0[k]) } as u64 + 8192;
+        let t = rt::sys::thread_on_stack(
+            me,
+            replace_reader as *const () as usize as u64,
+            top,
+            k as u64,
+        );
+        if t.status != 0 {
+            return 900 + (-(t.status as i64)) as i32;
+        }
+    }
+    for round in 1..=R_ROUNDS {
+        let Some(vmo) = fill(round) else { return 911 };
+        let passes = R_PASSES.load(Ordering::Acquire);
+        // (the workers are reading while the mapping is swapped: wait until they are under way)
+        if !spin_until(&R_PASSES, passes + 2) {
+            return 920;
+        }
+        let r = loop {
+            let r = rt::sys::process_map(
+                me,
+                vmo,
+                X,
+                0,
+                R_PAGES * 4096,
+                1 | rt::abi::map_flags::REPLACE,
+            );
+            // (SHOULD_WAIT: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
+            if r.status != rt::abi::status::Status::ShouldWait.code() {
+                break r;
+            }
+            rt::sys::thread_yield();
+        };
+        if r.status != 0 {
+            return 913;
+        }
+        R_ROUND.store(round, Ordering::Release);
+        rt::sys::handle_close(vmo);
+        // junk in fresh frames: the old VMO's are the next ones handed out
+        let junk = rt::sys::vmo_create(R_PAGES).a1 as u64;
+        for p in 0..R_PAGES {
+            let _ = rt::sys::vmo_write(junk, p * 4096, [0xee; 8].as_ptr(), 8);
+        }
+        let passes = R_PASSES.load(Ordering::Acquire);
+        if !spin_until(&R_PASSES, passes + 4) {
+            return 921;
+        }
+        rt::sys::handle_close(junk);
+        if R_FAIL.load(Ordering::Acquire) != 0 {
+            return R_FAIL.load(Ordering::Acquire) as i32;
+        }
+    }
+    R_FAIL.load(Ordering::Acquire) as i32
 }

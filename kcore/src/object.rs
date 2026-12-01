@@ -94,6 +94,12 @@ pub trait Object {
     fn record_bytes(&self) -> u64 {
         0
     }
+    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a job
+    /// object's NO_PROCESSES, keyed by its job, T308): the owner finds the objects of one key ([`Registry::tracked_next`]) when that state
+    /// changes, without a walk of every object.
+    fn track_key(&self) -> Option<u64> {
+        None
+    }
 }
 
 struct Slot<T> {
@@ -168,6 +174,8 @@ pub struct Registry<T: Object> {
     mark_work: Vec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
+    /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
+    tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
     scan: Vec<ObjId>,
     /// Objects the current sweep has freed so far.
@@ -284,6 +292,7 @@ impl<T: Object> Registry<T> {
             epoch: 0,
             mark_work: Vec::with_capacity(PREALLOC_SLOTS),
             cursor: 0,
+            tracked: crate::fmap::FMap::new(),
             scan: Vec::with_capacity(64),
             swept: 0,
             roots_pending: false,
@@ -527,6 +536,18 @@ impl<T: Object> Registry<T> {
         // (a u64 counter from 1: 2^64 creations is 584 years at a billion a second; saturating keeps the arithmetic total)
         let koid = self.next_koid;
         self.next_koid = self.next_koid.saturating_add(1);
+        let key = obj.track_key();
+        let id = self.place(obj, job, koid, born_mark);
+        // (the room was made by `reserve_tracked`: the insert does not allocate)
+        if let Some(key) = key {
+            self.tracked.insert_reserved((key, id), ());
+        }
+        id
+    }
+
+    /// `create_charged`'s slot: a free one reused, or a new one.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `create_charged`
+    fn place(&mut self, obj: T, job: Option<JobId>, koid: u64, born_mark: u64) -> ObjId {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.refs = 1;
@@ -733,6 +754,7 @@ impl<T: Object> Registry<T> {
                     p.peer_destroyed();
                 }
             }
+            self.untrack(&obj, id);
             if obj.needs_cleanup() {
                 self.bury(obj);
             }
@@ -746,6 +768,39 @@ impl<T: Object> Registry<T> {
     /// How many references the last `release_step` (or `release_bounded`) looked at: never more than its budget.
     pub fn last_units(&self) -> usize {
         self.last_units
+    }
+
+    /// A destroyed object leaves the list of tracked ones (a removal never allocates).
+    fn untrack(&mut self, obj: &T, id: ObjId) {
+        if let Some(key) = obj.track_key() {
+            self.tracked.remove(&(key, id));
+        }
+    }
+
+    /// Make room to list one object with a `track_key`; the caller creates it next (`job_object_create`).
+    pub fn reserve_tracked(&mut self) -> Result<(), abi::status::Status> {
+        self.tracked
+            .reserve(1)
+            .map_err(|_| abi::status::Status::NoMemory)
+    }
+
+    /// The live object listed under `key` after `after` (from the first when `None`), in id order: a walk of one key's objects that holds no
+    /// borrow between steps, so the caller may change each object it finds.
+    pub fn tracked_next(&self, key: u64, after: Option<ObjId>) -> Option<ObjId> {
+        use core::ops::Bound::{Excluded, Included, Unbounded};
+        let lower = match after {
+            Some(a) => Excluded((key, a)),
+            None => Included((key, ObjId { index: 0, gen: 0 })),
+        };
+        self.tracked
+            .range((lower, Unbounded))
+            .next()
+            .and_then(|(&(k, id), _)| (k == key).then_some(id))
+    }
+
+    /// Every listed object (`track_key`), in key order.
+    pub fn tracked(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.tracked.keys().map(|&(_, id)| id)
     }
 
     /// Hand a destroyed object that needs cleanup to the graveyard. The room was made by `reserve_one` (the graveyard holds at least one slot
@@ -1054,6 +1109,7 @@ impl<T: Object> Registry<T> {
         };
         let obj = slot.obj.take().expect("live");
         self.dirty_log_doomed(id);
+        self.untrack(&obj, id);
         let slot = &mut self.slots[index as usize];
         if let Some(job) = slot.job.take() {
             self.credits

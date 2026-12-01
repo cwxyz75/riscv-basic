@@ -121,11 +121,9 @@ impl W {
     fn record(&mut self, w: [u64; 8]) {
         let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = self.us.procs.get_mut(&1).unwrap();
-        kcore::usercopy::copy_to_user(
+        kcore::usercopy::copy_to_user_in(
             p.aspace.held_mut(),
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             REC,
             &bytes,
         )
@@ -136,9 +134,7 @@ impl W {
         self.record(rec);
         ksys::thread_spawn(
             &mut self.us,
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             1,
             10,
             [self.ph, REC, 0, 0, 0, 0],
@@ -230,9 +226,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [0x999, 0x10, 0, 0, 0, 0]
@@ -242,9 +236,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [0x999, REC, 0, 0, 0, 0]
@@ -262,9 +254,7 @@ fn the_error_rows_in_order() {
     assert_eq!(
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
             [weak.0, REC, 0, 0, 0, 0]
@@ -328,13 +318,13 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     let r = w.plain();
     w.record(r); // (the first write commits the record's page, which is charged: measure after it)
     let (threads, pages) = (w.threads_charged(JobId::ROOT), w.pages_used(JobId::ROOT));
-    // the table pages of the stack do not fit
+    // the kernel stack fits, and the stack's page tables do not (T254: both are kernel bytes)
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: ksys::KSTACK_PAGES + 2,
+                kernel_bytes: kcore::job::THREAD_RECORD_BYTES + ksys::KSTACK_PAGES * 4096,
                 ..Limits::UNLIMITED
             },
         )
@@ -342,9 +332,13 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     w.us.procs.get_mut(&2).unwrap().job = tight;
     assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
     assert_eq!(
-        (w.threads_charged(tight), w.pages_used(tight)),
-        (0, 0),
-        "the thread charge and the page charge both went back"
+        (
+            w.threads_charged(tight),
+            w.pages_used(tight),
+            w.jobs.usage(tight).unwrap().get(Resource::KernelBytes)
+        ),
+        (0, 0, 0),
+        "the thread charge and the table charge both went back"
     );
     // the caller's job has no room for the thread's object
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
@@ -400,9 +394,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
         w.record(rec);
         ksys::thread_spawn(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             creator,
             [w.ph, REC, 0, 0, 0, 0],
@@ -550,13 +542,13 @@ fn a_suspend_that_finds_a_thread_still_asleep_in_the_park_raises_suspended() {
 }
 
 /// The rule `thread_stacks_are_charged_to_the_job_and_credited_back` checks in the guest, on the host (T238, rule 8: an accounting rule
-/// belongs on the host): one more thread costs exactly one slot and `KSTACK_PAGES` pages, all or nothing. Over many prior page and thread
-/// uses, in a child job and with a limit on the parent too: with `KSTACK_PAGES - 1` pages of room the charge is refused and nothing moves on
-/// either job; with no thread slot left nothing moves either; with `KSTACK_PAGES` it fits exactly (the job is then full); and the credit
-/// puts every count back.
+/// belongs on the host; T254): one more thread costs exactly one slot and its record and `KSTACK_PAGES` frames in kernel bytes, which are kernel
+/// frames of the machine, and no pages; all or nothing. Over many prior uses, in a child job and with a limit on the parent too: one byte short of
+/// room the charge is refused and nothing moves on either job or the machine; with no thread slot left nothing moves either; with exactly the room
+/// it fits (the job is then full); and the credit puts every count back.
 #[test]
 fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
-    use kcore::job::{Jobs, Usage};
+    use kcore::job::{Jobs, Usage, THREAD_RECORD_BYTES};
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |n: u64| {
         seed ^= seed << 13;
@@ -564,9 +556,17 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         seed ^= seed << 17;
         seed % n
     };
-    let both = |jobs: &Jobs, a: JobId, b: JobId| (jobs.usage(a).unwrap(), jobs.usage(b).unwrap());
-    let limited = |pages: u64, threads: u64| Limits {
-        pages,
+    let cost = THREAD_RECORD_BYTES + ksys::KSTACK_PAGES * 4096;
+    let state = |jobs: &Jobs, a: JobId, b: JobId| {
+        (
+            jobs.usage(a).unwrap(),
+            jobs.usage(b).unwrap(),
+            jobs.kernel_frames(),
+            jobs.committed(),
+        )
+    };
+    let limited = |kernel_bytes: u64, threads: u64| Limits {
+        kernel_bytes,
         threads,
         ..Limits::UNLIMITED
     };
@@ -574,55 +574,77 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         let mut jobs = Jobs::new();
         let parent = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let j = jobs.create(parent, Limits::UNLIMITED).unwrap();
-        let (pages, threads) = (8 + next(10_000), next(50)); // (kernel bytes come from pages: room for the thread's record)
+        let (pages, bytes, threads) = (next(10_000), next(1 << 20), next(50));
         jobs.charge(j, Resource::Pages, pages).unwrap();
+        jobs.charge(j, Resource::KernelBytes, bytes).unwrap();
         jobs.charge(j, Resource::Threads, threads).unwrap();
         // (the parent holds some of its own, so its use is not the child's)
-        let own = next(100);
-        jobs.charge(parent, Resource::Pages, own).unwrap();
-        let before = both(&jobs, j, parent);
-        // the child's limit, then the parent's, one page short: refused, nothing charged anywhere
+        let own = next(100_000);
+        jobs.charge(parent, Resource::KernelBytes, own).unwrap();
+        let before = state(&jobs, j, parent);
+        // the child's limit, then the parent's, one byte short: refused, nothing charged anywhere
         for on_parent in [false, true] {
             let (who, used) = if on_parent {
-                (parent, pages + own)
+                (parent, bytes + own)
             } else {
-                (j, pages)
+                (j, bytes)
             };
-            jobs.set_limits(who, limited(used + ksys::KSTACK_PAGES - 1, u64::MAX))
+            jobs.set_limits(who, limited(used + cost - 1, u64::MAX))
                 .unwrap();
-            assert!(
-                ksys::charge_thread(&mut jobs, j).is_err(),
-                "round {round}: one page short (parent: {on_parent})"
+            assert_eq!(
+                ksys::charge_thread(&mut jobs, j),
+                Err(kcore::job::JobError::Exceeded),
+                "round {round}: one byte short (parent: {on_parent})"
             );
             assert_eq!(
-                both(&jobs, j, parent),
+                state(&jobs, j, parent),
                 before,
                 "round {round}: a refusal moves nothing (parent: {on_parent})"
             );
             jobs.set_limits(who, Limits::UNLIMITED).unwrap();
         }
-        // no thread slot left: the pages are not charged either
+        // no thread slot left: nothing else is charged either
         jobs.set_limits(j, limited(u64::MAX, threads)).unwrap();
         assert!(ksys::charge_thread(&mut jobs, j).is_err());
         assert_eq!(
-            both(&jobs, j, parent),
+            state(&jobs, j, parent),
             before,
-            "round {round}: no slot, no pages"
+            "round {round}: no slot, no bytes"
         );
-        // exactly the stack's room: it fits, and takes all of it
-        jobs.set_limits(j, limited(pages + ksys::KSTACK_PAGES, threads + 1))
+        // the machine's commit one frame short: NO_MEMORY's error, and nothing moves
+        jobs.set_limits(j, Limits::UNLIMITED).unwrap();
+        let committed = jobs.committed();
+        jobs.set_commit_limit(committed + ksys::KSTACK_PAGES - 1);
+        assert_eq!(
+            ksys::charge_thread(&mut jobs, j),
+            Err(kcore::job::JobError::NoCommit),
+            "round {round}: the commit refuses the stack"
+        );
+        assert_eq!(
+            state(&jobs, j, parent),
+            before,
+            "round {round}: a commit refusal moves nothing"
+        );
+        jobs.set_commit_limit(u64::MAX);
+        // exactly the room: it fits, and takes all of it, in kernel bytes and no pages
+        jobs.set_limits(j, limited(bytes + cost, threads + 1))
             .unwrap();
         ksys::charge_thread(&mut jobs, j).unwrap();
-        let (u, p): (Usage, Usage) = both(&jobs, j, parent);
+        let (u, p, frames, _): (Usage, Usage, u64, u64) = state(&jobs, j, parent);
         assert_eq!(
-            (u.pages, u.threads),
-            (pages + ksys::KSTACK_PAGES, threads + 1),
+            (u.pages, u.threads, u.get(Resource::KernelBytes)),
+            (pages, threads + 1, bytes + cost),
             "round {round}"
         );
         assert_eq!(
-            (p.pages, p.threads),
-            (pages + own + ksys::KSTACK_PAGES, threads + 1),
+            (p.pages, p.threads, p.get(Resource::KernelBytes)),
+            (pages, threads + 1, bytes + own + cost),
             "round {round}: the parent too"
+        );
+        assert_eq!(
+            frames,
+            ksys::KSTACK_PAGES,
+            "round {round}: the stack is the machine's kernel frames"
         );
         assert!(
             ksys::charge_thread(&mut jobs, j).is_err(),
@@ -630,27 +652,122 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         );
         ksys::credit_thread(&mut jobs, j);
         assert_eq!(
-            both(&jobs, j, parent),
+            state(&jobs, j, parent),
             before,
             "round {round}: the credit puts it all back"
         );
     }
 }
 
-/// T294: a thread's record is charged as kernel bytes with the thread and given back with it (`THREAD_RECORD_BYTES`); a job with room for the slot and the
-/// stack but not the record refuses the thread and moves nothing.
+/// T254 acceptance: a spawn's kernel stack and page tables are kernel bytes, not pages. A job whose pages are full (exactly what the spawn's
+/// own user stack takes, and not a page more) but whose kernel bytes have room spawns; the reverse, pages to spare and kernel bytes one short,
+/// is QUOTA and changes nothing; and a spawn the machine's commit refuses is NO_MEMORY and changes nothing.
 #[test]
-fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
-    use kcore::job::{Jobs, THREAD_RECORD_BYTES};
-    let mut jobs = Jobs::new();
-    // pages for the stack, kernel bytes (512 a page) for less than the record
-    let pages = THREAD_RECORD_BYTES / 512 - 1;
-    assert!(pages >= ksys::KSTACK_PAGES);
-    let j = jobs
+fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
+    // what one spawn takes, measured in an unlimited job of its own
+    let mut w = world();
+    let r = w.plain();
+    w.record(r);
+    let probe = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = probe;
+    let frames0 = w.jobs.kernel_frames();
+    w.spawn(w.plain()).unwrap();
+    let u = w.jobs.usage(probe).unwrap();
+    let (pages, bytes) = (u.pages, u.get(Resource::KernelBytes));
+    let frames = w.jobs.kernel_frames() - frames0;
+    assert!(
+        frames >= ksys::KSTACK_PAGES && bytes >= frames * 4096 + kcore::job::THREAD_RECORD_BYTES,
+        "the stack and the tables are kernel frames, in kernel bytes ({frames} frames, {bytes} bytes)"
+    );
+    assert_eq!(
+        pages,
+        sp::DEFAULT_STACK / 4096,
+        "the pages are the user stack's, and no more: not the kernel stack, not the tables"
+    );
+
+    let snapshot = |w: &W, j: JobId| {
+        (
+            w.jobs.usage(j).unwrap(),
+            w.jobs.kernel_frames(),
+            w.jobs.committed(),
+            w.mm.db.free_count(),
+            w.us.procs[&2].threads_alive,
+            w.us.procs[&2].stacks.len(),
+        )
+    };
+    // pages full, kernel bytes with room: it spawns
+    let mut w = world();
+    w.record(r);
+    let full = w
+        .jobs
         .create(
             JobId::ROOT,
             Limits {
                 pages,
+                kernel_bytes: bytes,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = full;
+    w.spawn(w.plain()).unwrap();
+    let u = w.jobs.usage(full).unwrap();
+    assert_eq!(
+        (u.pages, u.get(Resource::KernelBytes)),
+        (pages, bytes),
+        "the job is full on both"
+    );
+
+    // pages to spare, kernel bytes one short: QUOTA, and nothing changed
+    let mut w = world();
+    w.record(r);
+    let short = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: u64::MAX - 1,
+                kernel_bytes: bytes - 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = short;
+    let before = snapshot(&w, short);
+    assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::Quota));
+    assert_eq!(snapshot(&w, short), before, "a QUOTA spawn changed nothing");
+
+    // the machine's commit one frame short of the spawn: NO_MEMORY, and nothing changed
+    let mut w = world();
+    w.record(r);
+    let open = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = open;
+    let before = snapshot(&w, open);
+    let committed = w.jobs.committed();
+    w.jobs.set_commit_limit(committed + frames + pages - 1);
+    assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::NoMemory));
+    assert_eq!(
+        snapshot(&w, open),
+        before,
+        "a NO_MEMORY spawn changed nothing"
+    );
+    // and with the commit's room exactly, it spawns
+    w.jobs.set_commit_limit(committed + frames + pages);
+    w.spawn(w.plain()).unwrap();
+}
+
+/// T294: a thread's record is charged as kernel bytes with the thread and given back with it (`THREAD_RECORD_BYTES`); a job with room for the slot and the
+/// stack's frames but not the record refuses the thread and moves nothing.
+#[test]
+fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
+    use kcore::job::{Jobs, THREAD_RECORD_BYTES};
+    let mut jobs = Jobs::new();
+    let stack = ksys::KSTACK_PAGES * 4096;
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: stack + THREAD_RECORD_BYTES - 1,
                 ..Limits::UNLIMITED
             },
         )
@@ -661,15 +778,20 @@ fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
     );
     let u = jobs.usage(j).unwrap();
     assert_eq!(
-        (u.threads, u.pages, u.get(Resource::KernelBytes)),
-        (0, 0, 0),
+        (
+            u.threads,
+            u.pages,
+            u.get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (0, 0, 0, 0),
         "nothing moved"
     );
     jobs.set_limits(j, Limits::UNLIMITED).unwrap();
     ksys::charge_thread(&mut jobs, j).unwrap();
     assert_eq!(
         jobs.usage(j).unwrap().get(Resource::KernelBytes),
-        THREAD_RECORD_BYTES
+        THREAD_RECORD_BYTES + stack
     );
     ksys::credit_thread(&mut jobs, j);
     assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);

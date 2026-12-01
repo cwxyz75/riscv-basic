@@ -1,5 +1,5 @@
 //! The `AS` locks a syscall takes (L17, SCHED-SMP-SPEC 3.3, KERNEL-V1-SPEC 4.5): the address spaces it touches, locked in ascending process
-//! order **before** the memory locks (`kmem::get`), because `AS` comes first in the order. The pure code under them reaches an address space
+//! order **before** the memory locks (`vmofam::Session`), because `AS` comes first in the order. The pure code under them reaches an address space
 //! through `AsCell::held_mut`, which checks that this hart holds its lock.
 //!
 //! While the big lock is held nothing else needs a process's address space except a page fault on another hart (L17 part c), which takes the

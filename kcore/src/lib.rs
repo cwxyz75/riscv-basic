@@ -49,6 +49,7 @@ pub mod isa;
 pub mod job;
 pub mod jobsched;
 pub mod kaslr;
+pub mod kslots;
 pub mod kwindow;
 pub mod latch;
 pub mod limits;
@@ -75,6 +76,7 @@ pub mod ticket;
 pub mod timebase;
 pub mod usercopy;
 pub mod usync;
+pub mod vmofam;
 pub mod wait;
 pub mod watchdog;
 

@@ -83,6 +83,10 @@ fn random_model<F: PageTableFormat>() {
         let baseline = mm.db.free_count();
         let mut vmos = Vmos::new();
         let mut jobs = kcore::job::Jobs::new();
+        // (the tables' job: they are its only charge, so its usage is theirs)
+        let tjob = jobs
+            .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+            .unwrap();
         let mut aspace = AddressSpace::new(PageTable::<F>::create(&mut mm).unwrap());
         let mut model_regions: BTreeMap<u64, ModelRegion> = BTreeMap::new(); // by slot
         let mut model_vmos: BTreeMap<u64, u64> = BTreeMap::new(); // vmo id -> pages (the VMOs in the store: held by their creator or a region)
@@ -117,7 +121,7 @@ fn random_model<F: PageTableFormat>() {
                     let slot_taken = model_regions.contains_key(&slot);
                     if !slot_taken {
                         aspace
-                            .reserve_tables(&mut mm, &mut jobs, JobId::ROOT, slot_va(slot), pages)
+                            .reserve_tables(&mut mm, &mut jobs, tjob, slot_va(slot), pages)
                             .unwrap();
                     }
                     let result =
@@ -125,13 +129,7 @@ fn random_model<F: PageTableFormat>() {
                     if model_regions.contains_key(&slot) || !fits {
                         assert!(result.is_err(), "{ctx}: bad map_region accepted");
                         if !slot_taken {
-                            aspace.release_tables(
-                                &mut mm,
-                                &mut jobs,
-                                JobId::ROOT,
-                                slot_va(slot),
-                                pages,
-                            );
+                            aspace.release_tables(&mut mm, &mut jobs, tjob, slot_va(slot), pages);
                         }
                     } else {
                         assert_eq!(result, Ok(()), "{ctx}");
@@ -226,13 +224,7 @@ fn random_model<F: PageTableFormat>() {
                     match model_regions.remove(&slot) {
                         Some(r) => {
                             assert_eq!(result, Ok(()), "{ctx}");
-                            aspace.release_tables(
-                                &mut mm,
-                                &mut jobs,
-                                JobId::ROOT,
-                                slot_va(slot),
-                                r.pages,
-                            );
+                            aspace.release_tables(&mut mm, &mut jobs, tjob, slot_va(slot), r.pages);
                             for p in 0..r.pages {
                                 let va = slot_va(slot) + p * 4096;
                                 mapped.remove(&va);
@@ -292,6 +284,24 @@ fn random_model<F: PageTableFormat>() {
                 aspace.table_pages() as usize,
                 below_root,
                 "{ctx}: the tables charged are the tables built"
+            );
+            // (T254: in kernel bytes, a page each, as kernel frames of the machine, and the walk finds them)
+            let walked = aspace.table().table_frames(&mm.mem, false) - 1;
+            let usage = jobs.usage(tjob).unwrap();
+            assert_eq!(
+                (
+                    walked,
+                    usage.get(kcore::job::Resource::KernelBytes),
+                    usage.get(kcore::job::Resource::Pages),
+                    jobs.kernel_frames()
+                ),
+                (
+                    below_root as u64,
+                    below_root as u64 * 4096,
+                    0,
+                    below_root as u64
+                ),
+                "{ctx}: the tables are charged in kernel bytes and are the machine's kernel frames"
             );
             // Frames referenced by both a VMO and a mapping count once, so count distinct frames.
             let mut data_frames = BTreeSet::new();

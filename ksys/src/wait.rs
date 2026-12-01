@@ -10,13 +10,12 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::Vmos;
 use kcore::futex::{Buckets, FutexTable};
 use kcore::ipc::{self, ReadError};
 use kcore::job::Jobs;
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user, copy_to_user_verified, verify_writable};
-use kcore::Mm;
+use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
+use kcore::vmofam::MemAccess;
 
 fn fail(s: Status) -> Reply {
     Err((s, None, None))
@@ -119,9 +118,7 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64), St
 #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
     buf: u64,
@@ -130,7 +127,7 @@ pub fn port_poll_many<M: PhysMem>(
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let len = cap * abi::limits::PORT_PACKET_BYTES;
-    verify_writable(p.aspace.held_mut(), mm, vmos, jobs, buf, len).map_err(|e| match e {
+    verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
         // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says "try again"
         Status::ShouldWait => Status::ShouldWait,
         _ => Status::InvalidArgs,
@@ -138,9 +135,9 @@ pub fn port_poll_many<M: PhysMem>(
     // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
     let mut bytes: Vec<u8> = Vec::new();
     bytes.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
-    let got = ipc::port_poll_many_in(objs, &p.handles, h, jobs, cap)?;
+    let got = ipc::port_poll_many_in(objs, &p.handles, h, mem.jobs(), cap)?;
     packet_records(&mut bytes, &got);
-    copy_to_user_verified(p.aspace.held_mut(), mm, buf, &bytes)?;
+    copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &bytes)?;
     Ok(got.len())
 }
 
@@ -196,30 +193,26 @@ pub struct FutexWord {
 /// go while the big lock is held (every unmap, decommit and teardown takes it), which is what keeps it from the second half's read.
 pub fn futex_wait_resolve<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    futex_wait_resolve_in(p.aspace.held_mut(), mm, vmos, jobs, a)
+    futex_wait_resolve_in(p.aspace.held_mut(), mem, a)
 }
 
 /// `futex_wait_resolve` on an address space the caller holds the lock of (the quiet path of L19 has no `UserState`: it reaches the space through
 /// the hart's record of its running process).
 pub fn futex_wait_resolve_in<M: PhysMem>(
     space: &mut kcore::aspace::AddressSpace,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let (addr, expected, deadline) = (a[0], a[1], a[2]);
     if expected > u64::from(u32::MAX) {
         return Err(Status::InvalidArgs);
     }
-    let pa = kcore::usercopy::resolve_user_word(space, mm, vmos, jobs, addr)?;
+    let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
     Ok(FutexWord {
         addr,
         pa,
@@ -266,15 +259,13 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
 pub fn futex_wait_check<M: PhysMem, B: Buckets>(
     us: &mut UserState,
     table: &FutexTable<B>,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     who: u64,
     a: [u64; 6],
 ) -> Result<FutexCheck, Status> {
-    let w = futex_wait_resolve(us, mm, vmos, jobs, me, a)?;
-    Ok(futex_wait_enqueue(table, &mm.mem, me, who, &w))
+    let w = futex_wait_resolve(us, mem, me, a)?;
+    Ok(futex_wait_enqueue(table, &mem.mm().mem, me, who, &w))
 }
 
 /// How `futex_wait` reports once the sleep is over: still in the table means the deadline (or a kill or an interrupt) ended it.
@@ -306,15 +297,12 @@ pub struct PiWord {
 /// the big lock is held.
 pub fn futex_pi_resolve<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     addr: u64,
 ) -> Result<PiWord, Status> {
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let pa =
-        kcore::usercopy::resolve_user_word_for_write(p.aspace.held_mut(), mm, vmos, jobs, addr)?;
+    let pa = kcore::usercopy::resolve_user_word_for_write_in(p.aspace.held_mut(), mem, addr)?;
     Ok(PiWord { addr, pa })
 }
 
@@ -374,15 +362,13 @@ fn le64(b: &[u8], at: usize) -> u64 {
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked first, so nhandles * 4 is small; the record read is of fixed size
 pub fn channel_call_send<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     caller: u64,
     a: [u64; 6],
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
 ) -> Result<Call, Status> {
-    channel_call_send_staged(us, mm, vmos, jobs, me, caller, a, None, take_interrupt)
+    channel_call_send_staged(us, mem, me, caller, a, None, take_interrupt)
 }
 
 /// `channel_call_send` with the request's bytes and handle words already copied in by the caller before it took the object lock (T215): `staged` is used in place
@@ -390,9 +376,7 @@ pub fn channel_call_send<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     caller: u64,
     a: [u64; 6],
@@ -409,19 +393,12 @@ pub fn channel_call_send_staged<M: PhysMem>(
         ..
     } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let r = call_record(p, mm, vmos, jobs, a[1])?;
+    let r = call_record(p, mem, a[1])?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
     if r.deadline != 0 && take_interrupt(threads, n_interrupts) {
         return Err(Status::Interrupted);
     }
-    call_send(
-        (objs, threads, next_call),
-        p,
-        (mm, vmos, jobs),
-        (ch, caller),
-        &r,
-        staged,
-    )
+    call_send((objs, threads, next_call), p, mem, (ch, caller), &r, staged)
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
@@ -430,21 +407,13 @@ pub fn channel_call_send_staged<M: PhysMem>(
 fn call_send<M: PhysMem>(
     (objs, threads, next_call): (&mut ipc::Kobjs, &mut crate::state::Threads, &mut u64),
     p: &mut crate::Process,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
     call_rights(objs, &p.handles, ch)?;
-    let (call, txid) = call_write(
-        objs,
-        p,
-        (mm, vmos, jobs),
-        (ch, caller),
-        r,
-        staged,
-        next_call,
-    )?;
+    let (call, txid) = call_write(objs, p, mem, (ch, caller), r, staged, next_call)?;
     // (from here until the call ends, a server that reads the request lends it the caller's priority: L22)
     if let Some(t) = threads.get_mut(&caller) {
         t.call = Some(call);
@@ -458,14 +427,14 @@ fn call_send<M: PhysMem>(
 fn call_write<M: PhysMem>(
     objs: &mut ipc::Kobjs,
     p: &mut crate::Process,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
     next_call: &mut u64,
 ) -> Result<(u64, u32), Status> {
-    let (data, raw, call) = call_message(p, (mm, vmos, jobs), r, staged, next_call)?;
-    send_call(objs, p, jobs, ch, (&data, &raw), (caller, call))?;
+    let (data, raw, call) = call_message(p, mem, r, staged, next_call)?;
+    send_call(objs, p, mem.jobs(), ch, (&data, &raw), (caller, call))?;
     Ok((call, le32(&data, 0)))
 }
 
@@ -500,19 +469,10 @@ struct CallRecord {
 #[inline(never)]
 fn call_record<M: PhysMem>(
     p: &mut crate::Process,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
-    let rec = copy_from_user(
-        p.aspace.held_mut(),
-        mm,
-        vmos,
-        jobs,
-        ptr,
-        abi::CHANNEL_CALL_ARGS_BYTES,
-    )?;
+    let rec = copy_from_user_in(p.aspace.held_mut(), mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
         req_handles: le64(&rec, 8),
@@ -554,15 +514,15 @@ fn call_rights(
 #[inline(never)]
 fn call_message<M: PhysMem>(
     p: &mut crate::Process,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
     next_call: &mut u64,
 ) -> Result<(Vec<u8>, Vec<u8>, u64), Status> {
-    let (data, raw) = call_bytes(p, mm, vmos, jobs, r, staged)?;
+    let (data, raw) = call_bytes(p, mem, r, staged)?;
     let call = *next_call;
     *next_call = next_call.wrapping_add(1);
-    let raw = call_handle_words(p, mm, vmos, jobs, r, raw)?;
+    let raw = call_handle_words(p, mem, r, raw)?;
     Ok((data, raw, call))
 }
 
@@ -572,9 +532,7 @@ fn call_message<M: PhysMem>(
 #[inline(never)]
 fn call_bytes<M: PhysMem>(
     p: &mut crate::Process,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<(Vec<u8>, Vec<u8>), Status> {
@@ -583,7 +541,7 @@ fn call_bytes<M: PhysMem>(
             (st.data, st.handles)
         }
         _ => (
-            copy_from_user(p.aspace.held_mut(), mm, vmos, jobs, r.req_bytes, r.nbytes)?,
+            copy_from_user_in(p.aspace.held_mut(), mem, r.req_bytes, r.nbytes)?,
             Vec::new(),
         ),
     })
@@ -594,21 +552,12 @@ fn call_bytes<M: PhysMem>(
 #[inline(never)]
 fn call_handle_words<M: PhysMem>(
     p: &mut crate::Process,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     raw: Vec<u8>,
 ) -> Result<Vec<u8>, Status> {
     if raw.is_empty() && r.nhandles != 0 {
-        copy_from_user(
-            p.aspace.held_mut(),
-            mm,
-            vmos,
-            jobs,
-            r.req_handles,
-            r.nhandles * 8,
-        )
+        copy_from_user_in(p.aspace.held_mut(), mem, r.req_handles, r.nhandles * 8)
     } else {
         Ok(raw)
     }
@@ -663,14 +612,12 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
 /// the wait reports INTERRUPTED (the request stays queued).
 pub fn channel_call_reply<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     c: &Call,
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
 ) -> Reply {
-    channel_call_reply_deferred(us, mm, vmos, jobs, me, c, &mut None, false, take_interrupt)
+    channel_call_reply_deferred(us, mem, me, c, &mut None, false, take_interrupt)
 }
 
 /// `channel_call_reply` that, when `defer_out` is set and the reply is `OUTSIDE_COPY_MIN` bytes or more, leaves the reply claimed in `deferred`
@@ -679,9 +626,7 @@ pub fn channel_call_reply<M: PhysMem>(
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
@@ -699,7 +644,7 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };
-    let out = call_reply_read(objs, p, (mm, vmos, jobs), c, deferred, defer_out);
+    let out = call_reply_read(objs, p, mem, c, deferred, defer_out);
     match out {
         Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt(threads, n_interrupts) => {
             fail(Status::Interrupted)
@@ -714,7 +659,7 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
     p: &mut crate::Process,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
@@ -737,9 +682,7 @@ fn call_reply_read<M: PhysMem>(
             objs,
             ph,
             pa.held_mut(),
-            mm,
-            vmos,
-            jobs,
+            mem,
             c.ch,
             Some(c.txid),
             c.rd_bytes,

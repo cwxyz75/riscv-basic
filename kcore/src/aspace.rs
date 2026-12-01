@@ -15,6 +15,7 @@ use crate::frame::{Pfn, PAGE_SIZE};
 use crate::job::{JobId, Jobs, Resource};
 use crate::pagemap::{Entry, PageMap};
 use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
+use crate::vmofam::Sec;
 use crate::Mm;
 
 /// The kind of access that faulted.
@@ -160,6 +161,8 @@ pub enum ProtectError {
     TooMany,
     /// Splitting at the edges would pass the job's limit on regions (`set_region_limit`): QUOTA.
     Quota,
+    /// Part of the range is being replaced (`replace_begin_in`, T306): SHOULD_WAIT, nothing changed; try again when the replacement is done.
+    Busy,
 }
 
 /// A region as `process_map_info` reports it.
@@ -189,7 +192,15 @@ pub enum RegionError {
     TooMany,
     /// The address space already has as many regions as its job's limit allows (`set_region_limit`): QUOTA.
     Quota,
+    /// Part of the range is being unmapped or replaced by a call under way (T306): SHOULD_WAIT, nothing changed; try again.
+    Busy,
+    /// A replacement would take more than `REPLACE_MAX_OLD` regions away in its one swapping section (T306, X4): TOO_BIG, nothing changed.
+    Wide,
 }
+
+/// The most regions one `process_map` with REPLACE takes away (T306): its swap removes them in one section under every address-space lock, so their
+/// number is bounded (X4) as an unmap step's is; a range over more is TOO_BIG (the C library replaces it in parts).
+pub const REPLACE_MAX_OLD: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmoGone;
@@ -211,6 +222,8 @@ pub enum IoHoldError {
 /// names it; `Vmos::dma_finish` makes it a VMO, `Vmos::dma_abort` undoes it.
 #[must_use = "a DMA build holds its frames and its charge: finish or abort it"]
 pub struct DmaBuild {
+    /// The tag of the family whose store began it (`Vmos::family_tag`, T305 B): it is finished or undone there.
+    fam: u32,
     job: JobId,
     pages: u64,
     leaf_bytes: u64,
@@ -219,6 +232,12 @@ pub struct DmaBuild {
 }
 
 impl DmaBuild {
+    /// An id of the family the build was begun in (its tag in the high half: `MemAccess::fam` of it is that family's section; 0 in a store of
+    /// every VMO, whose sections are all the one store).
+    pub fn family_id(&self) -> u64 {
+        u64::from(self.fam) << 32
+    }
+
     /// Take and zero the next `RANGE_STEP` frames (under `FRAME`; the index's leaves come from the heap). `Ok(true)` when every frame is
     /// taken; `NoMemory` if a frame or a leaf cannot be had (then `Vmos::dma_abort`).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= pages
@@ -292,6 +311,8 @@ pub enum VmoError {
     Busy,
     /// The page is of a RESERVE VMO and has not been committed (`vmo_commit`).
     NotCommitted,
+    /// The VMO is a read-only child (made from a handle without WRITE, OD213 (9)): nothing may write or commit it, or take its pages away.
+    ReadOnly,
 }
 
 /// A chain of children is at most this deep (KERNEL-V1-SPEC 4.3).
@@ -335,6 +356,69 @@ pub enum VmoKind {
     /// device sees it through its domain; the contiguous kind of the old two-argument call went with IOMMU12). Only this kind is ever
     /// mapped for a device (`retain_for_io`, IO4), and no call tells its physical address (IOMMU-SPEC 4.8, D2).
     Dma,
+}
+
+/// The most VMO references one unmap step or teardown chunk holds back for its caller (`Gone`).
+pub const GONE_MAX: usize = 16;
+
+/// The VMO references of regions an unmap step or a teardown chunk removed, held back until the caller has shot down every hart's
+/// translations (T305 B, TLB2): a VMO's last reference frees its frames, and with a lock per family the frame database's lock is let go as a
+/// step moves between families, so a release in the step could free a frame another hart still caches a translation to, and have it handed
+/// out. Each reference is still held, so its VMO, and so its family, is alive until `release` (a region's key stays a valid key meanwhile).
+pub struct Gone {
+    items: [(u64, u64); GONE_MAX],
+    n: usize,
+}
+
+impl Default for Gone {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Gone {
+    /// A `Gone` dropped with references in it would leak them (their VMOs never go): every caller releases it.
+    fn drop(&mut self) {
+        debug_assert!(self.n == 0, "a Gone dropped with references held back");
+    }
+}
+
+impl Gone {
+    pub const fn new() -> Gone {
+        Gone {
+            items: [(0, 0); GONE_MAX],
+            n: 0,
+        }
+    }
+
+    /// Whether no reference is held back.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Whether another region's reference has no room (a step stops before it).
+    pub fn is_full(&self) -> bool {
+        self.n >= GONE_MAX
+    }
+
+    /// Hold back the reference of a region on `vmo` (its family's key `fam`). The step checked `is_full` before the region it removed.
+    fn push(&mut self, vmo: u64, fam: u64) {
+        if let Some(slot) = self.items.get_mut(self.n) {
+            *slot = (vmo, fam);
+            self.n = self.n.saturating_add(1);
+        } else {
+            debug_assert!(false, "a step stops before Gone is full");
+        }
+    }
+
+    /// Give every reference held back to its VMO, each in its family's section: **after** the shootdown of the step that removed them.
+    pub fn release<M: PhysMem>(&mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) {
+        for &(vmo, fam) in self.items.get(..self.n).unwrap_or(&[]) {
+            let s = mem.fam_keyed(vmo, fam);
+            let _ = s.vmos.release(s.mm, s.jobs, vmo);
+        }
+        self.n = 0;
+    }
 }
 
 /// Page-table entries a step may look at for each mapping it may clear (T207 PR 3b): a present but empty leaf table costs 512 reads.
@@ -401,8 +485,16 @@ struct Vmo {
     /// A chunked `decommit` or shrink is under way (T207 PR 3a): the pages from `.0` to `.1` are still to go. The VMO is refused to another such call,
     /// to a child, to a supply and to a foreign mapping until it ends (`Vmos::range_end`).
     busy: Option<(u64, u64)>,
+    /// The source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families' sections
+    /// with the family's lock let go between them, so a `commit` (the one call the supply's locks do not exclude) is refused (`Busy`) until
+    /// `supply_end`.
+    supplying: bool,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
     restore: Option<(u64, u64)>,
+    /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
+    /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
+    /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
+    read_only: bool,
 }
 
 impl Vmo {
@@ -455,7 +547,11 @@ impl Vmo {
 
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
-    fn credit_leaves(&self, jobs: &mut Jobs, before: usize) {
+    fn credit_leaves(&mut self, jobs: &mut Jobs, before: usize) {
+        if self.committed.leaf_count() < before {
+            // (a leaf went: the room its map's vectors kept goes too, T254)
+            self.committed.trim();
+        }
         // (the floor stays charged: only leaves above it go back)
         let freed = (before as u64)
             .max(self.leaf_floor)
@@ -569,6 +665,75 @@ impl Vmo {
     }
 }
 
+/// One side of a `pager_supply`, as `Vmos::supply_side` reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct SupplySide {
+    /// A pager supplies its pages.
+    pub pager: bool,
+    /// Anonymous memory (not device memory).
+    pub plain: bool,
+    /// A range call is under way on it.
+    pub busy: bool,
+    /// A plain VMO of its own: no pager, no parent, no children, not a hidden node.
+    pub own: bool,
+    pub pages: u64,
+    /// Every page of the range has a frame (false when the range is outside the VMO).
+    pub committed: bool,
+}
+
+/// `supply_check` over its two sides, the refusals in the order a single store gives them: the pager's VMO gone or not a pager's, the source
+/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame.
+pub fn supply_judge(
+    d: Option<SupplySide>,
+    dpage: u64,
+    s: Option<SupplySide>,
+    spage: u64,
+    count: u64,
+) -> Result<(), VmoError> {
+    let d = d.ok_or(VmoError::Gone)?;
+    if !d.pager || !d.plain {
+        return Err(VmoError::NotSuppliable);
+    }
+    let s = s.ok_or(VmoError::Gone)?;
+    if d.busy || s.busy {
+        return Err(VmoError::Busy);
+    }
+    if !s.own {
+        return Err(VmoError::NotSuppliable);
+    }
+    let dend = dpage.checked_add(count).ok_or(VmoError::OutOfRange)?;
+    let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
+    if dend > d.pages || send > s.pages {
+        return Err(VmoError::OutOfRange);
+    }
+    if !s.committed {
+        return Err(VmoError::NotSuppliable);
+    }
+    Ok(())
+}
+
+/// The totals one store of VMOs publishes for the ledger's audit (`Vmos::totals`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct VmoTotals {
+    /// VMOs alive (`count`).
+    pub live: u64,
+    /// Frames the pages hold (`frames_held`).
+    pub frames: u64,
+    /// Pages the VMOs are charged for (`charged_pages`).
+    pub charged: u64,
+    /// Pages held by DMA VMOs (`dma_frames`).
+    pub dma: u64,
+}
+
+impl core::ops::AddAssign for VmoTotals {
+    fn add_assign(&mut self, o: VmoTotals) {
+        self.live = self.live.saturating_add(o.live);
+        self.frames = self.frames.saturating_add(o.frames);
+        self.charged = self.charged.saturating_add(o.charged);
+        self.dma = self.dma.saturating_add(o.dma);
+    }
+}
+
 /// What a region says about its window onto the VMO (a copy kept in the VMO's `maps`; ML1 says it equals the region's own).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapRef {
@@ -584,6 +749,36 @@ struct VmoSlot {
     dying: Option<DyingVmo>,
     /// The next slot with a dying VMO (index + 1, 0 for none).
     dying_next: u32,
+    /// The next free slot (index + 1, 0 for none), while this one is on the free list (`Vmos::free_head`): the free list is threaded through the
+    /// free slots themselves, so it never allocates (T305 A). A slot on it holds no VMO and is not dying.
+    free_next: u32,
+    /// The slot's place on the list of slots changed since the totals were last settled (`SlotTable::settle`): the next one's index + 1, `DIRTY_END`
+    /// for the last, 0 when the slot is not on it. Threaded through the slots, so marking one allocates nothing (T305 B).
+    dirty_next: u32,
+    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index) and pages charged (a
+    /// plain VMO's, or a dying one's that is not DMA), as `Vmos::recount` counts them.
+    counted: (u64, u64),
+}
+
+/// The end of the list of dirty slots (`VmoSlot::dirty_next`).
+const DIRTY_END: u32 = u32::MAX;
+
+impl VmoSlot {
+    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held` and `Vmos::charged_pages` count each slot.
+    fn count(&self) -> (u64, u64) {
+        let mut c = (0u64, 0u64);
+        if let Some(v) = self.vmo.as_ref().filter(|v| v.kind == VmoKind::Plain) {
+            c = (v.committed.len() as u64, v.charge);
+        }
+        // (a dying DMA VMO's frames are in `Vmos::dma_pages` until `drain_dying` frees them, which the ledger counts apart: not here too)
+        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
+            c = (
+                c.0.saturating_add(d.committed.len() as u64),
+                c.1.saturating_add(d.charge),
+            );
+        }
+        c
+    }
 }
 
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
@@ -608,61 +803,157 @@ struct DyingVmo {
 struct SlotTable {
     chunks: alloc::vec::Vec<alloc::vec::Vec<VmoSlot>>,
     len: usize,
+    /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
+    /// must not hold a 27 KiB chunk).
+    chunk: usize,
+    /// The family's tag (`Vmos::fam_tag`), kept here so that a lookup by id needs only the table (`Vmos::vmo_in`).
+    tag: u32,
+    /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
+    /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
+    dirty_head: u32,
+    /// The running totals over every slot, as of the last settle: frames held and pages charged (`VmoSlot::counted`, summed).
+    frames: u64,
+    charged: u64,
 }
+
+/// Slots in a chunk of a family's table (T305 B): most families are one VMO, and a chunk of two held one slot spare in each
+/// (`kcore/tests/record_bytes.rs`).
+const FAMILY_CHUNK: usize = 1;
 
 /// Slots in a chunk of a `SlotTable`.
 const SLOT_CHUNK: usize = 64;
+
+/// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for (OD203, T305 A; `kcore/tests/vmo_table_alloc.rs`
+/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, so it stays below a chunk up to about 65,000 VMOs and grows past it
+/// slowly (48 KiB at 2,048 chunks).
+pub const VMO_SLOT_CHUNK_BYTES: usize = SLOT_CHUNK * core::mem::size_of::<VmoSlot>();
 
 impl SlotTable {
     fn len(&self) -> usize {
         self.len
     }
 
-    /// Make room for `n` more slots (at most `SLOT_CHUNK`): after `Ok`, `push` of that many does not allocate.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= chunks.len() * SLOT_CHUNK (a chunk is made before it is needed); n <= SLOT_CHUNK
-    fn try_reserve(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        debug_assert!(n <= SLOT_CHUNK, "a chunk ahead covers at most a chunk");
-        let room = self.chunks.len() * SLOT_CHUNK - self.len;
-        if n <= room {
-            return Ok(());
+    /// The slot and generation an id names (`None`: not an id of this store). A family's ids are `tag << 32 | gen << 16 | index + 1`; a store of
+    /// every VMO's are `gen << 32 | index + 1`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the low bits are at least 1 when checked_sub passes
+    fn id_parts(&self, id: u64) -> Option<(usize, u32)> {
+        if self.tag != 0 {
+            if (id >> 32) as u32 != self.tag {
+                return None;
+            }
+            let index = (id & 0xffff).checked_sub(1)? as usize;
+            Some((index, ((id >> 16) & 0xffff) as u32))
+        } else {
+            let index = (id & 0xffff_ffff).checked_sub(1)? as usize;
+            Some((index, (id >> 32) as u32))
         }
+    }
+
+    fn chunk(&self) -> usize {
+        if self.chunk == 0 {
+            SLOT_CHUNK
+        } else {
+            self.chunk
+        }
+    }
+
+    /// Make room for `n` more slots (at most `SLOT_CHUNK`): after `Ok`, `push` of that many does not allocate. A family's chunk is one slot
+    /// (`FAMILY_CHUNK`), so a call that needs two (a SNAPSHOT child and its hidden node) makes two chunks; a chunk made before a later one is
+    /// refused stays, as room for the next `create`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= chunks.len() * chunk (a chunk is made before it is needed); n <= SLOT_CHUNK
+    fn try_reserve(&mut self, n: usize) -> Result<(), abi::status::Status> {
+        let size = self.chunk();
+        debug_assert!(
+            n <= SLOT_CHUNK,
+            "a reservation covers at most a store's chunk"
+        );
         let no_memory = |_| abi::status::Status::NoMemory;
-        self.chunks.try_reserve(1).map_err(no_memory)?;
-        let mut chunk = alloc::vec::Vec::new();
-        chunk.try_reserve_exact(SLOT_CHUNK).map_err(no_memory)?;
-        self.chunks.push(chunk);
+        while self.chunks.len() * size - self.len < n {
+            self.chunks.try_reserve(1).map_err(no_memory)?;
+            let mut chunk = alloc::vec::Vec::new();
+            chunk.try_reserve_exact(size).map_err(no_memory)?;
+            self.chunks.push(chunk);
+        }
         Ok(())
     }
 
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0
     fn get(&self, i: usize) -> Option<&VmoSlot> {
-        self.chunks.get(i / SLOT_CHUNK)?.get(i % SLOT_CHUNK)
+        let size = self.chunk();
+        self.chunks.get(i / size)?.get(i % size)
     }
 
+    /// A slot to change: it is put on the list of slots the next settle looks at (the one way to a slot's contents mutably, so no change escapes
+    /// the running totals).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0; i < len <= u32::MAX - 1 (a slot index is 32 bits)
     fn get_mut(&mut self, i: usize) -> Option<&mut VmoSlot> {
-        self.chunks.get_mut(i / SLOT_CHUNK)?.get_mut(i % SLOT_CHUNK)
+        let size = self.chunk();
+        let head = self.dirty_head;
+        let s = self.chunks.get_mut(i / size)?.get_mut(i % size)?;
+        if s.dirty_next == 0 {
+            s.dirty_next = if head == 0 { DIRTY_END } else { head };
+            self.dirty_head = i as u32 + 1;
+        }
+        Some(s)
+    }
+
+    /// Bring the running totals up to date: each slot on the dirty list is counted again and the difference applied; the list is emptied. Its cost
+    /// is the slots changed since the last settle, not the table's size (T305 B).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0; a slot's counted values are in the totals, so the subtraction holds
+    fn settle(&mut self) {
+        let size = self.chunk();
+        let mut at = self.dirty_head;
+        self.dirty_head = 0;
+        while at != 0 && at != DIRTY_END {
+            let i = (at - 1) as usize;
+            let Some(s) = self
+                .chunks
+                .get_mut(i / size)
+                .and_then(|c| c.get_mut(i % size))
+            else {
+                debug_assert!(
+                    false,
+                    "a dirty slot is a slot of the table (slots are never removed)"
+                );
+                break;
+            };
+            at = s.dirty_next;
+            s.dirty_next = 0;
+            let now = s.count();
+            let was = core::mem::replace(&mut s.counted, now);
+            self.frames = self.frames - was.0 + now.0;
+            self.charged = self.charged - was.1 + now.1;
+        }
     }
 
     /// A chunk nobody reserved (see `push_vacant`).
     #[inline(never)]
     fn chunk_unreserved(&mut self) {
-        self.chunks.push(alloc::vec::Vec::with_capacity(SLOT_CHUNK));
+        let size = self.chunk();
+        self.chunks.push(alloc::vec::Vec::with_capacity(size));
     }
 
     /// Add an empty slot of generation `gen` at the end. Room was made by `try_reserve` (the kernel's path: it allocates nothing); a caller that did not (the
     /// host tests, which make a VMO without `reserve_one`) gets its chunk here, as a `Vec::push` would have grown. A frame of its own (KT13): the slot is
     /// built where it goes, not passed in.
     #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunk() is never 0
     fn push_vacant(&mut self, gen: u32) {
-        let at = self.len / SLOT_CHUNK;
+        let at = self.len / self.chunk();
         if at >= self.chunks.len() {
             self.chunk_unreserved();
         }
         if let Some(chunk) = self.chunks.get_mut(at) {
-            chunk.push(VmoSlot {
+            // (the slot is built by the closure, in its own frame, and written in place: KT13)
+            let n = chunk.len().saturating_add(1);
+            chunk.resize_with(n, || VmoSlot {
                 gen,
                 vmo: None,
                 dying: None,
                 dying_next: 0,
+                free_next: 0,
+                dirty_next: 0,
+                counted: (0, 0),
             });
             self.len = self.len.saturating_add(1);
         }
@@ -698,7 +989,10 @@ pub struct Vmos {
     /// The VMOs, in slots; an id is `(generation << 32) | (index + 1)`, so a destroyed VMO's id is never valid again. A slab, not a `BTreeMap`,
     /// because creating a VMO must be able to report that it has no memory (KT9): `reserve_one` makes the room, and `create` then cannot fail.
     slots: SlotTable,
-    free: alloc::vec::Vec<u32>,
+    /// The first free slot (index + 1, 0 for none); each free slot names the next (`VmoSlot::free_next`). Threaded through the slots, not a `Vec` of
+    /// indices, so that the free list asks the heap for nothing however many VMOs come and go (T305 A, after OD203: a `Vec` of 4 bytes a slot
+    /// doubled as the table once did). A slot retired at the end of its generation (CNT1) is never put on it.
+    free_head: u32,
     live: usize,
     /// Pages held by live DMA VMOs.
     dma_pages: u64,
@@ -708,6 +1002,9 @@ pub struct Vmos {
     detached: u64,
     /// The most pages DMA VMOs may hold together (the backstop, PL8).
     dma_total_cap: u64,
+    /// The whole machine's DMA backstop (PL8): a VMO larger than it is INVALID_ARGS, whatever is free. In a store of every VMO it is
+    /// `dma_total_cap`; in a family's, `dma_total_cap` is this family's share of what is left (T305 B, `set_dma_share`).
+    dma_backstop: u64,
     /// The generation a slot made from now on starts at (0, except in a test that reaches the end of the 32 bits: `set_first_generation`).
     first_gen: u32,
     /// Pages that became visible, or were replaced, in a VMO that other mappings may reach through a family (`page_for`): (node, first page,
@@ -720,7 +1017,18 @@ pub struct Vmos {
     zero_pinned: bool,
     /// The last page a pager must supply that an access found absent (set by `page_for`; the kernel takes it after a call that failed with it).
     need: Option<PagerNeed>,
+    /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
+    /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
+    /// each), and leaves the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
+    fam_tag: u32,
+    /// What the holder of the families gave this one to find it again with no lookup (the kernel: its lock's address); every region that maps one of
+    /// its VMOs keeps it (`AddressSpace::family_key_at`). 0 in a store of every VMO.
+    fam_key: u64,
 }
+
+/// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
+pub const FAMILY_MAX_VMOS: usize = 0xffff;
+const FAMILY_GEN_MAX: u32 = 0xffff;
 
 /// Set when `Vmos::copy_log` has entries: the kernel looks here after every call and fault, so the common case costs one load.
 pub static COPY_PENDING: core::sync::atomic::AtomicBool =
@@ -734,46 +1042,110 @@ impl Vmos {
     pub fn new() -> Vmos {
         Vmos {
             dma_total_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
+            dma_backstop: abi::limits::MAX_DMA_TOTAL_PAGES,
             ..Vmos::default()
+        }
+    }
+
+    /// The store of one family (T305 B): its ids carry `tag` (never 0) in their high 32 bits, its regions keep `key`, and a read of a page nobody
+    /// committed shows `zero` (the holder's shared zero frame, pinned: a family never frees it) when there is one. Allocates nothing: its first
+    /// chunk is made by the first `reserve_one`. The DMA backstop is the holder's (`set_dma_share` before each section).
+    pub fn new_family(tag: u32, key: u64, zero: Option<Pfn>) -> Vmos {
+        debug_assert!(tag != 0, "a family's tag is never 0");
+        Vmos {
+            dma_total_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
+            dma_backstop: abi::limits::MAX_DMA_TOTAL_PAGES,
+            slots: SlotTable {
+                chunk: FAMILY_CHUNK,
+                tag,
+                ..SlotTable::default()
+            },
+            zero,
+            zero_pinned: zero.is_some(),
+            fam_tag: tag,
+            fam_key: key,
+            ..Vmos::default()
+        }
+    }
+
+    /// The tag of this family's store (0: a store of every VMO).
+    pub fn family_tag(&self) -> u32 {
+        self.fam_tag
+    }
+
+    /// The key the holder gave this family (`new_family`).
+    pub fn family_key(&self) -> u64 {
+        self.fam_key
+    }
+
+    /// The tag of the family an id names (its high 32 bits; 0 for an id of a store of every VMO).
+    pub fn tag_of(id: u64) -> u32 {
+        (id >> 32) as u32
+    }
+
+    /// Is this store a single family's (it leaves the kernel's flags alone)?
+    fn is_family(&self) -> bool {
+        self.fam_tag != 0
+    }
+
+    /// The id of the VMO in slot `i` at generation `gen`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < FAMILY_MAX_VMOS in a family (reserve_n refuses more), < 2^32 otherwise; gen <= FAMILY_GEN_MAX in a family
+    fn id_at(&self, i: usize, gen: u32) -> u64 {
+        if self.is_family() {
+            (u64::from(self.fam_tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
+        } else {
+            (u64::from(gen) << 32) | (i as u64 + 1)
+        }
+    }
+
+    /// Set or clear one of the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`): a store of every VMO keeps them; a family's
+    /// leaves them to the holder of the families, which knows whether another family still has work (T305 B).
+    fn flag(&self, flag: &core::sync::atomic::AtomicBool, value: bool) {
+        if !self.is_family() {
+            flag.store(value, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The last generation a slot has before it is retired (CNT1).
+    fn gen_max(&self) -> u32 {
+        if self.is_family() {
+            FAMILY_GEN_MAX
+        } else {
+            u32::MAX
         }
     }
 
     /// Make room for one more VMO, in memory: after `Ok`, `create`, `create_in` and `create_physical` do not allocate for their
     /// own bookkeeping, and destroying any VMO never does (KT9).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len()
     pub fn reserve_one(&mut self) -> Result<(), abi::status::Status> {
         self.reserve_n(1)
     }
 
     /// `reserve_one` for `n` VMOs at once (a SNAPSHOT child makes two: itself and the hidden node).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len(); n is 1 or 2
+    /// The free list needs no room (it is threaded through the free slots), so the slot table's chunk ahead is all there is to make.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slots.len() <= FAMILY_MAX_VMOS in a family; n is 1 or 2
     pub fn reserve_n(&mut self, n: usize) -> Result<(), abi::status::Status> {
-        let no_memory = |_| abi::status::Status::NoMemory;
-        self.slots.try_reserve(n)?;
-        self.free
-            .try_reserve(self.slots.len() + n - self.free.len())
-            .map_err(no_memory)
+        // (a family's ids have 16 bits for the slot: a family that would need a slot past them is refused, unless a free slot is there)
+        if self.is_family() && self.free_head == 0 && self.slots.len() + n > FAMILY_MAX_VMOS {
+            return Err(abi::status::Status::NoMemory);
+        }
+        self.slots.try_reserve(n)
     }
 
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the index is below 2^32 (slots are bounded by the object quota)
     fn place(&mut self, vmo: Vmo) -> u64 {
         // (the VMO is moved into its slot, not wrapped in a temporary first: it is a quarter of a KiB, KT13)
-        let i = match self.free.pop() {
-            Some(i) if (i as usize) < self.slots.len() => i as usize,
-            other => {
-                // (`other` is never a free index past the table: a free index is a slot)
-                if let Some(i) = other {
-                    self.free.push(i);
-                }
-                self.new_slot()
-            }
+        let i = match self.pop_free() {
+            Some(i) => i,
+            None => self.new_slot(),
         };
         self.live += 1;
         let Some(slot) = self.slots.get_mut(i) else {
             return 0; // (not reached: `i` is a slot)
         };
         let _ = slot.vmo.insert(vmo);
-        (u64::from(slot.gen) << 32) | (i as u64 + 1)
+        let gen = slot.gen;
+        self.id_at(i, gen)
     }
 
     /// A new empty slot at the end of the table (its room was reserved: `reserve_one`), and its index.
@@ -791,9 +1163,9 @@ impl Vmos {
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was bounds-checked by `get`
     fn slot_index(&self, id: u64) -> Option<usize> {
-        let index = (id & 0xffff_ffff).checked_sub(1)? as usize;
+        let (index, gen) = self.slots.id_parts(id)?;
         let s = self.slots.get(index)?;
-        (s.vmo.is_some() && u64::from(s.gen) == id >> 32).then_some(index)
+        (s.vmo.is_some() && s.gen == gen).then_some(index)
     }
 
     fn vmo(&self, id: u64) -> Option<&Vmo> {
@@ -803,9 +1175,9 @@ impl Vmos {
     /// The VMO of `id` for modification, on the slot table alone, so that the caller can still use the other fields (the job ledger) while it holds the VMO.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `slot_index`
     fn vmo_in(slots: &mut SlotTable, id: u64) -> Option<&mut Vmo> {
-        let index = (id & 0xffff_ffff).checked_sub(1)? as usize;
+        let (index, gen) = slots.id_parts(id)?;
         let s = slots.get_mut(index)?;
-        if u64::from(s.gen) != id >> 32 {
+        if s.gen != gen {
             return None;
         }
         s.vmo.as_mut()
@@ -879,9 +1251,10 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index came from `slot_index`; a slot whose generation is exhausted is retired
     fn end_slot(&mut self, id: u64) -> Option<(usize, bool)> {
         let i = self.slot_index(id)?;
+        let gen_max = self.gen_max();
         let slot = &mut self.slots[i];
-        // (CNT1: a slot whose 32-bit generation is exhausted is retired, not wrapped: its ids stay invalid for ever)
-        let retire = slot.gen == u32::MAX;
+        // (CNT1: a slot whose generation is exhausted (32 bits; 16 in a family's store) is retired, not wrapped: its ids stay invalid for ever)
+        let retire = slot.gen == gen_max;
         if !retire {
             slot.gen += 1;
         }
@@ -889,10 +1262,36 @@ impl Vmos {
         Some((i, retire))
     }
 
+    /// Put slot `i` (empty, not dying) on the free list, unless it is retired (CNT1: its generation is exhausted, so it is never handed out again).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices fit u32 with one to spare (bounded by the object quota)
     fn free_slot(&mut self, i: usize, retire: bool) {
-        if !retire {
-            self.free.push(i as u32);
+        if retire {
+            return;
         }
+        let head = self.free_head;
+        if let Some(slot) = self.slots.get_mut(i) {
+            debug_assert!(
+                slot.vmo.is_none() && slot.dying.is_none(),
+                "a free slot is empty"
+            );
+            slot.free_next = head;
+            self.free_head = i as u32 + 1;
+        }
+    }
+
+    /// Take the first slot off the free list: its index.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free_head - 1 is a slot of the table (a free slot is never removed from it)
+    fn pop_free(&mut self) -> Option<usize> {
+        let i = (self.free_head as usize).checked_sub(1)?;
+        let slot = self.slots.get_mut(i);
+        debug_assert!(
+            slot.as_ref()
+                .is_some_and(|s| s.vmo.is_none() && s.dying.is_none()),
+            "the free list's head is an empty slot of the table"
+        );
+        let slot = slot?;
+        self.free_head = core::mem::replace(&mut slot.free_next, 0);
+        Some(i)
     }
 
     // ---- the lists of mappings (T207 ML1): kept by `AddressSpace`, which calls these with its own owner id ----
@@ -913,6 +1312,8 @@ impl Vmos {
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.remove(&key);
+            // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
+            v.maps.trim();
         }
     }
 
@@ -1163,9 +1564,11 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
@@ -1192,15 +1595,26 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
     /// Set the backstop on the pages DMA VMOs may hold together (PL8, at boot).
     pub fn set_dma_total_cap(&mut self, pages: u64) {
         self.dma_total_cap = pages;
+        self.dma_backstop = pages;
+    }
+
+    /// A family's share of the DMA backstop (T305 B, before each section): the machine's whole `backstop`, and `cap`, the pages this family's
+    /// DMA VMOs may hold together now (what it holds and what no other family holds). A build larger than the backstop is out of range; one
+    /// larger than what is left of the share is NO_MEMORY.
+    pub fn set_dma_share(&mut self, backstop: u64, cap: u64) {
+        self.dma_backstop = backstop;
+        self.dma_total_cap = cap;
     }
 
     pub fn kind(&self, id: u64) -> Option<VmoKind> {
@@ -1245,7 +1659,7 @@ impl Vmos {
         pages: u64,
         job: JobId,
     ) -> Result<DmaBuild, VmoError> {
-        if pages == 0 || pages > self.dma_total_cap {
+        if pages == 0 || pages > self.dma_backstop {
             return Err(VmoError::OutOfRange);
         }
         if pages > self.dma_total_cap.saturating_sub(self.dma_pages) {
@@ -1263,6 +1677,7 @@ impl Vmos {
         }
         self.dma_pages += pages;
         Ok(DmaBuild {
+            fam: self.fam_tag,
             job,
             pages,
             leaf_bytes,
@@ -1419,7 +1834,9 @@ impl Vmos {
     /// `lookup_hit`, with the window the VMO itself inherits taken as `first_inherit` when given (a shrink has already cut it: the pages it cut are
     /// still charged to a RESERVE VMO until the shrink's steps credit them).
     fn lookup_hit_inh(&self, id: u64, page: u64, first_inherit: Option<u64>) -> Option<Hit> {
-        let (mut cur, mut page, mut own) = (id, page, true);
+        // (a read-only child owns nothing for writing, even a frame a merge gave it, OD213 (9): its frames are never mapped writable)
+        let own = !self.vmo(id).is_some_and(|v| v.read_only);
+        let (mut cur, mut page, mut own) = (id, page, own);
         for _ in 0..=MAX_FAMILY_DEPTH {
             let v = self.vmo(cur)?;
             match v.committed.entry(page) {
@@ -1483,16 +1900,9 @@ impl Vmos {
         false
     }
 
-    /// Put `need` in the slot (and set the flag to match), returning what was there: the page-fault path without the big lock saves the slot
-    /// before its fault and puts it back after, so it never takes or leaves a need that a syscall on another hart has yet to read.
-    pub fn swap_need(&mut self, need: Option<PagerNeed>) -> Option<PagerNeed> {
-        PAGER_NEED_PENDING.store(need.is_some(), core::sync::atomic::Ordering::Release);
-        core::mem::replace(&mut self.need, need)
-    }
-
     /// The page a pager must supply that the last failed access needed (taken: the kernel asks for it once).
     pub fn take_need(&mut self) -> Option<PagerNeed> {
-        PAGER_NEED_PENDING.store(false, core::sync::atomic::Ordering::Release);
+        self.flag(&PAGER_NEED_PENDING, false);
         self.need.take()
     }
 
@@ -1526,7 +1936,6 @@ impl Vmos {
     /// source keeps its page. On `Err((moved, e))` the first `moved` pages did move.
     /// Everything `supply` checks about its arguments except that no mapping holds a source frame: the caller runs this **before** it unmaps
     /// the source, so a call that is going to be refused takes no translation away.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `supply`
     pub fn supply_check(
         &self,
         dst: u64,
@@ -1535,31 +1944,33 @@ impl Vmos {
         src: u64,
         spage: u64,
     ) -> Result<(), VmoError> {
-        let d = self.vmo(dst).ok_or(VmoError::Gone)?;
-        if d.pager.is_none() || d.kind != VmoKind::Plain {
-            return Err(VmoError::NotSuppliable);
-        }
-        let s = self.vmo(src).ok_or(VmoError::Gone)?;
-        if d.busy.is_some() || s.busy.is_some() {
-            return Err(VmoError::Busy);
-        }
-        if s.kind != VmoKind::Plain
-            || s.pager.is_some()
-            || s.parent.is_some()
-            || !s.children.is_empty()
-            || s.hidden
-        {
-            return Err(VmoError::NotSuppliable);
-        }
-        let dend = dpage.checked_add(count).ok_or(VmoError::OutOfRange)?;
-        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
-        if dend > d.pages || send > s.pages {
-            return Err(VmoError::OutOfRange);
-        }
-        if (0..count).any(|i| !s.committed.contains(spage + i)) {
-            return Err(VmoError::NotSuppliable);
-        }
-        Ok(())
+        supply_judge(
+            self.supply_side(dst, dpage, count),
+            dpage,
+            self.supply_side(src, spage, count),
+            spage,
+            count,
+        )
+    }
+
+    /// What `supply_check` needs to know of one side of a supply (T305 B: the two sides are in two families, each asked under its own):
+    /// `None` when VMO `id` is gone.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: page + i < page + count, which is checked against the size first (no overflow: checked_add)
+    pub fn supply_side(&self, id: u64, page: u64, count: u64) -> Option<SupplySide> {
+        let v = self.vmo(id)?;
+        let in_range = page.checked_add(count).is_some_and(|end| end <= v.pages);
+        Some(SupplySide {
+            pager: v.pager.is_some(),
+            plain: v.kind == VmoKind::Plain,
+            busy: v.busy.is_some(),
+            own: v.kind == VmoKind::Plain
+                && v.pager.is_none()
+                && v.parent.is_none()
+                && v.children.is_empty()
+                && !v.hidden,
+            pages: v.pages,
+            committed: in_range && (0..count).all(|i| v.committed.contains(page + i)),
+        })
     }
 
     /// Does the page of a pager's VMO still have to be supplied (the VMO is there and has no frame for it)?
@@ -1569,7 +1980,8 @@ impl Vmos {
         })
     }
 
-    #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: the ranges were checked against both sizes first, so the sums are bounded by the VMO sizes
+    /// The whole move in one store (`vmofam::supply` over this store alone): what the host tests and a store of every VMO use.
+    #[allow(clippy::too_many_arguments)]
     pub fn supply<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -1580,29 +1992,78 @@ impl Vmos {
         src: u64,
         spage: u64,
     ) -> Result<u64, (u64, VmoError)> {
-        let (djob, sjob) = self
-            .supply_ready(mm, dst, dpage, count, src, spage)
-            .map_err(|e| (0, e))?;
-        self.supply_move(jobs, (dst, djob), dpage, count, (src, sjob), spage)
+        let mut one = crate::vmofam::Single::new(mm, self, jobs);
+        crate::vmofam::supply(&mut one, (dst, dpage), count, (src, spage))
     }
 
-    /// `supply`'s checks, before anything moves: both VMOs, the ranges, and every source page there and held by nothing but its VMO. The jobs of
-    /// the destination and the source. (Each half of `supply` a frame of its own: KT13.)
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < send, checked
-    fn supply_ready<M: PhysMem>(
+    /// Every page `spage .. spage + count` of the source has a frame held by nothing but the VMO (the check `supply_out` makes of its batch, made
+    /// for the whole range before the first batch moves, so that a range refused for a page near its end moves nothing).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, checked against the size
+    pub fn supply_src_ready<M: PhysMem>(
         &self,
         mm: &Mm<M>,
-        dst: u64,
-        dpage: u64,
-        count: u64,
         src: u64,
         spage: u64,
-    ) -> Result<(JobId, JobId), VmoError> {
-        let d = self.vmo(dst).ok_or(VmoError::Gone)?;
-        if d.pager.is_none() || d.kind != VmoKind::Plain {
-            return Err(VmoError::NotSuppliable);
-        }
+        count: u64,
+    ) -> Result<(), VmoError> {
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        if s.busy.is_some() || s.supplying {
+            return Err(VmoError::Busy);
+        }
+        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
+        if send > s.pages {
+            return Err(VmoError::OutOfRange);
+        }
+        for i in 0..count {
+            match s.committed.get(spage + i) {
+                Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                _ => return Err(VmoError::NotSuppliable),
+            }
+        }
+        Ok(())
+    }
+
+    /// `supply_src_ready`, and the source marked as supplying until `supply_end` (T305 B): from here no `commit` fills the holes the supply's
+    /// batches leave between their phases, so what the source holds when a batch settles is what the batch left.
+    pub fn supply_begin<M: PhysMem>(
+        &mut self,
+        mm: &Mm<M>,
+        src: u64,
+        spage: u64,
+        count: u64,
+    ) -> Result<(), VmoError> {
+        self.supply_src_ready(mm, src, spage, count)?;
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            v.supplying = true;
+        }
+        Ok(())
+    }
+
+    /// The end of a supply `supply_begin` started (on every path).
+    pub fn supply_end(&mut self, src: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            v.supplying = false;
+        }
+    }
+
+    /// `pager_supply`'s first phase (T305 B, two families: the source's and the pager VMO's), under the source's family: pages `spage ..
+    /// spage + out.len()` of `src` leave its index, each slot left a hole (its leaf stays, so `supply_back` can put a frame back without
+    /// allocating), and their frames are written to `out`; they are then **in transit**, held by no VMO (the caller counts them). The source keeps
+    /// its charge for them until `supply_back` settles it. Refused, with nothing taken, unless the source is a plain VMO of its own (no parent, no
+    /// children, no pager), not busy, and every page of the batch has a frame held by nothing but the VMO (the caller unmapped them). The source's
+    /// job.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + out.len() was checked against the size (no overflow: checked_add)
+    pub fn supply_out<M: PhysMem>(
+        &mut self,
+        mm: &Mm<M>,
+        src: u64,
+        spage: u64,
+        out: &mut [Pfn],
+    ) -> Result<JobId, VmoError> {
+        let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        if s.busy.is_some() {
+            return Err(VmoError::Busy);
+        }
         if s.kind != VmoKind::Plain
             || s.pager.is_some()
             || s.parent.is_some()
@@ -1611,73 +2072,123 @@ impl Vmos {
         {
             return Err(VmoError::NotSuppliable);
         }
-        let dend = dpage.checked_add(count).ok_or(VmoError::OutOfRange)?;
-        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
-        if dend > d.pages || send > s.pages {
+        let send = spage
+            .checked_add(out.len() as u64)
+            .ok_or(VmoError::OutOfRange)?;
+        if send > s.pages {
             return Err(VmoError::OutOfRange);
         }
-        // every source page must be there and held by nothing but the VMO (nothing maps it any more)
-        for i in 0..count {
+        for i in 0..out.len() as u64 {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
-        Ok((d.job, s.job))
+        let job = s.job;
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            for (i, f) in out.iter_mut().enumerate() {
+                *f = v.committed.make_hole(spage + i as u64).unwrap_or(0);
+            }
+        }
+        Ok(job)
     }
 
-    /// `supply`'s moves, a page at a time: what it moved, or how far it got and why it stopped. The destination's job is charged for each page it
-    /// takes, and a supply it cannot pay stops at that page (`Quota` or `NoMemory`: the pager reports it with `pager_fail`, OD192 point 5). A source
-    /// that is a RESERVE VMO gives the page's commit back with the frame; an ordinary one keeps its charge (the page reads as zeros there, and can
-    /// be touched again).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `supply`
-    fn supply_move(
+    /// `pager_supply`'s second phase, under the pager VMO's family: the frames in transit become pages `dpage ..` of `dst`, the destination's job
+    /// charged a page for each (OD192). A destination page that has a frame already is left as it is (its waiter is served all the same; the frame
+    /// goes back to the source). Stops at the first page it cannot take (the job's limit, the commit, a new leaf of the index): that page and the
+    /// rest go back. Returns which frames `dst` took (bit `i` for `frames[i]`), how many pages count as supplied (the leading ones, taken or there
+    /// already), and why it stopped short.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frames.len() <= 64 (a batch, `RANGE_STEP`), so the shifts are in range; dpage + i < dend, checked
+    pub fn supply_in(
         &mut self,
         jobs: &mut Jobs,
-        (dst, djob): (u64, JobId),
+        dst: u64,
         dpage: u64,
-        count: u64,
-        (src, sjob): (u64, JobId),
-        spage: u64,
-    ) -> Result<u64, (u64, VmoError)> {
-        let mut moved = 0u64;
-        for i in 0..count {
-            let have = self
-                .vmo(dst)
-                .is_some_and(|v| v.committed.contains(dpage + i));
-            if have {
-                moved += 1; // (already supplied: the waiter is served as well)
+        frames: &[Pfn],
+    ) -> (u64, u64, Option<VmoError>) {
+        debug_assert!(frames.len() <= 64, "a batch is at most 64 pages");
+        let d = match self.vmo(dst) {
+            Some(d) => d,
+            None => return (0, 0, Some(VmoError::Gone)),
+        };
+        if d.pager.is_none() || d.kind != VmoKind::Plain {
+            return (0, 0, Some(VmoError::NotSuppliable));
+        }
+        if d.busy.is_some() {
+            return (0, 0, Some(VmoError::Busy));
+        }
+        match dpage.checked_add(frames.len() as u64) {
+            Some(end) if end <= d.pages => {}
+            _ => return (0, 0, Some(VmoError::OutOfRange)),
+        }
+        let djob = d.job;
+        let (mut taken, mut done) = (0u64, 0u64);
+        for (i, &pfn) in frames.iter().enumerate() {
+            let page = dpage + i as u64;
+            if self.vmo(dst).is_some_and(|v| v.committed.contains(page)) {
+                done += 1; // (already supplied: the waiter is served as well, and the source keeps its page)
                 continue;
             }
             if let Err(e) = jobs.charge(djob, Resource::Pages, 1) {
-                return Err((moved, Self::refusal(e)));
+                return (taken, done, Some(Self::refusal(e)));
             }
-            let Some(pfn) = self.vmo(src).and_then(|v| v.committed.get(spage + i)) else {
-                jobs.credit(djob, Resource::Pages, 1);
-                return Err((moved, VmoError::NotSuppliable));
-            };
-            // (the destination first, so that a refusal (the page, or a new leaf of the index) leaves the source whole: nothing to put back)
             let inserted = match Self::vmo_in(&mut self.slots, dst) {
-                Some(v) => v.put(jobs, dpage + i, Some(pfn)),
+                Some(v) => v.put(jobs, page, Some(pfn)),
                 None => Err(abi::status::Status::NoMemory),
             };
             if let Err(e) = inserted {
                 jobs.credit(djob, Resource::Pages, 1);
-                return Err((moved, VmoError::from_status(e)));
+                return (taken, done, Some(VmoError::from_status(e)));
             }
             if let Some(v) = Self::vmo_in(&mut self.slots, dst) {
                 v.charge += 1;
             }
-            if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-                v.take_frame(jobs, spage + i);
-                if v.reserve && v.charge > 0 {
-                    v.charge -= 1;
-                    jobs.credit(sjob, Resource::Pages, 1);
-                }
-            }
-            moved += 1;
+            taken |= 1 << i;
+            done += 1;
         }
-        Ok(moved)
+        (taken, done, None)
+    }
+
+    /// `pager_supply`'s last phase, under the source's family again: for each frame `dst` took (bit `i` of `taken`) the hole `supply_out` left
+    /// goes, and a RESERVE source gives the page's commit back with the frame (an ordinary one keeps its charge: the page reads as zeros there, and
+    /// can be touched again); every other frame goes back to its page. A frame whose page is no longer the hole it left (the source went, or
+    /// something committed the page meanwhile) is freed: what the source holds now wins. Never allocates (the holes kept their leaves).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frames.len() <= 64, so the shifts are in range; spage + i is inside the source (supply_out checked)
+    pub fn supply_back<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        (src, sjob): (u64, JobId),
+        spage: u64,
+        frames: &[Pfn],
+        taken: u64,
+    ) {
+        for (i, &pfn) in frames.iter().enumerate() {
+            let page = spage + i as u64;
+            let hole = self
+                .vmo(src)
+                .is_some_and(|v| matches!(v.committed.entry(page), Entry::Hole));
+            if taken & (1 << i) != 0 {
+                if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+                    if hole {
+                        let before = v.committed.leaf_count();
+                        let _ = v.committed.clear(page);
+                        v.credit_leaves(jobs, before);
+                    }
+                    if v.reserve && v.charge > 0 {
+                        v.charge -= 1;
+                        jobs.credit(sjob, Resource::Pages, 1);
+                    }
+                }
+                continue;
+            }
+            let back = hole
+                && Self::vmo_in(&mut self.slots, src)
+                    .is_some_and(|v| v.committed.insert(page, pfn).is_ok());
+            if !back {
+                let _ = mm.db.dec(pfn);
+            }
+        }
     }
 
     /// `lookup_hit`, for the callers that want a frame (a hole, like nothing, has none).
@@ -1822,6 +2333,23 @@ impl Vmos {
         job: JobId,
         mode: ChildMode,
     ) -> Result<u64, VmoError> {
+        self.child_prepare_as(jobs, source, offset, pages, job, mode, true)
+    }
+
+    /// `child_prepare`, for a child that is `writable` or not (OD213 (9), T307): a child made from a handle without WRITE can never be written,
+    /// so it is charged nothing for its size and no index leaves (it holds no page of its own); a SNAPSHOT still charges the hidden node it makes
+    /// for the frames that node takes over (COW2: no VMO holds more frames than it is charged for).
+    #[allow(clippy::too_many_arguments)]
+    pub fn child_prepare_as(
+        &mut self,
+        jobs: &mut Jobs,
+        source: u64,
+        offset: u64,
+        pages: u64,
+        job: JobId,
+        mode: ChildMode,
+        writable: bool,
+    ) -> Result<u64, VmoError> {
         let reuse = self.child_check(source, offset, pages, job, mode)?;
         let stash = self.child_reserve(source, mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
@@ -1841,22 +2369,40 @@ impl Vmos {
             _ => 0,
         };
         let raise = self.raise_source_floor(source, mode);
-        let child_floor = pages.div_ceil(crate::pagemap::CHUNK);
+        // (a read-only child: no page of its own, ever; nothing for its size)
+        let (own_pages, child_floor) = if writable {
+            (pages, pages.div_ceil(crate::pagemap::CHUNK))
+        } else {
+            (0, 0)
+        };
         Self::charge_whole(
             jobs,
             job,
-            pages.saturating_add(hidden_frames),
+            own_pages.saturating_add(hidden_frames),
             child_floor
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
         )?;
-        if raise > 0 {
-            if let Some(v) = Self::vmo_in(&mut self.slots, source) {
-                v.leaf_floor = v.pages.div_ceil(crate::pagemap::CHUNK);
+        // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
+        // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
+        if mode == ChildMode::Snapshot {
+            if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.reserve) {
+                v.leaf_floor = v
+                    .pages
+                    .div_ceil(crate::pagemap::CHUNK)
+                    .max(v.committed.leaf_count() as u64);
             }
         }
         jobs.retain(job);
-        Ok(self.place_child(job, pages, stash, (hidden_floor, hidden_frames)))
+        let child = self.place_child(job, pages, stash, (hidden_floor, hidden_frames));
+        if !writable {
+            if let Some(c) = Self::vmo_in(&mut self.slots, child) {
+                c.charge = 0;
+                c.leaf_floor = 0;
+                c.read_only = true;
+            }
+        }
+        Ok(child)
     }
 
     /// The leaves a SNAPSHOT of RESERVE VMO `source` must pay for to bring its index floor up to its size (0 for any other).
@@ -1977,9 +2523,11 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
+            supplying: false,
             restore: None,
             pager: None,
             inherit: 0,
+            read_only: false,
         })
     }
 
@@ -2044,6 +2592,18 @@ impl Vmos {
         // reference); the source and the child each hold one reference on it
         let (floor, paid) = self.take_paid(child);
         let charge = self.settle_frames_paid(jobs, source, paid);
+        // (a read-only source is charged for the frames it holds, and they move to the node, which the child paid for: its charge goes back)
+        // (and the index leaves it was charged one by one, its floor being 0: the node's own floor, which the child paid, covers them now)
+        if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.read_only) {
+            let gave = core::mem::take(&mut v.charge);
+            jobs.credit(v.job, Resource::Pages, gave);
+            let leaves = v.leaves_charged();
+            jobs.credit(
+                v.job,
+                Resource::KernelBytes,
+                leaves.saturating_mul(crate::pagemap::LEAF_BYTES),
+            );
+        }
         let hidden = self.place_hidden(source, kids, (floor, charge));
         self.hang_under(source, hidden, old_parent, src_pages);
         Some(hidden)
@@ -2212,8 +2772,9 @@ impl Vmos {
                     if moved.is_err() {
                         return false;
                     }
-                    // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds)
-                    if cvm.hidden && matches!(entry, Entry::Frame(_)) {
+                    // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds; so is a
+                    // read-only child, which paid nothing for its size, OD213 (9))
+                    if (cvm.hidden || cvm.read_only) && matches!(entry, Entry::Frame(_)) {
                         cvm.charge = cvm.charge.saturating_add(1);
                         transferred = true;
                     }
@@ -2306,7 +2867,56 @@ impl Vmos {
 
     /// Frames the store holds outside any VMO's pages (the shared zero frame): 0 or 1.
     pub fn zero_frames(&self) -> u64 {
-        u64::from(self.zero.is_some())
+        // (a family's store shows the holder's shared frame, which the holder counts once)
+        u64::from(self.zero.is_some() && !self.is_family())
+    }
+
+    /// What a family publishes for the ledger's audit (T305 B, J6): read under its lock, summed by the audit with no family lock held. From the
+    /// running totals, brought up to date over the slots changed since the last call (`SlotTable::settle`), so a section's end costs what the
+    /// section changed, not the family's size. `recount` is the same from scratch; a debug build compares the two for a small store.
+    pub fn totals(&mut self) -> VmoTotals {
+        self.slots.settle();
+        let t = VmoTotals {
+            live: self.live as u64,
+            frames: self.slots.frames.saturating_add(self.detached),
+            charged: self.slots.charged,
+            dma: self.dma_pages,
+        };
+        debug_assert!(
+            self.slots.len() > 64 || t == self.recount(),
+            "the running totals agree with a recount"
+        );
+        t
+    }
+
+    /// `totals` counted from scratch, a walk of every slot (the host checks and audits: `totals` must always equal it).
+    pub fn recount(&self) -> VmoTotals {
+        VmoTotals {
+            live: self.live as u64,
+            frames: self.frames_held(),
+            charged: self.charged_pages(),
+            dma: self.dma_pages,
+        }
+    }
+
+    /// Does a VMO of this store wait to be given back in batches (`drain_dying`)?
+    pub fn has_dying(&self) -> bool {
+        self.dying_head != 0
+    }
+
+    /// Has the copy log entries (`invalidate_copies` is owed)?
+    pub fn has_copies(&self) -> bool {
+        !self.copy_log.is_empty()
+    }
+
+    /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+            && self.dying_head == 0
+            && self.copy_log.is_empty()
+            && self.need.is_none()
+            && self.detached == 0
+            && self.dma_pages == 0
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -2340,7 +2950,7 @@ impl Vmos {
             let Some(v) = slot.vmo.as_ref() else {
                 continue;
             };
-            let id = (u64::from(slot.gen) << 32) | (i as u64).saturating_add(1);
+            let id = self.id_at(i, slot.gen);
             if v.hidden && v.children.len() < if strict { 2 } else { 1 } {
                 return Err("a hidden node has fewer than two children");
             }
@@ -2538,7 +3148,7 @@ impl Vmos {
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
-        DRAIN_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        self.flag(&DRAIN_PENDING, true);
     }
 
     /// Give back up to `budget` pages of the VMOs that are dying (T207 PR 3c): the frames' references go, the job is credited as they do, and a VMO
@@ -2553,7 +3163,7 @@ impl Vmos {
     ) -> bool {
         let head = self.dying_head;
         if head == 0 {
-            DRAIN_PENDING.store(false, core::sync::atomic::Ordering::Release);
+            self.flag(&DRAIN_PENDING, false);
             return false;
         }
         let i = head as usize - 1;
@@ -2614,7 +3224,7 @@ impl Vmos {
         }
         let more = self.dying_head != 0;
         if !more {
-            DRAIN_PENDING.store(false, core::sync::atomic::Ordering::Release);
+            self.flag(&DRAIN_PENDING, false);
         }
         more
     }
@@ -2676,7 +3286,7 @@ impl Vmos {
                 if self.lookup_hit(id, page).is_none() {
                     if let Some(need) = self.pager_need(id, page) {
                         self.need = Some(need);
-                        PAGER_NEED_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                        self.flag(&PAGER_NEED_PENDING, true);
                         return Err(VmoError::NeedPager);
                     }
                 }
@@ -2736,10 +3346,21 @@ impl Vmos {
         Ok(())
     }
 
-    /// The checks of `access`, and the commit of every page of the range first, so that a failure part-way leaves no half-written data (a
-    /// frame of its own: KT13).
+    /// The checks of `access`, and the commit of every page of the range first, so that a failure part-way leaves no half-written data. All or
+    /// nothing (T307 B, V2): a refused write leaves the VMO, the frames and the ledger exactly as they were. The steps, in an order in which only
+    /// the undoable ones can fail:
+    ///
+    /// 1. `write_plan` looks at every page and changes nothing: a page the VMO owns is done; a RESERVE page nobody committed is `NotCommitted`; a
+    ///    page nobody has in a family with a pager posts the need and is `NeedPager` (the pager is asked once, nothing to undo); an inherited frame
+    ///    nobody else sees is a takeover; every other page needs a new frame.
+    /// 2. The new frames (a zeroed page, or a copy of the inherited one), each recorded; a refusal (the frames, the index's memory or the job's
+    ///    kernel bytes for a leaf) gives back exactly what this call made (`write_undo`).
+    /// 3. A hole for each takeover whose leaf is not there yet (the leaf's memory and charge, undone the same way), so that step 4 needs nothing.
+    /// 4. The takeovers, which cannot fail now: a takeover moves a frame and its charge, and freeing it would lose the family's data, so it comes
+    ///    after everything that could fail. (Step 2 logs only this VMO's own other pages, so a takeover's frame has no stale translation outside
+    ///    this VMO: the condition is the one-page touch's empty log, taken at the plan.)
     #[allow(clippy::arithmetic_side_effects)]
-    // INVARIANT: as `read`: the range is checked first
+    // INVARIANT: as `read`: the range is checked first, and it is not empty, so end - 1 does not underflow
     #[inline(never)]
     fn access_commit<M: PhysMem>(
         &mut self,
@@ -2753,24 +3374,220 @@ impl Vmos {
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
+        }
         let pages = vmo.pages;
         let end = offset.checked_add(len as u64).ok_or(VmoError::OutOfRange)?;
         if end > pages * PAGE_SIZE {
             return Err(VmoError::OutOfRange);
         }
-        // Commit everything first so a failure part-way leaves no half-written data.
-        let mut at = offset;
-        while at < end {
-            self.page_for(mm, jobs, id, at / PAGE_SIZE, true, true, false)
-                .map_err(|e| match e {
-                    FaultError::NeedPager(_) => VmoError::NeedPager,
-                    FaultError::Quota => VmoError::Quota,
-                    FaultError::Uncommitted => VmoError::NotCommitted,
-                    _ => VmoError::NoMemory,
-                })?;
-            at = (at / PAGE_SIZE + 1) * PAGE_SIZE;
+        if len == 0 {
+            return Ok(());
+        }
+        let (fresh, takes) = self.write_plan(id, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE + 1)?;
+        self.write_steps(mm, jobs, id, &fresh, &takes)
+    }
+
+    /// Steps 2 to 4 of `access_commit`: the new frames for `fresh`, the leaves and then the takeovers of `takes`, undone on a refusal. A frame of its
+    /// own (KT13).
+    #[inline(never)]
+    fn write_steps<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        takes: &[(u64, Pfn)],
+    ) -> Result<(), VmoError> {
+        self.write_make(mm, jobs, id, fresh, takes)?;
+        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since
+        // the plan
+        for &(page, pfn) in takes {
+            if !self.take_over(jobs, id, page, pfn) {
+                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
+                debug_assert!(false, "a planned takeover failed after its leaf was made");
+                self.write_page(mm, jobs, id, page)
+                    .map_err(|_| VmoError::NoMemory)?;
+            }
         }
         Ok(())
+    }
+
+    /// Steps 2 and 3 of `access_commit`: the new frames for `fresh` and the leaves for `takes`, all undone on a refusal (`write_undo`). A frame of its
+    /// own (KT13).
+    #[inline(never)]
+    fn write_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        takes: &[(u64, Pfn)],
+    ) -> Result<(), VmoError> {
+        let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
+        done.try_reserve_exact(fresh.len())
+            .map_err(|_| VmoError::NoMemory)?;
+        let mut holes: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        holes
+            .try_reserve_exact(takes.len())
+            .map_err(|_| VmoError::NoMemory)?;
+        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
+        let log = (self.copy_log.len(), self.copy_log.last().copied());
+        let made = match self.write_fresh(mm, jobs, id, fresh, &mut done) {
+            Ok(()) => self.write_leaves(jobs, id, takes, &mut holes),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
+            self.write_undo(mm, jobs, id, (&done, &holes), log);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Step 2 of `access_commit`: a new frame for each page of `fresh`, each recorded in `done` (the page, and whether it was a hole) for the undo. A
+    /// frame of its own (KT13).
+    #[inline(never)]
+    fn write_fresh<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        done: &mut alloc::vec::Vec<(u64, bool)>,
+    ) -> Result<(), VmoError> {
+        for &page in fresh {
+            let was_hole = self
+                .vmo(id)
+                .is_some_and(|v| v.committed.entry(page) == Entry::Hole);
+            self.write_page(mm, jobs, id, page).map_err(|e| match e {
+                FaultError::Quota => VmoError::Quota,
+                _ => VmoError::NoMemory,
+            })?;
+            done.push((page, was_hole));
+        }
+        Ok(())
+    }
+
+    /// Step 3 of `access_commit`: a hole for each takeover of `takes` whose leaf is not there yet, each recorded in `holes` for the undo. A frame of
+    /// its own (KT13).
+    #[inline(never)]
+    fn write_leaves(
+        &mut self,
+        jobs: &mut Jobs,
+        id: u64,
+        takes: &[(u64, Pfn)],
+        holes: &mut alloc::vec::Vec<u64>,
+    ) -> Result<(), VmoError> {
+        for &(page, _) in takes {
+            if self.write_leaf(jobs, id, page)? {
+                holes.push(page);
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 3 of `access_commit` for `page` of VMO `id`: a hole, when the leaf that will hold the page is not there yet (`true`: one was made, for
+    /// the undo). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_leaf(&mut self, jobs: &mut Jobs, id: u64, page: u64) -> Result<bool, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if v.committed.has_leaf(page) {
+            return Ok(false);
+        }
+        v.put(jobs, page, None).map_err(VmoError::from_status)?;
+        Ok(true)
+    }
+
+    /// A page of its own for `page` of VMO `id`, for a write, never by a takeover (`write_steps`). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        page: u64,
+    ) -> Result<(Pfn, bool), FaultError> {
+        self.page_for(mm, jobs, id, page, true, false, false)
+    }
+
+    /// Step 1 of `access_commit`: pages `first .. end` of VMO `id` (in its range, not read-only), changing nothing but a posted pager need. The pages
+    /// that need a new frame, and the takeovers (the page and the inherited frame). A frame of its own (KT13).
+    #[allow(clippy::type_complexity)]
+    #[inline(never)]
+    fn write_plan(
+        &mut self,
+        id: u64,
+        first: u64,
+        end: u64,
+    ) -> Result<(alloc::vec::Vec<u64>, alloc::vec::Vec<(u64, Pfn)>), VmoError> {
+        let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
+        // (not while translations of an older version are still to be dropped: as `page_found`)
+        let may_take = self.copy_log.is_empty();
+        let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
+        for page in first..end {
+            match self.lookup_hit(id, page) {
+                Some(Hit::Frame(_, true)) => continue,
+                Some(Hit::Frame(pfn, false))
+                    if may_take && self.takeover_source(id, page).is_some() =>
+                {
+                    takes.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
+                    takes.push((page, pfn));
+                    continue;
+                }
+                Some(Hit::Frame(..)) => {}
+                // (OD192 point 3) a RESERVE page nobody committed is not there to be written
+                _ if reserve => return Err(VmoError::NotCommitted),
+                // (MM9) a page nobody has, in a family with a pager: asked for, not zero
+                None => {
+                    if self.post_need(id, page).is_some() {
+                        return Err(VmoError::NeedPager);
+                    }
+                }
+                Some(Hit::Zero) => {}
+            }
+            fresh.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
+            fresh.push(page);
+        }
+        Ok((fresh, takes))
+    }
+
+    /// Undo a refused `access_commit`: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory),
+    /// the holes made for takeovers cleared, with the leaves they made and their charge, and the copy log as it was (`log`: its length and last entry,
+    /// which a copy may have extended): no translation changed, so nothing is owed. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_undo<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        (done, holes): (&[(u64, bool)], &[u64]),
+        (len, last): (usize, Option<(u64, u64, u64)>),
+    ) {
+        self.copy_log.truncate(len);
+        if let (Some(l), Some(was)) = (self.copy_log.last_mut(), last) {
+            *l = was;
+        }
+        if self.copy_log.is_empty() {
+            self.flag(&COPY_PENDING, false);
+        }
+        let Some(vmo) = Self::vmo_in(&mut self.slots, id) else {
+            return;
+        };
+        for &(p, was_hole) in done.iter().rev() {
+            let pfn = if was_hole {
+                vmo.committed.make_hole(p)
+            } else {
+                vmo.take_frame(jobs, p)
+            };
+            if let Some(pfn) = pfn {
+                let _ = mm.db.dec(pfn);
+            }
+        }
+        for &p in holes.iter().rev() {
+            vmo.clear_page(jobs, p);
+        }
     }
 
     /// Commit pages `first .. first + pages` of VMO `id` now: take the frames, so that nothing later is needed. An ordinary VMO was charged its whole size
@@ -2848,6 +3665,12 @@ impl Vmos {
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
+        }
+        if vmo.supplying {
+            return Err(VmoError::Busy);
+        }
         let end = first.checked_add(pages).ok_or(VmoError::OutOfRange)?;
         if end > vmo.pages {
             return Err(VmoError::OutOfRange);
@@ -2893,12 +3716,15 @@ impl Vmos {
     ) {
         let vmo = Self::vmo_in(&mut self.slots, id).expect("checked above");
         for (p, was_hole) in done {
-            if let Some(pfn) = vmo.take_frame(jobs, p) {
+            // (a page that was an explicit hole is one again, not the ancestor's page, in the leaf it never left, so this needs no memory: taking the
+            // frame out first could free the leaf, and the hole would then need a new one)
+            let pfn = if was_hole {
+                vmo.committed.make_hole(p)
+            } else {
+                vmo.take_frame(jobs, p)
+            };
+            if let Some(pfn) = pfn {
                 let _ = mm.db.dec(pfn);
-            }
-            // (a page that was an explicit hole is one again, not the ancestor's page: its leaf is still there, so this needs no memory)
-            if was_hole {
-                let _ = vmo.committed.insert_hole(p);
             }
         }
         if paid > 0 {
@@ -2974,9 +3800,11 @@ impl Vmos {
             .map(|v| v.committed.len() as u64)
             .sum::<u64>()
             .saturating_add(
+                // (not a dying DMA VMO's: its frames are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
+                    .filter(|d| !d.dma)
                     .map(|d| d.committed.len() as u64)
                     .sum::<u64>(),
             )
@@ -3063,6 +3891,9 @@ impl Vmos {
             VmoKind::Device => return Err(VmoError::Device),
             VmoKind::Dma => return Err(VmoError::Fixed),
             VmoKind::Plain => {}
+        }
+        if vmo.read_only {
+            return Err(VmoError::ReadOnly);
         }
         if shrink_to.is_some() {
             if !vmo.resizable {
@@ -3392,6 +4223,9 @@ impl Vmos {
         may_take: bool,
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
+        if let Some(r) = self.read_only_page(mm, id, page, write) {
+            return r;
+        }
         match self.page_found(mm, jobs, id, page, write, may_take, commit)? {
             PageFound::Done(pfn, own) => Ok((pfn, own)),
             PageFound::Make(hit, inherits) => self.page_make(mm, jobs, id, page, hit, inherits),
@@ -3456,13 +4290,41 @@ impl Vmos {
         Ok(PageFound::Make(hit, inherits))
     }
 
+    /// `page_for` for a read-only child (OD213 (9)): it is never written (a write is a denied access), and a read finds the frame the family shows, asks
+    /// the pager for a page nobody has in a family that has one, and otherwise maps the shared zero frame, even after a merge made it a root, so it never
+    /// takes a frame of its own. `None`: the VMO is not read-only. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_only_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        id: u64,
+        page: u64,
+        write: bool,
+    ) -> Option<Result<(Pfn, bool), FaultError>> {
+        let v = self.vmo(id).filter(|v| v.read_only)?;
+        if page >= v.pages {
+            return Some(Err(FaultError::NoRegion));
+        }
+        if write {
+            return Some(Err(FaultError::Denied));
+        }
+        Some(match self.lookup_hit(id, page) {
+            Some(Hit::Frame(pfn, own)) => Ok((pfn, own)),
+            None if self.pager_need(id, page).is_some() => match self.post_need(id, page) {
+                Some(need) => Err(FaultError::NeedPager(need)),
+                None => self.zero_frame(mm).map(|z| (z, false)),
+            },
+            _ => self.zero_frame(mm).map(|z| (z, false)),
+        })
+    }
+
     /// A page nobody has in VMO `id`'s family, which has a pager (MM9): the request is posted for the pager (`take_need`), and returned.
     /// `None`: the family has no pager. A frame of its own (KT13).
     #[inline(never)]
     fn post_need(&mut self, id: u64, page: u64) -> Option<PagerNeed> {
         let need = self.pager_need(id, page)?;
         self.need = Some(need);
-        PAGER_NEED_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        self.flag(&PAGER_NEED_PENDING, true);
         Some(need)
     }
 
@@ -3495,7 +4357,7 @@ impl Vmos {
             }
             _ => self.copy_log.push((id, page, 1)),
         }
-        COPY_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        self.flag(&COPY_PENDING, true);
     }
 
     /// The second half of `page_for`: a new frame for `page` of VMO `id` (its page is paid for already), zeroed or a copy of the inherited frame
@@ -3576,6 +4438,13 @@ pub struct MappedPages {
 /// Fault-around works inside a window of this many pages (64 KiB), aligned (KERNEL-V1-SPEC 4.5): at most 15 neighbours.
 pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 
+/// What one region holds in the two maps that list it (`job::REGION_RECORD_BYTES`): its entry in its space's map of regions and its entry in
+/// its VMO's list of mappings, each at most `fmap::entry_bytes` of its type.
+pub const REGION_ENTRIES_BYTES: u64 =
+    crate::fmap::entry_bytes(core::mem::size_of::<(u64, Region)>()).saturating_add(
+        crate::fmap::entry_bytes(core::mem::size_of::<((u64, u64), MapRef)>()),
+    );
+
 struct Region {
     pages: u64,
     vmo: u64,
@@ -3590,6 +4459,14 @@ struct Region {
     /// Being unmapped in chunks (`unmap_begin`): a fault on it is `NoRegion`, a protect or a merge leaves it alone, `find_gap` and a map see it as
     /// occupied, until `unmap_step` has taken its last page and removed it.
     dying: bool,
+    /// The key of the VMO's family (`Vmos::family_key`, T305 B): the kernel reaches the family's lock from it with no lookup in the store, so a fault
+    /// takes no store lock (KERNEL-V1-SPEC 4.3). The region's reference on its VMO keeps the family alive while the region is there.
+    fam: u64,
+    /// Being replaced (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
+    /// replacement is made, never a hole), but its translations are being cleared in steps, so a fault that maps a page of it counts in
+    /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (SHOULD_WAIT).
+    /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
+    replacing: u32,
 }
 
 /// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`). The cell's side
@@ -3650,6 +4527,11 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the times `release_tables` freed a table: a large mapping that builds its tables in slices with the lock let go between them (`ksys::tables_step`)
     /// finds out that some may be gone again.
     prune_gen: u32,
+    /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
+    /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
+    refaults: u64,
+    /// The last replacement token handed out (`replace_begin_in`; never 0).
+    replace_token: u32,
 }
 
 /// The next owner id.
@@ -3690,6 +4572,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             meter: None,
             region_paid: 0,
             prune_gen: 0,
+            refaults: 0,
+            replace_token: 0,
         }
     }
 
@@ -3725,6 +4609,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             meter: None,
             region_paid: 0,
             prune_gen: 0,
+            refaults: 0,
+            replace_token: 0,
         }
     }
 
@@ -3739,6 +4625,35 @@ impl<F: PageTableFormat> AddressSpace<F> {
             vmos.maps_rekey(r.vmo, (old, start), (owner, start));
         }
         self.owner = owner;
+    }
+
+    /// `set_owner` with each region's VMO reached through its family (T305 B).
+    pub fn set_owner_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        owner: u64,
+    ) {
+        let old = self.owner;
+        if old == owner {
+            return;
+        }
+        for (&start, r) in self.regions.iter() {
+            mem.fam_keyed(r.vmo, r.fam)
+                .vmos
+                .maps_rekey(r.vmo, (old, start), (owner, start));
+        }
+        self.owner = owner;
+    }
+
+    /// `split_at` with the VMO of the region that `va` falls in reached through its family (T305 B).
+    pub fn split_at_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+    ) -> Result<(), RegionError> {
+        let (vmo, key) = self.family_at(va).unwrap_or((0, 0));
+        let s = mem.fam_keyed(vmo, key);
+        self.split_at(s.vmos, va)
     }
 
     /// The error for a table at its limit: QUOTA when the limit is the job's (`set_region_limit` lowered it), TooMany when it is the backstop.
@@ -3832,6 +4747,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 max_perms,
                 gen: self.next_gen,
                 dying: false,
+                fam: vmos.family_key(),
+                replacing: 0,
             },
         );
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
@@ -3865,7 +4782,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if !F::is_canonical(end - 1) || (start as i64) < 0 && (end - 1) as i64 >= 0 {
             return Err(RegionError::BadRange);
         }
-        perms.validate().map_err(RegionError::BadPerms)?;
+        // (no access at all is a region's to have, T306: a guard page; never write with execute, M2)
+        perms.validate_region().map_err(RegionError::BadPerms)?;
         let total = vmos.pages(vmo).ok_or(RegionError::NoSuchVmo)?;
         if vmo_page.checked_add(pages).is_none_or(|e| e > total) {
             return Err(RegionError::OutsideVmo);
@@ -3896,6 +4814,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
             at = at.max(s + r.pages * PAGE_SIZE);
         }
         (at.checked_add(bytes)? <= hi).then_some(at)
+    }
+
+    /// The VMO the region that contains `va` maps, and its family's key (`Vmos::family_key`): what a fault there needs to take its family's lock
+    /// (T305 B). Under the space's lock, the region's reference keeps the family alive.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `region_perms_at`
+    pub fn family_at(&self, va: u64) -> Option<(u64, u64)> {
+        let (&start, r) = self.regions.range(..=va).next_back()?;
+        (va < start + r.pages * PAGE_SIZE).then_some((r.vmo, r.fam))
     }
 
     /// The permissions of the region covering `va`, if there is one (mapped yet or not).
@@ -3946,7 +4872,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         regions.range(lo..hi).next().is_some()
     }
 
-    /// Build the page tables the pages `[start, start + pages)` will need, and charge them to `job`, exactly (T297, OD192): a region is mapped with the
+    /// Build the page tables the pages `[start, start + pages)` will need, and charge them to `job`, exactly (T297, OD192), in kernel bytes that also
+    /// take the machine's commit (`Jobs::charge_frames`, OD152): a region is mapped with the
     /// tables its pages are touched through already there, so that a touch cannot fail for want of a frame for one. Nothing changes on `Err`:
     /// `Quota` (the job's limit), `TooMany` (the machine's commit limit, or no frame: NO_MEMORY). The tables stay until `release_tables`.
     pub fn reserve_tables<M: PhysMem>(
@@ -3961,7 +4888,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if n == 0 {
             return Ok(());
         }
-        jobs.charge(job, Resource::Pages, n).map_err(|e| {
+        // (kernel bytes to the job, and frames of the machine's commit: OD152)
+        jobs.charge_frames(job, n).map_err(|e| {
             if e == crate::job::JobError::Exceeded {
                 RegionError::Quota
             } else {
@@ -3974,7 +4902,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 Ok(())
             }
             Err(_) => {
-                jobs.credit(job, Resource::Pages, n);
+                jobs.credit_frames(job, n);
                 Err(RegionError::TooMany)
             }
         }
@@ -3999,7 +4927,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.tables.set(self.tables.get().saturating_sub(n));
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
-            jobs.credit(job, Resource::Pages, n);
+            jobs.credit_frames(job, n);
         }
         n
     }
@@ -4059,6 +4987,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         };
         let have = u16::try_from(self.regions.len()).unwrap_or(u16::MAX);
         if self.region_paid > have {
+            // (the room the map's vectors kept for the regions that went goes with their records, T254)
+            self.regions.trim();
             jobs.credit(
                 job,
                 Resource::KernelBytes,
@@ -4134,6 +5064,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let lower_pages = (va - start) / PAGE_SIZE;
         let (vmo, vmo_page, perms, max_perms, pages, dying) =
             (r.vmo, r.vmo_page, r.perms, r.max_perms, r.pages, r.dying);
+        let replacing = r.replacing;
         self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
         vmos.maps_reserve(vmo).map_err(|_| RegionError::TooMany)?;
         vmos.retain(vmo).map_err(|_| RegionError::NoSuchVmo)?;
@@ -4142,6 +5073,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             (start, va, lower_pages),
             (vmo, vmo_page, perms, max_perms, pages, dying),
         );
+        if let Some(up) = self.regions.get_mut(&va) {
+            up.replacing = replacing;
+        }
         Ok(())
     }
 
@@ -4171,6 +5105,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 max_perms,
                 gen: upper_gen,
                 dying,
+                fam: vmos.family_key(),
+                replacing: 0,
             },
         );
         vmos.maps_set_pages(vmo, (self.owner, start), lower_pages);
@@ -4196,27 +5132,48 @@ impl<F: PageTableFormat> AddressSpace<F> {
         start: u64,
         len: u64,
     ) -> Result<u64, RegionError> {
+        self.unmap_range_in(&mut crate::vmofam::Single::new(mm, vmos, jobs), start, len)
+    }
+
+    /// `unmap_range` with each VMO reached through its family (T305 B).
+    pub fn unmap_range_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+    ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
+        if self.replacing_in(start, end) {
+            return Err(RegionError::Busy);
+        }
         // (room for the splits this range needs, before anything changes: none at all for a range on region boundaries)
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
             return Err(self.region_full());
         }
         // (the records of the halves, charged before anything changes, and the ones that went given back at the end: T297)
-        self.reserve_regions(jobs, splits)?;
+        self.reserve_regions(mem.jobs(), splits)?;
         let split = self
-            .split_at(vmos, start)
-            .and_then(|()| self.split_at(vmos, end));
+            .split_at_in(mem, start)
+            .and_then(|()| self.split_at_in(mem, end));
         if let Err(e) = split {
-            self.settle_regions(jobs);
+            self.settle_regions(mem.jobs());
             return Err(e);
         }
         let n = self.mark_dying(start, end);
-        while !self
-            .unmap_step(mm, vmos, jobs, start, end, u64::MAX, u64::MAX)
-            .0
-        {}
-        self.settle_regions(jobs);
+        // (the references of regions that went are given back after each step, with no shootdown between, which is the caller's: so only for a
+        // space no hart runs in, or a `MemAccess` that holds its locks throughout, as `Single` does: TLB2)
+        let mut gone = Gone::new();
+        loop {
+            let done = self
+                .unmap_step_in(mem, start, end, u64::MAX, u64::MAX, &mut gone)
+                .0;
+            gone.release(mem);
+            if done {
+                break;
+            }
+        }
+        self.settle_regions(mem.jobs());
         Ok(n)
     }
 
@@ -4230,6 +5187,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
+        if self.replacing_in(start, end) {
+            return Err(RegionError::Busy);
+        }
         let splits = self.splits_needed(start, end);
         if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
             return Err(self.region_full());
@@ -4239,11 +5199,34 @@ impl<F: PageTableFormat> AddressSpace<F> {
         Ok(self.mark_dying(start, end))
     }
 
+    /// `unmap_begin` with the VMOs of the regions split reached through their families (T305 B).
+    pub fn unmap_begin_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+    ) -> Result<u64, RegionError> {
+        let end = Self::range_end(start, len)?;
+        if self.replacing_in(start, end) {
+            return Err(RegionError::Busy);
+        }
+        let splits = self.splits_needed(start, end);
+        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
+            return Err(self.region_full());
+        }
+        self.split_at_in(mem, start)?;
+        self.split_at_in(mem, end)?;
+        Ok(self.mark_dying(start, end))
+    }
+
     /// `unmap_begin` for the one region that starts at `start` (a length of 0 in the call): it is marked dying; returns where it ends.
     pub fn unmap_region_begin(&mut self, start: u64) -> Result<u64, RegionError> {
         let r = self.regions.get(&start).ok_or(RegionError::NoRegion)?;
         if r.dying {
             return Err(RegionError::NoRegion);
+        }
+        if r.replacing != 0 {
+            return Err(RegionError::Busy);
         }
         let end = start.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
         self.mark_dying(start, start.saturating_add(1));
@@ -4278,8 +5261,29 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut Jobs,
         start: u64,
         end: u64,
+        ptes: u64,
+        scan: u64,
+    ) -> (bool, u64) {
+        let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
+        let mut gone = Gone::new();
+        let r = self.unmap_step_in(&mut mem, start, end, ptes, scan, &mut gone);
+        gone.release(&mut mem); // (one store, its locks the caller's throughout: as before T305 B)
+        r
+    }
+
+    /// `unmap_step` with each region's VMO reached through its family (T305 B): the page tables under the frame database alone, a region's
+    /// list entry under its family's section. A region's reference on its VMO is not given back here but put in `gone`, which the caller gives
+    /// back (`Gone::release`) **after its shootdown**: a VMO's last reference frees its frames, and the step lets the frame database's lock go
+    /// as it moves between families, so a frame freed here could be handed out while another hart still caches a translation to it (TLB2). The
+    /// step stops, not done, when `gone` is full.
+    pub fn unmap_step_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
         mut ptes: u64,
         mut scan: u64,
+        gone: &mut Gone,
     ) -> (bool, u64) {
         let budget = ptes;
         loop {
@@ -4291,30 +5295,31 @@ impl<F: PageTableFormat> AddressSpace<F> {
             else {
                 return (true, budget.saturating_sub(ptes));
             };
-            if ptes == 0 || scan == 0 {
+            if ptes == 0 || scan == 0 || gone.is_full() {
                 return (false, budget.saturating_sub(ptes));
             }
-            self.clear_front(mm, vmos, jobs, s, &mut ptes, &mut scan);
+            self.clear_front(mem, s, &mut ptes, &mut scan, gone);
         }
     }
 
     /// Clear the mappings of the region at `start` from its front while the budgets last; the region is removed when nothing is left of it
-    /// (its VMO reference goes last), else cut so that it starts where the clearing stopped. Returns whether the region is gone.
+    /// (its VMO reference put in `gone`, which has room for it), else cut so that it starts where the clearing stopped. Returns whether the
+    /// region is gone.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the region's range was checked when it was inserted; stop <= end_va
     fn clear_front<M: PhysMem>(
         &mut self,
-        mm: &mut Mm<M>,
-        vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
         start: u64,
         ptes: &mut u64,
         scan: &mut u64,
+        gone: &mut Gone,
     ) -> bool {
         let Some(r) = self.regions.get(&start) else {
             return true;
         };
         let end_va = start + r.pages * PAGE_SIZE;
         let mut va = start;
+        let mm = mem.mm();
         let stop = loop {
             if *ptes == 0 {
                 break va;
@@ -4334,12 +5339,38 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
         };
         if stop >= end_va {
-            if let Some(region) = self.regions.remove(&start) {
-                vmos.maps_remove(region.vmo, (self.owner, start));
-                let _ = vmos.release(mm, jobs, region.vmo);
-            }
+            self.front_gone(mem, start, gone);
             return true;
         }
+        self.front_cut(mem, start, stop);
+        false
+    }
+
+    /// `clear_front`'s end of a region it cleared whole: the region goes, and its VMO's list entry; its reference is put in `gone`, for the
+    /// caller to give back after its shootdown (a frame of its own: KT13).
+    #[inline(never)]
+    fn front_gone<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        gone: &mut Gone,
+    ) {
+        if let Some(region) = self.regions.remove(&start) {
+            let s = mem.fam_keyed(region.vmo, region.fam);
+            s.vmos.maps_remove(region.vmo, (self.owner, start));
+            gone.push(region.vmo, region.fam);
+        }
+    }
+
+    /// `clear_front`'s cut of a region it cleared up to `stop` (a frame of its own: KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start <= stop < the region's end, so the pages cut are fewer than it has
+    fn front_cut<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        stop: u64,
+    ) {
         let n = (stop - start) / PAGE_SIZE;
         if n > 0 {
             if let Some(r) = self.regions.get_mut(&start) {
@@ -4349,13 +5380,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     pages: r.pages,
                     vmo_page: r.vmo_page,
                 };
-                let vmo = r.vmo;
+                let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
-                vmos.maps_shift(vmo, self.owner, start, stop, moved);
+                mem.fam_keyed(vmo, key)
+                    .vmos
+                    .maps_shift(vmo, self.owner, start, stop, moved);
             }
         }
-        false
     }
 
     /// `start + len` for a page-aligned, non-empty range inside the address space.
@@ -4388,11 +5420,62 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
         perms: Perms,
     ) -> Result<(), ProtectError> {
+        self.protect_begin_in(
+            &mut crate::vmofam::Single::new(mm, vmos, jobs),
+            start,
+            len,
+            perms,
+        )
+    }
+
+    /// `protect_begin` with each VMO reached through its family (T305 B).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start + len was checked; region page counts bound every sum
+    pub fn protect_begin_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+        perms: Perms,
+    ) -> Result<(), ProtectError> {
         let end = Self::range_end(start, len).map_err(|_| ProtectError::BadRange)?;
-        if perms.write && perms.exec || perms.validate().is_err() {
+        self.protect_check(start, end, perms)?;
+        if self.replacing_in(start, end) {
+            return Err(ProtectError::Busy);
+        }
+        let splits = self.splits_needed(start, end);
+        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
+            return Err(match self.region_full() {
+                RegionError::Quota => ProtectError::Quota,
+                _ => ProtectError::TooMany,
+            });
+        }
+        self.reserve_regions(mem.jobs(), splits)
+            .map_err(|e| match e {
+                RegionError::Quota => ProtectError::Quota,
+                _ => ProtectError::TooMany,
+            })?;
+        let split = self
+            .split_at_in(mem, start)
+            .and_then(|()| self.split_at_in(mem, end));
+        if split.is_err() {
+            self.settle_regions(mem.jobs());
+            return Err(ProtectError::TooMany);
+        }
+        self.protect_set(start, end, perms);
+        self.merge_near_in(mem, start, end);
+        self.settle_regions(mem.jobs());
+        Ok(())
+    }
+
+    /// `protect_begin`'s checks, before anything changes: coverage first (INVALID_ARGS), then the ceiling (ACCESS_DENIED). A frame of its own
+    /// (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound every sum
+    fn protect_check(&self, start: u64, end: u64, perms: Perms) -> Result<(), ProtectError> {
+        // (no access at all is allowed, T306: a guard page; write with execute never is, M2)
+        if perms.write && perms.exec || perms.validate_region().is_err() {
             return Err(ProtectError::Denied);
         }
-        // coverage first (INVALID_ARGS), then the ceiling (ACCESS_DENIED), both before anything changes
         let mut at = start;
         let mut denied = false;
         while at < end {
@@ -4408,24 +5491,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if denied {
             return Err(ProtectError::Denied);
         }
-        let splits = self.splits_needed(start, end);
-        if splits > 0 && self.regions.len().saturating_add(splits) > self.region_limit as usize {
-            return Err(match self.region_full() {
-                RegionError::Quota => ProtectError::Quota,
-                _ => ProtectError::TooMany,
-            });
-        }
-        self.reserve_regions(jobs, splits).map_err(|e| match e {
-            RegionError::Quota => ProtectError::Quota,
-            _ => ProtectError::TooMany,
-        })?;
-        let split = self
-            .split_at(vmos, start)
-            .and_then(|()| self.split_at(vmos, end));
-        if split.is_err() {
-            self.settle_regions(jobs);
-            return Err(ProtectError::TooMany);
-        }
+        Ok(())
+    }
+
+    /// `protect_begin`'s change of the regions in `start..end` (split at both ends already): the new permissions, each region a new generation.
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    fn protect_set(&mut self, start: u64, end: u64, perms: Perms) {
         let mut from = start;
         while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
             from = s.saturating_add(1);
@@ -4440,19 +5512,37 @@ impl<F: PageTableFormat> AddressSpace<F> {
             };
             r.gen = gen;
         }
-        self.merge_near(mm, vmos, jobs, start, end);
-        self.settle_regions(jobs);
-        Ok(())
     }
 
     /// One step of the protect `protect_begin` started: bring the page-table entries from `*cursor` up to `end` to what their regions now allow, at most `ptes`
     /// of them, looking at no more than `scan` entries. Returns whether the range is done, and what changed (the caller owes the harts a shootdown if
     /// `downgraded`, and an instruction-cache sync if `exec_pages` is not 0).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the region found has start <= at < its end, so the page index is below its length
+    #[allow(clippy::too_many_arguments)] // (the entry point over one store, for the host tests: the store's three parts, then the step's own)
     pub fn protect_step<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        vmos: &Vmos,
+        vmos: &mut Vmos,
+        jobs: &mut Jobs,
+        cursor: &mut u64,
+        end: u64,
+        ptes: u64,
+        scan: u64,
+    ) -> (bool, ProtectStats) {
+        self.protect_step_in(
+            &mut crate::vmofam::Single::new(mm, vmos, jobs),
+            cursor,
+            end,
+            ptes,
+            scan,
+        )
+    }
+
+    /// `protect_step` with each region's VMO read through its family (T305 B: a run of pages of one region stays in one section).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the region found has start <= at < its end, so the page index is below its length
+    pub fn protect_step_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
         cursor: &mut u64,
         end: u64,
         mut ptes: u64,
@@ -4463,7 +5553,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             if ptes == 0 {
                 return (*cursor >= end, stats);
             }
-            match self.table.next_mapped_budgeted(mm, *cursor, end, &mut scan) {
+            let next = self
+                .table
+                .next_mapped_budgeted(mem.mm(), *cursor, end, &mut scan);
+            match next {
                 Ok(Some(at)) => {
                     *cursor = at + PAGE_SIZE;
                     ptes -= 1;
@@ -4475,14 +5568,28 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     }
                     // a page the VMO only inherits (or maps as the shared zero frame) stays read-only whatever the region allows: a write
                     // to it must fault and copy (COW1), not reach a frame other members see
-                    let own = vmos
+                    let sec = mem.fam_keyed(r.vmo, r.fam);
+                    if r.perms.is_none() {
+                        // no access (T306): the page keeps no valid entry at all (an entry with R, W and X clear is a pointer to the next level);
+                        // the mapping's reference on the frame goes, the VMO keeps its own (the frame is not freed: its contents stay for a later
+                        // protect up), and every hart drops what it cached before the call returns
+                        if let Some((pfn, _)) = self.table.unmap_keep(sec.mm, at) {
+                            if sec.mm.db.is_managed(pfn) {
+                                let _ = sec.mm.db.dec(pfn);
+                            }
+                            stats.downgraded = true;
+                        }
+                        continue;
+                    }
+                    let own = sec
+                        .vmos
                         .frame_info(r.vmo, r.vmo_page + (at - s) / PAGE_SIZE)
                         .is_some_and(|(_, own)| own);
                     let new = Perms {
                         write: r.perms.write && own,
                         ..r.perms
                     };
-                    if let Some(old) = self.table.protect(mm, at, new) {
+                    if let Some(old) = self.table.protect(sec.mm, at, new) {
                         if old.read && !new.read || old.write && !new.write || old.exec && !new.exec
                         {
                             stats.downgraded = true;
@@ -4514,11 +5621,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
         perms: Perms,
     ) -> Result<ProtectStats, ProtectError> {
-        self.protect_begin(mm, vmos, jobs, start, len, perms)?;
+        let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
+        self.protect_begin_in(&mut mem, start, len, perms)?;
         let end = start.saturating_add(len);
         let (mut cursor, mut total) = (start, ProtectStats::default());
         loop {
-            let (done, st) = self.protect_step(mm, vmos, &mut cursor, end, u64::MAX, u64::MAX);
+            let (done, st) = self.protect_step_in(&mut mem, &mut cursor, end, u64::MAX, u64::MAX);
             total.downgraded |= st.downgraded;
             total.exec_pages = total.exec_pages.saturating_add(st.exec_pages);
             if done {
@@ -4535,6 +5643,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
         jobs: &mut Jobs,
+        lo: u64,
+        hi: u64,
+    ) {
+        self.merge_near_in(&mut crate::vmofam::Single::new(mm, vmos, jobs), lo, hi);
+    }
+
+    /// `merge_near` with each VMO reached through its family (T305 B: the two regions of a merge map one VMO).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound the sums
+    pub fn merge_near_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
         lo: u64,
         hi: u64,
     ) {
@@ -4562,7 +5681,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 cur = next;
                 continue;
             }
-            self.merge_pair(mm, vmos, jobs, cur, next);
+            self.merge_pair(mem, cur, next);
         }
     }
 
@@ -4575,6 +5694,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 cur + x.pages * PAGE_SIZE == next
                     && !x.dying
                     && !y.dying
+                    && x.replacing == 0
+                    && y.replacing == 0
                     && x.vmo == y.vmo
                     && x.vmo_page + x.pages == y.vmo_page
                     && x.perms == y.perms
@@ -4590,23 +5711,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
     #[inline(never)]
     fn merge_pair<M: PhysMem>(
         &mut self,
-        mm: &mut Mm<M>,
-        vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
         cur: u64,
         next: u64,
     ) {
         if let Some(y) = self.regions.remove(&next) {
             let gen = self.next_gen;
             self.next_gen = self.next_gen.saturating_add(1);
+            let s = mem.fam_keyed(y.vmo, y.fam);
             if let Some(x) = self.regions.get_mut(&cur) {
                 x.pages += y.pages;
                 x.gen = gen;
-                vmos.maps_set_pages(y.vmo, (self.owner, cur), x.pages);
+                s.vmos.maps_set_pages(y.vmo, (self.owner, cur), x.pages);
             }
-            vmos.maps_remove(y.vmo, (self.owner, next));
-            let _ = vmos.release(mm, jobs, y.vmo);
-            self.settle_regions(jobs); // (the record of the region that went)
+            s.vmos.maps_remove(y.vmo, (self.owner, next));
+            let _ = s.vmos.release(s.mm, s.jobs, y.vmo);
+            self.settle_regions(s.jobs); // (the record of the region that went)
         }
     }
 
@@ -4701,7 +5821,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut Jobs,
         start: u64,
     ) -> Result<(), RegionError> {
+        self.unmap_region_in(&mut crate::vmofam::Single::new(mm, vmos, jobs), start)
+    }
+
+    /// `unmap_region` with the region's VMO reached through its family (T305 B).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: p < r.pages and the region's range was checked when it was inserted
+    pub fn unmap_region_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+    ) -> Result<(), RegionError> {
         let region = self.regions.remove(&start).ok_or(RegionError::NoRegion)?;
+        let Sec { mm, vmos, jobs } = mem.fam_keyed(region.vmo, region.fam);
         vmos.maps_remove(region.vmo, (self.owner, start));
         for p in 0..region.pages {
             if let Some((pfn, _)) = self.table.unmap_keep(mm, start + p * PAGE_SIZE) {
@@ -4719,6 +5850,390 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let _ = vmos.release(mm, jobs, region.vmo);
         self.settle_regions(jobs);
         Ok(())
+    }
+
+    /// Remove every region of VMO `vmo` that starts in `[lo, hi)`, with its pages, as `unmap_region_in` does each (T306): a thread's stack is freed by its
+    /// VMO, so a stack its program protected in part (split in two or three regions) goes whole. Returns how many regions went. **The caller flushes
+    /// every hart's TLB before a frame freed here can be reused** (the caller holds the VMO, so none is freed until it lets it go).
+    pub fn unmap_vmo_regions_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        vmo: u64,
+        lo: u64,
+        hi: u64,
+    ) -> u64 {
+        let mut n = 0u64;
+        let mut from = lo;
+        while let Some(s) = self
+            .regions
+            .range(from..hi)
+            .find(|(_, r)| r.vmo == vmo)
+            .map(|(&s, _)| s)
+        {
+            if self.unmap_region_in(mem, s).is_ok() {
+                n = n.saturating_add(1);
+            }
+            from = s.saturating_add(1);
+        }
+        n
+    }
+
+    /// Is any region that overlaps `[start, end)` being replaced (T306)?
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    fn replacing_in(&self, start: u64, end: u64) -> bool {
+        let below = self
+            .regions
+            .range(..start)
+            .next_back()
+            .is_some_and(|(&s, r)| s + r.pages * PAGE_SIZE > start && r.replacing != 0);
+        below
+            || self
+                .regions
+                .range(start..end)
+                .any(|(_, r)| r.replacing != 0)
+    }
+
+    /// How many faults have mapped a page of a region being replaced (see `refaults`); a replacement compares it across its steps.
+    pub fn refaults(&self) -> u64 {
+        self.refaults
+    }
+
+    /// The regions that overlap `[start, end)`: how many, and whether one of them is dying or being replaced.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    fn overlapping(&self, start: u64, end: u64) -> (usize, bool) {
+        let (mut n, mut busy) = (0usize, false);
+        if let Some((&s, r)) = self.regions.range(..start).next_back() {
+            if s + r.pages * PAGE_SIZE > start {
+                n += 1;
+                busy |= r.dying || r.replacing != 0;
+            }
+        }
+        for (_, r) in self.regions.range(start..end) {
+            n += 1;
+            busy |= r.dying || r.replacing != 0;
+        }
+        (n, busy)
+    }
+
+    /// `process_map` with REPLACE (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30, NT's `MEM_REPLACE_PLACEHOLDER`), first part: the regions in
+    /// `[start, start + len)` are split at its edges and marked **replacing**, and the records the call will need at its peak are charged. Nothing a
+    /// sibling sees changes: a replacing region is still the mapping its faults find. Then `replace_clear_step` clears its translations a batch at a
+    /// time, and `replace_prepare_in` and `replace_swap_in` swap the regions for the new one in one section; `replace_abort_in` puts everything
+    /// back. Returns the replacement's token, which the end and the abort name. `Busy`: part of the range is being unmapped or replaced already;
+    /// `Wide`: more than `REPLACE_MAX_OLD` regions overlap it. Nothing changes on `Err`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k regions overlap the range and are among the `have` there are
+    pub fn replace_begin_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        len: u64,
+    ) -> Result<u32, RegionError> {
+        let end = Self::range_end(start, len)?;
+        let (k, busy) = self.overlapping(start, end);
+        if busy {
+            return Err(RegionError::Busy);
+        }
+        if k > REPLACE_MAX_OLD {
+            return Err(RegionError::Wide);
+        }
+        // the most regions at once: the splits at the edges while the old regions are there, or, with none there (k = 0, and then no split), the new one
+        let splits = self.splits_needed(start, end);
+        let have = self.regions.len();
+        let peak = have + splits.max(usize::from(k == 0));
+        if peak > self.region_limit as usize {
+            return Err(self.region_full());
+        }
+        self.reserve_regions(mem.jobs(), peak - have)?;
+        let split = self
+            .split_at_in(mem, start)
+            .and_then(|()| self.split_at_in(mem, end));
+        if let Err(e) = split {
+            // (a split that was made is merged back: the halves agree on everything)
+            self.merge_edges_in(mem, start, end);
+            self.settle_regions(mem.jobs());
+            return Err(e);
+        }
+        self.replace_token = match self.replace_token.wrapping_add(1) {
+            0 => 1,
+            t => t,
+        };
+        let token = self.replace_token;
+        let mut from = start;
+        while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
+            if let Some(r) = self.regions.get_mut(&s) {
+                r.replacing = token;
+            }
+            from = s.saturating_add(1);
+        }
+        Ok(token)
+    }
+
+    /// Merge back what a replacement split at `start` and `end` (T306), with no allocation (`merge_near_in` needs a list, and a refused
+    /// replacement must leave the regions as they were even with no memory): at each edge, the region that ends there and the one that starts
+    /// there, if they agree.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    pub fn merge_edges_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        for edge in [start, end] {
+            let before = self
+                .regions
+                .range(..edge)
+                .next_back()
+                .filter(|(&s, r)| s + r.pages * PAGE_SIZE == edge)
+                .map(|(&s, _)| s);
+            if let Some(b) = before {
+                if self.mergeable(b, edge) {
+                    self.merge_pair(mem, b, edge);
+                }
+            }
+        }
+    }
+
+    /// One step of a replacement's clearing (T306): drop at most `ptes` translations of `[*cursor, end)`, looking at no more than `scan` page-table
+    /// entries, and move the cursor on. Each mapping's reference on its frame goes; the frames stay with their VMOs (the replacing regions hold them),
+    /// so none is freed here. Returns how many translations went: **the caller has every hart drop its cached ones before it lets the lock go**, and
+    /// the range is clear when the cursor reaches `end` with no refault since the pass began (`refaults`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `at` is a mapped page below `end`, so `at + PAGE_SIZE` is at most `end`
+    pub fn replace_clear_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        cursor: &mut u64,
+        end: u64,
+        mut ptes: u64,
+        mut scan: u64,
+    ) -> u64 {
+        let mut cleared = 0u64;
+        while ptes > 0 && *cursor < end {
+            match self.table.next_mapped_budgeted(mm, *cursor, end, &mut scan) {
+                Ok(Some(at)) => {
+                    if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
+                        if mm.db.is_managed(pfn) {
+                            let _ = mm.db.dec(pfn);
+                        }
+                        cleared += 1;
+                    }
+                    ptes -= 1;
+                    *cursor = at + PAGE_SIZE;
+                }
+                Ok(None) => {
+                    *cursor = end;
+                }
+                Err(resume) => {
+                    *cursor = resume;
+                    break;
+                }
+            }
+        }
+        cleared
+    }
+
+    /// The end of a replacement (T306), first part, in the swapping section: every check that can refuse, before anything changes (OD201: nothing
+    /// fails once a table is built). The regions of `[start, start + len)` must all be ones replacement `token` marked and lie inside it (`Busy`:
+    /// a sibling mapped into a hole of the range meanwhile); then the region limit and the record charge, the new VMO's checks, the room for the
+    /// entries and the new region's reference on the VMO. Returns the VMO's family key. Then the caller builds the new region's tables (or
+    /// `replace_unprepare_in` gives the reference and the records back) and `replace_swap_in` makes the swap. Nothing changes on `Err`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: k <= the regions there are
+    pub fn replace_prepare_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, len, token): (u64, u64, u32),
+        (vmo, vmo_page): (u64, u64),
+        perms: Perms,
+    ) -> Result<u64, RegionError> {
+        let end = Self::range_end(start, len)?;
+        let k = self.replacing_count(start, end, token)?;
+        let have = self.regions.len();
+        if have - k + 1 > self.region_limit as usize {
+            return Err(self.region_full());
+        }
+        // (the records: what the begin charged may have been settled by a sibling's call since)
+        self.reserve_regions(mem.jobs(), 1usize.saturating_sub(k))?;
+        self.replace_ready_in(mem, (start, len / PAGE_SIZE), (vmo, vmo_page), perms)
+    }
+
+    /// A prepared replacement whose tables were refused (T306): the new region's reference on its VMO and the records go back. The caller's handle
+    /// holds the VMO, so the release frees nothing.
+    pub fn replace_unprepare_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        vmo: u64,
+        fam: u64,
+    ) {
+        let sec = mem.fam_keyed(vmo, fam);
+        let _ = sec.vmos.release(sec.mm, sec.jobs, vmo);
+        self.settle_regions(sec.jobs);
+    }
+
+    /// How many regions a replacement of `[start, end)` takes away: each region there must be one it marked and lie inside the range, else
+    /// `Busy` (a sibling mapped into a hole of it meanwhile). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    #[inline(never)]
+    fn replacing_count(&self, start: u64, end: u64, token: u32) -> Result<usize, RegionError> {
+        let mut k = 0usize;
+        if let Some((&s, r)) = self.regions.range(..start).next_back() {
+            if s + r.pages * PAGE_SIZE > start {
+                return Err(RegionError::Busy);
+            }
+        }
+        for (&s, r) in self.regions.range(start..end) {
+            if r.replacing != token || r.dying || s + r.pages * PAGE_SIZE > end {
+                return Err(RegionError::Busy);
+            }
+            k += 1;
+        }
+        Ok(k)
+    }
+
+    /// `replace_prepare_in`'s checks of the new VMO and its room (a frame of its own, KT13): the mapping's checks, an entry for the new region and
+    /// one in the VMO's list of mappings, and the new region's reference on the VMO (taken before an old region can let the same VMO go). The
+    /// VMO's family key, or the refusal with the records settled.
+    #[inline(never)]
+    fn replace_ready_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, pages): (u64, u64),
+        (vmo, vmo_page): (u64, u64),
+        perms: Perms,
+    ) -> Result<u64, RegionError> {
+        let s = mem.fam(vmo);
+        let ready = Self::map_check(s.vmos, start, pages, vmo, vmo_page, perms)
+            .map(|_| ())
+            .and_then(|()| {
+                self.regions.reserve(1).map_err(|_| RegionError::TooMany)?;
+                s.vmos.maps_reserve(vmo).map_err(|_| RegionError::TooMany)?;
+                s.vmos.retain(vmo).map_err(|_| RegionError::NoSuchVmo)
+            });
+        match ready {
+            Ok(()) => Ok(s.vmos.family_key()),
+            Err(e) => {
+                self.settle_regions(s.jobs);
+                Err(e)
+            }
+        }
+    }
+
+    /// The old regions of `[start, end)` go, each with its entry in its VMO's list of mappings and its reference on the VMO (a frame of its own,
+    /// KT13; the caller made sure no hart holds a translation of them).
+    #[inline(never)]
+    fn replace_drop_old_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        while let Some(s) = self.regions.range(start..end).next().map(|(&s, _)| s) {
+            if let Some(old) = self.regions.remove(&s) {
+                let sec = mem.fam_keyed(old.vmo, old.fam);
+                sec.vmos.maps_remove(old.vmo, (self.owner, s));
+                let _ = sec.vmos.release(sec.mm, sec.jobs, old.vmo);
+            }
+        }
+    }
+
+    /// The swap of a replacement (T306), after `replace_prepare_in` and the new region's tables, in the same section: the old regions of `[start,
+    /// end)` go, with their VMO references (a VMO's last frees its frames: the caller checked that no page of the range was mapped since the clearing
+    /// pass began, and every hart was flushed after the last step, TLB2), the new one is inserted in the room reserved for it, and it merges with a
+    /// neighbour that agrees. Infallible. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start < end, both page aligned (checked by the caller)
+    #[inline(never)]
+    pub fn replace_swap_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, end): (u64, u64),
+        (vmo, vmo_page, fam): (u64, u64, u64),
+        (perms, max_perms): (Perms, Perms),
+    ) {
+        debug_assert!(
+            self.table.next_mapped(mem.mm(), start, end).is_none(),
+            "a replacement swaps regions whose translations are not all gone"
+        );
+        let pages = (end - start) / PAGE_SIZE;
+        self.replace_drop_old_in(mem, start, end);
+        self.regions.insert_reserved(
+            start,
+            Region {
+                pages,
+                vmo,
+                vmo_page,
+                perms,
+                max_perms,
+                gen: self.next_gen,
+                dying: false,
+                fam,
+                replacing: 0,
+            },
+        );
+        self.next_gen = self.next_gen.saturating_add(1);
+        mem.fam_keyed(vmo, fam).vmos.maps_insert(
+            vmo,
+            (self.owner, start),
+            MapRef { pages, vmo_page },
+        );
+        self.settle_regions(mem.jobs());
+        self.merge_edges_in(mem, start, end);
+    }
+
+    /// A replacement that is refused or given up (T306): the regions of `[start, end)` it marked are ordinary again and merged back where it split them,
+    /// and the records it charged beyond what the regions need are given back. The translations it cleared simply fault in again: what a sibling sees
+    /// is the old mapping throughout.
+    pub fn replace_abort_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, end): (u64, u64),
+        token: u32,
+    ) {
+        let mut from = start;
+        while let Some(s) = self
+            .regions
+            .range(from..end)
+            .find(|(_, r)| r.replacing == token)
+            .map(|(&s, _)| s)
+        {
+            if let Some(r) = self.regions.get_mut(&s) {
+                r.replacing = 0;
+            }
+            from = s.saturating_add(1);
+        }
+        self.merge_range_in(mem, start, end);
+        self.settle_regions(mem.jobs());
+    }
+
+    /// Merge every pair of neighbours that agree from the region that ends at or covers `start` to the one that starts at `end`, with no
+    /// allocation (a key cursor): what an abandoned replacement split, and a mapping a sibling made next to a replacing region meanwhile (it could
+    /// not merge then), so the regions are the minimal cover again (M9).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    pub fn merge_range_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        let mut cur = match self.regions.range(..start).next_back() {
+            Some((&s, r)) if s + r.pages * PAGE_SIZE >= start => s,
+            _ => match self.regions.range(start..).next() {
+                Some((&s, _)) => s,
+                None => return,
+            },
+        };
+        while let Some(next) = self
+            .regions
+            .range(cur.saturating_add(1)..)
+            .next()
+            .map(|(&s, _)| s)
+        {
+            if next > end {
+                break;
+            }
+            if self.mergeable(cur, next) {
+                self.merge_pair(mem, cur, next);
+            } else {
+                cur = next;
+            }
+        }
     }
 
     /// Handle a page fault at `va` for `access`: map the page if the region allows
@@ -4760,6 +6275,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 return Ok(m);
             }
         }
+    }
+
+    /// `handle_fault_mapped` under the family of the region at `va` (T305 B): its lock (by the region's key: no store lock), then the ledger and
+    /// the frames. A fault where no region is runs under the section of no family, and finds no region.
+    pub fn handle_fault_mapped_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        va: u64,
+        access: Access,
+    ) -> Result<MappedPages, FaultError> {
+        let (vmo, key) = self.family_at(va & !(PAGE_SIZE - 1)).unwrap_or((0, 0));
+        let s = mem.fam_keyed(vmo, key);
+        self.handle_fault_mapped(s.mm, s.vmos, s.jobs, va, access)
     }
 
     /// The last two steps of `handle_fault_mapped`: the page for `plan` (`fault_fetch`), then mapped (`fault_map`). `None`: the region the plan
@@ -4889,9 +6417,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         pfn: Pfn,
         own: bool,
     ) -> Result<MappedPages, FaultMapError> {
-        match self.regions.get(&plan.start) {
-            Some(r) if r.gen == plan.gen => {}
+        let replacing = match self.regions.get(&plan.start) {
+            Some(r) if r.gen == plan.gen => r.replacing != 0,
             _ => return Err(FaultMapError::Stale),
+        };
+        if replacing {
+            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again)
+            self.refaults = self.refaults.wrapping_add(1);
         }
         // a page the VMO only inherits is mapped read-only: a write fault copies it first
         let (page_va, vmo) = (plan.page_va, plan.vmo);
@@ -4997,12 +6529,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// Unmap everything and free the tables of a process whose table shares the kernel's
     /// upper half (`PageTable::new_with_kernel_half`): the shared half is left alone.
-    pub fn destroy_user<M: PhysMem>(mut self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+    pub fn destroy_user<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+        self.destroy_user_in(&mut crate::vmofam::Single::new(mm, vmos, jobs));
+    }
+
+    /// `destroy_user` with each VMO reached through its family (T305 B).
+    pub fn destroy_user_in<M: PhysMem>(mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) {
         let starts: alloc::vec::Vec<u64> = self.regions.keys().copied().collect();
         for start in starts {
-            let _ = self.unmap_region(mm, vmos, jobs, start);
+            let _ = self.unmap_region_in(mem, start);
         }
-        self.table.destroy_user(mm);
+        self.table.destroy_user(mem.mm());
     }
 
     /// Unmap up to `budget` pages of a dying address space, lowest first, and say whether nothing is left mapped (L19: a process's teardown runs in
@@ -5017,12 +6554,27 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut Jobs,
         budget: u64,
     ) -> bool {
+        let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
+        let mut gone = Gone::new();
+        let done = self.destroy_user_chunk_in(&mut mem, budget, &mut gone);
+        gone.release(&mut mem); // (one store, its locks the caller's throughout: as before T305 B)
+        done
+    }
+
+    /// `destroy_user_chunk` with each VMO reached through its family (T305 B). The references of the regions that went are put in `gone`, for
+    /// the caller to give back after its shootdown (TLB2, as `unmap_step_in`); the chunk stops when `gone` is full.
+    pub fn destroy_user_chunk_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        budget: u64,
+        gone: &mut Gone,
+    ) -> bool {
         let (mut ptes, mut scan) = (budget, budget.saturating_mul(SCAN_PER_PTE));
-        while ptes > 0 && scan > 0 {
+        while ptes > 0 && scan > 0 && !gone.is_full() {
             let Some((&start, _)) = self.regions.iter().next() else {
                 return true;
             };
-            self.clear_front(mm, vmos, jobs, start, &mut ptes, &mut scan);
+            self.clear_front(mem, start, &mut ptes, &mut scan, gone);
         }
         self.regions.is_empty()
     }
@@ -5040,12 +6592,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Unmap everything and free the tables.
-    pub fn destroy<M: PhysMem>(mut self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+    pub fn destroy<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+        self.destroy_in(&mut crate::vmofam::Single::new(mm, vmos, jobs));
+    }
+
+    /// `destroy` with each VMO reached through its family (T305 B).
+    pub fn destroy_in<M: PhysMem>(mut self, mem: &mut dyn crate::vmofam::MemAccess<M>) {
         let starts: alloc::vec::Vec<u64> = self.regions.keys().copied().collect();
         for start in starts {
-            let _ = self.unmap_region(mm, vmos, jobs, start);
+            let _ = self.unmap_region_in(mem, start);
         }
-        self.table.destroy(mm);
+        self.table.destroy(mem.mm());
     }
 }
 
@@ -5058,7 +6615,7 @@ pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
     mm: &mut Mm<M>,
     vmos: &mut Vmos,
 ) -> u64 {
-    COPY_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    vmos.flag(&COPY_PENDING, false);
     let log = vmos.take_copy_log();
     let mut cleared = 0u64;
     if !log.is_empty() {

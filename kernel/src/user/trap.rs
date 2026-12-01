@@ -199,6 +199,17 @@ fn vmo_resolve(
     })
 }
 
+/// Resolve the VMO handle `h` of the calling thread with no right required, and the handle's rights, in one section (for `vmo_commit`, whose right depends on
+/// the VMO's kind: `ksys::commit_right`).
+#[inline(never)]
+fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
+        ksys::vmo_and_rights(&s.objs, &p.handles, Handle(h)).map_err(|e| (e, None, None))
+    })
+}
+
 /// The address space of the process this hart is running, for the copies that need only it (the same cell `page_fault_quiet` uses).
 fn current_space() -> Option<&'static klock::aslock::AsCell> {
     // (the calling thread's own record, not the hart's `cur_as`: the thread may have been switched out since it entered the call, and the hart then
@@ -228,17 +239,10 @@ fn copy_in_chunked(cell: &klock::aslock::AsCell, ptr: u64, len: usize) -> Option
         let n = COPY_CHUNK.min(len - done);
         {
             let _as = cell.lock();
-            let k = kmem::mem();
-            let saved = k.vmos.swap_need(None);
-            let r = copy_from_user(
-                cell.held_mut(),
-                k.mm,
-                k.vmos,
-                k.jobs,
-                ptr.checked_add(done as u64)?,
-                n,
-            );
-            let _ = k.vmos.swap_need(saved);
+            // (a local session: a pager need this copy meets stays with it and goes with it, the slot left as it was)
+            let mut mem = crate::vmofam::Session::local();
+            let r = copy_from_user_in(cell.held_mut(), &mut mem, ptr.checked_add(done as u64)?, n);
+            drop(mem);
             out.extend_from_slice(&r.ok()?);
         }
         done += n;
@@ -331,11 +335,14 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
         let n = COPY_CHUNK.min(d.data.len() - at);
         {
             let _as = cell.lock();
-            let k = kmem::mem();
-            let saved = k.vmos.swap_need(None);
-            let done = ksys::deferred_copy(cell.held_mut(), k.mm, k.vmos, k.jobs, d, at, n);
-            if done != Err(Status::ShouldWait) {
-                let _ = k.vmos.swap_need(saved);
+            let mut mem = crate::vmofam::Session::local();
+            let done = ksys::deferred_copy(cell.held_mut(), &mut mem, d, at, n);
+            // (a copy that stopped for a page a pager owes leaves its need in the slot, for `pager_after_call`; any other leaves the slot as it was)
+            if done == Err(Status::ShouldWait) {
+                if let Some(need) = mem.take_need() {
+                    drop(mem);
+                    crate::vmofam::put_need(need);
+                }
             }
             done?;
         }
@@ -364,16 +371,8 @@ fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
     }
     let as_cell = p.aspace.clone();
     let _as = klock::aslock::AsCell::hold(&as_cell);
-    let k = kmem::get();
-    ksys::deferred_commit(
-        objs,
-        &mut p.handles,
-        as_cell.held_mut(),
-        k.mm,
-        k.vmos,
-        k.jobs,
-        d,
-    )
+    let mut mem = crate::vmofam::Session::call();
+    ksys::deferred_commit(objs, &mut p.handles, as_cell.held_mut(), &mut mem, d)
 }
 
 /// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
@@ -397,36 +396,40 @@ fn vmo_rw_locked(
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
-    let k = kmem::mem();
-    let saved = k.vmos.swap_need(None);
-    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), k.mm, k.vmos, k.jobs, id, a);
-    (r, k.vmos.swap_need(saved))
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, id, a);
+    (r, mem.take_need())
 }
 
 /// A pager need a call met with no big lock, put back in the slot under it (`pager_after_call` reads it).
 #[inline(never)]
 fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
-    if pager.is_some() {
-        kmem::get().vmos.swap_need(pager);
+    if let Some(need) = pager {
+        crate::vmofam::put_need(need);
     }
 }
 
 /// `vmo_commit` (T215): the handle under the object lock, the zeroing of up to `MAX_COMMIT_PAGES` pages under the memory locks only.
 #[inline(never)]
 fn vmo_commit_call(a: [u64; 6]) -> Reply {
-    let (id, _aspace) = vmo_resolve(a[0], Rights::COMMIT)?;
-    let (r, pager) = vmo_commit_locked(id, a[1], a[2]);
+    // (the right it needs depends on the VMO's kind, which the store knows: checked under the memory locks, `ksys::commit_right`)
+    let (id, rights) = vmo_resolve_rights(a[0])?;
+    let (r, pager) = vmo_commit_locked(id, rights, a[1], a[2]);
     put_need_back(pager);
     r
 }
 
 /// The zeroing of `vmo_commit_call`, under the memory locks: its reply and the pager need it met.
 #[inline(never)]
-fn vmo_commit_locked(id: u64, offset: u64, len: u64) -> (Reply, Option<kcore::aspace::PagerNeed>) {
-    let k = kmem::mem();
-    let saved = k.vmos.swap_need(None);
-    let r = ksys::vmo_commit_resolved(k.mm, k.vmos, k.jobs, id, offset, len);
-    (r, k.vmos.swap_need(saved))
+fn vmo_commit_locked(
+    id: u64,
+    rights: Rights,
+    offset: u64,
+    len: u64,
+) -> (Reply, Option<kcore::aspace::PagerNeed>) {
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::vmo_commit_resolved(&mut mem, id, rights, offset, len);
+    (r, mem.take_need())
 }
 
 /// `hart_set_online(resource, index, online)` and `hart_info(resource, index)` (PM1): the resource is checked under the object lock, which is dropped before the call waits
@@ -495,7 +498,113 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     if let Some(v) = fault_alloc_stat(s, a) {
         return Ok((Some(v), None));
     }
-    Ok((Some(debug_stat_value(s, me, a)), None))
+    Ok((Some(stat_value(s, me, a)), None))
+}
+
+/// `debug_stat` 233 to 240 (T255): the kernel's own charge against the commit. 233: the times frames became tight (`kmem::FRAMES_TIGHT`); 234: the
+/// heap's growths the commit refused; 235: the pool's stockings it cut short; 236: the kernel's reserve (frames outside the commit,
+/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's free bytes (both free lists, not the
+/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). A
+/// frame of its own (KT13). Memory locks after the object lock, as every call takes them.
+#[inline(never)]
+fn commit_stat(which: u64) -> Option<u64> {
+    Some(match which {
+        233 => kmem::tight_rises(),
+        234 => crate::heap::refusals().0,
+        235 => crate::heap::refusals().1,
+        236 => crate::ledger::reserve(),
+        237 => kmem::jobs().jobs().own(kcore::job::Own::Heap),
+        238 => crate::heap::free_bytes() as u64,
+        239 => crate::heap::grown_bytes() as u64,
+        240 => crate::heap::reserve() as u64,
+        _ => return None,
+    })
+}
+
+/// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
+#[inline(never)]
+fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
+    match s.procs.get(&me).and_then(|p| family_stat(s, p, a)) {
+        Some(v) => v,
+        None => debug_stat_value(s, me, a),
+    }
+}
+
+/// `debug_stat` 247 to 249 (T305 B, the VMO families): 247 the times a hart found a family's lock taken since boot, over every family; 248 the
+/// same for the family of the caller's VMO handle `a2` alone since it was made (all ones for a handle that is not a VMO's, or a family gone);
+/// 249 the families alive. `None` for any other selector. A frame of its own (KT13). `VMOSTORE` after the object lock.
+#[inline(never)]
+fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+    Some(match a[1] {
+        247 => crate::vmofam::family_spins(),
+        248 => ipc::vmo_of(&s.objs, &p.handles, Handle(a[2]), Rights::NONE)
+            .ok()
+            .and_then(crate::vmofam::spins_of)
+            .unwrap_or(u64::MAX),
+        249 => crate::vmofam::family_count() as u64,
+        250 => crate::vmofam::cell_count(),
+        _ => return None,
+    })
+}
+
+/// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
+/// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
+/// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
+/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and `FRAME` after the object lock, as the memory
+/// locks are taken after it.
+#[inline(never)]
+fn kstack_stat(which: u64) -> Option<u64> {
+    if !matches!(which, 220 | 221 | 244..=246) {
+        return None;
+    }
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        Some(match which {
+            220 => crate::kstack::free_slots() as u64,
+            221 => crate::kstack::slots_refused(),
+            244 => crate::kstack::frames_held() as u64,
+            245 => crate::kstack::slots_trimmed(),
+            _ => {
+                let (walked, formula) = crate::kstack::frames_walked();
+                if walked == formula {
+                    0
+                } else {
+                    use core::fmt::Write;
+                    let _ = writeln!(
+                        crate::console::Console,
+                        "kstack: the stack window holds {walked} frames, the formula says {formula}"
+                    );
+                    1
+                }
+            }
+        })
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    Some(0)
+}
+
+/// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
+/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 56) | takes, so a test can say how many
+/// memory-lock takes a stretch of its calls cost on the hart it ran on, and see that it did not move. `None` for any other selector. A frame
+/// of its own (KT13).
+#[inline(never)]
+fn mem_take_stat(which: u64) -> Option<u64> {
+    let i = which.checked_sub(241).filter(|&i| i < 3)?;
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    {
+        let me = crate::percpu::this();
+        let hart = me.index.load(core::sync::atomic::Ordering::Relaxed) as u64;
+        let takes = me
+            .mem_takes
+            .get(i as usize)
+            .map_or(0, |c| c.load(core::sync::atomic::Ordering::Relaxed));
+        Some((hart << 56) | (takes & ((1 << 56) - 1)))
+    }
+    #[cfg(all(feature = "release", not(feature = "release-suite")))]
+    {
+        let _ = i;
+        Some(0)
+    }
 }
 
 /// `debug_stat`'s counters (the handle was checked).
@@ -560,15 +669,8 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 220 (T160; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the kernel stack slots that are free (made, with their
     // frames, and not in use), so a test can use them all up and know the next thread needs a slot made from fresh frames
     // 221: how many times a kernel stack slot could not be made for want of memory (a test that drains the frames sees its refusal came from there)
-    if a[1] == 220 || a[1] == 221 {
-        #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        return if a[1] == 220 {
-            crate::kstack::free_slots() as u64
-        } else {
-            crate::kstack::slots_refused()
-        };
-        #[cfg(all(feature = "release", not(feature = "release-suite")))]
-        return 0;
+    if let Some(v) = kstack_stat(a[1]) {
+        return v;
     }
     // 231 (T297 fixer; test kernels and the release-suite kernel, like 219 to 221; a release kernel answers 0): the number of the last reachability sweep begun
     // (`ObjectTable::sweep_epoch`), so a test can say how many sweeps a stretch of teardowns ran
@@ -577,6 +679,18 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
         return s.objs.sweep_epoch();
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
+    }
+    if let Some(v) = mem_take_stat(a[1]) {
+        return v;
+    }
+    // 232 (T254): the frames of kernel stacks and page tables the jobs pay for in kernel bytes (`Jobs::kernel_frames`, the ledger's L6), so a
+    // test that weighs the kernel heap against what a job was charged in kernel bytes can take out what is frames, not heap. Memory locks after
+    // the object lock, as every call takes them.
+    if a[1] == 232 {
+        return kmem::jobs().jobs().kernel_frames();
+    }
+    if let Some(v) = commit_stat(a[1]) {
+        return v;
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
     // finished, for a test that failed; the user state is the one this closure holds (`dump_state` opening it again would be two live `&mut`, T239)
@@ -638,7 +752,7 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
         // 206: the registry's live objects
         206 => return Some(s.objs.live() as u64),
         // 204: the VMOs that exist, so a sweep can check a scenario leaves none behind
-        204 => return Some(kmem::get().vmos.count() as u64),
+        204 => return Some(crate::vmofam::vmo_count()),
         _ => {}
     }
     None
@@ -669,11 +783,11 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
             return Ok((Some(u64::MAX), None));
         }
         let _as = klock::aslock::AsCell::hold(&aspace);
-        let k = kmem::mem();
+        let mut k = kmem::frames(); // (a walk of the table reads frames: `FRAME` alone, after `AS`)
         let at = aspace
             .held_ref()
             .table()
-            .translate(k.mm, a[2])
+            .translate(k.mm(), a[2])
             .map_or(u64::MAX, |t| (t.pfn << 12) | (a[2] & 0xfff));
         Ok((Some(at), None))
     }
@@ -731,13 +845,10 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         let _as = cell.lock();
         let space = cell.held_mut();
         let r = {
-            let k = kmem::mem();
-            // (the pager-need slot is shared with the kernel copies of syscalls on other harts, which read it after they let the memory locks go:
-            // this fault must leave it as it found it; the need it may meet is in its error, and the full path asks again)
-            let saved = k.vmos.swap_need(None);
-            let r = space.handle_fault_mapped(k.mm, k.vmos, k.jobs, fault.address, access);
-            let _ = k.vmos.swap_need(saved);
-            r
+            // (a local session: the pager-need slot is the kernel copies' of syscalls on other harts, and this fault leaves it as it found it; the
+            // need it may meet is in its error, and the full path asks again)
+            let mut mem = crate::vmofam::Session::local();
+            space.handle_fault_mapped_in(&mut mem, fault.address, access)
         };
         // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
         // thread runs on, and by this fault's own hart, not by whichever hart syncs the global copy log first, so that the duty is not lost to it. The
@@ -787,11 +898,9 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     let _as = cell.lock();
     let space = cell.held_mut();
     let r = {
-        let k = kmem::mem();
-        let saved = k.vmos.swap_need(None); // (as the quiet fault does: the slot is the kernel copies' on other harts)
-        let r = ksys::futex_wait_resolve_in(space, k.mm, k.vmos, k.jobs, a);
-        let _ = k.vmos.swap_need(saved);
-        r
+        // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
+        let mut mem = crate::vmofam::Session::local();
+        ksys::futex_wait_resolve_in(space, &mut mem, a)
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1067,10 +1176,12 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
             let aspace = with_state(|s| s.procs.get(&pid).map(|p| p.aspace.clone()))
                 .expect("process exists");
             let _as = klock::aslock::AsCell::hold(&aspace);
-            let k = kmem::get();
+            // (a local session: the fault has the need in its error, and the slot a kernel copy reads is not touched)
+            let mut mem = crate::vmofam::Session::local();
             let r = aspace
                 .held_mut()
-                .handle_fault_mapped(k.mm, k.vmos, k.jobs, va, access);
+                .handle_fault_mapped_in(&mut mem, va, access);
+            drop(mem);
             let mut pager_need = None;
             if let Ok(m) = &r {
                 if m.exec > 0 {
@@ -1083,8 +1194,6 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
             }
             if let Err(kcore::aspace::FaultError::NeedPager(n)) = &r {
                 pager_need = Some(*n);
-                // (the fault has the need in its error: the slot a kernel copy reads must not keep it for another thread's call)
-                let _ = k.vmos.take_need();
             }
             if cfg!(feature = "fault-log") {
                 if let Err(e) = &r {
@@ -1160,7 +1269,7 @@ fn raise_fault(f: ksys::exception::Fault) {
         let Some(pid) = s.pid_of(tid) else {
             return false;
         };
-        if !ksys::exception::deliver(s, kmem::jobs().jobs, pid, tid, &f, None) {
+        if !ksys::exception::deliver(s, kmem::jobs().jobs(), pid, tid, &f, None) {
             return false;
         }
         // (the thread is stopped before anyone can read the message: the big lock is held throughout)
@@ -1556,10 +1665,24 @@ fn dispatch_in(
         ..
     } = s;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
-    if let Some(r) = ksys_section(objs, p, n, a, staged, deferred) {
+    // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
+    if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    // (each call a frame of its own, so the largest of them, not their sum, is on the stack: KT13, T289)
+    wide_sections(objs, irq_objs, p, n, a, deferred)
+}
+
+/// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
+/// caller's address space and the memory locks. Each call a frame of its own, so the largest of them, not their sum, is on the stack (KT13, T289).
+#[inline(never)]
+fn wide_sections(
+    objs: &mut ipc::Kobjs,
+    irq_objs: &mut [Option<kcore::object::ObjId>],
+    p: &mut ksys::Process,
+    n: usize,
+    a: [u64; 6],
+    deferred: &mut Option<ksys::Deferred>,
+) -> Reply {
     match n {
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
@@ -1567,40 +1690,105 @@ fn dispatch_in(
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
-        _ => fail(Status::BadSyscall),
+        _ => ksys_section(objs, p, n, a, deferred).unwrap_or_else(|| fail(Status::BadSyscall)),
     }
 }
 
-/// The calls of the `ksys` crate (IPC, VMOs, jobs) over the caller's address space and the memory locks; `None` for a call none of them knows.
-/// (the memory locks are held only inside this section: every other call may take the big kernel lock, which comes before them in the order)
+/// The negative-control switches of this kernel (`fault-*` features).
+fn ksys_faults() -> ksys::Faults {
+    ksys::Faults {
+        skip_forced_touch: cfg!(feature = "fault-skip-forced-touch"),
+    }
+}
+
+/// The calls that touch no memory (T304): first the calls over the handles alone (`ObjCtx` has no ledger and no memory), then the ledger's calls
+/// under `JOBS` alone (`JobCtx` has no memory; a staged write is one of them). `None`: any other call, for the section over memory. A frame of
+/// its own (KT13).
+#[inline(never)]
+fn narrow_sections(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    n: usize,
+    a: [u64; 6],
+    staged: Option<ksys::Staged>,
+) -> Option<Reply> {
+    if let Some(r) = obj_section(objs, p, n, a) {
+        return Some(r);
+    }
+    let call = ksys::ledger_call_of(n, staged)?;
+    Some(ledger_section(objs, p, call, a))
+}
+
+/// The calls over the caller's handles alone (T304): no memory lock, no `JOBS`, no address space. `None` for any other call.
+#[inline(never)]
+fn obj_section(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    n: usize,
+    a: [u64; 6],
+) -> Option<Reply> {
+    ksys::obj_call(
+        n,
+        a,
+        &mut ksys::ObjCtx {
+            objs,
+            handles: &mut p.handles,
+            job: p.job,
+            faults: ksys_faults(),
+        },
+    )
+}
+
+/// The ledger's calls (T304): under `JOBS` alone, after the object lock (the order: `OBJ` before `JOBS`), with no address space and neither
+/// `VMO` nor `FRAME`.
+#[inline(never)]
+fn ledger_section(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    call: ksys::LedgerCall,
+    a: [u64; 6],
+) -> Reply {
+    let mut jobs = kmem::jobs();
+    let mut ctx = ksys::JobCtx {
+        o: ksys::ObjCtx {
+            objs,
+            handles: &mut p.handles,
+            job: p.job,
+            faults: ksys_faults(),
+        },
+        jobs: jobs.jobs(),
+        harts_online: crate::smp::online() as u64,
+        job_sched: crate::thread::job_sched(),
+        clock: crate::timer::now_ns,
+    };
+    ksys::ledger_call(call, a, &mut ctx)
+}
+
+/// The calls of the `ksys` crate (IPC, VMOs, jobs) that copy user memory or touch the VMO store, over the caller's address space and the memory
+/// locks; `None` for a call none of them knows. (the memory locks are held only inside this section: every other call may take the big kernel
+/// lock, which comes before them in the order)
 #[inline(never)]
 fn ksys_section(
     objs: &mut ipc::Kobjs,
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Option<Reply> {
     let as_cell = p.aspace.clone();
     let _as = klock::aslock::AsCell::hold(&as_cell); // (the caller's address space, before the memory locks)
-    let k = kmem::get();
+    let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
         handles: &mut p.handles,
         job: p.job,
         aspace: as_cell.held_mut(),
-        mm: k.mm,
-        vmos: k.vmos,
-        jobs: k.jobs,
-        faults: ksys::Faults {
-            skip_forced_touch: cfg!(feature = "fault-skip-forced-touch"),
-        },
+        mem: &mut mem,
+        faults: ksys_faults(),
         harts_online: crate::smp::online() as u64,
         job_sched: crate::thread::job_sched(),
         clock: crate::timer::now_ns,
         windows: crate::kmem::device_windows(),
-        staged,
         defer_out: true,
         deferred: None,
     };
@@ -1651,21 +1839,22 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
         Err(e) => return fail(e),
     };
     let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
-    let k = kmem::get();
+    let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(
         objs,
         &mut p.handles,
         id,
         rights,
         &mut ipc::Quota {
-            jobs: &mut *k.jobs,
+            jobs: mem.jobs(),
             job: Some(p.job),
         },
     );
     match made {
         Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
         Err(e) => {
-            let _ = k.vmos.release(k.mm, k.jobs, id);
+            let f = mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id);
             fail(e)
         }
     }
@@ -1677,7 +1866,8 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
     let pages = (blob.len() as u64).div_ceil(4096);
     let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?; // (first: a refusal leaves nothing to undo)
-    let k = kmem::get();
+    let mut mem = crate::vmofam::Session::call();
+    let k = mem.fresh()?;
     k.vmos.reserve_one()?;
     let id = k.vmos.create_in(k.jobs, pages, job).map_err(|e| match e {
         kcore::aspace::VmoError::Quota => Status::Quota,
@@ -1726,7 +1916,9 @@ fn interrupt_create_call(
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
     }
-    match ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, &mut quota(p.job)) {
+    match with_quota(p.job, |q| {
+        ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
+    }) {
         Ok((hd, obj)) => {
             if let Some(s) = irq_objs.get_mut(slot) {
                 *s = Some(obj);
@@ -1887,10 +2079,10 @@ fn copy_debug_bytes(
     len: usize,
 ) -> Result<Vec<u8>, (Status, Option<alloc::boxed::Box<kcore::aspace::PagerNeed>>)> {
     let _as = klock::aslock::AsCell::hold(aspace);
-    let k = kmem::mem(); // (the memory locks, no big lock: `kmem::get` asserts it)
-    let saved = k.vmos.swap_need(None);
-    let r = copy_from_user(aspace.held_mut(), k.mm, k.vmos, k.jobs, ptr, len);
-    let need = k.vmos.swap_need(saved);
+    // (a local session, no big lock: the need it may meet goes to the caller, which puts it in the slot under the big lock)
+    let mut mem = crate::vmofam::Session::local();
+    let r = copy_from_user_in(aspace.held_mut(), &mut mem, ptr, len);
+    let need = mem.take_need();
     r.map_err(|e| (e, need.map(alloc::boxed::Box::new)))
 }
 
@@ -1969,7 +2161,7 @@ fn debug_write_call(a: [u64; 6]) -> Reply {
         None => Ok((None, None)),
         Some((status, need)) => {
             if let Some(need) = need {
-                kmem::get().vmos.swap_need(Some(*need)); // (the call that waited for a pager's page: `pager_after_call` reads it)
+                crate::vmofam::put_need(*need); // (the call that waited for a pager's page: `pager_after_call` reads it)
             }
             fail(status)
         }

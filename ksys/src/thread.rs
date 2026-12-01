@@ -5,13 +5,12 @@ use crate::UserState;
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
-use kcore::aspace::Vmos;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobError, JobId, Jobs, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
-use kcore::usercopy::copy_from_user;
-use kcore::Mm;
+use kcore::usercopy::copy_from_user_in;
+use kcore::vmofam::MemAccess;
 
 /// Frames in a kernel stack.
 pub const KSTACK_PAGES: u64 = abi::layout::KSTACK_BYTES / 4096;
@@ -81,25 +80,27 @@ pub fn total_threads(us: &UserState) -> usize {
     us.procs.values().map(|p| p.threads_alive).sum()
 }
 
-/// What one more thread costs a job (slice T, T1): a thread slot, and the four pages of its kernel stack (billed to the job that owns the
-/// thread, for as long as it lives). All or nothing.
+/// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
+/// machine's commit (`Jobs::charge_frames`), and its records as kernel bytes (`THREAD_RECORD_BYTES`), billed to the job that owns the thread for
+/// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's.
 pub fn charge_thread(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
     jobs.charge(job, Resource::Threads, 1)?;
-    if let Err(e) = jobs.charge(job, Resource::Pages, KSTACK_PAGES) {
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
         jobs.credit(job, Resource::Threads, 1);
         return Err(e);
     }
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
+    if let Err(e) = jobs.charge_frames(job, KSTACK_PAGES) {
         jobs.credit(job, Resource::Threads, 1);
-        jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+        jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
         return Err(e);
     }
     Ok(())
 }
 
+/// Give back what `charge_thread` took (J2: once, when the thread ends).
 pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
     jobs.credit(job, Resource::Threads, 1);
-    jobs.credit(job, Resource::Pages, KSTACK_PAGES);
+    jobs.credit_frames(job, KSTACK_PAGES);
     jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
 }
 
@@ -149,22 +150,20 @@ pub fn new_start(
 #[inline(never)]
 pub fn thread_spawn<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     creator_prio: u8,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
-    let args = spawn_args(us, mm, vmos, jobs, me, creator_prio, &a)?;
-    spawn_rest(us, (mm, vmos, jobs), me, &args)
+    let args = spawn_args(us, mem, me, creator_prio, &a)?;
+    spawn_rest(us, mem, me, &args)
 }
 
 /// `thread_spawn` after its checks. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_rest<M: PhysMem>(
     us: &mut UserState,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     args: &SpawnArgs,
 ) -> Result<Spawn, Status> {
@@ -172,11 +171,11 @@ fn spawn_rest<M: PhysMem>(
     // place in the process, and its register image)
     let image = new_image()?;
     us.reserve_thread(args.tpid)?;
-    charge_thread(jobs, args.tjob).map_err(crate::job_status)?;
-    let made = spawn_object(us, jobs, me, args)?;
+    charge_thread(mem.jobs(), args.tjob).map_err(crate::job_status)?;
+    let made = spawn_object(us, mem.jobs(), me, args)?;
     // the stack: a VMO of its own (nobody holds a handle), mapped read-write; its table pages are charged like any mapping's
     let stack = match args.place {
-        Some(region) => Some(spawn_stack(us, (mm, vmos, jobs), me, args, region, made)?),
+        Some(region) => Some(spawn_stack(us, mem, me, args, region, made)?),
         None => None,
     };
     Ok(spawn_register(us, args, made, stack, image))
@@ -229,22 +228,13 @@ pub(crate) fn fill_image(
 #[inline(never)]
 fn spawn_record<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     ptr: u64,
     w: &mut [u64; 8],
 ) -> Result<(), Status> {
     let c = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let raw = copy_from_user(
-        c.aspace.held_mut(),
-        mm,
-        vmos,
-        jobs,
-        ptr,
-        abi::spawn::ARGS_BYTES,
-    )?;
+    let raw = copy_from_user_in(c.aspace.held_mut(), mem, ptr, abi::spawn::ARGS_BYTES)?;
     for (i, x) in w.iter_mut().enumerate() {
         *x = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     }
@@ -258,21 +248,19 @@ fn spawn_record<M: PhysMem>(
 #[inline(never)]
 fn spawn_args<M: PhysMem>(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     creator_prio: u8,
     a: &[u64; 6],
 ) -> Result<SpawnArgs, Status> {
     let mut w = [0u64; 8];
-    spawn_record(us, mm, vmos, jobs, me, a[1], &mut w)?;
+    spawn_record(us, mem, me, a[1], &mut w)?;
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
     let tpid = spawn_target(us, me, a[0])?;
-    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, jobs, tpid, &w)?;
+    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, mem.jobs(), tpid, &w)?;
     let prio = if prio_req == 0 {
-        clamp_prio(jobs, tjob, creator_prio)
+        clamp_prio(mem.jobs(), tjob, creator_prio)
     } else {
         prio_req as u8
     };
@@ -482,7 +470,7 @@ fn spawn_object(
 #[inline(never)]
 fn spawn_stack<M: PhysMem>(
     us: &mut UserState,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     me: u64,
     args: &SpawnArgs,
     region: u64,
@@ -490,12 +478,8 @@ fn spawn_stack<M: PhysMem>(
 ) -> Result<crate::SpawnStack, Status> {
     let (tpid, tjob, stack_len) = (args.tpid, args.tjob, args.stack_len);
     let UserState { objs, procs, .. } = us;
-    if let Err(e) = vmos.reserve_one() {
-        undo_spawn(made, procs, objs, jobs, (me, tjob));
-        return Err(e);
-    }
     let t = procs.get_mut(&tpid).expect("target exists");
-    match stack_map(t, (mm, vmos, jobs), (region, stack_len)) {
+    match stack_map(t, mem, (region, stack_len)) {
         Ok(vmo) => Ok(crate::SpawnStack {
             region,
             len: stack_len,
@@ -503,7 +487,7 @@ fn spawn_stack<M: PhysMem>(
             vmo,
         }),
         Err(e) => {
-            undo_spawn(made, procs, objs, jobs, (me, tjob));
+            undo_spawn(made, procs, objs, mem.jobs(), (me, tjob));
             Err(e)
         }
     }
@@ -532,12 +516,16 @@ fn undo_spawn(
 #[inline(never)]
 fn stack_map<M: PhysMem>(
     t: &mut crate::Process,
-    (mm, vmos, jobs): (&mut Mm<M>, &mut Vmos, &mut Jobs),
+    mem: &mut dyn MemAccess<M>,
     (region, stack_len): (u64, u64),
 ) -> Result<u64, Status> {
+    // (a VMO of its own, so a family of its own, T305 B)
+    let f = mem.fresh()?;
+    f.vmos.reserve_one()?;
     // (the stack is charged whole, now: a thread that has a stack never meets an exhausted machine touching it, OD192)
-    let vmo = vmos
-        .create_in(jobs, stack_len / 4096, t.job)
+    let vmo = f
+        .vmos
+        .create_in(f.jobs, stack_len / 4096, t.job)
         .map_err(|e| match e {
             kcore::aspace::VmoError::Quota => Status::Quota,
             _ => Status::NoMemory,
@@ -550,7 +538,7 @@ fn stack_map<M: PhysMem>(
     };
     t.aspace
         .held_mut()
-        .set_region_limit(jobs.region_limit(t.job));
+        .set_region_limit(f.jobs.region_limit(t.job));
     let job = t.job;
     // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
     // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)
@@ -558,23 +546,26 @@ fn stack_map<M: PhysMem>(
     let made = t
         .aspace
         .held_mut()
-        .reserve_regions(jobs, 1)
+        .reserve_regions(f.jobs, 1)
         .and_then(|()| {
             t.aspace
                 .held_mut()
-                .map_region(vmos, region, pages, vmo, 0, perms)
-                .inspect_err(|_| t.aspace.held_mut().settle_regions(jobs))
+                .map_region(f.vmos, region, pages, vmo, 0, perms)
+                .inspect_err(|_| t.aspace.held_mut().settle_regions(f.jobs))
         })
         .and_then(|()| {
             t.aspace
                 .held_mut()
-                .reserve_tables(mm, jobs, job, region, pages)
+                .reserve_tables(f.mm, f.jobs, job, region, pages)
                 .inspect_err(|_| {
-                    let _ = t.aspace.held_mut().unmap_region(mm, vmos, jobs, region);
+                    let _ = t
+                        .aspace
+                        .held_mut()
+                        .unmap_region(f.mm, f.vmos, f.jobs, region);
                 })
         });
     if let Err(e) = made {
-        let _ = vmos.release(mm, jobs, vmo);
+        let _ = f.vmos.release(f.mm, f.jobs, vmo);
         return Err(match e {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
@@ -668,10 +659,10 @@ fn spawn_start(
 /// its first thread. The caller spawns the kernel thread `token` names at `prio`. On any error nothing has changed. Each step is a frame of its own
 /// (KT13).
 #[inline(never)]
-pub fn process_start(
+pub fn process_start<M: PhysMem>(
     us: &mut UserState,
-    jobs: &mut Jobs,
-    map: &mut dyn crate::StartMap,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
@@ -683,23 +674,23 @@ pub fn process_start(
     let tjob = start_entry(us, tpid, a)?;
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
-    charge_thread(jobs, tjob).map_err(crate::job_status)?;
-    start_rest(us, jobs, map, (me, tpid, tjob), a, image)
+    charge_thread(mem.jobs(), tjob).map_err(crate::job_status)?;
+    start_rest(us, mem, map, (me, tpid, tjob), a, image)
 }
 
 /// `process_start` once the thread is charged: the library (`start_lib`), the commit (`start_commit`) and the first thread's start.
 #[inline(never)]
-fn start_rest(
+fn start_rest<M: PhysMem>(
     us: &mut UserState,
-    jobs: &mut Jobs,
-    map: &mut dyn crate::StartMap,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
     image: kcore::fbox::FBox<[u64; 32]>,
 ) -> Result<Spawn, Status> {
-    let (lib, span) = start_lib(us, jobs, map, (tpid, tjob))?;
-    start_commit(us, jobs, map, (me, tpid, tjob), a, (lib, span))?;
-    Ok(start_register(us, jobs, (tpid, tjob), a, lib, image))
+    let (lib, span) = start_lib(us, mem, map, (tpid, tjob))?;
+    start_commit(us, mem, map, (me, tpid, tjob), a, (lib, span))?;
+    Ok(start_register(us, mem.jobs(), (tpid, tjob), a, lib, image))
 }
 
 /// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER), the reserved `features`
@@ -770,21 +761,21 @@ fn start_entry(us: &UserState, tpid: u64, a: &[u64; 6]) -> Result<JobId, Status>
 /// charge is credited and the library unmapped. (The library and its span.) A frame of its own (KT13).
 #[allow(clippy::expect_used)] // INVARIANT: the target was looked up under the same lock
 #[inline(never)]
-fn start_lib(
+fn start_lib<M: PhysMem>(
     us: &mut UserState,
-    jobs: &mut Jobs,
-    map: &mut dyn crate::StartMap,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
     (tpid, tjob): (u64, JobId),
 ) -> Result<(crate::LibRange, u64), Status> {
     let t = us.procs.get_mut(&tpid).expect("target exists");
     if let Err(e) = t.handles.reserve(1) {
-        credit_thread(jobs, tjob);
+        credit_thread(mem.jobs(), tjob);
         return Err(e);
     }
-    match map.map(t.aspace.held_mut(), jobs, tjob) {
+    match map.map(t.aspace.held_mut(), mem, tjob) {
         Ok(x) => Ok(x),
         Err(e) => {
-            credit_thread(jobs, tjob);
+            credit_thread(mem.jobs(), tjob);
             Err(e)
         }
     }
@@ -795,10 +786,10 @@ fn start_lib(
 #[allow(clippy::expect_used, clippy::panic)]
 // INVARIANT: the caller and the target were looked up under the same lock; a Created process's table is empty and its room was reserved, so the moved handle is handle 1
 #[inline(never)]
-fn start_commit(
+fn start_commit<M: PhysMem>(
     us: &mut UserState,
-    jobs: &mut Jobs,
-    map: &mut dyn crate::StartMap,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
     (lib, span): (crate::LibRange, u64),
@@ -811,7 +802,7 @@ fn start_commit(
         Ok(m) => m,
         Err(e) => {
             let t = procs.get_mut(&tpid).expect("target exists");
-            undo_lib(t, jobs, map, tjob, (lib, span));
+            undo_lib(t, mem, map, tjob, (lib, span));
             return Err(e);
         }
     };
@@ -834,15 +825,15 @@ fn started(target: &mut crate::Process, a: &[u64; 6], lib: crate::LibRange) {
 
 /// Undo `start_lib`: the library unmapped (and its tables), the thread's charge credited.
 #[inline(never)]
-fn undo_lib(
+fn undo_lib<M: PhysMem>(
     t: &mut crate::Process,
-    jobs: &mut Jobs,
-    map: &mut dyn crate::StartMap,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
     tjob: JobId,
     (lib, span): (crate::LibRange, u64),
 ) {
-    map.unmap(t.aspace.held_mut(), jobs, tjob, lib, span);
-    credit_thread(jobs, tjob);
+    map.unmap(t.aspace.held_mut(), mem, tjob, lib, span);
+    credit_thread(mem.jobs(), tjob);
 }
 
 /// The channel end `moved` arrives in the new process `target` as its handle 1 (a Created process's table is empty and its room was reserved).

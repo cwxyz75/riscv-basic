@@ -16,7 +16,8 @@ pub fn direct_base() -> u64 {
 }
 
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use kcore::aspace::{AddressSpace, Vmos};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use kcore::aspace::AddressSpace;
 use kcore::buddy::{Meta, META_BYTES};
 use kcore::frame::{FrameDb, PAGE_SIZE};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -95,17 +96,90 @@ impl kcore::pifutex::Word for PhysWord {
     }
 }
 
-/// The kernel's memory state, in three locks of their own (L16): the VMO store (`VMO`), the job ledger (`JOBS`) and the frame database
-/// (`FRAME`), nested in that order inside the big kernel lock (which still protects everything else, and the kernel's own address space).
+/// The kernel's memory state in locks of their own (L16, T305 B): the VMO families (`VMO`, one per family, and `VMOSTORE`: `crate::vmofam`), the
+/// job ledger (`JOBS`) and the frame database (`FRAME`), nested in that order after the object lock.
 type Cell<T> = klock::Spin<Option<T>, crate::bkl::Machine>;
-type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
+pub(crate) type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
 
-static VMOS: Cell<Vmos> = klock::Spin::new(klock::Class::Vmo, 0, None);
-static JOBS: Cell<kcore::job::Jobs> = klock::Spin::new(klock::Class::Jobs, 0, None);
+/// The guard of `FRAME`: as it is released, `FRAMES_TIGHT` is brought up to date with the database's free count (T255, FC1), so the flag changes
+/// only under `FRAME` and after every change of the count.
+pub(crate) struct FrameHeld(Held<'static, Mm<DirectMap>>);
+
+impl FrameHeld {
+    /// Take `FRAME`.
+    pub(crate) fn take() -> FrameHeld {
+        FrameHeld(FRAMES.lock())
+    }
+    /// The frame database and the physical memory, borrowed from the guard.
+    #[allow(clippy::expect_used)] // INVARIANT: `init` fills the cell before anything takes it (boot order)
+    pub(crate) fn mm(&mut self) -> &mut Mm<DirectMap> {
+        self.0.as_mut().expect("kmem::init was not called")
+    }
+}
+
+impl Drop for FrameHeld {
+    fn drop(&mut self) {
+        if let Some(mm) = self.0.as_ref() {
+            note_tight(mm.db.free_count());
+        }
+    }
+}
+
+/// Frames are tight (T255, FC1, `kcore::fcache`): the database's free count fell below the low mark (the kernel's reserve and 64 frames a hart) and
+/// has not yet passed twice that. While it is up, `frame_alloc` and `frame_free_sole` go straight to the database, and every hart empties its own
+/// cache at its next safe point (`heap::service`, the idle loop), so no frame the ledger counts as free sits where a fault on another hart cannot
+/// take it. Written under `FRAME` (`FrameHeld`); read without it, as a hint (`kernel_reserve_frames` keeps a cache's worth for every hart).
+static FRAMES_TIGHT: AtomicBool = AtomicBool::new(false);
+/// The flag's marks (`kcore::fcache::tight_marks`), set once the reserve is known (`set_tight_marks`, the frame ledger's `init`); 0 until then.
+static TIGHT_LOW: AtomicUsize = AtomicUsize::new(0);
+static TIGHT_HIGH: AtomicUsize = AtomicUsize::new(0);
+/// Times the flag went up (`debug_stat` 233).
+static TIGHT_RISES: AtomicU64 = AtomicU64::new(0);
+
+fn note_tight(free: usize) {
+    let marks = (
+        TIGHT_LOW.load(Ordering::Relaxed),
+        TIGHT_HIGH.load(Ordering::Relaxed),
+    );
+    let was = FRAMES_TIGHT.load(Ordering::Relaxed);
+    let now = kcore::fcache::tight_next(was, free, marks);
+    if now != was {
+        FRAMES_TIGHT.store(now, Ordering::Release);
+        if now {
+            TIGHT_RISES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Set the marks of `FRAMES_TIGHT` from the kernel's reserve (frames) and the harts online (once, at the end of boot).
+pub fn set_tight_marks(reserve: u64, harts: usize) {
+    let (low, high) =
+        kcore::fcache::tight_marks(usize::try_from(reserve).unwrap_or(usize::MAX), harts);
+    TIGHT_HIGH.store(high, Ordering::Relaxed);
+    TIGHT_LOW.store(low, Ordering::Relaxed);
+    note_tight(frames().mm().db.free_count());
+}
+
+/// [`FRAMES_TIGHT`] (a hint: read without `FRAME`).
+pub fn frames_tight() -> bool {
+    FRAMES_TIGHT.load(Ordering::Acquire)
+}
+
+/// How many times frames became tight.
+pub fn tight_rises() -> u64 {
+    TIGHT_RISES.load(Ordering::Relaxed)
+}
+
+/// Does this hart hold frames in its cache while frames are tight (its next safe point must flush it)?
+pub fn cache_wants_flush() -> bool {
+    frames_tight() && crate::percpu::this().frame_cache.mirror() != 0
+}
+
+pub(crate) static JOBS: Cell<kcore::job::Jobs> = klock::Spin::new(klock::Class::Jobs, 0, None);
 static FRAMES: Cell<Mm<DirectMap>> = klock::Spin::new(klock::Class::Frame, 0, None);
 /// The kernel's own address space object (regions the kernel maps lazily, which only the self-tests use, and its page table): under its own lock (class
 /// `KSTACK`, instance 2), between `JOBS` and `FRAME` (`get_as`).
-static KASPACE: Cell<AddressSpace> = klock::Spin::new(klock::Class::Kstack, 2, None);
+pub(crate) static KASPACE: Cell<AddressSpace> = klock::Spin::new(klock::Class::Kstack, 2, None);
 
 /// The kernel's root page table (a frame number), set once at boot. The top-level entries never change after boot (OD41); the second level and below of the
 /// heap window and the stack window are edited under `KPT`.
@@ -121,78 +195,15 @@ pub fn kernel_table() -> PageTable {
     PageTable::from_root(KERNEL_ROOT.load(core::sync::atomic::Ordering::Relaxed))
 }
 
-/// Everything the fault handler and the self-tests share: the three locks held (taken in class order, released in reverse), and the
-/// kernel's address space (under the big kernel lock). Not `Send`; callers must not keep it across a context switch or across an access
-/// that can fault (the handler takes the same locks).
-pub struct Kmem {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    /// The job ledger (L16): not part of the VMO store.
-    pub jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// `Kmem` and the kernel's own address space: takes `VMO`, `JOBS`, the kernel address space and `FRAME`, in that order (for the kernel's page-fault handler and the
-/// self-tests, which map and fault in the kernel's lazy regions).
-pub struct KmemAs {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
-    pub aspace: &'static mut AddressSpace,
-    // (dropped in this order: FRAME, then the address space, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
-    _kas: Held<'static, AddressSpace>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// The locks the frame ledger's audit reads under (T294): `VMO`, `JOBS`, the kernel page table's lock (`KPT`) and `FRAME`, in that order. With
-/// `KPT` held no stack slot is being made and the heap window is not growing, so the kernel's table frames, the stack slots and the heap's
-/// grown pages agree with the frames the database has handed out.
-pub struct KmemAudit {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then KPT, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
-    _kpt: klock::Guard<'static, (), crate::bkl::Machine>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// Take the locks of [`KmemAudit`].
-#[track_caller]
-pub fn audit_locks() -> KmemAudit {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let kpt = KPT.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: as in `get`: every reference points into the storage of the lock whose guard is stored in the same struct, declared after the references.
-    unsafe {
-        KmemAudit {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: frame,
-            _kpt: kpt,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
 /// The shared side of the per-hart frame caches: each call is one take of `FRAME`.
 struct SharedFrames;
 
 impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
-        frames().mm.db.refill(out)
+        frames().mm().db.refill(out)
     }
     fn drain(&mut self, frames_back: &[u64]) {
-        frames().mm.db.drain(frames_back);
+        frames().mm().db.drain(frames_back);
     }
 }
 
@@ -200,6 +211,10 @@ impl kcore::fcache::Shared for SharedFrames {
 /// with a memory lock held (a refill takes `FRAME`).
 pub fn frame_alloc() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Frame); // (the order checker sees every call, not only the ones that refill)
+    if frames_tight() {
+        // (straight to the database, the cache emptied first: a flush, which the ledger's audit waits out)
+        return tight_op(|c| c.alloc_tight(&mut SharedFrames));
+    }
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     let r = unsafe {
@@ -211,19 +226,47 @@ pub fn frame_alloc() -> Option<u64> {
     r
 }
 
-/// Flushes of a hart's frame cache begun and ended, twice each (odd while one is under way): the cache's length is mirrored after the database has
-/// the frames back, a moment the frame ledger's audit must not read in (T294).
-static CACHE_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Run `f` on this hart's cache as a flush (frames are tight: the cache is emptied and a frame goes straight to or from the database), inside the
+/// bracket of [`CACHE_FLUSHING`] that the frame ledger's audit and the leak oracle wait out (the mirror of the cache's length is stored after the
+/// database has the frames).
+fn tight_op<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache) -> R) -> R {
+    flush_begin();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: interrupts are off, and this is the calling hart's own record.
+    let r = unsafe { crate::percpu::this().frame_cache.with(f) };
+    crate::irq::restore(was);
+    flush_end();
+    r
+}
 
-/// [`CACHE_FLUSHES`].
-pub fn cache_flushes() -> u64 {
-    CACHE_FLUSHES.load(core::sync::atomic::Ordering::Acquire)
+/// Flushes of a hart's frame cache under way (T294, T255: several harts flush at once when frames become tight, so a count, not a parity): the
+/// cache's length is mirrored after the database has the frames back, a moment the frame ledger's audit must not read in.
+static CACHE_FLUSHING: AtomicU64 = AtomicU64::new(0);
+/// Flushes begun and ended, one each (a reading with none under way at its start keeps its terms only if this has not moved meanwhile).
+static CACHE_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+fn flush_begin() {
+    CACHE_FLUSHING.fetch_add(1, Ordering::AcqRel);
+    CACHE_FLUSHES.fetch_add(1, Ordering::AcqRel);
+}
+
+fn flush_end() {
+    CACHE_FLUSHES.fetch_add(1, Ordering::AcqRel);
+    CACHE_FLUSHING.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// `(flushes under way, flushes begun and ended)`: a reading is quiet when the first is 0 at its start and the pair is the same at its end.
+pub fn cache_flushes() -> (u64, u64) {
+    (
+        CACHE_FLUSHING.load(Ordering::Acquire),
+        CACHE_FLUSHES.load(Ordering::Acquire),
+    )
 }
 
 /// Give every frame in this hart's cache back to the database (a hart going offline, PM1).
 pub fn flush_frame_cache() {
     crate::bkl::check_use(klock::Class::Frame);
-    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    flush_begin();
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     unsafe {
@@ -232,12 +275,16 @@ pub fn flush_frame_cache() {
             .with(|c| c.flush(&mut SharedFrames))
     };
     crate::irq::restore(was);
-    CACHE_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    flush_end();
 }
 
 /// Give a frame back to this hart's cache; the caller holds its only reference (a kernel-owned frame: a slab, the pool, a stack).
 pub fn frame_free_sole(pfn: u64) {
     crate::bkl::check_use(klock::Class::Frame);
+    if frames_tight() {
+        tight_op(|c| c.free_tight(pfn, &mut SharedFrames));
+        return;
+    }
     let was = crate::irq::save_and_disable();
     // SAFETY: as in `frame_alloc`.
     unsafe {
@@ -251,20 +298,54 @@ pub fn frame_free_sole(pfn: u64) {
 /// Frames the harts' caches hold (free for the leak oracles).
 pub fn cached_frames() -> usize {
     (0..crate::percpu::MAX_HARTS)
-        .map(|i| crate::percpu::hart(i).frame_cache.len())
+        .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .sum()
 }
 
 /// The frame database alone (`FRAME`), for the code that needs only frames: the heap's pool (the kernel stacks also need the address space, so they use `get`).
 pub struct Frames {
-    pub mm: &'static mut Mm<DirectMap>,
-    _frame: Held<'static, Mm<DirectMap>>,
+    mm: &'static mut Mm<DirectMap>,
+    _frame: FrameHeld,
+}
+
+/// [`Frames`]'s state, borrowed from the guard.
+pub struct FramesParts<'g> {
+    pub mm: &'g mut Mm<DirectMap>,
+}
+
+/// [`JobsRef`]'s state, borrowed from the guard.
+pub struct JobsParts<'g> {
+    pub jobs: &'g mut kcore::job::Jobs,
+}
+
+impl Frames {
+    /// The state, borrowed from the guard.
+    pub fn parts(&mut self) -> FramesParts<'_> {
+        FramesParts { mm: &mut *self.mm }
+    }
+    /// The frame database and the physical memory, borrowed from the guard.
+    pub fn mm(&mut self) -> &mut Mm<DirectMap> {
+        &mut *self.mm
+    }
 }
 
 /// The job ledger alone (`JOBS`), for the code that only charges or refunds objects.
 pub struct JobsRef {
-    pub jobs: &'static mut kcore::job::Jobs,
+    jobs: &'static mut kcore::job::Jobs,
     _jobs: Held<'static, kcore::job::Jobs>,
+}
+
+impl JobsRef {
+    /// The state, borrowed from the guard.
+    pub fn parts(&mut self) -> JobsParts<'_> {
+        JobsParts {
+            jobs: &mut *self.jobs,
+        }
+    }
+    /// The ledger, borrowed from the guard.
+    pub fn jobs(&mut self) -> &mut kcore::job::Jobs {
+        &mut *self.jobs
+    }
 }
 
 /// Take `JOBS` alone (not inside `get`'s three locks: taking it again would be a recursive take).
@@ -273,8 +354,8 @@ pub fn jobs() -> JobsRef {
     let mut g = JOBS.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         JobsRef {
             jobs: inside(&mut g),
@@ -293,100 +374,18 @@ unsafe fn inside<T>(g: &mut Held<'static, T>) -> &'static mut T {
     unsafe { &mut *p }
 }
 
-/// The kernel memory state: takes `VMO`, `JOBS` and `FRAME` in that order (the order checker sees them). Needs the big kernel lock
-/// (asserted once it is enforced). Callers must not keep it across an access that can fault or across a context switch.
-#[track_caller]
-pub fn get() -> Kmem {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use names the field of the temporary, `kmem::get().field`, or binds it for the statement).
-    unsafe {
-        Kmem {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: frame,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
-#[track_caller]
-pub fn get_as() -> KmemAs {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut kas = KASPACE.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
-    unsafe {
-        KmemAs {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            aspace: inside(&mut kas),
-            _frame: frame,
-            _kas: kas,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
-/// The three memory locks and nothing else (L17 part c: the page-fault path without the big kernel lock): the same `VMO`, `JOBS`, `FRAME`
-/// as `get`, in the same order, but not the kernel's address space, which only the big lock protects.
-pub struct Mem {
-    pub mm: &'static mut Mm<DirectMap>,
-    pub vmos: &'static mut Vmos,
-    pub jobs: &'static mut kcore::job::Jobs,
-    // (dropped in this order: FRAME, then JOBS, then VMO)
-    _frame: Held<'static, Mm<DirectMap>>,
-    _jobs: Held<'static, kcore::job::Jobs>,
-    _vmos: Held<'static, Vmos>,
-}
-
-/// Take `VMO`, `JOBS` and `FRAME`. No big kernel lock is needed for the locks themselves; the caller must hold the address-space lock
-/// of the space it works on (`AS` is before them in the order).
-#[track_caller]
-pub fn mem() -> Mem {
-    let mut vmo = VMOS.lock();
-    let mut jobs = JOBS.lock();
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
-    unsafe {
-        Mem {
-            mm: inside(&mut frame),
-            vmos: inside(&mut vmo),
-            jobs: inside(&mut jobs),
-            _frame: frame,
-            _jobs: jobs,
-            _vmos: vmo,
-        }
-    }
-}
-
 /// The frame database alone: takes only `FRAME`. No big kernel lock is needed for the lock itself.
 #[track_caller]
 pub fn frames() -> Frames {
     let mut frame = FRAMES.lock();
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The type does not stop safe code from moving a reference out and past the guard's drop (the
-    // fields are public); no caller does (T242: every use is `kmem::get().field`).
+    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
+    // cannot move a reference out and past the guard's drop.
     unsafe {
         Frames {
             mm: inside(&mut frame),
-            _frame: frame,
+            _frame: FrameHeld(frame),
         }
     }
 }
@@ -652,19 +651,20 @@ pub fn init() {
     *KASPACE.lock() = Some(AddressSpace::new(PageTable::from_root(root)));
     KERNEL_ROOT.store(root, core::sync::atomic::Ordering::Relaxed);
     // (the shared zero frame is made now, so that a count of free frames taken later has it in its baseline)
-    let mut vmos = Vmos::new();
-    vmos.ensure_zero(&mut mm);
+    let zero = mm.db.alloc();
+    if let Some(pfn) = zero {
+        mm.mem.zero_frame(pfn);
+    }
     // (PL8) the DMA backstop is derived from RAM, like the others
-    vmos.set_dma_total_cap(
-        kcore::limits::Backstops::for_ram(
-            (memory_frames as u64).saturating_mul(PAGE_SIZE),
-            crate::kstack::MAX_SLOTS as usize,
-        )
-        .dma_total_pages,
-    );
-    *VMOS.lock() = Some(vmos);
+    let dma_cap = kcore::limits::Backstops::for_ram(
+        (memory_frames as u64).saturating_mul(PAGE_SIZE),
+        crate::kstack::MAX_SLOTS as usize,
+    )
+    .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());
     *FRAMES.lock() = Some(mm);
+    // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
+    crate::vmofam::init(zero, dma_cap);
     let token = crate::arch::aspace_token(root);
     KERNEL_ASPACE.store(token, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: the new table maps everything the kernel is executing from and
@@ -830,21 +830,24 @@ pub fn kernel_half_unchanged() -> bool {
     })
 }
 
-/// Free frames, plus the frames held by kernel stack slots (which keep theirs for ever once made, so
-/// a leak check that compares before and after must not count a slot made in between as a leak).
+/// Free frames, plus the frames the kernel-stack window holds (a slot made or trimmed in between moves frames between the two: a leak check that
+/// compares before and after must not count it as a leak, nor as frames found; the two are read under one take of the slot lock, T303).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of three frame counts, each at most the number of frames
 pub fn free_frames_accounted() -> usize {
     // (the four counts are read one after another, and an idle hart's heap service moves frames between them with no common lock: the sum is read until two
     // reads agree)
     // (T227: and only a sum read while no frame was in hand between the heap's pool and a hart's cache, with no such move finished during the
-    // read: such a move takes a frame out of one term and puts it in another, and with the terms read at different moments it could be
+    // read, and no cache flushed during it: such a move takes a frame out of one term and puts it in another, and with the terms read at different moments it could be
     // counted twice or not at all)
     let read = || {
-        let before = crate::heap::pool_moves();
-        let free = get().mm.db.free_count(); // (the locks are released before the calls below)
-        let sum =
-            free + cached_frames() + crate::kstack::frames_held() + crate::heap::frames_held();
-        let quiet = before.1 == 0 && crate::heap::pool_moves() == before;
+        let before = (crate::heap::pool_moves(), cache_flushes());
+        let (free, stacks) = crate::kstack::free_and_held(); // (the locks are released before the calls below)
+        let sum = free + cached_frames() + stacks + crate::heap::frames_held();
+        // (T255: and no flush of a hart's cache under way or finished meanwhile: a tight hart's safe point flushes, and a flush moves frames from
+        // the cache's term to the database's before its mirror says so)
+        let quiet = before.0 .1 == 0
+            && before.1 .0 == 0
+            && (crate::heap::pool_moves(), cache_flushes()) == before;
         (sum, quiet)
     };
     let mut last = read();

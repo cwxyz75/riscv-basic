@@ -55,6 +55,9 @@ chaos = []
 # Negative controls for the SMP tests (S5d): each disables one safety mechanism, and the test
 # that guards it must then fail (the harness runs these builds and requires that).
 fault-skip-shootdown = []
+# T255: the heap grows and stocks its pool without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
+# boot (`make os-ktest-exhaust`) must then fail. Run by hand.
+fault-heap-uncharged = []
 # IOMMU5 (IOMMU-SPEC 13): the IOMMU is brought up and then `ddtp` is written Bare (pass-through, no isolation): the forbidden state of IO2.
 # `iommu_is_on_and_denies_by_default` must then fail (`make os-boot-test-iommu-bare`).
 fault-iommu-bare = ["iommucore/fault-iommu-bare"]
@@ -69,6 +72,10 @@ fault-skip-cow-protect = []
 # MM6/MM7: a decommit, or a protect that takes a permission away, leaves the other harts' translations alone; the sibling-thread tests must then fail
 fault-decommit-no-shootdown = []
 fault-protect-no-shootdown = []
+# T303 (OD210, TLB2): a trim of kernel-stack slots unmaps their pages and frees the frames with this hart's flush only, no shootdown; the self-test
+# `a_trimmed_kernel_stack_is_gone_from_every_hart` (a sibling hart reads a stack page through the translation it cached) must then fail
+# (`make os-boot-test-smp-neg`, soak tier).
+fault-kstack-trim-no-shootdown = []
 fault-skip-kernel-satp = []
 # L18 negative control: a hart installs a newer generation's address space without the flush it owes, and the ASID field counts as one bit
 # (one ASID per generation: every new process turns the generation). The harm is a stale translation under a reused ASID; QEMU drops its

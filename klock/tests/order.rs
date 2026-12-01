@@ -30,12 +30,13 @@ const TWO: [Class; 4] = [Class::As, Class::Tt, Class::Rq, Class::Kstack];
 const REENTRANT: [Class; 2] = [Class::Obj, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 15] = [
+const ORDER: [Class; 16] = [
     Class::Obj,
     Class::As,
     Class::Procs,
     Class::Futex,
     Class::Vmo,
+    Class::VmoStore,
     Class::Jobs,
     Class::Pi,
     Class::Tt,
@@ -101,7 +102,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 15 * 15 * 9);
+    assert_eq!(pairs, 16 * 16 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -295,7 +296,7 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 15, since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone) and IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 16, since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B); the kernel's masks and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }
@@ -359,4 +360,55 @@ fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
     assert!(h.check(Class::Iommu, 0).is_ok());
     let h = held_with(&[(Class::Frame, 0)]);
     assert!(h.check(Class::Iommu, 0).is_err(), "FRAME then IOMMU");
+}
+
+#[test]
+fn two_vmo_families_are_never_held_at_once() {
+    // KERNEL-V1-SPEC 4.3 and SCHED-SMP-SPEC 3.3 as amended 2026-11-30 (T305 B): `VMO` is one instance per family (the family's tag), and no
+    // hart holds two: neither a greater instance nor a smaller one, and not the same one again
+    assert!(!Class::Vmo.allows_two());
+    for held in [1u32, 7, 0xfff_ffff] {
+        let h = held_with(&[(Class::Vmo, held)]);
+        for taking in [0u32, 1, held.wrapping_sub(1), held, held + 1, u32::MAX] {
+            assert!(
+                h.check(Class::Vmo, taking).is_err(),
+                "family {held} held, family {taking} taken"
+            );
+        }
+    }
+    // (and under the address spaces, as a fault and a call take it)
+    let h = held_with(&[(Class::As, 1), (Class::As, 2), (Class::Vmo, 5)]);
+    assert!(h.check(Class::Vmo, 6).is_err());
+}
+
+#[test]
+fn the_store_lock_is_after_a_family_and_before_the_ledger() {
+    // VMOSTORE: alone, or inside a family's lock; never a family inside it, never after JOBS or FRAME
+    assert!(Class::Vmo < Class::VmoStore && Class::VmoStore < Class::Jobs);
+    assert!(held_with(&[]).check(Class::VmoStore, 0).is_ok());
+    assert!(held_with(&[(Class::Vmo, 3)])
+        .check(Class::VmoStore, 0)
+        .is_ok());
+    assert!(held_with(&[(Class::VmoStore, 0)])
+        .check(Class::Vmo, 3)
+        .is_err());
+    assert!(held_with(&[(Class::VmoStore, 0)])
+        .check(Class::VmoStore, 0)
+        .is_err());
+    assert!(held_with(&[(Class::Jobs, 0)])
+        .check(Class::VmoStore, 0)
+        .is_err());
+    assert!(held_with(&[(Class::Frame, 0)])
+        .check(Class::VmoStore, 0)
+        .is_err());
+    // a family's section: the family, then the ledger and the frames, then the store (after they are let go)
+    let mut h = held_with(&[
+        (Class::As, 1),
+        (Class::Vmo, 9),
+        (Class::Jobs, 0),
+        (Class::Frame, 0),
+    ]);
+    h.pop(Class::Frame, 0);
+    h.pop(Class::Jobs, 0);
+    assert!(h.check(Class::VmoStore, 0).is_ok());
 }

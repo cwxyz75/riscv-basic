@@ -525,15 +525,9 @@ impl Gen {
                 ]
             }
             nr::JOB_CREATE | nr::JOB_SET_LIMITS => {
-                let at = self.ptr(48);
-                let words: [u64; 6] = [
-                    self.limit(),
-                    self.limit(),
-                    self.limit(),
-                    self.limit(),
-                    self.limit(),
-                    self.limit(),
-                ];
+                // (the seven words of `abi::JOB_LIMITS_WORDS`: the seventh is the kernel-bytes limit, 0 its derived default, T254)
+                let at = self.ptr(abi::JOB_LIMITS_WORDS as u64 * 8);
+                let words: [u64; abi::JOB_LIMITS_WORDS] = core::array::from_fn(|_| self.limit());
                 let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 c.args = [handle, at, 0, 0, 0, 0];
                 c.pokes.push((at, raw));

@@ -1,11 +1,11 @@
-# Instruction counts (KT5, `make os-count`), from the epic gate's log of PR 540 (2026-11-24): a GitHub-hosted runner, with the distribution's
-# QEMU of that day (CI moved to its own 11.1.3 build on 2026-11-26). `make os-count-record` writes the `#@` lines of the machine it ran on.
-#@ machine: GitHub-hosted runner (Linux x86_64; the CPU model was not recorded)
-#@ qemu: 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)
-smp1	count_handle_dup_close	26305	instr
-smp1	count_channel_write_read_64	39367	instr
-smp1	count_event_signal_wait	42822	instr
-smp1	count_page_fault_fresh_page	12283	instr
-smp1	count_thread_create_join	248972	instr
-smp1	count_futex_wake_no_waiter	919	instr
-smp1	count_channel_call_round_trip	203836	instr
+# Instruction counts (KT5, `make os-count`), from the epic gate's log of run 46493952279 (2026-11-30, `epic/memory-finish` after T254, T255 and
+# T304): a GitHub-hosted runner with CI's own QEMU 11.1.3 build. `make os-count-record` writes the `#@` lines of the machine it ran on.
+#@ machine: Linux x86_64 INTEL(R) XEON(R) PLATINUM 8573C
+#@ qemu: 11.1.3
+smp1	count_handle_dup_close	20848	instr
+smp1	count_channel_write_read_64	35084	instr
+smp1	count_event_signal_wait	33204	instr
+smp1	count_page_fault_fresh_page	12840	instr
+smp1	count_thread_create_join	281545	instr
+smp1	count_futex_wake_no_waiter	1040	instr
+smp1	count_channel_call_round_trip	205320	instr

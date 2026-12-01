@@ -55,11 +55,14 @@ pub fn process_create<M: PhysMem>(
             return Err(e);
         }
     };
-    publish(us, mm, jobs, (me, pid, job), table, record)
+    let h = publish(us, mm, jobs, (me, pid, job), table, record)?;
+    // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
+    ipc::sync_job_signals(&mut us.objs, jobs, job);
+    Ok(h)
 }
 
 /// The job the new process is charged to (`process_create`): the one named by the handle in `a0` (MANAGE), or the caller's own when `a0` is 0;
-/// charged a process and the root page table's page, and retained. Nothing is charged on `Err`. A frame of its own (KT13).
+/// charged a process, its record and the root page table's frame, and retained. Nothing is charged on `Err`. A frame of its own (KT13).
 #[inline(never)]
 fn charge_create(
     us: &UserState,
@@ -75,14 +78,14 @@ fn charge_create(
     };
     jobs.charge(job, Resource::Processes, 1)
         .map_err(crate::job_status)?;
-    // the process's root page table is charged to its job too (one page)
-    if let Err(e) = jobs.charge(job, Resource::Pages, 1) {
+    // the kernel's record of the process (T294)
+    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
         jobs.credit(job, Resource::Processes, 1);
         return Err(crate::job_status(e));
     }
-    // and the kernel's record of the process (T294)
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
-        jobs.credit(job, Resource::Pages, 1);
+    // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
+    if let Err(e) = jobs.charge_frames(job, 1) {
+        jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
         jobs.credit(job, Resource::Processes, 1);
         return Err(crate::job_status(e));
     }
@@ -92,7 +95,7 @@ fn charge_create(
 
 /// What `charge_create` charged, given back.
 fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
-    jobs.credit(job, Resource::Pages, 1);
+    jobs.credit_frames(job, 1);
     jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
     jobs.credit(job, Resource::Processes, 1);
     jobs.release(job);

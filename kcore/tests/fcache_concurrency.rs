@@ -60,6 +60,64 @@ fn run() {
     db.audit().unwrap();
 }
 
+/// The PR 351 review (T255): hart B frees frames hart A allocated. Allocations go into one shared pool of frames in hand, and any thread frees
+/// from it into its own cache, so frames cross harts in both directions while refills and drains race; some steps run tight (straight to the
+/// database, the cache emptied first). Nothing is held twice, nothing is lost, and the database has every frame back at the end.
+fn cross() {
+    let total = 64usize;
+    let db = Arc::new(Mutex::new(FrameDb::new(0, total)));
+    let hand = Arc::new(Mutex::new(Vec::<Pfn>::new()));
+    let owned = Arc::new(Mutex::new(BTreeSet::<Pfn>::new()));
+    let mut hs = vec![];
+    for _ in 0..3 {
+        let (db, hand, owned) = (db.clone(), hand.clone(), owned.clone());
+        hs.push(thread::spawn(move || {
+            let mut shared = Locked(db);
+            let mut cache = FrameCache::new();
+            let mut rng = shuttle::rand::thread_rng();
+            for _ in 0..50 {
+                let tight = rng.gen_bool(0.2);
+                if rng.gen_bool(0.5) {
+                    let got = if tight {
+                        cache.alloc_tight(&mut shared)
+                    } else {
+                        cache.alloc(&mut shared)
+                    };
+                    if let Some(p) = got {
+                        assert!(owned.lock().unwrap().insert(p), "frame {p} held twice");
+                        hand.lock().unwrap().push(p);
+                    }
+                } else {
+                    let p = hand.lock().unwrap().pop();
+                    if let Some(p) = p {
+                        assert!(owned.lock().unwrap().remove(&p));
+                        if tight {
+                            cache.free_tight(p, &mut shared);
+                        } else {
+                            cache.free_sole(p, &mut shared);
+                        }
+                    }
+                }
+            }
+            cache.flush(&mut shared);
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    let mut db = db.lock().unwrap();
+    for p in hand.lock().unwrap().drain(..) {
+        db.dec(p).unwrap();
+    }
+    assert_eq!(db.free_count(), total);
+    db.audit().unwrap();
+}
+
+#[test]
+fn frames_freed_on_another_hart_are_neither_lost_nor_doubled() {
+    shuttle::check_random(cross, 300);
+}
+
 #[test]
 fn caches_over_one_locked_database_lose_and_duplicate_nothing() {
     shuttle::check_random(run, 300);

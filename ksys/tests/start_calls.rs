@@ -148,7 +148,7 @@ impl W {
     ) -> Result<(usize, u8), Status> {
         ksys::process_start(
             &mut self.us,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
             1,
             [ph, entry, sp, bh, arg, 0],
@@ -289,9 +289,7 @@ fn every_refusal_changes_nothing() {
 
 /// AB7: a stand-in for the kernel's mapper of the system library: it maps a text and a data segment for real (`ksys::lib_map`, the code the kernel's
 /// mapper is made of), so the records and tables the mapping charges, and what a failure gives back, are tested here (T297).
-struct FakeLib<'a> {
-    mm: &'a mut Mm<FakeMem>,
-    vmos: &'a mut Vmos,
+struct FakeLib {
     segs: Vec<ksys::LibSeg>,
     maps: u32,
     unmaps: u32,
@@ -319,22 +317,17 @@ fn lib_segs(vmos: &mut Vmos, jobs: &mut kcore::job::Jobs) -> Vec<ksys::LibSeg> {
     ]
 }
 
-impl ksys::StartMap for FakeLib<'_> {
+impl ksys::StartMap<FakeMem> for FakeLib {
     fn map(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn kcore::vmofam::MemAccess<FakeMem>,
         job: JobId,
     ) -> Result<(ksys::LibRange, u64), Status> {
         if let Some(e) = self.fail {
             return Err(e);
         }
-        ksys::lib_map(
-            (self.mm, self.vmos, jobs),
-            job,
-            aspace,
-            (LIB_BASE, LIB_SPAN, &self.segs),
-        )?;
+        ksys::lib_map(mem, job, aspace, (LIB_BASE, LIB_SPAN, &self.segs))?;
         self.maps += 1;
         Ok((
             ksys::LibRange {
@@ -348,17 +341,12 @@ impl ksys::StartMap for FakeLib<'_> {
     fn unmap(
         &mut self,
         aspace: &mut AddressSpace,
-        jobs: &mut kcore::job::Jobs,
+        mem: &mut dyn kcore::vmofam::MemAccess<FakeMem>,
         job: JobId,
         range: ksys::LibRange,
         span: u64,
     ) {
-        ksys::lib_unmap(
-            (self.mm, self.vmos, jobs),
-            job,
-            aspace,
-            (range.base, span, &self.segs),
-        );
+        ksys::lib_unmap(mem, job, aspace, (range.base, span, &self.segs));
         self.unmaps += 1;
     }
 }
@@ -383,8 +371,6 @@ macro_rules! fake_lib {
     ($w:expr, $segs:expr, $fail:expr) => {{
         FakeLib {
             segs: $segs,
-            mm: &mut $w.mm,
-            vmos: &mut $w.vmos,
             maps: 0,
             unmaps: 0,
             fail: $fail,
@@ -398,10 +384,11 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let bh = w.channel();
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let before = w.held(JobId::ROOT);
+    let frames0 = w.jobs.kernel_frames();
     let mut lib = fake_lib!(w, segs, None);
     let token = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -417,16 +404,17 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
         "the first thread gets the base in a2"
     );
     // two regions, and the tables of two walks: the text's and the data page's (a leaf, a middle and the top-level slot's table each, the root's being
-    // the process's own); each page of tables and each record is charged to the job, exactly (T297)
+    // the process's own); each page of tables and each record is charged to the job, exactly (T297), the tables in kernel bytes (T254)
     let after = w.held(JobId::ROOT);
     let tables = after.2 - before.2;
     assert_eq!(tables, 4, "{tables} tables for two far-apart segments");
     assert_eq!(after.3 - before.3, 2, "two records paid");
     assert_eq!(after.4 - before.4, 2, "two regions");
+    assert_eq!(after.0 - before.0, 0, "pages: none (T254)");
     assert_eq!(
-        after.0 - before.0,
+        w.jobs.kernel_frames() - frames0,
         ksys::KSTACK_PAGES + tables,
-        "pages: the kernel stack and the tables"
+        "kernel frames: the kernel stack and the tables"
     );
     // (the same start with no library, in a world of its own, says what the thread alone costs in kernel bytes)
     let mut bare = world();
@@ -436,8 +424,8 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let b1 = bare.held(JobId::ROOT);
     assert_eq!(
         (after.1 - before.1) - (b1.1 - b0.1),
-        2 * kcore::job::REGION_RECORD_BYTES,
-        "kernel bytes: the two records, and nothing else but what a start costs"
+        2 * kcore::job::REGION_RECORD_BYTES + tables * 4096,
+        "kernel bytes: the two records and the tables, and nothing else but what a start costs"
     );
     assert_eq!(
         before.5 - after.5,
@@ -455,7 +443,7 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     let mut lib = fake_lib!(w, segs, Some(Status::NoMemory));
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -471,18 +459,25 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
 }
 
 /// T297: the records of a library's segments are charged, the first segment is mapped and its tables built, and then the second segment's tables are
-/// refused (the job's page limit): the first segment is unmapped, its tables and both records given back, and nothing is left charged or built.
+/// refused (the job's kernel-bytes limit, T254): the first segment is unmapped, its tables and both records given back, and nothing is left charged
+/// or built.
 #[test]
 fn a_library_whose_second_segment_is_refused_gives_everything_back() {
+    // what a start with no library costs in kernel bytes, in a world of its own
+    let mut bare = world();
+    let bbh = bare.channel();
+    let b0 = bare.held(JobId::ROOT);
+    bare.start(bare.ph, CODE, SP, bbh, 0).unwrap();
+    let start = bare.held(JobId::ROOT).1 - b0.1;
     let mut w = world();
     let bh = w.channel();
-    // a job with room for the stack, the first segment's tables and no more
+    // a job with room for the start, the two records, the first segment's three tables, and a byte short of the second segment's table
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: ksys::KSTACK_PAGES + 3,
+                kernel_bytes: start + 2 * kcore::job::REGION_RECORD_BYTES + 4 * 4096 - 1,
                 ..Limits::UNLIMITED
             },
         )
@@ -499,7 +494,7 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
     let mut lib = fake_lib!(w, segs, None);
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],
@@ -525,7 +520,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     let before = w.held(JobId::ROOT);
     let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
     ksys::lib_map(
-        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
         aspace,
         (LIB_BASE, LIB_SPAN, &segs),
@@ -534,7 +529,7 @@ fn an_unmapped_library_gives_back_its_tables_records_and_frames() {
     assert_ne!(w.held(JobId::ROOT), before);
     let aspace = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
     ksys::lib_unmap(
-        (&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         JobId::ROOT,
         aspace,
         (LIB_BASE, LIB_SPAN, &segs),
@@ -559,7 +554,7 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
     let mut lib = fake_lib!(w, segs, None);
     let r = ksys::process_start(
         &mut w.us,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
         [w.ph, CODE, SP, bh, 0, 0],

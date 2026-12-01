@@ -119,9 +119,10 @@ pub mod rights {
         /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
         /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
         pub const DMA: Rights = Rights(1 << 12);
-        /// Commit a VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
-        /// holder with this right spends the creator's quota (slice V). A creator narrows it away before
-        /// handing a VMO to someone else.
+        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
+        /// holder with this right spends the creator's quota (slice V). Only the handle `vmo_create` returns for a
+        /// RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing the VMO to someone else. An
+        /// ordinary VMO, charged whole when it was made, is committed with WRITE.
         pub const COMMIT: Rights = Rights(1 << 13);
         /// Map a DMA VMO into a device domain (`iodomain_map`; a domain handle only, IOMMU-SPEC 4.1).
         pub const IO_MAP: Rights = Rights(1 << 14);
@@ -148,8 +149,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::EXECUTE.0
-                | Self::MAP.0
-                | Self::COMMIT.0,
+                | Self::MAP.0,
         );
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
@@ -168,20 +168,21 @@ pub mod rights {
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
-        /// The VMO of a pager: every right of a VMO but COMMIT (committing would put zeros where the pager's data belongs).
-        pub const PAGER_VMO: Rights = Rights(Self::VMO.0 & !Self::COMMIT.0);
+        /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
+        pub const PAGER_VMO: Rights = Self::VMO;
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
         );
         /// A job: create children and processes in it, set limits (MANAGE), end everything in it
-        /// (KILL), read usage (MANAGE).
+        /// (KILL), read usage (MANAGE), wait for its processes to be gone (WAIT: `NO_PROCESSES`, T308).
         pub const JOB: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::MANAGE.0
                 | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::SET_LIMITS.0,
+                | Self::SET_LIMITS.0
+                | Self::WAIT.0,
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
         pub const RESOURCE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
@@ -253,6 +254,9 @@ pub mod child_flags {
 pub mod map_flags {
     /// The kernel picks a free place at random (`vaddr` must be 0); the address is returned in `a1`.
     pub const ANYWHERE: u64 = 8;
+    /// The range may already be mapped (T306, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): whatever is mapped there is replaced by the new mapping in one
+    /// call, all or nothing, as NT's `MEM_REPLACE_PLACEHOLDER`; the C library's `MAP_FIXED` uses it. Not with ANYWHERE.
+    pub const REPLACE: u64 = 16;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;
@@ -324,6 +328,10 @@ pub mod signals {
     /// A thread has stopped because of `thread_suspend` (level: cleared when its suspend count falls to 0; never set with TERMINATED; EX1). A
     /// thread blocked in a call has stopped where it is.
     pub const SUSPENDED: u32 = 1 << 7;
+    /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
+    /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
+    /// a job's.
+    pub const NO_PROCESSES: u32 = 1 << 8;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -335,6 +343,7 @@ pub mod signals {
         | INTERRUPT
         | STOPPED
         | SUSPENDED
+        | NO_PROCESSES
         | USER_MASK;
 }
 
@@ -343,6 +352,10 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
+
+/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes and
+/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none.
+pub const JOB_LIMITS_WORDS: usize = 7;
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {

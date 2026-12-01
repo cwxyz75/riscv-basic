@@ -13,7 +13,7 @@ use kcore::frame::FrameDb;
 use kcore::iodomain::IoDomains;
 use kcore::iovec::{Harts, Vectors};
 use kcore::ipc::Quota;
-use kcore::job::{IoResource, Jobs};
+use kcore::job::IoResource;
 use kcore::msiid::{MsiIds, Place, Route, Slot};
 use ksys::iodomain::{self as kio, IoEnv, IoObj, IrqCtx};
 use std::collections::BTreeSet;
@@ -132,9 +132,7 @@ impl<'m> IoEnv for Host<'m> {
             objs: &mut w.objs,
             handles: &mut w.handles,
             job: w.job,
-            mm: &mut w.mm,
-            vmos: &mut w.vmos,
-            jobs: &mut w.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         }))
     }
     fn obj_iommu<T>(
@@ -151,9 +149,12 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn mem<T>(
         &mut self,
-        f: impl FnOnce(&mut Mm<FakeMem>, &mut kcore::aspace::Vmos, &mut Jobs, &IoMem) -> T,
+        f: impl FnOnce(&mut dyn kcore::vmofam::MemAccess<FakeMem>, &IoMem) -> T,
     ) -> T {
-        f(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs, self.io)
+        f(
+            &mut kcore::vmofam::Single::new(&mut self.w.mm, &mut self.w.vmos, &mut self.w.jobs),
+            self.io,
+        )
     }
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut FakeMem, &IoMem) -> T) -> T {
         f(&mut self.w.mm.db, &mut self.w.mm.mem, self.io)
@@ -342,7 +343,7 @@ impl<'m> Host<'m> {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
-                    KObj::Job(id) => self.w.jobs.release(id),
+                    KObj::Job(j) => self.w.jobs.release(j.id),
                     KObj::IoDomain(d) => {
                         kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);
                         self.w.jobs.release(d.job);
@@ -535,7 +536,7 @@ impl<'m> Host<'m> {
     pub fn job_of(&self, h: u64) -> JobId {
         let e = self.w.handles.get(Handle(h)).unwrap();
         match self.w.objs.get(e.obj) {
-            Some(KObj::Job(j)) => *j,
+            Some(KObj::Job(j)) => j.id,
             _ => panic!("not a job"),
         }
     }

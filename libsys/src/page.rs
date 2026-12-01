@@ -24,8 +24,10 @@ pub const TIME_BASE: usize = 8;
 /// How many words are defined.
 pub const WORDS: usize = 9;
 
-/// The version the kernel writes in word 0 (AB9 gives the numbering its rules).
-pub const ABI: u64 = 1;
+/// The version the kernel writes in word 0 (AB9 gives the numbering its rules): 2 since the limits record of `job_create` and `job_set_limits` gained
+/// its kernel-bytes word (OD213 (8), T254); 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no permissions (a guard
+/// page) (T306); 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT (OD213 (6), T307).
+pub const ABI: u64 = 4;
 
 /// What the kernel puts in the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

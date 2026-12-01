@@ -13,7 +13,7 @@ use kcore::job::Resource;
 use kcore::object::{ObjId, Object};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
 use kcore::Mm;
-use ksys::{ipc_call, job_call, vmo_call, Ctx, Faults, Reply};
+use ksys::{ipc_call, job_call, obj_call, vmo_call, Ctx, Faults, JobCtx, ObjCtx, Reply};
 use std::collections::HashMap;
 
 pub mod iohost;
@@ -37,7 +37,9 @@ pub static EXEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 impl PhysMem for FakeMem {
     fn read_u64(&self, pa: u64) -> u64 {
+        EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.touched.borrow_mut().insert(pa >> 12);
+        EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         self.frames
             .get(&(pa >> 12))
             .map_or(0xdead_beef_dead_beef, |f| f[((pa & 0xfff) / 8) as usize])
@@ -154,9 +156,7 @@ impl World {
             let n = (16 * 1024).min(d.data.len() - at);
             ksys::deferred_copy(
                 &mut self.aspace,
-                &mut self.mm,
-                &mut self.vmos,
-                &mut self.jobs,
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 d,
                 at,
                 n,
@@ -171,9 +171,7 @@ impl World {
             &mut self.objs,
             &mut self.handles,
             &mut self.aspace,
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
         ) {
             ksys::Committed::Done(r) => Some(r),
@@ -188,20 +186,32 @@ impl World {
         staged: Option<ksys::Staged>,
         defer_out: bool,
     ) -> (Option<Reply>, Option<ksys::Deferred>) {
+        // (the kernel's order, `trap.rs`, T304: the calls that touch no memory over the handles alone, then the ledger's calls over the ledger
+        // alone, then everything else over the whole machine)
+        if let Some(r) = narrow_call(
+            &mut self.objs,
+            &mut self.handles,
+            self.job,
+            self.faults,
+            &mut self.jobs,
+            &self.job_sched,
+            n,
+            a,
+            staged,
+        ) {
+            return (Some(r), None);
+        }
         let mut c = Ctx {
             objs: &mut self.objs,
             handles: &mut self.handles,
             job: self.job,
             aspace: &mut self.aspace,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             faults: self.faults,
             harts_online: 4,
             job_sched: &self.job_sched,
             clock: || 0,
             windows: &WINDOWS,
-            staged,
             defer_out,
             deferred: None,
         };
@@ -250,6 +260,40 @@ impl World {
     }
 }
 
+/// The calls that touch no memory, as the kernel runs them (T304): over the handles alone (`ObjCtx`), else over the ledger alone (`JobCtx`). No
+/// `Mm`, no `Vmos` and no address space is in reach here. `None`: not one of them (the call over memory; a staged write is always one).
+#[allow(clippy::too_many_arguments)]
+pub fn narrow_call(
+    objs: &mut Kobjs,
+    handles: &mut HandleTable,
+    job: JobId,
+    faults: Faults,
+    jobs: &mut kcore::job::Jobs,
+    job_sched: &kcore::jobsched::JobSchedTable,
+    n: usize,
+    a: [u64; 6],
+    staged: Option<ksys::Staged>,
+) -> Option<Reply> {
+    let mut o = ObjCtx {
+        objs,
+        handles,
+        job,
+        faults,
+    };
+    if let Some(r) = obj_call(n, a, &mut o) {
+        return Some(r);
+    }
+    let call = ksys::ledger_call_of(n, staged)?;
+    let mut c = JobCtx {
+        o,
+        jobs,
+        harts_online: 4,
+        job_sched,
+        clock: || 0,
+    };
+    Some(ksys::ledger_call(call, a, &mut c))
+}
+
 // ---- the audits the fuzzer and the allocation-failure sweep share ----
 
 /// What the kernel does after a call: free what died (a VMO's pages, a job's ledger record) and sweep what nothing can reach.
@@ -270,7 +314,7 @@ pub fn cleanup_keep(w: &mut World) -> kcore::object::Dirty {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
-                KObj::Job(id) => w.jobs.release(id),
+                KObj::Job(j) => w.jobs.release(j.id),
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
                     if let Some(v) = i.vector {
@@ -350,7 +394,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
         if let Some(KObj::Job(j)) = w.objs.get(id) {
-            jobs.push(*j);
+            jobs.push(j.id);
         }
         if let Some(j) = w.objs.job_of(id) {
             let bytes = w.objs.get(id).map_or(0, |o| o.charged_bytes());

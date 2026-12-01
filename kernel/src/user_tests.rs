@@ -24,7 +24,7 @@ fn free_frames() -> usize {
 /// The four terms of `free_frames_accounted`, for a leak report: (database, per-hart caches, kernel stacks, heap).
 fn frame_terms() -> (usize, usize, usize, usize) {
     (
-        crate::irq::without(|| kmem::get().mm.db.free_count()),
+        crate::irq::without(|| kmem::frames().mm().db.free_count()),
         kmem::cached_frames(),
         crate::kstack::frames_held(),
         crate::heap::frames_held(),
@@ -36,7 +36,7 @@ fn frame_terms() -> (usize, usize, usize, usize) {
 /// ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
 fn frame_extras() -> String {
     let fill: alloc::vec::Vec<usize> = (0..crate::smp::started().max(1))
-        .map(|i| crate::percpu::hart(i).frame_cache.len())
+        .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .collect();
     let (stacks, heap) = windows_walked();
     format!(
@@ -80,7 +80,8 @@ fn run(image: &[u8], arg: u64) -> Result<i32, String> {
 }
 
 /// How long a failed `no_process_or_vmo_survives_init` goes on watching the survivors before it says what is left (T278: slow or stuck),
-/// in ticks (milliseconds). Spent only on a failure.
+/// in ticks (milliseconds), and the timeout of the wait after init for the teardowns of what init left (T308: a wait on their event, woken
+/// by each teardown's last credit; the timeout only says a teardown is stuck, it is not what the check rests on). Spent only on a failure.
 const LEAK_RESAMPLE_TICKS: u64 = 5000;
 
 /// How long the teardowns of the processes left when init ends may take before the boot prints where each one is (T265: about 0.23 s for
@@ -251,7 +252,7 @@ pub fn run_all() -> Report {
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::irq::without(|| kmem::get().vmos.count());
+    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -279,11 +280,11 @@ pub fn run_all() -> Report {
     let (t0, left, sweeps0) = (thread::ticks(), user::process_count(), user::sweep_epoch());
     // (what the wait reads is the ledger: a process counts against the root job until its teardown's last step credits it; the record of
     // those on their way out is a diagnostic, printed when the storm is slow)
-    while (user::process_count() != 0 || user::job_ledger().1 != 0)
-        && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
-    {
-        thread::sleep_ns(MS);
-    }
+    // (T308: woken by each teardown's last credit, which is the event the ledger reading waits for; not a poll)
+    let _ = user::wait_for_teardowns(
+        || user::process_count() == 0 && user::job_ledger().1 == 0,
+        thread::now_ns().saturating_add(LEAK_RESAMPLE_TICKS.saturating_mul(MS)),
+    );
     let took = thread::ticks().wrapping_sub(t0);
     if took > SETTLE_BUDGET_TICKS {
         // (slower than a few times what a quiet host takes: say where each process is, so a slow stage names itself before any check fails)
@@ -351,7 +352,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && user::pager_leftovers() == 0
             && crate::fp::entry_count() == 0
-            && crate::irq::without(|| kmem::get().vmos.count()) == vmos_before
+            && crate::irq::without(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -369,7 +370,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers; (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
                 user::process_count(),
-                crate::irq::without(|| kmem::get().vmos.count()),
+                crate::irq::without(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 user::pager_leftovers(),
                 user::job_ledger(),
@@ -379,11 +380,10 @@ pub fn run_all() -> Report {
             // (T278: then wait a few seconds more and say what is left, so a teardown that is only slow is told from one that is stuck;
             // the check has failed already, on the counts above)
             let t0 = thread::ticks();
-            while (user::process_count() != 0 || user::dying::count() != 0)
-                && thread::ticks().wrapping_sub(t0) < LEAK_RESAMPLE_TICKS
-            {
-                thread::sleep_ns(10 * MS);
-            }
+            let _ = user::wait_for_teardowns(
+                || user::process_count() == 0 && user::dying::count() == 0,
+                thread::now_ns().saturating_add(LEAK_RESAMPLE_TICKS.saturating_mul(MS)),
+            );
             let _ = core::fmt::Write::write_fmt(
                 &mut crate::console::Console,
                 format_args!(

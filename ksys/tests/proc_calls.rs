@@ -181,9 +181,7 @@ impl W {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut self.tlb,
         };
         proc_call(n, a, &mut c).expect("handled")
@@ -205,9 +203,7 @@ fn calls_that_are_not_these_are_left_to_the_kernel() {
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
-        mm: &mut w.mm,
-        vmos: &mut w.vmos,
-        jobs: &mut w.jobs,
+        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         machine: &mut w.tlb,
     };
     assert!(proc_call(nr::PROCESS_CREATE, [0; 6], &mut c).is_none());
@@ -217,15 +213,25 @@ fn calls_that_are_not_these_are_left_to_the_kernel() {
 fn process_map_maps_into_the_target_and_charges_its_tables() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
-    let pages_before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let (pages_before, kb_before, frames_before) = (
+        w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        w.jobs.kernel_frames(),
+    );
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, W | R]);
-    let used = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
     let built = w.procs[&2].aspace.held_ref().table_pages();
     assert!(built >= 1, "the region's tables were built");
     assert_eq!(
-        used - pages_before,
-        built,
-        "exactly the tables built are charged to the target's job (T297)"
+        (
+            w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages) - pages_before,
+            w.jobs.usage(JobId::ROOT).unwrap().get(Resource::KernelBytes) - kb_before,
+            w.jobs.kernel_frames() - frames_before
+        ),
+        (0, built * 4096 + kcore::job::REGION_RECORD_BYTES, built),
+        "exactly the tables built are charged to the target's job (T297), in kernel bytes, as kernel frames (T254), beside the region's record"
     );
     // the target's memory shows it, the caller's does not
     let t = w.procs.get_mut(&2).unwrap();
@@ -388,26 +394,33 @@ fn process_map_of_a_stranger_vmo_must_be_committed_and_a_dead_target_is_refused(
 }
 
 #[test]
-fn process_map_over_the_page_limit_charges_nothing() {
+fn process_map_over_the_kernel_bytes_limit_charges_nothing() {
     let (mut w, ph) = world();
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: 4096,
                 ..Limits::UNLIMITED
             },
         )
         .unwrap();
     w.procs.get_mut(&2).unwrap().job = tight;
     let v = w.vmo(1, JobId::ROOT);
+    let frames = w.jobs.kernel_frames();
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
         Status::Quota,
-        "the page tables of the region (two) do not fit in one"
+        "the page tables of the region (two) do not fit in one page of kernel bytes (T254)"
     );
-    assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
+    assert_eq!(
+        (
+            w.jobs.usage(tight).unwrap().get(Resource::KernelBytes),
+            w.jobs.kernel_frames()
+        ),
+        (0, frames)
+    );
     assert_eq!(
         w.procs[&2].aspace.held_ref().table_pages(),
         0,
@@ -419,7 +432,13 @@ fn process_map_over_the_page_limit_charges_nothing() {
 fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     let (mut w, ph) = world();
     let v = w.vmo(2, JobId::ROOT);
-    let before = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let before = (
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        w.jobs.kernel_frames(),
+    );
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
     assert_eq!(
         w.err(nr::PROCESS_UNMAP, [ph, VA + 4096, 0, 0, 0, 0]),
@@ -435,7 +454,13 @@ fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     // (one for the pages, one more for the tables the unmap freed: a table can be reused at once, TLB2)
     assert_eq!((w.tlb.shootdowns, w.tlb.flushes), (2, 2));
     assert_eq!(
-        w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages),
+        (
+            w.jobs
+                .usage(JobId::ROOT)
+                .unwrap()
+                .get(Resource::KernelBytes),
+            w.jobs.kernel_frames()
+        ),
         before,
         "the table charge came back"
     );
@@ -1281,7 +1306,8 @@ fn map_info_walks_the_regions_and_a_protect_splits_and_merges_them() {
 fn the_tables_of_a_split_mapping_stay_charged_until_no_region_is_left_in_their_span() {
     let (mut w, ph) = world();
     let v = w.vmo(2, JobId::ROOT);
-    let pages = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    // (the tables are kernel bytes and the machine's kernel frames, T254)
+    let pages = |w: &W| w.jobs.kernel_frames();
     let base = pages(&w);
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R | W]);
     let charged = pages(&w) - base;
@@ -1359,32 +1385,36 @@ fn the_range_calls_stay_in_the_user_half_and_anywhere_checks_its_arguments_first
 
 fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
     let t = w.procs.get_mut(&pid).unwrap();
-    let b = copy_from_user(
+    let b = kcore::usercopy::copy_from_user_in(
         t.aspace.held_mut(),
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         va,
         1,
     )
     .unwrap()[0];
-    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+    ksys::cow_sync(
+        &mut w.procs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut w.tlb,
+    );
     b
 }
 
 fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     let t = w.procs.get_mut(&pid).unwrap();
-    copy_to_user(
+    kcore::usercopy::copy_to_user_in(
         t.aspace.held_mut(),
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         va,
         &[b],
     )
     .unwrap();
     // (what the kernel does after every call and fault)
-    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+    ksys::cow_sync(
+        &mut w.procs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut w.tlb,
+    );
 }
 
 #[test]
@@ -1479,7 +1509,10 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     // a job handle other than the source's job: a SNAPSHOT is refused, a PRIVATE child may be charged elsewhere
     let jh = {
         let p = w.procs.get_mut(&1).unwrap();
-        let obj = w.objs.create(ipc::KObj::Job(other));
+        let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
+            id: other,
+            no_processes: false,
+        }));
         p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap().0
     };
     assert_eq!(
@@ -1509,7 +1542,10 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
         let p = w.procs.get_mut(&1).unwrap();
         let mut n = 0;
         while p.handles.room() > 0 {
-            let obj = w.objs.create(ipc::KObj::Job(JobId::ROOT));
+            let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
+                id: JobId::ROOT,
+                no_processes: false,
+            }));
             p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap();
             n += 1;
         }
@@ -1523,6 +1559,92 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     assert_eq!(w.vmos.count(), vmos_before, "no VMO was made");
     assert!(!w.vmos.has_parent(id), "the source was not restructured");
     w.vmos.audit_families(true).unwrap();
+}
+
+/// OD213 (9), T307: a child made from a handle without WRITE is read-only (its handle has neither WRITE nor COMMIT, so nothing can write, commit,
+/// decommit or resize it, or map it writable) and is not charged its size, only its record as kernel bytes; a child made from a handle with
+/// WRITE has every VMO right and is charged its whole size, as before.
+#[test]
+fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let narrow = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let ro_src = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(&mut w.objs, abi::Handle(v), narrow)
+            .unwrap()
+            .0
+    };
+    let used = |w: &W| {
+        let u = w.jobs.usage(JobId::ROOT).unwrap();
+        (u.get(Resource::Pages), u.get(Resource::KernelBytes))
+    };
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    let before = used(&w);
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro_src, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c = c.unwrap();
+    assert_eq!(
+        used(&w),
+        (
+            before.0,
+            before.1 + ipc::OBJECT_BYTES + kcore::job::VMO_RECORD_BYTES
+        ),
+        "no pages and no index leaves: only the object and its record"
+    );
+    let r = rights_of(&w, c);
+    assert!(
+        !r.contains(Rights::WRITE) && !r.contains(Rights::COMMIT),
+        "{r:?}"
+    );
+    assert!(r.contains(narrow) && r.contains(Rights::EXECUTE), "{r:?}");
+    // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [c, 8 * 4096, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, c, VA, 0, 4096, W | R]),
+        Status::AccessDenied,
+        "no writable mapping"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, R]);
+    assert_eq!(byte(&mut w, 2, VA), 0);
+    // a child of the read-only child is read-only too (its handle has no WRITE)
+    let (gc, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert!(!rights_of(&w, gc.unwrap()).contains(Rights::WRITE));
+    assert_eq!(used(&w).0, before.0, "and costs no pages either");
+    // a SNAPSHOT from the narrow handle: the hidden node is charged for the frames it takes over, the child for nothing
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 2).unwrap();
+    let mid = used(&w);
+    let (s, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro_src, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    assert!(!rights_of(&w, s.unwrap()).contains(Rights::WRITE));
+    assert_eq!(
+        used(&w).0,
+        mid.0 + 2,
+        "two frames moved to the hidden node, and are charged to it"
+    );
+    // the full handle's child is charged its whole size and has every VMO right
+    let mid = used(&w);
+    let (full, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(used(&w).0, mid.0 + 4);
+    assert_eq!(rights_of(&w, full.unwrap()), Rights::VMO);
 }
 
 #[test]
@@ -1648,15 +1770,17 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                     // a touch: a write or a read through the process's address space, wherever it is mapped
                     let pid = if p == ph1 { 1 } else { 2 };
                     let t = w.procs.get_mut(&pid).unwrap();
-                    let _ = copy_to_user(
+                    let _ = kcore::usercopy::copy_to_user_in(
                         t.aspace.held_mut(),
-                        &mut w.mm,
-                        &mut w.vmos,
-                        &mut w.jobs,
+                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                         va,
                         &[step as u8],
                     );
-                    ksys::cow_sync(&mut w.procs, &mut w.mm, &mut w.vmos, &mut w.tlb);
+                    ksys::cow_sync(
+                        &mut w.procs,
+                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                        &mut w.tlb,
+                    );
                     (0, [0; 6])
                 }
                 _ => {
@@ -1812,11 +1936,12 @@ impl W {
     fn used(&self, job: JobId, r: Resource) -> u64 {
         self.jobs.usage(job).unwrap().get(r)
     }
-    /// (pages, kernel bytes, tables, records paid, regions, free frames) of process 2 and its job.
+    /// (the machine's kernel frames, kernel bytes, tables, records paid, regions, free frames) of process 2 and its job. (The tables are kernel
+    /// frames, in kernel bytes, T254; these worlds run no thread, so the kernel frames are the tables of their spaces.)
     fn held(&self, job: JobId) -> (u64, u64, u64, u64, usize, usize) {
         let a = self.procs[&2].aspace.held_ref();
         (
-            self.used(job, Resource::Pages),
+            self.jobs.kernel_frames(),
             self.used(job, Resource::KernelBytes),
             a.table_pages(),
             a.regions_paid(),
@@ -1839,7 +1964,11 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     let before = w.held(JobId::ROOT);
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
     let one = w.held(JobId::ROOT);
-    assert_eq!(one.1 - before.1, kcore::job::REGION_RECORD_BYTES);
+    assert_eq!(
+        one.1 - before.1,
+        kcore::job::REGION_RECORD_BYTES + (one.2 - before.2) * 4096,
+        "the record, and the tables in kernel bytes (T254)"
+    );
     assert_eq!((one.3 - before.3, one.4 - before.4), (1, 1));
     // a second mapping (other permissions: it does not merge) is a second record; unmapping a middle page splits it into two
     w.ok(nr::PROCESS_MAP, [ph, v, VA + 0x10_000, 0, 4 * 4096, R | W]);
@@ -1849,8 +1978,8 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     assert_eq!(three.3 - before.3, 3, "a record is paid for each region");
     assert_eq!(
         three.1 - before.1,
-        3 * kcore::job::REGION_RECORD_BYTES,
-        "and charged"
+        3 * kcore::job::REGION_RECORD_BYTES + (three.2 - before.2) * 4096,
+        "and charged, beside the tables"
     );
     w.ok(nr::PROCESS_UNMAP, [ph, VA + 0x10_000, 0, 0, 0, 0]);
     w.ok(
@@ -1859,20 +1988,20 @@ fn a_region_record_is_charged_as_kernel_bytes_and_given_back_when_the_region_goe
     );
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
     let end = w.held(JobId::ROOT);
-    assert_eq!(end.1, before.1, "every record came back");
+    assert_eq!(end.1, before.1, "every record and table came back");
     assert_eq!((end.3, end.4), (before.3, before.4));
 }
 
 #[test]
 fn the_kernel_bytes_limit_stops_a_dense_mapper_and_a_refusal_changes_nothing() {
     let (mut w, ph) = world();
-    // the kernel-bytes limit is an eighth of the page limit in bytes: room for a few records, and the page limit has pages to spare
+    // a kernel-bytes limit of its own: room for the shared tables (two) and four records, and no limit on pages
     let tight = w
         .jobs
         .create(
             JobId::ROOT,
             Limits {
-                pages: 8,
+                kernel_bytes: 2 * 4096 + 4 * kcore::job::REGION_RECORD_BYTES + 100,
                 ..Limits::UNLIMITED
             },
         )
@@ -1899,10 +2028,11 @@ fn the_kernel_bytes_limit_stops_a_dense_mapper_and_a_refusal_changes_nothing() {
         Some(Status::Quota),
         "stopped by the kernel-bytes limit"
     );
-    assert!((1..64).contains(&made), "{made} records fit");
-    assert!(
-        w.used(tight, Resource::Pages) < 8,
-        "the page limit was not what stopped it"
+    assert_eq!(made, 4, "{made} records fit");
+    assert_eq!(
+        w.used(tight, Resource::Pages),
+        0,
+        "the pages were not what stopped it"
     );
 }
 
@@ -1914,7 +2044,7 @@ fn a_region_made_and_then_refused_its_tables_is_unmade_with_its_record() {
         .create(
             JobId::ROOT,
             Limits {
-                pages: 1,
+                kernel_bytes: kcore::job::REGION_RECORD_BYTES + 4096,
                 ..Limits::UNLIMITED
             },
         )
@@ -1923,7 +2053,7 @@ fn a_region_made_and_then_refused_its_tables_is_unmade_with_its_record() {
     let v = w.vmo(1, JobId::ROOT);
     let before = w.held(tight);
     let tlb = (w.tlb.shootdowns, w.tlb.flushes);
-    // the record fits (the kernel-bytes limit is 512 bytes, the record 256), the region is made, its tables (two pages) do not fit in one page
+    // the record fits, the region is made, its tables (two pages) do not fit in the one page of kernel bytes left
     assert_eq!(
         w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4096, R]),
         Status::Quota
@@ -1947,9 +2077,7 @@ macro_rules! pctx {
             objs: &mut $w.objs,
             procs: &mut $w.procs,
             me: 1,
-            mm: &mut $w.mm,
-            vmos: &mut $w.vmos,
-            jobs: &mut $w.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs),
             machine: &mut $w.tlb,
         }
     };
@@ -1983,9 +2111,9 @@ fn a_large_mapping_builds_its_tables_in_bounded_slices_and_is_charged_exactly() 
     );
     let mid = w.held(JobId::ROOT);
     assert_eq!(
-        mid.2,
-        mid.0 - before.0,
-        "every table built is charged, and nothing else is"
+        (mid.2, mid.1 - before.1),
+        (mid.0 - before.0, mid.2 * 4096),
+        "every table built is charged, in kernel bytes, and nothing else is"
     );
     assert_eq!(mid.4, before.4, "no region yet: the mapping is made after");
     // the final call finds the tables built, and builds none
@@ -2022,8 +2150,8 @@ fn a_large_mapping_refused_part_way_gives_every_slice_back() {
         .create(
             JobId::ROOT,
             Limits {
-                // room for about one and a half slices of tables
-                pages: ksys::TABLE_CHUNK_PAGES / 512 * 3 / 2 + 2,
+                // room for about one and a half slices of tables, in kernel bytes (T254)
+                kernel_bytes: (ksys::TABLE_CHUNK_PAGES / 512 * 3 / 2 + 2) * 4096,
                 ..Limits::UNLIMITED
             },
         )
@@ -2182,4 +2310,254 @@ fn a_large_clone_is_planned_and_found_stale_when_its_source_changed() {
     );
     while !ksys::tables_undo_step(&mut pctx!(w), &mut plan) {}
     assert_eq!(w.held(JobId::ROOT).2, before.2);
+}
+
+// ---- T306: no access, REPLACE ----
+
+const REPLACE: u64 = abi::map_flags::REPLACE;
+const ANYWHERE: u64 = abi::map_flags::ANYWHERE;
+
+/// A read by a thread of process `pid` at `va`, or `None` when it faults.
+fn try_byte(w: &mut W, pid: u64, va: u64) -> Option<u8> {
+    let t = w.procs.get_mut(&pid).unwrap();
+    copy_from_user(
+        t.aspace.held_mut(),
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        va,
+        1,
+    )
+    .ok()
+    .map(|b| b[0])
+}
+
+#[test]
+fn a_mapping_with_no_permissions_has_no_access_until_a_protect_gives_it_some() {
+    let (mut w, ph) = world();
+    let buf = info_buffer(&mut w);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    // mapped with no permission bits: a region (map_info says so, perms 0, the ceiling the handle's), no translation, every access faults
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, 0]);
+    let (rec, _) = info(&mut w, buf, ph, VA);
+    assert_eq!((rec[0], rec[1], rec[2], rec[3]), (VA, 4 * 4096, 0, 0b111));
+    assert_eq!(
+        try_byte(&mut w, 2, VA),
+        None,
+        "a read of a no-access page faults"
+    );
+    let t = w.procs.get_mut(&2).unwrap();
+    assert!(
+        copy_to_user(
+            t.aspace.held_mut(),
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            VA,
+            b"x"
+        )
+        .is_err(),
+        "so does a write"
+    );
+    assert_eq!(
+        w.vmos.committed_pages(id),
+        Some(0),
+        "and nothing was committed for it"
+    );
+    // up: the pages are readable and writable
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, R | W, 0, 0]);
+    put(&mut w, 2, VA + 4096, 7);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 7);
+    // down to nothing over part of it: the translation goes (a shootdown, as for any downgrade), the contents stay with the VMO
+    let shot = w.tlb.shootdowns;
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, 0, 0, 0]);
+    assert_eq!(
+        w.tlb.shootdowns,
+        shot + 1,
+        "taking access away is shot down"
+    );
+    assert!(w.procs[&2]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, VA + 4096)
+        .is_none());
+    assert_eq!(try_byte(&mut w, 2, VA + 4096), None);
+    assert_eq!(
+        w.procs[&2].aspace.held_ref().region_count(),
+        3,
+        "split at the page"
+    );
+    // and back: the same page, the same byte, one region again
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R | W, 0, 0]);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 7);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+    // the bits that are not permissions are still refused
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph, VA, 4096, 8, 0, 0]),
+        Status::InvalidArgs
+    );
+    // (`unmap` of a no-access region goes like any other)
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, 0, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 0);
+}
+
+#[test]
+fn replace_swaps_a_range_for_the_new_mapping_and_keeps_the_rest() {
+    let (mut w, ph) = world();
+    let (v, old) = w.vmo_and_id(6, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 6 * 4096, R | W]);
+    for p in 0..6 {
+        put(&mut w, 2, VA + p * 4096, p as u8 + 1);
+    }
+    // a range in the middle: three regions, the middle the new VMO's (zeros), the edges as they were
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n, VA + 2 * 4096, 0, 2 * 4096, R | REPLACE],
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 3);
+    let got: Vec<u8> = (0..6).map(|p| byte(&mut w, 2, VA + p * 4096)).collect();
+    assert_eq!(got, [1, 2, 0, 0, 5, 6]);
+    assert_eq!(
+        w.vmos.committed_pages(old),
+        Some(6),
+        "the old VMO keeps its pages: the handle and the edges hold it (munmap's decommit is the library's)"
+    );
+    // over a hole and the end of a mapping at once, with no access: the range is one region of the new VMO
+    let n2 = w.vmo(4, JobId::ROOT);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n2, VA + 5 * 4096, 0, 4 * 4096, REPLACE],
+    );
+    assert_eq!(try_byte(&mut w, 2, VA + 5 * 4096), None);
+    assert_eq!(byte(&mut w, 2, VA + 4 * 4096), 5);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 4);
+    // over nothing at all: a plain map
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, n2, VA + 32 * 4096, 0, 4096, R | REPLACE],
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 5);
+    // the arguments: never with ANYWHERE, never in the stack arena, the checks of any map
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n2, 0, 0, 4096, R | REPLACE | ANYWHERE]
+        ),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n2, abi::user::STACK_ARENA_BASE, 0, 4096, R | REPLACE]
+        ),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, n2, VA, 0, 8 * 4096, R | REPLACE]),
+        Status::InvalidArgs,
+        "past the VMO's end"
+    );
+    // a refusal (the region limit, at what the space holds, so the split cannot be made) changes nothing
+    w.jobs.set_region_limit(JobId::ROOT, 5).unwrap();
+    let before = w.procs[&2].aspace.held_ref().regions_info();
+    assert_eq!(
+        w.err(
+            nr::PROCESS_MAP,
+            [ph, n, VA + 4096, 0, 4096, R | W | REPLACE]
+        ),
+        Status::Quota
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().regions_info(), before);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 2);
+}
+
+#[test]
+fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
+    let (mut w, ph) = world();
+    let v = w.vmo(4, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
+    put(&mut w, 2, VA + 4096, 9);
+    let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
+    let mut c = PCtx {
+        objs: &mut w.objs,
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        machine: &mut w.tlb,
+    };
+    let call = ksys::process_replace_begin(&mut c, a).expect("begins");
+    // (between the sections of the replacement: another call that touches the range waits, one beside it does not)
+    for (n, args) in [
+        (nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]),
+        (nr::PROCESS_UNMAP, [ph, VA + 2 * 4096, 4096, 0, 0, 0]),
+        (nr::PROCESS_PROTECT, [ph, VA + 4096, 4096, R, 0, 0]),
+        (nr::PROCESS_MAP, a),
+    ] {
+        assert_eq!(
+            proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
+            Status::ShouldWait,
+            "call {n} {args:x?}"
+        );
+    }
+    proc_call(nr::PROCESS_PROTECT, [ph, VA, 4096, R, 0, 0], &mut c)
+        .expect("handled")
+        .expect("beside the range");
+    ksys::process_replace_abort(&mut c, &call);
+    // given up: the old mapping as it was, and the calls go through
+    assert_eq!(byte(&mut w, 2, VA + 4096), 9);
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, R, 0, 0]);
+    assert_eq!(w.procs[&2].aspace.held_ref().region_count(), 1);
+    w.ok(nr::PROCESS_MAP, a);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 0);
+}
+
+#[test]
+fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_pages() {
+    // (T306 item 3, the C library's partial munmap of a mapping a forked child shares: the pages moved to the hidden node stay, and stay
+    // charged, while the child can read them; the source's own commitment of the range, and what its leaf holds, go)
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    // (both processes in the job: a child is made of a VMO of the caller's own job)
+    w.procs.get_mut(&1).unwrap().job = j;
+    w.procs.get_mut(&2).unwrap().job = j;
+    let (v, id) = w.vmo_and_id_with(4, j, true);
+    let pages = |w: &W| w.jobs.usage(j).unwrap().get(Resource::Pages);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+    assert_eq!(pages(&w), 4);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    put(&mut w, 1, VA + 4096, 8);
+    let (child, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    let child = child.unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, child, VA, 0, 4 * 4096, R]);
+    let shared = pages(&w);
+    // the source writes one page (its own copy, within the source's commitment), then gives back the first two: its commitment of the two
+    // pages goes, and the copy; the frames the hidden node holds for the child stay charged
+    put(&mut w, 1, VA, 70);
+    assert_eq!(
+        w.vmos.committed_pages(id),
+        Some(1),
+        "the source's leaf holds the page it wrote"
+    );
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 2 * 4096, 0, 0, 0]);
+    assert_eq!(w.vmos.committed_pages(id), Some(0));
+    assert_eq!(
+        pages(&w),
+        shared - 2,
+        "the decommit gave back the source's commitment of the two pages (the copy was made within it) and nothing the hidden node holds"
+    );
+    assert_eq!(
+        byte(&mut w, 2, VA),
+        7,
+        "the child keeps what the snapshot showed"
+    );
+    assert_eq!(byte(&mut w, 2, VA + 4096), 8);
 }

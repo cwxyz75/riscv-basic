@@ -111,6 +111,14 @@ struct KThread {
     detached: bool,
 }
 
+// T254: what a thread's entry in `Kernel::threads` and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
+// record (`kcore::job::KERNEL_THREAD_BYTES`, part of `THREAD_RECORD_BYTES`; the host measures the rest).
+const _: () = assert!(
+    kcore::job::btree_entry_bytes(core::mem::size_of::<Tid>(), core::mem::size_of::<KThread>())
+        + kcore::job::charged_bytes(core::mem::size_of::<Context>() as u64)
+        <= kcore::job::KERNEL_THREAD_BYTES
+);
+
 struct Kernel {
     threads: BTreeMap<Tid, KThread>,
     exits: Waiters2,
@@ -469,6 +477,16 @@ fn idle_main(_: usize) {
         {
             irq::off(crate::heap::service); // an idle hart is a safe point too
         }
+        // (T303, OD210: free kernel-stack slots past the mark are trimmed at this safe point, with no lock held: one batch, a shootdown each,
+        // then a fresh look, so that work which arrived meanwhile runs before the next batch)
+        if crate::kstack::needs_trim()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::off(crate::kstack::trim);
+            irq::restore(was);
+            continue;
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)
@@ -481,10 +499,13 @@ fn idle_main(_: usize) {
         // A long idle (the next event more than `SUSPEND_AFTER` away, or none) goes through the firmware's retentive suspend; a short
         // one, or firmware without it, uses `wfi` (PM2, KERNEL-V1-SPEC 5.5). Both return when an interrupt is pending, with interrupts
         // off, which is the point of the protocol above (the architecture resumes on any pending and individually enabled interrupt).
-        if idle_mode() == 0
-            && ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER))
-            && crate::smp::suspend_retentive()
-        {
+        let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
+        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
+        // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
+        if long && me.frame_cache.mirror() != 0 {
+            crate::kmem::flush_frame_cache();
+        }
+        if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
@@ -674,6 +695,12 @@ pub fn spawn_free(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) 
     spawn_with_affinity(name, prio, entry, arg, false, None)
 }
 
+/// (self-test) Create a thread that runs only on hart `hart`.
+#[cfg(not(feature = "release"))]
+pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
+    spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
+}
+
 fn spawn_with(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, detached: bool) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, detached, default_affinity())
 }
@@ -719,7 +746,7 @@ pub struct PreparedThread(crate::kstack::KStack);
 pub fn prepare_user_thread() -> Option<PreparedThread> {
     // (the donation graph's room for the thread, made now, where a refusal is NO_MEMORY with nothing done: the registration after the spawn takes it)
     pi_reserve_thread().ok()?;
-    crate::kstack::alloc().map(PreparedThread)
+    crate::kstack::alloc_for_user().map(PreparedThread)
 }
 
 /// Spawn a detached thread that may run on any hart, on the stack `prepare_user_thread` made.
@@ -1982,12 +2009,14 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`); CI runs the two as parallel jobs (TESTING.md, OD121)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
         13 => {
             if crate::dtb::boot_arg_present("shard=a") {
                 1
             } else if crate::dtb::boot_arg_present("shard=b") {
                 2
+            } else if crate::dtb::boot_arg_present("shard=x") {
+                5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
             } else if crate::dtb::boot_arg_present("shard=k") {
                 // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
                 if crate::dtb::boot_arg_present("kfast") {
@@ -2137,8 +2166,9 @@ pub fn report_threads(skip: &[Tid]) {
                     a = bottom;
                 }
                 while a < top && text.len() < REPORT_TEXT_WORDS {
-                    // SAFETY: `a` is word-aligned and inside `[bottom, top)` of a kernel-stack slot, whose pages are mapped read-write for as
-                    // long as the kernel runs (slots are never unmapped, `kstack.rs`), so the read is valid whatever the thread does. If the
+                    // SAFETY: `a` is word-aligned and inside `[bottom, top)` of a kernel-stack slot, whose pages are mapped read-write while its
+                    // `KStack` exists (a slot is unmapped only from the free list, by a trim, `kstack.rs`), and the stack is the thread record's,
+                    // held under the table lock this loop holds, so the read is valid whatever the thread does. If the
                     // thread was dispatched since the checks above, a concurrent write only makes the word stale, which the report prints as it
                     // is; the aliasing caveat of reading a live stack is the one `kstack.rs` records under T242.
                     let w = unsafe { core::ptr::read_volatile(a as *const u64) };

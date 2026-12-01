@@ -42,6 +42,7 @@ mod thread;
 mod user;
 #[cfg(any(not(feature = "release"), feature = "release-suite"))]
 mod user_tests;
+mod vmofam;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
@@ -167,7 +168,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         let _ = writeln!(
             out,
             "kernel page table active; {} frames free",
-            kmem::get().mm.db.free_count()
+            kmem::frames().mm().db.free_count()
         );
     }
     // S5a: start the other harts (they only idle and count interrupts until S5c).

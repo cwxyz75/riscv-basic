@@ -470,16 +470,28 @@ pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_in
     fseek(f, off, whence)
 }
 
-/// `mmap`, `munmap` and `mprotect` for anonymous memory (MM7), over `process_map` (ANYWHERE or the address of `MAP_FIXED`),
-/// `process_unmap` and `process_protect`: real mappings of a fresh VMO, zeroed, page aligned, unmapped or re-protected in whole pages
-/// or in part. `MAP_PRIVATE` and `MAP_SHARED` anonymous memory are the same thing here (one process); a file mapping gets `MAP_FAILED`
-/// and `ENOSYS` (S11-MMAP). `PROT_NONE` is not available (the kernel's mappings always read; guard pages: ENOSYS), nor is writable
-/// with executable (`EINVAL`: M2). Memory is committed **at once** (T297, OD192: the VMO is charged its whole size when it is made, so a touch never
-/// fails and never ends the program; a mapping the job or the machine cannot pay for is `MAP_FAILED` with `ENOMEM`), and a partial `munmap` frees the pages only when the whole mapping has gone
-/// (the VMO is not kept). A mapping can be no larger than what the job and the machine can promise; a size the kernel refuses is `ENOMEM`. `MAP_FIXED`
-/// unmaps what is in the range before it maps, so a mapping that then fails for want of memory has lost the range (POSIX allows that for
-/// errors other than `EINVAL`); every argument error is found before anything is unmapped.
+/// `mmap`, `munmap` and `mprotect` for anonymous memory (MM7, T306), over `process_map` (ANYWHERE, or REPLACE at the address of `MAP_FIXED`),
+/// `process_unmap` and `process_protect`, and the VMOs behind them: real mappings of a fresh **RESERVE** VMO, zeroed, page aligned, unmapped or
+/// re-protected in whole pages or in part. `MAP_PRIVATE` and `MAP_SHARED` anonymous memory are the same thing here (one process); a file mapping
+/// gets `MAP_FAILED` and `ENOSYS` (S11-MMAP). Writable with executable is `EINVAL` (M2).
+///
+/// - **Memory is committed at once** (OD192 (7)): `mmap` commits the whole VMO before it maps it (`vmo_commit`), so a touch never fails and never
+///   ends the program; a mapping the job or the machine cannot pay for is `MAP_FAILED` with `ENOMEM`, and nothing was mapped.
+/// - **`PROT_NONE`** (NT's `PAGE_NOACCESS`, OD209) maps with no permissions: a guard page, which faults on any access (SIGSEGV) and costs no frame
+///   (nothing of its VMO is committed). `mprotect` that gives such a range access commits it first.
+/// - **A partial `munmap` gives the memory back** (NT's `MEM_DECOMMIT`, OD211): the library keeps each mapping's VMO handle in a table of the
+///   pieces of its mappings, and decommits what a `munmap` (or a `MAP_FIXED` over it) took, which credits the job; the handle is closed with the
+///   last piece of its VMO.
+/// - **`MAP_FIXED` is atomic** (`process_map` with REPLACE, KERNEL-V1-SPEC 3.5 as amended 2026-11-30): a sibling thread sees the old mapping or the
+///   new one, never a hole, and a mapping that is refused (`ENOMEM`) leaves the old one and its contents as they were. A range over more than
+///   the kernel replaces at once (`TOO_BIG`: more than 64 mappings in it) is replaced in parts, each of them atomic; a refusal of a later part
+///   leaves the earlier parts replaced (POSIX allows it of a failed `MAP_FIXED`), and the table records them.
+/// - **`EAGAIN`**: a call on a range another thread of the process keeps replacing, unmapping or protecting is tried again a bounded number of
+///   times (the kernel's SHOULD_WAIT), then refused with `EAGAIN`; nothing changed.
 const PAGE: usize = 4096;
+
+/// The most `vmo_commit` takes in one call (`SYSCALLS.md`: larger is TOO_BIG).
+const COMMIT_CHUNK: u64 = 1024 * 4096;
 
 /// The process's own handle, fetched once (every `process_self` call makes a new handle).
 fn my_process() -> Option<u64> {
@@ -507,10 +519,13 @@ fn my_process() -> Option<u64> {
     }
 }
 
-/// The `process_map` flags of a POSIX `prot`: `None` when it asks for something the kernel does not do.
+/// The `process_map` flags of a POSIX `prot` (`PROT_NONE` is no permissions): `None` when it asks for something the kernel does not do.
 fn map_flags(prot: c_int) -> Option<u64> {
-    if prot & !7 != 0 || prot == 0 {
+    if prot & !7 != 0 {
         return None;
+    }
+    if prot == 0 {
+        return Some(0);
     }
     Some(1 | u64::from(prot & 2 != 0) << 1 | u64::from(prot & 4 != 0) << 2)
 }
@@ -522,8 +537,131 @@ fn mem_errno(status: i32) -> c_int {
         Some(Status::NoMemory) | Some(Status::Quota) | Some(Status::TooBig) => 12,
         Some(Status::AccessDenied) => 13,
         Some(Status::InvalidArgs) => 22,
+        Some(Status::ShouldWait) => 11, // (EAGAIN: `again` gave up)
         _ => 12,
     }
+}
+
+/// How many times `again` makes a call the kernel answers SHOULD_WAIT.
+const AGAIN_TRIES: u32 = 256;
+
+/// A call made again while the kernel answers SHOULD_WAIT (a range another thread is replacing, T306: that call ends soon), at most `AGAIN_TRIES`
+/// times with a yield between; then the SHOULD_WAIT is the answer (`EAGAIN`: the program's own threads keep the range busy).
+fn again(mut f: impl FnMut() -> rt::Ret) -> rt::Ret {
+    let mut tries = 1;
+    loop {
+        let r = f();
+        if tries >= AGAIN_TRIES
+            || rt::abi::status::Status::from_code(r.status)
+                != Some(rt::abi::status::Status::ShouldWait)
+        {
+            return r;
+        }
+        tries += 1;
+        rt::sys::thread_yield();
+    }
+}
+
+/// One piece of a mapping `mmap` made: `len` bytes at `base`, which are the bytes of VMO `vmo` from `off`; `committed` when they are (a `PROT_NONE`
+/// piece is not until an `mprotect` gives it access).
+#[derive(Clone, Copy)]
+struct Piece {
+    base: usize,
+    len: usize,
+    off: u64,
+    vmo: u64,
+    committed: bool,
+}
+
+/// The pieces of the mappings `mmap` made, by address, none overlapping. A thread that changes the mappings holds the lock across its kernel
+/// calls, so the table and the address space agree whenever it is free.
+static MAPS: rt::sync::Mutex<alloc::vec::Vec<Piece>> = rt::sync::Mutex::new(alloc::vec::Vec::new());
+
+/// Commit `[off, off + len)` of `vmo`, in chunks the kernel takes; on a refusal the chunks committed are given back. The status, 0 when done.
+fn commit(vmo: u64, off: u64, len: u64) -> i32 {
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(COMMIT_CHUNK);
+        let r = rt::sys::vmo_commit(vmo, off + done, n);
+        if r.status != 0 {
+            if done > 0 {
+                again(|| rt::sys::vmo_decommit(vmo, off, done));
+            }
+            return r.status;
+        }
+        done += n;
+    }
+    0
+}
+
+/// Room for `n` more pieces in the table (a cut in the middle of a piece makes two of it), or `ENOMEM`.
+fn room(maps: &mut alloc::vec::Vec<Piece>, n: usize) -> bool {
+    maps.try_reserve(n).is_ok()
+}
+
+/// What a `cut` of `[lo, hi)` gives back is listed in: room for one entry a piece the range touches, made before the kernel call (`None`: no
+/// memory, `ENOMEM` with nothing changed), so that the cut after it cannot fail.
+fn gone_room(maps: &[Piece], lo: usize, hi: usize) -> Option<alloc::vec::Vec<(u64, u64, u64)>> {
+    let n = maps
+        .iter()
+        .filter(|p| p.base < hi && p.base + p.len > lo)
+        .count();
+    let mut gone = alloc::vec::Vec::new();
+    gone.try_reserve_exact(n).ok()?;
+    Some(gone)
+}
+
+/// Take `[lo, hi)` out of the table (the range is unmapped already, or replaced): the pieces in it go, those across its edges are cut, and the
+/// VMO pages behind what went are given back, by decommit while another piece of the VMO is left, by closing its handle when none is. The table
+/// has room for two more pieces (`room`) and `gone` for every piece the range touches (`gone_room`, with the table as it is now).
+fn cut(
+    maps: &mut alloc::vec::Vec<Piece>,
+    mut gone: alloc::vec::Vec<(u64, u64, u64)>,
+    lo: usize,
+    hi: usize,
+) {
+    let mut i = 0;
+    while i < maps.len() {
+        let p = maps[i];
+        let (s, e) = (p.base, p.base + p.len);
+        if e <= lo || s >= hi {
+            i += 1;
+            continue;
+        }
+        let (a, b) = (s.max(lo), e.min(hi));
+        // (the room was made by `gone_room`: this push does not allocate)
+        gone.push((p.vmo, p.off + (a - s) as u64, (b - a) as u64));
+        let head = (a > s).then_some(Piece { len: a - s, ..p });
+        let tail = (b < e).then_some(Piece {
+            base: b,
+            len: e - b,
+            off: p.off + (b - s) as u64,
+            ..p
+        });
+        maps.remove(i);
+        if let Some(t) = tail {
+            maps.insert(i, t);
+        }
+        if let Some(h) = head {
+            maps.insert(i, h);
+        }
+        i += usize::from(head.is_some()) + usize::from(tail.is_some());
+    }
+    for (k, &(vmo, off, len)) in gone.iter().enumerate() {
+        if maps.iter().any(|p| p.vmo == vmo) {
+            again(|| rt::sys::vmo_decommit(vmo, off, len));
+        } else if !gone[..k].iter().any(|g| g.0 == vmo) {
+            // (the last piece of it, closed once however many pieces of it went: the handle goes, and with the mapping gone too the VMO and
+            // every page of it)
+            rt::sys::handle_close(vmo);
+        }
+    }
+}
+
+/// Where `p` goes in the table (it is sorted by address).
+fn insert(maps: &mut alloc::vec::Vec<Piece>, p: Piece) {
+    let at = maps.partition_point(|q| q.base < p.base);
+    maps.insert(at, p);
 }
 
 #[no_mangle]
@@ -550,11 +688,11 @@ pub extern "C" fn mmap(
         return failed;
     }
     let Some(pf) = map_flags(prot) else {
-        crate::errno::set(if prot == 0 { 38 } else { 22 });
+        crate::errno::set(22);
         return failed;
     };
     if pf & 6 == 6 {
-        crate::errno::set(22); // (writable and executable: M2; found before anything is unmapped)
+        crate::errno::set(22); // (writable and executable: M2; found before anything changes)
         return failed;
     }
     let Some(size) = len.checked_add(PAGE - 1).map(|n| n / PAGE * PAGE) else {
@@ -570,45 +708,120 @@ pub extern "C" fn mmap(
         crate::errno::set(12);
         return failed;
     };
-    let v = rt::sys::vmo_create_bytes(size as u64, 0, 0);
+    let v = rt::sys::vmo_create_bytes(size as u64, 0, rt::abi::vmo_flags::RESERVE);
     if v.status != 0 {
         // (including a size over the cap: what callers expect is ENOMEM)
         crate::errno::set(12);
         return failed;
     }
     let vmo = v.a1 as u64;
-    if fixed {
-        // (a fixed mapping replaces what is there)
-        let r = rt::sys::process_unmap_range(me, addr as u64, size as u64);
-        if r.status != 0 {
+    // committed whole before it is mapped (a guard mapping is not: it is never touched)
+    if pf != 0 {
+        let st = commit(vmo, 0, size as u64);
+        if st != 0 {
             rt::sys::handle_close(vmo);
-            crate::errno::set(mem_errno(r.status));
+            crate::errno::set(mem_errno(st));
             return failed;
         }
+    }
+    let mut maps = MAPS.lock();
+    // (a replacement may cut a piece in two, and adds one: room first, so nothing fails once the mapping is made)
+    let gone = if fixed {
+        gone_room(&maps, addr as usize, (addr as usize).saturating_add(size))
+    } else {
+        Some(alloc::vec::Vec::new())
+    };
+    let (true, Some(gone)) = (room(&mut maps, 3), gone) else {
+        drop(maps);
+        rt::sys::handle_close(vmo);
+        crate::errno::set(12);
+        return failed;
+    };
+    if fixed {
+        // (atomic: what is there stays until the new mapping takes its place, and stays as it was if the new one is refused)
+        let (done, st) = replace(me, vmo, addr as usize, 0, size, pf);
+        if done > 0 {
+            // (a part of a range too big to replace at once: what was replaced is the new mapping's, the rest of its VMO goes)
+            if done < size {
+                again(|| rt::sys::vmo_decommit(vmo, done as u64, (size - done) as u64));
+            }
+            let base = addr as usize;
+            cut(&mut maps, gone, base, base + done);
+            insert(
+                &mut maps,
+                Piece {
+                    base,
+                    len: done,
+                    off: 0,
+                    vmo,
+                    committed: pf != 0,
+                },
+            );
+        }
+        if st != 0 {
+            drop(maps);
+            if done == 0 {
+                rt::sys::handle_close(vmo);
+            }
+            crate::errno::set(mem_errno(st));
+            return failed;
+        }
+        return addr;
     }
     let r = rt::sys::process_map(
         me,
         vmo,
-        if fixed { addr as u64 } else { 0 },
+        0,
         0,
         size as u64,
-        if fixed {
-            pf
-        } else {
-            pf | rt::abi::map_flags::ANYWHERE
-        },
+        pf | rt::abi::map_flags::ANYWHERE,
     );
-    // (the mapping holds the VMO: the handle is not needed)
-    rt::sys::handle_close(vmo);
     if r.status != 0 {
+        drop(maps);
+        rt::sys::handle_close(vmo);
         crate::errno::set(mem_errno(r.status));
         return failed;
     }
-    if fixed {
-        addr
-    } else {
-        r.a1 as usize as *mut c_void
+    let base = r.a1 as usize;
+    insert(
+        &mut maps,
+        Piece {
+            base,
+            len: size,
+            off: 0,
+            vmo,
+            committed: pf != 0,
+        },
+    );
+    base as *mut c_void
+}
+
+/// `MAP_FIXED`: `[at, at + len)` replaced by VMO `vmo` from `off` (`process_map` with REPLACE). A range the kernel will not replace at once
+/// (TOO_BIG: it takes too many mappings away in one section) is replaced in halves, in order. Returns how many bytes from `at` were replaced and the
+/// status of the refusal that stopped it (0 when the whole range was).
+fn replace(me: u64, vmo: u64, at: usize, off: usize, len: usize, pf: u64) -> (usize, i32) {
+    let r = again(|| {
+        rt::sys::process_map(
+            me,
+            vmo,
+            at as u64,
+            off as u64,
+            len as u64,
+            pf | rt::abi::map_flags::REPLACE,
+        )
+    });
+    if rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::TooBig)
+        || len <= PAGE
+    {
+        return (if r.status == 0 { len } else { 0 }, r.status);
     }
+    let half = len / PAGE / 2 * PAGE;
+    let (a, st) = replace(me, vmo, at, off, half, pf);
+    if st != 0 {
+        return (a, st);
+    }
+    let (b, st) = replace(me, vmo, at + half, off + half, len - half, pf);
+    (half + b, st)
 }
 
 #[no_mangle]
@@ -625,11 +838,21 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
         crate::errno::set(12);
         return -1;
     };
-    let r = rt::sys::process_unmap_range(me, addr as u64, size as u64);
+    let mut maps = MAPS.lock();
+    // (the cut below may split a piece in two, and lists what it gives back)
+    let lo = addr as usize;
+    let gone = gone_room(&maps, lo, lo.saturating_add(size));
+    let (true, Some(gone)) = (room(&mut maps, 2), gone) else {
+        crate::errno::set(12);
+        return -1;
+    };
+    let r = again(|| rt::sys::process_unmap_range(me, addr as u64, size as u64));
     if r.status != 0 {
         crate::errno::set(mem_errno(r.status));
         return -1;
     }
+    // the pages unmapped are given back (a partial munmap frees what it took, not only the last one)
+    cut(&mut maps, gone, lo, lo.saturating_add(size));
     0
 }
 
@@ -644,7 +867,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         return -1;
     }
     let Some(pf) = map_flags(prot) else {
-        crate::errno::set(if prot == 0 { 38 } else { 22 });
+        crate::errno::set(22);
         return -1;
     };
     if pf & 6 == 6 {
@@ -655,8 +878,63 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         crate::errno::set(12);
         return -1;
     };
-    let r = rt::sys::process_protect(me, addr as u64, size as u64, pf);
+    let (lo, hi) = (addr as usize, (addr as usize).saturating_add(size));
+    let mut maps = MAPS.lock();
+    // access to a guard range: its pages are committed first (a touch of a page that is not ends the program), the pieces split where the
+    // range cuts them so that each knows whether it is committed
+    let mut fresh: alloc::vec::Vec<Piece> = alloc::vec::Vec::new();
+    if pf != 0 {
+        let mut i = 0;
+        while i < maps.len() {
+            let p = maps[i];
+            let (s, e) = (p.base, p.base + p.len);
+            if p.committed || e <= lo || s >= hi {
+                i += 1;
+                continue;
+            }
+            let (a, b) = (s.max(lo), e.min(hi));
+            if !room(&mut maps, 2) || fresh.try_reserve(1).is_err() {
+                undo_commits(&mut maps, &fresh);
+                crate::errno::set(12);
+                return -1;
+            }
+            let mid = Piece {
+                base: a,
+                len: b - a,
+                off: p.off + (a - s) as u64,
+                committed: true,
+                ..p
+            };
+            let st = commit(p.vmo, mid.off, mid.len as u64);
+            if st != 0 {
+                undo_commits(&mut maps, &fresh);
+                crate::errno::set(mem_errno(st));
+                return -1;
+            }
+            fresh.push(mid);
+            maps.remove(i);
+            if b < e {
+                maps.insert(
+                    i,
+                    Piece {
+                        base: b,
+                        len: e - b,
+                        off: p.off + (b - s) as u64,
+                        ..p
+                    },
+                );
+            }
+            maps.insert(i, mid);
+            if a > s {
+                maps.insert(i, Piece { len: a - s, ..p });
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    let r = again(|| rt::sys::process_protect(me, addr as u64, size as u64, pf));
     if r.status != 0 {
+        undo_commits(&mut maps, &fresh);
         // (the range is not all mapped: POSIX says ENOMEM; the other refusals are the kernel's own codes)
         crate::errno::set(if r.status == -4 {
             12
@@ -666,6 +944,17 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         return -1;
     }
     0
+}
+
+/// An `mprotect` that was refused gives back what it committed: those pieces are guard pieces again (the split pieces stay split; each is
+/// still a piece of its VMO).
+fn undo_commits(maps: &mut [Piece], fresh: &[Piece]) {
+    for f in fresh {
+        again(|| rt::sys::vmo_decommit(f.vmo, f.off, f.len as u64));
+        if let Some(p) = maps.iter_mut().find(|p| p.base == f.base) {
+            p.committed = false;
+        }
+    }
 }
 /// No call that sets file times (the file protocol has none yet: work item T134).
 #[no_mangle]

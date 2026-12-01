@@ -145,13 +145,14 @@ impl HandleTable {
     }
 
     /// The memory the table's two vectors hold, in bytes: their capacity, not their length (they grow by doubling, and the memory is held
-    /// whether or not it is used).
+    /// whether or not it is used), each block as the allocator charges it (`job::charged_bytes`: its size class, or its run of frames; T254).
     pub fn slot_bytes(&self) -> u64 {
         const SLOT: u64 = core::mem::size_of::<Slot>() as u64;
         const FREE: u64 = core::mem::size_of::<u32>() as u64;
-        (self.slots.capacity() as u64)
-            .saturating_mul(SLOT)
-            .saturating_add((self.free.capacity() as u64).saturating_mul(FREE))
+        crate::job::charged_bytes((self.slots.capacity() as u64).saturating_mul(SLOT))
+            .saturating_add(crate::job::charged_bytes(
+                (self.free.capacity() as u64).saturating_mul(FREE),
+            ))
     }
 
     /// Bytes of growth charged so far.

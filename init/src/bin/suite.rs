@@ -126,6 +126,335 @@ fn detail(what: &str) -> Detail {
     d
 }
 
+/// T304 (T204): the takes of the three memory locks (`VMO`, `JOBS`, `FRAME`) on the calling hart, as `debug_stat` 241 to 243 give them, with the
+/// hart they were read on (`None` when the three readings were not all on one hart).
+fn mem_takes_here() -> Option<(u64, [u64; 3])> {
+    let r = [
+        sys::debug_stat(241),
+        sys::debug_stat(242),
+        sys::debug_stat(243),
+    ];
+    let hart = r[0] >> 56;
+    if r.iter().any(|v| v >> 56 != hart) {
+        return None;
+    }
+    let low = (1u64 << 56) - 1;
+    Some((hart, [r[0] & low, r[1] & low, r[2] & low]))
+}
+
+/// The memory-lock takes `f` cost on the hart it ran on, over up to eight attempts: each attempt whose readings before and after were on one
+/// hart gives its takes (`VMO`, `JOBS`, `FRAME`); `accept` says whether an attempt is good enough to stop at. The attempts allow for a thread
+/// moved between harts and for another thread's takes on the same hart (a timer's work, a heap growth), which can only add takes: the takes of
+/// the calls themselves are the least an attempt reads. `Err` when no attempt stayed on one hart.
+fn mem_takes_of(
+    mut f: impl FnMut() -> Outcome,
+    accept: impl Fn(&[u64; 3]) -> bool,
+) -> Result<[u64; 3], Detail> {
+    let mut best: Option<[u64; 3]> = None;
+    for _ in 0..8 {
+        let Some((h0, before)) = mem_takes_here() else {
+            continue;
+        };
+        f()?;
+        let Some((h1, after)) = mem_takes_here() else {
+            continue;
+        };
+        if h0 != h1 {
+            continue;
+        }
+        let d = [
+            after[0].wrapping_sub(before[0]),
+            after[1].wrapping_sub(before[1]),
+            after[2].wrapping_sub(before[2]),
+        ];
+        if best.is_none_or(|b| d.iter().sum::<u64>() < b.iter().sum::<u64>()) {
+            best = Some(d);
+        }
+        if accept(&d) {
+            return Ok(d);
+        }
+    }
+    best.ok_or_else(|| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_str(&mut d, "no attempt stayed on one hart");
+        d
+    })
+}
+
+/// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
+/// event, and a thousand `event_signal`s, cost no take of `VMO`, `JOBS` or `FRAME` on the caller's hart (`debug_stat` 241 to 243, counted by
+/// the locks' own acquire hook, so a side door to memory is seen too). A release kernel counts nothing and answers 0.
+fn handle_calls_take_no_memory_lock() -> Outcome {
+    let e = event()?;
+    // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    let none = |d: &[u64; 3]| *d == [0, 0, 0];
+    // the positive control: a call over memory is seen on all three counters (a counter that never moves would make the zeros below vacuous)
+    let byte = [1u8];
+    let control = mem_takes_of(
+        || {
+            for _ in 0..10 {
+                let v = vmo(1)?;
+                ensure_eq!(
+                    st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
+                    Some(S::Ok),
+                    "a write that commits a page"
+                );
+                ok(sys::handle_close(v), "close the VMO")?;
+            }
+            Ok(())
+        },
+        |d| d.iter().all(|&t| t > 0),
+    )?;
+    ensure!(
+        control.iter().all(|&t| t >= 10),
+        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 each",
+        control
+    );
+    let handles = mem_takes_of(
+        || {
+            for _ in 0..1000 {
+                let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+                ok(sys::handle_close(d), "close")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        handles,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 handle_duplicate and handle_close"
+    );
+    let signals = mem_takes_of(
+        || {
+            for i in 0..1000u32 {
+                ok(sys::event_signal(e, 1 << 24, (i & 1) << 24), "event_signal")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        signals,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 event_signal"
+    );
+    let reads = mem_takes_of(
+        || {
+            for _ in 0..1000 {
+                sys::object_signals(e);
+                ok(sys::object_info(e), "object_info")?;
+            }
+            Ok(())
+        },
+        none,
+    )?;
+    ensure_eq!(
+        reads,
+        [0, 0, 0],
+        "takes of VMO, JOBS, FRAME by 1000 object_signals and object_info"
+    );
+    ok(sys::handle_close(e), "close the event")?;
+    Ok(())
+}
+
+/// The waits for the lock of the family of VMO `v` since it was made (`debug_stat` 248; all ones for a handle that is not a VMO's).
+fn family_spins_of(v: u64) -> u64 {
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 248, v as usize, 0, 0, 0],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// Four family workers (`crash` mode 112, a process each, so no two share an address-space lock), worker `i` on `vmos[i]`, until each has
+/// reported `rounds` rounds or 30 s passed; then they are killed. `Err` when one could not be started, ended by itself (it was refused a call)
+/// or made no progress.
+fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
+    let mut kids: Vec<(u64, u64)> = Vec::new();
+    let mut r = Ok(());
+    for &v in &vmos {
+        let sent = launch(112).and_then(|(p, ch)| {
+            kids.push((p, ch));
+            let d = ok(
+                sys::handle_duplicate(v, Rights::SAME.0),
+                "duplicate the VMO",
+            )?
+            .a1 as u64;
+            ensure_eq!(
+                st(sys::channel_write(ch, b"vmo!".as_ptr(), 4, &d, 1)),
+                Some(S::Ok),
+                "send a worker its VMO"
+            );
+            Ok(())
+        });
+        if let Err(e) = sent {
+            r = Err(e);
+            break;
+        }
+    }
+    let mut made = [0u64; 4];
+    let until = sys::clock_get() + 30_000;
+    while r.is_ok() && made.iter().any(|&m| m < rounds) && sys::clock_get() < until {
+        for (i, &(p, ch)) in kids.iter().enumerate() {
+            let mut buf = [0u8; 8];
+            while sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0).status == 0 {
+                made[i] = u64::from_le_bytes(buf);
+            }
+            let info = sys::process_info(p);
+            if r.is_ok() && i == 0 {
+                // (the ledger's audit while the four work: every section publishes its family's totals with FRAME held, so a reading at
+                // any moment balances, not only at rest)
+                let a = sys::debug_stat(230);
+                if a != 0 {
+                    let mut d = Detail::new();
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut d,
+                        format_args!("the audit while the family workers ran: {a}"),
+                    );
+                    r = Err(d);
+                }
+            }
+            if r.is_ok() && st(info) != Some(S::BadState) {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut d,
+                    format_args!(
+                        "family worker {i} ended by itself with {} (crash mode 112's codes) after {} rounds",
+                        info.a1 as i64, made[i]
+                    ),
+                );
+                r = Err(d);
+            }
+        }
+        nap_ticks(5);
+    }
+    for (p, ch) in kids {
+        let _ = sys::process_kill(p, 9);
+        let _ = wait_ended(p, 2000);
+        sys::handle_close(ch);
+        sys::handle_close(p);
+    }
+    r?;
+    ensure!(
+        made.iter().all(|&m| m >= rounds),
+        "the family workers made {made:?} rounds in 30 s, not {rounds} each"
+    );
+    Ok(())
+}
+
+/// T305 B (KERNEL-V1-SPEC 4.3): one lock per VMO family, so unrelated VMOs do not contend. Four processes (one per hart at four harts), each on
+/// a VMO of its own, fault in fresh pages of it, write and read a page of it from a buffer on their own stacks, and decommit it, round after
+/// round: the lock of none of the four families is ever found taken (`debug_stat` 248, counted by the family's lock itself). Processes, not
+/// threads: the threads of one process take its address-space lock before any family's, which would keep them apart whatever the families
+/// did. The control: the same four processes on one VMO do find its lock taken (required at two harts or more; at one hart a spin lock is
+/// never found taken, as no section is preempted). The ledger's audit balances before, while the workers run, between and after
+/// (`debug_stat` 230), and at the end every family's cell that went is freed (250 meets 249).
+fn unrelated_families_do_not_contend() -> Outcome {
+    let harts = job_use(root_job()?, 7)?.0;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let families = sys::debug_stat(249);
+    let mut vmos = [0u64; 4];
+    let mut r = Ok(());
+    for v in &mut vmos {
+        match vmo(8) {
+            Ok(h) => *v = h,
+            Err(e) => {
+                r = Err(e);
+                break;
+            }
+        }
+    }
+    let r = r.and_then(|()| {
+        ensure!(
+            sys::debug_stat(249) >= families + 4,
+            "four VMOs made {} families, not four",
+            sys::debug_stat(249).wrapping_sub(families)
+        );
+        run_family_workers(vmos, 64)?;
+        let spins = vmos.map(family_spins_of);
+        ensure_eq!(
+            spins,
+            [0; 4],
+            "waits for the four unrelated families' locks"
+        );
+        ensure_eq!(sys::debug_stat(230), 0, "the audit between");
+        // the control: the four on one VMO (its family's waits were 0 above)
+        let shared = [vmos[0]; 4];
+        if harts >= 2 {
+            let until = sys::clock_get() + 60_000;
+            while family_spins_of(vmos[0]) == 0 {
+                ensure!(
+                    sys::clock_get() < until,
+                    "four processes on one VMO at {harts} harts never found its family's lock taken: the count would not see contention"
+                );
+                run_family_workers(shared, 64)?;
+            }
+            println!(
+                "families: the control found its family's lock taken {} times",
+                family_spins_of(vmos[0])
+            );
+        } else {
+            run_family_workers(shared, 16)?;
+        }
+        Ok(())
+    });
+    for v in vmos {
+        if v != 0 {
+            sys::handle_close(v);
+        }
+    }
+    r?;
+    nap(10)?; // (what the closes hand on is released with no lock held)
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    // every family that went has its cell freed (`debug_stat` 250, the cells on the heap, meets 249, the families alive, once the last pins
+    // are given back): a pin left behind is a cell kept for ever
+    let until = sys::clock_get() + 5_000;
+    while sys::debug_stat(250) != sys::debug_stat(249) {
+        ensure!(
+            sys::clock_get() < until,
+            "{} family cells on the heap for {} families alive: a cell kept after its family went",
+            sys::debug_stat(250),
+            sys::debug_stat(249)
+        );
+        nap(10)?;
+    }
+    Ok(())
+}
+
+/// T304: `channel_create` takes `JOBS` (its objects are charged to the caller's job) and neither `VMO` nor `FRAME`; closing the two ends takes
+/// none of them.
+fn channel_create_takes_only_the_job_ledger() -> Outcome {
+    let (a, b) = channel()?;
+    ok(sys::handle_close(a), "close")?;
+    ok(sys::handle_close(b), "close")?;
+    let d = mem_takes_of(
+        || {
+            for _ in 0..100 {
+                let (a, b) = channel()?;
+                ok(sys::handle_close(a), "close")?;
+                ok(sys::handle_close(b), "close")?;
+            }
+            Ok(())
+        },
+        |d| d[0] == 0 && d[2] == 0,
+    )?;
+    ensure_eq!(d[0], 0, "takes of VMO by 100 channel_create");
+    ensure_eq!(d[2], 0, "takes of FRAME by 100 channel_create");
+    ensure!(
+        d[1] >= 100,
+        "100 channel_create took JOBS {} times, not at least once each",
+        d[1]
+    );
+    Ok(())
+}
+
 fn channel() -> Result<(u64, u64), Detail> {
     let r = ok(sys::channel_create(), "channel_create")?;
     Ok((r.a1 as u64, r.a2 as u64))
@@ -1041,7 +1370,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 8, 0)),
+        st(sys::object_wait(e, 1 << 9, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -2133,18 +2462,33 @@ fn launch_image_with(
     } else {
         ok(sys::process_create_in(job), "process_create_in")?.a1 as u64
     };
-    let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
-        let mut d = Detail::new();
-        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
-        d
-    })?;
-    before_start(proc)?;
-    let (mine, theirs) = channel()?;
-    ok(
-        sys::process_start(proc, entry, stack_top, theirs, arg),
-        "start",
-    )?;
-    Ok((proc, mine))
+    // (a launch that fails after the process is made closes it, so that the never-started process is torn down and its job is not left holding
+    // it: T308, a job's NO_PROCESSES)
+    let started = (|| {
+        let (entry, stack_top) = rt::spawn::map_image(proc, &parsed, &bytes, job).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("map the image: {e:?}"));
+            d
+        })?;
+        before_start(proc)?;
+        let (mine, theirs) = channel()?;
+        if let Err(d) = ok(
+            sys::process_start(proc, entry, stack_top, theirs, arg),
+            "start",
+        ) {
+            sys::handle_close(mine);
+            sys::handle_close(theirs);
+            return Err(d);
+        }
+        Ok(mine)
+    })();
+    match started {
+        Ok(mine) => Ok((proc, mine)),
+        Err(d) => {
+            sys::handle_close(proc);
+            Err(d)
+        }
+    }
 }
 
 /// The service processes a test starts through the `start_*` helpers (`track`), with the object id each had when it was started:
@@ -3373,8 +3717,10 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
         Some(S::Ok),
         "kill the holder"
     );
+    // (T308: the holder's credits are done at its TERMINATED; the root job's count also moves with the rest of the system, which has no event)
+    wait_ended(child, 20_000)?;
     sys::handle_close(child);
-    job_use_settles(root, 2, base, 20_000)?;
+    usage_settles(root, 2, base, 20_000)?;
     check("the kill")
 }
 
@@ -3608,7 +3954,7 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
         sys::vmo_write(parent, 0, b"p".as_ptr(), 1),
         "write the parent",
     )?;
-    // (a job whose one page allows 512 kernel bytes cannot hold a leaf of 528, and 64 pages are more than its one)
+    // (a job whose one page allows 512 kernel bytes cannot hold a leaf, `kcore::pagemap::LEAF_BYTES`, and 64 pages are more than its one)
     let tiny = job(root, 1, 1, 1)?;
     let before = job_use(tiny, 8)?;
     ensure_eq!(
@@ -3738,8 +4084,8 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
     sys::process_kill(bystander, 1);
     let ended = wait_ended(bystander, 3000);
     sys::handle_close(bystander);
+    // (T308: those jobs hold no process, and each close's credit was done when it returned: nothing to wait for)
     for &j in &jobs {
-        let _ = job_use_settles(j, 2, 0, 5000);
         sys::handle_close(j);
     }
     sys::handle_close(bystander_job);
@@ -3786,7 +4132,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         // SAFETY: base..base + 2 GiB is mapped read-write in this process, and the page was committed.
         unsafe { core::ptr::write_volatile((base + i * STEP) as *mut u64, i + 1) };
     }
-    // (the pages, and a page table each: they are charged to this process's job, and the frames to the VMO's)
+    // (the pages are charged to this process's job, and the frames to the VMO's; the page tables are kernel bytes, T254)
     let touched = job_use(root, 2)?.0 - before;
     ensure!(touched >= n, "a page per touch is charged");
     for i in 0..n {
@@ -3820,8 +4166,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     );
     ensure_eq!(st(sys::process_unmap(me, base)), Some(S::Ok), "unmap");
     // (everything is given back: the count settles at `before`. Waiting first for `before + 1` spent its whole 20 s bound in every boot of
-    // every smoke job, at every hart count, debug and release: the count never stops there)
-    job_use_settles(root, 2, before, 20_000)?;
+    // every smoke job, at every hart count, debug and release: the count never stops there. T308: this test's credits are done when the unmap
+    // returns, the tail's batches included; the root job's count also moves with the rest of the system, which has no event)
+    usage_settles(root, 2, before, 20_000)?;
     ensure_eq!(
         st(sys::vmo_create_flags(abi_top_pages() + 1, 0, 0)),
         Some(S::InvalidArgs),
@@ -6396,7 +6743,7 @@ fn thread_limit_and_slots_are_reused() -> Outcome {
         sys::handle_close(t);
     }
     sys::handle_close(p);
-    job_use_settles(j, 1, 0, 500)?;
+    job_settled(j, 1, 0)?;
     // the slots are the job's: another process in it can make threads again
     let (p2, _m2) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
     ensure_eq!(job_use(j, 1)?.0, 1, "the job's slots came back");
@@ -6505,7 +6852,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job and socket", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
                 if j.status == 0 {
                     sys::handle_close(j.a1 as u64);
                 }
@@ -6579,7 +6926,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job set sched", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 6]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
                 if j.status == 0 {
                     // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
                     let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
@@ -6795,7 +7142,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill");
     wait_ended(p, 1000)?;
     sys::handle_close(p);
-    job_use_settles(j, 2, 0, 500)?;
+    job_settled(j, 2, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -8714,7 +9061,7 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
     sys::handle_close(p);
     sys::handle_close(mine);
     for which in [0, 1, 2, 3, 4, 5, 8] {
-        job_use_settles(j, which, 0, 2000)?;
+        job_settled(j, which, 0)?;
     }
     sys::handle_close(j);
     Ok(heap_before.wrapping_sub(sys::debug_stat(109)) as i64)
@@ -8896,6 +9243,46 @@ fn runtime_heap_stops_at_its_cap() -> Outcome {
         "the heap gave {blocks} MiB before refusing (cap 128 MiB, some in use: the boot image and the programs take memory from the machine's 256 MiB)"
     );
     let _ = in_w;
+    Ok(())
+}
+
+/// T307 (T58 (4)): an `rt` program whose job has little room is told no by its allocator (a null, here a failed `try_reserve`) and goes on to exit
+/// normally; every block it was given is written whole first, so a heap whose arena could be touched without being paid for (a RESERVE arena never
+/// committed, or a lazy charge) would end it with a fault instead. The heap is paid for when an arena is made (`vmo_create` charges the whole size,
+/// OD192). `hello hog touch` in a job of its footprint and 4 MiB.
+fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcome {
+    let image = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(image != 0, "no image was fetched");
+    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let root = root_job()?;
+    let j = job_kb(
+        root,
+        u64::MAX,
+        u64::MAX,
+        image_footprint(&bytes)? + 1024,
+        1 << 20,
+    )?;
+    let (p, mine) = launch_image_in(image, 0, j)?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let s = Startup {
+        args: vec![b"hello".to_vec(), b"hog".to_vec(), b"touch".to_vec()],
+        env: vec![],
+        namespace: vec![],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    };
+    send_startup(mine, &s, &[in_r, out_w])?;
+    wait_ended(p, 30_000)?;
+    let blocks = sys::process_info(p).a1 as i64;
+    ensure!(
+        (1..=4).contains(&blocks),
+        "the program wrote {blocks} blocks of 1 MiB and exited normally when the allocator said no (a fault is an exit code below -1000)"
+    );
+    job_settled(j, 2, 0)?;
+    for h in [p, in_w, out_r, j, root] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -9274,7 +9661,7 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     let pages = job_use(programs, 2)?.0;
     ensure!(
         pages >= 8,
-        "its image, stack and tables are charged there ({pages} pages)"
+        "its image and stack are charged there ({pages} pages)"
     );
     let kb = job_use(programs, 8)?.0;
     ensure!(
@@ -9285,10 +9672,10 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     ensure_eq!(st(sys::process_kill(proc, 1)), Some(S::Ok), "kill it");
     wait_ended(proc, 3000)?;
     sys::handle_close(proc);
-    job_use_settles(programs, 0, 0, 3000)?;
-    job_use_settles(programs, 1, 0, 3000)?;
-    job_use_settles(programs, 2, 0, 3000)?;
-    job_use_settles(programs, 8, 0, 3000)?;
+    job_settled(programs, 0, 0)?;
+    job_settled(programs, 1, 0)?;
+    job_settled(programs, 2, 0)?;
+    job_settled(programs, 8, 0)?;
     sys::handle_close(programs);
     Ok(())
 }
@@ -11565,6 +11952,102 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     Ok(())
 }
 
+/// T307 (T29): memfsd hands out each boot-image file's own VMO, not the whole image: its size is the file rounded up to a page, it holds the file
+/// at offset 0 and zeros after it (none of another file's bytes), it cannot be written, and a second `GETVMO` of the file duplicates the VMO memfsd
+/// made the first time (memfsd's object count rises once). The VMO is memfsd's (OD212) and costs it no pages: a child made from a handle without
+/// WRITE is not charged its size (OD213 (9)).
+fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, bi) = start_memfsd_in(Some(mj))?;
+    let (hoff, hlen) = image_entry(bi, b"bin/hello")?;
+    let mut prog = root
+        .open(b"bin/hello", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (a first request settles whatever memfsd allocates on its first reply)
+    let _ = prog.size();
+    let (objects0, pages0) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    let (v, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, hlen), "the file is at offset 0 of its VMO");
+    let size = sys::vmo_get_size(v).a1 as u64;
+    ensure_eq!(
+        size,
+        hlen.div_ceil(4096) * 4096,
+        "the file rounded up to a page, not the image"
+    );
+    let (objects1, pages1) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    ensure_eq!(objects1, objects0 + 1, "memfsd made one VMO");
+    ensure_eq!(
+        pages1,
+        pages0,
+        "and it costs memfsd no pages (a read-only child, OD213 (9))"
+    );
+    // the whole VMO: the file's bytes, then zeros
+    let mut whole = vec![0u8; size as usize];
+    for (i, chunk) in whole.chunks_mut(32 * 1024).enumerate() {
+        ensure_eq!(
+            st(sys::vmo_read(
+                v,
+                (i * 32 * 1024) as u64,
+                chunk.as_mut_ptr(),
+                chunk.len()
+            )),
+            Some(S::Ok),
+            "read the VMO"
+        );
+    }
+    let file = rt::spawn::read_image(bi, hoff, hlen).ok_or_else(|| msg_at(line!()))?;
+    ensure!(whole[..hlen as usize] == file[..], "the VMO holds the file");
+    ensure!(
+        whole[hlen as usize..].iter().all(|&b| b == 0),
+        "and zeros after it, none of another file's bytes"
+    );
+    let mut one = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(v, size, one.as_mut_ptr(), 1)),
+        Some(S::InvalidArgs),
+        "nothing past the file's pages"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b"X".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "read-only"
+    );
+    // a second request duplicates the VMO memfsd made
+    let (v2, _, _) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        job_use(mj, 4)?.0,
+        objects1,
+        "a second GETVMO of the file makes no new VMO"
+    );
+    ensure_eq!(job_use(mj, 2)?.0, pages0, "nor any page");
+    ensure_eq!(sys::vmo_get_size(v2).a1 as u64, size, "the same VMO");
+    // another file has another VMO, with its bytes only
+    let mut text = root
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (toff, tlen, sys::vmo_get_size(tv).a1),
+        (0, 13, 4096),
+        "a page of its own"
+    );
+    let mut page = vec![0u8; 4096];
+    sys::vmo_read(tv, 0, page.as_mut_ptr(), 4096);
+    ensure!(page.starts_with(b"hello"), "it is the file's bytes");
+    ensure!(page[13..].iter().all(|&b| b == 0), "and zeros");
+    ensure_eq!(job_use(mj, 4)?.0, objects1 + 1, "one more VMO");
+    for h in [v, v2, tv] {
+        sys::handle_close(h);
+    }
+    prog.close();
+    text.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
+    Ok(())
+}
+
 fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
@@ -12787,9 +13270,10 @@ fn blk_driver_restart() -> Outcome {
     released?;
     domains_at_baseline(doms)?;
     vectors_at_baseline(live, ids)?;
-    // both drivers' processes, threads and memory are gone: the rig's job is back to nothing
-    job_use_settles(rig.job, 0, 0, 2000)?;
-    job_use_settles(rig.job, 2, 0, 2000)?;
+    // both drivers' processes, threads and memory are gone: the rig's job is back to nothing (T308: the processes at its NO_PROCESSES; the
+    // domains' DMA pages are the manager's to give back, in its own time, which has no kernel event)
+    job_settled(rig.job, 0, 0)?;
+    usage_settles(rig.job, 2, 0, 3000)?;
     Ok(())
 }
 
@@ -13104,9 +13588,12 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
     .map(|r| r.a1 as u64);
     let released = rig.release(d);
     let dj = dj?;
+    // (T308: the driver's own credits are done at the job's NO_PROCESSES; its domain, DMA pages and channels are the manager's to give back, in
+    // its own time, which has no kernel event)
     let settled = released.and_then(|_| {
-        job_use_settles(dj, 4, 0, 3000)?;
-        job_use_settles(dj, 2, 0, 3000)
+        job_quiet(dj)?;
+        usage_settles(dj, 4, 0, 3000)?;
+        usage_settles(dj, 2, 0, 3000)
     });
     sys::handle_close(dj);
     settled?;
@@ -15249,9 +15736,9 @@ fn kill_a_futex_waiter() -> Outcome {
     ensure_eq!(sys::process_info(p).a1 as i64, 9, "ended by the kill");
     sys::handle_close(p);
     // nothing of it is left (the kernel's own check that no sleeper survives runs at the end)
-    job_use_settles(j, 0, 0, 2000)?;
-    job_use_settles(j, 1, 0, 2000)?;
-    job_use_settles(j, 2, 0, 2000)?;
+    job_settled(j, 0, 0)?;
+    job_settled(j, 1, 0)?;
+    job_settled(j, 2, 0)?;
     sys::handle_close(mine);
     sys::handle_close(j);
     Ok(())
@@ -16115,9 +16602,9 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     wait_ended(mgr, 3000)?;
     ensure_eq!(sys::process_info(mgr).a1 as i64, 0, "the manager exits 0");
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
-    job_use_settles(mj, 1, 0, 3000)?;
-    job_use_settles(mj, 2, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
+    job_settled(mj, 1, 0)?;
+    job_settled(mj, 2, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -16929,9 +17416,9 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
-    job_use_settles(mj, 1, 0, 3000)?;
-    job_use_settles(mj, 2, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
+    job_settled(mj, 1, 0)?;
+    job_settled(mj, 2, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -16994,9 +17481,9 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
-    job_use_settles(mj, 1, 0, 3000)?;
-    job_use_settles(mj, 2, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
+    job_settled(mj, 1, 0)?;
+    job_settled(mj, 2, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -17027,9 +17514,9 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
-    job_use_settles(mj, 1, 0, 3000)?;
-    job_use_settles(mj, 2, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
+    job_settled(mj, 1, 0)?;
+    job_settled(mj, 2, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -17106,9 +17593,9 @@ fn fsd_validates_the_file_bytes_of_an_account_and_ignores_them() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
-    job_use_settles(mj, 1, 0, 3000)?;
-    job_use_settles(mj, 2, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
+    job_settled(mj, 1, 0)?;
+    job_settled(mj, 2, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -17573,7 +18060,7 @@ fn format_second_disk(res: u64, label: &str) -> Result<u64, Detail> {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     made
@@ -17606,7 +18093,7 @@ fn poison_second_disk(res: u64, blocks: u64) -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     done
@@ -17617,7 +18104,7 @@ fn end_volmgr_rig(reg: Fs, si: DevmgrStandIn, mj: u64, guard: &mut KillOnDrop) -
     reg.close();
     drop(si);
     ok(sys::job_kill(mj, -1), "kill the rig")?;
-    job_use_settles(mj, 0, 0, 5000)?;
+    job_settled(mj, 0, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     Ok(())
@@ -17817,7 +18304,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         sys::handle_close(mgr_ch);
         wait_ended(mgr, 3000)?;
         sys::handle_close(mgr);
-        job_use_settles(mj, 0, 0, 3000)?;
+        job_settled(mj, 0, 0)?;
         guard.0 = 0;
         sys::handle_close(mj);
     }
@@ -17903,7 +18390,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
     // ---- the machine's services all die and start again: the volume comes back from the disk
     reg.close();
     ok(sys::job_kill(mj, -1), "kill the first rig")?;
-    job_use_settles(mj, 0, 0, 5000)?;
+    job_settled(mj, 0, 0)?;
     guard1.0 = 0;
     sys::handle_close(mj);
     let (mut reg, mj) = start_volmgr_rig(res, bi)?;
@@ -17921,7 +18408,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
     data.close();
     reg.close();
     ok(sys::job_kill(mj, -1), "kill the second rig")?;
-    job_use_settles(mj, 0, 0, 5000)?;
+    job_settled(mj, 0, 0)?;
     guard2.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -18068,7 +18555,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_use_settles(mj, 0, 0, 3000)?;
+    job_settled(mj, 0, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -18629,9 +19116,10 @@ fn device_caps_need_the_resource() -> Outcome {
         "read the last page"
     );
     ensure!(buf == [0u8; 16], "a DMA buffer starts zeroed");
-    // closing every handle gives the pages back
+    // closing every handle gives the pages back (T308: when the close returns; the root job's count also moves with the rest of the system,
+    // which has no event)
     sys::handle_close(dma);
-    job_use_settles(root, 2, before, 1000)?;
+    usage_settles(root, 2, before, 1000)?;
     sys::handle_close(dev);
     for h in [res, weak, ev, plain, root] {
         sys::handle_close(h);
@@ -20564,7 +21052,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
         .a1 as u64;
         let root = root_job()?;
         let small = job(root, u64::MAX, u64::MAX, 2)?;
-        // (the domain's job: its tables are charged as pages, so not the small one; it maps nothing)
+        // (the domain's job: its tables are charged as kernel bytes, which a two-page job has too few of; it maps nothing)
         let iojob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         let r = (|| {
             // vmo_create_dma_in
@@ -22297,25 +22785,71 @@ fn root_job() -> Result<u64, Detail> {
     Ok(ok(sys::job_root(), "job_root")?.a1 as u64)
 }
 
+/// A job with these limits; its kernel bytes are the derived default (the page limit times 512).
 fn job(parent: u64, procs: u64, threads: u64, pages: u64) -> Result<u64, Detail> {
+    job_kb(parent, procs, threads, pages, rt::sys::KERNEL_BYTES_DERIVED)
+}
+
+/// `job` with a kernel-bytes limit of its own (OD213 (8), T254: kernel stacks, page tables and records are kernel bytes, not pages).
+fn job_kb(
+    parent: u64,
+    procs: u64,
+    threads: u64,
+    pages: u64,
+    kernel_bytes: u64,
+) -> Result<u64, Detail> {
     Ok(ok(
         sys::job_create(
             parent,
-            &[procs, threads, pages, u64::MAX, u64::MAX, u64::MAX],
+            &[
+                procs,
+                threads,
+                pages,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                kernel_bytes,
+            ],
         ),
         "job_create",
     )?
     .a1 as u64)
 }
 
-/// (used, limit) of a job's resource: 0 processes, 1 threads, 2 pages.
+/// (used, limit) of a job's resource: 0 processes, 1 threads, 2 pages, 8 kernel bytes.
 fn job_use(j: u64, which: u64) -> Result<(u64, u64), Detail> {
     let r = ok(sys::job_info(j, which), "job_info")?;
     Ok((r.a1 as u64, r.a2 as u64))
 }
 
-/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`.
-fn job_use_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
+/// A job's usage of `which` is `want`, read once (T308: the caller has waited for the event after which the credit is done: a process's
+/// TERMINATED, the job's NO_PROCESSES (`job_settled`), or the return of the call that gave it back).
+fn job_is(j: u64, which: u64, want: u64) -> Outcome {
+    let (used, _) = job_use(j, which)?;
+    ensure!(
+        used == want,
+        "job usage {which} is {used}, wanted {want}, read after the event its credit follows"
+    );
+    Ok(())
+}
+
+/// `job_is` once the job's NO_PROCESSES has risen (T308): every process in it and below it is gone and its teardown's credits are done.
+fn job_settled(j: u64, which: u64, want: u64) -> Outcome {
+    job_quiet(j)?;
+    job_is(j, which, want)
+}
+
+/// `job_settled` with a timeout of the caller's (a cleanup that goes on whatever it finds).
+fn job_settled_within(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
+    job_quiet_within(j, ticks)?;
+    job_is(j, which, want)
+}
+
+/// Wait (up to `ticks`) for a job's usage of `which` to reach `want`. Kept only for a reading that has no event (T308), each caller saying why: the
+/// root job, which counts the whole system (this program's own heap and stacks, the servers, the teardowns of earlier tests' processes), so no event
+/// says the rest of it has stopped moving; and a charge a server gives back in its own time (a device manager dropping a claim). Each caller has
+/// waited for the event its own credit follows first, where there is one.
+fn usage_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
     let until = sys::clock_get() + ticks;
     loop {
         let (used, _) = job_use(j, which)?;
@@ -23373,7 +23907,15 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             ev,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0
+            ]
         )),
         Some(S::WrongType),
         "job_create on an event"
@@ -23394,7 +23936,10 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_set_region_limit on handle 0"
     );
     ensure_eq!(
-        st(sys::job_create(0, &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX])),
+        st(sys::job_create(
+            0,
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+        )),
         Some(S::BadHandle),
         "job_create on handle 0"
     );
@@ -23403,7 +23948,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             gone,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::BadHandle),
         "job_create on a closed handle"
@@ -23452,7 +23997,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             inspect,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "inspect may not create"
@@ -23460,7 +24005,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             kill,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "kill may not set limits"
@@ -23473,7 +24018,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             manage,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
         )),
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
@@ -23482,13 +24027,24 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             setter,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0
+            ]
         )),
         Some(S::Ok),
         "SET_LIMITS may set limits"
     );
     ensure_eq!(
-        st(sys::job_create(setter, &[1, 1, 1, 1, u64::MAX, u64::MAX])),
+        st(sys::job_create(
+            setter,
+            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0]
+        )),
         Some(S::AccessDenied),
         "SET_LIMITS alone may not create jobs"
     );
@@ -23546,7 +24102,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
         "processes the bomb managed to make"
     );
     // everything it made dies with it (never started: closing their last handles ends them)
-    job_use_settles(j, 0, 0, 500)?;
+    job_settled(j, 0, 0)?;
     ensure_eq!(
         job_use(parent, 0)?.0,
         base,
@@ -23554,7 +24110,7 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // set_limits works on a live job: raise it and a parent can make processes again
     ok(
-        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "raise",
     )?;
     let a = ok(sys::process_create_in(j), "first")?.a1 as u64;
@@ -23566,13 +24122,13 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // lowering the limit below usage keeps what exists and refuses more
     ok(
-        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "lower",
     )?;
     ensure_eq!(job_use(j, 0)?, (2, 1), "usage above a lowered limit stays");
     sys::handle_close(a);
     sys::handle_close(b);
-    job_use_settles(j, 0, 0, 500)?;
+    job_settled(j, 0, 0)?;
     ok(sys::process_create_in(j), "room again once usage fell")?;
     sys::handle_close(p);
     sys::handle_close(j);
@@ -23592,10 +24148,10 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
         3,
         "one extra thread allowed, the next refused"
     );
-    job_use_settles(j, 1, 0, 500)?;
+    job_settled(j, 1, 0)?;
     // with one thread allowed, a second running process cannot be started
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "one thread",
     )?;
     let (q, _mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 15, j)?; // spins
@@ -23606,11 +24162,256 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     );
     ok(sys::process_kill(q, -1), "end the spinner")?;
     wait_ended(q, 500)?;
-    job_use_settles(j, 1, 0, 500)?;
+    // (T308: the refused launch closed its never-started process, so the job's NO_PROCESSES rises)
+    job_settled(j, 1, 0)?;
+    job_is(j, 0, 0)?;
     for h in [p, q, j, root] {
         sys::handle_close(h);
     }
     Ok(())
+}
+
+/// The job resources a teardown credits, in the order of `JOB_READING`: processes, threads, pages, objects, ipc bytes, kernel bytes.
+const JOB_READING: [u64; 6] = [0, 1, 2, 4, 5, 8];
+
+/// One reading of every resource of `JOB_READING` (each `job_info` applies the credits of destroyed objects first: T308).
+fn job_reading(j: u64) -> Result<[u64; 6], Detail> {
+    let mut r = [0u64; 6];
+    for (slot, which) in r.iter_mut().zip(JOB_READING) {
+        *slot = job_use(j, which)?.0;
+    }
+    Ok(r)
+}
+
+/// Wait for job `j`'s NO_PROCESSES (T308): every process in it and below it has ended and its teardown has credited what it was charged. The
+/// timeout is a failure that says what it saw, not a bound the test rests on.
+fn job_quiet(j: u64) -> Outcome {
+    job_quiet_within(j, 20_000)
+}
+
+/// `job_quiet` with a timeout of the caller's.
+fn job_quiet_within(j: u64, ticks: u64) -> Outcome {
+    if let Err(mut d) = wait_signal(j, sig::NO_PROCESSES, ticks, "the job's processes are gone") {
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!("; the job reads {:?}", job_reading(j).ok()),
+        );
+        return Err(d);
+    }
+    Ok(())
+}
+
+/// The child a T308 test started holds what it said it would (crash modes 140 and 141): its "ready" on the bootstrap channel, or why not.
+fn child_holds_everything(p: u64, mine: u64) -> Outcome {
+    let r = wait_signal(
+        mine,
+        sig::READABLE | sig::PEER_CLOSED,
+        20_000,
+        "the child is ready",
+    )?;
+    let code = sys::process_info(p).a1 as i64;
+    ensure!(
+        r.a1 as u32 & sig::READABLE != 0,
+        "the child ended before it held everything (exit code {code})"
+    );
+    Ok(())
+}
+
+/// T308 (`SYSCALLS.md`, "Ending": a process is TERMINATED only after the last of its threads has gone and its memory is freed): a child that holds
+/// VMOs (a big one mapped, whose pages go back through the dying-VMO drain, one held only by its handle, small ones), threads, mappings, events,
+/// queued messages and a grown handle table is killed; the parent waits on TERMINATED, closes its handle (the process object is charged to the
+/// job too), and reads the job **once**: every resource is back where it was before the child was made. Before T308 TERMINATED rose when the
+/// handles were closed, before the memory went, and the reading could catch the pages still charged.
+fn a_jobs_credit_follows_its_terminated_signal() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let start = job_reading(j)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 140, j)?;
+    child_holds_everything(p, mine)?;
+    let held = job_reading(j)?;
+    ensure!(
+        held[1] == 4 && held[2] > 300 && held[4] >= 300 && held[5] > start[5],
+        "the child holds four threads, its 300 pages, the queued bytes and its records (processes, threads, pages, objects, ipc bytes, \
+         kernel bytes): {held:?}"
+    );
+    ok(sys::process_kill(p, 7), "kill the child")?;
+    wait_ended(p, 20_000)?;
+    sys::handle_close(p);
+    let after = job_reading(j)?;
+    ensure!(
+        after == start,
+        "read once after TERMINATED, the job is back where it was (processes, threads, pages, objects, ipc bytes, kernel bytes): \
+         {after:?}, was {start:?} (held {held:?})"
+    );
+    for h in [mine, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T308 (OD214, NT's "active process count zero"): a job object's NO_PROCESSES is a level that is up exactly while the job and every job below it
+/// have no process, and it rises only once the teardown of the last one has credited what it was charged. A stopped process is a process: it
+/// keeps the signal down. A process a dying child made and never started (crash mode 141), killed by the cleanup of the child's handles, is
+/// waited for too. A process made below lowers it again. A job handle without WAIT cannot wait for it.
+fn a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done() -> Outcome {
+    let quiet = |h: u64| sys::object_signals(h).a1 as u32 & sig::NO_PROCESSES != 0;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let jc = job(j, u64::MAX, u64::MAX, u64::MAX)?;
+    let start = job_reading(j)?;
+    ensure!(
+        quiet(j) && quiet(jc),
+        "an empty job and its empty child have no process"
+    );
+    let blind = ok(
+        sys::handle_duplicate(j, Rights::JOB.0 & !Rights::WAIT.0),
+        "a job handle without WAIT",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::object_wait(blind, sig::NO_PROCESSES, 0)),
+        Some(S::AccessDenied),
+        "waiting needs WAIT"
+    );
+    sys::handle_close(blind);
+    // a child below, holding everything and a process of its own it never starts; and a stopped child in the parent job
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 141, jc)?;
+    child_holds_everything(p, mine)?;
+    ensure!(!quiet(j) && !quiet(jc), "a running child keeps both down");
+    ensure_eq!(job_use(jc, 0)?.0, 2, "the child and the process it made");
+    let (q, mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 108, j)?;
+    ok(sys::process_suspend(q), "stop the second child")?;
+    wait_signal(q, sig::STOPPED, 20_000, "the second child stopped")?;
+    // the first child goes (its never-started process with it): the child job's signal rises when both teardowns are done
+    ok(sys::process_kill(p, 7), "kill the first child")?;
+    sys::handle_close(p);
+    job_quiet(jc)?;
+    let jc_after = job_reading(jc)?;
+    ensure!(
+        jc_after == [0; 6],
+        "at NO_PROCESSES the child job is back at zero, read once (processes, threads, pages, objects, ipc bytes, kernel bytes): \
+         {jc_after:?}"
+    );
+    ensure_eq!(
+        st(sys::object_wait(j, sig::NO_PROCESSES, 0)),
+        Some(S::TimedOut),
+        "a stopped process keeps the parent job's signal down"
+    );
+    ok(sys::process_kill(q, 7), "kill the stopped child")?;
+    sys::handle_close(q);
+    job_quiet(j)?;
+    let after = job_reading(j)?;
+    ensure!(
+        after == start,
+        "at NO_PROCESSES the job is back where it was, read once (processes, threads, pages, objects, ipc bytes, kernel bytes): \
+         {after:?}, was {start:?}"
+    );
+    // a process made below lowers the signal of the job and its ancestors; it rises again when that one is gone
+    let n = proc_create_in(jc)?;
+    ensure!(
+        !quiet(j) && !quiet(jc),
+        "a process made in the child job lowers both"
+    );
+    sys::handle_close(n); // (the last handle of a process that never started ends it)
+    job_quiet(j)?;
+    ensure!(quiet(jc), "and both are up again once it is gone");
+    for h in [mine, mq, jc, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T308 review: a chain of never-started processes, each holding the only handle to the next (queued in its exception channel, whose kernel end
+/// goes with it). Closing the first ends them all, one killing the next from its teardown's cleanup; the kernel runs the kills from one loop, so
+/// the chain does not nest teardowns on the kernel stack (one level per link overflowed it), and the job's NO_PROCESSES rises when the last is
+/// gone.
+fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome {
+    // (as long a chain as the machine has address spaces for, up to 100, less a few left for the rest of the system: a process is an
+    // address-space cell, 64 on the 256 MiB machine)
+    const MOST: usize = 100;
+    const SPARE: usize = 4;
+    const LEAST: usize = 16;
+    let root = root_job()?;
+    let j = job(root, MOST as u64, u64::MAX, u64::MAX)?;
+    let mut chain = Vec::with_capacity(MOST);
+    let mut refused = None;
+    while chain.len() < MOST {
+        let r = sys::process_create_in(j);
+        match st(r) {
+            Some(S::Ok) => chain.push(r.a1 as u64),
+            other => {
+                refused = Some(other);
+                break;
+            }
+        }
+    }
+    for _ in 0..SPARE {
+        if let Some(h) = chain.pop() {
+            sys::handle_close(h);
+        }
+    }
+    let n = chain.len();
+    let built = (|| {
+        ensure!(
+            n >= LEAST,
+            "only {n} links (process creation refused with {refused:?})"
+        );
+        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain's processes");
+        Ok(())
+    })();
+    if let Err(d) = built {
+        for &h in &chain {
+            sys::handle_close(h);
+        }
+        sys::handle_close(j);
+        sys::handle_close(root);
+        return Err(d);
+    }
+    // link i holds link i + 1: its only handle moves into link i's exception channel, whose user end is then closed (every channel is asked
+    // for first, while the suite still holds every link)
+    let mut channels = Vec::with_capacity(n);
+    let mut moved = 0;
+    let linked = (|| {
+        for &l in &chain[..n - 1] {
+            channels.push(
+                ok(
+                    sys::process_exception_channel(l),
+                    "a link's exception channel",
+                )?
+                .a1 as u64,
+            );
+        }
+        for i in 0..n - 1 {
+            let r = st(sys::channel_write(
+                channels[i],
+                b"n".as_ptr(),
+                1,
+                &chain[i + 1],
+                1,
+            ));
+            ensure_eq!(r, Some(S::Ok), "move the next link into the channel");
+            moved = i + 1;
+        }
+        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain still lives");
+        Ok(())
+    })();
+    for &ch in &channels {
+        sys::handle_close(ch);
+    }
+    // the first link's last handle: the whole chain goes (on a failure, the links never moved are closed too)
+    sys::handle_close(chain[0]);
+    for &h in &chain[moved + 1..] {
+        sys::handle_close(h);
+    }
+    let gone = linked.and_then(|_| {
+        job_quiet(j)?;
+        job_is(j, 0, 0)?;
+        job_is(j, 2, 0)
+    });
+    sys::handle_close(j);
+    sys::handle_close(root);
+    println!("a_chain_of_processes_each_holding_the_next_ends_without_nesting: {n} links");
+    gone
 }
 
 fn proc_create_in(job: u64) -> Result<u64, Detail> {
@@ -23660,7 +24461,7 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     wait_ended(p, 30_000)?;
     let code = sys::process_info(p).a1 as i64;
     sys::handle_close(p);
-    job_use_settles(j, 2, 0, 3000)?;
+    job_settled(j, 2, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     ensure!(
@@ -23675,11 +24476,306 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+// ---- T306: no access, REPLACE, a partial munmap, a split thread stack ----
+
+/// Where `guard_writer` stores.
+static GUARD_AT: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn guard_writer(_arg: usize) -> ! {
+    // SAFETY: the page at GUARD_AT is mapped with no permissions by the test, so this store faults; the handler gives it access and retries.
+    unsafe { core::ptr::write_volatile(GUARD_AT.load(Ordering::SeqCst) as *mut u32, 0x6a6a) };
+    sys::thread_exit(43)
+}
+
+extern "C" fn guard_reader(_arg: usize) -> ! {
+    // SAFETY: the page at GUARD_AT was written and then protected to none by the test, so this load faults; the handler gives read access back
+    // and retries.
+    let v = unsafe { core::ptr::read_volatile(GUARD_AT.load(Ordering::SeqCst) as *const u32) };
+    sys::thread_exit(v as i32)
+}
+
+/// T306 (NT's `PAGE_NOACCESS`): a range mapped with no permissions is a guard. A store to it is an exception that a handler sees, at its
+/// address, and costs no page: a child in a job with room for a few pages of its own maps 16 MiB of a RESERVE VMO with no permissions and
+/// stores into it, and its handler (us) sees the fault, the job's pages unmoved. Then in our own process: the handler commits the page, gives it
+/// access and retries, and the store goes through.
+fn prot_none_is_a_guard_page() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, child_footprint()? + 16, 1 << 20)?;
+    let ch = core::cell::Cell::new(0u64);
+    let (p, _mine) = launch_image_with(IMAGE.load(Ordering::Relaxed), 143, j, &|p| {
+        ch.set(ok(sys::process_exception_channel(p), "the child's channel")?.a1 as u64);
+        Ok(())
+    })?;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch.get())?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::PAGE_FAULT),
+        "a page fault"
+    );
+    ensure_eq!(
+        addr,
+        0x560_0000 + 7 * 4096,
+        "at the guard page it stored to"
+    );
+    let pages = job_use(j, 2)?.0;
+    ensure!(
+        pages <= child_footprint()? + 16,
+        "the 4096-page guard range cost the job no page ({pages} pages charged)"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::KILL)),
+        Some(S::Ok),
+        "KILL"
+    );
+    wait_ended(p, 500)?;
+    ensure_eq!(sys::process_info(p).a1 as i64, -1001, "a page fault's code");
+    for h in [th, eh, ch.get(), p] {
+        sys::handle_close(h);
+    }
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    // our own: the handler commits, gives access and retries
+    let me = me()?;
+    let at = next_fixed(4096)?;
+    let v = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESERVE),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(me, v, at, 0, 4096, 0)),
+        Some(S::Ok),
+        "map with no permissions"
+    );
+    let mut rec = [0u64; 6];
+    ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?;
+    ensure_eq!((rec[0], rec[2]), (at, 0), "a region with no permissions");
+    GUARD_AT.store(at, Ordering::SeqCst);
+    let ch = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
+    let top = own_stack()?;
+    let r = ok(
+        sys::thread_on_stack(me, guard_writer as *const () as usize as u64, top, 0),
+        "the storing thread",
+    )?;
+    let t = r.a1 as u64;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch)?;
+    ensure_eq!(
+        (kind, addr),
+        (u64::from(rt::abi::arch::fault::PAGE_FAULT), at),
+        "a page fault at the guard"
+    );
+    ok(sys::vmo_commit(v, 0, 4096), "commit the page")?;
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, PF_R | PF_W)),
+        Some(S::Ok),
+        "give it access"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the thread goes on and ends"
+    );
+    ensure_eq!(sys::thread_info(t).a1, 43, "its store went through");
+    // SAFETY: the page is readable now and was written by the retried store.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(at as *const u32) },
+        0x6a6a,
+        "the value is there"
+    );
+    for h in [eh, th, t] {
+        sys::handle_close(h);
+    }
+    // a page with a translation protected to none: the translation goes (a load faults), the contents stay
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, 0)),
+        Some(S::Ok),
+        "take the access away"
+    );
+    let r = ok(
+        sys::thread_on_stack(me, guard_reader as *const () as usize as u64, top, 0),
+        "the reading thread",
+    )?;
+    let t = r.a1 as u64;
+    let (kind, _tid, _pc, addr, _cause, th, eh) = ex2_message(ch)?;
+    ensure_eq!(
+        (kind, addr),
+        (u64::from(rt::abi::arch::fault::PAGE_FAULT), at),
+        "a load of a page protected to none faults"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at, 4096, PF_R)),
+        Some(S::Ok),
+        "give read access back"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY the load"
+    );
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the reader goes on and ends"
+    );
+    ensure_eq!(
+        sys::thread_info(t).a1,
+        0x6a6a,
+        "it read the value the page kept"
+    );
+    // (the channel goes: a later accidental fault in the suite ends it with a code instead of waiting for a handler nobody runs)
+    for h in [eh, th, ch, t] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, at)), Some(S::Ok), "unmap");
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T306 (KERNEL-V1-SPEC 3.5 as amended 2026-11-30): `process_map` with REPLACE swaps a mapping while two sibling threads read it (crash mode
+/// 142): every read is the old contents or the new, never a hole (a fault would end the child) or a frame the old mapping gave back.
+fn map_fixed_replace_is_atomic() -> Outcome {
+    let (p, _m) = launch(142)?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    ensure_eq!(
+        code,
+        0,
+        "the replacing child exits 0 (-1001: a reader faulted in a hole; a round number: a reader saw a word of no mapping; 9xx: the protocol)"
+    );
+    Ok(())
+}
+
+/// T306 (OD211, NT's `MEM_DECOMMIT`): through the C library, a partial `munmap` gives the pages it took back to the job (`ctest trim`, in a job
+/// of 2048 pages beyond its own): 1200 more pages fit only once 1000 of the first 1200 are trimmed, and a refused `MAP_FIXED` leaves the old pages.
+fn partial_munmap_gives_the_pages_back() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, image_footprint(&image)? + 2048)?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"trim".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest trim exits 0 (1: no first mapping, 2: a second fit at once, 3: a MAP_FIXED the job cannot pay for was not ENOMEM, 4: it lost the old \
+         pages, 5: munmap failed, 6: the trim lost the pages it kept, 7: the trimmed pages were not given back, 8: a MAP_FIXED that fits, 9: the \
+         last munmaps; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.
+static SPLIT_STACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A spawned thread that protects the lowest page of its own stack to no access (a guard page of its own, which splits the stack's region in
+/// two), records the stack, and ends.
+extern "C" fn split_stack_probe(me: u64, _tid: u64) -> ! {
+    let sp: u64;
+    // SAFETY: reads one register.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let mut rec = [0u64; 6];
+    if sys::process_map_info(me, sp, rec.as_mut_ptr()).status == 0
+        && rec[0] <= sp
+        && sp < rec[0] + rec[1]
+    {
+        SPLIT_STACK[0].store(rec[0], Ordering::SeqCst);
+        SPLIT_STACK[1].store(rec[1], Ordering::SeqCst);
+        if sys::process_protect(me, rec[0], 4096, 0).status == 0 {
+            SPLIT_STACK[2].store(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(5)
+}
+
+/// T306 item 4: a thread's stack is freed by its VMO, not by the region at its base: a thread that splits its own stack (a guard page at the
+/// bottom) leaves nothing of it mapped when it ends, and the job's pages come back.
+fn a_split_thread_stack_is_freed() -> Outcome {
+    let me = me()?;
+    let root = root_job()?;
+    let base = job_use(root, 2)?.0;
+    for s in &SPLIT_STACK {
+        s.store(0, Ordering::SeqCst);
+    }
+    let rec = rt::SpawnArgs {
+        arg: me,
+        ..spawn_rec(split_stack_probe)
+    };
+    let r = ok(sys::thread_spawn(me, &rec), "thread_spawn")?;
+    let h = r.a1 as u64;
+    ensure_eq!(
+        sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000).status,
+        0,
+        "the thread ended"
+    );
+    ensure_eq!(sys::thread_info(h).a1 as i64, 5, "its exit code");
+    sys::handle_close(h);
+    let (lo, len) = (
+        SPLIT_STACK[0].load(Ordering::SeqCst),
+        SPLIT_STACK[1].load(Ordering::SeqCst),
+    );
+    ensure!(
+        len > 4096 && SPLIT_STACK[2].load(Ordering::SeqCst) == 1,
+        "the thread found its stack ({lo:#x}, {len:#x}) and split it"
+    );
+    // (the stack goes with the thread's teardown, which may finish a moment after TERMINATED: poll)
+    let mut left = 0u64;
+    for _ in 0..100 {
+        let mut rec = [0u64; 6];
+        ok(sys::process_map_info(me, lo, rec.as_mut_ptr()), "map_info")?;
+        // (the region at or after `lo`: none of it may be in the stack's range)
+        left = if rec[1] != 0 && rec[0] < lo + len {
+            rec[0]
+        } else {
+            0
+        };
+        if left == 0 {
+            break;
+        }
+        nap(10)?;
+    }
+    ensure_eq!(
+        left,
+        0,
+        "nothing of the split stack [{lo:#x}, +{len:#x}) is mapped after the thread ended"
+    );
+    // (T308: the root job's count moves with the rest of the system; it settles back)
+    usage_settles(root, 2, base, 1000)?;
+    sys::handle_close(root);
+    Ok(())
+}
+
 fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let root = root_job()?;
-    // the child's own image, its stack and the page tables of the system library (AB7) count against its job too, and are charged whole when they are
-    // made (T297): 80 pages beyond them leave it room for some of its own, but not for a hog
-    let j = job(root, u64::MAX, u64::MAX, child_footprint()? + 80)?;
+    // the child's own image and its stack count against its job's pages too, and are charged whole when they are made (T297; its page tables and
+    // kernel stack are kernel bytes, T254): 80 pages beyond them leave it room for some of its own, but not for a hog
+    // (kernel bytes of their own, 1 MiB: the derived eighth of these pages would leave the launch only a few KiB to spare)
+    let j = job_kb(root, u64::MAX, u64::MAX, child_footprint()? + 80, 1 << 20)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 30, j)?;
     wait_ended(p, 3000)?;
     let got = sys::process_info(p).a1 as i64;
@@ -23688,7 +24784,7 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
         "the hog got {got} pages of its 80 (and was told no)"
     );
     // all of it is given back when the child is gone
-    job_use_settles(j, 2, 0, 1000)?;
+    job_settled(j, 2, 0)?;
     // (the root job's own page count is not stable: this program's heap and stack grow too)
     sys::handle_close(p);
     sys::handle_close(j);
@@ -23702,7 +24798,9 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
 fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 128)?; // 128 pages: 64 KiB of kernel bytes
+    // 128 pages, and 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for
+    // the child's objects beyond them
+    let j = job_kb(root, u64::MAX, u64::MAX, 128, 192 * 1024)?;
     let before = sys::debug_stat(109);
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 99, j)?;
     // wait until its kernel-byte use stops growing
@@ -23723,8 +24821,8 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     let (used, limit) = job_use(j, 8)?;
     ensure_eq!(
         limit,
-        128 * 512,
-        "the limit is an eighth of the pages, in bytes"
+        192 * 1024,
+        "the limit is the job's own kernel-bytes limit"
     );
     ensure!(
         steady >= 10,
@@ -23744,7 +24842,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     wait_ended(p, 3000)?;
     sys::handle_close(p);
     // everything the child had comes back
-    job_use_settles(j, 8, 0, 2000)?;
+    job_settled(j, 8, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -23813,8 +24911,8 @@ fn the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back() -
     for h in [v1, v2] {
         sys::handle_close(h);
     }
-    job_use_settles(j1, 2, 0, 3000)?;
-    job_use_settles(j3, 8, 0, 3000)?;
+    job_settled(j1, 2, 0)?;
+    job_settled(j3, 8, 0)?;
     audit("everything given back")?;
     for h in [j1, j2, j3, root] {
         sys::handle_close(h);
@@ -23832,7 +24930,8 @@ fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
     let r = (|| {
         // (a job of its own for each: the first to fill its job must not leave the others no room to start)
         for _ in 0..6 {
-            let j = job(root, u64::MAX, u64::MAX, 512)?;
+            // (kernel bytes of their own: the derived eighth of 512 pages would stop each at about 65 VMOs, not the pages' 400 or so)
+            let j = job_kb(root, u64::MAX, u64::MAX, 512, 2 << 20)?;
             jobs.push(j);
             let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 105, j)?;
             procs.push(p);
@@ -23868,7 +24967,7 @@ fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
     }
     r?;
     for &j in &jobs {
-        job_use_settles(j, 2, 0, 3000)?;
+        job_settled(j, 2, 0)?;
         sys::handle_close(j);
     }
     ensure_eq!(sys::debug_stat(230), 0, "the audit after they are gone");
@@ -23903,29 +25002,31 @@ fn heap_settles() -> Outcome {
 }
 
 /// T294 (OD187): the kernel memory a record holds is charged to its job, record by record. For each kind of record (threads, VMOs, mappings,
-/// processes: crash modes 104 to 107), a child in a job of 128 pages (64 KiB of kernel bytes) makes them until a
-/// call says no; the kernel heap it then holds (the heap leak oracle, `debug_stat` 109, before against after) may exceed what the job was charged
-/// (`job_info` 8) by at most 24 KiB, beyond what a child that does nothing holds (the launch itself). A kind whose records are not charged
-/// (the constants of `kcore::job`) holds far more than that, since the child makes as many as its pages allow.
+/// processes: crash modes 104 to 107), a child in a job with 64 KiB of kernel bytes beyond its launch makes them until a call says no; the kernel
+/// heap it then holds (the heap leak oracle, `debug_stat` 109, before against after) may exceed what the job was charged in kernel bytes that are
+/// heap (`job_info` 8, less the frames of kernel stacks and page tables, which are kernel bytes but not heap: `debug_stat` 232, T254) by at most
+/// 24 KiB, beyond what a child that does nothing holds (the launch itself). A kind whose records are not charged (the constants of `kcore::job`)
+/// holds far more than that, since the child makes as many as its kernel bytes allow.
 fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
     const SLACK: i64 = 24 * 1024;
     let root = root_job()?;
     let mut bad = alloc::string::String::new();
     let mut base = (0i64, 0i64);
-    // (the child's image and stack are charged whole when they are made, T297: the pages of a job are `128` more than what a child that does nothing
-    // is charged, which the first of the five measures)
-    let mut room = 0u64;
+    // (the child's image and stack are charged whole when they are made, T297, and its kernel stack, tables and records are kernel bytes, T254: a
+    // job has `pages` and `kb` more than what a child that does nothing is charged, which the first of the five measures)
+    let mut room = (0u64, 0u64);
     // (the threads are limited by count: a stack that cannot be charged is a refused spawn, but one is charged whole)
-    for (mode, what, threads, pages) in [
-        (108u64, "nothing", u64::MAX, 1024),
-        (104, "threads", 24, 4096),
-        (105, "VMOs", u64::MAX, 128),
-        (106, "mappings", u64::MAX, 128),
-        (107, "processes", u64::MAX, 128),
+    for (mode, what, threads, pages, kb) in [
+        (108u64, "nothing", u64::MAX, 1024, 1u64 << 20),
+        (104, "threads", 24, 4096, 1 << 20),
+        (105, "VMOs", u64::MAX, 128, 64 * 1024),
+        (106, "mappings", u64::MAX, 128, 64 * 1024),
+        (107, "processes", u64::MAX, 128, 64 * 1024),
     ] {
-        let j = job(root, u64::MAX, threads, pages + room)?;
+        let j = job_kb(root, u64::MAX, threads, pages + room.0, kb + room.1)?;
         heap_settles()?;
         let before = sys::debug_stat(109);
+        let frames_before = sys::debug_stat(232);
         let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), mode, j)?;
         // wait until its use stops growing
         let (mut last, mut steady) = ((0u64, 0u64), 0);
@@ -23944,6 +25045,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         }
         ensure!(steady >= 10, "{what}: the child stopped asking for memory");
         let held = before.wrapping_sub(sys::debug_stat(109)) as i64;
+        // (the frames of kernel stacks and page tables made meanwhile: kernel bytes the job paid, but not heap)
+        let frames = sys::debug_stat(232).wrapping_sub(frames_before) as i64;
         let kb = last.0 as i64;
         // (a child that ended on its own measured nothing)
         let ended = sys::object_wait(p, sig::TERMINATED, sys::clock_get()).status == 0;
@@ -23952,11 +25055,11 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
             "{what}: the child ended on its own (exit code {})",
             sys::process_info(p).a1 as i64
         );
-        let paid = kb;
+        let paid = kb - frames * 4096;
         if mode == 108 {
             base = (held, paid);
-            room = last.1;
-            println!("records: a child that does nothing: heap {held}, kernel bytes {kb}");
+            room = (last.1, last.0);
+            println!("records: a child that does nothing: heap {held}, kernel bytes {kb} ({frames} frames)");
         } else if held - base.0 > paid - base.1 + SLACK {
             bad.push_str(&alloc::format!(
                 "{what}: the child holds {} heap bytes beyond one that does nothing, for {} kernel bytes charged beyond it: more than {SLACK} uncharged; ",
@@ -23975,8 +25078,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         sys::process_kill(p, 1);
         wait_ended(p, 3000)?;
         sys::handle_close(p);
-        job_use_settles(j, 8, 0, 2000)?;
-        job_use_settles(j, 2, 0, 2000)?;
+        job_settled(j, 8, 0)?;
+        job_settled(j, 2, 0)?;
         sys::handle_close(j);
     }
     sys::handle_close(root);
@@ -23991,7 +25094,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
 fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
     const N: usize = 40;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 4 * N as u64)?;
+    // (each is a record, an object and a root table in kernel bytes, T254: room for them all)
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * N as u64, 1 << 20)?;
     let mut made = Vec::new();
     for _ in 0..N {
         made.push(proc_create_in(j)?);
@@ -24001,9 +25105,9 @@ fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
     for p in made {
         sys::handle_close(p);
     }
-    job_use_settles(j, 0, 0, 5000)?;
-    job_use_settles(j, 8, 0, 5000)?;
-    job_use_settles(j, 2, 0, 5000)?;
+    job_settled(j, 0, 0)?;
+    job_settled(j, 8, 0)?;
+    job_settled(j, 2, 0)?;
     let sweeps = sys::debug_stat(231).wrapping_sub(before);
     ensure!(
         sweeps <= 8,
@@ -24015,12 +25119,13 @@ fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
 }
 
 /// Slice V: `vmo_commit` charges the VMO's job now and fails cleanly; a recipient without the COMMIT right
-/// cannot spend the creator's quota; a VMO charged to a stranger's job must be committed before it can be
+/// cannot spend the creator's quota (only a RESERVE VMO's handle has it; an ordinary one is committed with WRITE, T307 B); a VMO charged to a stranger's job must be committed before it can be
 /// mapped, after which touching it is free and safe.
 fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 6)?; // six pages
-                                               // (an ordinary VMO is charged its whole size when it is made, OD192: eight pages are refused at the call, and nothing is charged)
+    // six pages, and kernel bytes of their own for the VMO's record (the derived 3 KiB is less than a VMO's record and object since T305 B)
+    let j = job_kb(root, u64::MAX, u64::MAX, 6, 64 * 1024)?;
+    // (an ordinary VMO is charged its whole size when it is made, OD192: eight pages are refused at the call, and nothing is charged)
     ensure_eq!(
         st(sys::vmo_create_in(8, j)),
         Some(S::Quota),
@@ -24067,6 +25172,40 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
         Some(S::AccessDenied),
         "no COMMIT, no commit"
     );
+    // (OD213 (6), T307 B: COMMIT is the RESERVE creator's alone; an ordinary VMO, paid for when it was made, is committed with WRITE, and its
+    // handle never had COMMIT to give)
+    let plain = ok(sys::vmo_create(2), "an ordinary VMO")?.a1 as u64;
+    let plain_w = ok(
+        sys::handle_duplicate(plain, Rights::WRITE.0),
+        "a duplicate with WRITE alone",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_commit(plain_w, 0, 4096)),
+        Some(S::Ok),
+        "WRITE commits an ordinary VMO"
+    );
+    let plain_r = ok(
+        sys::handle_duplicate(plain, Rights::READ.0 | Rights::MAP.0),
+        "a duplicate without WRITE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_commit(plain_r, 4096, 4096)),
+        Some(S::AccessDenied),
+        "and nothing less does"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            plain,
+            Rights::WRITE.0 | Rights::COMMIT.0
+        )),
+        Some(S::AccessDenied),
+        "an ordinary VMO's handle has no COMMIT"
+    );
+    for h in [plain, plain_w, plain_r] {
+        sys::handle_close(h);
+    }
     // mapping a stranger's VMO (it is charged to job `j`, we are neither `j` nor in it) needs it committed
     let me = me()?;
     let base = next_fixed(0x10_0000)?;
@@ -24110,7 +25249,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     sys::process_unmap(me, base);
     sys::handle_close(weak);
     sys::handle_close(v);
-    job_use_settles(j, 2, 0, 1000)?;
+    job_settled(j, 2, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -24118,7 +25257,8 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
 
 fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let root = root_job()?;
-    let parent = job(root, u64::MAX, u64::MAX, 8)?;
+    // (pages are what is measured: the kernel bytes the VMOs' records and leaves take have a limit of their own, T254)
+    let parent = job_kb(root, u64::MAX, u64::MAX, 8, 1 << 20)?;
     let a = job(parent, u64::MAX, u64::MAX, u64::MAX)?; // its own limit allows everything
     let b = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
     // (RESERVE VMOs: an ordinary one is charged whole when it is made, and 100 pages are refused at once; here the pages are committed one at a time)
@@ -24143,7 +25283,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ensure_eq!(job_use(b, 2)?.0, 0, "a refused page is not charged");
     // closing the VMO frees its pages for the sibling
     sys::handle_close(big);
-    job_use_settles(a, 2, 0, 500)?;
+    job_settled(a, 2, 0)?;
     ok(
         sys::vmo_commit(other, 0, 4096),
         "the sibling after the first VMO went",
@@ -24156,7 +25296,7 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ok(
         sys::job_set_limits(
             parent,
-            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX],
+            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, 1 << 20],
         ),
         "lower the parent",
     )?;
@@ -24203,7 +25343,7 @@ fn job_kill_ends_every_process_below_and_forbids_more() -> Outcome {
         Some(S::Quota),
         "none below it either"
     );
-    job_use_settles(top, 0, 0, 500)?;
+    job_settled(top, 0, 0)?;
     ok(sys::process_kill(p4, -1), "end the bystander")?;
     wait_ended(p4, 500)?;
     for h in [p1, p2, p3, p4, top, low, outside, root] {
@@ -24214,11 +25354,14 @@ fn job_kill_ends_every_process_below_and_forbids_more() -> Outcome {
 
 fn jobs_do_not_leak() -> Outcome {
     let root = root_job()?;
-    let (procs0, _) = job_use(root, 0)?;
+    // (T308: under a parent job of the test's own, whose NO_PROCESSES says the processes are gone and credited: the root job's count also moves
+    // with the rest of the system)
+    let top = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     // 1,200 jobs, each with a process and some memory, more than ten times the 256 the ledger
     // can hold at once: every record must be freed for this to get through
     for i in 0..1_200u32 {
-        let j = job(root, 2, 2, 8).map_err(|mut d| {
+        // (a process's record and root table and the VMO's record are kernel bytes, T254: 64 KiB of them)
+        let j = job_kb(top, 2, 2, 8, 64 * 1024).map_err(|mut d| {
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!(" at round {i}"));
             d
         })?;
@@ -24229,16 +25372,19 @@ fn jobs_do_not_leak() -> Outcome {
             sys::handle_close(h);
         }
     }
-    job_use_settles(root, 0, procs0, 500)?;
+    job_settled(top, 0, 0)?;
+    job_is(top, 2, 0)?;
+    job_is(top, 3, 0)?;
+    sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
 }
 
-/// T249, T297: the page index of a RESERVE VMO is charged to its job as kernel bytes, one 528-byte leaf per 64 pages committed, and given back with the
+/// T249, T297: the page index of a RESERVE VMO is charged to its job as kernel bytes, one leaf (`kcore::pagemap::LEAF_BYTES`) per 64 pages committed, and given back with the
 /// VMO (an ordinary VMO pays for all its leaves when it is made, OD192). A job too small for a leaf has the commit refused (QUOTA) with its usage
 /// unchanged.
 fn the_page_index_is_charged_to_the_job() -> Outcome {
-    const LEAF: u64 = 528;
+    const LEAF: u64 = kcore::pagemap::LEAF_BYTES;
     let root = root_job()?;
     let j = job(root, 4, 4, 64)?;
     let (before, _) = job_use(j, 8)?;
@@ -24267,9 +25413,9 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     )?;
     ensure_eq!(job_use(j, 8)?.0, base + 4 * LEAF, "four leaves credited");
     sys::handle_close(v);
-    job_use_settles(j, 8, before, 500)?;
-    // a job whose two pages allow 1024 kernel bytes holds the VMO (its object and its record, T294) but not a leaf besides
-    let tiny = job(root, 1, 1, 2)?;
+    job_settled(j, 8, before)?;
+    // a job with room for the VMO (its object and its record, T294, what the first one cost) but not a leaf besides
+    let tiny = job_kb(root, 1, 1, 2, (base - before) + LEAF - 1)?;
     let t = ok(
         sys::vmo_create_flags(64, tiny, reserve),
         "a RESERVE VMO in a tiny job",
@@ -24393,7 +25539,7 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     }
     // once a thread is allowed the same start goes through (the code is one `jr` to itself)
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
         "allow one thread",
     )?;
     ok(
@@ -24403,15 +25549,15 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     ensure_eq!(job_use(j, 1)?.0, 1, "one thread running");
     ok(sys::process_kill(p, -3), "end it")?;
     wait_ended(p, 500)?;
-    job_use_settles(j, 1, 0, 500)?;
+    job_settled(j, 1, 0)?;
     for h in [mine, seg, p, j, root] {
         sys::handle_close(h);
     }
     Ok(())
 }
 
-/// Slice T: a thread's kernel stack (four frames) is billed to the job that owns the thread while the thread
-/// lives, and credited back when it ends.
+/// Slice T, T254: a thread's kernel stack (four frames) and its record are billed to the job that owns the thread as kernel bytes while the
+/// thread lives, and credited back when it ends; its pages are not touched.
 fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -24421,28 +25567,42 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let v = vmo(4)?;
     let base = map_child_stack(p, v)?;
     sys::handle_close(v);
-    // The child is stopped for the measured window (T238): it may still be starting up, and every page it touches is charged to the job, so a page
-    // it touched between the read of the use below and the thread's creation was counted against the thread's room (seen at two harts: 68 pages
-    // after the refusal, 69 by the second call, NO_MEMORY at a limit of 72). A stopped thread parks at its next return to user mode and touches
-    // nothing more; one already in a fault finishes it first, which the reads below wait out. A thread made in a stopped process is charged when
-    // it is made and runs no user code (SYSCALLS.md, `process_suspend`), which is all this test needs of it.
+    // The child is stopped for the measured window (T238): it may still be starting up, and what it touches is charged to the job (a page, a leaf
+    // of a page index in kernel bytes), so what it touched between the read of the use below and the thread's creation was counted against the
+    // thread's room. A stopped thread parks at its next return to user mode and touches nothing more; one already in a fault finishes it first,
+    // which the reads below wait out. A thread made in a stopped process is charged when it is made and runs no user code (SYSCALLS.md,
+    // `process_suspend`), which is all this test needs of it.
     ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop the child");
-    let mut used = job_use(j, 2)?.0;
+    let read = || -> Result<(u64, u64), Detail> { Ok((job_use(j, 8)?.0, job_use(j, 2)?.0)) };
+    let mut now = read()?;
     for _ in 0..50 {
         nap(5)?;
-        let now = job_use(j, 2)?.0;
-        if now == used {
+        let again = read()?;
+        if again == now {
             break;
         }
-        used = now;
+        now = again;
     }
+    let (used, pages) = now;
     let used0 = used;
-    let limits = |pages: u64| [u64::MAX, u64::MAX, pages, u64::MAX, u64::MAX, u64::MAX];
-    // three pages of room: the four-page stack does not fit, and nothing changes
+    // what a thread costs its job: its record and its kernel stack's frames (`kcore::job::THREAD_RECORD_BYTES`, `KSTACK_BYTES`)
+    let cost = kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES;
+    let limits = |kb: u64| {
+        [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            kb,
+        ]
+    };
+    // a byte short of room: the thread does not fit, and nothing changes
     ensure_eq!(
-        st(sys::job_set_limits(j, &limits(used + 3))),
+        st(sys::job_set_limits(j, &limits(used + cost - 1))),
         Some(S::Ok),
-        "set the page limit"
+        "set the kernel-bytes limit"
     );
     let entry = child_entry(p)?;
     ensure_eq!(
@@ -24452,7 +25612,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     );
     // (nothing is charged: with the caller's stack already mapped the only charge is the thread's, all or nothing, and the stopped child
     // charges nothing more: T238)
-    let after = job_use(j, 2)?.0;
+    let after = job_use(j, 8)?.0;
     ensure_eq!(after, used, "a refused thread charges nothing");
     ensure_eq!(
         job_use(j, 1)?.0,
@@ -24460,9 +25620,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
         "and no thread slot either (the main thread only)"
     );
     ensure_eq!(
-        st(sys::job_set_limits(j, &limits(used + 4))),
+        st(sys::job_set_limits(j, &limits(used + cost))),
         Some(S::Ok),
-        "four pages of room"
+        "exactly the room"
     );
     let r = sys::thread_on_stack(p, entry, base + 4 * 4096, 16);
     if r.status != 0 {
@@ -24472,21 +25632,22 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             format_args!(
                 "the thread now fits: status {} (use was {used} before the refusal, {after} after, and is {} now; limit {})",
                 r.status,
-                job_use(j, 2)?.0,
-                used + 4
+                job_use(j, 8)?.0,
+                used + cost
             ),
         );
         return Err(d);
     }
     let t = r.a1 as u64;
-    let got = job_use(j, 2)?.0;
-    if got != used + 4 {
+    let got = job_use(j, 8)?.0;
+    if got != used + cost || job_use(j, 2)?.0 != pages {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
             &mut d,
             format_args!(
-                "the stack's four pages are charged: got {got}, want {} (before the refusal {used0}, after {after}); thread signals {:#x}, info status {}, cpu_ns {}, process signals {:#x}, use now {}",
-                used + 4,
+                "the stack's frames and the record are charged in kernel bytes, and no page: got {got}, want {} (before the refusal {used0}, after {after}; pages {pages} then, {} now); thread signals {:#x}, info status {}, cpu_ns {}, process signals {:#x}, use now {}",
+                used + cost,
+                job_use(j, 2)?.0,
                 sys::object_signals(t).a1,
                 sys::thread_info(t).status,
                 sys::thread_cpu_ns(t).a1,
@@ -24507,7 +25668,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             &mut d,
             format_args!(
                 "kill: status {}, want 0; process_info status {} a1 (exit code) {} a2 {:#x}; process signals {:#x}; thread signals {:#x}, \
-                 thread_info status {} a1 {:#x} a2 {:#x}; pages {} threads {}",
+                 thread_info status {} a1 {:#x} a2 {:#x}; kernel bytes {} threads {}",
                 k.status,
                 info.status,
                 info.a1 as i64,
@@ -24517,7 +25678,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
                 ti.status,
                 ti.a1,
                 ti.a2,
-                job_use(j, 2)?.0,
+                job_use(j, 8)?.0,
                 job_use(j, 1)?.0
             ),
         );
@@ -24526,8 +25687,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     wait_ended(p, 1000)?;
     sys::handle_close(t);
     sys::handle_close(p);
-    job_use_settles(j, 2, 0, 500)?;
-    job_use_settles(j, 1, 0, 500)?;
+    job_settled(j, 8, 0)?;
+    job_settled(j, 2, 0)?;
+    job_settled(j, 1, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -24560,8 +25722,8 @@ fn a_process_ending_with_spawned_threads_leaks_nothing() -> Outcome {
         let code = sys::process_info(p).a1 as i64;
         let want = [0, -1001, 9][mode as usize];
         ensure_eq!(code, want, "exit code, mode {mode}");
-        job_use_settles(j, 2, 0, 1000)?;
-        job_use_settles(j, 1, 0, 1000)?;
+        job_settled(j, 2, 0)?;
+        job_settled(j, 1, 0)?;
         sys::handle_close(p);
         sys::handle_close(m);
         sys::handle_close(j);
@@ -25240,8 +26402,8 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     // them took minutes, T290; the bound is generous for one hart)
     let ended = wait_ended(p, 30_000)
         .and_then(|()| wait_ended(p2, 3000))
-        .and_then(|()| job_use_settles(j, 1, 0, 3000))
-        .and_then(|()| job_use_settles(j, 2, 0, 3000));
+        .and_then(|()| job_settled(j, 1, 0))
+        .and_then(|()| job_settled(j, 2, 0));
     for h in [p, m, p2, mine2, j, root] {
         sys::handle_close(h);
     }
@@ -25250,6 +26412,204 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     }
     checks?;
     ended
+}
+
+/// Write `buf` to channel end `x` until a write is refused: how many went, and `None` when the channel filled after one at least (SHOULD_WAIT),
+/// else the status that ended it.
+fn fill_with_messages(x: u64, buf: &[u8]) -> (usize, Option<Option<S>>) {
+    let mut n = 0;
+    loop {
+        let w = sys::channel_write(x, buf.as_ptr(), buf.len(), core::ptr::null(), 0);
+        match st(w) {
+            Some(S::Ok) => n += 1,
+            Some(S::ShouldWait) if n > 0 => return (n, None),
+            other => return (n, Some(other)),
+        }
+    }
+}
+
+/// T255 (OD216, KERNEL-V1-SPEC 4.7): the kernel's heap is inside the machine's commit, so a program that takes all of it is refused before the
+/// kernel runs dry, and the kernel never is. The exhaustion boot (`make os-ktest-exhaust`, `OS_SHARD=x`, a small machine) runs this test alone,
+/// after the kernel's own. A job with no limit commits VMOs until the commit says NO_MEMORY (each is charged whole when it is made and touches no
+/// frame), and touches every page of them (`vmo_write` of a byte a page), so the frames the commit promised are taken and the free frames fall to
+/// the kernel's reserve: frames become tight (`debug_stat` 233 rises, T255 FC1); then it takes the kernel's heap with calls that take no commit: messages of 64 KiB in as many channels as the IPC backstop allows,
+/// RESERVE VMOs of a page (a record each: OD192 point 3) until a create is refused, and events until one is. The frame ledger's audit balances
+/// there, at the peak (L4 with the commit backed). The heap has had to grow and could not: a growth the commit refused is counted (`debug_stat` 234), the refusals
+/// are NO_MEMORY and came from the heap's own gate (the heap's free bytes were within a call of its class-N reserve, `debug_stat` 238 and 240,
+/// not the object backstop), every call before them succeeded, nothing panicked, and once everything is given back the frame ledger's audit
+/// balances (`debug_stat` 230, L4 and L7 among its identities) and the same calls work again. The negative control, a kernel whose heap grows
+/// and stocks its pool with no charge (`fault-heap-uncharged`, `make os-ktest-exhaust-neg`), fails it.
+fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
+    // (the most a single create can ask of the heap at once: a refusal comes when the free bytes less the request are below the reserve)
+    const ONE_CALL: u64 = 64 * 1024;
+    // (T303: free kernel-stack slots past the mark are trimmed first, so no trim gives commit back during the drain)
+    stack_slots_trimmed()?;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let refused0 = sys::debug_stat(234);
+    let tight0 = sys::debug_stat(233);
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let reserve = rt::abi::vmo_flags::RESERVE;
+    // (written now: no page of these is touched for the first time while the commit is full)
+    let mut vmos = vec![0u64; (sys::debug_stat(102) / 8192 + 4 + 32 + 256 + 64) as usize];
+    let mut sizes = vec![0u64; vmos.len()];
+    // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
+    let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
+    let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
+    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and 256 KiB a channel)
+    let buf = vec![0x5au8; 65536];
+    let mut chans = vec![0u64; (sys::debug_stat(121) / (256 * 1024) + 8) as usize * 2];
+    let (mut nv, mut nr, mut ne, mut nm, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut odd: Option<(&str, usize, Option<S>)> = None;
+    let (mut last_r, mut last_e) = (None, None);
+    let mut heap_at_drain = (0, 0);
+    // (the heap's free bytes and its class-N reserve when the record was refused)
+    let mut at_refusal = (0, 0);
+    // 1. the commit drained: VMOs of 32 MiB, a megabyte, 64 KiB and a page, until the ledger has no page left to promise
+    'drain: for pages in [8192u64, 256, 16, 1] {
+        while nv < vmos.len() {
+            let v = sys::vmo_create_in(pages, j);
+            match st(v) {
+                Some(S::Ok) => {
+                    vmos[nv] = v.a1 as u64;
+                    sizes[nv] = pages;
+                    nv += 1;
+                }
+                Some(S::NoMemory) => break,
+                other => {
+                    odd = Some(("a VMO while draining", nv, other));
+                    break 'drain;
+                }
+            }
+        }
+    }
+    // 1b. the commit backed: every page of the drained VMOs touched (a promised page always has its frame, OD192)
+    if odd.is_none() {
+        'touch: for i in 0..nv {
+            for page in 0..sizes[i] {
+                let w = sys::vmo_write(vmos[i], page * 4096, buf.as_ptr(), 1);
+                if w.status != 0 {
+                    odd = Some(("a touch of a committed page", i, st(w)));
+                    break 'touch;
+                }
+            }
+        }
+    }
+    let tight = sys::debug_stat(233).wrapping_sub(tight0);
+    let mut peak = u64::MAX;
+    if odd.is_none() && nv < vmos.len() {
+        heap_at_drain = (sys::debug_stat(238), sys::debug_stat(239));
+        // 2. heap and no commit: messages of 64 KiB, until a channel is full and then until a write to an empty one is refused (the IPC backstop
+        // or the heap)
+        while nc + 2 <= chans.len() {
+            let Ok((x, y)) = channel() else { break };
+            chans[nc] = x;
+            chans[nc + 1] = y;
+            nc += 2;
+            let (n, end) = fill_with_messages(x, &buf);
+            nm += n;
+            match end {
+                None => {}
+                Some(Some(S::NoMemory)) => break,
+                Some(other) => {
+                    odd = Some(("a message", nm, other));
+                    break;
+                }
+            }
+        }
+        // 3. RESERVE VMOs, until a create is refused
+        while nr < records.len() {
+            let v = sys::vmo_create_flags(1, j, reserve);
+            match st(v) {
+                Some(S::Ok) => {
+                    records[nr] = v.a1 as u64;
+                    nr += 1;
+                }
+                other => {
+                    at_refusal = (sys::debug_stat(238), sys::debug_stat(240));
+                    last_r = other;
+                    break;
+                }
+            }
+        }
+        // 4. events (the slabs' magazines may still serve a few), until one is refused
+        while ne < events.len() {
+            let r = sys::event_create();
+            match st(r) {
+                Some(S::Ok) => {
+                    events[ne] = r.a1 as u64;
+                    ne += 1;
+                }
+                other => {
+                    last_e = other;
+                    break;
+                }
+            }
+        }
+        // the frame ledger at the peak: every frame owned and paid for, every commit backed (read into a local: nothing is allocated here)
+        peak = sys::debug_stat(230);
+    }
+    let refused = sys::debug_stat(234).wrapping_sub(refused0);
+    let heap_at_end = (sys::debug_stat(238), sys::debug_stat(239));
+    // the memory back before anything is judged (a failure message needs pages of its own)
+    for &e in &events[..ne] {
+        sys::handle_close(e);
+    }
+    for &v in &records[..nr] {
+        sys::handle_close(v);
+    }
+    for &v in &vmos[..nv] {
+        sys::handle_close(v);
+    }
+    for &c in &chans[..nc] {
+        sys::handle_close(c);
+    }
+    let said = alloc::format!(
+        "free and reserve {at_refusal:?} at the refusal; audit {peak} at the peak; tight {tight} times; {nv} VMOs, {nm} messages, {nr} RESERVE VMOs, {ne} events; {refused} growths refused; \
+         heap free and grown {heap_at_drain:?} at the drain, {heap_at_end:?} at the end"
+    );
+    let checks = (|| -> Outcome {
+        ensure!(odd.is_none(), "an unexpected status: {odd:?}");
+        ensure!(nv < vmos.len(), "{nv} VMOs and the commit is not full");
+        ensure_eq!(last_r, Some(S::NoMemory), "the refused record ({said})");
+        ensure_eq!(last_e, Some(S::NoMemory), "the refused event ({said})");
+        ensure!(
+            at_refusal.0 < at_refusal.1 + ONE_CALL,
+            "the record was refused with the heap well above its reserve: the object backstop, not the heap ({said})"
+        );
+        ensure!(
+            refused > 0,
+            "no growth of the heap was refused: the heap did not meet the commit ({said})"
+        );
+        ensure_eq!(peak, 0, "the frame ledger's audit at the peak ({said})");
+        ensure!(
+            tight > 0,
+            "frames never became tight with the commit backed ({said})"
+        );
+        Ok(())
+    })();
+    let after = checks
+        .and_then(|()| job_settled(j, 2, 0))
+        .and_then(|()| -> Outcome {
+            // (the heap's charge is its frames, and every commit can be backed: L7 and L4 among the rest)
+            ensure_eq!(sys::debug_stat(230), 0, "the audit once everything is back");
+            let e = event()?;
+            sys::handle_close(e);
+            let v = ok(
+                sys::vmo_create_flags(1, j, reserve),
+                "a record once the memory is back",
+            )?
+            .a1 as u64;
+            sys::handle_close(v);
+            let v = ok(sys::vmo_create_in(256, j), "a VMO once the memory is back")?.a1 as u64;
+            sys::handle_close(v);
+            Ok(())
+        });
+    sys::handle_close(j);
+    sys::handle_close(root);
+    after?;
+    println!("exhaust: {said}");
+    Ok(())
 }
 
 /// Stacks come back: after many spawn-and-join rounds (some detached) the root job's page use is where it began.
@@ -25271,7 +26631,8 @@ fn thread_spawn_gives_every_stack_back() -> Outcome {
         };
         ok(sys::thread_spawn(me, &rec), "a detached thread")?;
     }
-    job_use_settles(root, 2, base, 1000)?;
+    // (T308: a detached thread has no handle to wait on, and the root job's count moves with the rest of the system: neither has an event)
+    usage_settles(root, 2, base, 1000)?;
     sys::handle_close(root);
     Ok(())
 }
@@ -25391,8 +26752,96 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
             println!("ten_thousand_threads_leak_nothing: {} rounds", round + 1);
         }
     }
-    job_use_settles(root, 2, base, 1000)?;
+    // (T308: each thread's stack was credited at its TERMINATED, waited for above; the root job's count also moves with the rest of the system,
+    // which has no event)
+    usage_settles(root, 2, base, 1000)?;
     sys::handle_close(root);
+    Ok(())
+}
+
+/// Wait until the free kernel-stack slots are at most the kernel's mark (64; the idle loop trims the rest, T303), so that no trim gives commit
+/// back in the middle of a test that drains it. The bound only says the idle loop is stuck.
+fn stack_slots_trimmed() -> Outcome {
+    const KEEP_MIN: u64 = 64;
+    let t0 = sys::clock_get();
+    while sys::debug_stat(220) > KEEP_MIN {
+        ensure!(
+            sys::clock_get() < t0 + 5000,
+            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for 5 s: the idle loop trims nothing",
+            sys::debug_stat(220)
+        );
+        rt::io::nap(5);
+    }
+    Ok(())
+}
+
+/// T303 (OD210, SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): kernel-stack slots are given back. 500 threads live at once (each blocked on
+/// an event) take a kernel stack slot each; when they have ended, their slots are free with their frames, and the idle loop trims the free
+/// slots past the kernel's mark (64, or a quarter of the stacks in use) with a shootdown before the frames are freed. The frames the stack
+/// window holds (`debug_stat` 244) fall, the trims are counted (245), the frame ledger's audit (230) holds before, at the peak and after, and
+/// the stack window's walk oracle (246, T227's) agrees with the formula after the trim (a trimmed slot keeps its tables, not its pages). The wait
+/// for the idle loop is a poll with a bound that only says it is stuck.
+fn kernel_stack_slots_are_trimmed_when_idle() -> Outcome {
+    const THREADS: usize = 500;
+    const KEEP_MIN: u64 = 64;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let me = me()?;
+    let ev = event()?;
+    let rec = rt::SpawnArgs {
+        arg: ev,
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(spawn_wait_event)
+    };
+    let trimmed0 = sys::debug_stat(245);
+    let mut ts: Vec<u64> = Vec::new();
+    let r = (|| -> Outcome {
+        for _ in 0..THREADS {
+            let r = sys::thread_spawn(me, &rec);
+            ensure!(
+                r.status == 0,
+                "thread_spawn: status {} after {} threads",
+                r.status,
+                ts.len()
+            );
+            ts.push(r.a1 as u64);
+        }
+        ensure_eq!(
+            sys::debug_stat(230),
+            0,
+            "the audit with {THREADS} threads live"
+        );
+        Ok(())
+    })();
+    let peak = sys::debug_stat(244);
+    ensure_eq!(
+        st(sys::event_signal(ev, 0, 1 << 24)),
+        Some(S::Ok),
+        "wake them all"
+    );
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, SLOW_MS, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    sys::handle_close(ev);
+    r?;
+    // the idle loop trims down to the mark (the system's own threads come and go meanwhile: the free slots fall to the mark at some moment)
+    stack_slots_trimmed()?;
+    let trimmed = sys::debug_stat(245) - trimmed0;
+    let held = sys::debug_stat(244);
+    ensure!(
+        trimmed >= (THREADS as u64) - 2 * KEEP_MIN,
+        "only {trimmed} slots trimmed after {THREADS} threads ended"
+    );
+    ensure!(
+        held + 4 * ((THREADS as u64) - 2 * KEEP_MIN) <= peak,
+        "the stack window held {peak} frames at the peak and {held} after the trim ({trimmed} slots trimmed)"
+    );
+    ensure_eq!(
+        sys::debug_stat(246),
+        0,
+        "the stack window's walk oracle after the trim (the kernel printed both counts)"
+    );
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after the trim");
     Ok(())
 }
 
@@ -25417,51 +26866,56 @@ fn thousands_of_threads_come_and_go() -> Outcome {
     Ok(())
 }
 
+/// Page-table frames are memory too: a program must not be able to spend its machine's frames on tables for scattered mappings while its page
+/// count stays tiny (found by the review). T254: they are kernel bytes, a page of them each, charged exactly when the region is mapped (T297),
+/// beside the region's record; the job's pages do not move.
 fn page_tables_are_charged_to_the_job() -> Outcome {
-    // Page-table frames are memory too: a program must not be able to spend its machine's frames
-    // on tables for scattered mappings while its page count stays tiny (found by the review).
+    const TABLE: u64 = 4096;
     let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, 40)?;
+    // 24 pages of kernel bytes: the process, the VMO, and a score of scattered mappings at most
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, 24 * TABLE)?;
     let p = proc_create_in(j)?;
-    let (base, _) = job_use(j, 2)?;
-    ensure!(base >= 1, "the process's root table is charged ({base})");
+    let (base, _) = job_use(j, 8)?;
+    ensure!(
+        base >= TABLE,
+        "the process's root table is charged in kernel bytes ({base})"
+    );
     let v = ok(sys::vmo_create_in(1, j), "a VMO")?.a1 as u64;
+    let pages = job_use(j, 2)?.0;
+    let record = kcore::job::REGION_RECORD_BYTES;
     let mut mapped = 0u64;
     // (T297: the tables are charged exactly, when the region is mapped: the first mapping in an empty space builds the level-1 and the level-0 table,
     // each one after it in another 2 MiB of the same gigabyte builds a level-0 table)
-    let mut seen = job_use(j, 2)?.0;
+    let mut seen = job_use(j, 8)?.0;
     loop {
         let r = sys::process_map(p, v, 0x1_0000_0000 + mapped * 0x20_0000, 0, 4096, PF_R);
         if r.status != 0 {
             ensure_eq!(st(r), Some(S::Quota), "the mapping that did not fit");
-            ensure_eq!(job_use(j, 2)?.0, seen, "a refused mapping charges nothing");
+            ensure_eq!(job_use(j, 8)?.0, seen, "a refused mapping charges nothing");
             break;
         }
-        let now = job_use(j, 2)?.0;
+        let now = job_use(j, 8)?.0;
         ensure_eq!(
             now - seen,
-            if mapped == 0 { 2 } else { 1 },
-            "the tables the mapping needs are charged exactly, at the call"
+            if mapped == 0 { 2 * TABLE } else { TABLE } + record,
+            "the tables the mapping needs are charged exactly, at the call, in kernel bytes, with the region's record"
         );
         seen = now;
         mapped += 1;
         ensure!(mapped < 40, "mappings were never refused");
     }
     ensure!(
-        (1..40).contains(&mapped),
-        "{mapped} scattered mappings fit in a 40-page job"
+        (1..24).contains(&mapped),
+        "{mapped} scattered mappings fit in 24 pages of kernel bytes"
     );
-    let (used, _) = job_use(j, 2)?;
-    ensure!(
-        used > mapped,
-        "each mapping costs more than nothing ({used} pages for {mapped})"
-    );
+    ensure_eq!(job_use(j, 2)?.0, pages, "and the job's pages did not move");
+    let (used, _) = job_use(j, 8)?;
     // unmapping gives the charge back
     ok(sys::process_unmap(p, 0x1_0000_0000), "unmap the first")?;
-    let (after, _) = job_use(j, 2)?;
+    let (after, _) = job_use(j, 8)?;
     ensure!(
         after < used,
-        "unmapping credited its table pages ({used} -> {after})"
+        "unmapping credited its tables ({used} -> {after})"
     );
     ok(
         sys::process_map(p, v, 0x1_0000_0000, 0, 4096, PF_R),
@@ -25469,7 +26923,8 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     )?;
     sys::handle_close(p); // never started: gone at once, everything it was charged is credited
     sys::handle_close(v);
-    job_use_settles(j, 2, 0, 500)?;
+    job_settled(j, 8, 0)?;
+    job_settled(j, 2, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -25478,7 +26933,10 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
 fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let root = root_job()?;
     let top = ok(
-        sys::job_create(root, &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX]),
+        sys::job_create(
+            root,
+            &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX, 0],
+        ),
         "top",
     )?
     .a1 as u64;
@@ -25487,13 +26945,13 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let c = job(top, u64::MAX, u64::MAX, u64::MAX)?;
     ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
     ensure_eq!(
-        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX])),
+        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0])),
         Some(S::Quota),
         "a fourth, anywhere below top"
     );
     sys::handle_close(c);
     ok(
-        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX]),
+        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0]),
         "room after one went",
     )?;
     // (the 256-job cap is no longer the only bound: a program given a job cannot use it up)
@@ -25510,7 +26968,7 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     let j = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX],
+            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX, 0],
         ),
         "a job with 11 objects",
     )?
@@ -25523,10 +26981,13 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
         "events the object bomb made"
     );
     sys::handle_close(p); // (the process object lives while we hold a handle to it)
-    job_use_settles(j, 4, 0, 500)?;
+    job_settled(j, 4, 0)?;
     // bytes: a 40 KiB queue budget; the hog gets about that much in and is then refused
     ok(
-        sys::job_set_limits(j, &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024]),
+        sys::job_set_limits(
+            j,
+            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024, 0],
+        ),
         "a 40 KiB budget",
     )?;
     let (p, _m) = launch_image_in(image, 34, j)?;
@@ -25548,8 +27009,8 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     sys::handle_close(b);
     // everything the child held comes back when it is gone
     sys::handle_close(p);
-    job_use_settles(j, 5, 0, 1000)?;
-    job_use_settles(j, 4, 0, 1000)?;
+    job_settled(j, 5, 0)?;
+    job_settled(j, 4, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -25560,7 +27021,10 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     // until some unrelated charging call settled the credits)
     let root = root_job()?;
     let top = ok(
-        sys::job_create(root, &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX]),
+        sys::job_create(
+            root,
+            &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, 0],
+        ),
         "top",
     )?
     .a1 as u64;
@@ -25573,7 +27037,7 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
         sys::handle_close(v);
         sys::handle_close(c);
     }
-    job_use_settles(top, 3, 0, 500)?;
+    job_settled(top, 3, 0)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -26095,6 +27559,14 @@ pub fn app_main() -> i32 {
             a_process_holds_twenty_thousand_handles,
         ),
         ("event_syscalls", event_syscalls),
+        (
+            "handle_calls_take_no_memory_lock",
+            handle_calls_take_no_memory_lock,
+        ),
+        (
+            "channel_create_takes_only_the_job_ledger",
+            channel_create_takes_only_the_job_ledger,
+        ),
         ("channel_round_trip", channel_round_trip),
         ("channel_sends_handles", channel_sends_handles),
         ("channel_syscall_errors", channel_syscall_errors),
@@ -26192,6 +27664,10 @@ pub fn app_main() -> i32 {
         ("child_faults_are_contained", child_faults_are_contained),
         ("parent_and_child_talk", parent_and_child_talk),
         ("kill_a_spinning_child", kill_a_spinning_child),
+        (
+            "unrelated_families_do_not_contend",
+            unrelated_families_do_not_contend,
+        ),
         (
             "process_suspend_stops_a_spinner_and_resume_restarts_it",
             process_suspend_stops_a_spinner_and_resume_restarts_it,
@@ -26598,6 +28074,10 @@ pub fn app_main() -> i32 {
             runtime_heap_stops_at_its_cap_after_giving_memory_back,
         ),
         (
+            "an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault",
+            an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault,
+        ),
+        (
             "runtime_refuses_a_bad_startup_message",
             runtime_refuses_a_bad_startup_message,
         ),
@@ -26705,6 +28185,10 @@ pub fn app_main() -> i32 {
             memfsd_hands_out_programs_the_launcher_can_run,
         ),
         (
+            "memfsd_gives_each_file_its_own_vmo",
+            memfsd_gives_each_file_its_own_vmo,
+        ),
+        (
             "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",
             memfsd_listing_pages_and_a_slow_client_stalls_only_itself,
         ),
@@ -26804,6 +28288,13 @@ pub fn app_main() -> i32 {
             "a_touch_of_an_uncommitted_reserve_page_ends_the_toucher",
             a_touch_of_an_uncommitted_reserve_page_ends_the_toucher,
         ),
+        ("prot_none_is_a_guard_page", prot_none_is_a_guard_page),
+        ("map_fixed_replace_is_atomic", map_fixed_replace_is_atomic),
+        (
+            "partial_munmap_gives_the_pages_back",
+            partial_munmap_gives_the_pages_back,
+        ),
+        ("a_split_thread_stack_is_freed", a_split_thread_stack_is_freed),
         (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
             a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,
@@ -26891,6 +28382,18 @@ pub fn app_main() -> i32 {
         (
             "job_memory_limits_stop_a_hog_and_are_credited_back",
             job_memory_limits_stop_a_hog_and_are_credited_back,
+        ),
+        (
+            "a_jobs_credit_follows_its_terminated_signal",
+            a_jobs_credit_follows_its_terminated_signal,
+        ),
+        (
+            "a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done",
+            a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done,
+        ),
+        (
+            "a_chain_of_processes_each_holding_the_next_ends_without_nesting",
+            a_chain_of_processes_each_holding_the_next_ends_without_nesting,
         ),
         (
             "a_confined_program_cannot_hold_much_uncharged_kernel_memory",
@@ -27125,12 +28628,20 @@ pub fn app_main() -> i32 {
             threads_until_the_commit_runs_out_get_no_memory,
         ),
         (
+            "user_memory_is_refused_before_the_kernel_runs_dry",
+            user_memory_is_refused_before_the_kernel_runs_dry,
+        ),
+        (
             "ten_thousand_threads_leak_nothing",
             ten_thousand_threads_leak_nothing,
         ),
         (
             "thousands_of_threads_come_and_go",
             thousands_of_threads_come_and_go,
+        ),
+        (
+            "kernel_stack_slots_are_trimmed_when_idle",
+            kernel_stack_slots_are_trimmed_when_idle,
         ),
         (
             "a_job_limits_how_many_jobs_may_exist_below_it",
@@ -27211,6 +28722,8 @@ pub fn app_main() -> i32 {
     // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
     // (`net_*` and the C sockets test) and the three heaviest stress tests. `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
+    // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
+    const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
@@ -27232,8 +28745,11 @@ pub fn app_main() -> i32 {
         if (shard == 1 && in_b(name)) || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B) {
             continue;
         }
+        if (shard == 5) != (*name == EXHAUST) {
+            continue;
+        }
         // the kernel-only boot (`shard=k`, KT1): the Kernel tests, which need no network (`init/ktests.txt`)
-        if shard >= 3 {
+        if shard == 3 || shard == 4 {
             let listed = KERNEL_TESTS
                 .lines()
                 .filter(|l| !l.starts_with('#'))

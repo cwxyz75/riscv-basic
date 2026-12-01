@@ -237,7 +237,15 @@ fn a_stepped_protect_gives_the_regions_their_permissions_at_once_and_the_entries
     assert!(t.perms.write);
     let (mut cursor, mut downgraded, mut steps) = (start, false, 0);
     loop {
-        let (done, st) = a.protect_step(&mut mm, &vmos, &mut cursor, start + len, 64, 2048);
+        let (done, st) = a.protect_step(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            &mut cursor,
+            start + len,
+            64,
+            2048,
+        );
         downgraded |= st.downgraded;
         steps += 1;
         vmos.audit_maps(&[&a]).unwrap();
@@ -327,4 +335,65 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     );
     assert!(!vmos.maps_other_job(id, 16, 4, job, &jobs_of2));
     assert_eq!(vmos.max_mapper(id), 11);
+}
+
+/// T305 B (TLB2): a step gives no region's VMO reference back; it holds them in `Gone` for the caller, who shoots down first and only then
+/// releases them, so a VMO whose last holder was the region keeps its frames until after the shootdown. A step stops, not done, when `Gone` is
+/// full, and the next one goes on.
+#[test]
+fn a_step_holds_the_references_of_regions_that_went_until_the_caller_releases_them() {
+    use kcore::aspace::{Gone, GONE_MAX};
+    use kcore::vmofam::Single;
+    let (mut mm, mut vmos, mut jobs, mut a, job) = world();
+    let n = GONE_MAX as u64 + 4;
+    for i in 0..n {
+        let id = vmos.create_in(&mut jobs, 2, job).unwrap();
+        let at = BASE + i * 3 * PAGE;
+        a.map_region(&mut vmos, at, 2, id, 0, Perms::RW).unwrap();
+        for p in 0..2 {
+            a.handle_fault(&mut mm, &mut vmos, &mut jobs, at + p * PAGE, Access::Write)
+                .unwrap();
+        }
+        // (the creator's reference goes: the region is the last holder)
+        vmos.release(&mut mm, &mut jobs, id).unwrap();
+    }
+    let (live, free) = (vmos.count(), mm.db.free_count());
+    let end = BASE + n * 3 * PAGE;
+    assert_eq!(a.unmap_begin(&mut vmos, BASE, n * 3 * PAGE), Ok(n));
+    let mut gone = Gone::new();
+    let (done, _) = a.unmap_step_in(
+        &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+        BASE,
+        end,
+        u64::MAX,
+        u64::MAX,
+        &mut gone,
+    );
+    assert!(!done, "the step stops when Gone is full");
+    assert!(gone.is_full());
+    assert_eq!(vmos.count(), live, "no VMO went in the step");
+    assert_eq!(
+        mm.db.free_count(),
+        free,
+        "no VMO's frames were freed in the step"
+    );
+    let before = mm.db.free_count();
+    gone.release(&mut Single::new(&mut mm, &mut vmos, &mut jobs));
+    assert!(gone.is_empty());
+    assert_eq!(vmos.count(), live - GONE_MAX, "the release let them go");
+    assert!(
+        mm.db.free_count() >= before + 2 * GONE_MAX,
+        "and their frames with them"
+    );
+    let (done, _) = a.unmap_step_in(
+        &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+        BASE,
+        end,
+        u64::MAX,
+        u64::MAX,
+        &mut gone,
+    );
+    assert!(done);
+    gone.release(&mut Single::new(&mut mm, &mut vmos, &mut jobs));
+    assert_eq!(vmos.count(), live - n as usize);
 }

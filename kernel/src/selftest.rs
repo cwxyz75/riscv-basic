@@ -41,8 +41,8 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         before,
         "free frames after the test (leak if smaller)",
     )?;
-    kmem::get_as()
-        .mm
+    kmem::frames()
+        .mm()
         .db
         .audit()
         .map_err(|e| format!("frame database audit: {e}"))
@@ -90,7 +90,8 @@ fn runs_in_the_upper_half() -> Outcome {
 }
 
 fn low_half_is_empty() -> Outcome {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     for va in [
         0x1000,
         0x10_0000,
@@ -109,7 +110,8 @@ fn low_half_is_empty() -> Outcome {
 }
 
 fn kernel_mappings_are_w_xor_x() -> Outcome {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     let (mut leaves, mut bad) = (0, 0);
     k.aspace.table().for_each_leaf(k.mm, &mut |va, t, level| {
         leaves += 1;
@@ -127,7 +129,8 @@ fn kernel_mappings_are_w_xor_x() -> Outcome {
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn kernel_sections_have_the_right_permissions() -> Outcome {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     let s = kmem::sections();
     // Every page of every section, not just the first.
     for (name, (start, end), want) in [
@@ -165,7 +168,8 @@ fn kernel_sections_have_the_right_permissions() -> Outcome {
 /// or the firmware's reserved ranges), or is one of the device pages or the tree's own frames.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn direct_map_does_not_alias_the_image() -> Outcome {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     let st = kmem::stats();
     // (the whole image, page by page: nothing of it is reachable through the direct map, whatever the leaf sizes. The firmware's own
     // reservation is the tree's business; the RAM between it and the image is ordinary usable memory now)
@@ -412,7 +416,7 @@ fn the_image_is_where_the_loader_put_it() -> Outcome {
 }
 
 fn k_total_frames() -> u64 {
-    crate::irq::without(|| kmem::get().mm.db.total() as u64)
+    crate::irq::without(|| kmem::frames().mm().db.total() as u64)
 }
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -435,14 +439,16 @@ fn heap_works() -> Outcome {
 }
 
 fn frame_database_is_sane() -> Outcome {
-    let db = &kmem::get_as().mm.db;
+    let mut g = kmem::frames();
+    let db = &g.mm().db;
     ensure(db.free_count() > 20_000, "plenty of free frames at boot")?;
     db.audit().map_err(|e| format!("audit: {e}"))
 }
 
 /// Create a VMO of `pages` pages and one region over all of it at `va`.
 fn region(va: u64, pages: u64, perms: Perms) -> u64 {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     let id = k.vmos.create(k.jobs, pages);
     // (the region's page tables are built and charged to the root job when it is mapped, as `process_map` does it: T297)
     k.aspace
@@ -458,7 +464,8 @@ fn region(va: u64, pages: u64, perms: Perms) -> u64 {
 const REGION_PAGES_MAX: u64 = 8;
 
 fn teardown(vmo: u64, starts: &[u64]) {
-    let k = kmem::get_as();
+    let mut k_g = crate::vmofam::Session::kernel_as();
+    let k = k_g.parts_as();
     for &s in starts {
         k.aspace
             .unmap_region(k.mm, k.vmos, k.jobs, s)
@@ -524,7 +531,8 @@ fn unmapped_region_is_gone() -> Outcome {
         write(LAZY_TEST_BASE, 1);
         teardown(vmo, &[LAZY_TEST_BASE]);
         let unmapped = {
-            let k = kmem::get_as(); // (dropped before the access below: the fault handler takes the same locks)
+            let mut k_g = crate::vmofam::Session::kernel_as();
+            let k = k_g.parts_as(); // (dropped before the access below: the fault handler takes the same locks)
             k.aspace.table().translate(k.mm, LAZY_TEST_BASE).is_none()
         };
         ensure(unmapped, "the page is unmapped")?;
@@ -583,7 +591,8 @@ fn shared_vmo_is_one_memory() -> Outcome {
         let b = LAZY_TEST_BASE + MIB2;
         let vmo = region(a, 2, Perms::RW);
         {
-            let k = kmem::get_as();
+            let mut k_g = crate::vmofam::Session::kernel_as();
+            let k = k_g.parts_as();
             k.aspace
                 .reserve_tables(k.mm, k.jobs, kcore::job::JobId::ROOT, b, 2)
                 .map_err(|e| format!("reserve_tables b: {e:?}"))?;
@@ -598,7 +607,8 @@ fn shared_vmo_is_one_memory() -> Outcome {
             "the write is visible through the other mapping",
         )?;
         {
-            let k = kmem::get_as(); // (dropped before `teardown`, which takes the locks again)
+            let mut k_g = crate::vmofam::Session::kernel_as();
+            let k = k_g.parts_as(); // (dropped before `teardown`, which takes the locks again)
             let pfn = k.aspace.table().translate(k.mm, a).ok_or("a unmapped")?.pfn;
             ensure_eq(
                 k.mm.db.refs(pfn),
@@ -695,7 +705,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
     use alloc::vec::Vec;
     irq_service();
     let accounted = kmem::free_frames_accounted();
-    let db_free = || kmem::get().mm.db.free_count();
+    let db_free = || kmem::frames().mm().db.free_count();
     let db_before = db_free();
     let mut got: Vec<u64> = Vec::new();
     for _ in 0..40 {
@@ -716,9 +726,9 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         "the database was asked in batches",
     )?;
     {
-        let k = kmem::get();
+        let mut k = kmem::frames();
         for &p in &got {
-            ensure_eq(k.mm.db.refs(p), Some(1), "one reference each")?;
+            ensure_eq(k.mm().db.refs(p), Some(1), "one reference each")?;
         }
     }
     for &p in &got {
@@ -733,8 +743,8 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         kmem::cached_frames() > 0,
         "the cache keeps frames for the next allocation",
     )?;
-    kmem::get()
-        .mm
+    kmem::frames()
+        .mm()
         .db
         .audit()
         .map_err(|e| format!("frame database audit: {e}"))

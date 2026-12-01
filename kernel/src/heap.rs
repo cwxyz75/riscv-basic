@@ -19,6 +19,14 @@
 //! succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the free-list heaps
 //! until the frame database has a lock of its own (L16): then the allocator can take frame runs inline and `linked_list_allocator` goes.
 //!
+//! **Who pays (T255, OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)).** The heap's frames are charged against the machine's commit
+//! as the kernel's own charge (`kcore::job::Own::Heap`), as NT charges its non-paged pool: a growth charges its pages under `JOBS` before it
+//! takes them (`grow` holds `JOBS`, then `KPT`, then `FRAME`, K6), the pool is stocked only as far as the commit allows, and both are credited
+//! as their frames go back. A growth or a stocking the commit refuses takes nothing: the heap serves from what it has, class R is refused below
+//! the byte reserve (NO_MEMORY), and class N keeps the reserve (T177; T257 gives it frames of its own). A refused growth is not retried for
+//! `GROW_RETRY_NS`, so a full machine does not take `JOBS` on every trap's tail. The ledger's audit holds the charge to the heap's frames
+//! exactly (J6 L7).
+//!
 //! Frames come from the frame database like any kernel frame; leak checks add `frames_held` to the free count.
 //! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would
 //! spin for ever.
@@ -35,7 +43,7 @@ use crate::irq;
 use abi::layout::{DIRECT_MAP_PHYS_LIMIT, HEAP_WINDOW_BASE, HEAP_WINDOW_SIZE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kcore::frame::PAGE_SIZE;
 use kcore::pagetable::Perms;
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
@@ -566,7 +574,8 @@ fn window_formula(bytes: usize) -> usize {
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
 pub fn window_frames_walked() -> (usize, usize) {
     let _kpt = crate::kmem::KPT.lock();
-    let k = crate::kmem::frames();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let walked = crate::kmem::kernel_table()
         .frames_in_range(
             k.mm,
@@ -601,18 +610,37 @@ pub fn in_transit() -> usize {
     IN_TRANSIT.load(Ordering::Acquire)
 }
 
-/// Add `bytes` (rounded up to pages) to the grown heap: take frames from the frame database, map them at the end
-/// of the window, extend the heap. Takes the kernel page table's lock (`kmem::KPT`) and the frame lock, in that order (T224). Returns how many
-/// bytes were added (0 when the window is full or no frames are left; nothing is left half done).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `have` is at most HEAP_WINDOW_SIZE (checked into `room`), mapped <= room; the sums are inside the heap window
+/// Add `bytes` (rounded up to pages) to the grown heap: charge them to the kernel's own account against the commit, take frames from the frame
+/// database, map them at the end of the window, extend the heap. Takes `JOBS`, the kernel page table's lock (`kmem::KPT`) and the frame lock, in
+/// that order (T224, T255), and holds `JOBS` until the size is set, so the frame ledger's audit (which takes the same locks) sees the charge and the
+/// pages together. Returns how many bytes were added (0 when the window is full, the commit refuses the growth or no frames are left; nothing is
+/// left half done, and what was charged and not mapped is credited).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `have` is at most HEAP_WINDOW_SIZE (checked into `room`), mapped <= pages <= room; the sums are inside the heap window
 pub fn grow(bytes: usize) -> usize {
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.parts();
     // (the kernel page table's edits are one at a time, and so is the growth of the window: `have` is read and written under the lock; T224)
-    let _kpt = crate::kmem::KPT.lock();
+    let kpt = crate::kmem::KPT.lock();
     let want = bytes.div_ceil(PAGE_SIZE as usize);
     let have = GROWN_BYTES.load(Ordering::Relaxed);
     let room = (HEAP_WINDOW_SIZE as usize - have) / PAGE_SIZE as usize;
     let pages = want.min(room);
-    let k = crate::kmem::frames();
+    if pages == 0 {
+        return 0;
+    }
+    if CHARGED
+        && jobs
+            .jobs
+            .charge_own(kcore::job::Own::Heap, pages as u64)
+            .is_err()
+    {
+        // (the commit has no room: the growth is refused, and not tried again for a while)
+        GROW_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+        GROWTHS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
     let mut pt = crate::kmem::kernel_table();
     let mut mapped = 0;
     while mapped < pages {
@@ -624,6 +652,10 @@ pub fn grow(bytes: usize) -> usize {
         }
         mapped += 1;
     }
+    if CHARGED && mapped < pages {
+        jobs.jobs
+            .credit_own(kcore::job::Own::Heap, (pages - mapped) as u64);
+    }
     if mapped == 0 {
         return 0;
     }
@@ -632,7 +664,7 @@ pub fn grow(bytes: usize) -> usize {
     // (a hart that cached the entry while it was invalid and is handed the memory later takes a fault the kernel's trap handler answers with a local flush: T241)
     crate::arch::tlb_flush_all();
     let added = mapped * PAGE_SIZE as usize;
-    // (interrupts are off and `KPT` and the frame lock are held: the heap lock comes after them, K5; `irq::without` would take the object lock after them)
+    // (interrupts are off and `JOBS`, `KPT` and the frame lock are held: the heap lock comes after them, K5; `irq::without` would take the object lock after them)
     with_heaps(|h| {
         // SAFETY: the pages `[window + have, window + have + added)` were just mapped read-write, are
         // contiguous with the grown heap (or start it), and nothing else uses them.
@@ -646,20 +678,64 @@ pub fn grow(bytes: usize) -> usize {
         note_free(h);
     });
     GROWN_BYTES.store(have + added, Ordering::Relaxed);
+    // (released in the reverse order: the size is set before `JOBS` goes, so the audit never sees the charge without the pages)
+    drop(k_g);
+    drop(kpt);
+    drop(jobs_g);
     added
+}
+
+/// The heap's frames are charged to the commit (T255). The negative control `fault-heap-uncharged` grows and stocks without the charge: the
+/// exhaustion test, or the ledger's audit (L7, L4), must then fail.
+const CHARGED: bool = cfg!(not(feature = "fault-heap-uncharged"));
+
+/// When a growth was last refused by the commit (nanoseconds since boot; 0: never, or a credit since made it worth trying again).
+static GROW_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+/// Growths the commit refused (the exhaustion test's evidence that the heap met the limit: `debug_stat` 234).
+static GROWTHS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Pool stockings the commit cut short (`debug_stat` 235).
+static POOL_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// How long after a refused growth the safe points leave the heap alone (a millisecond: the commit frees up only as calls give memory back).
+const GROW_RETRY_NS: u64 = 1_000_000;
+
+/// Growths and pool stockings the commit refused, `(growths, stockings)`.
+pub fn refusals() -> (u64, u64) {
+    (
+        GROWTHS_REFUSED.load(Ordering::Relaxed),
+        POOL_REFUSED.load(Ordering::Relaxed),
+    )
+}
+
+/// When a stocking of the pool was last cut short by the commit (as [`GROW_REFUSED_AT`]; cleared by a credit).
+static POOL_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Was a stocking of the pool cut short by the commit less than `GROW_RETRY_NS` ago?
+fn pool_backing_off() -> bool {
+    let at = POOL_REFUSED_AT.load(Ordering::Relaxed);
+    at != 0 && crate::thread::now_ns().saturating_sub(at) < GROW_RETRY_NS
+}
+
+/// Was a growth refused less than `GROW_RETRY_NS` ago?
+fn grow_backing_off() -> bool {
+    let at = GROW_REFUSED_AT.load(Ordering::Relaxed);
+    at != 0 && crate::thread::now_ns().saturating_sub(at) < GROW_RETRY_NS
 }
 
 /// Does the heap want a safe point (is it below its low-water mark)? A lock-free check, so an idle hart can look without
 /// taking the big kernel lock for nothing.
 pub fn needs_service() -> bool {
-    LOW.load(Ordering::Relaxed)
+    (LOW.load(Ordering::Relaxed) && !grow_backing_off()) || crate::kmem::cache_wants_flush()
 }
 
 /// The safe point: make sure the heap has headroom (see the module comment). Takes its own locks (`grow`: `KPT`, then the frame lock), so the
 /// caller needs none; never from inside `irq::window()` (T206).
 pub fn service() {
-    // (until the heap is back above the low-water mark, or nothing more can be added)
-    while LOW.load(Ordering::Relaxed) && free_bytes() < low_water() {
+    // (T255, FC1: frames are tight, so this hart's cache goes back to the database here, where no memory lock is held)
+    if crate::kmem::cache_wants_flush() {
+        crate::kmem::flush_frame_cache();
+    }
+    // (until the heap is back above the low-water mark, or nothing more can be added, or the commit refused a growth a moment ago)
+    while LOW.load(Ordering::Relaxed) && !grow_backing_off() && free_bytes() < low_water() {
         if grow(GROW_STEP) == 0 {
             break;
         }
@@ -678,33 +754,63 @@ fn service_pool() {
     if (POOL_LOW..=POOL_HIGH).contains(&c) {
         return;
     }
+    // (T255: a stocking the commit refused a moment ago is not tried again yet, as a growth is not: a full machine takes no `JOBS` and moves
+    // nothing that the frame ledger's reading would have to wait out on every safe point)
+    if c < POOL_LOW && pool_backing_off() {
+        return;
+    }
     rebalance_pool();
 }
 
-/// Bring the pool to `POOL_TARGET`: stock it from this hart's frame cache, or give the surplus back to it.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow, and a pool frame is a direct-map address, so subtracting the base cannot underflow
+/// Bring the pool to `POOL_TARGET`: stock it from this hart's frame cache, or give the surplus back to it. The frames stocked are charged to the
+/// kernel's own account first, as far as the commit allows (T255), and the frames given back are credited after they are freed; both inside the
+/// move's `IN_TRANSIT` bracket, so the frame ledger keeps no reading in which the charge and the pool disagree.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow, and a pool frame is a direct-map address, so subtracting the base cannot underflow; `got <= paid`
 fn rebalance_pool() {
     // (frames come from this hart's cache, which takes `FRAME` only to refill or drain a batch)
     let count = || with_heaps(|h| h.pool_count);
-    // (T227: a frame in hand is marked by `IN_TRANSIT` from before it leaves one count to after it enters the other, and each finished move
-    // bumps `POOL_MOVES`: the leak oracle keeps only a sum read with nothing in hand and no move finished meanwhile, `pool_moves`)
-    while count() < POOL_TARGET {
+    // (T227: frames in hand are marked by `IN_TRANSIT` from before the first leaves one count to after the last enters the other, and each
+    // finished batch bumps `POOL_MOVES`: the leak oracle and the ledger keep only a sum read with nothing in hand and no move finished meanwhile,
+    // `pool_moves`)
+    let want = POOL_TARGET.saturating_sub(count());
+    if want > 0 {
         IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
-        let Some(pfn) = crate::kmem::frame_alloc() else {
-            IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
-            POOL_MOVES.fetch_add(1, Ordering::AcqRel);
-            POOL_STARVED.store(true, Ordering::Relaxed);
-            break;
+        let paid = if CHARGED {
+            crate::kmem::jobs()
+                .jobs()
+                .charge_own_upto(kcore::job::Own::Heap, want as u64) as usize
+        } else {
+            want
         };
-        let frame = (crate::kmem::direct_base() + (pfn << 12)) as usize;
-        with_heaps(|h| {
-            Pool {
-                head: &mut h.pool_head,
-                count: &mut h.pool_count,
+        let mut got = 0;
+        while got < paid {
+            let Some(pfn) = crate::kmem::frame_alloc() else {
+                break;
+            };
+            let frame = (crate::kmem::direct_base() + (pfn << 12)) as usize;
+            with_heaps(|h| {
+                Pool {
+                    head: &mut h.pool_head,
+                    count: &mut h.pool_count,
+                }
+                .push(frame);
+                note_free(h);
+            });
+            got += 1;
+        }
+        if CHARGED && got < paid {
+            crate::kmem::jobs()
+                .jobs()
+                .credit_own(kcore::job::Own::Heap, (paid - got) as u64);
+        }
+        if got < want {
+            // (the database or the commit had no more: the pool's being low is no reason for another safe point until a frame comes back to it)
+            POOL_STARVED.store(true, Ordering::Relaxed);
+            if paid < want {
+                POOL_REFUSED.fetch_add(1, Ordering::Relaxed);
+                POOL_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
             }
-            .push(frame);
-            note_free(h);
-        });
+        }
         IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
         POOL_MOVES.fetch_add(1, Ordering::AcqRel);
     }
@@ -726,6 +832,14 @@ fn rebalance_pool() {
         };
         let pfn = (frame as u64 - crate::kmem::direct_base()) >> 12;
         crate::kmem::frame_free_sole(pfn);
+        if CHARGED {
+            crate::kmem::jobs()
+                .jobs()
+                .credit_own(kcore::job::Own::Heap, 1);
+        }
+        // (a credit is a reason to try a refused growth or stocking again)
+        GROW_REFUSED_AT.store(0, Ordering::Relaxed);
+        POOL_REFUSED_AT.store(0, Ordering::Relaxed);
         IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
         POOL_MOVES.fetch_add(1, Ordering::AcqRel);
     }

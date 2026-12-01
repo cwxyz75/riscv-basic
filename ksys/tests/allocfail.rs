@@ -378,7 +378,7 @@ fn armed_cleanup(w: &mut World) {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(id) => w.jobs.release(id),
+            kcore::ipc::KObj::Job(j) => w.jobs.release(j.id),
             _ => {}
         }
     }
@@ -694,9 +694,7 @@ impl PW {
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
-            mm: &mut self.mm,
-            vmos: &mut self.vmos,
-            jobs: &mut self.jobs,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             machine: &mut tlb,
         };
         ksys::proc_call(n, a, &mut c).expect("a handled call")
@@ -713,7 +711,7 @@ impl PW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(id) => self.jobs.release(id),
+                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
                     _ => {}
                 }
             }
@@ -750,6 +748,26 @@ fn pscenarios() -> Vec<PScenario> {
                 let _ = go(w, nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, RWX]);
                 let _ = go(w, nr::PROCESS_PROTECT, [ph, VA, 4096, 1, 0, 0]);
                 let _ = go(w, nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]);
+            },
+        },
+        PScenario {
+            // T306: a REPLACE over part of a mapping (split, swap, the old VMO kept by its other half), then over a hole (nothing to swap)
+            name: "process_map_replace",
+            run: |w, go| {
+                let (ph, v) = w.handles(4);
+                let (_, n) = w.handles(4);
+                w.call(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, RWX])
+                    .unwrap();
+                let _ = go(
+                    w,
+                    nr::PROCESS_MAP,
+                    [ph, n, VA + 4096, 0, 2 * 4096, 3 | abi::map_flags::REPLACE],
+                );
+                let _ = go(
+                    w,
+                    nr::PROCESS_MAP,
+                    [ph, n, VA + 8 * 4096, 0, 4 * 4096, abi::map_flags::REPLACE],
+                );
             },
         },
         PScenario {
@@ -917,7 +935,7 @@ impl UW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(id) => self.jobs.release(id),
+                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
                     _ => {}
                 }
             }
@@ -973,8 +991,14 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, bh| {
                         let a = [w.ph, CODE, CODE + 0x10_000, bh, 99, 0];
-                        ksys::process_start(&mut w.us, &mut w.jobs, &mut ksys::NoMap, 1, a)
-                            .map(|_| ())
+                        ksys::process_start(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut ksys::NoMap,
+                            1,
+                            a,
+                        )
+                        .map(|_| ())
                     },
                     bh,
                 )
@@ -1014,8 +1038,14 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let a = [w.ph, REC, 0, 0, 0, 0];
-                        ksys::thread_spawn(&mut w.us, &mut w.mm, &mut w.vmos, &mut w.jobs, 1, 10, a)
-                            .map(|_| ())
+                        ksys::thread_spawn(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            1,
+                            10,
+                            a,
+                        )
+                        .map(|_| ())
                     },
                     0,
                 )

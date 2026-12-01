@@ -134,8 +134,7 @@ impl W {
     fn begin(&mut self, tid: u64, vmo: u64, page: u64) -> Result<(), Status> {
         pager_wait_begin(
             &mut self.us,
-            &self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             tid,
             PagerNeed {
                 pager: 1,
@@ -174,9 +173,7 @@ impl W {
     ) -> Result<(), Status> {
         pager_supply(
             &mut self.us,
-            &mut self.mm,
-            &mut self.vmos,
-            &mut self.jobs,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut Tlb,
             1,
             [self.pager, vmo_h, off, len, src_h, soff],
@@ -219,7 +216,12 @@ fn a_failure_wakes_the_waiters_with_the_status_and_asks_nothing_again_until_some
     let (vmo, vh) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     let fail = |w: &mut W, st: i64| {
-        pager_fail(&mut w.us, &w.vmos, 1, [w.pager, vh, 0, 4096, st as u64, 0])
+        pager_fail(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [w.pager, vh, 0, 4096, st as u64, 0],
+        )
     };
     assert_eq!(
         fail(&mut w, 0),
@@ -266,7 +268,11 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     // the pager reads some: a flush writes the rest
     let got = w.requests();
     assert!(!got.is_empty());
-    pager_flush(&mut w.us, &w.vmos, &mut w.jobs, 1);
+    pager_flush(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+    );
     assert!(w.woken().is_empty());
     // the pager closes its end of the channel: the next flush fails everything
     let p = w.us.procs.get_mut(&1).unwrap();
@@ -328,9 +334,7 @@ fn supply_checks_its_arguments_in_order() {
     let s = |w: &mut W, p: u64, v: u64, off: u64, len: u64, src: u64, so: u64| {
         pager_supply(
             &mut w.us,
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &mut Tlb,
             1,
             [p, v, off, len, src, so],
