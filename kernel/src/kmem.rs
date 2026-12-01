@@ -161,8 +161,10 @@ impl FrameSource for KernelLeaf {
     fn has_order(&self, order: usize) -> bool {
         with_leaf(|l| l.palloc.has_order(order)).unwrap_or(false)
     }
+    #[allow(clippy::expect_used)] // INVARIANT: the database over this source is made in `init` after the leaf is in `PALLOC`
     fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), kcore::buddy::AuditError> {
-        with_leaf(|l| l.palloc.audit(held)).unwrap_or(Ok(()))
+        with_leaf(|l| l.palloc.audit(held))
+            .expect("the leaf allocator is made before the database over it")
     }
 }
 
@@ -252,11 +254,26 @@ pub fn kernel_table() -> PageTable {
     PageTable::from_root(KERNEL_ROOT.load(core::sync::atomic::Ordering::Relaxed))
 }
 
-/// The shared side of the per-hart frame caches: the leaf, each call one take of `PALLOC` (SCHED-SMP-SPEC 3.10 as amended 2026-11-30).
-struct SharedFrames;
+/// The shared side of the per-hart frame caches: the leaf, each call one take of `PALLOC` (SCHED-SMP-SPEC 3.10 as amended 2026-11-30). A
+/// refill or a drain moves frames between the leaf's free count and a cache whose mirror is stored only when the cache's section ends, after
+/// `PALLOC` is released; so the first one in a section opens the bracket of [`CACHE_FLUSHING`] that the frame ledger's audit and the leak oracle
+/// wait out, and [`with_cache`] closes it once the mirror is stored (`FRAME` no longer covers the move, T271).
+struct SharedFrames {
+    opened: bool,
+}
+
+impl SharedFrames {
+    fn open(&mut self) {
+        if !self.opened {
+            flush_begin();
+            self.opened = true;
+        }
+    }
+}
 
 impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
+        self.open();
         let class = class_now();
         with_leaf(|l| {
             CacheLeaf {
@@ -269,6 +286,7 @@ impl kcore::fcache::Shared for SharedFrames {
         .unwrap_or(0)
     }
     fn drain(&mut self, frames_back: &[u64]) {
+        self.open();
         with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -286,28 +304,34 @@ pub fn frame_alloc() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
     if frames_tight() {
         // (straight to the leaf, the cache emptied first: a flush, which the ledger's audit waits out)
-        return tight_op(|c| c.alloc_tight(&mut SharedFrames));
+        return tight_op(|c, s| c.alloc_tight(s));
     }
+    with_cache(|c, s| c.alloc(s))
+}
+
+/// Run `f` on this hart's cache with interrupts off, and close the bracket a refill or drain inside it opened once the cache's mirror is stored.
+fn with_cache<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache, &mut SharedFrames) -> R) -> R {
+    let mut shared = SharedFrames { opened: false };
     let was = crate::irq::save_and_disable();
     // SAFETY: interrupts are off, and this is the calling hart's own record.
     let r = unsafe {
         crate::percpu::this()
             .frame_cache
-            .with(|c| c.alloc(&mut SharedFrames))
+            .with(|c| f(c, &mut shared))
     };
     crate::irq::restore(was);
+    if shared.opened {
+        flush_end();
+    }
     r
 }
 
 /// Run `f` on this hart's cache as a flush (frames are tight: the cache is emptied and a frame goes straight to or from the leaf), inside the
 /// bracket of [`CACHE_FLUSHING`] that the frame ledger's audit and the leak oracle wait out (the mirror of the cache's length is stored after the
 /// leaf has the frames).
-fn tight_op<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache) -> R) -> R {
+fn tight_op<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache, &mut SharedFrames) -> R) -> R {
     flush_begin();
-    let was = crate::irq::save_and_disable();
-    // SAFETY: interrupts are off, and this is the calling hart's own record.
-    let r = unsafe { crate::percpu::this().frame_cache.with(f) };
-    crate::irq::restore(was);
+    let r = with_cache(f);
     flush_end();
     r
 }
@@ -340,14 +364,7 @@ pub fn cache_flushes() -> (u64, u64) {
 pub fn flush_frame_cache() {
     crate::bkl::check_use(klock::Class::Palloc);
     flush_begin();
-    let was = crate::irq::save_and_disable();
-    // SAFETY: interrupts are off, and this is the calling hart's own record.
-    unsafe {
-        crate::percpu::this()
-            .frame_cache
-            .with(|c| c.flush(&mut SharedFrames))
-    };
-    crate::irq::restore(was);
+    with_cache(|c, s| c.flush(s));
     flush_end();
 }
 
@@ -356,17 +373,10 @@ pub fn flush_frame_cache() {
 pub fn frame_free_sole(pfn: u64) {
     crate::bkl::check_use(klock::Class::Palloc);
     if frames_tight() {
-        tight_op(|c| c.free_tight(pfn, &mut SharedFrames));
+        tight_op(|c, s| c.free_tight(pfn, s));
         return;
     }
-    let was = crate::irq::save_and_disable();
-    // SAFETY: as in `frame_alloc`.
-    unsafe {
-        crate::percpu::this()
-            .frame_cache
-            .with(|c| c.free_sole(pfn, &mut SharedFrames))
-    };
-    crate::irq::restore(was);
+    with_cache(|c, s| c.free_sole(pfn, s));
 }
 
 /// Frames the harts' caches hold (free for the leak oracles).
@@ -929,8 +939,9 @@ pub fn kernel_half_unchanged() -> bool {
 /// refilled or emptied inline, which moves a frame between a cache and the heap under `HEAP` (T271), is never half seen.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of frame counts, each at most the number of frames
 pub fn free_frames_accounted() -> usize {
-    // (the counts are read under the locks the moves between them take, but for two: a flush of a hart's cache, whose mirror is stored after
-    // the leaf has the frames, and a cache operation outside the heap: the sum is read until two reads agree)
+    // (the counts are read under the locks the moves between them take, but for the moves between the leaf and a hart's cache, whose mirror is
+    // stored after `PALLOC` is released: a flush, a refill and a drain each open the bracket of `cache_flushes`, T271; and the sum is read until
+    // two reads agree)
     let read = || {
         let before = cache_flushes();
         let (free, stacks) = crate::kstack::free_and_held();

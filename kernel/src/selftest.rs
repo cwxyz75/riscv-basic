@@ -854,7 +854,9 @@ fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
 fn slabs_refill_inline_without_a_pool() -> Outcome {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
-    irq_service(); // (the headroom topped up)
+    irq_service(); // (the magazines settled)
+                   // (the headroom at its target, 64 units: the burst below needs about 32 slab frames, three 1024-byte objects to a frame)
+    crate::heap::top_up_headroom();
     let (refills, fallbacks) = crate::heap::inline_stats();
     let mut held: Vec<Box<[u8]>> = Vec::with_capacity(96);
     for i in 0..96usize {

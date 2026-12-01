@@ -31,7 +31,8 @@
 //! every trap's tail. The ledger's audit holds the charge to the heap's frames and headroom exactly (J6 L7: `Own::Heap == heap frames +
 //! headroom`); L4 holds because headroom is commit with a free frame behind it.
 //!
-//! Frames come from the frame database like any kernel frame; leak checks add `Held::frames_held` to the free count.
+//! The grown heap's frames come from the frame database, the slabs' from this hart's frame cache and the leaf (T271); leak checks add
+//! `Held::frames_held` to the free count.
 //! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would
 //! spin for ever.
 #![deny(
@@ -530,7 +531,7 @@ pub struct Held {
 
 /// Run `f` with the `HEAP` lock held (interrupts off), given what the heap holds then. No slab is refilled or emptied while `f` runs, so a frame
 /// cache's or the leaf's count read inside it agrees with the slabs' (the frame ledger's audit and the leak oracle, T271). `f` must not allocate
-/// (the heap's lock is not reentrant); it may take `PALLOC` (`kmem::frame_alloc`, the database's free count).
+/// (the heap's lock is not reentrant); it may read the leaf's free count (one take of `PALLOC`) and the caches' mirrors (and a self-test takes and frees a frame in it, to check the order).
 pub fn locked<R>(f: impl FnOnce(Held) -> R) -> R {
     with_heaps(|h| {
         f(Held {
@@ -775,6 +776,12 @@ fn rebalance_headroom() {
         HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
     }
     drop(jobs_g);
+}
+
+/// Top the headroom up to its target now, whatever its low mark says (the boot self-test `slabs_refill_inline_without_a_pool`, which needs the
+/// units for its burst to be there rather than left by the tests before it). Takes `JOBS`; the caller holds no memory lock.
+pub fn top_up_headroom() {
+    irq::without(rebalance_headroom);
 }
 
 /// Make the window's first mapping at boot (so its top-level page-table entry exists before the kernel half is

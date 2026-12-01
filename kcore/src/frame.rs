@@ -104,30 +104,48 @@ impl Record {
         );
     }
 
-    /// Add a reference to an allocated frame.
+    /// Add a reference to an allocated frame. A compare-and-swap, as the cache's moves are (OD225): a count a misused `free_sole` changed under
+    /// `PALLOC` meanwhile is seen, not overwritten.
     fn inc(&self) -> Result<(), FrameError> {
-        match self.refs() {
-            0 => Err(FrameError::NotAllocated),
-            u32::MAX => Err(FrameError::Overflow),
-            n => {
-                self.refs.store(n.saturating_add(1), Ordering::Release);
-                Ok(())
+        let mut n = self.refs();
+        loop {
+            match n {
+                0 => return Err(FrameError::NotAllocated),
+                u32::MAX => return Err(FrameError::Overflow),
+                _ => {}
+            }
+            match self.refs.compare_exchange(
+                n,
+                n.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(now) => n = now,
             }
         }
     }
 
-    /// Drop a reference; `Ok(true)` if it was the last (the count is then 0 and the caller gives the frame back to the allocator).
+    /// Drop a reference; `Ok(true)` if it was the last (the count is then 0 and the caller gives the frame back to the allocator). A
+    /// compare-and-swap, as [`Record::inc`].
     fn dec(&self) -> Result<bool, FrameError> {
-        match self.refs() {
-            0 => Err(FrameError::NotAllocated),
-            1 => {
-                self.clear_io();
-                self.refs.store(0, Ordering::Release);
-                Ok(true)
+        let mut n = self.refs();
+        loop {
+            if n == 0 {
+                return Err(FrameError::NotAllocated);
             }
-            n => {
-                self.refs.store(n.saturating_sub(1), Ordering::Release);
-                Ok(false)
+            match self.refs.compare_exchange(
+                n,
+                n.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) if n == 1 => {
+                    self.clear_io();
+                    return Ok(true);
+                }
+                Ok(_) => return Ok(false),
+                Err(now) => n = now,
             }
         }
     }
@@ -315,13 +333,12 @@ impl FrameDb {
         Err(FrameError::NotManaged)
     }
 
-    /// The free blocks of every range as `(first frame, order)`, lowest address first within each range (for tests and diagnostics). A
-    /// database over an outside allocator lists none (the list would be made under the leaf lock, under which nothing allocates: ask the
-    /// allocator).
-    pub fn free_blocks(&self) -> Vec<(Pfn, usize)> {
+    /// The free blocks of every range as `(first frame, order)`, lowest address first within each range (for tests and diagnostics). `None` for
+    /// a database over an outside allocator (the list would be made under the leaf lock, under which nothing allocates: ask the allocator).
+    pub fn free_blocks(&self) -> Option<Vec<(Pfn, usize)>> {
         match &self.source {
-            Source::Own(p) => p.free_blocks(),
-            Source::Outside(_) => Vec::new(),
+            Source::Own(p) => Some(p.free_blocks()),
+            Source::Outside(_) => None,
         }
     }
 

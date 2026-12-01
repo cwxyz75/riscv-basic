@@ -21,8 +21,8 @@
 //! table's lock and the heap's lock (inside which the leaf's free count and the caches are read: a slab's frame moves between a cache and the
 //! heap only under `HEAP`, T271), a process on its way out (out of the process table, its tables and charges still on the books) is a term of
 //! its own (`dying_begin` to `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they
-//! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a flush of a hart's frame cache (whose length is mirrored
-//! after the leaf has the frames), is waited out (`kmem::cache_flushes`):
+//! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, frames between the leaf and a hart's frame cache (a
+//! flush, a refill or a drain, whose cache length is mirrored after `PALLOC` is released), is waited out (`kmem::cache_flushes`):
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`. `kstack` is the stack pages of the
 //!   slots that hold frames (T303: a trimmed slot holds none; a trim keeps its frames in hand, counted, until it frees them under `KPT` and
@@ -296,9 +296,9 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     t.iommu = ksys::iodomain::io_frames();
 }
 
-/// Read every term once, with the flushes of the harts' frame caches checked to have stood still across the reading (`kmem::cache_flushes`: a
-/// flush's cache length is mirrored after the leaf has its frames, so a reading in between counts them twice). `None`: one was under way or
-/// finished meanwhile.
+/// Read every term once, with the moves between the leaf and the harts' frame caches checked to have stood still across the reading
+/// (`kmem::cache_flushes`: a flush's, refill's or drain's cache length is mirrored after the leaf has changed, so a reading in between counts
+/// the frames twice or not at all). `None`: one was under way or finished meanwhile.
 pub fn read() -> Option<Terms> {
     let before = kmem::cache_flushes();
     if before.0 != 0 {

@@ -282,7 +282,10 @@ impl Shared for CacheLeaf<'_> {
     fn refill(&mut self, out: &mut [Pfn]) -> usize {
         let mut n = 0usize;
         while let Some(slot) = out.get_mut(n) {
-            let Some(p) = self.palloc.alloc(0, self.class) else {
+            // (only the frame the caller asked for may come from below the floor: the rest of the batch is class R, so a class-N refill never
+            // carries the floor into a cache where class-R callers on that hart would find it)
+            let class = if n == 0 { self.class } else { Class::R };
+            let Some(p) = self.palloc.alloc(0, class) else {
                 break;
             };
             let held = self

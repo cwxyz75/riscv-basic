@@ -303,6 +303,14 @@ fn harts_go_offline_and_come_back() -> Result<(), String> {
             ));
             break;
         }
+        // (FC1: a hart going offline gives its frame cache back, after its magazines, whose emptied slabs free their frames into it, T271)
+        let cached = percpu::hart(v).frame_cache.mirror();
+        if cached != 0 {
+            result = Err(format!(
+                "round {round}: the offline hart {v} kept {cached} frames in its cache"
+            ));
+            break;
+        }
         if entries(v).saturating_sub(e0) > 3 {
             result = Err(format!(
                 "round {round}: the offline hart {v} kept taking wakes ({} idle entries)",

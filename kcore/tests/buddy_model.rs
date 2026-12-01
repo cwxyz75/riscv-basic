@@ -143,7 +143,7 @@ fn frame_db_over_two_ranges_with_partial_runs_and_shared_frames_agrees_with_a_co
                         None => {
                             // refused: no aligned free block of the rounded-up order exists in any range
                             let order = n.next_power_of_two().trailing_zeros() as usize;
-                            let any = db.free_blocks().iter().any(|&(_, o)| o >= order);
+                            let any = db.free_blocks().unwrap().iter().any(|&(_, o)| o >= order);
                             assert!(
                                 !any,
                                 "{ctx}: refused {n} frames with an order-{order} block free"

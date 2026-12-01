@@ -204,6 +204,45 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
 }
 
 #[test]
+fn a_cache_refill_takes_from_below_the_floor_only_the_frame_class_n_asked_for() {
+    let mut leaf = Palloc::new(0, 64);
+    leaf.set_floor(60);
+    let mut held: Vec<Pfn> = Vec::new();
+    while let Some(p) = leaf.alloc(0, Class::R) {
+        held.push(p);
+    }
+    assert_eq!(leaf.free_count(), 60, "class R stops at the floor");
+    let records: Vec<Record> = (0..64).map(|_| Record::new()).collect();
+    for p in &held {
+        assert!(records[*p as usize].hold_sole());
+    }
+    let mut out = [0 as Pfn; 16];
+    let got = CacheLeaf {
+        palloc: &mut leaf,
+        records: &records,
+        class: Class::R,
+    }
+    .refill(&mut out);
+    assert_eq!(got, 0, "a class-R refill at the floor takes nothing");
+    let got = CacheLeaf {
+        palloc: &mut leaf,
+        records: &records,
+        class: Class::N,
+    }
+    .refill(&mut out);
+    assert_eq!(
+        got, 1,
+        "a class-N refill at the floor takes the one frame it needs, not a batch"
+    );
+    assert_eq!(leaf.free_count(), 59);
+    assert_eq!(
+        records[out[0] as usize].refs(),
+        1,
+        "and holds it for the cache"
+    );
+}
+
+#[test]
 fn class_r_never_takes_the_floor_and_class_n_may() {
     let mut took_floor = false;
     for seed in 0..60u64 {
