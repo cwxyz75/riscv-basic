@@ -12,6 +12,9 @@ pub(super) fn aspace_token_of(p: &Process) -> u64 {
 pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) -> u64 {
     asids.refresh(&mut p.tag);
     let me = crate::percpu::this();
+    // (T312, T205 item 3: the tag's ASID is in the space's set **before** the `satp` write too, so that a flush by ASID names the one this hart caches under, also
+    // when a refresh left another hart on the old one; the old one stays until every hart that ran the space has flushed since)
+    p.aspace.asids().note(p.tag);
     // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
     // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
     // `user_thread_main` through `enter_token`)
@@ -21,6 +24,13 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
     {
         crate::arch::tlb_flush_all();
         me.asid_seen.store(p.tag.gen, Ordering::Relaxed);
+    }
+    if p.aspace.asids().has_old() {
+        // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
+        let ran = p.aspace.ran_on().peek();
+        p.aspace
+            .asids()
+            .prune(|gen| crate::smp::flushed_beyond(ran, gen));
     }
     aspace_token_of(p)
 }
@@ -588,6 +598,13 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
         272 => return Some(p.aspace.ran_on().fenced()),
         273 => return Some(p.aspace.ran_on().last_reached()),
         274 => return Some(crate::smp::online_mask()),
+        // 275 to 279 (T312): the flush steps made for the caller's space: ranges, whole ASIDs, whole TLBs, the pages the ranges named in all, and the ASIDs
+        // the space may be cached under now
+        275 => return Some(p.aspace.ran_on().steps().0),
+        276 => return Some(p.aspace.ran_on().steps().1),
+        277 => return Some(p.aspace.ran_on().steps().2),
+        278 => return Some(p.aspace.ran_on().steps().3),
+        279 => return Some(p.aspace.asids().peek().asids().len() as u64),
         _ => {}
     }
     if a[1] != 270 {
@@ -923,9 +940,8 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         // thread runs on, and by this fault's own hart, not by whichever hart syncs the global copy log first, so that the duty is not lost to it. The
         // memory locks are let go first, as `cow_sync` does it.
         if space.take_replaced() > 0 {
-            // (the harts that ran this space, read now that its entries are gone: OD158 (1))
-            crate::smp::shootdown_of(cell.ran_on());
-            kmem::flush_tlb();
+            // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
+            crate::smp::flush_space(cell, &space.take_batch(), true);
         }
         // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
         // one that follows finds what this fault logged. If it is set the big lock serialises with a sync that is already under way.
@@ -976,9 +992,8 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
     };
     if space.take_replaced() > 0 {
-        // (the harts that ran this space, read now that its entries are gone: OD158 (1))
-        crate::smp::shootdown_of(cell.ran_on());
-        kmem::flush_tlb();
+        // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
+        crate::smp::flush_space(cell, &space.take_batch(), true);
     }
     // (MM8, COW1) a first touch of a page of a VMO that has children logs a copy that every address space must drop before this thread sleeps or
     // returns: the full path syncs it (`cow_sync`), and nothing is queued yet, so it does the call again

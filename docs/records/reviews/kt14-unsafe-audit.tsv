@@ -22,6 +22,7 @@ kernel/src/arch/riscv64/cpu.rs	0957f44a5dc6	ok	csrr sstatus into an output regis
 kernel/src/arch/riscv64/cpu.rs	24f1e23f7f94	ok	clears then sets CBIE=01, CBCFE and CBZE in this hart's senvcfg and reads it back; only changes which cbo instructions user mode may run on its own mappings; called per hart at boot (main.rs:151, smp.rs:45)
 kernel/src/arch/riscv64/cpu.rs	26ec3a3bb513	ok	one csrw satp; table liveness and ASID rules are the caller's contract, verified at the three call sites; no flush is the documented L18 design
 kernel/src/arch/riscv64/cpu.rs	2a2fed3725a0	ok	csrc sstatus of the FS and VS fields only; Off is the kernel's required state (C7, FP3)
+kernel/src/arch/riscv64/cpu.rs	3472ad206816	ok	sfence.vma zero,asid (the ASID in a real register, never x0) drops this hart's cached translations of one address space; can only cause re-walks (T312: the whole-ASID step of a flush)
 kernel/src/arch/riscv64/cpu.rs	410eee87c94e	ok	fence.i only synchronises this hart's fetches with its stores; no register or memory effect
 kernel/src/arch/riscv64/cpu.rs	5a778f6507ce	ok	sets VS to Initial, reads vlenb, clears VS back to Off (the kernel's state, FP3); reads no vector register; callers are boot (main.rs:150) and a secondary's start (smp.rs:44) with interrupts off and after lazy_units_off, so no user state is in the unit
 kernel/src/arch/riscv64/cpu.rs	706cdca4e9bc	ok	mv from tp into an output register; options are true

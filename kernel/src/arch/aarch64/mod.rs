@@ -430,6 +430,18 @@ pub mod cpu {
     pub fn tlb_flush_page(va: u64, asid: u16) {
         unimplemented!()
     }
+    pub fn tlb_flush_asid(asid: u16) {
+        unimplemented!()
+    }
+    /// Have the harts in `set` (a bit per hart index) drop cached translations: of `asid` (`None`: of every ASID), of the byte range `(start, length)`
+    /// (`None`: all of them). Returns the harts reached. (A stub: AR1c.)
+    pub fn tlb_shootdown(set: u64, asid: Option<u16>, range: Option<(u64, u64)>) -> u64 {
+        unimplemented!()
+    }
+    /// Have the harts in `set` make their instruction fetches agree with memory. Returns the harts reached. (A stub: AR1c.)
+    pub fn icache_shootdown(set: u64) -> u64 {
+        unimplemented!()
+    }
     pub fn enable_cache_block_ops() -> bool {
         unimplemented!()
     }

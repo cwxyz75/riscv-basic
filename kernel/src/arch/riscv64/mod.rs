@@ -16,6 +16,6 @@ pub mod usermode;
 
 pub use boot::{direct_shift, kernel_delta, slide};
 pub use cpu::*;
-pub use sbi::{debug_console_write_byte, system_reset};
+pub use sbi::{debug_console_write_byte, icache_shootdown, system_reset, tlb_shootdown};
 pub use switch::{switch, Context};
 pub use usermode::enter_user_frame_raw as enter_user_frame;

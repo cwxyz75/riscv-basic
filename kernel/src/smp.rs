@@ -324,35 +324,95 @@ pub fn wait_work(index: usize, timeout_cycles: u64) -> Option<u64> {
     Some(h.work_result.load(Ordering::SeqCst))
 }
 
-/// Make every other hart forget its cached translations (S5d, spec section 5): the caller has
-/// just changed or removed a live user mapping, and frames or page tables may be freed and reused
-/// as soon as the big kernel lock is released. SBI RFENCE is performed in M-mode and is
-/// synchronous, so it works on a hart that is spinning on the lock with interrupts off. Call it
-/// inside the locked region that made the change.
+/// Make every other hart forget its cached translations (S5d, spec section 5): the caller has just changed or removed a mapping **of the kernel's own half**
+/// (a trimmed kernel stack, a freed kernel table: global mappings, which every hart has), and frames or page tables may be freed and reused as soon as the
+/// big kernel lock is released. SBI RFENCE is performed in M-mode and is synchronous, so it works on a hart that is spinning on the lock with interrupts
+/// off. Call it inside the locked region that made the change. A user space's changes go through [`flush_space`], by ASID and range.
 pub fn shootdown() {
     if cfg!(feature = "fault-skip-shootdown") {
         return; // negative control: the test that guards this must fail
     }
-    // a whole-address-space flush (start = 0, size = 0) of every ASID on those harts
-    remote_rfence(FID_REMOTE_SFENCE_VMA, "remote_sfence_vma", u64::MAX);
+    // a whole flush of every ASID on every other online hart
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    crate::arch::tlb_shootdown(online_mask() & !(1u64 << me), None, None);
 }
 
-/// `shootdown` for a user address space, or several (OD158 (1), TLB2): only the harts in `harts` (the `ran_on` sets of the spaces that changed, read
-/// **after** their tables changed: `kcore::ranon`) that are online and are not this one. The same whole-TLB flush of every ASID on each of them, until
-/// the ranged form (T312). Returns the harts reached (a bit per index), which is what the caller records. The kernel half (a trimmed kernel stack, a freed
-/// kernel table) is not a user space's and keeps `shootdown`: every hart has it.
-pub fn shootdown_harts(harts: u64) -> u64 {
-    if cfg!(feature = "fault-skip-shootdown") {
-        return 0; // negative control: as `shootdown`
+/// Flush the translations of one user space that changed (T312, OD158 (1), TLB2, SCHED-SMP-SPEC 3.10): `batch` is what the space's table changed (taken from
+/// it, `AddressSpace::take_batch`, **after** the change), and the flush is by the ASIDs the space may be cached under and by the pages that changed, on the
+/// harts that ran the space (`ran_on`, read after the change) that are online, and on this hart. `remote` false (the negative controls) leaves the other
+/// harts out. Returns the harts reached. Call it inside the locked region that made the change, before the frames the change freed are given back. The steps
+/// made are counted on the space (`debug_stat` 272 to 278).
+pub fn flush_space(
+    cell: &klock::aslock::AsCell,
+    batch: &kcore::unmapbatch::UnmapBatch,
+    remote: bool,
+) -> u64 {
+    if batch.is_empty() {
+        return 0; // (nothing changed since the last flush: no hart can cache what was not taken away)
     }
-    remote_rfence(FID_REMOTE_SFENCE_VMA, "remote_sfence_vma", harts)
+    let ran_on = cell.ran_on();
+    // (the harts first, then the ASIDs, each after a full fence that follows the change: a hart or an ASID noted later walks the changed table)
+    let targets = ran_on.targets_after_change();
+    let asids = cell.asids().snapshot_after_change();
+    let reached = flush_steps(targets, &asids, batch, remote, Some(ran_on));
+    ran_on.record_fence(reached);
+    reached
 }
 
-/// `shootdown_harts` for the one user space `ran_on` belongs to, which has changed: the harts that ran it, read after the change; the harts reached are
-/// recorded on it (`debug_stat` 272 and 273).
-pub fn shootdown_of(ran_on: &kcore::ranon::RanOn) {
-    let reached = shootdown_harts(ran_on.targets_after_change());
-    ran_on.record_fence(reached);
+/// `flush_space` for a space that is no longer in a cell (a teardown: `targets` and `asids` were read when its threads were gone). The steps are not
+/// counted anywhere.
+pub fn flush_gone_space(
+    targets: u64,
+    asids: &kcore::asid::AsidSnapshot,
+    batch: &kcore::unmapbatch::UnmapBatch,
+) -> u64 {
+    flush_steps(targets, asids, batch, true, None)
+}
+
+/// The steps of `batch` for `asids`: on the other online harts of `targets` (when `remote`) through the firmware, and on this hart.
+fn flush_steps(
+    targets: u64,
+    asids: &kcore::asid::AsidSnapshot,
+    batch: &kcore::unmapbatch::UnmapBatch,
+    remote: bool,
+    stats: Option<&kcore::ranon::RanOn>,
+) -> u64 {
+    use kcore::unmapbatch::Step;
+    let remote = remote && !cfg!(feature = "fault-skip-shootdown"); // (the negative control leaves the other harts out)
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    // one read of the online set for the whole plan: a hart that comes online part-way starts with a full flush (T260) and is not in a later step's group
+    let set = kcore::ranon::targets(targets, online_mask(), me);
+    let mut reached = 0u64;
+    batch.plan(asids, |step| {
+        if let Some(s) = stats {
+            s.record_step(&step);
+        }
+        if remote && set != 0 {
+            reached |= match step {
+                Step::WholeTlb => crate::arch::tlb_shootdown(set, None, None),
+                Step::Asid(a) => crate::arch::tlb_shootdown(set, Some(a), None),
+                Step::Range { asid, range } => {
+                    crate::arch::tlb_shootdown(set, Some(asid), Some((range.start, range.bytes())))
+                }
+            };
+        }
+        match step {
+            Step::WholeTlb => crate::arch::tlb_flush_all(),
+            Step::Asid(a) => crate::arch::tlb_flush_asid(a),
+            Step::Range { asid, range } => {
+                kmem::flush_pages(range.start, range.end().saturating_sub(1), asid)
+            }
+        }
+    });
+    reached
+}
+
+/// Have every hart in `ran` (the set that ran a space, a bit per index) that is online flushed everything for a generation newer than `gen` since it last
+/// installed a tag of it (`asid_seen`)? If so, none caches a translation under an ASID of generation `gen` or older (`kcore::asid::AsidSet::prune`).
+pub fn flushed_beyond(ran: u64, gen: u64) -> bool {
+    let live = ran & online_mask();
+    (0..started().min(64))
+        .all(|i| live & (1u64 << i) == 0 || percpu::hart(i).asid_seen.load(Ordering::Relaxed) > gen)
 }
 
 /// Executable pages made visible by a fault, and the times the instruction caches were synchronised for them (PL7): counters for the
@@ -368,7 +428,8 @@ pub fn icache_sync(pages: u64) {
     ICACHE_PAGES.fetch_add(pages, Ordering::Relaxed);
     ICACHE_SYNCS.fetch_add(1, Ordering::Relaxed);
     crate::arch::icache_flush_local();
-    remote_rfence(FID_REMOTE_FENCE_I, "remote_fence_i", u64::MAX);
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    crate::arch::icache_shootdown(online_mask() & !(1u64 << me));
 }
 
 /// Executable pages mapped by faults so far.
@@ -379,38 +440,6 @@ pub fn icache_pages() -> u64 {
 /// Times `icache_sync` ran.
 pub fn icache_syncs() -> u64 {
     ICACHE_SYNCS.load(Ordering::Relaxed)
-}
-
-/// One SBI RFENCE call (`fid`: remote `fence.i` or `sfence.vma` over everything) on every other online hart whose index is in `only` (all ones: every
-/// one), synchronous in M-mode. Returns the harts it reached, a bit per index.
-fn remote_rfence(fid: usize, what: &str, only: u64) -> u64 {
-    let me = percpu::this().index.load(Ordering::Relaxed);
-    // every other hart wanted and online, as the (mask, base) groups the firmware wants: one call per group of 64 ids, not per hart. No array: the first
-    // hart of a group makes the call for the whole group (this runs on the deepest kernel path, the reap on a fresh thread: T173)
-    let id_of = |i: usize| percpu::hart(i).hart_id.load(Ordering::Relaxed);
-    // one read of the online set for the whole call: a hart that comes online part-way must not make another look covered by a group it was not in
-    let set = online_mask() & only & !(1u64 << me);
-    let wanted = |i: usize| i < 64 && set & (1u64 << i) != 0;
-    let mut reached = 0u64;
-    for i in 0..started() {
-        if !wanted(i) {
-            continue;
-        }
-        let base = id_of(i) & !63usize;
-        if (0..i).any(|j| wanted(j) && id_of(j) & !63usize == base) {
-            continue;
-        }
-        let mut mask = 0usize;
-        for j in i..started() {
-            if wanted(j) && id_of(j) & !63usize == base {
-                mask |= 1usize << (id_of(j) & 63);
-                reached |= 1u64 << j;
-            }
-        }
-        let r = sbi5(EID_RFENCE, fid, [mask, base, 0, 0, 0]);
-        assert!(r.error == 0, "SBI {what} failed ({})", r.error);
-    }
-    reached
 }
 
 /// Tell every other hart that is part of the scheduler to look at its run state (a kill, for

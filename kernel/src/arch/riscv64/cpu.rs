@@ -80,6 +80,13 @@ pub fn tlb_flush_all() {
     unsafe { asm!("sfence.vma zero, zero") };
 }
 
+/// Flush every translation of address space `asid` on this hart (T312: the ranged form's whole-ASID case).
+#[inline(always)]
+pub fn tlb_flush_asid(asid: u16) {
+    // SAFETY: `sfence.vma` with no address and an ASID drops the cached translations of that address space; no other effect.
+    unsafe { asm!("sfence.vma zero, {}", in(reg) u64::from(asid)) };
+}
+
 /// Flush the translations of the page at `va` in address space `asid` on this hart.
 #[inline(always)]
 pub fn tlb_flush_page(va: u64, asid: u16) {

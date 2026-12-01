@@ -22,11 +22,16 @@ struct Tlb {
     asked: Vec<u64>,
 }
 impl Machine for Tlb {
-    fn shootdown_harts(&mut self, harts: u64) -> u64 {
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        _remote: bool,
+    ) -> u64 {
+        let harts = cell.ran_on().targets_after_change();
         self.asked.push(harts);
         harts
     }
-    fn flush_tlb(&mut self) {}
 }
 
 struct W {
@@ -418,8 +423,8 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
     w.supply(vh, 0, 2 * 4096, sh, 0).unwrap();
     assert_eq!(
         w.tlb.asked,
-        vec![0b0001_1110],
-        "the harts of the two spaces that lost a translation, and not process 3's"
+        vec![0b0000_0110, 0b0001_1000],
+        "the harts of each of the two spaces that lost a translation (one flush per space, by its own ASIDs and pages), and not process 3's"
     );
     // the pages are gone from the source's mappings: a second supply (of what is left, nothing mapped) fences nobody
     let (_, sh2) = w.source(1, 8);
