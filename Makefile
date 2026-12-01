@@ -283,7 +283,7 @@ os-ktest-entry-neg:
 
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
 # commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
-# the owner adds it to a tier). `os-ktest-exhaust-neg` is its negative control: a kernel whose heap grows and stocks its pool without a charge
+# the owner adds it to a tier). `os-ktest-exhaust-neg` is its negative control: a kernel whose heap takes headroom and runs without a charge
 # (`fault-heap-uncharged`) must fail it.
 OS_UNCHARGED_ELF := target/os-fault-uncharged/$(KERNEL_TARGET)/debug/kernel
 os-ktest-exhaust: kernel-main

@@ -45,7 +45,8 @@ pub enum Class {
     Vmo = 5,
     /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
     /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
-    /// lists) and, in the frame ledger's audit alone, `JOBS`, the kernel table's lock and `FRAME`.
+    /// lists; an allocation short of headroom may charge it under `JOBS` itself, T271 PR B, OD227) and, in the frame ledger's audit alone,
+    /// `JOBS`, the kernel table's lock and `FRAME`.
     VmoStore = 6,
     Jobs = 7,
     Pi = 8,

@@ -31,19 +31,20 @@ fn frame_terms() -> (usize, usize, usize, usize) {
     (free, cached, crate::kstack::frames_held(), heap)
 }
 
-/// What else a frame leak report says (T227): the per-hart frame-cache fill, the heap's charged headroom and its inline slab refills and
-/// fallbacks (T271: the heap has no frame pool, so no frame is ever in hand between it and a cache), the kernel stacks in use,
-/// the threads that have exited and still hold a stack, the FP and vector state records, and the walk oracle of both windows
-/// ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
+/// What else a frame leak report says (T227): the per-hart frame-cache fill, the heap's charged headroom, what it drew from the class-N
+/// reserve and its inline slab refills and refusals (T271: the heap has no frame pool and no window, so no frame is ever in hand between it
+/// and a cache or the leaf), the kernel stacks in use, the threads that have exited and still hold a stack, the FP and vector state records,
+/// and the walk oracle of the stack window ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
 fn frame_extras() -> String {
     let fill: alloc::vec::Vec<usize> = (0..crate::smp::started().max(1))
         .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .collect();
-    let (stacks, heap) = windows_walked();
+    let stacks = windows_walked();
     format!(
-        "per-hart frame caches {fill:?}, heap headroom {} (slab frames taken inline, small fallbacks: {:?}), kernel stacks live {}, \
-         exited threads not reaped {}, FP and vector records {}; walked and formula: stack window {stacks:?}, heap window {heap:?}",
+        "per-hart frame caches {fill:?}, heap headroom {} and drawn {:?} (slab frames taken inline, small refusals: {:?}), kernel stacks live {}, \
+         exited threads not reaped {}, FP and vector records {}; walked and formula: stack window {stacks:?}",
         crate::heap::headroom(),
+        crate::heap::drawn(),
         crate::heap::inline_stats(),
         crate::kstack::LIVE.load(core::sync::atomic::Ordering::Relaxed),
         thread::exited_unreaped(),
@@ -51,27 +52,20 @@ fn frame_extras() -> String {
     )
 }
 
-/// T227's walk oracle: `(walked, formula)` for the kernel-stack window and the heap window, with interrupts off (`kstack::frames_walked`,
-/// `heap::window_frames_walked`).
-pub fn windows_walked() -> ((usize, usize), (usize, usize)) {
-    crate::irq::without(|| {
-        (
-            crate::kstack::frames_walked(),
-            crate::heap::window_frames_walked(),
-        )
-    })
+/// T227's walk oracle: `(walked, formula)` for the kernel-stack window, with interrupts off (`kstack::frames_walked`). (The heap had a window
+/// of its own until T271 PR B; its frames are slabs and runs now, counted by the heap.)
+pub fn windows_walked() -> (usize, usize) {
+    crate::irq::without(crate::kstack::frames_walked)
 }
 
-/// The walk oracle as a check: both windows hold exactly what their formulas say (the leak oracle counts the formulas, so a frame a path
-/// leaves in a window uncounted would read as a leak, or hide one).
+/// The walk oracle as a check: the stack window holds exactly what its formula says (the leak oracle counts the formula, so a frame a path
+/// leaves in the window uncounted would read as a leak, or hide one).
 pub fn windows_hold_what_their_formulas_say() -> Outcome {
-    let (stacks, heap) = windows_walked();
-    if stacks.0 == stacks.1 && heap.0 == heap.1 {
+    let stacks = windows_walked();
+    if stacks.0 == stacks.1 {
         Ok(())
     } else {
-        Err(format!(
-            "walked and formula: stack window {stacks:?}, heap window {heap:?}"
-        ))
+        Err(format!("walked and formula: stack window {stacks:?}"))
     }
 }
 

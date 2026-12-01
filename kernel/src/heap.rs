@@ -1,40 +1,41 @@
-//! The kernel heap (OD29, grown by slice T step 2, OD82): a free-list allocator over a fixed region of `.bss` (the
-//! **boot heap**, 8 MiB: usable from the first instruction, before the frame database exists) plus a **grown
-//! heap** in a window of virtual address space whose pages come from the frame database as the heap fills.
-//!
-//! Allocation tries the boot heap, then the grown one. The window never grows by itself: the allocator runs with
-//! interrupts off, from the timer interrupt and with or without the big kernel lock, and a growth maps pages under
-//! `KPT` and takes frames under `FRAME`, both before `HEAP` in the lock order (L16). Growth happens at **safe points** (`service`, called at the tail
-//! of every trap that takes the big lock, by a wake's notify, and by the idle loop, which holds no big lock since L20; `grow` takes `KPT` and the
-//! frame lock itself, T224: INVARIANTS K6): when the free bytes fall below `LOW_WATER` the heap is extended
-//! by `GROW_STEP`. A single syscall allocates far less than `LOW_WATER`, so an allocation cannot find both heaps
-//! empty unless something allocates without bound (which the caps of OD50 and the job quotas forbid). The grown
-//! heap does not shrink (the frames stay; T-SPEC revision).
+//! The kernel heap (OD29, OD138, OD154; KERNEL-V1-SPEC 4.2): a size-class slab allocator over frames for small objects, whole frame runs for
+//! the rest, both addressed through the direct map, and a small **early-boot arena** for what boot allocates before frames exist. There is no
+//! window of its own and no free-list heap: `linked_list_allocator` left the kernel with T271 PR B.
 //!
 //! **Small objects (MM4)** (up to 2048 bytes, aligned to at most 2048) come from a slab allocator (`kcore::slab`) behind per-hart
 //! magazines: a hart's own allocation and free take no shared lock, a magazine refills from and drains to the slabs in batches under the
 //! `HEAP` lock. **A slab's frame is taken inline** (T271, OD154 (3), OD224): with `HEAP` held, from this hart's frame cache, which refills
-//! from the leaf frame allocator under `PALLOC` (after `HEAP`); an empty slab's frame goes back the same way. A small request that cannot be
-//! served (no headroom, no frame, or early boot before frames exist) falls back to the free-list heaps above, so the allocator never fails
-//! where it used to succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the
-//! free-list heaps until T271 PR B takes frame runs for them and `linked_list_allocator` goes.
+//! from the leaf frame allocator under `PALLOC` (after `HEAP`); an empty slab's frame goes back the same way ("Empty slabs return to the
+//! frame allocator").
 //!
-//! **Who pays (T255, OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)).** The heap's frames are charged against the machine's commit
-//! as the kernel's own charge (`kcore::job::Own::Heap`), as NT charges its non-paged pool: a growth charges its pages under `JOBS` before it
-//! takes them (`grow` holds `JOBS`, then `KPT`, then `FRAME`, K6), and is credited as its frames go back. A slab's frame cannot be charged
-//! where it is taken (the allocator runs from interrupts and under `HEAP`, and cannot take `JOBS`), so it is paid for ahead: **charged
-//! headroom** (OD225). A safe point (`service`, which takes `JOBS`) charges `Own::Heap` ahead of use up to [`HEADROOM_TARGET`] frames, an inline
-//! refill consumes one unit of headroom (an atomic, decremented only when a frame is actually taken), and an empty slab's frame returns its unit;
-//! the safe point credits what is above [`HEADROOM_HIGH`]. With no headroom left a refill fails and the request falls back to the free-list
-//! heaps, where class R is refused below the byte reserve (NO_MEMORY) and class N keeps it (T177; T271 PR B gives class N frames of its own).
-//! A growth or a top-up the commit refuses takes nothing, and is not retried for `GROW_RETRY_NS`, so a full machine does not take `JOBS` on
-//! every trap's tail. The ledger's audit holds the charge to the heap's frames and headroom exactly (J6 L7: `Own::Heap == heap frames +
-//! headroom`); L4 holds because headroom is commit with a free frame behind it.
+//! **Larger requests** are runs: a block of `2^order` frames (`slab::run_order` of the request, so aligned to its own size and the size
+//! `job::charged_bytes` charges) taken from the leaf under `HEAP` and `PALLOC`, every frame of it held by the heap (reference count 1) and its
+//! first frame's record keeping the order, which the free checks (`palloc::RunLeaf`). `dealloc` tells a run from a slab object by the request's
+//! layout (`slab::class_for`, the same test `alloc` made); the run's record says the rest. A run is zeroed as it is handed out, as a slab's
+//! frame is (OD226).
 //!
-//! The grown heap's frames come from the frame database, the slabs' from this hart's frame cache and the leaf (T271); leak checks add
-//! `Held::frames_held` to the free count.
-//! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would
-//! spin for ever.
+//! **The early-boot arena** ([`ARENA_BYTES`], in `.bss`, `kcore::arena`) serves every allocation until [`init_frames`], called once the frame
+//! allocator and the job ledger exist: the device tree's parse, the memory map, the frame database's range lists. It is a bump allocator: a
+//! free into it is counted and never reused, and its size is its measured high-water mark with a margin (`debug_stat` 257; the boot self-test
+//! `the_early_boot_arena_kept_its_margin`).
+//!
+//! **Who pays (T255, OD216, OD223, OD225; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)).** The heap's frames are charged against the
+//! machine's commit as the kernel's own charge (`kcore::job::Own::Heap`), as NT charges its non-paged pool. Every frame is paid for before it is
+//! taken (`kcore::heapacct`): with a unit of **charged headroom**, `Own::Heap` charged ahead of use, or, for an allocation that must not fail
+//! (class N) with neither headroom nor room in the commit, from the **class-N reserve**, frames the leaf keeps below its floor outside the
+//! commit (OD223), counted as drawn until a free or a safe point pays them back. A safe point (`service`, which takes `JOBS`) charges what was
+//! drawn as far as the commit allows and keeps the headroom between [`HEADROOM_LOW`] and [`HEADROOM_HIGH`], topping it up to
+//! [`HEADROOM_TARGET`]; so does every take of `JOBS` while the headroom is below its low mark ([`at_jobs`], OD227), so a long call that holds
+//! memory locks section after section finds it topped up. An allocation that finds too little headroom charges what it lacks itself when this
+//! hart may take `JOBS` (it holds no lock at or after `JOBS` in the order: the allocation is then made at a place where a call may take it;
+//! OD227), and otherwise goes without.
+//! A class-R allocation (one a call can be refused) that cannot be paid for is refused (NO_MEMORY at the gate); nothing is taken. The frame
+//! ledger's audit holds the charge to the heap's frames exactly (J6 L7: `Own::Heap == heap frames + headroom - drawn`); L4 holds because
+//! headroom is commit with a free frame behind it, and the leaf's floor is the reserve less what was drawn, so a take the commit promised is
+//! never refused for a frame class N took.
+//!
+//! The heap's frames are counted by the heap (`Held::frames_held`: slabs and runs); leak checks add them to the free count.
+//! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would spin for ever.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -45,26 +46,28 @@
 )] // KT3 (KERNEL-V1-SPEC 7.4): no panic a program can cause; remaining sites carry `#[allow] // INVARIANT:` (scripts/kernel_allows.py)
 
 use crate::irq;
-use abi::layout::{DIRECT_MAP_PHYS_LIMIT, HEAP_WINDOW_BASE, HEAP_WINDOW_SIZE};
+use abi::layout::DIRECT_MAP_PHYS_LIMIT;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use kcore::arena::Arena;
 use kcore::frame::PAGE_SIZE;
-use kcore::pagetable::{Perms, PhysMem};
+use kcore::heapacct::HeapAccount;
+use kcore::palloc::Class;
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
-use linked_list_allocator::Heap;
 
-pub const HEAP_SIZE: usize = 8 * 1024 * 1024;
-/// Grow when fewer than this many bytes are free in all.
-pub const LOW_WATER: usize = 4 * 1024 * 1024;
-/// How much one growth adds (and the first growth, at boot, which makes the window's page-table slot exist).
-pub const GROW_STEP: usize = 2 * 1024 * 1024;
+/// The early-boot arena's size: what boot allocates before frames exist, measured (`debug_stat` 257: 370,024 bytes on the kernel-only boot at
+/// four harts, most of it vectors the device tree's parse and the frame database's range lists grew and let go, which a bump allocator does
+/// not reuse), with a margin of nearly three times that for a larger tree or more harts.
+pub const ARENA_BYTES: usize = 1024 * 1024;
 
-/// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point, and above which the safe point credits
-/// the surplus back (OD225).
-pub const HEADROOM_TARGET: usize = 64;
-const HEADROOM_LOW: usize = 16;
-pub const HEADROOM_HIGH: usize = 192;
+/// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point (and the next take of `JOBS` settles it,
+/// OD227), and above which the safe point credits the surplus back (OD225). The target is the free room the heap kept charged before T271 PR B
+/// (its `LOW_WATER`, 4 MiB): an allocation made under `JOBS` or a lock after it (a registry's table grown inside a create, a family's index)
+/// cannot charge what it lacks itself, so the headroom is all it can draw on until the next safe point or take of `JOBS`.
+pub const HEADROOM_TARGET: usize = 1024;
+pub const HEADROOM_LOW: usize = 512;
+pub const HEADROOM_HIGH: usize = 2048;
 /// Objects a magazine moves to or from the slabs at a time: 16, fewer for the classes whose slab holds fewer (a 2048-byte object is half a
 /// frame).
 fn magazine_batch(class: usize) -> usize {
@@ -72,10 +75,14 @@ fn magazine_batch(class: usize) -> usize {
 }
 
 struct Heaps {
-    boot: Heap,
-    grown: Heap,
+    /// The early-boot arena's bookkeeping (its region is [`ARENA_MEM`]).
+    arena: Arena,
     /// The slab core: the lists and counters; the slabs' headers are in the frames themselves.
     slab: Slab,
+    /// Who paid for the heap's frames: its headroom and what it drew from the class-N reserve.
+    acct: HeapAccount,
+    /// Frames the heap's runs hold.
+    run_frames: usize,
 }
 
 /// The slab's view of memory: words in the direct map.
@@ -93,40 +100,78 @@ impl SlabMem for DirectMem {
     }
 }
 
-/// Frames of charged headroom (OD225): `Own::Heap` charged ahead of use and not yet a slab's frame. Consumed by an inline refill (under `HEAP`),
-/// returned by an empty slab's frame (under `HEAP`), topped up and trimmed at a safe point (under `JOBS`, with the charge or credit in the same
-/// section), so the frame ledger's audit, which holds `JOBS` and `HEAP`, reads it with the charge and the slabs' frames exactly.
-static HEADROOM: AtomicUsize = AtomicUsize::new(0);
+/// The early-boot arena's region: page-aligned, in `.bss`, used only through [`Heaps::arena`] under the heap's lock.
+#[repr(C, align(4096))]
+struct ArenaMem([u8; ARENA_BYTES]);
+static mut ARENA_MEM: ArenaMem = ArenaMem([0; ARENA_BYTES]);
 
-/// Slab frames taken inline (`debug_stat` 251), and small requests the slabs could not serve, which fell back to the free-list heaps (252).
+fn arena_base() -> usize {
+    addr_of_mut!(ARENA_MEM) as usize
+}
+
+/// Is `addr` in the early-boot arena?
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the region is a static of ARENA_BYTES, so its end is an address of the image
+fn in_arena(addr: usize) -> bool {
+    let base = arena_base();
+    addr >= base && addr < base + ARENA_BYTES
+}
+
+/// Set by [`init_frames`] once the frame allocator and the job ledger exist: from then every allocation is a slab object or a run, paid for;
+/// before it, the early-boot arena.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Mirrors of the account's headroom and drawn frames, stored under `HEAP` as they change: read without the lock as hints (does a safe point
+/// have work; is a charge worth trying before the lock is taken), and by the diagnostics.
+static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
+static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
+
+/// Slab frames taken inline (`debug_stat` 251), and small requests the slabs could not serve: refused (252).
 static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Take one unit of headroom, if there is one.
-fn take_headroom() -> bool {
-    HEADROOM
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |h| h.checked_sub(1))
-        .is_ok()
+/// What the heap's account changed under its lock is published: the hints, and the leaf's floor when what was drawn from the class-N
+/// reserve moved (`kmem::set_heap_drawn`, one take of `PALLOC`, after `HEAP`).
+fn settle(h: &Heaps, drawn_before: u64) {
+    HEADROOM_HINT.store(
+        usize::try_from(h.acct.headroom()).unwrap_or(usize::MAX),
+        Ordering::Relaxed,
+    );
+    let drawn = h.acct.drawn();
+    // (class N cannot be refused, so a draw past the reserve would take frames the commit promised: L4 at the next audit; a debug kernel stops
+    // at the draw itself)
+    debug_assert!(
+        drawn <= crate::kmem::class_n_reserve() || crate::kmem::class_n_reserve() == 0,
+        "class N drew {drawn} frames, past its reserve of {}",
+        crate::kmem::class_n_reserve()
+    );
+    DRAWN_HINT.store(
+        usize::try_from(drawn).unwrap_or(usize::MAX),
+        Ordering::Relaxed,
+    );
+    if drawn != drawn_before {
+        crate::kmem::set_heap_drawn(drawn);
+    }
 }
 
-/// The slabs' frames, taken and given back inline under the `HEAP` lock (T271): one unit of headroom and a frame from this hart's frame cache
-/// (which refills from the leaf under `PALLOC`, after `HEAP`).
-struct Inline;
+/// The slabs' frames, taken and given back inline under the `HEAP` lock (T271): each paid for (a unit of headroom, or the class-N reserve for
+/// class N) and then taken from this hart's frame cache (which refills from the leaf under `PALLOC`, after `HEAP`).
+struct Inline<'a> {
+    acct: &'a mut HeapAccount,
+    class: Class,
+}
 
-impl FrameSource for Inline {
+impl FrameSource for Inline<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow
     fn alloc_frame(&mut self) -> Option<u64> {
-        if !take_headroom() {
-            return None;
-        }
+        let paid = self.acct.pay(1, self.class)?;
         match crate::kmem::frame_alloc() {
             Some(pfn) => {
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
                 Some(crate::kmem::direct_base() + (pfn << 12))
             }
             None => {
-                // (no frame: the unit goes back, still charged)
-                HEADROOM.fetch_add(1, Ordering::AcqRel);
+                // (no frame: what paid for it goes back as it was)
+                self.acct.unpay(1, paid);
                 None
             }
         }
@@ -134,12 +179,12 @@ impl FrameSource for Inline {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a slab frame is a direct-map address, so subtracting the base cannot underflow
     fn free_frame(&mut self, addr: u64) {
         crate::kmem::frame_free_sole((addr - crate::kmem::direct_base()) >> 12);
-        // (the frame's charge stays, as headroom: a safe point credits what is above the high mark)
-        HEADROOM.fetch_add(1, Ordering::AcqRel);
+        // (the reserve is paid back first; the rest of the frame's charge stays, as headroom: a safe point credits what is above the high mark)
+        self.acct.give_back(1);
     }
 }
 
-/// Is `addr` in the direct map, where the slabs live?
+/// Is `addr` in the direct map, where the slabs and runs live?
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the direct map's base plus its size is a kernel virtual address, far below usize::MAX
 fn in_direct_map(addr: usize) -> bool {
     let base = crate::kmem::direct_base() as usize;
@@ -151,9 +196,10 @@ static HEAPS: klock::Spin<Heaps, crate::bkl::Machine> = klock::Spin::new(
     klock::Class::Heap,
     0,
     Heaps {
-        boot: Heap::empty(),
-        grown: Heap::empty(),
+        arena: Arena::new(ARENA_BYTES),
         slab: Slab::new(),
+        acct: HeapAccount::new(),
+        run_frames: 0,
     },
 );
 
@@ -161,49 +207,9 @@ fn with_heaps<R>(f: impl FnOnce(&mut Heaps) -> R) -> R {
     f(&mut HEAPS.lock())
 }
 
-/// Set when the free bytes in both heaps are below `LOW_WATER`: `service` reads it before taking any lock, so the
-/// safe points cost one load when the heap is healthy.
-static LOW: AtomicBool = AtomicBool::new(false);
-
-/// Set once the frame database exists (`init_window`): before it headroom cannot be charged, and its being low is no reason to ask for a safe
-/// point.
-static HEADROOM_READY: AtomicBool = AtomicBool::new(false);
-
-/// Frees the slab refused: a double free, a stray address, a misaligned one (each is a kernel bug; counted so a test can say so).
+/// Frees the heap refused: a double free, a stray address, a misaligned one, a run freed with another size than it was taken with (each is
+/// a kernel bug; counted so a test can say so).
 static SLAB_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
-
-fn note_free(h: &Heaps) {
-    LOW.store(
-        h.boot.free().saturating_add(h.grown.free()) < low_water(),
-        Ordering::Relaxed,
-    );
-}
-
-/// KT9, T177 class N: the free bytes class R (an allocation a call can be refused) may not take: a base plus a share for every thread that exists, since
-/// what the allocations that cannot fail (the scheduler's queues, teardown) need grows with the population, and the population cannot grow once class R
-/// is refused. An estimate, not a proof: a fragmented free list can still fail a large class-N request (a tidy item of T177).
-const RESERVE_BASE: usize = 1024 * 1024;
-const RESERVE_PER_THREAD: usize = 256;
-
-/// Set when the machine is up (the harts have their records and the frame database exists): before it nothing is refused.
-static RESERVE_ON: AtomicBool = AtomicBool::new(false);
-
-/// Start refusing class R below the reserve (called once, after boot).
-pub fn enable_reserve() {
-    RESERVE_ON.store(true, Ordering::Release);
-}
-
-/// The reserve now.
-pub fn reserve() -> usize {
-    RESERVE_BASE.saturating_add(
-        RESERVE_PER_THREAD.saturating_mul(crate::kstack::LIVE.load(Ordering::Relaxed)),
-    )
-}
-
-/// The heap grows when fewer than this are free: `LOW_WATER` above the reserve, so growth still leads.
-fn low_water() -> usize {
-    LOW_WATER.saturating_add(reserve())
-}
 
 /// Is the allocation on this hart one that cannot be refused (class N)? Inside `nofail`, or while a scheduler lock is held (the order checker's stack
 /// sees every holder; the scheduler needs no call-site marker). Interrupts are off. (The leaf frame allocator asks too: `kmem::class_now`.)
@@ -215,13 +221,38 @@ pub(crate) fn is_class_n() -> bool {
             .with(|h| h.holds(klock::Class::Tt) || h.holds(klock::Class::Rq))
 }
 
-/// Bytes of the window mapped so far (the grown heap's size).
-static GROWN_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The class of an allocation on this hart now. Interrupts are off.
+fn class_here() -> Class {
+    if is_class_n() {
+        Class::N
+    } else {
+        Class::R
+    }
+}
+
+/// May this hart take `JOBS` now (it holds no lock at or after `JOBS` in the order, K5)? Then an allocation that lacks headroom may charge
+/// the commit itself (OD227). Not inside `irq::window()`: a trap nested there never services the heap on the syscall's stack (T206, KT13).
+/// Interrupts are off.
+fn may_take_jobs() -> bool {
+    let me = crate::percpu::this();
+    !me.syscall_window.load(Ordering::Relaxed)
+        && me.held.with(|h| h.check(klock::Class::Jobs, 0).is_ok())
+}
+
+/// The heap's charges the commit refused at an allocation (`debug_stat` 234), and the headroom top-ups it cut short (235).
+static CHARGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+static HEADROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The largest heap request since boot, in bytes (`debug_stat` 255), and the runs asked for by order (256, T271 PR B: physically contiguous
+/// runs can fail on a fragmented machine where a virtual window would not, so what the kernel asks for is measured).
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+static RUN_ORDERS: [AtomicU64; kcore::buddy::MAX_ORDER + 1] =
+    [const { AtomicU64::new(0) }; kcore::buddy::MAX_ORDER + 1];
 
 struct IrqSafeHeap;
 
 /// A small object from this hart's magazine, refilling it from the slabs when it is empty (a slab's frame taken inline); `None` if the slabs
-/// cannot serve (no headroom or no frame): the caller falls back to the free-list heaps.
+/// cannot serve (nothing to pay with, or no frame): the allocation is refused.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the batch is at most MAGAZINE_SIZE
 fn small_alloc(class: usize) -> Option<*mut u8> {
     let was = irq::save_and_disable();
@@ -230,11 +261,20 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     // SAFETY: this hart's own magazines, interrupts off (the allocator is reached from interrupt handlers too, and they are masked here).
     let mut got = unsafe { mag.pop(class) };
     if got.is_none() {
+        let paying = class_here();
+        // (a refill needs a frame or two: with no headroom left, it is charged now if this hart may take `JOBS`, OD227)
+        if HEADROOM_HINT.load(Ordering::Relaxed) < 2 && !headroom_backing_off() && may_take_jobs() {
+            rebalance_headroom();
+        }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
         let mut first = None;
         with_heaps(|h| {
-            let slab = &mut h.slab;
-            let mut frames = Inline;
+            let drawn = h.acct.drawn();
+            let Heaps { slab, acct, .. } = h;
+            let mut frames = Inline {
+                acct,
+                class: paying,
+            };
             for i in 0..magazine_batch(class) {
                 let Some(a) = slab.alloc(&mut DirectMem, &mut frames, class) else {
                     break;
@@ -250,7 +290,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                     }
                 }
             }
-            note_free(h);
+            settle(h, drawn);
         });
         got = first;
     }
@@ -264,8 +304,12 @@ pub fn return_magazines() {
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
     with_heaps(|h| {
-        let slab = &mut h.slab;
-        let mut frames = Inline;
+        let drawn = h.acct.drawn();
+        let Heaps { slab, acct, .. } = h;
+        let mut frames = Inline {
+            acct,
+            class: Class::R,
+        };
         for class in 0..slab::CLASSES {
             // SAFETY: this hart's own magazines, interrupts off.
             while let Some(a) = unsafe { mag.pop(class) } {
@@ -274,7 +318,7 @@ pub fn return_magazines() {
                 }
             }
         }
-        note_free(h);
+        settle(h, drawn);
     });
     irq::restore(was);
 }
@@ -284,7 +328,9 @@ fn small_free(addr: usize) {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
-    let class = slab::class_of_addr(&DirectMem, addr as u64);
+    let class = in_direct_map(addr)
+        .then(|| slab::class_of_addr(&DirectMem, addr as u64))
+        .flatten();
     let Some(class) = class else {
         // (not a slab object: a stray free; the heap cannot do better than leak it, and says so)
         SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
@@ -294,8 +340,12 @@ fn small_free(addr: usize) {
     // SAFETY: this hart's own magazines, interrupts off.
     if !unsafe { mag.push(class, addr) } {
         with_heaps(|h| {
-            let slab = &mut h.slab;
-            let mut frames = Inline;
+            let drawn = h.acct.drawn();
+            let Heaps { slab, acct, .. } = h;
+            let mut frames = Inline {
+                acct,
+                class: Class::R,
+            };
             // drain a batch, and the object being freed with it
             for _ in 0..magazine_batch(class) {
                 // SAFETY: as above.
@@ -309,77 +359,193 @@ fn small_free(addr: usize) {
             if slab.free(&mut DirectMem, &mut frames, addr as u64).is_err() {
                 SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
             }
-            note_free(h);
+            settle(h, drawn);
         });
     }
     irq::restore(was);
 }
 
-// SAFETY: forwards to `linked_list_allocator::Heap`, a correct allocator, under a spinlock with interrupts disabled
-// (so the timer interrupt cannot re-enter it); `dealloc` returns a block to the heap it came from, told apart by address. Small
-// objects come from the slab allocator behind this hart's magazines (interrupts off), and go back there.
+/// Take a run of `2^order` frames for the heap under its lock: paid for first (headroom, or the class-N reserve for class N), then taken from
+/// the leaf (`kmem::run_take`, under `PALLOC`); what paid for it goes back if no block is free. `None`: refused.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER, so 2^order frames fit a usize; run_frames counts frames the heap holds
+fn take_run(h: &mut Heaps, order: usize, class: Class) -> Option<u64> {
+    let n = 1u64 << order;
+    let drawn = h.acct.drawn();
+    let got = h.acct.pay(n, class).and_then(|paid| {
+        let p = crate::kmem::run_take(order, class);
+        if p.is_none() {
+            h.acct.unpay(n, paid);
+        }
+        p
+    });
+    if got.is_some() {
+        h.run_frames += 1usize << order;
+    }
+    settle(h, drawn);
+    got
+}
+
+/// A request above the slabs' largest class: a run of frames, paid for and zeroed (OD226). Null if it cannot be paid for or no block that
+/// large is free.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER (checked), so 2^order frames and their bytes fit a usize; a frame number is below 2^52
+fn large_alloc(layout: Layout) -> *mut u8 {
+    let Some(order) =
+        slab::run_order(layout.size(), layout.align()).filter(|&o| o <= kcore::buddy::MAX_ORDER)
+    else {
+        return core::ptr::null_mut();
+    };
+    LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+    if let Some(c) = RUN_ORDERS.get(order) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    let n = 1u64 << order;
+    let was = irq::save_and_disable();
+    crate::bkl::check_use(klock::Class::Heap);
+    let class = class_here();
+    // (KT9, T177: what must not fail is small; a run under a scheduler lock or in `nofail` is a design error a debug kernel stops at)
+    debug_assert!(
+        class == Class::R || order == 0,
+        "a class-N heap request of {} bytes: class N takes at most one frame",
+        layout.size()
+    );
+    let pfn = if (HEADROOM_HINT.load(Ordering::Relaxed) as u64) < n && may_take_jobs() {
+        // (too little headroom, and this hart may take `JOBS`: what is lacking is charged in the same section as the take, so the frame
+        // ledger's audit, which holds `JOBS` and `HEAP`, sees both or neither; OD227)
+        let mut jobs_g = crate::kmem::jobs();
+        let jobs = jobs_g.jobs();
+        let p = with_heaps(|h| {
+            let short = h.acct.shortfall(n);
+            if short > 0 {
+                if !CHARGED || jobs.charge_own(kcore::job::Own::Heap, short).is_ok() {
+                    let drawn = h.acct.drawn();
+                    h.acct.top_up(short);
+                    settle(h, drawn);
+                } else {
+                    CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            take_run(h, order, class)
+        });
+        drop(jobs_g);
+        p
+    } else {
+        with_heaps(|h| take_run(h, order, class))
+    };
+    irq::restore(was);
+    let Some(pfn) = pfn else {
+        return core::ptr::null_mut();
+    };
+    let ptr = (crate::kmem::direct_base() + (pfn << 12)) as *mut u8;
+    // SAFETY: the run's 2^order frames were just taken for the heap (reference count 1 each, the heap's alone), in direct-mapped RAM, and
+    // nothing else reads or writes them until this allocation returns.
+    unsafe { core::ptr::write_bytes(ptr, 0, (n as usize) << 12) };
+    ptr
+}
+
+/// Give a run back (`large_alloc`'s): its record must say it starts a run of the order the layout gives, else the free is refused and counted.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a direct-map address less the base is a physical address; order <= MAX_ORDER
+fn large_free(ptr: *mut u8, layout: Layout) {
+    let order = slab::run_order(layout.size(), layout.align());
+    let addr = ptr as usize;
+    let (Some(order), true) = (order, in_direct_map(addr) && addr.is_multiple_of(4096)) else {
+        SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let pfn = (addr as u64 - crate::kmem::direct_base()) >> 12;
+    let was = irq::save_and_disable();
+    crate::bkl::check_use(klock::Class::Heap);
+    with_heaps(|h| {
+        if crate::kmem::run_give(pfn, order) {
+            let drawn = h.acct.drawn();
+            h.run_frames -= 1usize << order;
+            h.acct.give_back(1u64 << order);
+            settle(h, drawn);
+        } else {
+            SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    irq::restore(was);
+}
+
+/// A block of the early-boot arena (before [`init_frames`]).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the offset is inside the region (Arena::take), so base + offset is an address of it
+fn arena_alloc(layout: Layout) -> *mut u8 {
+    let base = arena_base();
+    with_heaps(|h| h.arena.take(base, layout.size(), layout.align()))
+        .map_or(core::ptr::null_mut(), |off| (base + off) as *mut u8)
+}
+
+// SAFETY: every block handed out is memory nothing else uses: an arena block past every earlier one (never reused), a slab object of the
+// slab allocator (a correct allocator over frames the heap holds, behind this hart's magazines with interrupts off), or a run of frames
+// taken from the leaf for the heap alone; each is at least as large and as aligned as the layout asks (the arena aligns, a class is at
+// least the request and aligned to its size, a run is aligned to its size). `dealloc` returns a block to where it came from: the arena by
+// address, a slab object or a run by the layout, the same test `alloc` made, and a run's record is checked.
 unsafe impl GlobalAlloc for IrqSafeHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         #[cfg(feature = "fault-alloc")]
         if faultalloc::should_fail() {
             return core::ptr::null_mut();
         }
-        if let Some(class) = slab::class_for(layout.size(), layout.align()) {
-            if let Some(p) = small_alloc(class) {
-                return p;
-            }
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if !READY.load(Ordering::Acquire) {
+            return arena_alloc(layout);
         }
-        let gated = RESERVE_ON.load(Ordering::Acquire) && {
-            let was = irq::save_and_disable();
-            let n = is_class_n();
-            irq::restore(was);
-            !n
-        };
-        with_heaps(|h| {
-            if gated
-                && h.boot
-                    .free()
-                    .saturating_add(h.grown.free())
-                    .saturating_sub(layout.size())
-                    < reserve()
-            {
-                return core::ptr::null_mut(); // (class R below the reserve: refused, the caller reports NoMemory)
-            }
-            let p = match h.boot.allocate_first_fit(layout) {
-                Ok(p) => p.as_ptr(),
-                Err(()) => h
-                    .grown
-                    .allocate_first_fit(layout)
-                    .map_or(core::ptr::null_mut(), |p| p.as_ptr()),
-            };
-            note_free(h);
-            p
-        })
+        match slab::class_for(layout.size(), layout.align()) {
+            Some(class) => small_alloc(class).unwrap_or_else(|| {
+                FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                core::ptr::null_mut() // (class R with nothing to pay with, or no frame: the caller reports NoMemory)
+            }),
+            None => large_alloc(layout),
+        }
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the window base plus its size is a kernel virtual address range, far below usize::MAX
+    /// A block that stays in its slab class or its run's order keeps its place (a run is rounded up to a power of two of frames, so a vector
+    /// that grows within it needs no second run, which under `JOBS` only the headroom could pay for); anything else moves, as the default
+    /// does. The arena's blocks always move.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if READY.load(Ordering::Acquire) && !in_arena(ptr as usize) {
+            let align = layout.align();
+            let same = match (
+                slab::class_for(layout.size(), align),
+                slab::class_for(new_size, align),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => {
+                    slab::run_order(layout.size(), align).is_some()
+                        && slab::run_order(layout.size(), align) == slab::run_order(new_size, align)
+                }
+                _ => false,
+            };
+            if same {
+                return ptr;
+            }
+        }
+        let Ok(new) = Layout::from_size_align(new_size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `new` is a valid layout of the caller's non-zero size (GlobalAlloc::realloc's contract).
+        let p = unsafe { self.alloc(new) };
+        if !p.is_null() {
+            // SAFETY: both blocks are live and distinct (the new one was just allocated), each at least `min` bytes; the old one is freed with
+            // the layout it was allocated with, and not used after.
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, p, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        p
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if in_direct_map(ptr as usize) {
-            small_free(ptr as usize);
+        if in_arena(ptr as usize) {
+            // (counted, never reused)
+            with_heaps(|h| h.arena.give(layout.size()));
             return;
         }
-        with_heaps(|h| {
-            let a = ptr as usize;
-            let base = HEAP_WINDOW_BASE as usize;
-            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract; the block came from the heap whose
-            // address range holds it.
-            unsafe {
-                if a >= base && a < base + HEAP_WINDOW_SIZE as usize {
-                    h.grown
-                        .deallocate(core::ptr::NonNull::new_unchecked(ptr), layout);
-                } else {
-                    h.boot
-                        .deallocate(core::ptr::NonNull::new_unchecked(ptr), layout);
-                }
-            }
-            note_free(h);
-        });
+        if slab::class_for(layout.size(), layout.align()).is_some() {
+            small_free(ptr as usize);
+        } else {
+            large_free(ptr, layout);
+        }
     }
 }
 
@@ -435,7 +601,7 @@ pub mod faultalloc {
         {
             return false;
         }
-        // (class N is not refused by the reserve, so it is not failed here either: inside `nofail`, or with a scheduler lock held; not counted either, so
+        // (class N is not refused at the floor, so it is not failed here either: inside `nofail`, or with a scheduler lock held; not counted either, so
         // that N does not move with what the scheduler does)
         {
             let was = crate::irq::save_and_disable();
@@ -468,7 +634,8 @@ pub mod faultalloc {
 }
 
 /// Run `f`, whose allocations cannot be refused because nobody could be told (KT9, T177 class N: the scheduler core, which allocates on every spawn,
-/// sleep and wake, and teardown): they may use the allocator's reserve, which class R cannot (`reserve`), and the `fault-alloc` sweep does not fail them.
+/// sleep and wake, and teardown): with no headroom and no room in the commit they take the class-N reserve's frames (OD223), which class R cannot
+/// (the leaf's floor), and the `fault-alloc` sweep does not fail them.
 /// Each use is counted by the docs check
 /// (`scripts/check_docs.py`), so the class cannot grow silently.
 pub fn nofail<R>(f: impl FnOnce() -> R) -> R {
@@ -485,202 +652,51 @@ pub fn nofail<R>(f: impl FnOnce() -> R) -> R {
 #[global_allocator]
 static ALLOCATOR: IrqSafeHeap = IrqSafeHeap;
 
-static mut HEAP_MEMORY: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
-
-/// Hand the boot heap region to the allocator. Call once, before anything allocates.
-pub fn init() {
-    with_heaps(|h| {
-        // SAFETY: `HEAP_MEMORY` is a private static that nothing else touches; after this call it is used only
-        // through the allocator. `init` is called once at boot, before the first allocation, as `Heap::init`
-        // requires.
-        unsafe {
-            h.boot
-                .init(addr_of_mut!(HEAP_MEMORY).cast::<u8>(), HEAP_SIZE)
-        };
-    });
-}
-
-/// Free bytes in both heaps (for leak checks in the self-tests).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: free() of both heaps is at most their sizes
-pub fn free_bytes() -> usize {
-    with_heaps(|h| h.boot.free() + h.grown.free())
-}
-
-/// Bytes of the grown heap (zero until the first growth).
-pub fn grown_bytes() -> usize {
-    GROWN_BYTES.load(Ordering::Relaxed)
-}
-
-/// Frames the heap holds (for leak checks): the grown heap's pages plus the page-table frames under them (one level-1 table for the window and
-/// one level-0 table per 2 MiB), and the slabs' frames (counting them keeps `free_frames_accounted` constant while the heap caches). Read under
-/// the heap's lock ([`locked`]).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts of a window of HEAP_WINDOW_SIZE bytes and the slabs' frames
-fn frames_held_in(h: &Heaps) -> usize {
-    window_formula(GROWN_BYTES.load(Ordering::Relaxed)) + h.slab.frames()
-}
-
 /// What the heap holds, read under its lock: see [`locked`].
 pub struct Held {
-    /// The slabs' frames.
-    pub slab_frames: usize,
-    /// Frames of charged headroom ([`HEADROOM`]).
+    /// The runs' frames.
+    pub run_frames: usize,
+    /// Frames of charged headroom.
     pub headroom: usize,
-    /// The frames the heap holds (`frames_held_in`).
+    /// Frames drawn from the class-N reserve, uncharged.
+    pub drawn: usize,
+    /// The frames the heap holds: the slabs' and the runs'.
     pub frames_held: usize,
 }
 
-/// Run `f` with the `HEAP` lock held (interrupts off), given what the heap holds then. No slab is refilled or emptied while `f` runs, so a frame
-/// cache's or the leaf's count read inside it agrees with the slabs' (the frame ledger's audit and the leak oracle, T271). `f` must not allocate
-/// (the heap's lock is not reentrant); it may read the leaf's free count (one take of `PALLOC`) and the caches' mirrors (and a self-test takes and frees a frame in it, to check the order).
+/// Run `f` with the `HEAP` lock held (interrupts off), given what the heap holds then. No slab is refilled or emptied and no run taken or
+/// given back while `f` runs, so a frame cache's or the leaf's count read inside it agrees with the heap's (the frame ledger's audit and the
+/// leak oracle, T271). `f` must not allocate (the heap's lock is not reentrant); it may read the leaf's free count (one take of `PALLOC`) and the
+/// caches' mirrors (and a self-test takes and frees a frame in it, to check the order).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts, each at most the machine's frames
 pub fn locked<R>(f: impl FnOnce(Held) -> R) -> R {
     with_heaps(|h| {
         f(Held {
-            slab_frames: h.slab.frames(),
-            headroom: HEADROOM.load(Ordering::Acquire),
-            frames_held: frames_held_in(h),
+            run_frames: h.run_frames,
+            headroom: usize::try_from(h.acct.headroom()).unwrap_or(usize::MAX),
+            drawn: usize::try_from(h.acct.drawn()).unwrap_or(usize::MAX),
+            frames_held: h.slab.frames() + h.run_frames,
         })
     })
 }
 
-/// The pages of the grown heap, without the page-table frames under its window (those are counted with the kernel's table: the frame ledger's
-/// audit, T294), read under `KPT`, which `grow` holds while it maps and sets the size.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant
-pub fn grown_frames() -> usize {
-    GROWN_BYTES.load(Ordering::Relaxed) / PAGE_SIZE as usize
-}
-
-/// The frames a grown heap of `bytes` holds in its window: its pages, plus the page-table frames under them (one level-1 table for the
-/// window and one level-0 table per 2 MiB). The arithmetic is `kcore::kwindow::heap_window`, proved by Kani against a page-by-page count.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant
-fn window_formula(bytes: usize) -> usize {
-    usize::try_from(kcore::kwindow::heap_window(
-        (bytes / PAGE_SIZE as usize) as u64,
-    ))
-    .unwrap_or(usize::MAX)
-}
-
-/// T227's walk oracle for the heap window: `(walked, formula)`, the frames the kernel's table holds under the window (tables and leaves)
-/// and what `frames_held_in` derives from the grown size, read under the kernel table's lock (which `grow` holds while it maps and sets the
-/// size). Equal unless a path maps or leaves a frame there that the formula does not count.
-#[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
-pub fn window_frames_walked() -> (usize, usize) {
-    let _kpt = crate::kmem::KPT.lock();
-    let mut k_g = crate::kmem::frames();
-    let k = k_g.parts();
-    let walked = crate::kmem::kernel_table()
-        .frames_in_range(
-            k.mm,
-            HEAP_WINDOW_BASE,
-            HEAP_WINDOW_BASE.wrapping_add(HEAP_WINDOW_SIZE),
-        )
-        .total();
-    (
-        usize::try_from(walked).unwrap_or(usize::MAX),
-        window_formula(GROWN_BYTES.load(Ordering::Relaxed)),
-    )
-}
-
-/// Add `bytes` (rounded up to pages) to the grown heap: charge them to the kernel's own account against the commit, take frames from the frame
-/// database, map them at the end of the window, extend the heap. Takes `JOBS`, the kernel page table's lock (`kmem::KPT`) and the frame lock, in
-/// that order (T224, T255), and holds `JOBS` until the size is set, so the frame ledger's audit (which takes the same locks) sees the charge and the
-/// pages together. Returns how many bytes were added (0 when the window is full, the commit refuses the growth or no frames are left; nothing is
-/// left half done, and what was charged and not mapped is credited).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `have` is at most HEAP_WINDOW_SIZE (checked into `room`), mapped <= pages <= room; the sums are inside the heap window
-pub fn grow(bytes: usize) -> usize {
-    let mut jobs_g = crate::kmem::jobs();
-    let jobs = jobs_g.parts();
-    // (the kernel page table's edits are one at a time, and so is the growth of the window: `have` is read and written under the lock; T224)
-    let kpt = crate::kmem::KPT.lock();
-    let want = bytes.div_ceil(PAGE_SIZE as usize);
-    let have = GROWN_BYTES.load(Ordering::Relaxed);
-    let room = (HEAP_WINDOW_SIZE as usize - have) / PAGE_SIZE as usize;
-    let pages = want.min(room);
-    if pages == 0 {
-        return 0;
-    }
-    if CHARGED
-        && jobs
-            .jobs
-            .charge_own(kcore::job::Own::Heap, pages as u64)
-            .is_err()
-    {
-        // (the commit has no room: the growth is refused, and not tried again for a while)
-        GROW_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
-        GROWTHS_REFUSED.fetch_add(1, Ordering::Relaxed);
-        return 0;
-    }
-    let mut k_g = crate::kmem::frames();
-    let k = k_g.parts();
-    let mut pt = crate::kmem::kernel_table();
-    let mut mapped = 0;
-    while mapped < pages {
-        let Some(f) = k.mm.db.alloc() else { break };
-        // (zeroed, as `kmem::frame_alloc` zeroes a slab's frame, OD226: the leaf's lists hold the frames a teardown has just freed, user code
-        // among them, and a heap object that writes only part of the page would leave the rest of it translated under QEMU, every store to the
-        // page then slow: T315)
-        k.mm.mem.zero_frame(f);
-        let va = HEAP_WINDOW_BASE + (have + mapped * PAGE_SIZE as usize) as u64;
-        if pt.map(k.mm, va, f, Perms::RW).is_err() {
-            let _ = k.mm.db.dec(f);
-            break;
-        }
-        mapped += 1;
-    }
-    if CHARGED && mapped < pages {
-        jobs.jobs
-            .credit_own(kcore::job::Own::Heap, (pages - mapped) as u64);
-    }
-    if mapped == 0 {
-        return 0;
-    }
-    // (a mapping that was invalid is now valid: no remote flush is needed; this hart is the only one that can touch
-    // the new pages until the allocator hands them out)
-    // (a hart that cached the entry while it was invalid and is handed the memory later takes a fault the kernel's trap handler answers with a local flush: T241)
-    crate::arch::tlb_flush_all();
-    let added = mapped * PAGE_SIZE as usize;
-    // (interrupts are off and `JOBS`, `KPT` and the frame lock are held: the heap lock comes after them, K5; `irq::without` would take the object lock after them)
-    with_heaps(|h| {
-        // SAFETY: the pages `[window + have, window + have + added)` were just mapped read-write, are
-        // contiguous with the grown heap (or start it), and nothing else uses them.
-        unsafe {
-            if have == 0 {
-                h.grown.init(HEAP_WINDOW_BASE as *mut u8, added);
-            } else {
-                h.grown.extend(added);
-            }
-        }
-        note_free(h);
-    });
-    GROWN_BYTES.store(have + added, Ordering::Relaxed);
-    // (released in the reverse order: the size is set before `JOBS` goes, so the audit never sees the charge without the pages)
-    drop(k_g);
-    drop(kpt);
-    drop(jobs_g);
-    added
-}
-
-/// The heap's frames are charged to the commit (T255). The negative control `fault-heap-uncharged` grows and tops up its headroom without the
+/// The heap's charge was taken (T255). The negative control `fault-heap-uncharged` tops its headroom up and charges its runs without the
 /// charge: the exhaustion test, or the ledger's audit (L7, L4), must then fail.
 const CHARGED: bool = cfg!(not(feature = "fault-heap-uncharged"));
 
-/// When a growth was last refused by the commit (nanoseconds since boot; 0: never, or a credit since made it worth trying again).
-static GROW_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
-/// Growths the commit refused (the exhaustion test's evidence that the heap met the limit: `debug_stat` 234).
-static GROWTHS_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Headroom top-ups the commit cut short (`debug_stat` 235).
-static HEADROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// How long after a refused growth the safe points leave the heap alone (a millisecond: the commit frees up only as calls give memory back).
-const GROW_RETRY_NS: u64 = 1_000_000;
+/// How long after a top-up the commit cut short the heap leaves it alone (a millisecond: the commit frees up only as calls give memory back).
+const RETRY_NS: u64 = 1_000_000;
 
-/// Growths and headroom top-ups the commit refused, `(growths, top-ups)`.
+/// The heap's charges the commit refused at an allocation and the headroom top-ups it cut short, `(charges, top-ups)` (`debug_stat` 234,
+/// 235).
 pub fn refusals() -> (u64, u64) {
     (
-        GROWTHS_REFUSED.load(Ordering::Relaxed),
+        CHARGES_REFUSED.load(Ordering::Relaxed),
         HEADROOM_REFUSED.load(Ordering::Relaxed),
     )
 }
 
-/// Slab frames taken inline and small requests that fell back to the free-list heaps, `(refills, fallbacks)` (`debug_stat` 251, 252).
+/// Slab frames taken inline and small requests the slabs could not serve (refused), `(refills, refused)` (`debug_stat` 251, 252).
 pub fn inline_stats() -> (u64, u64) {
     (
         INLINE_REFILLS.load(Ordering::Relaxed),
@@ -688,98 +704,149 @@ pub fn inline_stats() -> (u64, u64) {
     )
 }
 
-/// Frames of charged headroom now.
+/// Frames of charged headroom now (a hint: read without the lock).
 pub fn headroom() -> usize {
-    HEADROOM.load(Ordering::Acquire)
+    HEADROOM_HINT.load(Ordering::Relaxed)
 }
 
-/// When a top-up of the headroom was last cut short by the commit (as [`GROW_REFUSED_AT`]; cleared by a credit).
+/// Frames drawn from the class-N reserve now, and the most ever drawn at once (`debug_stat` 253, 254).
+pub fn drawn() -> (u64, u64) {
+    with_heaps(|h| (h.acct.drawn(), h.acct.drawn_most()))
+}
+
+/// The frames the heap holds (slabs and runs), read under its lock (`debug_stat` 239).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts, each at most the machine's frames
+pub fn frames_held() -> usize {
+    with_heaps(|h| h.slab.frames() + h.run_frames)
+}
+
+/// The largest heap request since boot in bytes, and the runs asked for of `order` (`debug_stat` 255, 256).
+pub fn run_stats(order: u64) -> (u64, u64) {
+    (
+        LARGEST.load(Ordering::Relaxed) as u64,
+        usize::try_from(order)
+            .ok()
+            .and_then(|o| RUN_ORDERS.get(o))
+            .map_or(0, |c| c.load(Ordering::Relaxed)),
+    )
+}
+
+/// The early-boot arena: `(bytes used, its size, frees counted, requests refused)` (`debug_stat` 257 is the first).
+pub fn arena_stats() -> (usize, usize, usize, usize) {
+    with_heaps(|h| {
+        (
+            h.arena.used(),
+            h.arena.cap(),
+            h.arena.frees().0,
+            h.arena.refused(),
+        )
+    })
+}
+
+/// When a charge of the heap's was last cut short by the commit (nanoseconds since boot; 0: never, or a credit since made it worth trying
+/// again).
 static HEADROOM_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
 
-/// Was a top-up of the headroom cut short by the commit less than `GROW_RETRY_NS` ago?
+/// Was a charge cut short by the commit less than `RETRY_NS` ago?
 fn headroom_backing_off() -> bool {
     let at = HEADROOM_REFUSED_AT.load(Ordering::Relaxed);
-    at != 0 && crate::thread::now_ns().saturating_sub(at) < GROW_RETRY_NS
+    at != 0 && crate::thread::now_ns().saturating_sub(at) < RETRY_NS
 }
 
-/// Was a growth refused less than `GROW_RETRY_NS` ago?
-fn grow_backing_off() -> bool {
-    let at = GROW_REFUSED_AT.load(Ordering::Relaxed);
-    at != 0 && crate::thread::now_ns().saturating_sub(at) < GROW_RETRY_NS
-}
-
-/// Does the heap want a safe point (is it below its low-water mark)? A lock-free check, so an idle hart can look without
-/// taking the big kernel lock for nothing.
+/// Does the heap want a safe point? A lock-free check, so an idle hart can look without taking the big kernel lock for nothing.
 pub fn needs_service() -> bool {
-    (LOW.load(Ordering::Relaxed) && !grow_backing_off())
-        || headroom_wants_service()
-        || crate::kmem::cache_wants_flush()
+    headroom_wants_service() || crate::kmem::cache_wants_flush()
 }
 
-/// Is the headroom outside its marks (below the low one and not backing off, or above the high one)?
+/// Is the headroom outside its marks (below the low one, or frames drawn from the reserve, and not backing off; or above the high one)?
 fn headroom_wants_service() -> bool {
-    if !HEADROOM_READY.load(Ordering::Relaxed) {
+    if !READY.load(Ordering::Relaxed) {
         return false;
     }
-    let h = HEADROOM.load(Ordering::Relaxed);
-    (h < HEADROOM_LOW && !headroom_backing_off()) || h > HEADROOM_HIGH
+    let h = HEADROOM_HINT.load(Ordering::Relaxed);
+    let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
+    (owed && !headroom_backing_off()) || h > HEADROOM_HIGH
 }
 
-/// The safe point: make sure the heap has room (see the module comment): its free-list bytes above the low-water mark, and its charged headroom
-/// between its marks. Takes its own locks (`grow`: `JOBS`, `KPT`, then the frame lock; the top-up: `JOBS`), so the caller needs none; never from
-/// inside `irq::window()` (T206).
+/// The safe point: the heap's charged headroom between its marks, and what it drew from the class-N reserve charged (see the module comment).
+/// Takes its own locks (`JOBS`, then `HEAP`), so the caller needs none; never from inside `irq::window()` (T206).
 pub fn service() {
     // (T255, FC1: frames are tight, so this hart's cache goes back to the leaf here, where no memory lock is held)
     if crate::kmem::cache_wants_flush() {
         crate::kmem::flush_frame_cache();
-    }
-    // (until the heap is back above the low-water mark, or nothing more can be added, or the commit refused a growth a moment ago)
-    while LOW.load(Ordering::Relaxed) && !grow_backing_off() && free_bytes() < low_water() {
-        if grow(GROW_STEP) == 0 {
-            break;
-        }
     }
     if headroom_wants_service() {
         rebalance_headroom();
     }
 }
 
-/// Bring the headroom to [`HEADROOM_TARGET`] (OD225): charge `Own::Heap` for what is missing, as far as the commit allows, or credit what is
-/// above the target. Under `JOBS`, with the charge or credit and the change of [`HEADROOM`] in the same section, so the frame ledger's audit
-/// (which holds `JOBS`) sees both or neither; an inline refill (under `HEAP`) may consume headroom meanwhile, which only the atomic sees.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
+/// Settle the heap's charge (OD223, OD225): what was drawn from the class-N reserve is charged to `Own::Heap` as far as the commit allows (it
+/// is then no longer the reserve's), and the headroom is brought to [`HEADROOM_TARGET`]: what is missing charged, as far as the commit allows,
+/// or what is above the target credited. Under `JOBS` and then `HEAP`, with the charge or credit and the account's change in the same section,
+/// so the frame ledger's audit (which holds both) sees both or neither.
 fn rebalance_headroom() {
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.jobs();
-    let h = HEADROOM.load(Ordering::Acquire);
-    if h < HEADROOM_TARGET {
-        let want = HEADROOM_TARGET - h;
+    with_heaps(|h| rebalance(h, jobs));
+    drop(jobs_g);
+}
+
+/// OD227: `JOBS` was just taken on this hart (`kmem::jobs`, or a memory session's tail, before anything after it): a headroom below its low
+/// mark or a draw on the class-N reserve is settled here, with that hold, as a safe point would settle it. So a long call that holds memory
+/// locks section after section (a program's load, a large write) finds its headroom topped up at each, where an allocation under `JOBS`
+/// could not charge what it lacks itself. `HEAP` comes after `JOBS` in the order; nothing after `JOBS` is held yet.
+pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
+    if !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let h = HEADROOM_HINT.load(Ordering::Relaxed);
+    let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
+    // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
+    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH {
+        with_heaps(|h| rebalance(h, jobs));
+    }
+}
+
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
+fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
+    let drawn = h.acct.drawn();
+    let mut short = false;
+    if drawn > 0 {
         let paid = if CHARGED {
-            jobs.charge_own_upto(kcore::job::Own::Heap, want as u64) as usize
+            jobs.charge_own_upto(kcore::job::Own::Heap, drawn)
+        } else {
+            drawn
+        };
+        h.acct.repay(paid);
+        short |= paid < drawn;
+    }
+    let have = h.acct.headroom();
+    let target = HEADROOM_TARGET as u64;
+    if have < target {
+        let want = target - have;
+        let paid = if CHARGED {
+            jobs.charge_own_upto(kcore::job::Own::Heap, want)
         } else {
             want
         };
-        HEADROOM.fetch_add(paid, Ordering::AcqRel);
+        h.acct.top_up(paid);
         if paid < want {
             HEADROOM_REFUSED.fetch_add(1, Ordering::Relaxed);
-            HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+            short = true;
         }
-    } else if h > HEADROOM_TARGET {
-        // (what is above the target now: an inline refill may have taken some since the load, so the units are taken atomically, at most what is
-        // there)
-        let mut given = 0usize;
-        let _ = HEADROOM.try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
-            given = now.saturating_sub(HEADROOM_TARGET);
-            Some(now - given)
-        });
+    } else if have > target {
+        let given = h.acct.surplus(target);
         if CHARGED && given > 0 {
-            jobs.credit_own(kcore::job::Own::Heap, given as u64);
+            jobs.credit_own(kcore::job::Own::Heap, given);
         }
-        // (a credit is a reason to try a refused growth or top-up again)
-        GROW_REFUSED_AT.store(0, Ordering::Relaxed);
+    }
+    if short {
+        HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+    } else {
+        // (a charge that went through, or a credit: a reason to try again)
         HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
     }
-    drop(jobs_g);
+    settle(h, drawn);
 }
 
 /// Top the headroom up to its target now, whatever its low mark says (the boot self-test `slabs_refill_inline_without_a_pool`, which needs the
@@ -788,41 +855,34 @@ pub fn top_up_headroom() {
     irq::without(rebalance_headroom);
 }
 
-/// Make the window's first mapping at boot (so its top-level page-table entry exists before the kernel half is
-/// snapshotted, OD41) and give the grown heap its first bytes.
-pub fn init_window() {
+/// The frame allocator and the job ledger exist (`kmem::init`): the heap's first headroom is charged and from here every allocation is a slab
+/// object or a run; the early-boot arena serves no more.
+pub fn init_frames() {
     irq::without(|| {
-        let added = grow(GROW_STEP);
-        assert!(added > 0, "memory for the first heap growth");
-        HEADROOM_READY.store(true, Ordering::Relaxed);
         rebalance_headroom(); // (the slabs' first frames are paid for)
+        READY.store(true, Ordering::Release);
     });
 }
 
-/// The leak oracle in one take of the heap lock: the free-list heaps' free bytes, less the grown heap's size (growth at a safe point adds free
-/// bytes that are not a leak), less the small objects in use. Wrapping, so the value is only for comparing with another taken at a quiet time
-/// (an equal pair means nothing was kept).
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: class < CLASSES; the sums are bounded by the memory the heaps hold, and the arithmetic that could wrap is wrapping on purpose
+/// The leak oracle in one take of the heap lock: the bytes in use, negated (the small objects in use at their class's size, the runs at their
+/// frames'), wrapping, so the value is only for comparing with another taken at a quiet time (an equal pair means nothing was kept; `before -
+/// after` is the bytes kept). The arena is not in it: nothing is taken from it after boot.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: class < CLASSES; the sums are bounded by the memory the heap holds, and the arithmetic that could wrap is wrapping on purpose
 pub fn leak_oracle() -> usize {
-    {
-        with_heaps(|h| {
-            let mut small = 0usize;
-            for class in 0..slab::CLASSES {
-                let cached: usize = (0..crate::percpu::MAX_HARTS)
-                    .map(|i| crate::percpu::hart(i).magazines.len(class))
-                    .sum();
-                small += h.slab.objects_of(class).saturating_sub(cached) * slab::CLASS_SIZES[class];
-            }
-            h.boot
-                .free()
-                .wrapping_add(h.grown.free())
-                .wrapping_sub(GROWN_BYTES.load(Ordering::Relaxed))
-                .wrapping_sub(small)
-        })
-    }
+    with_heaps(|h| {
+        let mut used = h.run_frames * PAGE_SIZE as usize;
+        for class in 0..slab::CLASSES {
+            let cached: usize = (0..crate::percpu::MAX_HARTS)
+                .map(|i| crate::percpu::hart(i).magazines.len(class))
+                .sum();
+            used += h.slab.objects_of(class).saturating_sub(cached) * slab::CLASS_SIZES[class];
+        }
+        0usize.wrapping_sub(used)
+    })
 }
 
-/// How many frees the slab refused so far (a double free, a stray or misaligned address): zero unless the kernel has a bug.
+/// How many frees the heap refused so far (a double free, a stray or misaligned address, a run of the wrong size): zero unless the kernel has
+/// a bug.
 pub fn slab_violations() -> usize {
     SLAB_VIOLATIONS.load(Ordering::Relaxed)
 }

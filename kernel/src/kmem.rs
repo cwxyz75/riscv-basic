@@ -20,7 +20,7 @@ use kcore::aspace::AddressSpace;
 use kcore::buddy::{Link, LINK_BYTES};
 use kcore::frame::{FrameDb, FrameSource, Pfn, Record, PAGE_SIZE, RECORD_BYTES};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
-use kcore::palloc::{CacheLeaf, Class, Palloc};
+use kcore::palloc::{CacheLeaf, Class, Palloc, RunLeaf};
 use kcore::Mm;
 
 /// Physical memory contents through the direct map.
@@ -124,7 +124,7 @@ fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
 }
 
 /// The class of a frame request on this hart now (KT9): class N inside `heap::nofail` or with a scheduler lock held, as the heap's own gate
-/// says. The leaf refuses class R below its floor, which is zero until the class-N reserve becomes frames (T271 PR B, OD223).
+/// says. The leaf refuses class R below its floor: the class-N reserve (OD223) less what the heap has drawn from it ([`set_heap_drawn`]).
 fn class_now() -> Class {
     let was = crate::irq::save_and_disable();
     let n = crate::heap::is_class_n();
@@ -134,6 +134,77 @@ fn class_now() -> Class {
     } else {
         Class::R
     }
+}
+
+/// The class-N reserve in frames (OD223, T271 PR B; `kcore::limits::class_n_reserve_frames`), set once by the frame ledger's `init` (0 until
+/// then: nothing is refused at the leaf before the commit limit exists), and the frames the heap has drawn from it (`heap`'s account, set under
+/// `HEAP` as it changes). The leaf's floor is the first less the second, so a class-R take a commit promised is never refused for a frame class
+/// N took (J6 L4).
+static CLASS_N_RESERVE: AtomicU64 = AtomicU64::new(0);
+static HEAP_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Set the leaf's floor from the two figures (under `PALLOC`, which every change of either takes after storing it, so the last take sees both).
+fn apply_floor(l: &mut Leaf) {
+    let floor = CLASS_N_RESERVE
+        .load(Ordering::Acquire)
+        .saturating_sub(HEAP_DRAWN.load(Ordering::Acquire));
+    l.palloc
+        .set_floor(usize::try_from(floor).unwrap_or(usize::MAX));
+}
+
+/// Set the class-N reserve (the frame ledger's `init`, once).
+pub fn set_class_n_reserve(frames: u64) {
+    CLASS_N_RESERVE.store(frames, Ordering::Release);
+    with_leaf(apply_floor);
+}
+
+/// The class-N reserve (`debug_stat` 240).
+pub fn class_n_reserve() -> u64 {
+    CLASS_N_RESERVE.load(Ordering::Acquire)
+}
+
+/// The heap drew from the class-N reserve or paid it back: `drawn` frames are out (called under `HEAP`, `PALLOC` after it).
+pub fn set_heap_drawn(drawn: u64) {
+    HEAP_DRAWN.store(drawn, Ordering::Release);
+    with_leaf(apply_floor);
+}
+
+/// A run of `2^order` frames for the kernel heap (`palloc::RunLeaf`, one take of `PALLOC`): every frame held by the heap, the first frame's
+/// record keeping the order. Not zeroed (the heap zeroes it outside its lock). Callable under any lock but `PALLOC` itself.
+pub fn run_take(order: usize, class: Class) -> Option<Pfn> {
+    crate::bkl::check_use(klock::Class::Palloc);
+    with_leaf(|l| {
+        RunLeaf {
+            palloc: &mut l.palloc,
+            records: l.records,
+        }
+        .take(order, class)
+    })
+    .flatten()
+}
+
+/// Give a heap run back; `false` (nothing changed) if `pfn` does not start a heap run of `order` (`palloc::RunLeaf::give`).
+pub fn run_give(pfn: Pfn, order: usize) -> bool {
+    crate::bkl::check_use(klock::Class::Palloc);
+    with_leaf(|l| {
+        RunLeaf {
+            palloc: &mut l.palloc,
+            records: l.records,
+        }
+        .give(pfn, order)
+    })
+    .unwrap_or(false)
+}
+
+/// The order of the heap run that starts at `pfn`, if one does (its record: the self-tests).
+pub fn run_order_of(pfn: Pfn) -> Option<usize> {
+    with_leaf(|l| {
+        l.palloc
+            .index(pfn)
+            .and_then(|i| l.records.get(i))
+            .and_then(Record::run_order)
+    })
+    .flatten()
 }
 
 /// The frame database's allocator: the leaf, one take of `PALLOC` a call (OD224: the database takes a frame from the allocator and sets its
@@ -241,11 +312,11 @@ static FRAMES: Cell<Mm<DirectMap>> = klock::Spin::new(klock::Class::Frame, 0, No
 pub(crate) static KASPACE: Cell<AddressSpace> = klock::Spin::new(klock::Class::Kstack, 2, None);
 
 /// The kernel's root page table (a frame number), set once at boot. The top-level entries never change after boot (OD41); the second level and below of the
-/// heap window and the stack window are edited under `KPT`.
+/// stack window are edited under `KPT`.
 static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The lock of the kernel page table's edits (class `KSTACK`, instance 1: the stack slots, instance 0, come first): the heap window and the stack window
-/// are mapped under it, before the frame lock (T224).
+/// The lock of the kernel page table's edits (class `KSTACK`, instance 1: the stack slots, instance 0, come first): the stack window is mapped under
+/// it, before the frame lock (T224).
 pub static KPT: klock::Spin<(), crate::bkl::Machine> =
     klock::Spin::new(klock::Class::Kstack, 1, ());
 
@@ -410,7 +481,7 @@ pub fn cached_frames() -> usize {
         .sum()
 }
 
-/// The frame database alone (`FRAME`), for the code that needs only frames (the heap's growth, the leak oracles).
+/// The frame database alone (`FRAME`), for the code that needs only frames (the leak oracles, the self-tests).
 pub struct Frames {
     mm: &'static mut Mm<DirectMap>,
     _frame: FrameHeld,
@@ -460,6 +531,9 @@ impl JobsRef {
 #[track_caller]
 pub fn jobs() -> JobsRef {
     let mut g = JOBS.lock();
+    if let Some(j) = g.as_mut() {
+        crate::heap::at_jobs(j); // (OD227: the heap's headroom settled with this hold, if it is low)
+    }
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
     // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code

@@ -106,7 +106,7 @@ pub struct PerHart {
     /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
     /// without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
-    /// How deep this hart is inside `heap::nofail` (class N: the allocator's reserve may be used, KT9). Touched with interrupts off.
+    /// How deep this hart is inside `heap::nofail` (class N: the class-N reserve of frames may be used, KT9, OD223). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,

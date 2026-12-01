@@ -1,9 +1,9 @@
-//! How many frames a window of the kernel's page table holds (T227): the formulas the leak oracle adds to the free count, for the kernel-stack
+//! How many frames a window of the kernel's page table holds (T227): the formula the leak oracle adds to the free count, for the kernel-stack
 //! window (slots made, each with its stack pages at the top of the slot while it holds frames; a trimmed slot keeps only the tables above it,
-//! T303) and the grown heap (pages mapped from the window's base up). Pure arithmetic, proved by Kani against a page-by-page count of the tables
-//! those mappings need, for every value up to a bound (130 slots, with any of them trimmed, and 1100 pages: every case of the rounding; the
-//! formulas are linear past it) (`cargo kani -p kcore`, by hand: OD177, OD182), and checked in the kernel, at the real values, against a walk of
-//! the real table (`PageTable::frames_in_range`).
+//! T303). Pure arithmetic, proved by Kani against a page-by-page count of the tables those mappings need, for every value up to a bound (130
+//! slots, with any of them trimmed: every case of the rounding; the formula is linear past it) (`cargo kani -p kcore`, by hand: OD177, OD182),
+//! and checked in the kernel, at the real values, against a walk of the real table (`PageTable::frames_in_range`). The kernel heap had a window
+//! of its own and a formula here until T271 PR B: its frames are now slabs and runs in the direct map, counted by the heap itself.
 
 /// Bytes a level-0 table spans (512 pages of 4 KiB).
 const SPAN0: u64 = 2 * 1024 * 1024;
@@ -19,17 +19,6 @@ pub fn stack_window(made: u64, mapped: u64, stack_pages: u64, slot_bytes: u64) -
         return 0;
     }
     mapped * stack_pages + 1 + made.div_ceil(SPAN0 / slot_bytes)
-}
-
-/// The frames a grown heap of `pages` pages holds, mapped from the start of a window that one level-1 table covers and that starts on a
-/// 2 MiB boundary: the pages, the level-1 table, and one level-0 table per 2 MiB.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: pages is at most the window's page count
-pub fn heap_window(pages: u64) -> u64 {
-    if pages == 0 {
-        0
-    } else {
-        pages + 1 + pages.div_ceil(512)
-    }
 }
 
 /// How many words of a kernel stack the free poisons (T164), counted from its lowest word: the whole stack (`words` words from `bottom`),
@@ -53,7 +42,7 @@ pub fn poison_words(bottom: u64, words: u64, sp: u64, margin: u64) -> u64 {
 }
 
 #[cfg(kani)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: proof harnesses over bounded values (at most 130 slots, 1100 pages) of the kernel's windows
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: proof harnesses over bounded values (at most 130 slots) of the kernel's windows
 mod proofs {
     use super::*;
 
@@ -80,11 +69,10 @@ mod proofs {
     }
 
     const STACK_BASE: u64 = 0xffff_ffe0_0000_0000; // (abi::layout::KSTACK_WINDOW_BASE)
-    const HEAP_BASE: u64 = 0xffff_ffe8_0000_0000; // (abi::layout::HEAP_WINDOW_BASE)
 
     /// The stack formula, for the kernel's slot geometry (32 KiB slots, four pages at the top), for every slot count up to 130 (two level-0
     /// tables and two slots more: none, one, a table's worth, one more, and past the second) and every choice of which of them are trimmed (T303:
-    /// a window with holes). The pages of every slot made are generated one by one, four per slot, and fed to the same span count as the heap's:
+    /// a window with holes). The pages of every slot made are generated one by one, four per slot, and fed to the span count:
     /// a trimmed slot's tables stay (they were built when it was made and are never freed), its pages are not counted.
     #[kani::proof]
     #[kani::unwind(131)]
@@ -109,21 +97,6 @@ mod proofs {
             s += 1;
         }
         assert_eq!(stack_window(made, mapped, pages, slot), leaves + c.tables);
-    }
-
-    /// The heap formula for every page count up to 1100 (two level-0 tables and a part of a third).
-    #[kani::proof]
-    #[kani::unwind(1102)]
-    fn the_heap_formula_counts_every_frame_the_window_maps() {
-        let pages: u64 = kani::any();
-        kani::assume(pages <= 1100);
-        let mut c = Spans::default();
-        let mut k = 0;
-        while k < pages {
-            c.add(HEAP_BASE + k * 4096);
-            k += 1;
-        }
-        assert_eq!(heap_window(pages), pages + c.tables);
     }
 
     /// T164: the poisoned words of a freed stack never reach a live frame of the code that freed it. For every stack (8-aligned, up to

@@ -410,7 +410,7 @@ impl SlotPages for Trim<'_> {
     }
 }
 
-/// How many kernel stacks are in use (one per thread): the allocator's reserve for the allocations that cannot be refused grows with it (KT9, `heap::reserve`).
+/// How many kernel stacks are in use (one per thread).
 pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// A zeroed kernel stack for a kernel thread, or `None` if there is no slot or no memory. A slot is mapped whatever the commit says (a kernel

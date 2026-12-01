@@ -659,29 +659,24 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// one run-queue lock at a time and reads the others' hints, so it is cheap enough for a timer handler in a debug build.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: runnable_since is not after the clock that stamped it (saturating_sub)
     pub fn starved(&self, now: Time, limit: Time) -> Option<(Tid, usize, usize)> {
-        for g in 0..self.harts() {
-            for (t, aff) in self.late_on(g, now, limit) {
-                if self.is_in_transit(t) {
-                    continue;
-                }
-                if let Some(x) = self.idle_hart_for(aff) {
-                    return Some((t, g, x));
-                }
-            }
-        }
-        None
+        (0..self.harts()).find_map(|g| self.starved_on(g, now, limit).map(|(t, x)| (t, g, x)))
     }
 
-    /// The threads queued on hart `g` for more than `limit` ns, with their affinities (`starved`; each step a frame of its own: KT13).
+    /// `starved` for the threads queued on hart `g`: the first one queued for more than `limit` ns, not in transit, that an idle hart may run,
+    /// with that hart (a frame of its own: KT13). The other harts are read through their hints alone (atomics), so the one run-queue lock this
+    /// holds is the only one; and nothing is collected: this runs with a run-queue lock held, class N, where the heap takes at most a frame at a
+    /// time and a vector of a long queue would ask for more (T271 PR B).
     #[inline(never)]
-    fn late_on(&self, g: usize, now: Time, limit: Time) -> Vec<(Tid, Option<u8>)> {
+    fn starved_on(&self, g: usize, now: Time, limit: Time) -> Option<(Tid, usize)> {
         let q = self.lq(g);
-        q.tids()
+        let found = q
+            .tids()
             .filter(|&t| q.is_queued(t))
-            .filter_map(|t| q.record(t).map(|r| (t, r)))
-            .filter(|(_, r)| now.saturating_sub(r.runnable_since) > limit)
-            .map(|(t, r)| (t, r.affinity))
-            .collect()
+            .filter_map(|t| q.record(t).map(|r| (t, r.runnable_since, r.affinity)))
+            .filter(|&(_, since, _)| now.saturating_sub(since) > limit)
+            .filter(|&(t, _, _)| !self.is_in_transit(t))
+            .find_map(|(t, _, aff)| self.idle_hart_for(aff).map(|x| (t, x)));
+        found
     }
 
     /// An online hart idle with nobody on the way to it that a thread of affinity `aff` may run on (`starved`).

@@ -47,6 +47,10 @@ pub struct Record {
     /// Device mappings that name the frame (IOMMU6: kept in debug builds only, by `FrameDb::io_mark`; saturating), so that freeing a frame
     /// a device can still reach is caught at the free.
     io: AtomicU32,
+    /// The kernel heap's run that starts at this frame (T271 PR B, KERNEL-V1-SPEC 4.2: a request above the slabs' largest class is a
+    /// whole block of frames): its order plus one, 0 for any other frame. Written under `PALLOC` as the run leaves and enters the free
+    /// lists (`crate::palloc::RunLeaf`), so the heap's free of a run is checked against what was handed out.
+    run: AtomicU32,
 }
 
 /// Bytes of a record per frame (the boot carve-out reads it).
@@ -64,7 +68,33 @@ impl Record {
         Record {
             refs: AtomicU32::new(0),
             io: AtomicU32::new(0),
+            run: AtomicU32::new(0),
         }
+    }
+
+    /// The order of the heap run that starts at this frame, if one does.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a non-zero mark is an order plus one
+    pub fn run_order(&self) -> Option<usize> {
+        match self.run.load(Ordering::Acquire) {
+            0 => None,
+            k => Some(k as usize - 1),
+        }
+    }
+
+    /// Mark this frame as the first of a heap run of `order` (0 becomes `order + 1`); `false` (nothing changed) if it was marked.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: an order is at most `buddy::MAX_ORDER`, far below u32::MAX
+    pub(crate) fn mark_run(&self, order: usize) -> bool {
+        self.run
+            .compare_exchange(0, order as u32 + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Clear the mark of a heap run of `order` (`order + 1` becomes 0); `false` (nothing changed) if the frame is not the first of such a run.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `mark_run`
+    pub(crate) fn unmark_run(&self, order: usize) -> bool {
+        self.run
+            .compare_exchange(order as u32 + 1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// The reference count (0: free).
