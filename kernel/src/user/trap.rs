@@ -533,8 +533,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         257 => crate::heap::arena_stats().0 as u64,
         258 => crate::heap::promised() as u64,
         259 => crate::vmofam::promised_bytes(),
-        260 => crate::heap::promise_takes().0,
-        261 => crate::heap::promise_takes().1,
+        260 => kcore::pagemap::promised_bytes_built(),
+        261 => crate::heap::promise_takes().0,
+        262 => crate::heap::promise_takes().1,
+        263 => kcore::heapacct::PROMISE_SLACK,
         _ => return None,
     })
 }

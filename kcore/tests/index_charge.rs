@@ -283,3 +283,51 @@ fn every_promised_byte_of_index_was_granted_when_it_was_promised() {
         assert_eq!(jobs.heap_grant(), granted);
     }
 }
+
+/// OD229: a decommit that empties a leaf of the floor keeps the leaf (empty), so the VMO never promises it again and the touch after
+/// builds nothing: the heap's frames for it are never needed twice (which, freed and re-promised, an ordinary allocation could have taken in
+/// between). A shrink past it gives the leaf back with its charge; a RESERVE VMO (no floor) frees its leaves as before.
+#[test]
+fn a_decommit_below_the_floor_keeps_the_leaf_and_promises_nothing_again() {
+    let (mut mm, mut vmos, mut jobs) = world();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let id = vmos.create_in(&mut jobs, 64 * 4, job).unwrap();
+    vmos.set_resizable(id);
+    for k in 0..4u64 {
+        vmos.write(&mut mm, &mut jobs, id, k * 64 * PAGE, &[1])
+            .unwrap();
+    }
+    let built = (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job));
+    assert_eq!(built, (0, Some(4), 4 * LEAF_BYTES), "every leaf built");
+    // the whole of leaf 2 decommitted: its pages go, its leaf stays, nothing is promised again
+    vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, 64).unwrap();
+    assert_eq!(vmos.committed_pages(id), Some(3));
+    assert_eq!(
+        (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job)),
+        built,
+        "a decommit below the floor re-promised the leaf"
+    );
+    // the touch after finds its leaf: nothing built, nothing promised, nothing charged
+    vmos.write(&mut mm, &mut jobs, id, 2 * 64 * PAGE + 5 * PAGE, &[2])
+        .unwrap();
+    assert_eq!(
+        (vmos.promised_bytes(), vmos.index_leaves(id), kb(&jobs, job)),
+        built
+    );
+    // decommitted again and shrunk past it: the empty leaf goes with its charge
+    vmos.decommit(&mut mm, &mut jobs, id, 2 * 64, 128).unwrap();
+    assert_eq!(vmos.index_leaves(id), Some(4), "kept, empty");
+    vmos.set_size(&mut mm, &mut jobs, id, 64 * 2).unwrap();
+    assert_eq!(vmos.index_leaves(id), Some(2));
+    assert_eq!(kb(&jobs, job), 2 * LEAF_BYTES);
+    assert_eq!(kb(&jobs, job), vmos.index_bytes_of_job(job));
+    assert_eq!(vmos.promised_bytes(), 0);
+    vmos.release(&mut mm, &mut jobs, id).unwrap();
+    assert_eq!(kb(&jobs, job), 0);
+    // a RESERVE VMO has no floor: its emptied leaf goes, and its charge with it
+    let r = vmos.create_with(&mut jobs, 64 * 2, job, true).unwrap();
+    vmos.commit(&mut mm, &mut jobs, r, 64, 1).unwrap();
+    assert_eq!(vmos.index_leaves(r), Some(1));
+    vmos.decommit(&mut mm, &mut jobs, r, 64, 1).unwrap();
+    assert_eq!((vmos.index_leaves(r), kb(&jobs, job)), (Some(0), 0));
+}

@@ -40,7 +40,12 @@
 //! `JOBS` still held) moves the grant into `Own::Heap` as headroom only a **promised build** may take: an allocation made inside
 //! `kcore::pagemap::promised_build` on the hart that holds `JOBS`. The promised part is reset at every section's end to what the machine's
 //! VMOs are promised and have not built (the families' totals, `vmofam::promised_bytes`), so what touches built or VMOs gave back becomes
-//! ordinary headroom, which the marks and the surplus are about. A promised build that finds no headroom at all draws the class-N reserve.
+//! ordinary headroom, which the marks and the surplus are about. A promised build's small objects come from a **slab pool of their own**
+//! (`kcore::heapacct::PROMISE_POOL`, OD229), not the magazines: the spare objects of a frame a promise paid for serve promised builds
+//! only, and an object of the pool goes back to it whoever frees it, so no ordinary allocation takes what a promise counted on; the promised
+//! part is kept `PROMISE_SLACK` frames above the promises for the pool's rounding to whole frames, and a frame the pool gives back is promised
+//! headroom again. So a promised build is paid from its promise, always; one that found none would draw the class-N reserve (counted,
+//! `debug_stat` 262, and a bug).
 //!
 //! The heap's frames are counted by the heap (`Held::frames_held`: slabs and runs); leak checks add them to the free count.
 //! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would spin for ever.
@@ -87,6 +92,9 @@ struct Heaps {
     arena: Arena,
     /// The slab core: the lists and counters; the slabs' headers are in the frames themselves.
     slab: Slab,
+    /// The pool of promised builds' small objects (OD229, `heapacct::PROMISE_POOL`): reached only under the lock, never through a
+    /// magazine.
+    promise: Slab,
     /// Who paid for the heap's frames: its headroom and what it drew from the class-N reserve.
     acct: HeapAccount,
     /// Frames the heap's runs hold.
@@ -134,11 +142,12 @@ static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
 static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
 /// The promised part of the headroom (OD228), as the hints above (`debug_stat` 258).
 static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
-/// Frames taken for promised builds since boot (OD228, `debug_stat` 260: the frame of a build's own object, or its run), and of those the ones
-/// paid as promised builds are, from the promise or else the class-N reserve (261). A test sees the two move together: a build paid as an
-/// ordinary take would be refused on a full machine.
+/// Frames taken for promised builds since boot (OD228, `debug_stat` 261: the pool's slab frames and runs taken while a promised build was under
+/// way on the hart), and of those the ones not paid from the promise (262: paid as an ordinary take, which a full machine would refuse, or
+/// drawn from the class-N reserve). Beside the bytes the builds were promised (260, `kcore::pagemap::promised_bytes_built`), a test sees the
+/// frames within the promise and none paid otherwise.
 static PROMISE_TAKES: AtomicU64 = AtomicU64::new(0);
-static PROMISE_COVERED: AtomicU64 = AtomicU64::new(0);
+static PROMISE_UNPAID: AtomicU64 = AtomicU64::new(0);
 /// The account's promised part moved since the last section end set it (a promised take or its undo, a grant `rebalance` took): the next
 /// section end sets it again even if no family's promise changed (`vmofam::Session::end` skips the heap otherwise).
 static PROMISE_MOVED: AtomicBool = AtomicBool::new(false);
@@ -179,13 +188,12 @@ fn building_here() -> bool {
             .with(|h| h.holds(klock::Class::Jobs))
 }
 
-/// `n` frames were taken: for a promised build's own object or run (`build`), and paid as a promised build (`promised`): counted
-/// (`debug_stat` 260, 261).
-fn note_take(n: u64, build: bool, promised: bool) {
+/// `n` frames were taken while a promised build was under way on this hart (`build`), paid as `paid`: counted (`debug_stat` 261, 262).
+fn note_take(n: u64, build: bool, paid: Paid) {
     if build {
         PROMISE_TAKES.fetch_add(n, Ordering::Relaxed);
-        if promised {
-            PROMISE_COVERED.fetch_add(n, Ordering::Relaxed);
+        if !matches!(paid, Paid::Promised(_)) {
+            PROMISE_UNPAID.fetch_add(n, Ordering::Relaxed);
         }
     }
 }
@@ -229,8 +237,10 @@ struct Inline<'a> {
     class: Class,
     /// A promised build (OD228): paid from the headroom kept for promises.
     promised: bool,
-    /// The frame is for a promised build's own object (`note_take`; the rest of a refill's batch is not).
+    /// A promised build is under way on this hart (`note_take`).
     build: bool,
+    /// The frames are the promise pool's: one it gives back is promised headroom again (`HeapAccount::give_back_promised`).
+    pool: bool,
 }
 
 impl FrameSource for Inline<'_> {
@@ -244,7 +254,7 @@ impl FrameSource for Inline<'_> {
         };
         match promise_take(paid, crate::kmem::frame_alloc) {
             Some(pfn) => {
-                note_take(1, self.build, self.promised);
+                note_take(1, self.build, paid);
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
                 Some(crate::kmem::direct_base() + (pfn << 12))
             }
@@ -258,8 +268,14 @@ impl FrameSource for Inline<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a slab frame is a direct-map address, so subtracting the base cannot underflow
     fn free_frame(&mut self, addr: u64) {
         crate::kmem::frame_free_sole((addr - crate::kmem::direct_base()) >> 12);
-        // (the reserve is paid back first; the rest of the frame's charge stays, as headroom: a safe point credits what is above the high mark)
-        self.acct.give_back(1);
+        // (the reserve is paid back first; the rest of the frame's charge stays, as headroom: a safe point credits what is above the high mark;
+        // the promise pool's is promised headroom, which the next section end sets again)
+        if self.pool {
+            PROMISE_MOVED.store(true, Ordering::Relaxed);
+            self.acct.give_back_promised(1);
+        } else {
+            self.acct.give_back(1);
+        }
     }
 }
 
@@ -277,6 +293,7 @@ static HEAPS: klock::Spin<Heaps, crate::bkl::Machine> = klock::Spin::new(
     Heaps {
         arena: Arena::new(ARENA_BYTES),
         slab: Slab::new(),
+        promise: Slab::pool(kcore::heapacct::PROMISE_POOL),
         acct: HeapAccount::new(),
         run_frames: 0,
     },
@@ -349,9 +366,11 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     let mag = &crate::percpu::this().magazines;
     // SAFETY: this hart's own magazines, interrupts off (the allocator is reached from interrupt handlers too, and they are masked here).
     let mut got = unsafe { mag.pop(class) };
-    if got.is_none() {
+    if got.is_none() && promised_here() {
+        // (a promised build takes an object the magazine has, which costs its promise nothing; else the promise's pool serves it, OD229)
+        got = promise_alloc(class);
+    } else if got.is_none() {
         let paying = class_here();
-        let promised = promised_here();
         // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
         // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
         // themselves, not what the harts that could have charged took meanwhile; OD227 point 7)
@@ -369,8 +388,10 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
             let mut frames = Inline {
                 acct,
                 class: paying,
-                promised,
+                promised: false,
+                // (not a promised build here; a frame taken for one this way would be counted unpaid, `debug_stat` 262)
                 build: building_here(),
+                pool: false,
             };
             for i in 0..magazine_batch(class) {
                 let Some(a) = slab.alloc(&mut DirectMem, &mut frames, class) else {
@@ -378,10 +399,6 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                 };
                 if i == 0 {
                     first = Some(a as usize);
-                    // (the promise pays for the object the build needs; the rest of the batch is an ordinary refill, refused when the
-                    // ordinary headroom cannot pay, so a promised build never draws the reserve for a whole batch)
-                    frames.promised = false;
-                    frames.build = false;
                 } else {
                     // SAFETY: as above.
                     if !unsafe { mag.push(class, a as usize) } {
@@ -399,6 +416,47 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     got.map(|a| a as *mut u8)
 }
 
+/// A small object for a promised build (OD229): from the promise's pool under the lock, one object, no magazine; a new slab's frame is
+/// paid from the promise. Interrupts are off.
+fn promise_alloc(class: usize) -> Option<usize> {
+    with_heaps(|h| {
+        let drawn = h.acct.drawn();
+        let Heaps { promise, acct, .. } = h;
+        let mut frames = Inline {
+            acct,
+            class: class_here(),
+            promised: true,
+            build: true,
+            pool: true,
+        };
+        let got = promise.alloc(&mut DirectMem, &mut frames, class);
+        settle(h, drawn);
+        got.map(|a| a as usize)
+    })
+}
+
+/// Give an object back to the promise's pool (it was one: its slab's header says so), whoever frees it. Interrupts are off.
+fn promise_free(addr: usize) {
+    with_heaps(|h| {
+        let drawn = h.acct.drawn();
+        let Heaps { promise, acct, .. } = h;
+        let mut frames = Inline {
+            acct,
+            class: Class::R,
+            promised: false,
+            build: false,
+            pool: true,
+        };
+        if promise
+            .free(&mut DirectMem, &mut frames, addr as u64)
+            .is_err()
+        {
+            SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        settle(h, drawn);
+    });
+}
+
 /// Give every object in this hart's magazines back to the slabs (a hart going offline, PM1).
 pub fn return_magazines() {
     let was = irq::save_and_disable();
@@ -412,6 +470,7 @@ pub fn return_magazines() {
             class: Class::R,
             promised: false,
             build: false,
+            pool: false,
         };
         for class in 0..slab::CLASSES {
             // SAFETY: this hart's own magazines, interrupts off.
@@ -431,15 +490,21 @@ fn small_free(addr: usize) {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
-    let class = in_direct_map(addr)
-        .then(|| slab::class_of_addr(&DirectMem, addr as u64))
+    let slab_of = in_direct_map(addr)
+        .then(|| slab::pool_of_addr(&DirectMem, addr as u64))
         .flatten();
-    let Some(class) = class else {
+    let Some((pool, class)) = slab_of else {
         // (not a slab object: a stray free; the heap cannot do better than leak it, and says so)
         SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         irq::restore(was);
         return;
     };
+    if pool == kcore::heapacct::PROMISE_POOL {
+        // (the promise's object goes back to its pool, never to a magazine an ordinary allocation could take it from)
+        promise_free(addr);
+        irq::restore(was);
+        return;
+    }
     // SAFETY: this hart's own magazines, interrupts off.
     if !unsafe { mag.push(class, addr) } {
         with_heaps(|h| {
@@ -450,6 +515,7 @@ fn small_free(addr: usize) {
                 class: Class::R,
                 promised: false,
                 build: false,
+                pool: false,
             };
             // drain a batch, and the object being freed with it
             for _ in 0..magazine_batch(class) {
@@ -489,7 +555,7 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
         if p.is_none() {
             h.acct.unpay(n, paid);
         } else {
-            note_take(n, building_here(), promised);
+            note_take(n, building_here(), paid);
         }
         p
     });
@@ -848,7 +914,7 @@ pub fn locked<R>(f: impl FnOnce(Held) -> R) -> R {
             run_frames: h.run_frames,
             headroom: usize::try_from(h.acct.headroom()).unwrap_or(usize::MAX),
             drawn: usize::try_from(h.acct.drawn()).unwrap_or(usize::MAX),
-            frames_held: h.slab.frames() + h.run_frames,
+            frames_held: h.slab.frames() + h.promise.frames() + h.run_frames,
         })
     })
 }
@@ -887,11 +953,11 @@ pub fn promised() -> usize {
     PROMISED_HINT.load(Ordering::Relaxed)
 }
 
-/// Frames taken for promised builds since boot, and those of them paid as promised builds (OD228, `debug_stat` 260, 261).
+/// Frames taken for promised builds since boot, and those of them not paid from the promise (OD229, `debug_stat` 261, 262).
 pub fn promise_takes() -> (u64, u64) {
     (
         PROMISE_TAKES.load(Ordering::Relaxed),
-        PROMISE_COVERED.load(Ordering::Relaxed),
+        PROMISE_UNPAID.load(Ordering::Relaxed),
     )
 }
 
@@ -903,7 +969,7 @@ pub fn drawn() -> (u64, u64) {
 /// The frames the heap holds (slabs and runs), read under its lock (`debug_stat` 239).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts, each at most the machine's frames
 pub fn frames_held() -> usize {
-    with_heaps(|h| h.slab.frames() + h.run_frames)
+    with_heaps(|h| h.slab.frames() + h.promise.frames() + h.run_frames)
 }
 
 /// The largest heap request since boot in bytes, and the runs asked for of `order` (`debug_stat` 255, 256).
@@ -1005,8 +1071,10 @@ pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
     with_heaps(|h| {
         let drawn = h.acct.drawn();
         h.acct.grant(jobs.take_heap_grant());
-        h.acct
-            .set_promised(kcore::pagemap::promise_frames(promised_bytes));
+        h.acct.set_promised(
+            kcore::pagemap::promise_frames(promised_bytes)
+                .saturating_add(kcore::heapacct::PROMISE_SLACK),
+        );
         PROMISE_MOVED.store(false, Ordering::Relaxed);
         settle(h, drawn);
     });
@@ -1088,7 +1156,8 @@ pub fn leak_oracle() -> usize {
             let cached: usize = (0..crate::percpu::MAX_HARTS)
                 .map(|i| crate::percpu::hart(i).magazines.len(class))
                 .sum();
-            used += h.slab.objects_of(class).saturating_sub(cached) * slab::CLASS_SIZES[class];
+            used += (h.slab.objects_of(class).saturating_sub(cached) + h.promise.objects_of(class))
+                * slab::CLASS_SIZES[class];
         }
         0usize.wrapping_sub(used)
     })

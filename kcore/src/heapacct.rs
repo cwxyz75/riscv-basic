@@ -25,6 +25,17 @@
 
 use crate::palloc::Class;
 
+/// The slab pool of promised builds (OD229): `slab::Slab::pool(PROMISE_POOL)`. Its slabs' spare objects serve promised builds only, so
+/// an ordinary allocation can never take what a promise counted on; an object of it goes back to it whoever frees it (the pool is in the slab's
+/// header).
+pub const PROMISE_POOL: u32 = 1;
+
+/// Frames of headroom kept for promised builds beyond what the promises add up to (OD229): a promise is a share of a frame per object
+/// (`pagemap::PROMISE_LEAF_BYTES`), and the pool's frames come whole, so what the promises still need of new frames can exceed their sum by the
+/// rounding: at most a frame a size class for the frames' rounding, and as much again for a promise made while a class's last frame was
+/// partly spare and for a frame the pool gave back. Three frames a class covers both with a class to spare.
+pub const PROMISE_SLACK: u64 = 3 * crate::slab::CLASSES as u64;
+
 /// How a take was paid for (to undo it when the frames are not there after all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paid {
@@ -148,6 +159,17 @@ impl HeapAccount {
         let repaid = n.min(self.drawn);
         self.drawn = self.drawn.saturating_sub(repaid);
         self.headroom = self.headroom.saturating_add(n.saturating_sub(repaid));
+    }
+
+    /// `n` frames of the promise's pool (`PROMISE_POOL`) went back to the leaf: the reserve is paid back first, the rest is headroom kept for
+    /// promised builds (the pool's free objects went with the frame, so what the promises still need of the pool's frames may have grown by as
+    /// much; the next section end sets the promised part again).
+    pub fn give_back_promised(&mut self, n: u64) {
+        let repaid = n.min(self.drawn);
+        self.drawn = self.drawn.saturating_sub(repaid);
+        let rest = n.saturating_sub(repaid);
+        self.headroom = self.headroom.saturating_add(rest);
+        self.promised = self.promised.saturating_add(rest);
     }
 
     /// `n` units were charged to `Own::Heap` (a top-up).

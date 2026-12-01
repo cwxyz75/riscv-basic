@@ -13,6 +13,10 @@
 //! slab back on the list; a slab that becomes empty is returned to the frame source unless it is the class's only slab with room (one empty
 //! slab per class is kept, so a loop that allocates and frees one object does not bounce a frame each time).
 //!
+//! **Pools.** A `Slab` is one pool of slabs: its frames' headers carry its number (`Slab::pool`, beside the class), so a free names the pool the
+//! object belongs to (`pool_of_addr`) and goes back to it, and no other pool's allocations ever see its free objects. The kernel keeps a pool of
+//! its own for the index leaves a VMO's job paid for ahead (OD229): their slabs' spare objects stay theirs.
+//!
 //! Requests that no class can serve (above 2048 bytes, or an alignment above 2048) are not the slab's: the kernel gives them whole runs of
 //! frames from the buddy allocator ([`run_order`]).
 
@@ -64,6 +68,8 @@ pub enum FreeError {
     Misaligned,
     /// The object is not in use.
     NotAllocated,
+    /// The object belongs to a slab of another pool (the caller must free it there).
+    OtherPool,
 }
 
 /// The size class for a request, if a class serves it: the smallest class that holds `size` bytes at `align`. `None` for a request above
@@ -91,9 +97,14 @@ pub fn run_order(size: usize, align: usize) -> Option<usize> {
 /// The class of the slab whose frame holds `addr`, if that frame is a live slab: the header's tag, which only the slab's own frees change.
 /// It reads one word and needs no lock for an object the caller owns (the slab cannot be released while it holds a live object).
 pub fn class_of_addr<M: SlabMem>(mem: &M, addr: u64) -> Option<usize> {
+    pool_of_addr(mem, addr).map(|(_, class)| class)
+}
+
+/// The pool and the class of the slab whose frame holds `addr`, if that frame is a live slab (one read of the header, as `class_of_addr`).
+pub fn pool_of_addr<M: SlabMem>(mem: &M, addr: u64) -> Option<(u32, usize)> {
     let tag = mem.read((addr & !(PAGE_SIZE - 1)) + W_CLASS);
-    (tag >> 32 == MAGIC && ((tag & 0xffff_ffff) as usize) < CLASSES)
-        .then_some((tag & 0xffff_ffff) as usize)
+    let class = (tag & 0xffff) as usize;
+    (tag >> 32 == MAGIC && class < CLASSES).then_some((((tag >> 16) & 0xffff) as u32, class))
 }
 
 /// Header slots a class reserves (the slots the header overlaps).
@@ -117,15 +128,28 @@ pub struct Slab {
     slabs: [usize; CLASSES],
     /// Objects in use, by class.
     in_use: [usize; CLASSES],
+    /// The pool's number, in every slab header it makes.
+    pool: u32,
 }
 
 impl Slab {
     pub const fn new() -> Slab {
+        Slab::pool(0)
+    }
+
+    /// An empty pool numbered `pool` (below 2^16): its slabs are its own (see the module comment).
+    pub const fn pool(pool: u32) -> Slab {
         Slab {
             partial: [0; CLASSES],
             slabs: [0; CLASSES],
             in_use: [0; CLASSES],
+            pool: pool & 0xffff,
         }
+    }
+
+    /// The pool's number.
+    pub fn number(&self) -> u32 {
+        self.pool
     }
 
     /// Slab frames held, over all classes.
@@ -199,14 +223,7 @@ impl Slab {
         addr: u64,
     ) -> Result<(), FreeError> {
         let slab = addr & !(PAGE_SIZE - 1);
-        let tag = mem.read(slab + W_CLASS);
-        if tag >> 32 != MAGIC {
-            return Err(FreeError::NotASlab);
-        }
-        let class = (tag & 0xffff_ffff) as usize;
-        if class >= CLASSES {
-            return Err(FreeError::NotASlab);
-        }
+        let class = self.own_class(mem.read(slab + W_CLASS))?;
         let size = CLASS_SIZES[class] as u64;
         let offset = addr - slab;
         if !offset.is_multiple_of(size) {
@@ -241,6 +258,19 @@ impl Slab {
         Ok(())
     }
 
+    /// The class a slab header's tag names, if it is a slab of this pool. A frame of its own (KT13).
+    #[inline(never)]
+    fn own_class(&self, tag: u64) -> Result<usize, FreeError> {
+        let class = (tag & 0xffff) as usize;
+        if tag >> 32 != MAGIC || class >= CLASSES {
+            return Err(FreeError::NotASlab);
+        }
+        if ((tag >> 16) & 0xffff) as u32 != self.pool {
+            return Err(FreeError::OtherPool);
+        }
+        Ok(class)
+    }
+
     /// The class of the slab holding `addr`, if it is a slab object address (see [`class_of_addr`]).
     pub fn class_of<M: SlabMem>(&self, mem: &M, addr: u64) -> Option<usize> {
         class_of_addr(mem, addr)
@@ -248,7 +278,10 @@ impl Slab {
 
     /// Start a slab of `class` in `frame` and put it on the class's list.
     fn new_slab<M: SlabMem>(&mut self, mem: &mut M, frame: u64, class: usize) {
-        mem.write(frame + W_CLASS, (MAGIC << 32) | class as u64);
+        mem.write(
+            frame + W_CLASS,
+            (MAGIC << 32) | (u64::from(self.pool) << 16) | class as u64,
+        );
         mem.write(frame + W_FREE, objects_per_slab(class) as u64);
         let mut bits = [0u64; BITMAP_WORDS];
         let total = FRAME / CLASS_SIZES[class];

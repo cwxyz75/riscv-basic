@@ -4063,10 +4063,18 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
             refused[1] == Some(S::NoMemory) && refused[2] == Some(S::NoMemory),
             "the machine's limit is NO_MEMORY ({refused:?})"
         );
-        // every page of every VMO is there to be written, and every frame the index leaves the writes build take is paid as a promised build
-        // (OD228: debug_stat 260 counts the frames taken for promised builds, 261 those paid as such; one paid as an ordinary take would be
-        // refused on a full machine)
-        let taken_before = (sys::debug_stat(260), sys::debug_stat(261));
+        // every page of every VMO is there to be written, and the index leaves the writes build are paid from what their VMOs promised (OD228
+        // note 2): debug_stat 260 counts the bytes promised to the leaves promised builds built, 261 the heap's frames those builds took, 262
+        // those of them not paid from the promise (an ordinary take, which a full machine refuses, or a draw from the class-N reserve), and 263
+        // is the slack the heap keeps above the promises for its rounding to whole frames
+        let stats = || {
+            (
+                sys::debug_stat(260),
+                sys::debug_stat(261),
+                sys::debug_stat(262),
+            )
+        };
+        let taken_before = stats();
         let buf = [0x5au8; 4096];
         for &(v, pages) in &vmos {
             for page in 0..pages {
@@ -4074,14 +4082,25 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
                 ensure_eq!(st(w), Some(S::Ok), "write page {page} of a VMO of {pages}");
             }
         }
-        let taken = (
-            sys::debug_stat(260) - taken_before.0,
-            sys::debug_stat(261) - taken_before.1,
+        let after = stats();
+        let (promised, took, unpaid) = (
+            after.0 - taken_before.0,
+            after.1 - taken_before.1,
+            after.2 - taken_before.2,
+        );
+        // (the writes built leaves the VMOs promised, and the builds took frames: the check below is about something that happened)
+        ensure!(
+            promised >= 64 * 1000 && took > 0,
+            "the writes built promised leaves ({promised} bytes promised to them, {took} frames taken)"
         );
         ensure_eq!(
-            taken.1,
-            taken.0,
-            "the frames the writes' promised builds took were paid as promised builds (taken, paid as such)"
+            unpaid,
+            0,
+            "frames the promised builds took that the promise did not pay"
+        );
+        ensure!(
+            took <= promised.div_ceil(4096) + sys::debug_stat(263),
+            "the promised builds took {took} frames, more than the {promised} bytes promised to them and the slack"
         );
         // the bystander was not ended for want of a frame
         ensure!(

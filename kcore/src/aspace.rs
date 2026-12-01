@@ -565,7 +565,12 @@ impl Vmo {
         };
         // (a leaf below the floor was paid for when the node was made: the heap's frames for it are the promise's, OD228)
         let r = if new_leaf && !charge {
-            crate::pagemap::promised_build(|| insert(&mut self.committed))
+            let first = self.committed.leaf_count() == 0;
+            let r = crate::pagemap::promised_build(|| insert(&mut self.committed));
+            if r.is_ok() {
+                crate::pagemap::note_promised_built(first);
+            }
+            r
         } else {
             insert(&mut self.committed)
         };
@@ -595,10 +600,22 @@ impl Vmo {
         }
     }
 
+    /// The leaves a removal keeps when it empties them (OD229): those of the floor inside the size, which the job paid for ahead and a
+    /// touch builds from the promise. A built leaf of the floor stays until a shrink or the VMO's end, so the promise never rises again for a
+    /// leaf it built (what a decommit gives back is the pages, not the index), and the heap's frames for it are never needed twice.
+    fn keep(&self) -> u64 {
+        if self.index_charged() {
+            self.leaf_floor
+                .min(self.pages.div_ceil(crate::pagemap::CHUNK))
+        } else {
+            0
+        }
+    }
+
     /// Remove whatever the index holds at `page` (a frame or a hole).
     fn clear_page(&mut self, jobs: &mut Jobs, page: u64) -> Entry {
         let before = self.committed.leaf_count();
-        let e = self.committed.clear(page);
+        let e = self.committed.clear_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         e
     }
@@ -689,7 +706,7 @@ impl Vmo {
     /// Remove the frame at `page` (a hole stays).
     fn take_frame(&mut self, jobs: &mut Jobs, page: u64) -> Option<Pfn> {
         let before = self.committed.leaf_count();
-        let f = self.committed.remove(page);
+        let f = self.committed.remove_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         f
     }
@@ -2239,7 +2256,7 @@ impl Vmos {
                 if let Some(v) = Self::vmo_in(&mut self.slots, src) {
                     if hole {
                         let before = v.committed.leaf_count();
-                        let _ = v.committed.clear(page);
+                        let _ = v.committed.clear_keeping(page, v.keep());
                         v.credit_leaves(jobs, before);
                     }
                     if v.reserve && v.charge > 0 {
@@ -2895,8 +2912,9 @@ impl Vmos {
         }
         // the node's reference on its parent passes to the child with the link; its job use goes
         debug_assert!(
-            self.vmo(p).is_none_or(|v| v.committed.leaf_count() == 0),
-            "a merged node leaves nothing in its index"
+            self.vmo(p)
+                .is_none_or(|v| v.committed.next_entry_at_or_after(0).is_none()),
+            "a merged node leaves nothing in its index (but the empty leaves of its floor, OD229)"
         );
         let (floor, handed) = self.vmo(p).map_or((0, 0), |v| (v.leaf_floor, v.charge));
         if self.discard(p) {
@@ -4192,6 +4210,14 @@ impl Vmos {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             held = v.busy.take().is_some();
             if let Some((pages, inherit)) = v.restore.take() {
+                // (a shrink's end: the leaves a decommit kept, empty, past the new end go, before the floor is cut to it: OD229)
+                if finished
+                    && v.committed
+                        .shed_empty_from(v.pages.div_ceil(crate::pagemap::CHUNK))
+                        > 0
+                {
+                    v.committed.trim();
+                }
                 if !finished {
                     v.pages = pages;
                     v.inherit = inherit;
