@@ -211,10 +211,8 @@ pub fn is_on() -> bool {
 
 /// A zeroed frame for an IOMMU structure, by physical address: boot-time ones are never freed.
 fn zeroed_frame() -> Option<u64> {
-    let pa = crate::kmem::frame_alloc()? * 4096;
-    // SAFETY: a frame the database just gave us (reference count 1, nobody else's), direct-mapped RAM, one page.
-    unsafe { core::ptr::write_bytes((crate::kmem::direct_base() + pa) as *mut u8, 0, 4096) };
-    Some(pa)
+    // (`frame_alloc` zeroes the frame it hands out)
+    Some(crate::kmem::frame_alloc()? * 4096)
 }
 
 /// The IOMMU's bring-up (IOMMU-SPEC 2.4). Panics with the fixed lines of 2.5 when there is no usable IOMMU. Boot only, on the boot

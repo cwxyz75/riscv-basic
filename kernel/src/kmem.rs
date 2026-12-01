@@ -298,15 +298,39 @@ impl kcore::fcache::Shared for SharedFrames {
     }
 }
 
-/// A frame (reference count 1) from this hart's cache, which refills from the leaf in batches under `PALLOC` (L16, T271). Callable under any
-/// lock but `PALLOC` itself (OD224): with `FRAME`, `JOBS` or `HEAP` held (the heap refills a slab with it inline).
+/// A zeroed frame (reference count 1) from this hart's cache, which refills from the leaf in batches under `PALLOC` (L16, T271). Callable under
+/// any lock but `PALLOC` itself (OD224): with `FRAME`, `JOBS` or `HEAP` held (the heap refills a slab with it inline).
+///
+/// The frame is zeroed, all of it, before it is handed out: the leaf's lists are LIFO, so a refill brings the frames a process teardown has
+/// just freed, and a kernel frame would otherwise carry another owner's bytes, its user code included. Under QEMU's TCG that code is the
+/// trouble (the T315 hang): a page that held executed code keeps its translated blocks until a store overwrites each one, and until then every
+/// store to the page takes the emulator's slow path, about a microsecond each; a 2048-byte slab object fills half a frame, so the blocks in the
+/// other half lived on, and a scheduler run-queue node on such a frame made every scheduler operation a hundred times slower. Writing the whole
+/// frame retires them all (OD226).
 pub fn frame_alloc() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
-    if frames_tight() {
+    let pfn = if frames_tight() {
         // (straight to the leaf, the cache emptied first: a flush, which the ledger's audit waits out)
-        return tight_op(|c, s| c.alloc_tight(s));
-    }
-    with_cache(|c, s| c.alloc(s))
+        tight_op(|c, s| c.alloc_tight(s))
+    } else {
+        with_cache(|c, s| c.alloc(s))
+    }?;
+    zero_frame_now(pfn);
+    Some(pfn)
+}
+
+/// Zero frame `pfn` through the direct map.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map does not overflow
+fn zero_frame_now(pfn: u64) {
+    // SAFETY: a frame the cache or the leaf has just handed out (reference count 1, held by the caller alone), in direct-mapped RAM (the
+    // direct map covers every managed frame), one page, nothing else reads or writes it yet.
+    unsafe {
+        core::ptr::write_bytes(
+            (direct_base() + (pfn << 12)) as *mut u8,
+            0,
+            PAGE_SIZE as usize,
+        )
+    };
 }
 
 /// Run `f` on this hart's cache with interrupts off, and close the bracket a refill or drain inside it opened once the cache's mirror is stored.
