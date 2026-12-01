@@ -196,6 +196,7 @@ fn state(
     j: JobId,
     ids: &[u64],
 ) -> (
+    bool,
     usize,
     u64,
     u64,
@@ -213,6 +214,7 @@ fn state(
         })
         .collect();
     (
+        vmos.has_copies(),
         mm.db.free_count(),
         used(jobs, j),
         jobs.usage(j).unwrap().get(Resource::KernelBytes),
@@ -378,6 +380,68 @@ fn write_is_all_or_nothing() {
     for id in ids {
         vmos.release(&mut mm, &mut jobs, id).unwrap();
     }
+    vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(used(&jobs, j), 0, "everything is credited back");
+    assert_eq!(
+        jobs.usage(j).unwrap().get(Resource::KernelBytes),
+        0,
+        "the index leaves too"
+    );
     vmos.audit_families(false).unwrap();
+}
+
+/// T307 B review: a SNAPSHOT of a RESERVE VMO whose index spans several leaves, then both go (in either order): the job's kernel bytes (the index
+/// leaves) and pages match what the VMOs hold after every step and come back to where they started.
+#[test]
+fn a_snapshot_of_a_reserve_vmo_gives_back_every_leaf() {
+    for source_first in [true, false] {
+        let mut mm = mm(400);
+        let mut vmos = Vmos::new();
+        let mut jobs = kcore::job::Jobs::new();
+        let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let kb = |jobs: &kcore::job::Jobs| jobs.usage(j).unwrap().get(Resource::KernelBytes);
+        let (p0, k0, free0) = (used(&jobs, j), kb(&jobs), mm.db.free_count());
+        let r = vmos.create_with(&mut jobs, 130, j, true).unwrap();
+        vmos.commit(&mut mm, &mut jobs, r, 0, 130).unwrap();
+        assert_eq!(
+            kb(&jobs) - k0,
+            vmos.index_bytes_of_job(j),
+            "after the commit"
+        );
+        vmos.reserve_n(2).unwrap();
+        let s = vmos
+            .child_prepare(&mut jobs, r, 0, 130, j, ChildMode::Snapshot)
+            .unwrap();
+        vmos.child_attach(&mut jobs, s, r, 0, 130, ChildMode::Snapshot);
+        assert_eq!(
+            kb(&jobs) - k0,
+            vmos.index_bytes_of_job(j),
+            "after the SNAPSHOT"
+        );
+        assert_eq!(
+            used(&jobs, j) - p0,
+            vmos.charged_pages(),
+            "after the SNAPSHOT"
+        );
+        let (a, b) = if source_first { (r, s) } else { (s, r) };
+        vmos.release(&mut mm, &mut jobs, a).unwrap();
+        vmos.drain_all(&mut mm, &mut jobs);
+        assert_eq!(
+            kb(&jobs) - k0,
+            vmos.index_bytes_of_job(j),
+            "source first: {source_first}: after the first release"
+        );
+        assert_eq!(
+            used(&jobs, j) - p0,
+            vmos.charged_pages(),
+            "source first: {source_first}: after the first release"
+        );
+        vmos.release(&mut mm, &mut jobs, b).unwrap();
+        vmos.drain_all(&mut mm, &mut jobs);
+        assert_eq!(
+            (used(&jobs, j), kb(&jobs), mm.db.free_count()),
+            (p0, k0, free0),
+            "source first: {source_first}: everything back"
+        );
+    }
 }

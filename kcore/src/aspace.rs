@@ -2383,9 +2383,14 @@ impl Vmos {
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
         )?;
-        if raise > 0 {
-            if let Some(v) = Self::vmo_in(&mut self.slots, source) {
-                v.leaf_floor = v.pages.div_ceil(crate::pagemap::CHUNK);
+        // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
+        // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
+        if mode == ChildMode::Snapshot {
+            if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.reserve) {
+                v.leaf_floor = v
+                    .pages
+                    .div_ceil(crate::pagemap::CHUNK)
+                    .max(v.committed.leaf_count() as u64);
             }
         }
         jobs.retain(job);
@@ -3395,6 +3400,31 @@ impl Vmos {
         fresh: &[u64],
         takes: &[(u64, Pfn)],
     ) -> Result<(), VmoError> {
+        self.write_make(mm, jobs, id, fresh, takes)?;
+        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since
+        // the plan
+        for &(page, pfn) in takes {
+            if !self.take_over(jobs, id, page, pfn) {
+                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
+                debug_assert!(false, "a planned takeover failed after its leaf was made");
+                self.write_page(mm, jobs, id, page)
+                    .map_err(|_| VmoError::NoMemory)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps 2 and 3 of `access_commit`: the new frames for `fresh` and the leaves for `takes`, all undone on a refusal (`write_undo`). A frame of its
+    /// own (KT13).
+    #[inline(never)]
+    fn write_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        takes: &[(u64, Pfn)],
+    ) -> Result<(), VmoError> {
         let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
         done.try_reserve_exact(fresh.len())
             .map_err(|_| VmoError::NoMemory)?;
@@ -3402,23 +3432,15 @@ impl Vmos {
         holes
             .try_reserve_exact(takes.len())
             .map_err(|_| VmoError::NoMemory)?;
-        // (2) the new frames, (3) a leaf for every takeover
+        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
+        let log = (self.copy_log.len(), self.copy_log.last().copied());
         let made = match self.write_fresh(mm, jobs, id, fresh, &mut done) {
             Ok(()) => self.write_leaves(jobs, id, takes, &mut holes),
             Err(e) => Err(e),
         };
         if let Err(e) = made {
-            self.write_undo(mm, jobs, id, &done, &holes);
+            self.write_undo(mm, jobs, id, (&done, &holes), log);
             return Err(e);
-        }
-        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since
-        // the plan
-        for &(page, pfn) in takes {
-            if !self.take_over(jobs, id, page, pfn) {
-                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
-                self.write_page(mm, jobs, id, page)
-                    .map_err(|_| VmoError::NoMemory)?;
-            }
         }
         Ok(())
     }
@@ -3531,17 +3553,25 @@ impl Vmos {
         Ok((fresh, takes))
     }
 
-    /// Undo a refused `access_commit`: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory)
-    /// and the holes made for takeovers cleared, with the leaves they made and their charge. A frame of its own (KT13).
+    /// Undo a refused `access_commit`: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory),
+    /// the holes made for takeovers cleared, with the leaves they made and their charge, and the copy log as it was (`log`: its length and last entry,
+    /// which a copy may have extended): no translation changed, so nothing is owed. A frame of its own (KT13).
     #[inline(never)]
     fn write_undo<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut Jobs,
         id: u64,
-        done: &[(u64, bool)],
-        holes: &[u64],
+        (done, holes): (&[(u64, bool)], &[u64]),
+        (len, last): (usize, Option<(u64, u64, u64)>),
     ) {
+        self.copy_log.truncate(len);
+        if let (Some(l), Some(was)) = (self.copy_log.last_mut(), last) {
+            *l = was;
+        }
+        if self.copy_log.is_empty() {
+            self.flag(&COPY_PENDING, false);
+        }
         let Some(vmo) = Self::vmo_in(&mut self.slots, id) else {
             return;
         };

@@ -1504,7 +1504,9 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 - `sys_abi_version()` returns the ABI version, now 4 (it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
-  permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307). The version changes only when a call is added
+  permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
+  every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213
+  (6), and which needs no number of its own). The version changes only when a call is added
   or a limit is raised, never when something is removed or made stricter.
 - **Additive only.** A released function keeps its name, its argument registers and its results. A call is added as a new function; a changed one is a new function
   beside the old. A capability that is taken away stays as a function that returns `NOT_SUPPORTED`.

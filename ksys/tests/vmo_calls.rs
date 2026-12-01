@@ -234,7 +234,8 @@ fn vmo_create_takes_bytes_and_rounds_up_to_pages() {
 
 /// OD213 (6), Q-MEMFINISH Q6, T307 B: RESERVE is the opt-in to COMMIT. The handle `vmo_create` returns carries COMMIT for a RESERVE VMO only, and
 /// `vmo_commit` needs it there (the commit charges the VMO's job); an ordinary VMO, charged whole when it was made, is committed with WRITE, and its
-/// handle has no COMMIT; a pager's VMO is never committed (its handle has no COMMIT).
+/// handle has no COMMIT. (A pager's VMO and a DMA VMO, whose handles never have COMMIT, are refused too: `suite.rs` `a_pager_serves_a_vmo_to_a_reader_in_another_process` and
+/// `ksys/tests/iodomain_calls.rs`.)
 #[test]
 fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_write() {
     let mut w = world();
