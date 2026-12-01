@@ -134,9 +134,11 @@ static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
 static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
 /// The promised part of the headroom (OD228), as the hints above (`debug_stat` 258).
 static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
-/// Frames promised builds took from the promise since boot (OD228, `debug_stat` 260): a test sees the kernel's builds of promised leaves paid
-/// as promised, not as ordinary takes.
-static PROMISE_PAID: AtomicU64 = AtomicU64::new(0);
+/// Frames taken for promised builds since boot (OD228, `debug_stat` 260: the frame of a build's own object, or its run), and of those the ones
+/// paid as promised builds are, from the promise or else the class-N reserve (261). A test sees the two move together: a build paid as an
+/// ordinary take would be refused on a full machine.
+static PROMISE_TAKES: AtomicU64 = AtomicU64::new(0);
+static PROMISE_COVERED: AtomicU64 = AtomicU64::new(0);
 /// The account's promised part moved since the last section end set it (a promised take or its undo, a grant `rebalance` took): the next
 /// section end sets it again even if no family's promise changed (`vmofam::Session::end` skips the heap otherwise).
 static PROMISE_MOVED: AtomicBool = AtomicBool::new(false);
@@ -168,11 +170,22 @@ fn class_for(paid: Paid, class: Class) -> Class {
     }
 }
 
-/// A take that was paid for and got its frames: what it took from the promise is counted (`debug_stat` 260).
-fn note_paid(paid: Paid) {
-    if let Paid::Promised(k) = paid {
-        if k != 0 {
-            PROMISE_PAID.fetch_add(k, Ordering::Relaxed);
+/// Is a promised build under way on this hart (OD228)? The counters' own reading (`debug_stat` 260), apart from `promised_here`, which decides
+/// how a take is paid. Interrupts are off.
+fn building_here() -> bool {
+    kcore::pagemap::building_promised()
+        && crate::percpu::this()
+            .held
+            .with(|h| h.holds(klock::Class::Jobs))
+}
+
+/// `n` frames were taken: for a promised build's own object or run (`build`), and paid as a promised build (`promised`): counted
+/// (`debug_stat` 260, 261).
+fn note_take(n: u64, build: bool, promised: bool) {
+    if build {
+        PROMISE_TAKES.fetch_add(n, Ordering::Relaxed);
+        if promised {
+            PROMISE_COVERED.fetch_add(n, Ordering::Relaxed);
         }
     }
 }
@@ -216,6 +229,8 @@ struct Inline<'a> {
     class: Class,
     /// A promised build (OD228): paid from the headroom kept for promises.
     promised: bool,
+    /// The frame is for a promised build's own object (`note_take`; the rest of a refill's batch is not).
+    build: bool,
 }
 
 impl FrameSource for Inline<'_> {
@@ -229,7 +244,7 @@ impl FrameSource for Inline<'_> {
         };
         match promise_take(paid, crate::kmem::frame_alloc) {
             Some(pfn) => {
-                note_paid(paid);
+                note_take(1, self.build, self.promised);
                 INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
                 Some(crate::kmem::direct_base() + (pfn << 12))
             }
@@ -355,6 +370,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                 acct,
                 class: paying,
                 promised,
+                build: building_here(),
             };
             for i in 0..magazine_batch(class) {
                 let Some(a) = slab.alloc(&mut DirectMem, &mut frames, class) else {
@@ -365,6 +381,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                     // (the promise pays for the object the build needs; the rest of the batch is an ordinary refill, refused when the
                     // ordinary headroom cannot pay, so a promised build never draws the reserve for a whole batch)
                     frames.promised = false;
+                    frames.build = false;
                 } else {
                     // SAFETY: as above.
                     if !unsafe { mag.push(class, a as usize) } {
@@ -394,6 +411,7 @@ pub fn return_magazines() {
             acct,
             class: Class::R,
             promised: false,
+            build: false,
         };
         for class in 0..slab::CLASSES {
             // SAFETY: this hart's own magazines, interrupts off.
@@ -431,6 +449,7 @@ fn small_free(addr: usize) {
                 acct,
                 class: Class::R,
                 promised: false,
+                build: false,
             };
             // drain a batch, and the object being freed with it
             for _ in 0..magazine_batch(class) {
@@ -470,7 +489,7 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
         if p.is_none() {
             h.acct.unpay(n, paid);
         } else {
-            note_paid(paid);
+            note_take(n, building_here(), promised);
         }
         p
     });
@@ -868,9 +887,12 @@ pub fn promised() -> usize {
     PROMISED_HINT.load(Ordering::Relaxed)
 }
 
-/// Frames promised builds have taken from the promise since boot (OD228, `debug_stat` 260).
-pub fn promise_paid() -> u64 {
-    PROMISE_PAID.load(Ordering::Relaxed)
+/// Frames taken for promised builds since boot, and those of them paid as promised builds (OD228, `debug_stat` 260, 261).
+pub fn promise_takes() -> (u64, u64) {
+    (
+        PROMISE_TAKES.load(Ordering::Relaxed),
+        PROMISE_COVERED.load(Ordering::Relaxed),
+    )
 }
 
 /// Frames drawn from the class-N reserve now, and the most ever drawn at once (`debug_stat` 253, 254).

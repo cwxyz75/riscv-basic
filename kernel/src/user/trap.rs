@@ -511,7 +511,7 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
 /// slab could serve (refused). 253 and 254: the heap's frames drawn from the class-N reserve now, and the most at once since boot. 255: the
 /// largest heap request since boot, in bytes; 256: the runs of order `a2` asked for since boot (requests above the slabs' largest class). 257:
 /// the bytes of the early-boot arena used (its high-water mark). 258 (OD228): the heap's headroom kept for promised index leaves, in frames (238 is
-/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260: the frames promised builds took from that headroom. A frame of its own (KT13). Memory locks after the object lock, as every call
+/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised builds and those of them paid as such. A frame of its own (KT13). Memory locks after the object lock, as every call
 /// takes them.
 #[inline(never)]
 fn commit_stat(which: u64, a2: u64) -> Option<u64> {
@@ -533,7 +533,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         257 => crate::heap::arena_stats().0 as u64,
         258 => crate::heap::promised() as u64,
         259 => crate::vmofam::promised_bytes(),
-        260 => crate::heap::promise_paid(),
+        260 => crate::heap::promise_takes().0,
+        261 => crate::heap::promise_takes().1,
         _ => return None,
     })
 }
