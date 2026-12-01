@@ -301,12 +301,12 @@ impl kcore::fcache::Shared for SharedFrames {
 /// A zeroed frame (reference count 1) from this hart's cache, which refills from the leaf in batches under `PALLOC` (L16, T271). Callable under
 /// any lock but `PALLOC` itself (OD224): with `FRAME`, `JOBS` or `HEAP` held (the heap refills a slab with it inline).
 ///
-/// The frame is zeroed, all of it, before it is handed out: the cache holds the frames a process teardown has just freed, so a kernel frame
-/// would otherwise carry another owner's bytes, its user code included. Under QEMU's TCG that code is the trouble (the T315 hang): a page that
-/// held executed code keeps its translated blocks until a store overwrites each one, and until then every store to the page takes the
-/// emulator's slow path, about a microsecond each; a 2048-byte slab object fills half a frame, so the blocks in the other half lived on, and a
-/// scheduler run-queue node on such a frame made every scheduler operation a hundred times slower. Writing the whole frame retires them all
-/// (OD226).
+/// The frame is zeroed, all of it, before it is handed out: the leaf's lists are LIFO, so a refill brings the frames a process teardown has
+/// just freed, and a kernel frame would otherwise carry another owner's bytes, its user code included. Under QEMU's TCG that code is the
+/// trouble (the T315 hang): a page that held executed code keeps its translated blocks until a store overwrites each one, and until then every
+/// store to the page takes the emulator's slow path, about a microsecond each; a 2048-byte slab object fills half a frame, so the blocks in the
+/// other half lived on, and a scheduler run-queue node on such a frame made every scheduler operation a hundred times slower. Writing the whole
+/// frame retires them all (OD226).
 pub fn frame_alloc() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
     let pfn = if frames_tight() {

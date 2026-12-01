@@ -852,7 +852,8 @@ fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
 /// out again (the cache is a stack) with no byte of it left, and a 2048-byte slab object's frame, taken inline just after a dirty frame went
 /// back to the cache, is zero in the part the slab never writes (past its header, before the object: the object is the frame's second half,
 /// the header's slot the first). Under QEMU a part left as it was keeps whatever code it held translated, and every store to the page then
-/// takes the emulator's slow path: the T315 hang.
+/// takes the emulator's slow path: the T315 hang. It counts on the boot self-tests' quiet (the boot hart alone, before the scheduler and
+/// before frames can be tight): nothing else takes a frame or a 2048-byte object between its steps.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one direct-mapped frame
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn kernel_frames_come_zeroed() -> Outcome {
@@ -902,7 +903,9 @@ fn kernel_frames_come_zeroed() -> Outcome {
             (boxed, frame)
         });
         let offset = boxed.as_ptr() as u64 & 0xfff;
-        let untouched = nonzero_in(frame, kcore::slab::HEADER_BYTES as u64..2048);
+        // (read only once the box is known to be on frame `b`, a slab frame the test holds through it)
+        let untouched = (frame == b && offset == 2048)
+            .then(|| nonzero_in(frame, kcore::slab::HEADER_BYTES as u64..2048));
         drop(boxed);
         drop(first);
         crate::heap::return_magazines();
@@ -912,6 +915,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
             2048,
             "a 2048-byte object is the slab frame's second half",
         )?;
+        let untouched = untouched.flatten();
         ensure(
             untouched.is_none(),
             &format!("the slab's frame is zero between its header and its object (byte {untouched:?} is not)"),

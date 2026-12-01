@@ -50,7 +50,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kcore::frame::PAGE_SIZE;
-use kcore::pagetable::Perms;
+use kcore::pagetable::{Perms, PhysMem};
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
 use linked_list_allocator::Heap;
 
@@ -615,6 +615,10 @@ pub fn grow(bytes: usize) -> usize {
     let mut mapped = 0;
     while mapped < pages {
         let Some(f) = k.mm.db.alloc() else { break };
+        // (zeroed, as `kmem::frame_alloc` zeroes a slab's frame, OD226: the leaf's lists hold the frames a teardown has just freed, user code
+        // among them, and a heap object that writes only part of the page would leave the rest of it translated under QEMU, every store to the
+        // page then slow: T315)
+        k.mm.mem.zero_frame(f);
         let va = HEAP_WINDOW_BASE + (have + mapped * PAGE_SIZE as usize) as u64;
         if pt.map(k.mm, va, f, Perms::RW).is_err() {
             let _ = k.mm.db.dec(f);
