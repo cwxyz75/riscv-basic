@@ -59,6 +59,11 @@ fn balanced(vmos: &Vmos, jobs: &Jobs, j: JobId) {
         vmos.frames_held() <= vmos.charged_pages(),
         "no VMO holds more frames than it is charged for"
     );
+    assert_eq!(
+        kbytes(jobs, j),
+        vmos.index_bytes_of_job(j),
+        "the job's kernel bytes are the index leaves its VMOs hold (T249)"
+    );
     vmos.audit_families(false).unwrap();
 }
 
@@ -196,30 +201,53 @@ fn a_read_only_snapshot_charges_its_hidden_node_and_a_merge_brings_the_charge() 
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 6 * 4096, Access::Read)
         .unwrap();
     assert_eq!(vmos.committed_pages(ro), Some(3));
-    // a SNAPSHOT of the read-only child (from a handle without WRITE too): its frames and their charge move to the new node
-    let ro2 = child(
-        &mut vmos,
-        &mut jobs,
-        ro,
-        (0, 8),
-        j,
-        ChildMode::Snapshot,
-        false,
+    // the frames it holds now are still never writable: a region that says RW gets a read-only translation of them, and a write faults
+    let rw = BASE + 0x10_0000;
+    a.map_region(&mut vmos, rw, 8, ro, 0, Perms::RW).unwrap();
+    a.handle_fault(&mut mm, &mut vmos, &mut jobs, rw, Access::Read)
+        .unwrap();
+    let t = a.table().translate(&mm, rw).unwrap();
+    assert!(
+        !t.perms.write,
+        "a frame of a read-only child is mapped read-only"
     );
     assert_eq!(
-        vmos.charge_of(ro),
-        Some(0),
-        "the source's frames went to the node, and their charge with them"
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, rw, Access::Write),
+        Err(FaultError::Denied)
     );
-    assert_eq!(pages(&jobs, j), 3);
-    balanced(&vmos, &jobs, j);
-    let _ = vmos.release(&mut mm, &mut jobs, ro2);
-    vmos.drain_all(&mut mm, &mut jobs);
-    assert_eq!(vmos.charge_of(ro), Some(3), "merged back");
-    balanced(&vmos, &jobs, j);
+    assert_eq!(
+        vmos.frame_info(ro, 0).map(|f| f.1),
+        Some(false),
+        "it owns nothing for writing"
+    );
+    // a SNAPSHOT of the read-only child (from a handle without WRITE too): its frames and their charge (pages and index leaves) move to the new
+    // node; twice over, nothing is left behind
+    for _ in 0..2 {
+        let ro2 = child(
+            &mut vmos,
+            &mut jobs,
+            ro,
+            (0, 8),
+            j,
+            ChildMode::Snapshot,
+            false,
+        );
+        assert_eq!(
+            vmos.charge_of(ro),
+            Some(0),
+            "the source's frames went to the node, and their charge with them"
+        );
+        assert_eq!(pages(&jobs, j), 3);
+        balanced(&vmos, &jobs, j);
+        let _ = vmos.release(&mut mm, &mut jobs, ro2);
+        vmos.drain_all(&mut mm, &mut jobs);
+        assert_eq!(vmos.charge_of(ro), Some(3), "merged back");
+        balanced(&vmos, &jobs, j);
+    }
     a.destroy_user(&mut mm, &mut vmos, &mut jobs);
     let _ = vmos.release(&mut mm, &mut jobs, ro);
     vmos.drain_all(&mut mm, &mut jobs);
     assert_eq!(pages(&jobs, j), 0, "everything came back");
+    assert_eq!(kbytes(&jobs, j), 0, "the index leaves too");
     let _ = free0;
 }

@@ -627,7 +627,8 @@ impl Server {
     }
 
     /// The VMO of image file `node` (its data at `off`, `len` bytes, in the image): the one made earlier, or a new read-only PRIVATE child of the
-    /// image over the file's pages (`proto::bootimg` starts every file on a page and zeros the rest of its last page), narrowed to
+    /// image over the file's pages (`proto::bootimg` starts every file on a page and zeros the rest of its last page: the kernel builds the image, and
+    /// `init`, `sessiond` and `authd` check the padding with `parse`; memfsd reads only the table), narrowed to
     /// `FILE_VMO_RIGHTS`; an empty file's is one zero page of its own (a child cannot be empty, and the page of the image at an empty file's offset
     /// is the next file's). The error is the status to answer.
     fn file_vmo(&mut self, node: NodeId, off: u64, len: u64) -> Result<u64, i32> {
@@ -653,6 +654,8 @@ impl Server {
         }
         let r = sys::handle_replace(made.a1 as u64, FILE_VMO_RIGHTS);
         if r.status != 0 {
+            // (the handle is invalid after a replace that got past its checks; closing it covers one that did not)
+            sys::handle_close(made.a1 as u64);
             return Err(r.status);
         }
         let v = r.a1 as u64;

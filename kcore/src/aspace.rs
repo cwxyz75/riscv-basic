@@ -1834,7 +1834,9 @@ impl Vmos {
     /// `lookup_hit`, with the window the VMO itself inherits taken as `first_inherit` when given (a shrink has already cut it: the pages it cut are
     /// still charged to a RESERVE VMO until the shrink's steps credit them).
     fn lookup_hit_inh(&self, id: u64, page: u64, first_inherit: Option<u64>) -> Option<Hit> {
-        let (mut cur, mut page, mut own) = (id, page, true);
+        // (a read-only child owns nothing for writing, even a frame a merge gave it, OD213 (9): its frames are never mapped writable)
+        let own = !self.vmo(id).is_some_and(|v| v.read_only);
+        let (mut cur, mut page, mut own) = (id, page, own);
         for _ in 0..=MAX_FAMILY_DEPTH {
             let v = self.vmo(cur)?;
             match v.committed.entry(page) {
@@ -2586,9 +2588,16 @@ impl Vmos {
         let (floor, paid) = self.take_paid(child);
         let charge = self.settle_frames_paid(jobs, source, paid);
         // (a read-only source is charged for the frames it holds, and they move to the node, which the child paid for: its charge goes back)
+        // (and the index leaves it was charged one by one, its floor being 0: the node's own floor, which the child paid, covers them now)
         if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.read_only) {
             let gave = core::mem::take(&mut v.charge);
             jobs.credit(v.job, Resource::Pages, gave);
+            let leaves = v.leaves_charged();
+            jobs.credit(
+                v.job,
+                Resource::KernelBytes,
+                leaves.saturating_mul(crate::pagemap::LEAF_BYTES),
+            );
         }
         let hidden = self.place_hidden(source, kids, (floor, charge));
         self.hang_under(source, hidden, old_parent, src_pages);
