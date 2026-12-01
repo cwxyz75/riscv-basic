@@ -223,8 +223,10 @@ struct KernelLeaf;
 
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
+        // (an order past the largest is refused by the leaf; it is not shifted here)
+        let n = 1usize.checked_shl(order as u32)?;
         with_leaf(|l| {
-            let class = class_for(l, 1usize << order);
+            let class = class_for(l, n);
             l.palloc.alloc(order, class)
         })
         .flatten()

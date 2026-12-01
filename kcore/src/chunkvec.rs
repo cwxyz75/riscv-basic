@@ -345,6 +345,8 @@ impl<T> ChunkVec<T> {
     #[inline(never)]
     #[allow(clippy::question_mark)] // (a match, not `as_ref()?`: a call per access in the unoptimised kernel build)
     fn get_past_head(&self, i: usize) -> Option<&T> {
+        // (only `get`'s path past the head: with no leaves after the head, `i` is past every element)
+        debug_assert!(i >= self.head.len());
         let r: &Rest<T> = match &self.rest {
             Some(r) => r,
             None => return None, // (all head, and `i` is past it)
@@ -370,6 +372,8 @@ impl<T> ChunkVec<T> {
     #[inline(never)]
     #[allow(clippy::question_mark)] // (a match, not `as_ref()?`: a call per access in the unoptimised kernel build)
     fn get_mut_past_head(&mut self, i: usize) -> Option<&mut T> {
+        // (only `get_mut`'s path past the head, as `get_past_head`)
+        debug_assert!(i >= self.head.len());
         let ChunkVec { head, rest } = self;
         let r: &mut Rest<T> = match rest {
             Some(r) => r,
@@ -1172,6 +1176,30 @@ mod tests {
             per * (1 + mid + 2) + 3,
         ] {
             let v: ChunkVec<Big> = (0..n as u64).map(big).collect();
+            agrees_with_a_slice(&v, n);
+        }
+        // (vectors that kept their blocks after shrinking: a short head with leaves after it, empty leaves at the end, and after a trim)
+        for n in [0, 1, per - 1, per, per + 1, 2 * per + 3] {
+            let mut v: ChunkVec<Big> = ChunkVec::new();
+            for i in 0..(3 * per + 7) as u64 {
+                v.push(big(i));
+            }
+            v.truncate(n);
+            assert!(v.rest.is_some());
+            agrees_with_a_slice(&v, n);
+            v.trim(0);
+            agrees_with_a_slice(&v, n);
+            for i in n as u64..(n + per + 2) as u64 {
+                v.push(big(i)); // (and grown again into the blocks left)
+            }
+            agrees_with_a_slice(&v, n + per + 2);
+        }
+    }
+
+    /// `v`, holding `0 .. n` in order, iterates, ranges, searches and skips as a slice of them does.
+    fn agrees_with_a_slice(v: &ChunkVec<Big>, n: usize) {
+        let per = ChunkVec::<Big>::LEAF;
+        {
             let flat: Vec<u64> = (0..n as u64).collect();
             assert!(v.iter().map(|b| b.0).eq(flat.iter().copied()), "{n}");
             assert!(
