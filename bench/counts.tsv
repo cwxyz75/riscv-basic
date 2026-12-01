@@ -3,13 +3,15 @@
 # times the fix's local ratio (its count over 2b947d21's, both booted on one host under `-icount shift=0`): handle_dup_close x0.988,
 # page_fault_fresh_page x0.950, thread_create_join x0.768, futex_wake_no_waiter x0.948, channel_call_round_trip x0.739; the two it did not
 # move (channel_write_read_64, event_signal_wait: under 0.1 % locally) are CI's own. `make os-count-record` writes the `#@` lines of the
-# machine it ran on.
+# machine it ran on. T311 carried them on the same way (its count over e319854f's, both booted on one host): page_fault_fresh_page x0.9955
+# (17109 over 17187), channel_write_read_64 x1.0104 (39290 over 38884), channel_call_round_trip x1.0053 (203343 over 202262); the others moved
+# under 0.1 % locally and are kept.
 #@ machine: Linux x86_64 AMD EPYC 9V45 96-Core Processor
 #@ qemu: 11.1.3
 smp1	count_handle_dup_close	22997	instr
-smp1	count_channel_write_read_64	36872	instr
+smp1	count_channel_write_read_64	37257	instr
 smp1	count_event_signal_wait	35543	instr
-smp1	count_page_fault_fresh_page	16019	instr
+smp1	count_page_fault_fresh_page	15946	instr
 smp1	count_thread_create_join	255473	instr
 smp1	count_futex_wake_no_waiter	1218	instr
-smp1	count_channel_call_round_trip	182192	instr
+smp1	count_channel_call_round_trip	183166	instr
