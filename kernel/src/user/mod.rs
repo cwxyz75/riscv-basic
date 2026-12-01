@@ -216,7 +216,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
         1
     } else {
-        crate::arch::asid_bits()
+        crate::smp::asid_bits() // (the boot hart's, which every hart matches: T205 (4))
     });
     // (L19) the generation, for the return to user mode that holds no big lock
     trap::publish_asid_generation(s.asids.generation_cell());
@@ -447,6 +447,7 @@ pub use kobjects::*;
 pub use lifecycle::*;
 #[allow(unused_imports)]
 pub use loader::*;
+pub use syslib::publish_harts_online;
 #[allow(unused_imports)]
 pub use trap::*;
 #[allow(unused_imports)]

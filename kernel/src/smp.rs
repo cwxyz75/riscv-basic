@@ -8,7 +8,7 @@ use crate::console::Console;
 use crate::percpu::{self, IPI_RESCHED, MAX_HARTS};
 use crate::{irq, kmem, timer};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Per-hart boot stacks: 32 KiB each, like every kernel thread, with a canary at the bottom
 /// (`stack_canaries_intact` checks it).
@@ -23,6 +23,28 @@ static mut SECONDARY_STACK_TOPS: [usize; MAX_HARTS] = [0; MAX_HARTS];
 
 /// Harts found and started (including the boot hart).
 static STARTED: AtomicUsize = AtomicUsize::new(1);
+
+/// The ASID width the boot hart implements (L18), probed once before the secondaries start; 0 before.
+static ASID_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// How many bits of ASID the harts implement (every hart the same, or the boot stopped: T205 (4)); the address-space allocator hands out ASIDs
+/// from this field. 1 for a hart with none (ASIDLEN 0: correct, and slow, since every return then reinstalls).
+pub fn asid_bits() -> u32 {
+    ASID_BITS.load(Ordering::Relaxed)
+}
+
+/// A secondary's own probe of its ASID width (L18, T205 (4)): a hart with fewer bits than the boot hart would take an ASID it cannot hold
+/// for another's (two spaces sharing its truncated tag), and one with more is not what the allocator counted on: the boot stops, naming it.
+/// On the secondary's start, after its kernel table is installed, with interrupts off (`arch::asid_bits`' contract).
+fn check_asid_width() {
+    let here = crate::arch::asid_bits();
+    let boot = asid_bits();
+    assert!(
+        here == boot,
+        "harts disagree on the ASID width: {here} bits on hart {}, {boot} on the boot hart",
+        percpu::this().index.load(Ordering::Relaxed)
+    );
+}
 
 /// What a secondary hart does once it has a stack and the early table (Rust from here).
 #[no_mangle]
@@ -39,12 +61,14 @@ extern "C" fn secondary_main(hart_id: usize, index: usize) -> ! {
     // SAFETY: the kernel table maps everything this code runs from and touches (the image, the
     // direct map, the devices in use); installing it drops the early table's translations.
     unsafe { crate::arch::aspace_install(token) };
+    check_asid_width(); // (L18, T205 (4): the same ASID width as the boot hart; the kernel table is in, interrupts are off)
     timer::start();
     irq::enable_timer_interrupt();
     crate::fp::check_hart(); // (PL2: the same vector register length as the boot hart)
     crate::fp::enable_cache_block_ops_or_stop(); // (PL3)
     crate::aia::init_hart(); // (the inter-hart interrupt is a message in this hart's IMSIC file)
     percpu::this().online.store(true, Ordering::Release);
+    crate::user::publish_harts_online(); // (HT1: a hart that comes up after the data page was made counts in it too; no lock, no allocation)
     percpu::this()
         .hart_state
         .store(percpu::HART_ONLINE, Ordering::Release);
@@ -87,6 +111,9 @@ pub fn send_ipi(index: usize, reason: u32) {
 /// Returns how many harts run (the boot hart included).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn start_secondaries(boot_hart_id: usize) -> usize {
+    // (L18, T205 (4): the boot hart's ASID width, which the allocator will hand out from and every secondary must match; the kernel table is
+    // installed and interrupts are off)
+    ASID_BITS.store(crate::arch::asid_bits(), Ordering::Relaxed);
     // SAFETY: only this function writes the table, once, before any secondary starts; the stacks
     // are private statics.
     unsafe {

@@ -56,8 +56,13 @@ impl StateUnit for Unit {
 }
 
 fn run_model(seed: u64, harts: usize, threads: usize, steps: usize) -> (u32, u32) {
+    run_model_from(seed, harts, threads, steps, 0)
+}
+
+/// `run_model` with the token counter started at `first` (CNT1: a run from near `u64::MAX` crosses the counter's end).
+fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: u64) -> (u32, u32) {
     let mut rng = Rng(seed);
-    let mut tokens = Tokens::new();
+    let mut tokens = Tokens::starting_at(first);
     let mut units: Vec<Unit> = (0..harts).map(|_| Unit::new(&mut rng)).collect();
     let mut hs: Vec<FpHart> = (0..harts).map(|_| FpHart::new()).collect();
     let mut ts: Vec<FpThread> = (0..threads).map(|_| FpThread::new()).collect();
@@ -135,6 +140,38 @@ fn threads_keep_their_own_fp_state_across_traps_migration_and_sharing() {
         run_model(seed * 7919, 1, 3, 400);
         run_model(seed * 104729, 4, 6, 600);
     }
+}
+
+/// T261 A3 (CNT1): the token counter's end. Started three below `u64::MAX`, the model crosses it within a few saves: from then on every state
+/// gets the "no token" value, which matches no hart, so the registers are reloaded every time and never taken for another thread's (two
+/// threads whose tokens ran out on one hart included: one hart, two threads). Saturating instead (two states sharing `u64::MAX`) fails here.
+#[test]
+fn threads_keep_their_own_state_across_the_end_of_the_token_counter() {
+    for seed in 1..=60 {
+        run_model_from(seed * 7919, 1, 2, 400, u64::MAX - 3);
+        run_model_from(seed * 7919, 1, 3, 400, u64::MAX - 3);
+        run_model_from(seed * 104729, 4, 6, 600, u64::MAX - 3);
+    }
+    let mut t = Tokens::starting_at(u64::MAX - 1);
+    let mut th = FpThread::new();
+    assert!(!t.exhausted());
+    th.enable(&mut t);
+    assert_eq!(th.token(), Some(u64::MAX), "the last value is issued once");
+    assert!(t.exhausted());
+    let mut th2 = FpThread::new();
+    th2.enable(&mut t);
+    assert_eq!(th2.token(), Some(kcore::fp::NO_TOKEN), "then no token");
+    let mut rng = Rng(3);
+    let mut unit = Unit::new(&mut rng);
+    let mut hart = FpHart::new();
+    hart.return_to_user(&th2, &mut unit);
+    assert!(!hart.holds(&th2), "a state with no token is never held");
+    hart.return_to_user(&th2, &mut unit);
+    assert_eq!(unit.loads, 2, "so it is loaded at every return");
+    // a unit that holds the thread's state unsaved (the frame says dirty) is not overwritten, token or not
+    unit.regs.f[1] = 99;
+    hart.return_to_user_unsaved(&th2, &mut unit, true);
+    assert_eq!((unit.loads, unit.regs.f[1]), (2, 99));
 }
 
 #[test]

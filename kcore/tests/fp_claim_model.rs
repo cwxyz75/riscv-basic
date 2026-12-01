@@ -72,9 +72,14 @@ fn garbage(rng: &mut Rng) -> FpRegs {
 }
 
 fn run(seed: u64, nh: usize, nt: usize, steps: usize) {
+    run_from(seed, nh, nt, steps, 0);
+}
+
+/// `run` with the token counter started at `first` (CNT1: past its end every state gets `NO_TOKEN`, which no hart holds).
+fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
     let mut rng = Rng(seed);
     let cells = Cells(RefCell::new(vec![(0, 0); nh]));
-    let mut tokens = Tokens::new();
+    let mut tokens = Tokens::starting_at(first);
     let mut units: Vec<Unit> = (0..nh)
         .map(|_| Unit {
             regs: garbage(&mut rng),
@@ -330,6 +335,28 @@ fn claims_keep_every_thread_on_its_own_registers_and_no_token_stale() {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, 1, 3, 400);
         run(seed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) | 1, 2, 4, 500);
         run(seed.wrapping_mul(0x1656_67B1_9E37_79F9) | 1, 4, 6, 600);
+    }
+}
+
+/// CNT1 (T261): the claim protocol across the end of the token counter: a run from three tokens before the end, so nearly every state has
+/// `NO_TOKEN`; the claims still keep every thread on its own registers (I3, I4).
+#[test]
+fn claims_hold_across_the_end_of_the_token_counter() {
+    for seed in 1..=200u64 {
+        run_from(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            2,
+            4,
+            500,
+            u64::MAX - 3,
+        );
+        run_from(
+            seed.wrapping_mul(0x1656_67B1_9E37_79F9) | 1,
+            4,
+            6,
+            600,
+            u64::MAX - 3,
+        );
     }
 }
 

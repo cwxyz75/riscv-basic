@@ -58,7 +58,7 @@ fn has_sv39(cpu: &Node) -> bool {
 }
 
 /// Is this node a hart (`device_type = "cpu"` under `/cpus`)?
-fn is_cpu(n: &Node) -> bool {
+pub(crate) fn is_cpu(n: &Node) -> bool {
     n.path.starts_with("/cpus/")
         && n.prop("device_type")
             .is_some_and(|v| v.split(|&b| b == 0).next() == Some(b"cpu"))

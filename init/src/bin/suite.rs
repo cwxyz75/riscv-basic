@@ -2907,6 +2907,27 @@ fn programs_are_placed_at_random() -> Outcome {
     Ok(())
 }
 
+/// How many bytes one `cbo.zero` clears (T261 B1: the machine's own answer to the data page's `cboz_block`): a buffer of ones, one `cbo.zero`
+/// in its middle, the zeroed run counted and checked to be one aligned block around the address. `None` if what it cleared is not that.
+fn cbo_zero_bytes() -> Option<usize> {
+    let mut buf = vec![0xffu8; 16384];
+    let mid = buf.as_mut_ptr() as usize + 8192 + 24; // (not aligned to any block: the block that holds it is cleared)
+                                                     // SAFETY: `cbo.zero` zeroes the naturally aligned cache block that holds `mid` (Zicboz, enabled for user mode by the kernel, PL3), of the
+                                                     // size the device tree declares for every hart, which the caller checked is at most 4 KiB: it lies inside `buf`, 8 KiB from either end.
+    unsafe { core::arch::asm!("cbo.zero 0({p})", p = in(reg) mid) };
+    let base = buf.as_ptr() as usize;
+    let zeros: Vec<usize> = (0..buf.len()).filter(|&i| buf[i] == 0).collect();
+    let (&first, &last) = (zeros.first()?, zeros.last()?);
+    let n = last - first + 1;
+    let start = base + first;
+    (zeros.len() == n
+        && n.is_power_of_two()
+        && start.is_multiple_of(n)
+        && start <= mid
+        && mid < start + n)
+        .then_some(n)
+}
+
 /// AB7: the system library is mapped into every process at a place of its own, text read-only and executable and a read-only data page after it; the first thread
 /// has its base in `a2`; the data page holds what the kernel put there; and `clock_get` is computed in user mode, with no trap.
 fn the_system_library_is_in_every_process() -> Outcome {
@@ -2924,6 +2945,23 @@ fn the_system_library_is_in_every_process() -> Outcome {
     ensure!(
         page.time_base <= sys::debug_stat(6),
         "the clock's zero is not later than now"
+    );
+    // T261 B1 (OD158 (4)): the cache-block sizes are the device tree's, and the machine agrees: one `cbo.zero` clears exactly `cboz_block`
+    // bytes, aligned (the instruction is the oracle; the probe's buffer holds blocks up to 4 KiB)
+    ensure!(
+        page.cbom_block.is_power_of_two() && page.cbom_block >= 4,
+        "cbom_block {}",
+        page.cbom_block
+    );
+    ensure!(
+        page.cboz_block.is_power_of_two() && (4..=4096).contains(&page.cboz_block),
+        "cboz_block {}",
+        page.cboz_block
+    );
+    ensure_eq!(
+        cbo_zero_bytes(),
+        Some(page.cboz_block as usize),
+        "the bytes one cbo.zero clears against cboz_block"
     );
     // its mappings: the text (read, execute) at the base, and the data page (read only) behind it
     let (text_start, text_end) = rt::library::text();
@@ -3000,33 +3038,210 @@ fn the_system_library_is_in_every_process() -> Outcome {
             bases.len()
         );
     }
-    // `clock_get` through the library never enters the kernel; the same call through the raw entry does (the control)
+    Ok(())
+}
+
+/// OD158 (3), T313: `clock_get` is the system library's alone. 1000 calls through the library make no kernel entry: the kernel answers the
+/// old number BAD_SYSCALL now and counts every refusal of it (`debug_stat` 131, which counts only the two old numbers), so a library clock that trapped would both fail and move the
+/// count; the same number through the raw entry is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
+/// is the `time` counter, the clock's zero is the page's `time_base`).
+fn the_library_clock_makes_no_kernel_entry() -> Outcome {
     let before = sys::debug_stat(131);
+    let mut last = 0u64;
     for _ in 0..1000 {
-        core::hint::black_box(sys::clock_get());
+        let r = rt::syscall(rt::abi::syscall::CLOCK_GET, [0; 6]); // (through the library's wrapper, as `sys::clock_get`, with its status)
+        ensure_eq!(r.status, 0, "clock_get through the library");
+        let t = r.a1 as u64;
+        ensure!(t >= last, "the clock went back: {last} then {t}");
+        last = t;
     }
     ensure_eq!(
         sys::debug_stat(131),
         before,
-        "1000 clock_get calls entered the kernel"
+        "1000 clock_get calls reached the kernel's refusal of its old number"
     );
     for _ in 0..10 {
-        core::hint::black_box(rt::library::raw(rt::abi::syscall::CLOCK_GET, [0; 6]));
+        ensure_eq!(
+            st(rt::library::raw(rt::abi::syscall::CLOCK_GET, [0; 6])),
+            Some(S::BadSyscall),
+            "the kernel has no clock_get of its own"
+        );
     }
     ensure_eq!(
         sys::debug_stat(131),
         before + 10,
-        "the control: ten raw calls entered it ten times"
+        "the control: ten raw calls were refused and counted"
     );
-    // and the two clocks agree
-    let (a, b) = (
-        sys::clock_ns(),
-        rt::library::raw(rt::abi::syscall::CLOCK_GET, [0; 6]).a1 as u64,
+    ensure_eq!(
+        st(rt::library::raw(rt::abi::syscall::PORT_WAIT, [0; 6])),
+        Some(S::BadSyscall),
+        "nor a port_wait of its own (the library wraps port_wait_many)"
     );
+    // the library's clock and the `time` counter agree: the counter read before and after brackets the clock
+    let page = rt::library::page().ok_or_else(|| detail("read the data page"))?;
+    let to_ns = |ticks: u64| {
+        ((u128::from(ticks - page.time_base) * u128::from(page.time_mult)) >> page.time_shift)
+            as u64
+    };
+    let t0 = sys::debug_stat(6);
+    let c = sys::clock_ns();
+    let t1 = sys::debug_stat(6);
     ensure!(
-        b >= a && b - a < 50_000_000,
-        "the user-mode clock ({a}) and the kernel's ({b}) agree"
+        to_ns(t0) <= c && c <= to_ns(t1),
+        "the library's clock ({c}) lies between the counter's readings ({} and {})",
+        to_ns(t0),
+        to_ns(t1)
     );
+    Ok(())
+}
+
+/// A child's exit code once it has ended (waited for up to `ticks`).
+fn exit_code_of(p: u64, ticks: u64) -> Result<i64, Detail> {
+    wait_ended(p, ticks)?;
+    Ok(sys::process_info(p).a1 as i64)
+}
+
+/// T261 A5 (CNT1, OD158 (2)): the end-of-range counter boot's one test (`shard=e`, `make os-ktest-counters-end`, a soak target), with the kernel's
+/// counters started near their ends (`ff=` on the kernel line, which the harness checks through `##FF`). In order: processes that keep FP and vector
+/// patterns across preemption run with the token counters at their end (each state then gets the token that matches nothing, so it is always
+/// reloaded: the kernel's test after the suite checks the counters did end); a VMO family's slots are reused past the end of their generation
+/// and new families past the end of the tags' (every child and every family reads back what was written into it); user threads are made until
+/// thread creation is refused with NO_MEMORY at the thread ids' margin (each made thread ran and ended, and the job's thread count comes back),
+/// after which a process that would need a thread is refused at its start; and last, objects are made until creation is refused at the koid's end,
+/// and stays refused. No other boot runs it: it uses the counters up.
+fn counters_refuse_at_their_end() -> Outcome {
+    // (FP and vector state, private to each thread and process, with the tokens at their end)
+    let mut kids = Vec::new();
+    for seed in 1..=2u64 {
+        kids.push((launch(60 | (seed << 16))?.0, "an FP process"));
+        kids.push((launch(92 | (seed << 16))?.0, "a vector process"));
+    }
+    kids.push((launch(62)?.0, "an FP process of three threads"));
+    kids.push((launch(94)?.0, "a vector process of three threads"));
+    for (p, what) in kids {
+        let code = exit_code_of(p, 6000)?;
+        sys::handle_close(p);
+        ensure_eq!(code, 0, "{} kept its own registers", what);
+    }
+    // (a family's slots across the end of their generation, and families across the end of the tags')
+    let parent = vmo(1)?;
+    ensure_eq!(
+        st(sys::vmo_write(parent, 0, b"end".as_ptr(), 3)),
+        Some(S::Ok),
+        "write the parent"
+    );
+    for round in 0..40u32 {
+        let c = ok(
+            sys::vmo_create_child(parent, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+            "a child of the parent",
+        )?
+        .a1 as u64;
+        let mut got = [0u8; 3];
+        sys::vmo_read(c, 0, got.as_mut_ptr(), 3);
+        ensure_eq!(&got, b"end", "child {round} reads the parent's bytes");
+        sys::handle_close(c);
+    }
+    for round in 0..40u32 {
+        let v = vmo(1)?;
+        let b = round.to_le_bytes();
+        sys::vmo_write(v, 8, b.as_ptr(), 4);
+        let mut got = [0u8; 4];
+        sys::vmo_read(v, 8, got.as_mut_ptr(), 4);
+        ensure_eq!(got, b, "family {round} reads back what was written");
+        sys::handle_close(v);
+    }
+    // (user threads until the thread ids' margin)
+    let root = root_job()?;
+    let me = me()?;
+    let base = job_use(root, 1)?.0;
+    let rec = spawn_rec(spawn_probe);
+    let mut made = 0u64;
+    loop {
+        let r = sys::thread_spawn(me, &rec);
+        if st(r) == Some(S::NoMemory) {
+            break;
+        }
+        ensure_eq!(r.status, 0, "thread_spawn after {made} threads");
+        wait_signal(r.a1 as u64, sig::TERMINATED, 500, "a thread ended")?;
+        sys::handle_close(r.a1 as u64);
+        made += 1;
+        ensure!(
+            made < 20_000,
+            "20000 threads and no refusal: the boot's thread ids are not near their end"
+        );
+    }
+    ensure!(
+        made > 0,
+        "the first thread was refused: the boot left no ids for the test"
+    );
+    println!("counters_refuse_at_their_end: {made} threads, then NO_MEMORY");
+    ensure_eq!(
+        st(sys::thread_spawn(me, &rec)),
+        Some(S::NoMemory),
+        "and refused again"
+    );
+    usage_settles(root, 1, base, 1000)?;
+    // a process that needs a thread is refused at its start, with nothing charged for the thread
+    let p = proc_create()?;
+    let code = vmo(2)?;
+    let data = vmo(1)?;
+    ensure_eq!(
+        st(sys::process_map(p, code, 0x2_0000, 0, 8192, PF_R | PF_X)),
+        Some(S::Ok),
+        "map some code"
+    );
+    ensure_eq!(
+        st(sys::process_map(p, data, 0x4_0000, 0, 4096, PF_R | PF_W)),
+        Some(S::Ok),
+        "and some data"
+    );
+    let (mine, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::process_start(p, 0x2_0000, 0x4_1000, theirs, 0)),
+        Some(S::NoMemory),
+        "process_start with no thread id left"
+    );
+    for h in [p, code, data, mine, theirs] {
+        sys::handle_close(h);
+    }
+    usage_settles(root, 1, base, 1000)?;
+    // (objects until the koid's end; nothing is reused, so it stays refused)
+    let mut events = 0u64;
+    loop {
+        let r = sys::event_create();
+        if st(r) == Some(S::NoMemory) {
+            break;
+        }
+        ensure_eq!(r.status, 0, "event_create after {events} events");
+        sys::handle_close(r.a1 as u64);
+        events += 1;
+        ensure!(
+            events < 200_000,
+            "200000 events and no refusal: the boot's koids are not near their end"
+        );
+    }
+    println!("counters_refuse_at_their_end: {events} more objects, then NO_MEMORY");
+    ensure_eq!(
+        st(sys::event_create()),
+        Some(S::NoMemory),
+        "an event, again"
+    );
+    ensure_eq!(st(sys::process_create()), Some(S::NoMemory), "a process");
+    ensure_eq!(st(sys::vmo_create(1)), Some(S::NoMemory), "a VMO");
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            parent,
+            0,
+            4096,
+            0,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::NoMemory),
+        "a child of a VMO made before the end"
+    );
+    sys::handle_close(parent);
+    sys::handle_close(me);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -19219,12 +19434,21 @@ fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
         Some(S::Ok),
         "already online: nothing to do"
     );
+    // T236 (HT1): the data page's `harts_online` is live: it follows every change, read by this user thread before, during and after
+    let online = || rt::library::page().map(|p| p.harts_online);
+    ensure_eq!(online(), Some(n), "harts_online at the start");
     for i in 1..n {
         ensure_eq!(st(sys::hart_set_online(res, i, 0)), Some(S::Ok), "offline");
         ensure_eq!(
             ok(sys::hart_info(res, i), "hart_info")?.a1,
             0,
             "offline reads back"
+        );
+        ensure_eq!(
+            online(),
+            Some(n - i),
+            "harts_online after hart {} went offline",
+            i
         );
     }
     // (with the others offline, hart 0 is the last)
@@ -19248,7 +19472,14 @@ fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
             2,
             "online reads back"
         );
+        ensure_eq!(
+            online(),
+            Some(i + 1),
+            "harts_online after hart {} came back",
+            i
+        );
     }
+    ensure_eq!(online(), Some(n), "harts_online at the end");
     Ok(())
 }
 
@@ -28171,6 +28402,14 @@ pub fn app_main() -> i32 {
             the_system_library_is_in_every_process,
         ),
         (
+            "the_library_clock_makes_no_kernel_entry",
+            the_library_clock_makes_no_kernel_entry,
+        ),
+        (
+            "counters_refuse_at_their_end",
+            counters_refuse_at_their_end,
+        ),
+        (
             "debug_calls_need_a_debug_resource",
             debug_calls_need_a_debug_resource,
         ),
@@ -29245,6 +29484,8 @@ pub fn app_main() -> i32 {
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
     const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
+    // The end-of-range counter boot (`shard=e`, 6; T261 A5): one test, which uses the counters up.
+    const END_OF_RANGE: &str = "counters_refuse_at_their_end";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
@@ -29267,6 +29508,12 @@ pub fn app_main() -> i32 {
             continue;
         }
         if (shard == 5) != (*name == EXHAUST) {
+            continue;
+        }
+        // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it
+        if (shard == 6 && *name != END_OF_RANGE && *name != PREREQ_OF_B)
+            || (shard != 6 && *name == END_OF_RANGE)
+        {
             continue;
         }
         // the kernel-only boot (`shard=k`, KT1): the Kernel tests, which need no network (`init/ktests.txt`)

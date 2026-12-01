@@ -84,6 +84,7 @@ pub fn init_timebase() {
 /// read from the device tree's `cpu` nodes (every hart is listed, so the boot hart checks them all). Ends in `##PANIC missing extension
 /// <name> (hart <id>)`, which the harness expects on a CPU without the profile (`make os-boot-test-cpu-neg`).
 #[allow(clippy::panic)] // INVARIANT: boot-time refusal by design: a kernel that cannot rely on its extensions must not run
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot hart, once)
 pub fn require_extensions() {
     let Some(blob) = dtb_blob() else {
         panic!("missing extension: no device tree to read the harts' extensions from");
@@ -94,6 +95,42 @@ pub fn require_extensions() {
     if let Some((hart, name)) = kcore::isa::missing_extensions(&nodes).first() {
         panic!("missing extension {name} (hart {hart}): the kernel requires RVA23S64 and the AIA (OD127)");
     }
+    // OD158 (4), T261 B1: the cache-block sizes the system library's data page publishes, the same on every hart, or no boot
+    match kcore::fdt::cache_block_sizes(&nodes) {
+        Ok(b) => {
+            CACHE_BLOCKS[0].store(b.cbom, Ordering::Relaxed);
+            CACHE_BLOCKS[1].store(b.cboz, Ordering::Relaxed);
+        }
+        Err(kcore::fdt::CacheBlockError::NoHarts) => {
+            panic!("cache-block size: the device tree describes no hart")
+        }
+        Err(kcore::fdt::CacheBlockError::Missing { hart, prop }) => {
+            panic!("cache-block size: hart {hart} has no usable {prop} (OD158: every hart must declare it)")
+        }
+        Err(kcore::fdt::CacheBlockError::Differ {
+            hart,
+            prop,
+            size,
+            first,
+        }) => panic!(
+            "cache-block size: hart {hart} declares {prop} = {size}, the first hart {first} (OD158: the harts must agree)"
+        ),
+    }
+}
+
+/// The cache-block sizes of `cbo.clean`/`cbo.flush`/`cbo.inval` and of `cbo.zero` in bytes, from the device tree (`require_extensions` read
+/// them at boot; 0 before).
+static CACHE_BLOCKS: [core::sync::atomic::AtomicU32; 2] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
+
+/// `(cbom, cboz)`: the cache-block sizes every hart declares (OD158 (4)), as the data page publishes them.
+pub fn cache_blocks() -> (u32, u32) {
+    (
+        CACHE_BLOCKS[0].load(Ordering::Relaxed),
+        CACHE_BLOCKS[1].load(Ordering::Relaxed),
+    )
 }
 
 /// Where the tree's `/chosen` properties the kernel reads after boot lie in the blob, as `(offset, length)` pairs found once by `init_chosen` (the
@@ -187,7 +224,8 @@ pub fn boot_arg_value(name: &str) -> Option<alloc::string::String> {
 }
 
 /// Test builds only (`ff=<name>:<value>,...` on the kernel line, AB3): the value a counter starts at, so a boundary is crossed in a few steps.
-/// Names: `tid`, `koid`, `objgen`, `handlegen`, `fptoken`. Values are decimal or `0x` hex, with `_` allowed.
+/// Names: `tid`, `koid`, `objgen`, `handlegen`, `fptoken`, `vmogen` (the first generation of every VMO family's slots, 16 bits: a larger value is the last) and `vmotag` (the
+/// first generation of the family tags' slots, 12 bits: a larger value is the last). Values are decimal or `0x` hex, with `_` allowed.
 pub fn ff_value(name: &str) -> Option<u64> {
     if crate::RELEASE {
         return None;
@@ -207,7 +245,15 @@ pub fn ff_value(name: &str) -> Option<u64> {
 }
 
 /// The names `ff_value` knows.
-const FF_NAMES: [&str; 5] = ["tid", "koid", "objgen", "handlegen", "fptoken"];
+const FF_NAMES: [&str; 7] = [
+    "tid",
+    "koid",
+    "objgen",
+    "handlegen",
+    "fptoken",
+    "vmogen",
+    "vmotag",
+];
 
 /// Test builds only: a line saying what `ff=` asked for and what the kernel understood, so a run that was meant to start counters near their end
 /// cannot pass vacuously on a typo or a dropped boot argument (T189): `##FF tid=0x... koid=0x...` for the values it parsed, `##FF error ...` for

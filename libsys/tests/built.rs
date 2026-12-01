@@ -45,6 +45,42 @@ fn the_retired_calls_are_stubs_that_never_enter_the_kernel() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// OD158 (3), T313: the kernel answers neither `clock_get` nor `port_wait` any more. `sys_clock_get` (and `sys_abi_version`) make no kernel
+/// entry, and the check refuses one that does; `sys_port_wait` is a wrapper that enters the kernel once, with `port_wait_many`'s number.
+#[test]
+fn the_library_answers_clock_get_itself_and_wraps_port_wait() {
+    let dir = std::env::temp_dir().join(format!("libsys-test-t313-{}", std::process::id()));
+    let good = build::build(&dir).unwrap();
+    let len = libsys::image::image_len(&good).unwrap();
+    let img = Image::new(&good[..len]).unwrap();
+    let code = |name: &str| {
+        let s = img.lookup(name).unwrap();
+        good[s.value as usize..(s.value + s.size) as usize].to_vec()
+    };
+    let ecalls = |c: &[u8]| {
+        c.windows(4)
+            .step_by(2)
+            .filter(|w| *w == [0x73, 0, 0, 0])
+            .count()
+    };
+    assert_eq!(ecalls(&code("sys_clock_get")), 0);
+    assert_eq!(ecalls(&code("sys_port_wait")), 1);
+    let src = build::source();
+    let wrapper = &src[src.find("sys_port_wait:\n").unwrap()..];
+    let wrapper = &wrapper[..wrapper.find(".size").unwrap()];
+    assert!(
+        wrapper.contains(&format!("li a7, {}\n", abi::syscall::PORT_WAIT_MANY))
+            && !wrapper.contains(&format!("li a7, {}\n", abi::syscall::PORT_WAIT)),
+        "{wrapper}"
+    );
+    // a clock that traps is refused: an `ecall` where `sys_clock_get` starts
+    let at = img.lookup("sys_clock_get").unwrap().value as usize;
+    let mut bad = good.clone();
+    bad[at..at + 4].copy_from_slice(&[0x73, 0, 0, 0]);
+    assert!(build::check(&bad).is_err());
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn a_check_refuses_a_relocation_tag_and_a_missing_symbol() {
     let dir = std::env::temp_dir().join(format!("libsys-test-neg-{}", std::process::id()));

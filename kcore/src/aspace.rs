@@ -1257,9 +1257,10 @@ impl Vmos {
         self.slots.len() - 1
     }
 
-    /// For tests (CNT1): slots made from now on start at generation `gen`, so the retirement of an exhausted slot is reached in a few reuses.
+    /// For tests (CNT1; `ff=vmogen` in the kernel): slots made from now on start at generation `gen` (at most the store's last, 16 bits in a
+    /// family's), so the retirement of an exhausted slot is reached in a few reuses.
     pub fn set_first_generation(&mut self, gen: u32) {
-        self.first_gen = gen;
+        self.first_gen = gen.min(self.gen_max());
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was bounds-checked by `get`

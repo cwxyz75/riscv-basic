@@ -217,9 +217,18 @@ fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) ->
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store, made once)
 pub fn init(zero: Option<Pfn>, dma_cap: u64) {
     DMA_CAP.store(dma_cap, Ordering::Relaxed);
+    // AB3, T261 (test builds): the generations start near their ends, `ff=vmogen:..` for every family's VMO slots and `ff=vmotag:..` for
+    // the families' tags, so the end-of-range boot reaches their retirement in a few creations (CNT1)
+    if let Some(n) = crate::dtb::ff_value("vmogen") {
+        FIRST_VMO_GEN.store(u32::try_from(n).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+    let mut tags = FamSlots::new();
+    if let Some(n) = crate::dtb::ff_value("vmotag") {
+        tags.set_first_generation(u32::try_from(n).unwrap_or(u32::MAX));
+    }
     *VOID.lock() = Some(Vmos::new_family(VOID_TAG, 0, None));
     *STORE.lock() = Some(Store {
-        tags: FamSlots::new(),
+        tags,
         cells: ChunkVec::new(),
         copies: ChunkVec::new(),
         drains: ChunkVec::new(),
@@ -286,7 +295,13 @@ fn make_cell(tag: u32, zero: Option<Pfn>) -> Option<CellPtr> {
 #[inline(never)]
 fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
     *cell.store.get_mut() = Some(Vmos::new_family(cell.tag, key, zero));
+    if let Some(v) = cell.store.get_mut().as_mut() {
+        v.set_first_generation(FIRST_VMO_GEN.load(Ordering::Relaxed));
+    }
 }
+
+/// The generation every family's VMO slots start at (0, except in a test build booted with `ff=vmogen:..`, set once by `init`).
+static FIRST_VMO_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// The cell of the family of `id` (by its tag), pinned; `None` if no family has that tag now.
 fn lookup(id: u64) -> Option<CellPtr> {
