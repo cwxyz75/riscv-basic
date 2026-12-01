@@ -199,7 +199,9 @@ pub enum Deq {
 pub struct PrioQueues {
     levels: Vec<BTreeMap<u64, Tid>>,
     mask: u64,
-    at: BTreeMap<Tid, (Prio, u64)>,
+    /// Each queued thread's place: its level in the top byte, its sequence number below (one word, so the index's nodes stay in a small size
+    /// class: the scheduler's records are charged per thread, `THREAD_RECORD_BYTES`).
+    at: BTreeMap<Tid, u64>,
     /// The sequence number the next push to the back takes (counting up from the middle of the range), and to the front (counting down).
     next_back: u64,
     next_front: u64,
@@ -217,8 +219,8 @@ impl PrioQueues {
             levels: (0..=PRIO_MAX as usize).map(|_| BTreeMap::new()).collect(),
             mask: 0,
             at: BTreeMap::new(),
-            next_back: 1 << 63,
-            next_front: (1 << 63) - 1,
+            next_back: 1 << 55,
+            next_front: (1 << 55) - 1,
         }
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
@@ -226,15 +228,15 @@ impl PrioQueues {
         self.remove(t); // (a thread is queued once: a second push moves it)
         self.levels[p as usize].insert(seq, t);
         self.mask |= 1 << p;
-        self.at.insert(t, (p, seq));
+        self.at.insert(t, (u64::from(p) << 56) | seq);
     }
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^63 pushes would take centuries
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
     pub fn push_back(&mut self, p: Prio, t: Tid) {
         let seq = self.next_back;
         self.next_back += 1;
         self.put(p, t, seq);
     }
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^63 pushes would take centuries
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
     pub fn push_front(&mut self, p: Prio, t: Tid) {
         let seq = self.next_front;
         self.next_front -= 1;
@@ -263,9 +265,10 @@ impl PrioQueues {
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
     pub fn remove(&mut self, t: Tid) -> bool {
-        let Some((p, seq)) = self.at.remove(&t) else {
+        let Some(place) = self.at.remove(&t) else {
             return false;
         };
+        let (p, seq) = ((place >> 56) as Prio, place & ((1 << 56) - 1));
         if self.at.is_empty() {
             self.at = BTreeMap::new();
         }
