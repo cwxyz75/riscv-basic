@@ -438,9 +438,10 @@ impl HandleTable {
     /// The objects of the handles in slots `from .. to` (a root scan a slice at a time: a handle made or moved while it goes shades its own object,
     /// so a slot the scan has passed or not reached makes no difference).
     pub fn objects_in(&self, from: usize, to: usize) -> impl Iterator<Item = ObjId> + '_ {
-        // (by index: a skip over the blocks would walk them, and a scan in slices would be quadratic)
-        (from..to.min(self.slots.len()))
-            .filter_map(move |i| self.slots.get(i).and_then(|s| s.entry.map(|e| e.obj)))
+        // (started at `from`'s place, no walk over the blocks before it, then a block at a time: KT5)
+        self.slots
+            .iter_range(from, to)
+            .filter_map(|s| s.entry.map(|e| e.obj))
     }
 
     /// Every live handle value in this table (for tests and audits).

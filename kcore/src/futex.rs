@@ -274,6 +274,9 @@ impl<B: Buckets> FutexTable<B> {
     ) -> Result<usize, NoMem> {
         self.buckets.with(bucket_of(key), |f| {
             let woken = f.wake(key, count)?;
+            if woken.is_empty() {
+                return Ok(0); // (no sleeper, the common wake: no walk of the blocks, KT5)
+            }
             woken.slices().filter(|s| !s.is_empty()).for_each(&mut then);
             Ok(woken.len())
         })

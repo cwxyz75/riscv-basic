@@ -279,6 +279,11 @@ fn a_lock_can_be_released_out_of_order() {
     h.pop(Class::Futex, 0); // a guard dropped before the later ones
     assert_eq!(h.len(), 2);
     assert!(h.holds(Class::Procs) && h.holds(Class::Heap) && !h.holds(Class::Futex));
+    // (`holds_either` is the two `holds` in one pass)
+    assert!(
+        h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::Procs, Class::Futex)
+    );
+    assert!(!h.holds_either(Class::Futex, Class::Obj));
     assert!(
         h.check(Class::Futex, 0).is_err(),
         "FUTEX under HEAP is still wrong"

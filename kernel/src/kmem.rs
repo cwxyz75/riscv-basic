@@ -136,6 +136,16 @@ fn class_now() -> Class {
     }
 }
 
+/// The class of a request of `n` frames from the leaf, asked of the hart only where it decides (under `PALLOC`): with `n` frames free above the
+/// floor, the leaf serves class R and class N alike, so a fault's frame does not pay for the hart's question (KT5).
+fn class_for(l: &Leaf, n: usize) -> Class {
+    if l.palloc.free_count() >= n.saturating_add(l.palloc.floor()) {
+        Class::R
+    } else {
+        class_now()
+    }
+}
+
 /// The class-N reserve in frames (OD223, T271 PR B; `kcore::limits::class_n_reserve_frames`), set once by the frame ledger's `init` (0 until
 /// then: nothing is refused at the leaf before the commit limit exists), and the frames the heap has drawn from it (`heap`'s account, set under
 /// `HEAP` as it changes). The leaf's floor is the first less the second, so a class-R take a commit promised is never refused for a frame class
@@ -213,12 +223,18 @@ struct KernelLeaf;
 
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
-        let class = class_now();
-        with_leaf(|l| l.palloc.alloc(order, class)).flatten()
+        with_leaf(|l| {
+            let class = class_for(l, 1usize << order);
+            l.palloc.alloc(order, class)
+        })
+        .flatten()
     }
     fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
-        let class = class_now();
-        with_leaf(|l| l.palloc.alloc_contiguous(n, class)).flatten()
+        with_leaf(|l| {
+            let class = class_for(l, n);
+            l.palloc.alloc_contiguous(n, class)
+        })
+        .flatten()
     }
     fn free(&mut self, pfn: Pfn, order: usize) {
         with_leaf(|l| l.palloc.free(pfn, order));

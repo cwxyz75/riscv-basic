@@ -236,6 +236,12 @@ impl World {
             self.vmos.recount(),
             "{ctx}: the running totals"
         );
+        // (the one-walk recount a debug kernel runs at a section's end is the three walks of their own)
+        assert_eq!(
+            self.vmos.recount(),
+            self.vmos.recount_by_walks(),
+            "{ctx}: the recount's one walk"
+        );
     }
 }
 
@@ -946,6 +952,11 @@ fn the_running_totals_agree_with_a_recount() {
                 vmos.totals(),
                 vmos.recount(),
                 "step {step}: the running totals"
+            );
+            assert_eq!(
+                vmos.recount(),
+                vmos.recount_by_walks(),
+                "step {step}: the recount's one walk"
             );
         }
     }

@@ -191,7 +191,11 @@ impl<K: Ord + Copy, V> FMap<K, V> {
             c.last()
                 .is_some_and(|e| if strict { e.0 <= *k } else { e.0 < *k })
         });
-        match self.chunks.get(ci) {
+        // (past the last chunk said without a lookup: the table's out-of-line path costs a call, KT5)
+        match (ci < self.chunks.len())
+            .then(|| self.chunks.get(ci))
+            .flatten()
+        {
             None => (self.chunks.len(), 0),
             Some(c) => (
                 ci,
