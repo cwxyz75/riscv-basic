@@ -458,7 +458,8 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64
             let mut gone = kcore::aspace::Gone::new();
             let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, &mut gone);
             crate::smp::shootdown_harts(ran);
-            // (the references of the regions that went, after the shootdown: a VMO's last frees its frames, TLB2)
+            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
+                               // (the references of the regions that went, after the shootdown: a VMO's last frees its frames, TLB2)
             gone.release(&mut mem);
             done
         };
@@ -477,6 +478,7 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64
             let mut f_g = kmem::frames();
             let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
             crate::smp::shootdown_harts(ran);
+            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
             done
         };
         irq::restore(was);
@@ -494,6 +496,7 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64
             aspace.finish_destroy_user(f_g.mm());
             crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
             crate::smp::shootdown_harts(ran);
+            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
         }
         irq::restore(was);
     }

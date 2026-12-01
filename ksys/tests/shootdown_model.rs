@@ -222,6 +222,12 @@ impl World {
     /// Every hart that runs process 2 (`harts.ran`) installs its space, which puts it in the space's `ran_on` first, then walks its table and caches every
     /// translation in it (the pessimistic TLB: it keeps whatever it ever saw). A hart outside `ran` never runs it and caches nothing.
     fn every_hart_caches_everything(&mut self) {
+        // (each round starts from a clean slate, as if every hart had gone offline and come back: flushed, and out of the set. Otherwise the set is sticky
+        // and the rounds drift to every hart in it, and the model stops telling a narrow set from a broadcast)
+        for h in 0..HARTS {
+            self.harts.tlb[h].clear();
+            self.procs[&2].aspace.ran_on().forget(h);
+        }
         if !self.harts.skip_note {
             for &h in &self.harts.ran {
                 self.procs[&2].aspace.ran_on().note(h);

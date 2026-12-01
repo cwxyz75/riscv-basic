@@ -388,18 +388,14 @@ fn remote_rfence(fid: usize, what: &str, only: u64) -> u64 {
     // every other hart wanted and online, as the (mask, base) groups the firmware wants: one call per group of 64 ids, not per hart. No array: the first
     // hart of a group makes the call for the whole group (this runs on the deepest kernel path, the reap on a fresh thread: T173)
     let id_of = |i: usize| percpu::hart(i).hart_id.load(Ordering::Relaxed);
-    let wanted = |i: usize| {
-        i != me
-            && i < 64
-            && only & (1u64 << i) != 0
-            && percpu::hart(i).online.load(Ordering::Acquire)
-    };
+    // one read of the online set for the whole call: a hart that comes online part-way must not make another look covered by a group it was not in
+    let set = online_mask() & only & !(1u64 << me);
+    let wanted = |i: usize| i < 64 && set & (1u64 << i) != 0;
     let mut reached = 0u64;
     for i in 0..started() {
         if !wanted(i) {
             continue;
         }
-        reached |= 1u64 << i;
         let base = id_of(i) & !63usize;
         if (0..i).any(|j| wanted(j) && id_of(j) & !63usize == base) {
             continue;
@@ -408,6 +404,7 @@ fn remote_rfence(fid: usize, what: &str, only: u64) -> u64 {
         for j in i..started() {
             if wanted(j) && id_of(j) & !63usize == base {
                 mask |= 1usize << (id_of(j) & 63);
+                reached |= 1u64 << j;
             }
         }
         let r = sbi5(EID_RFENCE, fid, [mask, base, 0, 0, 0]);

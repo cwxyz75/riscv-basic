@@ -541,6 +541,7 @@ fn hart_idle_step() -> bool {
             crate::arch::tlb_flush_all();
             // (KERNEL-V1-SPEC 5.3: this hart is out of every address space's `ran_on` before it is out of `online`: it has no translation of any, and a hart
             // that returns flushes again before it installs one, so a shootdown that skips it in between loses nothing)
+            // (`forget_hart` takes the process table's lock, a switch point: nothing here relies on staying on this hart's run state across it, and the hart is draining)
             crate::user::forget_hart(crate::percpu::this().index.load(Ordering::Relaxed));
             me.online.store(false, Ordering::SeqCst);
             crate::user::publish_harts_online(); // (T236: the data page's count, after the flag and before the caller sees Offline)

@@ -1419,7 +1419,7 @@ fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
     }
     // (the harts that can run the process at once: the siblings are in their loops, so the set must have grown to at least two harts when there are two to be had)
     let online = rt::sys::debug_stat(274);
-    let want = online.count_ones().min(3);
+    let want = online.count_ones().min(2);
     let mut spins = 0u64;
     while rt::sys::debug_stat(271).count_ones() < want {
         spins += 1;
