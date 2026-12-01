@@ -45,6 +45,8 @@ pub struct FamCell {
     charged: AtomicU64,
     dma: AtomicU64,
     live: AtomicU64,
+    /// The heap's bytes of index promised to this family's VMOs and not built (OD228), published with `JOBS` held.
+    promised: AtomicU64,
     // under `VMOSTORE`
     pins: AtomicU32,
     queued_copy: AtomicBool,
@@ -73,6 +75,7 @@ impl FamCell {
             charged: AtomicU64::new(0),
             dma: AtomicU64::new(0),
             live: AtomicU64::new(0),
+            promised: AtomicU64::new(0),
             pins: AtomicU32::new(0),
             queued_copy: AtomicBool::new(false),
             queued_drain: AtomicBool::new(false),
@@ -134,8 +137,16 @@ const VOID_TAG: u32 = 1 << 20;
 /// The DMA pages every family holds (the sum of their published `dma`), and the backstop over them (PL8).
 static DMA_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DMA_CAP: AtomicU64 = AtomicU64::new(abi::limits::MAX_DMA_TOTAL_PAGES);
+/// The heap's bytes of index promised to every family's VMOs and not built (OD228: the sum of their published `promised`), changed with `JOBS`
+/// held: the heap's promised headroom is set from it at every section's end (`heap::at_section_end`).
+static PROMISED: AtomicU64 = AtomicU64::new(0);
 /// Frames between two families (`pager_supply`'s phases): taken out of one and not yet in the other. Changed with `FRAME` held.
 static TRANSIT: AtomicI64 = AtomicI64::new(0);
+/// The heap's bytes of index promised to the VMOs of every family and not built (OD228; `debug_stat` 259).
+pub fn promised_bytes() -> u64 {
+    PROMISED.load(Ordering::Acquire)
+}
+
 /// Waits for a family's lock, over every family (`debug_stat` 247).
 static FAMILY_SPINS: AtomicU64 = AtomicU64::new(0);
 /// Family cells on the heap: made and not yet freed (`debug_stat` 250; at rest it equals the families alive, 249, as a dead family's cell goes with
@@ -438,6 +449,7 @@ impl Session {
         } else {
             DMA_TOTAL.fetch_sub(was - t.dma, Ordering::AcqRel);
         }
+        self.publish_promised(&cell.promised, t.promised);
         let need = vmos.take_need();
         self.drop_tail();
         let copies = vmos.has_copies() && !cell.queued_copy.load(Ordering::Acquire);
@@ -457,6 +469,26 @@ impl Session {
         }
         if gone {
             unpin(open.cell);
+        }
+    }
+
+    /// OD228: the family's index bytes promised and not built published (with `JOBS` still held), and the heap's promised headroom set from
+    /// the total over families and the grant this section charged. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the total is the sum of the families' published values, each a byte count far below 2^63, and moves by this family's change
+    fn publish_promised(&mut self, cell_promised: &AtomicU64, promised: u64) {
+        let was = cell_promised.swap(promised, Ordering::AcqRel);
+        let total = if promised >= was {
+            PROMISED.fetch_add(promised - was, Ordering::AcqRel) + (promised - was)
+        } else {
+            PROMISED.fetch_sub(was - promised, Ordering::AcqRel) - (was - promised)
+        };
+        // (nothing to hand over, no promise changed and the heap's promised part not moved since it was last set: it is right as it is, and the
+        // section costs it nothing)
+        if let Some(jobs) = self.jobs.as_mut().and_then(|g| g.as_mut()) {
+            if promised != was || jobs.heap_grant() != 0 || crate::heap::promise_moved() {
+                crate::heap::at_section_end(jobs, total);
+            }
         }
     }
 
@@ -671,6 +703,7 @@ fn sum(st: &Store) -> VmoTotals {
                 frames: cell.frames.load(Ordering::Acquire),
                 charged: cell.charged.load(Ordering::Acquire),
                 dma: cell.dma.load(Ordering::Acquire),
+                promised: cell.promised.load(Ordering::Acquire),
             };
         }
     }

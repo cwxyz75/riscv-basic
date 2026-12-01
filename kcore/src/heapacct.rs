@@ -13,6 +13,14 @@
 //! counted apart, J6's L7 reads `own(Heap) == heap frames + headroom - drawn`, exact under the heap's lock, and the leaf's floor is the
 //! reserve less what is drawn (`floor`), so a class-R take that a commit promised is never refused for a frame class N took.
 //!
+//! **Promised headroom** (OD228): part of the headroom is the commit of index leaves a VMO's job was charged for when the VMO was made and
+//! that no page has needed yet (`Jobs::charge_heap_grant`, granted to the heap with the section that made the promise). Those units are
+//! taken only by a **promised build** (`pay_promised`: the allocation that builds such a leaf, under the hold of `JOBS` that builds it),
+//! so a touch of committed memory never finds its index refused for a frame another allocation took; every other take sees only the
+//! **ordinary** headroom (`ordinary`), which is what the marks and the surplus are about. A promised build that finds no headroom at all
+//! draws from the class-N reserve: it must not fail. The promised part is set from the machine's promises at the end of every section
+//! (`set_promised`), so what was built or given back is ordinary headroom again.
+//!
 //! Pure bookkeeping, allocation-free; `kcore/tests/commit_kernel.rs` drives it with the job ledger and the leaf allocator.
 
 use crate::palloc::Class;
@@ -20,8 +28,10 @@ use crate::palloc::Class;
 /// How a take was paid for (to undo it when the frames are not there after all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paid {
-    /// Units of headroom.
+    /// Units of ordinary headroom.
     Headroom,
+    /// Units of headroom for a promised build, this many of them from the promised part.
+    Promised(u64),
     /// Frames of the class-N reserve.
     Reserve,
 }
@@ -30,6 +40,8 @@ pub enum Paid {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeapAccount {
     headroom: u64,
+    /// Of `headroom`, the units only a promised build may take (OD228).
+    promised: u64,
     drawn: u64,
     drawn_most: u64,
 }
@@ -39,14 +51,25 @@ impl HeapAccount {
     pub const fn new() -> HeapAccount {
         HeapAccount {
             headroom: 0,
+            promised: 0,
             drawn: 0,
             drawn_most: 0,
         }
     }
 
-    /// Units of headroom: `Own::Heap` charged and not yet a frame.
+    /// Units of headroom: `Own::Heap` charged and not yet a frame (the promised part included).
     pub fn headroom(&self) -> u64 {
         self.headroom
+    }
+
+    /// Of the headroom, the units kept for promised builds.
+    pub fn promised(&self) -> u64 {
+        self.promised
+    }
+
+    /// The headroom any take may use: all but the promised part.
+    pub fn ordinary(&self) -> u64 {
+        self.headroom.saturating_sub(self.promised)
     }
 
     /// Frames the heap holds from the class-N reserve, uncharged.
@@ -59,32 +82,65 @@ impl HeapAccount {
         self.drawn_most
     }
 
-    /// Units of headroom a take of `n` frames lacks.
+    /// Units of ordinary headroom a take of `n` frames lacks.
     pub fn shortfall(&self, n: u64) -> u64 {
-        n.saturating_sub(self.headroom)
+        n.saturating_sub(self.ordinary())
     }
 
-    /// Pay for `n` frames about to be taken: from headroom if there are `n` units, else from the reserve for class N; `None` (nothing
-    /// changed) for class R without the headroom.
+    /// Pay for `n` frames about to be taken: from ordinary headroom if there are `n` units, else from the reserve for class N; `None`
+    /// (nothing changed) for class R without the headroom. The promised part is never touched.
     pub fn pay(&mut self, n: u64, class: Class) -> Option<Paid> {
-        if let Some(left) = self.headroom.checked_sub(n) {
-            self.headroom = left;
+        if self.ordinary() >= n {
+            self.headroom = self.headroom.saturating_sub(n);
             return Some(Paid::Headroom);
         }
         if class == Class::N {
-            self.drawn = self.drawn.saturating_add(n);
-            self.drawn_most = self.drawn_most.max(self.drawn);
+            self.draw(n);
             return Some(Paid::Reserve);
         }
         None
     }
 
-    /// Undo a `pay` of `n` whose frames were not there.
+    /// Pay for `n` frames a promised build is about to take: from the headroom, the promised part first, if there are `n` units; else from
+    /// the class-N reserve (a promised build must not fail).
+    pub fn pay_promised(&mut self, n: u64) -> Paid {
+        if self.headroom >= n {
+            let k = self.promised.min(n);
+            self.promised = self.promised.saturating_sub(k);
+            self.headroom = self.headroom.saturating_sub(n);
+            return Paid::Promised(k);
+        }
+        self.draw(n);
+        Paid::Reserve
+    }
+
+    fn draw(&mut self, n: u64) {
+        self.drawn = self.drawn.saturating_add(n);
+        self.drawn_most = self.drawn_most.max(self.drawn);
+    }
+
+    /// Undo a `pay` or `pay_promised` of `n` whose frames were not there.
     pub fn unpay(&mut self, n: u64, paid: Paid) {
         match paid {
             Paid::Headroom => self.headroom = self.headroom.saturating_add(n),
+            Paid::Promised(k) => {
+                self.headroom = self.headroom.saturating_add(n);
+                self.promised = self.promised.saturating_add(k);
+            }
             Paid::Reserve => self.drawn = self.drawn.saturating_sub(n),
         }
+    }
+
+    /// `n` units were charged to `Own::Heap` for promised index leaves (`Jobs::take_heap_grant`): headroom kept for promised builds.
+    pub fn grant(&mut self, n: u64) {
+        self.headroom = self.headroom.saturating_add(n);
+        self.promised = self.promised.saturating_add(n);
+    }
+
+    /// The machine's promises now need `units` (the end of a section): the promised part becomes that, as far as the headroom holds it (what
+    /// was built or given back is ordinary headroom again, and a promise that grew takes ordinary units).
+    pub fn set_promised(&mut self, units: u64) {
+        self.promised = units.min(self.headroom);
     }
 
     /// `n` of the heap's frames went back to the leaf: the reserve is paid back first, the rest becomes headroom (still charged).
@@ -99,9 +155,9 @@ impl HeapAccount {
         self.headroom = self.headroom.saturating_add(n);
     }
 
-    /// Take the units above `target` away, to be credited back to the commit; how many.
+    /// Take the units of ordinary headroom above `target` away, to be credited back to the commit; how many.
     pub fn surplus(&mut self, target: u64) -> u64 {
-        let over = self.headroom.saturating_sub(target);
+        let over = self.ordinary().saturating_sub(target);
         self.headroom = self.headroom.saturating_sub(over);
         over
     }

@@ -505,12 +505,13 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
 /// `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
 /// tight (`kmem::FRAMES_TIGHT`); 234: the heap's charges the commit refused at an allocation (an allocation that lacked headroom and charged
 /// what it lacked itself, OD227); 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
-/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's charged headroom, in frames; 239: the
+/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's ordinary charged headroom, in frames; 239: the
 /// frames the heap holds (slabs and runs); 240: the class-N reserve in frames (OD223: the leaf's floor before what the heap drew; class R is
 /// refused below it). 251 and 252: the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no
 /// slab could serve (refused). 253 and 254: the heap's frames drawn from the class-N reserve now, and the most at once since boot. 255: the
 /// largest heap request since boot, in bytes; 256: the runs of order `a2` asked for since boot (requests above the slabs' largest class). 257:
-/// the bytes of the early-boot arena used (its high-water mark). A frame of its own (KT13). Memory locks after the object lock, as every call
+/// the bytes of the early-boot arena used (its high-water mark). 258 (OD228): the heap's headroom kept for promised index leaves, in frames (238 is
+/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised builds and those of them paid as such. A frame of its own (KT13). Memory locks after the object lock, as every call
 /// takes them.
 #[inline(never)]
 fn commit_stat(which: u64, a2: u64) -> Option<u64> {
@@ -530,6 +531,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         255 => crate::heap::run_stats(0).0,
         256 => crate::heap::run_stats(a2).1,
         257 => crate::heap::arena_stats().0 as u64,
+        258 => crate::heap::promised() as u64,
+        259 => crate::vmofam::promised_bytes(),
+        260 => crate::heap::promise_takes().0,
+        261 => crate::heap::promise_takes().1,
         _ => return None,
     })
 }

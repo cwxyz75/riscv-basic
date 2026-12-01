@@ -108,6 +108,10 @@ pub struct PerHart {
     pub mem_takes: [AtomicU64; 3],
     /// How deep this hart is inside `heap::nofail` (class N: the class-N reserve of frames may be used, KT9, OD223). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
+    /// Set while this hart takes a frame for a promised build (OD228) that its promise could not pay, so paid from the class-N reserve: the
+    /// frame is taken as class N (below the leaf's floor, which `heap::settle` lowers for the draw after it), as the reserve was drawn for it.
+    /// Touched with interrupts off, under `HEAP`.
+    pub promise_draw: AtomicBool,
     /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
     /// it). Touched with interrupts off.
     pub transient_depth: AtomicU32,
@@ -275,6 +279,7 @@ impl PerHart {
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             nofail_depth: AtomicU32::new(0),
+            promise_draw: AtomicBool::new(false),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             prev: AtomicU64::new(0),

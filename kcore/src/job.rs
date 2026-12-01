@@ -328,6 +328,9 @@ pub struct Jobs {
     /// The frames the kernel-stack slots hold (`set_stack_frames`): what the user threads do not pay for (a free slot's frames, a kernel thread's
     /// stack) is the kernel's own charge (`stack_own`).
     stack_frames: u64,
+    /// Commit charged for index leaves promised to a VMO when it was made (OD228, `charge_heap_grant`) and not yet handed to the heap: the kernel
+    /// takes it into `Own::Heap` and the heap's promised headroom (`take_heap_grant`) before it lets `JOBS` go.
+    heap_grant: u64,
 }
 
 /// Frames one user thread's kernel stack holds, paid for by the thread's job (`charge_frames`, OD152).
@@ -384,6 +387,7 @@ impl Jobs {
             io_frames: 0,
             own: [0; OWN_ACCOUNTS],
             stack_frames: 0,
+            heap_grant: 0,
         }
     }
 
@@ -407,6 +411,32 @@ impl Jobs {
             .saturating_add(self.kernel_frames)
             .saturating_add(self.own_total())
             .saturating_add(self.stack_own())
+            .saturating_add(self.heap_grant)
+    }
+
+    /// Charge `frames` of commit for the heap's frames of index leaves promised to a VMO (OD228: a VMO is charged its index when it is made, and a
+    /// page touched later builds a leaf with no charge, so the heap's frames for it are committed here): `NoCommit` (nothing changes) when the
+    /// machine would pass its limit. Held as a grant until the kernel hands it to the heap (`take_heap_grant`).
+    pub fn charge_heap_grant(&mut self, frames: u64) -> Result<(), JobError> {
+        if frames > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
+        self.heap_grant = self.heap_grant.saturating_add(frames);
+        Ok(())
+    }
+
+    /// The grant `charge_heap_grant` made, moved into `Own::Heap`: the caller adds it to the heap's promised headroom in the same hold (J6 L7).
+    pub fn take_heap_grant(&mut self) -> u64 {
+        let n = core::mem::take(&mut self.heap_grant);
+        if let Some(slot) = self.own.get_mut(Own::Heap.index()) {
+            *slot = slot.saturating_add(n);
+        }
+        n
+    }
+
+    /// The grant not yet handed to the heap.
+    pub fn heap_grant(&self) -> u64 {
+        self.heap_grant
     }
 
     /// The kernel's own charge in account `a`.

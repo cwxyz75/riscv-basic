@@ -513,6 +513,31 @@ impl Vmo {
         (self.committed.leaf_count() as u64).max(self.leaf_floor)
     }
 
+    /// The heap's bytes of this node's index that its job paid for ahead and no page has built yet (OD228): the leaves below its floor that it
+    /// does not hold (and those its attach will give a hidden node, `hidden_floor_paid`), at `PROMISE_LEAF_BYTES` each, and the map's first
+    /// blocks while it holds no leaf. A touch builds them with no charge, so the commit keeps the heap's frames for them (`Jobs::charge_heap_grant`).
+    fn promised_bytes(&self) -> u64 {
+        if !self.index_charged() {
+            return 0;
+        }
+        let held = self.committed.leaf_count() as u64;
+        let leaves = self
+            .leaf_floor
+            .saturating_sub(held)
+            .saturating_add(self.hidden_floor_paid);
+        if leaves == 0 {
+            return 0;
+        }
+        let map = if held == 0 {
+            crate::pagemap::PROMISE_MAP_BYTES
+        } else {
+            0
+        };
+        leaves
+            .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
+            .saturating_add(map)
+    }
+
     /// Give back up to `gave` pages of the charge of a node whose charge follows its committed pages (a RESERVE VMO's, a pager's).
     fn credit_tracked(&mut self, jobs: &mut Jobs, gave: u64) {
         let gave = gave.min(self.charge);
@@ -528,16 +553,21 @@ impl Vmo {
         page: u64,
         raw: Option<Pfn>,
     ) -> Result<(), abi::status::Status> {
-        let charge = self.index_charged()
-            && !self.committed.has_leaf(page)
-            && self.committed.leaf_count() as u64 >= self.leaf_floor;
+        let new_leaf = self.index_charged() && !self.committed.has_leaf(page);
+        let charge = new_leaf && self.committed.leaf_count() as u64 >= self.leaf_floor;
         if charge {
             jobs.charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
                 .map_err(|e| e.status())?;
         }
-        let r = match raw {
-            Some(pfn) => self.committed.insert(page, pfn),
-            None => self.committed.insert_hole(page),
+        let insert = |m: &mut PageMap| match raw {
+            Some(pfn) => m.insert(page, pfn),
+            None => m.insert_hole(page),
+        };
+        // (a leaf below the floor was paid for when the node was made: the heap's frames for it are the promise's, OD228)
+        let r = if new_leaf && !charge {
+            crate::pagemap::promised_build(|| insert(&mut self.committed))
+        } else {
+            insert(&mut self.committed)
         };
         if r.is_err() && charge {
             jobs.credit(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES);
@@ -723,6 +753,8 @@ pub struct VmoTotals {
     pub charged: u64,
     /// Pages held by DMA VMOs (`dma_frames`).
     pub dma: u64,
+    /// The heap's bytes of index promised to the live VMOs and not yet built (OD228, `Vmo::promised_bytes`): the commit the heap keeps for them.
+    pub promised: u64,
 }
 
 impl core::ops::AddAssign for VmoTotals {
@@ -731,6 +763,7 @@ impl core::ops::AddAssign for VmoTotals {
         self.frames = self.frames.saturating_add(o.frames);
         self.charged = self.charged.saturating_add(o.charged);
         self.dma = self.dma.saturating_add(o.dma);
+        self.promised = self.promised.saturating_add(o.promised);
     }
 }
 
@@ -755,26 +788,31 @@ struct VmoSlot {
     /// The slot's place on the list of slots changed since the totals were last settled (`SlotTable::settle`): the next one's index + 1, `DIRTY_END`
     /// for the last, 0 when the slot is not on it. Threaded through the slots, so marking one allocates nothing (T305 B).
     dirty_next: u32,
-    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index) and pages charged (a
-    /// plain VMO's, or a dying one's that is not DMA), as `Vmos::recount` counts them.
-    counted: (u64, u64),
+    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index), pages charged (a
+    /// plain VMO's, or a dying one's that is not DMA) and the index promised and not built (a live VMO's), as `Vmos::recount` counts them.
+    counted: (u64, u64, u64),
 }
 
 /// The end of the list of dirty slots (`VmoSlot::dirty_next`).
 const DIRTY_END: u32 = u32::MAX;
 
 impl VmoSlot {
-    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held` and `Vmos::charged_pages` count each slot.
-    fn count(&self) -> (u64, u64) {
-        let mut c = (0u64, 0u64);
-        if let Some(v) = self.vmo.as_ref().filter(|v| v.kind == VmoKind::Plain) {
-            c = (v.committed.len() as u64, v.charge);
+    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held`, `Vmos::charged_pages` and `Vmos::promised_bytes` count
+    /// each slot.
+    fn count(&self) -> (u64, u64, u64) {
+        let mut c = (0u64, 0u64, 0u64);
+        if let Some(v) = self.vmo.as_ref() {
+            if v.kind == VmoKind::Plain {
+                c = (v.committed.len() as u64, v.charge, 0);
+            }
+            c.2 = v.promised_bytes();
         }
         // (a dying DMA VMO's frames are in `Vmos::dma_pages` until `drain_dying` frees them, which the ledger counts apart: not here too)
         if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
             c = (
                 c.0.saturating_add(d.committed.len() as u64),
                 c.1.saturating_add(d.charge),
+                c.2,
             );
         }
         c
@@ -812,9 +850,10 @@ struct SlotTable {
     /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
     /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
     dirty_head: u32,
-    /// The running totals over every slot, as of the last settle: frames held and pages charged (`VmoSlot::counted`, summed).
+    /// The running totals over every slot, as of the last settle: frames held, pages charged and index promised (`VmoSlot::counted`, summed).
     frames: u64,
     charged: u64,
+    promised: u64,
 }
 
 /// Slots in a chunk of a family's table (T305 B): most families are one VMO, and a chunk of two held one slot spare in each
@@ -927,6 +966,7 @@ impl SlotTable {
             let was = core::mem::replace(&mut s.counted, now);
             self.frames = self.frames - was.0 + now.0;
             self.charged = self.charged - was.1 + now.1;
+            self.promised = self.promised - was.2 + now.2;
         }
     }
 
@@ -957,7 +997,7 @@ impl SlotTable {
                 dying_next: 0,
                 free_next: 0,
                 dirty_next: 0,
-                counted: (0, 0),
+                counted: (0, 0, 0),
             });
             self.len = self.len.saturating_add(1);
         }
@@ -1166,14 +1206,23 @@ impl Vmos {
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was bounds-checked by `get`
+    #[inline]
     fn slot_index(&self, id: u64) -> Option<usize> {
         let (index, gen) = self.slots.id_parts(id)?;
         let s = self.slots.get(index)?;
         (s.vmo.is_some() && s.gen == gen).then_some(index)
     }
 
+    /// The VMO `id` names. One look at the slot (the per-page lookups of a fault call it for each node of a family, so it is inlined into
+    /// them: KT5, `count_page_fault_fresh_page`).
+    #[inline]
     fn vmo(&self, id: u64) -> Option<&Vmo> {
-        self.slots.get(self.slot_index(id)?)?.vmo.as_ref()
+        let (index, gen) = self.slots.id_parts(id)?;
+        let s = self.slots.get(index)?;
+        if s.gen != gen {
+            return None;
+        }
+        s.vmo.as_ref()
     }
 
     /// The VMO of `id` for modification, on the slot table alone, so that the caller can still use the other fields (the job ledger) while it holds the VMO.
@@ -1493,16 +1542,21 @@ impl Vmos {
         } else {
             (pages, pages.div_ceil(crate::pagemap::CHUNK))
         };
-        Self::charge_whole(jobs, job, charge, floor)?;
+        Self::charge_whole(jobs, job, charge, floor, u64::from(floor > 0))?;
         Ok(self.create_node(jobs, pages, job, (reserve, charge, floor)))
     }
 
     /// Charge `pages` pages and `floor` index leaves to `job`, all or nothing: `Quota` for a job's limit, `NoMemory` for the machine's.
+    ///
+    /// `maps` is the nodes whose index map the call promises with those leaves (a node that holds no leaf promises its map's first blocks too,
+    /// `Vmo::promised_bytes`): one for a create, up to three for a SNAPSHOT (the child, its hidden node, a RESERVE source raised), so that every
+    /// byte the nodes promise was granted (OD228).
     pub(crate) fn charge_whole(
         jobs: &mut Jobs,
         job: JobId,
         pages: u64,
         floor: u64,
+        maps: u64,
     ) -> Result<(), VmoError> {
         if pages > 0 {
             jobs.charge(job, Resource::Pages, pages)
@@ -1511,6 +1565,15 @@ impl Vmos {
         let bytes = floor.saturating_mul(crate::pagemap::LEAF_BYTES);
         if bytes > 0 {
             if let Err(e) = jobs.charge(job, Resource::KernelBytes, bytes) {
+                jobs.credit(job, Resource::Pages, pages);
+                return Err(Self::refusal(e));
+            }
+            // (OD228: the leaves are built by touches, which charge nothing, so the heap's frames for them are committed now, with the pages)
+            let promise = floor
+                .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
+                .saturating_add(maps.saturating_mul(crate::pagemap::PROMISE_MAP_BYTES));
+            if let Err(e) = jobs.charge_heap_grant(crate::pagemap::promise_frames(promise)) {
+                jobs.credit(job, Resource::KernelBytes, bytes);
                 jobs.credit(job, Resource::Pages, pages);
                 return Err(Self::refusal(e));
             }
@@ -2386,6 +2449,9 @@ impl Vmos {
             child_floor
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
+            u64::from(child_floor > 0)
+                .saturating_add(u64::from(hidden_floor > 0))
+                .saturating_add(u64::from(raise > 0)),
         )?;
         // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
@@ -2885,6 +2951,7 @@ impl Vmos {
             frames: self.slots.frames.saturating_add(self.detached),
             charged: self.slots.charged,
             dma: self.dma_pages,
+            promised: self.slots.promised,
         };
         debug_assert!(
             self.slots.len() > 64 || t == self.recount(),
@@ -2900,7 +2967,17 @@ impl Vmos {
             frames: self.frames_held(),
             charged: self.charged_pages(),
             dma: self.dma_pages,
+            promised: self.promised_bytes(),
         }
+    }
+
+    /// The heap's bytes of index promised to every live VMO and not built yet (OD228, `Vmo::promised_bytes`; tests and audits).
+    pub fn promised_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter_map(|s| s.vmo.as_ref())
+            .map(Vmo::promised_bytes)
+            .sum()
     }
 
     /// Does a VMO of this store wait to be given back in batches (`drain_dying`)?
@@ -3924,7 +4001,9 @@ impl Vmos {
                 let more = (v.committed.leaf_count() as u64)
                     .max(floor)
                     .saturating_sub(leaves);
-                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more)?;
+                // (a node that promised no leaf before promises its map now)
+                let maps = u64::from(leaves == 0 && more > 0);
+                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more, maps)?;
                 v.charge = v.charge.saturating_add(new.saturating_sub(v.pages));
                 v.leaf_floor = floor.max(v.leaf_floor);
             }

@@ -4063,7 +4063,10 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
             refused[1] == Some(S::NoMemory) && refused[2] == Some(S::NoMemory),
             "the machine's limit is NO_MEMORY ({refused:?})"
         );
-        // every page of every VMO is there to be written
+        // every page of every VMO is there to be written, and every frame the index leaves the writes build take is paid as a promised build
+        // (OD228: debug_stat 260 counts the frames taken for promised builds, 261 those paid as such; one paid as an ordinary take would be
+        // refused on a full machine)
+        let taken_before = (sys::debug_stat(260), sys::debug_stat(261));
         let buf = [0x5au8; 4096];
         for &(v, pages) in &vmos {
             for page in 0..pages {
@@ -4071,6 +4074,15 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
                 ensure_eq!(st(w), Some(S::Ok), "write page {page} of a VMO of {pages}");
             }
         }
+        let taken = (
+            sys::debug_stat(260) - taken_before.0,
+            sys::debug_stat(261) - taken_before.1,
+        );
+        ensure_eq!(
+            taken.1,
+            taken.0,
+            "the frames the writes' promised builds took were paid as promised builds (taken, paid as such)"
+        );
         // the bystander was not ended for want of a frame
         ensure!(
             sys::object_wait(bystander, sig::TERMINATED, sys::clock_get()).status != 0,
