@@ -1,9 +1,9 @@
 //! The frame ledger (T294, OD187, OD192, KERNEL-V1-SPEC 4.7): every frame in use has an owner, and every owner is charged to a job or is
 //! the kernel's own reserve. This module reads both sides and says whether they agree.
 //!
-//! **The physical side** (`in_use`): the frames the database has handed out and not been given back, less the ones in the harts'
+//! **The physical side** (`in_use`): the frames the leaf allocator has handed out and not been given back, less the ones in the harts'
 //! frame caches (free). They are held by the VMOs (plain, hidden, dying, detached, and DMA), the page tables of the processes and the
-//! kernel's own table, the kernel stacks' pages, the heap (grown pages, slabs, pool) and the IOMMU's structures; one more term, the
+//! kernel's own table, the kernel stacks' pages, the heap (grown pages and slabs) and the IOMMU's structures; one more term, the
 //! `baseline`, is what boot left that none of those count (read once, before the first process runs).
 //!
 //! **The charged side** (the root job's usage, which holds every job's, and the ledger's own account of kernel frames): `Pages` is the pages the VMOs
@@ -13,15 +13,16 @@
 //! stack of each user thread are kernel memory: their jobs pay for them in kernel bytes, and their frames are the ledger's `kernel_frames`, inside
 //! the commit (`Jobs::charge_frames`, OD152, T254), and so are a domain's IOMMU frames, its root, MSI table and page tables (`Jobs::io_frames`,
 //! T255). The kernel's own memory is charged against the commit too, as the kernel's own accounts (T255, OD216, NT's non-paged pool): the heap's
-//! frames (`Own::Heap`: grown pages, slabs, pool), the IOMMU's directory pages and interrupt files (`Own::Io`), and the kernel stacks no user
+//! frames (`Own::Heap`: grown pages, slabs, and the headroom charged ahead of the slabs' frames, OD225), the IOMMU's directory pages and interrupt files (`Own::Io`), and the kernel stacks no user
 //! thread pays for (`Jobs::stack_own`: free slots and kernel threads' stacks). The machine commits no more than its commit limit (RAM less the
 //! kernel's reserve, `init`, `kcore::limits::kernel_reserve_frames`), all of these together, so every page charged can be backed.
 //!
-//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks and the kernel table's lock,
-//! a process on its way out (out of the process table, its tables and charges still on the books) is a term of its own (`dying_begin` to
-//! `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they are taken
-//! (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a frame in hand between the heap's pool and a hart's cache, is
-//! waited out (`heap::pool_moves`):
+//! Six identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks, the kernel
+//! table's lock and the heap's lock (inside which the leaf's free count and the caches are read: a slab's frame moves between a cache and the
+//! heap only under `HEAP`, T271), a process on its way out (out of the process table, its tables and charges still on the books) is a term of
+//! its own (`dying_begin` to `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they
+//! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, a flush of a hart's frame cache (whose length is mirrored
+//! after the leaf has the frames), is waited out (`kmem::cache_flushes`):
 //!
 //! * **L1, no frame without an owner**: `in_use == vmo + dma + tables + kstack + heap + iommu + baseline`. `kstack` is the stack pages of the
 //!   slots that hold frames (T303: a trimmed slot holds none; a trim keeps its frames in hand, counted, until it frees them under `KPT` and
@@ -30,14 +31,15 @@
 //! * **L6, the kernel frames jobs pay for are their stacks, tables and IOMMU frames** (T254, T255): `kernel_frames == table_charge + 4 * threads +
 //!   io_frames`, which is to say the kernel bytes charged for them are exactly their frames (each is `FRAME_BYTES` of kernel bytes with its frame of
 //!   commit).
-//! * **L7, the kernel's own charge is its frames** (T255): `own(Heap) == heap` (the heap's grown pages, slabs and pool) and the stack frames the
-//!   job ledger counts are the frames the stack slots hold (`stack_frames == kstack`).
+//! * **L7, the kernel's own charge is its frames** (T255): `own(Heap) == heap + headroom` (the heap's grown pages and slabs, and the headroom
+//!   charged ahead of the slabs' frames, OD225) and the stack frames the job ledger counts are the frames the stack slots hold
+//!   (`stack_frames == kstack`).
 //! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
 //!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
 //!   starts freeing them in slices, and no more after.
 //! * **L4, every committed page can be backed** (enforced, T255): the pages committed and not yet backed by a frame (`Jobs::committed`: `pages_used`,
 //!   `kernel_frames` and the kernel's own charge, less the frames VMOs, DMA VMOs, process tables, kernel stacks, the heap and the IOMMU hold) are at
-//!   most the free frames. No VMO's frames pass what the VMOs are charged (`vmo <= charged`), and the IOMMU holds no frame its jobs or the kernel's
+//!   most the free frames (the heap's headroom is such a charge: commit with a free frame behind it). No VMO's frames pass what the VMOs are charged (`vmo <= charged`), and the IOMMU holds no frame its jobs or the kernel's
 //!   own account did not pay for (`iommu <= io_frames + own(Io)`; a charge may come before its frame, never after). What is outside the commit is
 //!   the kernel's table (the windows' page tables), the harts' frame caches and what boot left: they fit in the reserve.
 //!
@@ -81,6 +83,8 @@ pub struct Terms {
     pub committed: u64,
     /// The kernel's own charge for the heap (`Own::Heap`), and for the IOMMU (`Own::Io`).
     pub heap_charge: u64,
+    /// The heap's charged headroom (`heap::headroom`, OD225): frames of `Own::Heap` no slab holds yet.
+    pub headroom: u64,
     pub own_io: u64,
     /// The IOMMU frames jobs pay for (`Jobs::io_frames`, inside `kernel_frames`).
     pub io_frames: u64,
@@ -109,6 +113,7 @@ impl Terms {
         table_over: 0,
         committed: 0,
         heap_charge: 0,
+        headroom: 0,
         own_io: 0,
         io_frames: 0,
         stack_frames: 0,
@@ -236,12 +241,12 @@ fn read_dying(t: &mut Terms) {
     }
 }
 
-/// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap window, under the memory
-/// locks and the kernel table's lock.
+/// Read the frame database, the job books, the processes on their way out and the kernel's own table, stacks and heap, under the memory
+/// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms, s: &ksys::UserState) {
-    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`: no family is made or freed, no stack slot made, the heap window not grown, and no family's section
-    // half-published, T305 B)
+    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, the heap window not grown, no family's section
+    // half-published, T305 B, and no slab refilled or emptied, T271)
     crate::vmofam::audit(|families| read_locked(t, s, families));
 }
 
@@ -257,9 +262,19 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     read_dying(t);
     t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
     t.kstack = crate::kstack::leaf_frames_held() as u64;
-    t.heap = crate::heap::grown_frames() as u64;
-    let total = mm.db.total() as u64;
-    let free = mm.db.free_count() as u64;
+    // (the heap's slabs, its headroom, the leaf's free count and the caches under one take of `HEAP`: a slab's frame moves between a cache and
+    // the heap only under it, and its headroom with it; the leaf's lock, `PALLOC`, is taken inside for the counts)
+    let (slabs, headroom, total, free, cached) = crate::heap::locked(|h| {
+        (
+            h.slab_frames as u64,
+            h.headroom as u64,
+            mm.db.total() as u64,
+            mm.db.free_count() as u64,
+            kmem::cached_frames() as u64,
+        )
+    });
+    t.heap = crate::heap::grown_frames() as u64 + slabs;
+    t.headroom = headroom;
     // (every family's published totals, and the frames between two families: `pager_supply` took them out of one and has not put them in the
     // other; they are still the VMOs' frames)
     let (v, transit) = families();
@@ -276,26 +291,24 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     t.own_io = jobs.own(kcore::job::Own::Io);
     t.io_frames = jobs.io_frames();
     t.stack_frames = jobs.stack_frames();
-    t.in_use = total - free - kmem::cached_frames() as u64;
+    t.in_use = total - free - cached;
     t.free = total - t.in_use;
     t.iommu = ksys::iodomain::io_frames();
 }
 
-/// Read every term once, with the heap's frame moves between its pool and a hart's cache checked to have stood still across the reading
-/// (`heap::pool_moves`: a frame in hand is in neither count, and the read has no lock the move takes). `None`: one was in hand or moved.
+/// Read every term once, with the flushes of the harts' frame caches checked to have stood still across the reading (`kmem::cache_flushes`: a
+/// flush's cache length is mirrored after the leaf has its frames, so a reading in between counts them twice). `None`: one was under way or
+/// finished meanwhile.
 pub fn read() -> Option<Terms> {
-    let before = (crate::heap::pool_moves(), kmem::cache_flushes());
-    if before.0 .1 != 0 || before.1 .0 != 0 {
+    let before = kmem::cache_flushes();
+    if before.0 != 0 {
         return None;
     }
     let mut t = Terms::ZERO;
     user::any_state(|s| {
         read_books(&mut t, s);
     });
-    // (the slabs' and the pool's frames are under the heap's own lock, which is not taken inside the memory locks: the frames moving between the
-    // pool and a hart's cache are the moves `pool_moves` is checked against)
-    t.heap += crate::heap::pool_frames() as u64;
-    ((crate::heap::pool_moves(), kmem::cache_flushes()) == before).then_some(t)
+    (kmem::cache_flushes() == before).then_some(t)
 }
 
 /// Take the baselines: what boot left that no term counts. Called once, on the boot hart, after the kernel's own tests and before the first
@@ -392,11 +405,12 @@ fn l6(t: &Terms) -> i64 {
     t.kernel_frames as i64 - (t.table_charge + t.threads * ksys::KSTACK_PAGES + t.io_frames) as i64
 }
 
-/// The kernel's own heap charge less the heap's frames, and the stack frames the job ledger counts less the frames the slots hold (T255).
+/// The kernel's own heap charge less the heap's frames and headroom (OD225), and the stack frames the job ledger counts less the frames the slots
+/// hold (T255).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
 fn l7(t: &Terms) -> (i64, i64) {
     (
-        t.heap_charge as i64 - t.heap as i64,
+        t.heap_charge as i64 - (t.heap + t.headroom) as i64,
         t.stack_frames as i64 - t.kstack as i64,
     )
 }
@@ -501,8 +515,8 @@ fn report_l7(t: &Terms) {
     let (heap, stack) = l7(t);
     let _ = writeln!(
         c,
-        "ledger: L7: the kernel's heap charge {} against {} heap frames ({heap:+}); stack frames counted {} against {} held ({stack:+})",
-        t.heap_charge, t.heap, t.stack_frames, t.kstack
+        "ledger: L7: the kernel's heap charge {} against {} heap frames and {} headroom ({heap:+}); stack frames counted {} against {} held ({stack:+})",
+        t.heap_charge, t.heap, t.headroom, t.stack_frames, t.kstack
     );
 }
 
@@ -539,9 +553,9 @@ fn report_l3(t: &Terms) {
 }
 
 /// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
-/// to the console). Exact: a reading is taken under the object lock and the memory locks with the processes on their way out among its terms,
-/// and kept only if no frame was in hand between the heap's pool and a hart's cache (a move that takes no lock of its own, and that the
-/// reading waits out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
+/// to the console). Exact: a reading is taken under the object lock, the memory locks and the heap's lock with the processes on their way out
+/// among its terms, and kept only if no hart's frame cache was flushed meanwhile (a move whose mirror lags the leaf, and that the reading waits
+/// out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {

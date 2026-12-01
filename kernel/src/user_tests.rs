@@ -21,17 +21,18 @@ fn free_frames() -> usize {
     crate::irq::without(kmem::free_frames_accounted) + crate::iommu::directory_frames()
 }
 
-/// The four terms of `free_frames_accounted`, for a leak report: (database, per-hart caches, kernel stacks, heap).
+/// The four terms of `free_frames_accounted`, for a leak report: (the leaf's free frames, per-hart caches, kernel stacks, heap); the first, second
+/// and fourth read under one take of the heap's lock (a slab's frame moves between a cache and the heap only under it, T271).
 fn frame_terms() -> (usize, usize, usize, usize) {
-    (
-        crate::irq::without(|| kmem::frames().mm().db.free_count()),
-        kmem::cached_frames(),
-        crate::kstack::frames_held(),
-        crate::heap::frames_held(),
-    )
+    let (free, cached, heap) = crate::irq::without(|| {
+        let mut f = kmem::frames();
+        crate::heap::locked(|h| (f.mm().db.free_count(), kmem::cached_frames(), h.frames_held))
+    });
+    (free, cached, crate::kstack::frames_held(), heap)
 }
 
-/// What else a frame leak report says (T227): the per-hart frame-cache fill, a frame the heap's pool has in hand, the kernel stacks in use,
+/// What else a frame leak report says (T227): the per-hart frame-cache fill, the heap's charged headroom and its inline slab refills and
+/// fallbacks (T271: the heap has no frame pool, so no frame is ever in hand between it and a cache), the kernel stacks in use,
 /// the threads that have exited and still hold a stack, the FP and vector state records, and the walk oracle of both windows
 /// ([`windows_walked`]). Read after the terms, so a moving count is seen as such.
 fn frame_extras() -> String {
@@ -40,9 +41,10 @@ fn frame_extras() -> String {
         .collect();
     let (stacks, heap) = windows_walked();
     format!(
-        "per-hart frame caches {fill:?}, in transit {}, kernel stacks live {}, exited threads not reaped {}, FP and vector records {}; \
-         walked and formula: stack window {stacks:?}, heap window {heap:?}",
-        crate::heap::in_transit(),
+        "per-hart frame caches {fill:?}, heap headroom {} (slab frames taken inline, small fallbacks: {:?}), kernel stacks live {}, \
+         exited threads not reaped {}, FP and vector records {}; walked and formula: stack window {stacks:?}, heap window {heap:?}",
+        crate::heap::headroom(),
+        crate::heap::inline_stats(),
         crate::kstack::LIVE.load(core::sync::atomic::Ordering::Relaxed),
         thread::exited_unreaped(),
         crate::fp::entry_count(),

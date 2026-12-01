@@ -55,15 +55,20 @@ pub enum Class {
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
     Iommu = 12,
+    /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
     Frame = 13,
     Heap = 14,
-    Entropy = 15,
-    Uart = 16,
+    /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
+    /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
+    /// nothing takes another lock and nothing allocates.
+    Palloc = 15,
+    Entropy = 16,
+    Uart = 17,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 16] = [
+    pub const ALL: [Class; 17] = [
         Class::Obj,
         Class::As,
         Class::Procs,
@@ -78,6 +83,7 @@ impl Class {
         Class::Iommu,
         Class::Frame,
         Class::Heap,
+        Class::Palloc,
         Class::Entropy,
         Class::Uart,
     ];
@@ -446,7 +452,7 @@ mod proofs {
         ok
     }
 
-    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 16 (the kernel's masks rely on
+    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 17 (the kernel's masks rely on
     /// the numbers).
     #[kani::proof]
     fn the_classes_are_strictly_and_totally_ordered() {

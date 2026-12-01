@@ -790,7 +790,7 @@ fn lock_order_violations_are_detected() -> Result<(), String> {
     let n = Class::ALL.len() as u32;
     let two = Class::ALL.iter().filter(|c| c.allows_two()).count() as u32;
     let reentrant = Class::ALL.iter().filter(|c| c.reentrant()).count() as u32;
-    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 120 + 14 of the 16 classes)
+    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 136 + 15 of the 17 classes)
     let want = n * (n - 1) / 2 + (n - reentrant);
     order_count(probes, n, flagged);
     if probes != n * n + two || flagged != want {

@@ -1,17 +1,22 @@
-//! The frame database: which physical frames exist, who holds them, and the free
-//! lists. Reference counts exist from day one so sharing and copy-on-write are not
-//! a redesign later (OS-ARCHITECTURE.md, 6.1).
+//! The frame database: which physical frames exist and who holds them. Reference counts exist from day one so sharing and copy-on-write
+//! are not a redesign later (OS-ARCHITECTURE.md, 6.1).
 //!
-//! Frames are identified by frame number (`Pfn`, the physical address >> 12). The
-//! database manages one or more contiguous ranges, each a buddy allocator (`buddy`,
-//! MM2) over a slice of per-frame metadata that is either on the heap (host tests) or
-//! a slice the caller carved out of boot memory (the kernel: never the heap). An
-//! allocated frame has a count of at least 1; it returns to the free lists when the
-//! count reaches 0. Misuse (freeing a free frame, touching a frame outside the
-//! ranges) is an error value, never a panic, because the callers are driven by
-//! user-controlled state.
+//! Frames are identified by frame number (`Pfn`, the physical address >> 12). Since T271 (OD154 (2), OD224) the database is a layer above
+//! the frame allocator: it keeps one [`Record`] a frame (its reference count and, in debug builds, its IOMMU mark) in an array of its own
+//! (on the heap in the host tests, carved from boot memory in the kernel: never the heap), and takes its frames from an allocator through
+//! [`FrameSource`]: the leaf allocator (`crate::palloc::Palloc`) it owns in the host tests, the kernel's leaf behind its own lock
+//! (`PALLOC`) in the kernel. An allocated frame has a count of at least 1; a count that falls to 0 gives the frame back to the allocator.
+//! Every frame the allocator does not list free has a count (the per-hart caches' frames have 1, held by the cache: `crate::palloc`), so
+//! the audit holds the two layers to "free in the allocator exactly when no reference". Misuse (freeing a free frame, touching a frame
+//! outside the ranges) is an error value, never a panic, because the callers are driven by user-controlled state.
+//!
+//! **The record** is a type of its own whose size ([`RECORD_BYTES`]) the boot carve-out reads, reached only through its methods: a pin
+//! count or an owner word (reclaim, M5) is a change to the record and its methods, not to the allocator or the callers.
 
-use crate::buddy::{Buddy, Meta, MAX_ORDER};
+use crate::buddy::{AuditError, Link};
+use crate::palloc::{Class, Palloc};
+use crate::sync::{AtomicU32, Ordering};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -30,259 +35,381 @@ pub enum FrameError {
     Overflow,
 }
 
-/// Where the per-frame metadata lives.
-enum Storage {
-    Heap(Vec<Meta>),
-    Borrowed(&'static mut [Meta]),
+/// One frame's record in the database. All-zero is a valid value (a frame with no reference), so boot memory needs no initialisation but
+/// a clear. Its words are atomic: the database writes them under `FRAME`, and the leaf allocator writes the count of a frame passing between
+/// its free lists and a per-hart cache under `PALLOC` (a frame no holder of `FRAME` can name), so no word is ever written through two
+/// references at once.
+#[derive(Debug)]
+#[repr(C)]
+pub struct Record {
+    /// Holders of the frame; 0 means free.
+    refs: AtomicU32,
+    /// Device mappings that name the frame (IOMMU6: kept in debug builds only, by `FrameDb::io_mark`; saturating), so that freeing a frame
+    /// a device can still reach is caught at the free.
+    io: AtomicU32,
 }
 
-impl Storage {
-    fn get(&self) -> &[Meta] {
-        match self {
-            Storage::Heap(v) => v,
-            Storage::Borrowed(s) => s,
-        }
-    }
-    fn get_mut(&mut self) -> &mut [Meta] {
-        match self {
-            Storage::Heap(v) => v,
-            Storage::Borrowed(s) => s,
-        }
+/// Bytes of a record per frame (the boot carve-out reads it).
+pub const RECORD_BYTES: usize = core::mem::size_of::<Record>();
+
+impl Default for Record {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-struct Range {
-    buddy: Buddy,
-    /// Where this range's metadata starts in the storage.
-    off: usize,
-}
-
-pub struct FrameDb {
-    ranges: Vec<Range>,
-    storage: Storage,
-}
-
-impl FrameDb {
-    /// A database over frames `base .. base + count`, all free, with its metadata on the heap (the host tests).
-    pub fn new(base: Pfn, count: usize) -> FrameDb {
-        let mut storage = Storage::Heap(alloc::vec![Meta::default(); count]);
-        let buddy = Buddy::new(base, count, storage.get_mut());
-        FrameDb {
-            ranges: alloc::vec![Range { buddy, off: 0 }],
-            storage,
+impl Record {
+    /// A record with no reference.
+    pub fn new() -> Record {
+        Record {
+            refs: AtomicU32::new(0),
+            io: AtomicU32::new(0),
         }
     }
 
-    /// A database over several ranges (frame number, count), all free, with the metadata in `storage` (the kernel carves it out of boot
-    /// memory before any allocator exists). `None` if `storage` is smaller than [`FrameDb::meta_len`] of the ranges.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: off + count is at most storage.len(), checked first
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the frame database, built once at boot)
-    pub fn with_ranges(ranges: &[(Pfn, usize)], storage: &'static mut [Meta]) -> Option<FrameDb> {
-        if storage.len() < FrameDb::meta_len(ranges) {
-            return None;
-        }
-        // Each range must be a real range of frames: no overflow, links that fit (`u32`, index + 1), and no overlap with another.
-        for (k, &(base, count)) in ranges.iter().enumerate() {
-            let end = base.checked_add(count as u64)?;
-            if count >= u32::MAX as usize {
-                return None;
-            }
-            for &(b2, c2) in ranges.iter().skip(k.saturating_add(1)) {
-                let e2 = b2.checked_add(c2 as u64)?;
-                if base < e2 && b2 < end {
-                    return None;
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut off = 0;
-        for &(base, count) in ranges {
-            let buddy = Buddy::new(base, count, &mut storage[off..off + count]);
-            out.push(Range { buddy, off });
-            off += count;
-        }
-        Some(FrameDb {
-            ranges: out,
-            storage: Storage::Borrowed(storage),
-        })
+    /// The reference count (0: free).
+    pub fn refs(&self) -> u32 {
+        self.refs.load(Ordering::Acquire)
     }
 
-    /// Entries of metadata the ranges need.
-    pub fn meta_len(ranges: &[(Pfn, usize)]) -> usize {
-        ranges
-            .iter()
-            .map(|r| r.1)
-            .fold(0usize, usize::saturating_add)
+    /// The frame leaves the free lists for its first holder: 0 becomes 1. `false` (nothing changed) if it had references: the two layers
+    /// disagree.
+    pub fn hold_sole(&self) -> bool {
+        self.refs
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
-    /// The range holding `pfn` and the frame's index in the storage.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + i is below the storage length (i is inside the range)
-    fn locate(&self, pfn: Pfn) -> Result<(usize, usize), FrameError> {
-        for (r, range) in self.ranges.iter().enumerate() {
-            if let Some(i) = range.buddy.index(pfn) {
-                return Ok((r, range.off + i));
-            }
+    /// The frame's one holder lets it go and it returns to the free lists: 1 becomes 0, and the IOMMU mark (debug builds) is checked and
+    /// cleared. `false` (nothing changed) if it did not have exactly one reference.
+    pub fn release_sole(&self) -> bool {
+        if self
+            .refs
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
         }
-        Err(FrameError::NotManaged)
+        self.clear_io();
+        true
     }
 
-    /// The free blocks of every range as `(first frame, order)`, lowest address first within each range (for tests and diagnostics).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: off + count is inside the storage by construction
-    pub fn free_blocks(&self) -> Vec<(Pfn, usize)> {
-        let mut out = Vec::new();
-        for range in &self.ranges {
-            let window = &self.storage.get()[range.off..range.off + range.buddy.count()];
-            out.extend(range.buddy.free_blocks(window));
-        }
-        out
-    }
-
-    pub fn total(&self) -> usize {
-        self.ranges.iter().map(|r| r.buddy.count()).sum()
-    }
-
-    pub fn free_count(&self) -> usize {
-        self.ranges.iter().map(|r| r.buddy.free_count()).sum()
-    }
-
-    /// Does the database manage this frame (as opposed to device memory, which it never sees)?
-    pub fn is_managed(&self, pfn: Pfn) -> bool {
-        self.locate(pfn).is_ok()
-    }
-
-    /// Take a block of `order` from the first range that has one. The caller sets the reference counts of the frames it keeps.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the block came off a free list of the range, so off + index .. + 2^order is inside the storage
-    fn take(&mut self, order: usize) -> Option<(usize, Pfn)> {
-        let FrameDb { ranges, storage } = self;
-        for (r, range) in ranges.iter_mut().enumerate() {
-            let window = &mut storage.get_mut()[range.off..range.off + range.buddy.count()];
-            if let Some(pfn) = range.buddy.alloc(window, order) {
-                return Some((r, pfn));
-            }
-        }
-        None
-    }
-
-    /// Take `n` physically contiguous free frames (each with reference count 1); the first frame number. The request is rounded up to a
-    /// power of two for the allocation and the unused tail goes straight back. `None` if no block that large is free.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the block and its tail lie inside the range it came from; order is checked against MAX_ORDER first
-    pub fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
-        if n == 0 {
-            return None;
-        }
-        let order = n.checked_next_power_of_two()?.trailing_zeros() as usize;
-        if order > MAX_ORDER {
-            return None;
-        }
-        let (r, pfn) = self.take(order)?;
-        let FrameDb { ranges, storage } = self;
-        let range = &mut ranges[r];
-        let window = &mut storage.get_mut()[range.off..range.off + range.buddy.count()];
-        let tail = (1usize << order) - n;
-        if tail > 0 {
-            range.buddy.free_run(window, pfn + n as u64, tail);
-        }
-        let first = range.buddy.index(pfn)?;
-        for m in &mut window[first..first + n] {
-            m.refs = 1;
-        }
-        Some(pfn)
-    }
-
-    /// Take a free frame (reference count 1).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: the frame came off a free list of range r, so its index is inside that range's window
-    pub fn alloc(&mut self) -> Option<Pfn> {
-        let (r, pfn) = self.take(0)?;
-        let FrameDb { ranges, storage } = self;
-        let range = ranges.get(r)?;
-        let i = range.off.saturating_add(range.buddy.index(pfn)?);
-        storage.get_mut()[i].refs = 1;
-        Some(pfn)
+    /// The IO3 check of a frame being freed, and its mark cleared (a saturated mark, `u32::MAX`, is no longer known: not asserted on, and
+    /// reset by the free).
+    fn clear_io(&self) {
+        let io = self.io.swap(0, Ordering::AcqRel);
+        debug_assert!(
+            io == 0 || io == u32::MAX,
+            "IO3: a frame is freed while a device mapping names it"
+        );
     }
 
     /// Add a reference to an allocated frame.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was checked against the ranges by `locate` just above; a count below its limit cannot overflow
-    pub fn inc(&mut self, pfn: Pfn) -> Result<(), FrameError> {
-        let (_, i) = self.locate(pfn)?;
-        let m = &mut self.storage.get_mut()[i];
-        match m.refs {
+    fn inc(&self) -> Result<(), FrameError> {
+        match self.refs() {
             0 => Err(FrameError::NotAllocated),
             u32::MAX => Err(FrameError::Overflow),
             n => {
-                m.refs = n + 1;
+                self.refs.store(n.saturating_add(1), Ordering::Release);
                 Ok(())
             }
         }
     }
 
-    /// Drop a reference; `Ok(true)` if that freed the frame.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was checked against the ranges just above; the count is at least 1 in the arm that subtracts
-    pub fn dec(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
-        let (r, i) = self.locate(pfn)?;
-        let FrameDb { ranges, storage } = self;
-        let range = &mut ranges[r];
-        let window = &mut storage.get_mut()[range.off..range.off + range.buddy.count()];
-        let m = &mut window[i - range.off];
-        match m.refs {
+    /// Drop a reference; `Ok(true)` if it was the last (the count is then 0 and the caller gives the frame back to the allocator).
+    fn dec(&self) -> Result<bool, FrameError> {
+        match self.refs() {
             0 => Err(FrameError::NotAllocated),
             1 => {
-                // (a saturated count, `u16::MAX`, is no longer known: it is not asserted on, and is reset by the free)
-                debug_assert!(
-                    m.io == 0 || m.io == u16::MAX,
-                    "IO3: frame {pfn:#x} is freed while a device mapping names it"
-                );
-                m.io = 0;
-                m.refs = 0;
-                range.buddy.free_block(window, pfn, 0);
+                self.clear_io();
+                self.refs.store(0, Ordering::Release);
                 Ok(true)
             }
             n => {
-                m.refs = n - 1;
+                self.refs.store(n.saturating_sub(1), Ordering::Release);
                 Ok(false)
             }
         }
+    }
+
+    fn io_mark(&self) {
+        let n = self.io.load(Ordering::Acquire);
+        self.io.store(n.saturating_add(1), Ordering::Release);
+    }
+
+    fn io_unmark(&self) {
+        let n = self.io.load(Ordering::Acquire);
+        if n != u32::MAX {
+            self.io.store(n.saturating_sub(1), Ordering::Release);
+        }
+    }
+}
+
+/// Where the database takes its frames from and gives them back to (T271): the leaf allocator. Allocation-free, every call; the kernel's
+/// takes the leaf lock for each.
+pub trait FrameSource: Send {
+    /// A block of `2^order` frames (`None`: none free).
+    fn alloc(&mut self, order: usize) -> Option<Pfn>;
+    /// `n` contiguous frames, the rounded-up tail already given back (`None`: no block that large).
+    fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn>;
+    /// Give back a block of `2^order` frames the database held.
+    fn free(&mut self, pfn: Pfn, order: usize);
+    /// Frames managed.
+    fn total(&self) -> usize;
+    /// Frames free in the allocator.
+    fn free_count(&self) -> usize;
+    /// Is a block of `order` or larger free?
+    fn has_order(&self, order: usize) -> bool;
+    /// The allocator's audit against `held` (is the frame in use above it?).
+    fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), AuditError>;
+}
+
+impl FrameSource for Palloc {
+    fn alloc(&mut self, order: usize) -> Option<Pfn> {
+        Palloc::alloc(self, order, Class::R)
+    }
+    fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
+        Palloc::alloc_contiguous(self, n, Class::R)
+    }
+    fn free(&mut self, pfn: Pfn, order: usize) {
+        Palloc::free(self, pfn, order);
+    }
+    fn total(&self) -> usize {
+        Palloc::total(self)
+    }
+    fn free_count(&self) -> usize {
+        Palloc::free_count(self)
+    }
+    fn has_order(&self, order: usize) -> bool {
+        Palloc::has_order(self, order)
+    }
+    fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), AuditError> {
+        Palloc::audit(self, held)
+    }
+}
+
+/// Where the records live.
+enum Records {
+    Heap(Vec<Record>),
+    Shared(&'static [Record]),
+}
+
+impl Records {
+    fn get(&self) -> &[Record] {
+        match self {
+            Records::Heap(v) => v,
+            Records::Shared(s) => s,
+        }
+    }
+}
+
+/// The allocator the database takes from: its own (the host tests), or an outside one (the kernel's leaf, behind its lock).
+enum Source {
+    Own(Palloc),
+    Outside(Box<dyn FrameSource>),
+}
+
+impl Source {
+    fn get(&self) -> &dyn FrameSource {
+        match self {
+            Source::Own(p) => p,
+            Source::Outside(s) => &**s,
+        }
+    }
+    fn get_mut(&mut self) -> &mut dyn FrameSource {
+        match self {
+            Source::Own(p) => p,
+            Source::Outside(s) => &mut **s,
+        }
+    }
+}
+
+pub struct FrameDb {
+    /// The ranges, `(first frame, count, index of its first record)`.
+    spans: Vec<(Pfn, usize, usize)>,
+    records: Records,
+    source: Source,
+}
+
+/// The ranges with the index of each one's first record (the records, like the allocator's links, are laid out in range order).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the counts of valid ranges sum to at most the number of frames below 2^52
+fn spans_of(ranges: &[(Pfn, usize)]) -> Vec<(Pfn, usize, usize)> {
+    let mut off = 0;
+    ranges
+        .iter()
+        .map(|&(base, count)| {
+            let s = (base, count, off);
+            off += count;
+            s
+        })
+        .collect()
+}
+
+impl FrameDb {
+    /// A database over frames `base .. base + count`, all free, with its records and its own allocator on the heap (the host tests).
+    pub fn new(base: Pfn, count: usize) -> FrameDb {
+        FrameDb {
+            spans: alloc::vec![(base, count, 0)],
+            records: Records::Heap((0..count).map(|_| Record::new()).collect()),
+            source: Source::Own(Palloc::new(base, count)),
+        }
+    }
+
+    /// A database over several ranges (frame number, count), all free, with its own allocator over `links` and its records in `records`.
+    /// `None` if the ranges are not real ranges (`palloc::valid_ranges`) or either slice is smaller than [`FrameDb::meta_len`] of them.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the frame database, built once)
+    pub fn with_ranges(
+        ranges: &[(Pfn, usize)],
+        links: &'static mut [Link],
+        records: &'static [Record],
+    ) -> Option<FrameDb> {
+        let palloc = Palloc::with_ranges(ranges, links)?;
+        if records.len() < FrameDb::meta_len(ranges) {
+            return None;
+        }
+        Some(FrameDb {
+            spans: spans_of(ranges),
+            records: Records::Shared(records),
+            source: Source::Own(palloc),
+        })
+    }
+
+    /// A database over several ranges whose frames an outside allocator hands out (the kernel's leaf), with its records in `records`
+    /// (which the allocator's cache side shares: `palloc::CacheLeaf`). The allocator must manage exactly these ranges, in this order, all
+    /// free. `None` as [`FrameDb::with_ranges`].
+    pub fn over(
+        ranges: &[(Pfn, usize)],
+        records: &'static [Record],
+        source: Box<dyn FrameSource>,
+    ) -> Option<FrameDb> {
+        if records.len() < FrameDb::meta_len(ranges)
+            || !crate::palloc::valid_ranges(ranges)
+            || source.total() != FrameDb::meta_len(ranges)
+        {
+            return None;
+        }
+        Some(FrameDb {
+            spans: spans_of(ranges),
+            records: Records::Shared(records),
+            source: Source::Outside(source),
+        })
+    }
+
+    /// Entries of metadata (records, and the allocator's links) the ranges need: one a frame.
+    pub fn meta_len(ranges: &[(Pfn, usize)]) -> usize {
+        Palloc::links_len(ranges)
+    }
+
+    /// The record of `pfn`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + i is below the records' length (i is inside the range, checked)
+    fn record(&self, pfn: Pfn) -> Result<&Record, FrameError> {
+        for &(base, count, off) in &self.spans {
+            if let Some(i) = pfn.checked_sub(base).filter(|&i| i < count as u64) {
+                return self
+                    .records
+                    .get()
+                    .get(off + i as usize)
+                    .ok_or(FrameError::NotManaged);
+            }
+        }
+        Err(FrameError::NotManaged)
+    }
+
+    /// The free blocks of every range as `(first frame, order)`, lowest address first within each range (for tests and diagnostics). A
+    /// database over an outside allocator lists none (the list would be made under the leaf lock, under which nothing allocates: ask the
+    /// allocator).
+    pub fn free_blocks(&self) -> Vec<(Pfn, usize)> {
+        match &self.source {
+            Source::Own(p) => p.free_blocks(),
+            Source::Outside(_) => Vec::new(),
+        }
+    }
+
+    /// Is a block of `order` or larger free?
+    pub fn has_order(&self, order: usize) -> bool {
+        self.source.get().has_order(order)
+    }
+
+    pub fn total(&self) -> usize {
+        self.source.get().total()
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.source.get().free_count()
+    }
+
+    /// Does the database manage this frame (as opposed to device memory, which it never sees)?
+    pub fn is_managed(&self, pfn: Pfn) -> bool {
+        self.record(pfn).is_ok()
+    }
+
+    /// Take `n` physically contiguous free frames (each with reference count 1); the first frame number. The allocator rounds the request
+    /// up to a power of two and gives the unused tail straight back. `None` if no block that large is free.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the run lies inside one range of the allocator
+    pub fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
+        let pfn = self.source.get_mut().alloc_contiguous(n)?;
+        for p in pfn..pfn + n as u64 {
+            let held = self.record(p).is_ok_and(Record::hold_sole);
+            debug_assert!(held, "frame {p} came from the allocator with references");
+        }
+        Some(pfn)
+    }
+
+    /// Take a free frame (reference count 1).
+    pub fn alloc(&mut self) -> Option<Pfn> {
+        let pfn = self.source.get_mut().alloc(0)?;
+        let held = self.record(pfn).is_ok_and(Record::hold_sole);
+        debug_assert!(held, "frame {pfn} came from the allocator with references");
+        Some(pfn)
+    }
+
+    /// Add a reference to an allocated frame.
+    pub fn inc(&mut self, pfn: Pfn) -> Result<(), FrameError> {
+        self.record(pfn)?.inc()
+    }
+
+    /// Drop a reference; `Ok(true)` if that freed the frame. The count is cleared before the frame goes back to the allocator, so the
+    /// frame is never on the free lists with a reference.
+    pub fn dec(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
+        let freed = self.record(pfn)?.dec()?;
+        if freed {
+            self.source.get_mut().free(pfn, 0);
+        }
+        Ok(freed)
     }
 
     /// A device mapping names the frame (IOMMU6, debug builds: the mark is checked by `dec`, which must never free a marked frame).
     /// Taken after the mapping's hold on the frame's VMO and before any leaf names the frame; dropped by `io_unmark` after the
     /// mapping's fence and before its hold is dropped.
     #[cfg(debug_assertions)]
-    #[allow(clippy::indexing_slicing)] // INVARIANT: the index was checked by `locate`
     pub fn io_mark(&mut self, pfn: Pfn) {
-        if let Ok((_, i)) = self.locate(pfn) {
-            let m = &mut self.storage.get_mut()[i];
-            m.io = m.io.saturating_add(1);
+        if let Ok(r) = self.record(pfn) {
+            r.io_mark();
         }
     }
 
     /// Drop one `io_mark`. A saturated count stays saturated (the true count is no longer known), and the IO3 assertion of the free
-    /// skips it: a frame mapped more than 65,534 times at once loses the check, never a free that is allowed.
+    /// skips it: a frame mapped more than `u32::MAX - 1` times at once loses the check, never a free that is allowed.
     #[cfg(debug_assertions)]
-    #[allow(clippy::indexing_slicing)] // INVARIANT: as io_mark
     pub fn io_unmark(&mut self, pfn: Pfn) {
-        if let Ok((_, i)) = self.locate(pfn) {
-            let m = &mut self.storage.get_mut()[i];
-            if m.io != u16::MAX {
-                m.io = m.io.saturating_sub(1);
-            }
+        if let Ok(r) = self.record(pfn) {
+            r.io_unmark();
         }
     }
 
     /// The reference count of an allocated frame (`None` if free or unmanaged).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: the index was checked against the ranges just above
     pub fn refs(&self, pfn: Pfn) -> Option<u32> {
-        let (_, i) = self.locate(pfn).ok()?;
-        let n = self.storage.get()[i].refs;
+        let n = self.record(pfn).ok()?.refs();
         (n != 0).then_some(n)
     }
 
-    /// Check the database's own consistency: each range's free lists and metadata agree (see `Buddy::audit`).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: off + count is inside the storage by construction
+    /// Check both layers: the allocator's free lists and links are consistent, and a frame is free in the allocator exactly when its record
+    /// has no reference (no frame both free and counted, none counted by nobody and on no list): see `Buddy::audit`.
     pub fn audit(&self) -> Result<(), String> {
-        for range in &self.ranges {
-            let window = &self.storage.get()[range.off..range.off + range.buddy.count()];
-            range.buddy.audit(window)?;
-        }
-        Ok(())
+        let held = |p: Pfn| self.record(p).is_ok_and(|r| r.refs() != 0);
+        self.source
+            .get()
+            .audit(&held)
+            .map_err(|e| alloc::format!("{e}"))
     }
 }

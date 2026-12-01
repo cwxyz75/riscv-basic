@@ -2,9 +2,9 @@
 //! **boot heap**, 8 MiB: usable from the first instruction, before the frame database exists) plus a **grown
 //! heap** in a window of virtual address space whose pages come from the frame database as the heap fills.
 //!
-//! Allocation tries the boot heap, then the grown one. It never grows by itself: the allocator runs with
-//! interrupts off, from the timer interrupt and with or without the big kernel lock, and the frame database is
-//! under the big lock and its own `FRAME` lock (L16). Growth happens at **safe points** (`service`, called at the tail
+//! Allocation tries the boot heap, then the grown one. The window never grows by itself: the allocator runs with
+//! interrupts off, from the timer interrupt and with or without the big kernel lock, and a growth maps pages under
+//! `KPT` and takes frames under `FRAME`, both before `HEAP` in the lock order (L16). Growth happens at **safe points** (`service`, called at the tail
 //! of every trap that takes the big lock, by a wake's notify, and by the idle loop, which holds no big lock since L20; `grow` takes `KPT` and the
 //! frame lock itself, T224: INVARIANTS K6): when the free bytes fall below `LOW_WATER` the heap is extended
 //! by `GROW_STEP`. A single syscall allocates far less than `LOW_WATER`, so an allocation cannot find both heaps
@@ -13,21 +13,25 @@
 //!
 //! **Small objects (MM4)** (up to 2048 bytes, aligned to at most 2048) come from a slab allocator (`kcore::slab`) behind per-hart
 //! magazines: a hart's own allocation and free take no shared lock, a magazine refills from and drains to the slabs in batches under the
-//! `HEAP` lock. The slabs' frames come from a **frame pool** that `service` keeps stocked at the safe points (under the frame lock, which
-//! `kmem::frame_alloc` takes; the allocator itself cannot take it, it runs from interrupts). A small request that cannot be served (the pool is
-//! empty, or early boot before frames exist) falls back to the free-list heaps above, so the allocator never fails where it used to
-//! succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the free-list heaps
-//! until the frame database has a lock of its own (L16): then the allocator can take frame runs inline and `linked_list_allocator` goes.
+//! `HEAP` lock. **A slab's frame is taken inline** (T271, OD154 (3), OD224): with `HEAP` held, from this hart's frame cache, which refills
+//! from the leaf frame allocator under `PALLOC` (after `HEAP`); an empty slab's frame goes back the same way. A small request that cannot be
+//! served (no headroom, no frame, or early boot before frames exist) falls back to the free-list heaps above, so the allocator never fails
+//! where it used to succeed; `dealloc` tells the two apart by address (the slabs live in the direct map). Large requests stay on the
+//! free-list heaps until T271 PR B takes frame runs for them and `linked_list_allocator` goes.
 //!
 //! **Who pays (T255, OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)).** The heap's frames are charged against the machine's commit
 //! as the kernel's own charge (`kcore::job::Own::Heap`), as NT charges its non-paged pool: a growth charges its pages under `JOBS` before it
-//! takes them (`grow` holds `JOBS`, then `KPT`, then `FRAME`, K6), the pool is stocked only as far as the commit allows, and both are credited
-//! as their frames go back. A growth or a stocking the commit refuses takes nothing: the heap serves from what it has, class R is refused below
-//! the byte reserve (NO_MEMORY), and class N keeps the reserve (T177; T257 gives it frames of its own). A refused growth is not retried for
-//! `GROW_RETRY_NS`, so a full machine does not take `JOBS` on every trap's tail. The ledger's audit holds the charge to the heap's frames
-//! exactly (J6 L7).
+//! takes them (`grow` holds `JOBS`, then `KPT`, then `FRAME`, K6), and is credited as its frames go back. A slab's frame cannot be charged
+//! where it is taken (the allocator runs from interrupts and under `HEAP`, and cannot take `JOBS`), so it is paid for ahead: **charged
+//! headroom** (OD225). A safe point (`service`, which takes `JOBS`) charges `Own::Heap` ahead of use up to [`HEADROOM_TARGET`] frames, an inline
+//! refill consumes one unit of headroom (an atomic, decremented only when a frame is actually taken), and an empty slab's frame returns its unit;
+//! the safe point credits what is above [`HEADROOM_HIGH`]. With no headroom left a refill fails and the request falls back to the free-list
+//! heaps, where class R is refused below the byte reserve (NO_MEMORY) and class N keeps it (T177; T271 PR B gives class N frames of its own).
+//! A growth or a top-up the commit refuses takes nothing, and is not retried for `GROW_RETRY_NS`, so a full machine does not take `JOBS` on
+//! every trap's tail. The ledger's audit holds the charge to the heap's frames and headroom exactly (J6 L7: `Own::Heap == heap frames +
+//! headroom`); L4 holds because headroom is commit with a free frame behind it.
 //!
-//! Frames come from the frame database like any kernel frame; leak checks add `frames_held` to the free count.
+//! Frames come from the frame database like any kernel frame; leak checks add `Held::frames_held` to the free count.
 //! Interrupts are disabled around every operation: an interrupt that allocated while a thread held the lock would
 //! spin for ever.
 #![deny(
@@ -55,10 +59,11 @@ pub const LOW_WATER: usize = 4 * 1024 * 1024;
 /// How much one growth adds (and the first growth, at boot, which makes the window's page-table slot exist).
 pub const GROW_STEP: usize = 2 * 1024 * 1024;
 
-/// Frames the pool is stocked to at a safe point, below which it asks for a safe point, and above which it gives frames back.
-pub const POOL_TARGET: usize = 64;
-const POOL_LOW: usize = 16;
-const POOL_HIGH: usize = 192;
+/// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point, and above which the safe point credits
+/// the surplus back (OD225).
+pub const HEADROOM_TARGET: usize = 64;
+const HEADROOM_LOW: usize = 16;
+pub const HEADROOM_HIGH: usize = 192;
 /// Objects a magazine moves to or from the slabs at a time: 16, fewer for the classes whose slab holds fewer (a 2048-byte object is half a
 /// frame).
 fn magazine_batch(class: usize) -> usize {
@@ -70,10 +75,6 @@ struct Heaps {
     grown: Heap,
     /// The slab core: the lists and counters; the slabs' headers are in the frames themselves.
     slab: Slab,
-    /// The frame pool: free frames as a stack threaded through the frames themselves (the first word of each holds the next), by direct-map
-    /// address.
-    pool_head: usize,
-    pool_count: usize,
 }
 
 /// The slab's view of memory: words in the direct map.
@@ -81,46 +82,59 @@ struct DirectMem;
 
 impl SlabMem for DirectMem {
     fn read(&self, addr: u64) -> u64 {
-        // SAFETY: the slab core reads only the headers of slab frames and the pool's link words, at addresses in frames this module owns in
-        // the direct map (always mapped), 8-aligned.
+        // SAFETY: the slab core reads only the headers of slab frames, at addresses in frames this module owns in the direct map (always
+        // mapped), 8-aligned.
         unsafe { core::ptr::read_volatile(addr as *const u64) }
     }
     fn write(&mut self, addr: u64, value: u64) {
-        // SAFETY: as in `read`; nothing else uses the header and link words.
+        // SAFETY: as in `read`; nothing else uses the header words.
         unsafe { core::ptr::write_volatile(addr as *mut u64, value) }
     }
 }
 
-/// The slab's frames: the pool, taken under the `HEAP` lock.
-struct Pool<'a> {
-    head: &'a mut usize,
-    count: &'a mut usize,
+/// Frames of charged headroom (OD225): `Own::Heap` charged ahead of use and not yet a slab's frame. Consumed by an inline refill (under `HEAP`),
+/// returned by an empty slab's frame (under `HEAP`), topped up and trimmed at a safe point (under `JOBS`, with the charge or credit in the same
+/// section), so the frame ledger's audit, which holds `JOBS` and `HEAP`, reads it with the charge and the slabs' frames exactly.
+static HEADROOM: AtomicUsize = AtomicUsize::new(0);
+
+/// Slab frames taken inline (`debug_stat` 251), and small requests the slabs could not serve, which fell back to the free-list heaps (252).
+static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Take one unit of headroom, if there is one.
+fn take_headroom() -> bool {
+    HEADROOM
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |h| h.checked_sub(1))
+        .is_ok()
 }
 
-impl Pool<'_> {
-    fn push(&mut self, frame: usize) {
-        let mut m = DirectMem;
-        m.write(frame as u64, *self.head as u64);
-        *self.head = frame;
-        *self.count = self.count.saturating_add(1);
-    }
-    fn pop(&mut self) -> Option<usize> {
-        if *self.head == 0 {
+/// The slabs' frames, taken and given back inline under the `HEAP` lock (T271): one unit of headroom and a frame from this hart's frame cache
+/// (which refills from the leaf under `PALLOC`, after `HEAP`).
+struct Inline;
+
+impl FrameSource for Inline {
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow
+    fn alloc_frame(&mut self) -> Option<u64> {
+        if !take_headroom() {
             return None;
         }
-        let frame = *self.head;
-        *self.head = DirectMem.read(frame as u64) as usize;
-        *self.count = self.count.saturating_sub(1);
-        Some(frame)
+        match crate::kmem::frame_alloc() {
+            Some(pfn) => {
+                INLINE_REFILLS.fetch_add(1, Ordering::Relaxed);
+                Some(crate::kmem::direct_base() + (pfn << 12))
+            }
+            None => {
+                // (no frame: the unit goes back, still charged)
+                HEADROOM.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        }
     }
-}
-
-impl FrameSource for Pool<'_> {
-    fn alloc_frame(&mut self) -> Option<u64> {
-        self.pop().map(|f| f as u64)
-    }
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a slab frame is a direct-map address, so subtracting the base cannot underflow
     fn free_frame(&mut self, addr: u64) {
-        self.push(addr as usize);
+        crate::kmem::frame_free_sole((addr - crate::kmem::direct_base()) >> 12);
+        // (the frame's charge stays, as headroom: a safe point credits what is above the high mark)
+        HEADROOM.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -139,8 +153,6 @@ static HEAPS: klock::Spin<Heaps, crate::bkl::Machine> = klock::Spin::new(
         boot: Heap::empty(),
         grown: Heap::empty(),
         slab: Slab::new(),
-        pool_head: 0,
-        pool_count: 0,
     },
 );
 
@@ -152,30 +164,16 @@ fn with_heaps<R>(f: impl FnOnce(&mut Heaps) -> R) -> R {
 /// safe points cost one load when the heap is healthy.
 static LOW: AtomicBool = AtomicBool::new(false);
 
-/// Set once the frame database exists (`init_window`): before it the pool cannot be stocked, and its being empty is no reason to ask for a
-/// safe point.
-static POOL_READY: AtomicBool = AtomicBool::new(false);
-
-/// The pool's size, mirrored from the heap lock so a safe point can look without taking it (`service` runs at the tail of every trap).
-static POOL_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Set when a safe point found the frame database empty and could not stock the pool: the pool being low is then no reason to ask for another
-/// safe point until a frame comes back to it.
-static POOL_STARVED: AtomicBool = AtomicBool::new(false);
+/// Set once the frame database exists (`init_window`): before it headroom cannot be charged, and its being low is no reason to ask for a safe
+/// point.
+static HEADROOM_READY: AtomicBool = AtomicBool::new(false);
 
 /// Frees the slab refused: a double free, a stray address, a misaligned one (each is a kernel bug; counted so a test can say so).
 static SLAB_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn note_free(h: &Heaps) {
-    POOL_COUNT.store(h.pool_count, Ordering::Relaxed);
-    if h.pool_count >= POOL_LOW {
-        POOL_STARVED.store(false, Ordering::Relaxed);
-    }
     LOW.store(
-        h.boot.free().saturating_add(h.grown.free()) < low_water()
-            || (h.pool_count < POOL_LOW
-                && POOL_READY.load(Ordering::Relaxed)
-                && !POOL_STARVED.load(Ordering::Relaxed)),
+        h.boot.free().saturating_add(h.grown.free()) < low_water(),
         Ordering::Relaxed,
     );
 }
@@ -207,8 +205,8 @@ fn low_water() -> usize {
 }
 
 /// Is the allocation on this hart one that cannot be refused (class N)? Inside `nofail`, or while a scheduler lock is held (the order checker's stack
-/// sees every holder; the scheduler needs no call-site marker). Interrupts are off.
-fn is_class_n() -> bool {
+/// sees every holder; the scheduler needs no call-site marker). Interrupts are off. (The leaf frame allocator asks too: `kmem::class_now`.)
+pub(crate) fn is_class_n() -> bool {
     let me = crate::percpu::this();
     me.nofail_depth.load(Ordering::Relaxed) != 0
         || me
@@ -221,8 +219,8 @@ static GROWN_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct IrqSafeHeap;
 
-/// A small object from this hart's magazine, refilling it from the slabs when it is empty; `None` if the slabs cannot serve (no frame in
-/// the pool): the caller falls back to the free-list heaps.
+/// A small object from this hart's magazine, refilling it from the slabs when it is empty (a slab's frame taken inline); `None` if the slabs
+/// cannot serve (no headroom or no frame): the caller falls back to the free-list heaps.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the batch is at most MAGAZINE_SIZE
 fn small_alloc(class: usize) -> Option<*mut u8> {
     let was = irq::save_and_disable();
@@ -234,18 +232,10 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // refill: a batch from the slabs under the lock (the first object is for the caller)
         let mut first = None;
         with_heaps(|h| {
-            let Heaps {
-                slab,
-                pool_head,
-                pool_count,
-                ..
-            } = h;
-            let mut pool = Pool {
-                head: pool_head,
-                count: pool_count,
-            };
+            let slab = &mut h.slab;
+            let mut frames = Inline;
             for i in 0..magazine_batch(class) {
-                let Some(a) = slab.alloc(&mut DirectMem, &mut pool, class) else {
+                let Some(a) = slab.alloc(&mut DirectMem, &mut frames, class) else {
                     break;
                 };
                 if i == 0 {
@@ -254,7 +244,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                     // SAFETY: as above.
                     if !unsafe { mag.push(class, a as usize) } {
                         // (cannot happen: the magazine was empty) give it back rather than lose it
-                        let _ = slab.free(&mut DirectMem, &mut pool, a);
+                        let _ = slab.free(&mut DirectMem, &mut frames, a);
                         break;
                     }
                 }
@@ -273,20 +263,12 @@ pub fn return_magazines() {
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
     with_heaps(|h| {
-        let Heaps {
-            slab,
-            pool_head,
-            pool_count,
-            ..
-        } = h;
-        let mut pool = Pool {
-            head: pool_head,
-            count: pool_count,
-        };
+        let slab = &mut h.slab;
+        let mut frames = Inline;
         for class in 0..slab::CLASSES {
             // SAFETY: this hart's own magazines, interrupts off.
             while let Some(a) = unsafe { mag.pop(class) } {
-                if slab.free(&mut DirectMem, &mut pool, a as u64).is_err() {
+                if slab.free(&mut DirectMem, &mut frames, a as u64).is_err() {
                     SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -311,27 +293,19 @@ fn small_free(addr: usize) {
     // SAFETY: this hart's own magazines, interrupts off.
     if !unsafe { mag.push(class, addr) } {
         with_heaps(|h| {
-            let Heaps {
-                slab,
-                pool_head,
-                pool_count,
-                ..
-            } = h;
-            let mut pool = Pool {
-                head: pool_head,
-                count: pool_count,
-            };
+            let slab = &mut h.slab;
+            let mut frames = Inline;
             // drain a batch, and the object being freed with it
             for _ in 0..magazine_batch(class) {
                 // SAFETY: as above.
                 let Some(a) = (unsafe { mag.pop(class) }) else {
                     break;
                 };
-                if slab.free(&mut DirectMem, &mut pool, a as u64).is_err() {
+                if slab.free(&mut DirectMem, &mut frames, a as u64).is_err() {
                     SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if slab.free(&mut DirectMem, &mut pool, addr as u64).is_err() {
+            if slab.free(&mut DirectMem, &mut frames, addr as u64).is_err() {
                 SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
             }
             note_free(h);
@@ -353,6 +327,7 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
             if let Some(p) = small_alloc(class) {
                 return p;
             }
+            FALLBACKS.fetch_add(1, Ordering::Relaxed);
         }
         let gated = RESERVE_ON.load(Ordering::Acquire) && {
             let was = irq::save_and_disable();
@@ -535,14 +510,35 @@ pub fn grown_bytes() -> usize {
     GROWN_BYTES.load(Ordering::Relaxed)
 }
 
-/// Frames the grown heap holds (stack pages for leak checks): its pages plus the page-table frames under them (one
-/// level-1 table for the window and one level-0 table per 2 MiB).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts of a window of HEAP_WINDOW_SIZE bytes
-pub fn frames_held() -> usize {
-    let grown = window_formula(GROWN_BYTES.load(Ordering::Relaxed));
-    // (the slabs' frames and the pool's are the heap's too: counting them keeps `free_frames_accounted` constant while the heap caches;
-    // a frame in hand between the pool and a hart's frame cache is in neither count, which `pool_moves` lets the oracle see, T227)
-    grown + with_heaps(|h| h.slab.frames() + h.pool_count)
+/// Frames the heap holds (for leak checks): the grown heap's pages plus the page-table frames under them (one level-1 table for the window and
+/// one level-0 table per 2 MiB), and the slabs' frames (counting them keeps `free_frames_accounted` constant while the heap caches). Read under
+/// the heap's lock ([`locked`]).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: page counts of a window of HEAP_WINDOW_SIZE bytes and the slabs' frames
+fn frames_held_in(h: &Heaps) -> usize {
+    window_formula(GROWN_BYTES.load(Ordering::Relaxed)) + h.slab.frames()
+}
+
+/// What the heap holds, read under its lock: see [`locked`].
+pub struct Held {
+    /// The slabs' frames.
+    pub slab_frames: usize,
+    /// Frames of charged headroom ([`HEADROOM`]).
+    pub headroom: usize,
+    /// The frames the heap holds (`frames_held_in`).
+    pub frames_held: usize,
+}
+
+/// Run `f` with the `HEAP` lock held (interrupts off), given what the heap holds then. No slab is refilled or emptied while `f` runs, so a frame
+/// cache's or the leaf's count read inside it agrees with the slabs' (the frame ledger's audit and the leak oracle, T271). `f` must not allocate
+/// (the heap's lock is not reentrant); it may take `PALLOC` (`kmem::frame_alloc`, the database's free count).
+pub fn locked<R>(f: impl FnOnce(Held) -> R) -> R {
+    with_heaps(|h| {
+        f(Held {
+            slab_frames: h.slab.frames(),
+            headroom: HEADROOM.load(Ordering::Acquire),
+            frames_held: frames_held_in(h),
+        })
+    })
 }
 
 /// The pages of the grown heap, without the page-table frames under its window (those are counted with the kernel's table: the frame ledger's
@@ -550,12 +546,6 @@ pub fn frames_held() -> usize {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by the page size, a non-zero constant
 pub fn grown_frames() -> usize {
     GROWN_BYTES.load(Ordering::Relaxed) / PAGE_SIZE as usize
-}
-
-/// The slabs' frames and the pool's (the other frames the heap holds as memory).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts of the heap's pool and slabs
-pub fn pool_frames() -> usize {
-    with_heaps(|h| h.slab.frames() + h.pool_count)
 }
 
 /// The frames a grown heap of `bytes` holds in its window: its pages, plus the page-table frames under them (one level-1 table for the
@@ -569,7 +559,7 @@ fn window_formula(bytes: usize) -> usize {
 }
 
 /// T227's walk oracle for the heap window: `(walked, formula)`, the frames the kernel's table holds under the window (tables and leaves)
-/// and what [`frames_held`] derives from the grown size, read under the kernel table's lock (which `grow` holds while it maps and sets the
+/// and what `frames_held_in` derives from the grown size, read under the kernel table's lock (which `grow` holds while it maps and sets the
 /// size). Equal unless a path maps or leaves a frame there that the formula does not count.
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
 pub fn window_frames_walked() -> (usize, usize) {
@@ -587,27 +577,6 @@ pub fn window_frames_walked() -> (usize, usize) {
         usize::try_from(walked).unwrap_or(usize::MAX),
         window_formula(GROWN_BYTES.load(Ordering::Relaxed)),
     )
-}
-
-/// Frames the pool's rebalance holds in hand (taken from this hart's frame cache and not yet pushed, or popped and not yet given back):
-/// a term of `frames_held`, so the leak oracle's sum does not dip while one is in flight; 0 at a quiet time (T227).
-static IN_TRANSIT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// Moves of a frame between the pool and a hart's frame cache that have finished (bumped after each `IN_TRANSIT` decrement).
-static POOL_MOVES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// The pool's move state, `(finished moves, frames in hand)`, for the leak oracle (T227): a sum of the frame counts read between two equal
-/// readings with nothing in hand saw no frame between the pool and a cache (the terms are read one after another, with no common lock, so a
-/// move that began and ended between two of the reads would otherwise make the sum one low or one high).
-pub fn pool_moves() -> (usize, usize) {
-    let moves = POOL_MOVES.load(Ordering::Acquire);
-    (moves, IN_TRANSIT.load(Ordering::Acquire))
-}
-
-/// [`IN_TRANSIT`], for a leak report.
-#[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
-pub fn in_transit() -> usize {
-    IN_TRANSIT.load(Ordering::Acquire)
 }
 
 /// Add `bytes` (rounded up to pages) to the grown heap: charge them to the kernel's own account against the commit, take frames from the frame
@@ -685,33 +654,46 @@ pub fn grow(bytes: usize) -> usize {
     added
 }
 
-/// The heap's frames are charged to the commit (T255). The negative control `fault-heap-uncharged` grows and stocks without the charge: the
-/// exhaustion test, or the ledger's audit (L7, L4), must then fail.
+/// The heap's frames are charged to the commit (T255). The negative control `fault-heap-uncharged` grows and tops up its headroom without the
+/// charge: the exhaustion test, or the ledger's audit (L7, L4), must then fail.
 const CHARGED: bool = cfg!(not(feature = "fault-heap-uncharged"));
 
 /// When a growth was last refused by the commit (nanoseconds since boot; 0: never, or a credit since made it worth trying again).
 static GROW_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
 /// Growths the commit refused (the exhaustion test's evidence that the heap met the limit: `debug_stat` 234).
 static GROWTHS_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Pool stockings the commit cut short (`debug_stat` 235).
-static POOL_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Headroom top-ups the commit cut short (`debug_stat` 235).
+static HEADROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// How long after a refused growth the safe points leave the heap alone (a millisecond: the commit frees up only as calls give memory back).
 const GROW_RETRY_NS: u64 = 1_000_000;
 
-/// Growths and pool stockings the commit refused, `(growths, stockings)`.
+/// Growths and headroom top-ups the commit refused, `(growths, top-ups)`.
 pub fn refusals() -> (u64, u64) {
     (
         GROWTHS_REFUSED.load(Ordering::Relaxed),
-        POOL_REFUSED.load(Ordering::Relaxed),
+        HEADROOM_REFUSED.load(Ordering::Relaxed),
     )
 }
 
-/// When a stocking of the pool was last cut short by the commit (as [`GROW_REFUSED_AT`]; cleared by a credit).
-static POOL_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+/// Slab frames taken inline and small requests that fell back to the free-list heaps, `(refills, fallbacks)` (`debug_stat` 251, 252).
+pub fn inline_stats() -> (u64, u64) {
+    (
+        INLINE_REFILLS.load(Ordering::Relaxed),
+        FALLBACKS.load(Ordering::Relaxed),
+    )
+}
 
-/// Was a stocking of the pool cut short by the commit less than `GROW_RETRY_NS` ago?
-fn pool_backing_off() -> bool {
-    let at = POOL_REFUSED_AT.load(Ordering::Relaxed);
+/// Frames of charged headroom now.
+pub fn headroom() -> usize {
+    HEADROOM.load(Ordering::Acquire)
+}
+
+/// When a top-up of the headroom was last cut short by the commit (as [`GROW_REFUSED_AT`]; cleared by a credit).
+static HEADROOM_REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Was a top-up of the headroom cut short by the commit less than `GROW_RETRY_NS` ago?
+fn headroom_backing_off() -> bool {
+    let at = HEADROOM_REFUSED_AT.load(Ordering::Relaxed);
     at != 0 && crate::thread::now_ns().saturating_sub(at) < GROW_RETRY_NS
 }
 
@@ -724,13 +706,25 @@ fn grow_backing_off() -> bool {
 /// Does the heap want a safe point (is it below its low-water mark)? A lock-free check, so an idle hart can look without
 /// taking the big kernel lock for nothing.
 pub fn needs_service() -> bool {
-    (LOW.load(Ordering::Relaxed) && !grow_backing_off()) || crate::kmem::cache_wants_flush()
+    (LOW.load(Ordering::Relaxed) && !grow_backing_off())
+        || headroom_wants_service()
+        || crate::kmem::cache_wants_flush()
 }
 
-/// The safe point: make sure the heap has headroom (see the module comment). Takes its own locks (`grow`: `KPT`, then the frame lock), so the
-/// caller needs none; never from inside `irq::window()` (T206).
+/// Is the headroom outside its marks (below the low one and not backing off, or above the high one)?
+fn headroom_wants_service() -> bool {
+    if !HEADROOM_READY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let h = HEADROOM.load(Ordering::Relaxed);
+    (h < HEADROOM_LOW && !headroom_backing_off()) || h > HEADROOM_HIGH
+}
+
+/// The safe point: make sure the heap has room (see the module comment): its free-list bytes above the low-water mark, and its charged headroom
+/// between its marks. Takes its own locks (`grow`: `JOBS`, `KPT`, then the frame lock; the top-up: `JOBS`), so the caller needs none; never from
+/// inside `irq::window()` (T206).
 pub fn service() {
-    // (T255, FC1: frames are tight, so this hart's cache goes back to the database here, where no memory lock is held)
+    // (T255, FC1: frames are tight, so this hart's cache goes back to the leaf here, where no memory lock is held)
     if crate::kmem::cache_wants_flush() {
         crate::kmem::flush_frame_cache();
     }
@@ -740,109 +734,47 @@ pub fn service() {
             break;
         }
     }
-    service_pool();
+    if headroom_wants_service() {
+        rebalance_headroom();
+    }
 }
 
-/// Stock the slabs' frame pool to `POOL_TARGET` frames from the frame database, and give frames back above `POOL_HIGH`. Takes the frame lock
-/// through `kmem::frame_alloc` and the heap lock (`with_heaps`); the caller holds none of them, with interrupts off (this hart's frame cache, FC1).
-fn service_pool() {
-    if !POOL_READY.load(Ordering::Relaxed) {
-        return;
-    }
-    // (one load when the pool is between its marks: the safe points are on every trap's tail)
-    let c = POOL_COUNT.load(Ordering::Relaxed);
-    if (POOL_LOW..=POOL_HIGH).contains(&c) {
-        return;
-    }
-    // (T255: a stocking the commit refused a moment ago is not tried again yet, as a growth is not: a full machine takes no `JOBS` and moves
-    // nothing that the frame ledger's reading would have to wait out on every safe point)
-    if c < POOL_LOW && pool_backing_off() {
-        return;
-    }
-    rebalance_pool();
-}
-
-/// Bring the pool to `POOL_TARGET`: stock it from this hart's frame cache, or give the surplus back to it. The frames stocked are charged to the
-/// kernel's own account first, as far as the commit allows (T255), and the frames given back are credited after they are freed; both inside the
-/// move's `IN_TRANSIT` bracket, so the frame ledger keeps no reading in which the charge and the pool disagree.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow, and a pool frame is a direct-map address, so subtracting the base cannot underflow; `got <= paid`
-fn rebalance_pool() {
-    // (frames come from this hart's cache, which takes `FRAME` only to refill or drain a batch)
-    let count = || with_heaps(|h| h.pool_count);
-    // (T227: frames in hand are marked by `IN_TRANSIT` from before the first leaves one count to after the last enters the other, and each
-    // finished batch bumps `POOL_MOVES`: the leak oracle and the ledger keep only a sum read with nothing in hand and no move finished meanwhile,
-    // `pool_moves`)
-    let want = POOL_TARGET.saturating_sub(count());
-    if want > 0 {
-        IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
+/// Bring the headroom to [`HEADROOM_TARGET`] (OD225): charge `Own::Heap` for what is missing, as far as the commit allows, or credit what is
+/// above the target. Under `JOBS`, with the charge or credit and the change of [`HEADROOM`] in the same section, so the frame ledger's audit
+/// (which holds `JOBS`) sees both or neither; an inline refill (under `HEAP`) may consume headroom meanwhile, which only the atomic sees.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
+fn rebalance_headroom() {
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.jobs();
+    let h = HEADROOM.load(Ordering::Acquire);
+    if h < HEADROOM_TARGET {
+        let want = HEADROOM_TARGET - h;
         let paid = if CHARGED {
-            crate::kmem::jobs()
-                .jobs()
-                .charge_own_upto(kcore::job::Own::Heap, want as u64) as usize
+            jobs.charge_own_upto(kcore::job::Own::Heap, want as u64) as usize
         } else {
             want
         };
-        let mut got = 0;
-        while got < paid {
-            let Some(pfn) = crate::kmem::frame_alloc() else {
-                break;
-            };
-            let frame = (crate::kmem::direct_base() + (pfn << 12)) as usize;
-            with_heaps(|h| {
-                Pool {
-                    head: &mut h.pool_head,
-                    count: &mut h.pool_count,
-                }
-                .push(frame);
-                note_free(h);
-            });
-            got += 1;
+        HEADROOM.fetch_add(paid, Ordering::AcqRel);
+        if paid < want {
+            HEADROOM_REFUSED.fetch_add(1, Ordering::Relaxed);
+            HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
         }
-        if CHARGED && got < paid {
-            crate::kmem::jobs()
-                .jobs()
-                .credit_own(kcore::job::Own::Heap, (paid - got) as u64);
-        }
-        if got < want {
-            // (the database or the commit had no more: the pool's being low is no reason for another safe point until a frame comes back to it)
-            POOL_STARVED.store(true, Ordering::Relaxed);
-            if paid < want {
-                POOL_REFUSED.fetch_add(1, Ordering::Relaxed);
-                POOL_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
-            }
-        }
-        IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
-        POOL_MOVES.fetch_add(1, Ordering::AcqRel);
-    }
-    while count() > POOL_TARGET {
-        IN_TRANSIT.fetch_add(1, Ordering::AcqRel);
-        let frame = with_heaps(|h| {
-            let f = Pool {
-                head: &mut h.pool_head,
-                count: &mut h.pool_count,
-            }
-            .pop();
-            note_free(h);
-            f
+    } else if h > HEADROOM_TARGET {
+        // (what is above the target now: an inline refill may have taken some since the load, so the units are taken atomically, at most what is
+        // there)
+        let mut given = 0usize;
+        let _ = HEADROOM.try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            given = now.saturating_sub(HEADROOM_TARGET);
+            Some(now - given)
         });
-        let Some(frame) = frame else {
-            IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
-            POOL_MOVES.fetch_add(1, Ordering::AcqRel);
-            break;
-        };
-        let pfn = (frame as u64 - crate::kmem::direct_base()) >> 12;
-        crate::kmem::frame_free_sole(pfn);
-        if CHARGED {
-            crate::kmem::jobs()
-                .jobs()
-                .credit_own(kcore::job::Own::Heap, 1);
+        if CHARGED && given > 0 {
+            jobs.credit_own(kcore::job::Own::Heap, given as u64);
         }
-        // (a credit is a reason to try a refused growth or stocking again)
+        // (a credit is a reason to try a refused growth or top-up again)
         GROW_REFUSED_AT.store(0, Ordering::Relaxed);
-        POOL_REFUSED_AT.store(0, Ordering::Relaxed);
-        IN_TRANSIT.fetch_sub(1, Ordering::AcqRel);
-        POOL_MOVES.fetch_add(1, Ordering::AcqRel);
+        HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
     }
+    drop(jobs_g);
 }
 
 /// Make the window's first mapping at boot (so its top-level page-table entry exists before the kernel half is
@@ -851,8 +783,8 @@ pub fn init_window() {
     irq::without(|| {
         let added = grow(GROW_STEP);
         assert!(added > 0, "memory for the first heap growth");
-        POOL_READY.store(true, Ordering::Relaxed);
-        rebalance_pool(); // (the slabs' first frames)
+        HEADROOM_READY.store(true, Ordering::Relaxed);
+        rebalance_headroom(); // (the slabs' first frames are paid for)
     });
 }
 

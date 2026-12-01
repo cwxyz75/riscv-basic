@@ -335,7 +335,7 @@ pub const STACK_FRAMES: u64 = abi::layout::KSTACK_BYTES / PAGE_BYTES;
 /// The kernel's own accounts against the machine's commit (OD216): no job pays for these frames, and no limit but the commit limit bounds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Own {
-    /// The kernel heap's frames: its grown pages, its slabs and its slab pool (the free room in them included, as the pool is charged whole).
+    /// The kernel heap's frames: its grown pages and its slabs (the free room in them included), and the headroom charged ahead of the slabs' frames (OD225).
     Heap,
     /// The IOMMU's frames no job pays for: the device directory's pages below its root (kept for good once made) and the frames of the domains'
     /// interrupt files (eight files to a frame, freed with the domain).
@@ -429,7 +429,7 @@ impl Jobs {
         Ok(())
     }
 
-    /// As much of `frames` as the commit has room for, charged to account `a` (the heap's pool, stocked as far as the commit allows); returns it.
+    /// As much of `frames` as the commit has room for, charged to account `a` (the heap's headroom, topped up as far as the commit allows); returns it.
     pub fn charge_own_upto(&mut self, a: Own, frames: u64) -> u64 {
         let n = frames.min(self.commit_room());
         let _ = self.charge_own(a, n);
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(
             j.charge_own_upto(Own::Heap, 70),
             60,
-            "the pool takes what fits"
+            "the headroom takes what fits"
         );
         assert_eq!(j.commit_room(), 0);
         j.credit_own(Own::Heap, 60);

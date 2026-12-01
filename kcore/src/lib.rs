@@ -60,6 +60,7 @@ pub mod object;
 pub mod pagemap;
 pub mod pager;
 pub mod pagetable;
+pub mod palloc;
 pub mod park;
 pub mod pause;
 pub mod pifutex;
