@@ -923,6 +923,54 @@ fn kernel_frames_come_zeroed() -> Outcome {
     })
 }
 
+/// T315 (OD226): a heap growth zeroes the pages it takes: 64 frames are taken from the database, dirtied and given back (the leaf's lists are
+/// LIFO, so the growth's page is one of them), and the page a one-page growth maps is zero past the free-list heap's own header words. Boot
+/// quiet, as `kernel_frames_come_zeroed`.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one page of the heap window
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_heap_growth_takes_zeroed_pages() -> Outcome {
+    use alloc::vec::Vec;
+    let base = kmem::direct_base();
+    let dirtied: Vec<u64> = {
+        let mut f = kmem::frames();
+        let mm = f.mm();
+        let mut got = Vec::new();
+        for _ in 0..64 {
+            got.push(mm.db.alloc().ok_or("a frame")?);
+        }
+        for &p in &got {
+            // SAFETY: a frame the database just gave this test (reference count 1, its alone, not mapped anywhere else), direct-mapped RAM.
+            unsafe { core::ptr::write_bytes((base + (p << 12)) as *mut u8, 0xa5, 4096) };
+            let _ = mm.db.dec(p);
+        }
+        got
+    };
+    let have = crate::heap::grown_bytes() as u64;
+    let added = crate::irq::without(|| crate::heap::grow(4096));
+    ensure_eq(added, 4096, "a one-page growth")?;
+    let va = abi::layout::HEAP_WINDOW_BASE + have;
+    let pfn = {
+        let mut f = kmem::frames();
+        kmem::kernel_table()
+            .translate(f.mm(), va)
+            .map(|t| t.pfn)
+            .ok_or("the new page is mapped")?
+    };
+    ensure(
+        dirtied.contains(&pfn),
+        "the growth took one of the frames just dirtied",
+    )?;
+    // (the free-list heap may write its hole's header at the page's start: the rest is nobody's yet)
+    let left = (64..4096u64)
+        .step_by(8)
+        // SAFETY: an aligned word of the heap window page just mapped read-write by the growth, which no allocation has been given yet.
+        .find(|&o| unsafe { core::ptr::read_volatile((va + o) as *const u64) } != 0);
+    ensure(
+        left.is_none(),
+        &format!("the growth's page is zero (byte {left:?} is not)"),
+    )
+}
+
 /// T271 (OD225): a slab's frames come inline, from the frame cache and the leaf under `HEAP`, with no pool between: a burst of small objects
 /// with no safe point in it refills slabs inline (`debug_stat` 251 moves) and none falls back to the free lists (252 does not), the headroom
 /// standing ahead of it.
@@ -981,6 +1029,10 @@ pub const TESTS: &[Test] = &[
         slabs_refill_inline_without_a_pool,
     ),
     ("kernel_frames_come_zeroed", kernel_frames_come_zeroed),
+    (
+        "a_heap_growth_takes_zeroed_pages",
+        a_heap_growth_takes_zeroed_pages,
+    ),
     ("paging_enabled", paging_enabled),
     ("runs_in_the_upper_half", runs_in_the_upper_half),
     ("low_half_is_empty", low_half_is_empty),
