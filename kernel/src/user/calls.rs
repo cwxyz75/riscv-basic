@@ -856,6 +856,17 @@ fn process_start_steps(
 ) -> Result<(), Status> {
     let _as = AsLocks::all(s)?;
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
+    start_and_spawn(s, (me, a), prepared, pin)
+}
+
+/// The start (`start_in`), then the spawn of its thread (a frame of its own: the call's `Spawn` lives here, KT13).
+#[inline(never)]
+fn start_and_spawn(
+    s: &mut UserState,
+    (me, a): (u64, [u64; 6]),
+    prepared: thread::PreparedThread,
+    pin: Option<usize>,
+) -> Result<(), Status> {
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     let started = start_in(s, me, a)?;
     spawn_registered(s, prepared, started, pin);
@@ -882,8 +893,9 @@ pub(super) fn process_kill(a: [u64; 6]) -> Reply {
     if tpid == me {
         exit_process(code);
     }
-    // (class N around the kill only: the self-kill above diverges, and a `nofail` that never returns would leave the hart in class N for good)
-    crate::heap::nofail(|| request_kill(tpid, code));
+    // (a kill cannot be refused and allocates nothing, T257: a started process's threads are woken sixteen at a time, an unstarted one's teardown
+    // has its sweep's room from `process_create`)
+    request_kill(tpid, code);
     Ok((None, None))
 }
 
@@ -1537,8 +1549,8 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         )
     }) {
         after = pid;
-        // (class N around each kill only: the caller's own exit below diverges)
-        crate::heap::nofail(|| request_kill(pid, code));
+        // (each kill allocates nothing: T257)
+        request_kill(pid, code);
     }
     if me_inside {
         exit_process(code);

@@ -354,7 +354,12 @@ pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
                 let _as = AsLocks::one(s, pid);
                 // (a local session: a page of a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
                 let mut mem = crate::vmofam::Session::local();
-                match ksys::futex_pi_resolve(s, &mut mem, pid, key.1) {
+                // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of memory,
+                // only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
+                let w = ksys::futex_pi_word_present(s, mem.mm(), pid, key.1)
+                    .ok_or(Status::InvalidArgs)
+                    .or_else(|_| ksys::futex_pi_resolve(s, &mut mem, pid, key.1));
+                match w {
                     Ok(w) => (
                         Some(w.pa),
                         Some(kcore::pifutex::Word::load(&kmem::PhysWord(w.pa))),

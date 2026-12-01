@@ -5514,6 +5514,74 @@ fn a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction() -> Outco
     Ok(())
 }
 
+/// T257, OD155 (4): a fault is delivered with nothing allocated and nothing charged but the message's IPC bytes, so a thread covered by an
+/// exception channel is delivered while its job is at its kernel-byte limit: the room for its exception was paid when the channel covered it.
+fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let jch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    // the child waits for a message on its bootstrap channel, then takes an illegal instruction (its room was made when it started: covered)
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
+    nap(5)?;
+    // the job at its kernel-byte limit: no more kernel bytes can be charged to it
+    let (used, _) = job_use(j, 8)?;
+    let limits = [
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        used,
+    ];
+    ensure_eq!(
+        st(sys::job_set_limits(j, &limits)),
+        Some(S::Ok),
+        "set the limit"
+    );
+    ensure_eq!(
+        st(sys::process_create_in(j)),
+        Some(S::Quota),
+        "the job is at its kernel-byte limit"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            [1u8].as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the child to fault"
+    );
+    let (kind, _tid, _pc, _addr, _cause, th, eh) = ex2_message(jch)?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::ILLEGAL),
+        "the exception is delivered with the job at its limit"
+    );
+    ensure_eq!(
+        job_use(j, 8)?.0,
+        used,
+        "and nothing was charged to its kernel bytes"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::KILL)),
+        Some(S::Ok),
+        "KILL"
+    );
+    wait_ended(p, 500)?;
+    ensure_eq!(sys::process_info(p).a1 as i64, -1002, "the usual exit code");
+    for h in [th, eh, mine, p, jch] {
+        sys::handle_close(h);
+    }
+    job_settled(j, 0, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// NEXT reaches the job's channel, and closing the exception handle is NEXT; the last level's NEXT ends the process as it always did.
 fn next_reaches_the_job_channel_and_closing_the_handle_is_next() -> Outcome {
     let job = self::job(root_job()?, u64::MAX, u64::MAX, u64::MAX)?;
@@ -6787,7 +6855,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 13] = [
+    let scenarios: [(&str, fn()); 19] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -6954,6 +7022,127 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 sys::handle_close(res.a1 as u64);
             }
         }),
+        ("pi futex contended", || {
+            // (T257: the word names a live sibling, so the lock waits, or says NO_MEMORY with the word and the queue as they were; the sibling
+            // is let go and joined after)
+            static PIW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let me = sys::process_self();
+            let ev = sys::event_create();
+            if me.status == 0 && ev.status == 0 {
+                let rec = rt::SpawnArgs {
+                    entry: worker_block_forever as *const () as usize as u64,
+                    arg: ev.a1 as u64,
+                    ..rt::SpawnArgs::default()
+                };
+                let t = sys::thread_spawn(me.a1 as u64, &rec);
+                if t.status == 0 {
+                    PIW.store(t.a2 as u32, Ordering::SeqCst);
+                    let _ = sys::futex_lock_pi(PIW.as_ptr(), sys::clock_get() + 2);
+                    PIW.store(0, Ordering::SeqCst);
+                    sys::event_signal(ev.a1 as u64, 0, 1 << 24);
+                    sys::object_wait(t.a1 as u64, sig::TERMINATED, sys::clock_get() + 20_000);
+                    sys::handle_close(t.a1 as u64);
+                }
+            }
+            for r in [me, ev] {
+                if r.status == 0 {
+                    sys::handle_close(r.a1 as u64);
+                }
+            }
+        }),
+        ("pager create", || {
+            // (a pager, a VMO it serves, and a page supplied to it from a VMO of this process: the supply may need a leaf of the VMO's page index,
+            // NO_MEMORY if it cannot have one, T257)
+            let p = sys::pager_create();
+            if p.status == 0 {
+                let (pager, chan) = (p.a1 as u64, p.a2 as u64);
+                let v = sys::pager_create_vmo(pager, 7, 4096);
+                let src = sys::vmo_create(1);
+                if v.status == 0 && src.status == 0 {
+                    let data = [5u8; 8];
+                    if sys::vmo_write(src.a1 as u64, 0, data.as_ptr(), data.len()).status == 0 {
+                        let _ = sys::pager_supply(pager, v.a1 as u64, 0, 4096, src.a1 as u64, 0);
+                    }
+                }
+                for r in [v, src] {
+                    if r.status == 0 {
+                        sys::handle_close(r.a1 as u64);
+                    }
+                }
+                sys::handle_close(pager);
+                sys::handle_close(chan);
+            }
+        }),
+        ("exception channel (process)", || {
+            // (a process that has not started: the channel covers no thread yet; closing its handle kills it, and its teardown, which allocates
+            // nothing, sweeps for the channel's kernel end, T257)
+            let p = sys::process_create();
+            if p.status == 0 {
+                let c = sys::process_exception_channel(p.a1 as u64);
+                if c.status == 0 {
+                    sys::handle_close(c.a1 as u64);
+                }
+                sys::handle_close(p.a1 as u64);
+            }
+        }),
+        ("exception channel (job)", || {
+            let root = sys::job_root();
+            if root.status == 0 {
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                if j.status == 0 {
+                    let c = sys::job_exception_channel(j.a1 as u64);
+                    if c.status == 0 {
+                        sys::handle_close(c.a1 as u64);
+                    }
+                    sys::handle_close(j.a1 as u64);
+                }
+                sys::handle_close(root.a1 as u64);
+            }
+        }),
+        ("thread read state (vector)", || {
+            // (a thread made SUSPENDED is stopped: its vector state is read into a buffer the kernel allocates, NO_MEMORY if it cannot; a machine
+            // without a vector unit says NOT_SUPPORTED and allocates nothing. The thread is resumed and joined after)
+            static BUF: [u8; 32 + 32 * 16] = [0; 32 + 32 * 16];
+            let me = sys::process_self();
+            if me.status == 0 {
+                let rec = rt::SpawnArgs {
+                    entry: worker_set as *const () as usize as u64,
+                    arg: 3,
+                    flags: rt::abi::spawn::SUSPENDED,
+                    ..rt::SpawnArgs::default()
+                };
+                let t = sys::thread_spawn(me.a1 as u64, &rec);
+                if t.status == 0 {
+                    let _ = sys::thread_read_state(
+                        t.a1 as u64,
+                        rt::abi::thread_state::VECTOR,
+                        BUF.as_ptr() as *mut u8,
+                        BUF.len(),
+                    );
+                    sys::thread_resume(t.a1 as u64);
+                    sys::object_wait(t.a1 as u64, sig::TERMINATED, sys::clock_get() + 20_000);
+                    sys::handle_close(t.a1 as u64);
+                }
+                sys::handle_close(me.a1 as u64);
+            }
+        }),
+        ("port wait many, ready packets", || {
+            let p = sys::port_create();
+            let e = sys::event_create();
+            if p.status == 0 && e.status == 0 {
+                let (port, ev) = (p.a1 as u64, e.a1 as u64);
+                if sys::port_bind(port, ev, 1 << 24, 9).status == 0 {
+                    sys::event_signal(ev, 0, 1 << 24);
+                    let mut buf = [rt::PortPacket::default(); 4];
+                    let _ = sys::port_wait_many(port, &mut buf, 0);
+                }
+            }
+            for r in [p, e] {
+                if r.status == 0 {
+                    sys::handle_close(r.a1 as u64);
+                }
+            }
+        }),
         ("map and touch", || {
             let me = sys::process_self();
             let v = sys::vmo_create(4);
@@ -7054,6 +7243,34 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             "scenario {name} with every allocation failing left a kernel object behind"
         );
     }
+    // the persistent pass's kill step (T257): a process that never started, with an exception channel's kernel end (so its teardown must sweep),
+    // is killed with every class-R allocation failing. A kill cannot be refused and allocates nothing: it must end the process, leaving nothing
+    let vmos_before = stat(204, 0);
+    let objs_before = stat(206, 0);
+    let _ = sys::debug_write(b"alloc sweep: kill persistent\n");
+    let p = ok(sys::process_create(), "process_create for the kill step")?.a1 as u64;
+    let c = ok(
+        sys::process_exception_channel(p),
+        "an exception channel on the process to kill",
+    )?
+    .a1 as u64;
+    sys::handle_close(c);
+    stat(208, 1);
+    let k = sys::process_kill(p, 3);
+    stat(201, 0);
+    ensure_eq!(st(k), Some(S::Ok), "the kill with every allocation failing");
+    ensure!(
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 2000).status == 0,
+        "the killed process ended"
+    );
+    sys::handle_close(p);
+    stat(205, 0);
+    ensure_eq!(stat(204, 0), vmos_before, "the kill left a VMO behind");
+    ensure_eq!(
+        stat(206, 0),
+        objs_before,
+        "the kill left a kernel object behind"
+    );
     Ok(())
 }
 
@@ -28338,6 +28555,10 @@ pub fn app_main() -> i32 {
         (
             "a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction",
             a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction,
+        ),
+        (
+            "a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit",
+            a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit,
         ),
         (
             "next_reaches_the_job_channel_and_closing_the_handle_is_next",

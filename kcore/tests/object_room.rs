@@ -155,3 +155,43 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
         (0, 0)
     );
 }
+
+/// T257: a promised object takes its room from the cap as a live one does (the constructors and further promises are refused while it is
+/// promised), is made later in that room, and a promise given back frees the room again.
+#[test]
+fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
+    use kcore::ipc::KObj;
+    let mut reg = Kobjs::new();
+    for i in 0..4u64 {
+        reg.create(KObj::Vmo(i));
+    }
+    reg.set_caps(6, abi::limits::MAX_IPC_BYTES);
+    let mut t = HandleTable::new(8);
+    let mut jobs = Jobs::new();
+    let mut q = Quota {
+        jobs: &mut jobs,
+        job: None,
+    };
+    reg.promise().unwrap();
+    reg.promise().unwrap();
+    assert_eq!(reg.promised(), 2);
+    assert_eq!(
+        reg.promise(),
+        Err(Status::NoMemory),
+        "four live and two promised: the cap"
+    );
+    assert_eq!(
+        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q),
+        Err(Status::NoMemory),
+        "a constructor may not take a promised room"
+    );
+    let o = reg.create_promised(KObj::Vmo(9), None);
+    assert!(reg.is_alive(o));
+    assert_eq!((reg.live(), reg.promised()), (5, 1));
+    reg.unpromise();
+    assert_eq!(reg.promised(), 0);
+    assert!(
+        vmo_object_create_with(&mut reg, &mut t, 1, Rights::READ, &mut q).is_ok(),
+        "the room given back is a constructor's again"
+    );
+}

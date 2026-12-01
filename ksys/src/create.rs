@@ -172,6 +172,7 @@ fn make_record(
     stack_hint: u64,
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
+    us.reserve_root_scan()?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
     let Ok(handles) = FBox::try_new(HandleTable::new(MAX_HANDLES)) else {
         us.as_pool.push(cell);

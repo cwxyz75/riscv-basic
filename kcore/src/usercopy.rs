@@ -164,6 +164,22 @@ pub fn resolve_user_word_for_write_in<M: PhysMem>(
     resolve(aspace, mem, va, Access::Write)
 }
 
+/// `resolve_user_word_for_write` without the fault: the physical address of the 32-bit word at `va` when its page is mapped now, user-writable and
+/// ordinary memory, else `None` (and nothing is done). A lookup in the page table: it allocates nothing, so a path that cannot be refused (a PI
+/// futex owner's death, T257) uses it first and the full, fallible resolve only for a page that is not there.
+pub fn resolve_user_word_present<M: PhysMem>(
+    aspace: &AddressSpace,
+    mm: &Mm<M>,
+    va: u64,
+) -> Option<u64> {
+    if va & 3 != 0 || check_range(va, 4).is_err() {
+        return None;
+    }
+    let t = aspace.table().translate(mm, va & !(PAGE_SIZE - 1))?;
+    (t.perms.user && t.perms.write && mm.db.is_managed(t.pfn))
+        .then_some((t.pfn << 12) | (va & (PAGE_SIZE - 1)))
+}
+
 /// Read `len` bytes at user address `va`. A zero length succeeds without looking at `va`.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
 pub fn copy_from_user<M: PhysMem>(

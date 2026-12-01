@@ -306,6 +306,19 @@ pub fn futex_pi_resolve<M: PhysMem>(
     Ok(PiWord { addr, pa })
 }
 
+/// `futex_pi_resolve` for a word whose page is mapped and writable now, or `None`: a lookup that allocates nothing and faults nothing in (T257: the
+/// death of a PI futex's owner, which cannot be refused, tries this first).
+pub fn futex_pi_word_present<M: PhysMem>(
+    us: &UserState,
+    mm: &kcore::Mm<M>,
+    me: u64,
+    addr: u64,
+) -> Option<PiWord> {
+    let p = us.procs.get(&me)?;
+    let pa = kcore::usercopy::resolve_user_word_present(p.aspace.held_ref(), mm, addr)?;
+    Some(PiWord { addr, pa })
+}
+
 /// The arguments of `futex_wake(addr, count)`, checked: the word's address and how many to wake. Nothing here touches shared state (L14: the
 /// call runs without the big kernel lock).
 pub fn futex_wake_args(a: [u64; 6]) -> Result<(u64, u64), Status> {

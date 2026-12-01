@@ -56,6 +56,9 @@ pub struct Channel {
     peer_closed: bool,
     /// The serial the next queued message gets (OD161).
     next_serial: u64,
+    /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
+    /// the object (`Object::record_bytes`).
+    reserved: u64,
 }
 
 pub struct Event {
@@ -99,6 +102,7 @@ pub enum ExcLevel {
 
 /// A thread's exception, as a kernel object: what the exception handle names. The thread stays stopped until it is resolved: retried, passed to the
 /// next level, or ended with its process; closing the last handle passes it on.
+#[derive(Clone)]
 pub struct ExceptionObj {
     pub pid: u64,
     pub tid: u64,
@@ -294,6 +298,7 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            KObj::Channel(c) => c.reserved,
             _ => 0,
         }
     }
@@ -392,7 +397,10 @@ fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Sta
     if table.room() < n {
         return Err(Status::Quota);
     }
-    if table.reserve(n).is_err() || reg.live().saturating_add(n) > reg.cap() {
+    // (the promised objects count: their room is kept, T257)
+    if table.reserve(n).is_err()
+        || reg.live().saturating_add(reg.promised()).saturating_add(n) > reg.cap()
+    {
         return Err(Status::NoMemory);
     }
     Ok(())
@@ -418,6 +426,160 @@ fn charge_bytes_unchecked(reg: &Kobjs, jobs: &mut Jobs, obj: ObjId, n: usize) {
 fn credit_bytes(reg: &Kobjs, jobs: &mut Jobs, obj: ObjId, n: usize) {
     if let Some(job) = reg.job_of(obj) {
         jobs.credit(job, Resource::IpcBytes, n as u64);
+    }
+}
+
+/// The kernel bytes `channel_reserve_queue` charges for room for `n` messages on a queue (the queue's block, at the allocator's size for it).
+pub const fn queue_room_bytes(n: usize) -> u64 {
+    crate::job::charged_bytes((n as u64).saturating_mul(core::mem::size_of::<Message>() as u64))
+}
+
+/// Keep room for `MAX_QUEUED_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
+/// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
+/// NO_MEMORY with nothing changed. Room kept already: nothing more.
+#[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `channel_of` resolved a channel
+pub fn channel_reserve_queue(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    jobs: &mut Jobs,
+) -> Result<(), Status> {
+    let me = channel_of(reg, table, h, Rights::NONE)?;
+    let job = reg.job_of(me);
+    let KObj::Channel(c) = reg.get(me).expect("resolved") else {
+        unreachable!()
+    };
+    if c.reserved != 0 {
+        return Ok(());
+    }
+    let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
+    settle(reg, jobs);
+    if let Some(job) = job {
+        jobs.charge(job, Resource::KernelBytes, bytes)
+            .map_err(|e| e.status())?;
+    }
+    let KObj::Channel(c) = reg.get_mut(me).expect("resolved") else {
+        unreachable!()
+    };
+    let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
+    if c.queue.try_reserve_exact(more).is_err() {
+        if let Some(job) = job {
+            jobs.credit(job, Resource::KernelBytes, bytes);
+        }
+        return Err(Status::NoMemory);
+    }
+    c.reserved = bytes;
+    Ok(())
+}
+
+/// What `exception_send` writes: the message's 40 bytes, the thread it is about, and the exception object (made by the send).
+pub struct ExceptionMessage<'a> {
+    pub words: &'a [u8; 40],
+    /// The kernel's handle (in the table given) to the faulting thread's object.
+    pub thread: Handle,
+    pub exception: ExceptionObj,
+    /// The job the exception object is charged to: its charge was paid in advance with the promise of its room (`Registry::promise`).
+    pub job: Option<JobId>,
+}
+
+/// Write an exception's message on the peer of channel end `ch` (a handle in `table`, the kernel's) with **nothing allocated** (T257, OD155 (4)):
+/// the bytes and the two handle entries go in `data` and `entries` (room made by the caller: at least 40 bytes and two entries, taken), the
+/// exception object is made in a promised room, and the queue has room kept (`channel_reserve_queue`). The message carries a reference of its
+/// own to the thread's object (THREAD rights) and the exception object's (EXCEPTION rights). The new object. Nothing changes on `Err`: SHOULD_WAIT
+/// when the queue is full (its count, its bytes, room not kept, or the system's queued bytes), QUOTA when the receiving end's job is at its
+/// IPC-byte limit, PEER_CLOSED, BAD_HANDLE, NO_MEMORY when the caller's room is short.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sizes are fixed and small (40 bytes, two entries)
+pub fn exception_send(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    ch: Handle,
+    m: &ExceptionMessage<'_>,
+    (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
+    jobs: &mut Jobs,
+) -> Result<ObjId, Status> {
+    let peer = exception_peer(reg, table, ch, m.words.len())?;
+    let tobj = table.get(m.thread)?.obj;
+    if !reg.is_alive(tobj) || reg.promised() == 0 {
+        return Err(Status::BadHandle);
+    }
+    if data.capacity() < m.words.len() || entries.capacity() < 2 {
+        return Err(Status::NoMemory);
+    }
+    let cost = m.words.len() + MSG_OVERHEAD + 2 * core::mem::size_of::<Entry>();
+    if reg.meter() + cost > reg.ipc_cap() {
+        return Err(Status::ShouldWait);
+    }
+    settle(reg, jobs);
+    charge_bytes(reg, jobs, peer, cost)?;
+    Ok(exception_queue(reg, (peer, tobj, cost), m, (data, entries)))
+}
+
+/// `exception_send` once its checks and its charge are done: nothing can fail from here (the references, the object, the message, all in room made
+/// before). A frame of its own (KT13).
+#[inline(never)]
+fn exception_queue(
+    reg: &mut Kobjs,
+    (peer, tobj, cost): (ObjId, ObjId, usize),
+    m: &ExceptionMessage<'_>,
+    (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
+) -> ObjId {
+    reg.retain(tobj);
+    reg.shade(tobj);
+    let eobj = exception_object(reg, &m.exception, m.job);
+    data.clear();
+    data.extend_from_slice(m.words);
+    entries.clear();
+    entries.push(Entry {
+        obj: tobj,
+        rights: Rights::THREAD,
+    });
+    entries.push(Entry {
+        obj: eobj,
+        rights: Rights::EXCEPTION,
+    });
+    enqueue_message(
+        reg,
+        peer,
+        core::mem::take(data),
+        core::mem::take(entries),
+        None,
+        cost,
+    );
+    eobj
+}
+
+/// The exception object, made in the room promised for it (a frame of its own: the object's value is built there, KT13).
+#[inline(never)]
+fn exception_object(reg: &mut Kobjs, e: &ExceptionObj, job: Option<JobId>) -> ObjId {
+    reg.create_promised(KObj::Exception(e.clone()), job)
+}
+
+/// The peer of `ch` an exception message of `len` bytes can be queued on with nothing allocated: it is there, and its queue has a free place in
+/// the room kept for it and room for the bytes (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the queue's bytes are bounded by MAX_QUEUED_BYTES
+#[inline(never)]
+fn exception_peer(
+    reg: &Kobjs,
+    table: &HandleTable,
+    ch: Handle,
+    len: usize,
+) -> Result<ObjId, Status> {
+    let me = channel_of(reg, table, ch, Rights::WRITE)?;
+    let Some(KObj::Channel(this)) = reg.get(me) else {
+        return Err(Status::BadHandle);
+    };
+    let peer = this.peer.ok_or(Status::PeerClosed)?;
+    match reg.get(peer) {
+        Some(KObj::Channel(p)) => {
+            if p.queue.len() >= MAX_QUEUED_MSGS
+                || p.queue.len() >= p.queue.capacity()
+                || p.queued_bytes() + len > MAX_QUEUED_BYTES
+            {
+                return Err(Status::ShouldWait);
+            }
+            Ok(peer)
+        }
+        _ => Err(Status::PeerClosed),
     }
 }
 
@@ -463,6 +625,7 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
             queue: VecDeque::new(),
             peer_closed: false,
             next_serial: 0,
+            reserved: 0,
         }),
         job,
     )
@@ -2495,6 +2658,35 @@ pub fn thread_object_create_in(
             .expect("room was checked"),
         obj,
     ))
+}
+
+/// A thread object for thread `tid` of `pid`, made in a room promised and charged to `job` in advance (`Registry::promise`, T257), with a handle in
+/// `table` (THREAD rights; room for it reserved by the caller): allocates nothing. `None` (the object gone again, its charge credited as any object's)
+/// only if the table had no room after all.
+pub fn thread_object_promised(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (pid, tid): (u64, u64),
+    job: Option<JobId>,
+) -> Option<(Handle, ObjId)> {
+    let obj = reg.create_promised(
+        KObj::Thread(ThreadObj {
+            pid,
+            tid: Some(tid),
+            terminated: false,
+            suspended: false,
+            exit_code: 0,
+            cpu_ns: 0,
+        }),
+        job,
+    );
+    match table.insert(reg, obj, Rights::THREAD) {
+        Ok(h) => Some((h, obj)),
+        Err(_) => {
+            reg.release(obj);
+            None
+        }
+    }
 }
 
 /// The thread object behind a thread handle that carries `need`: (terminated, exit code).
