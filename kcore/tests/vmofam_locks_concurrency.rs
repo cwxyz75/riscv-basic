@@ -18,7 +18,7 @@
 //! and a sixth is the frame ledger's audit (J6), which takes `JOBS` and `FRAME` and no family's lock, as the kernel's does: the frames the leaf
 //! has handed out are exactly the families' published frames and DMA pages, the frames in transit, the page tables and the zero frame (summed
 //! saturating, as the kernel's `vmofam::sum`), and the ledger's charge for pages is exactly the families' published charges and DMA pages
-//! (L2), whatever the sections are doing.
+//! (L2), whatever the sections are doing. It audits over and over until the other threads are done.
 //!
 //! After every step an oracle takes every lock (the system never does) and checks the families' own totals the same way, that each family's
 //! published totals are its totals (no section is open), and that every translation of family A shows what its writer wrote (COW1). At the
@@ -26,7 +26,12 @@
 //!
 //! The mutants, which the audit must catch: a frame operation that publishes after it lets `FRAME` go
 //! (`a_frame_published_after_frame_is_let_go_is_caught`), and a section's end that stores its family's frames and the frames in transit without
-//! `FRAME` (`a_section_end_that_publishes_without_frame_is_caught`).
+//! `FRAME` (`a_section_end_that_publishes_without_frame_is_caught`). Each mutant holds its window (the frames moved but not yet published, or
+//! published but the frames in transit not yet counted) open until two more audits have finished (`Sys::await_audit`), holding neither `JOBS`
+//! nor `FRAME` while it waits, so the audit looks into the window on every schedule, not only on the schedules that happen to run it there:
+//! the controls are deterministic (T311's first form yielded once in the window; one mutant escaped 300 random schedules about one run in
+//! fifteen). The audit reads under its locks and compares after letting them go, so a caught mutant poisons no lock and the panic reported is
+//! the audit's.
 //!
 //! Run by `make os-test` with `RUSTFLAGS="--cfg shuttle"`; without the cfg this file is empty.
 #![cfg(shuttle)]
@@ -122,7 +127,7 @@ struct FrameGuard(&'static FrameLock);
 impl FrameGuard {
     /// The guarded state (its own lock is never contended: the flag is held).
     fn state(&self) -> std::sync::MutexGuard<'_, Frame> {
-        self.0.state.lock().unwrap()
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -155,6 +160,10 @@ struct Sys {
     expect: Mutex<[[u8; PAGES as usize]; 2]>,
     /// The mutant (`SOUND`: none).
     mutant: u8,
+    /// The audits the auditing thread has finished.
+    audits: AtomicU64,
+    /// Every working thread is done: the auditing thread stops.
+    done: AtomicBool,
 }
 
 /// A section's way to the leaf (the kernel's `kmem::SectionLeaf`): each frame operation takes `FRAME` unless the section holds it, and
@@ -201,11 +210,13 @@ impl FrameSource for OpLeaf {
         }
         if self.sys.mutant == PUBLISH_AFTER_FRAME {
             self.held = None;
-            thread::yield_now();
+            if delta != 0 && self.open.load(Ordering::Relaxed) & JOBS == 0 {
+                self.sys.await_audit(); // (the window, held open until the audit has looked into it)
+            }
         }
-        let fam = self.open.load(Ordering::Relaxed) & !EAGER;
+        let fam = self.open.load(Ordering::Relaxed) & !MARKS;
         if delta != 0 {
-            assert_ne!(fam, NONE & !EAGER, "a frame operation with no family open");
+            assert_ne!(fam, NONE & !MARKS, "a frame operation with no family open");
             let p = &self.sys.published[fam];
             if delta > 0 {
                 p.fetch_add(delta as u64, Ordering::Relaxed);
@@ -219,6 +230,10 @@ impl FrameSource for OpLeaf {
 
 /// The open-family cell's mark of a section that holds `FRAME` for its whole run.
 const EAGER: usize = 1 << 62;
+/// The open-family cell's mark of a section that holds `JOBS`.
+const JOBS: usize = 1 << 61;
+/// The open-family cell's marks.
+const MARKS: usize = EAGER | JOBS;
 
 /// One family at a time; `JOBS` at the first charge or credit, `FRAME` per frame operation: the kernel's `Session`, over the model's locks.
 struct Acc {
@@ -235,6 +250,7 @@ struct Acc {
 /// The section's ledger: `JOBS` taken at the first reach.
 struct Lazy {
     sys: &'static Sys,
+    open: std::sync::Arc<AtomicUsize>,
     held: Option<MutexGuard<'static, Ledger>>,
 }
 
@@ -242,6 +258,7 @@ impl JobsAt for Lazy {
     fn ledger(&mut self) -> &mut Jobs {
         if self.held.is_none() {
             self.held = Some(self.sys.jobs.lock().unwrap());
+            self.open.fetch_or(JOBS, Ordering::Relaxed);
         }
         &mut self.held.as_mut().unwrap().jobs
     }
@@ -249,7 +266,7 @@ impl JobsAt for Lazy {
 
 impl Acc {
     fn new(sys: &'static Sys) -> Acc {
-        let open = std::sync::Arc::new(AtomicUsize::new(NONE & !EAGER));
+        let open = std::sync::Arc::new(AtomicUsize::new(NONE & !MARKS));
         let mm = sys.m.view(OpLeaf {
             sys,
             open: open.clone(),
@@ -258,8 +275,12 @@ impl Acc {
         Acc {
             sys,
             mm,
+            ledger: Lazy {
+                sys,
+                open: open.clone(),
+                held: None,
+            },
             open,
-            ledger: Lazy { sys, held: None },
             frame: None,
             fam: None,
             transit: 0,
@@ -283,8 +304,19 @@ impl Acc {
                 if self.sys.mutant == END_WITHOUT_FRAME && self.frame.is_none() {
                     p.store(t.frames, Ordering::Relaxed);
                     pd.store(t.dma, Ordering::Relaxed);
-                    thread::yield_now();
-                    self.sys.frame.state.lock().unwrap().transit += self.transit;
+                    if self.transit != 0 {
+                        // (the window: the frames in transit are not yet counted; `JOBS` is let go, the charge being published, and the
+                        // window held open until the audit has looked into it)
+                        self.ledger.held = None;
+                        self.open.fetch_and(!JOBS, Ordering::Relaxed);
+                        self.sys.await_audit();
+                    }
+                    self.sys
+                        .frame
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .transit += self.transit;
                 } else {
                     let mut own = None;
                     let f = match self.frame.as_mut() {
@@ -297,7 +329,7 @@ impl Acc {
                 }
                 self.transit = 0;
             }
-            self.open.store(NONE & !EAGER, Ordering::Relaxed);
+            self.open.store(NONE & !MARKS, Ordering::Relaxed);
             self.frame = None;
             self.ledger.held = None;
             drop(g);
@@ -311,7 +343,7 @@ impl Acc {
                 f.state().transit += self.transit;
                 self.transit = 0;
             }
-            self.open.store(NONE & !EAGER, Ordering::Relaxed);
+            self.open.store(NONE & !MARKS, Ordering::Relaxed);
             self.frame = None;
             self.ledger.held = None;
         }
@@ -415,6 +447,16 @@ impl Machine {
 }
 
 impl Sys {
+    /// A mutant's window held open until two more audits have finished: the second began after the window opened and looked into it (the
+    /// auditing thread runs until every working thread is done, and a section in a window holds neither `JOBS` nor `FRAME`, which is all
+    /// the audit takes, so it does finish).
+    fn await_audit(&self) {
+        let n = self.audits.load(Ordering::Relaxed);
+        while self.audits.load(Ordering::Relaxed) < n + 2 {
+            thread::yield_now();
+        }
+    }
+
     /// The page tables of the three spaces (walked with no space's lock, as the kernel's audit walks them: a table is built and linked in one
     /// frame operation).
     fn tables(&self) -> u64 {
@@ -427,25 +469,38 @@ impl Sys {
     /// The frame ledger's audit (J6), as the kernel's: `JOBS`, then `FRAME`, no family's lock. The frames in use are the families' published
     /// frames, the frames in transit, the tables and the zero frame; the ledger's pages are the families' published charges.
     fn audit(&'static self, job: JobId) {
-        let l = self.jobs.lock().unwrap();
-        let f = self.frame.lock();
-        let published: u64 = self
-            .published
-            .iter()
-            .chain(self.published_dma.iter())
-            .fold(0u64, |a, p| a.saturating_add(p.load(Ordering::Relaxed)));
+        // (what the audit reads, read under `JOBS` and `FRAME`, and compared after they are let go: a failed audit poisons no lock, so
+        // the threads it stops unwind cleanly and the failure reported is the audit's)
+        let (frames, pages) = {
+            let l = self.jobs.lock().unwrap();
+            let f = self.frame.lock();
+            let transit = f.state().transit;
+            let published: u64 = self
+                .published
+                .iter()
+                .chain(self.published_dma.iter())
+                .fold(0u64, |a, p| a.saturating_add(p.load(Ordering::Relaxed)));
+            let dma = self
+                .published_dma
+                .iter()
+                .fold(0u64, |a, p| a.saturating_add(p.load(Ordering::Relaxed)));
+            (
+                (
+                    self.m.used() as i64,
+                    published as i64 + transit + self.tables() as i64 + 1,
+                ),
+                (
+                    l.jobs.usage(job).unwrap().get(Resource::Pages),
+                    l.charged.iter().sum::<u64>() + dma,
+                ),
+            )
+        };
         assert_eq!(
-            self.m.used() as i64,
-            published as i64 + f.state().transit + self.tables() as i64 + 1,
+            frames.0, frames.1,
             "J6: frames in use = the families' published frames and DMA pages + in transit + tables + the zero frame"
         );
-        let dma = self
-            .published_dma
-            .iter()
-            .fold(0u64, |a, p| a.saturating_add(p.load(Ordering::Relaxed)));
         assert_eq!(
-            l.jobs.usage(job).unwrap().get(Resource::Pages),
-            l.charged.iter().sum::<u64>() + dma,
+            pages.0, pages.1,
             "J6: the ledger's pages = the families' published charges and DMA pages (L2)"
         );
     }
@@ -610,6 +665,8 @@ fn run(mutant: u8) {
         published_dma,
         expect: Mutex::new([[10, 11, 12, 13], [10, 11, 12, 13]]),
         mutant,
+        audits: AtomicU64::new(0),
+        done: AtomicBool::new(false),
     }));
     sys.check();
     sys.audit(job);
@@ -711,17 +768,20 @@ fn run(mutant: u8) {
         sys.check();
     }));
     // the frame ledger's audit, while the others work
-    hs.push(thread::spawn(move || {
-        for _ in 0..12 {
+    let auditor = thread::spawn(move || {
+        while !sys.done.load(Ordering::Relaxed) {
             sys.audit(job);
+            sys.audits.fetch_add(1, Ordering::Relaxed);
             thread::yield_now();
         }
-    }));
+    });
     for h in hs {
         h.join().unwrap();
     }
     let b_child = b_child.join().unwrap();
     assert_eq!(supplied.join().unwrap(), Ok(PAGES), "every page supplied");
+    sys.done.store(true, Ordering::Relaxed);
+    auditor.join().unwrap();
     sys.check();
     sys.audit(job);
     // the target reads the source's pages now, through its mapping
