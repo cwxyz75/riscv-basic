@@ -520,14 +520,21 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     } else {
         Some(match s.threads.get_mut(&tid) {
             Some(t) => {
-                // (asked before the load: afterwards the hart holds the thread's state whatever it held)
-                // (a state with no token, CNT1, is never "held": the frame's Dirty says the unit has it, unsaved)
-                let was_held = s.harts[hart()].holds(t) || t.token() == Some(kcore::fp::NO_TOKEN);
-                let fs = s.harts[hart()].return_to_user_unsaved(t, &mut HartUnit, fsb == FS_DIRTY);
+                // (asked before the load: afterwards the hart holds the thread's state whatever it held. A state with no token, CNT1, is
+                // never "held" by the token, so the evidence that the unit has it is this hart's claim, which names the thread while its
+                // registers are the thread's latest: T166)
+                let here = s.harts[hart()].holds(t)
+                    || kcore::fp::ClaimCells::claim(&FpCells, hart()) == tid;
+                // (dirty state still in the unit, a trap that skipped `trap_entry`, is kept only when the unit is the thread's; otherwise the
+                // thread's saved copy is loaded)
+                let fs = s.harts[hart()].return_to_user_unsaved(
+                    t,
+                    &mut HartUnit,
+                    fsb == FS_DIRTY && here,
+                );
                 claim(t, &mut s.harts, tid, hart(), true);
-                // dirty state still in the unit (a trap that skipped `trap_entry`) is the thread's own
                 debug_assert!(
-                    fsb != FS_DIRTY || was_held,
+                    fsb != FS_DIRTY || here,
                     "returning to a thread with unsaved dirty FP state that is not in this hart's unit"
                 );
                 fs
@@ -540,12 +547,16 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     } else {
         Some(match s.vthreads.get_mut(&tid) {
             Some(t) => {
-                let was_held = s.vharts[hart()].holds(t) || t.token() == Some(kcore::fp::NO_TOKEN);
-                let vs =
-                    s.vharts[hart()].return_to_user_unsaved(t, &mut VecHartUnit, vsb == VS_DIRTY);
+                let here = s.vharts[hart()].holds(t)
+                    || kcore::fp::ClaimCells::claim(&VecCells, hart()) == tid;
+                let vs = s.vharts[hart()].return_to_user_unsaved(
+                    t,
+                    &mut VecHartUnit,
+                    vsb == VS_DIRTY && here,
+                );
                 claim(t, &mut s.vharts, tid, hart(), false);
                 debug_assert!(
-                    vsb != VS_DIRTY || was_held,
+                    vsb != VS_DIRTY || here,
                     "returning to a thread with unsaved dirty vector state that is not in this hart's unit"
                 );
                 vs

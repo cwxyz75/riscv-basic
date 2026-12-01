@@ -452,6 +452,7 @@ pub fn run_all() -> Report {
     );
     // (T261 A5: the end-of-range counter boot stops here: the suite has taken the thread ids to their end, so no more user programs start;
     // the leak checks above are what it asks of the kernel after the counters ran out)
+    #[cfg(not(feature = "release"))]
     if crate::dtb::boot_arg_present("shard=e") {
         return Report {
             tests,

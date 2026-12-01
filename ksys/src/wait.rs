@@ -94,14 +94,35 @@ pub fn port_poll_many<M: PhysMem>(
     buf: u64,
     cap: usize,
 ) -> Result<usize, Status> {
-    let UserState { objs, procs, .. } = us;
-    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
+    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
     let len = cap * abi::limits::PORT_PACKET_BYTES;
     verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
         // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says "try again"
         Status::ShouldWait => Status::ShouldWait,
         _ => Status::InvalidArgs,
     })?;
+    // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)
+    if cap == 1 {
+        port_poll_one(us, mem, me, h, buf)
+    } else {
+        port_poll_records(us, mem, me, h, buf, len)
+    }
+}
+
+/// `port_poll_many` of more than one record, after the buffer was verified (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: len is cap records, cap at most PORT_PACKETS_MAX
+fn port_poll_records<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    h: Handle,
+    buf: u64,
+    len: usize,
+) -> Result<usize, Status> {
+    let cap = len / abi::limits::PORT_PACKET_BYTES;
+    let UserState { objs, procs, .. } = us;
+    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
     let mut bytes: Vec<u8> = Vec::new();
     bytes.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
@@ -109,6 +130,29 @@ pub fn port_poll_many<M: PhysMem>(
     packet_records(&mut bytes, &got);
     copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &bytes)?;
     Ok(got.len())
+}
+
+/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_in` gives what a poll of
+/// one would, and the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::indexing_slicing)] // INVARIANT: a record's fields are constant ranges of its 16 bytes
+fn port_poll_one<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    h: Handle,
+    buf: u64,
+) -> Result<usize, Status> {
+    let UserState { objs, procs, .. } = us;
+    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
+    let Some((key, observed)) = ipc::port_poll_in(objs, &p.handles, h, mem.jobs())? else {
+        return Ok(0);
+    };
+    let mut rec = [0u8; abi::limits::PORT_PACKET_BYTES];
+    rec[..8].copy_from_slice(&key.to_le_bytes());
+    rec[8..12].copy_from_slice(&observed.to_le_bytes());
+    copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &rec)?;
+    Ok(1)
 }
 
 /// `port_poll_many`'s records, into `bytes` (room for them was reserved): `key: u64`, `observed: u32`, four zero bytes each.

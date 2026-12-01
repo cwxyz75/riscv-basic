@@ -827,12 +827,13 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
 /// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
 pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
-/// System calls the kernel refused as no call (BAD_SYSCALL, `debug_stat` 131): a number no call has, a retired one, or one the system library
-/// answers in user mode and the kernel does not (`clock_get`, `port_wait`: OD158 (3), T313). Counted after the reply, from its status, so that
-/// no call's own path pays for it.
+/// Calls of the old numbers of `clock_get` and `port_wait` the kernel refused (BAD_SYSCALL, `debug_stat` 131): the system library answers
+/// them in user mode, or with `port_wait_many`, and the kernel does not (OD158 (3), T313), so a library whose clock entered the kernel would move
+/// it. Only those two numbers count (the fuzzers' and other processes' unknown numbers do not), and they are counted after the reply, so no
+/// call's own path pays for it.
 static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// The calls refused as no call since boot (`debug_stat` 131).
+/// The refused calls of the two old numbers since boot (`debug_stat` 131).
 pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
@@ -1354,7 +1355,9 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
             None => object_call(frame, n, a),
         }
     }
-    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code()) {
+    if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
+        && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
+    {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one

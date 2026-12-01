@@ -53,7 +53,10 @@ static HARTS_ONLINE_WORD: AtomicU64 = AtomicU64::new(0);
 /// Write the number of online harts into the data page (a hart that has just changed its own `online` flag, PM1; and the page's first
 /// write). Takes no lock: the offline path runs with interrupts off on a hart leaving the scheduler (no `VMO` or `FRAME` there).
 pub fn publish_harts_online() {
-    let at = HARTS_ONLINE_WORD.load(Ordering::Acquire);
+    // (a hart stores its `online` flag and then reads the address here; the page's first write stores the address and then reads the flags
+    // here: the fence on both sides means at least one of the two sees the other's store, so no change is lost to the race; T261 review)
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let at = HARTS_ONLINE_WORD.load(Ordering::SeqCst);
     if at == 0 {
         return; // (no process has started yet: the page is written with the count when it is made)
     }
@@ -120,7 +123,7 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
                 .frame(id, 0)
                 .expect("the data page's frame, just written");
             let word = kmem::direct_base() + (pfn << 12) + (libsys::page::HARTS_ONLINE * 8) as u64;
-            HARTS_ONLINE_WORD.store(word, Ordering::Release);
+            HARTS_ONLINE_WORD.store(word, Ordering::SeqCst);
             // (and the count again, after the address is published: a hart that changed between the page's write and the store above
             // found no address, so its change is in this one)
             publish_harts_online();

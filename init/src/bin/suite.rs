@@ -3042,7 +3042,7 @@ fn the_system_library_is_in_every_process() -> Outcome {
 }
 
 /// OD158 (3), T313: `clock_get` is the system library's alone. 1000 calls through the library make no kernel entry: the kernel answers the
-/// old number BAD_SYSCALL now and counts every such refusal (`debug_stat` 131), so a library clock that trapped would both fail and move the
+/// old number BAD_SYSCALL now and counts every refusal of it (`debug_stat` 131, which counts only the two old numbers), so a library clock that trapped would both fail and move the
 /// count; the same number through the raw entry is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
 /// is the `time` counter, the clock's zero is the page's `time_base`).
 fn the_library_clock_makes_no_kernel_entry() -> Outcome {

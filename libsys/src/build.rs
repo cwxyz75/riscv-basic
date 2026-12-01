@@ -50,9 +50,10 @@ pub fn source() -> String {
         if number == abi::syscall::PORT_WAIT {
             // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record, in a 32-byte frame on the caller's
             // stack (the record, and `a3`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
-            // values are 0. The kernel has no `port_wait` of its own (its old number answers BAD_SYSCALL)
+            // values are 0. The record's word is written first, so a stack that cannot take it faults here, in user mode, as any store to it would, and
+            // the kernel's check of the buffer sees a page that is there. The kernel has no `port_wait` of its own (its old number answers BAD_SYSCALL)
             s.push_str(&std::format!(
-                "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    addi sp, sp, -32\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size {sym}, .-{sym}\n",
+                "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size {sym}, .-{sym}\n",
                 many = abi::syscall::PORT_WAIT_MANY,
             ));
             continue;
