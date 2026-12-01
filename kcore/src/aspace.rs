@@ -515,27 +515,62 @@ impl Vmo {
 
     /// The heap's bytes of this node's index that its job paid for ahead and no page has built yet (OD228): the leaves below its floor that it
     /// does not hold (and those its attach will give a hidden node, `hidden_floor_paid`), at `PROMISE_LEAF_BYTES` each, and the map's first
-    /// blocks while it holds no leaf. A touch builds them with no charge, so the commit keeps the heap's frames for them (`Jobs::charge_heap_grant`).
+    /// blocks: all of them while it holds no leaf, the spare chunk while it holds one (its second leaf takes it; OD229 review). A touch builds
+    /// them with no charge, so the commit keeps the heap's frames for them (`Jobs::charge_heap_grant`).
     fn promised_bytes(&self) -> u64 {
+        self.promise_for(self.leaf_floor, self.committed.leaf_count() as u64)
+    }
+
+    /// What `promised_bytes` would be with a floor of `floor` leaves and `held` leaves in the index (a shrink's, ahead: OD230).
+    fn promise_for(&self, floor: u64, held: u64) -> u64 {
         if !self.index_charged() {
             return 0;
         }
-        let held = self.committed.leaf_count() as u64;
-        let leaves = self
-            .leaf_floor
+        let leaves = floor
             .saturating_sub(held)
             .saturating_add(self.hidden_floor_paid);
         if leaves == 0 {
             return 0;
         }
-        let map = if held == 0 {
-            crate::pagemap::PROMISE_MAP_BYTES
-        } else {
-            0
+        let map = match held {
+            0 => crate::pagemap::PROMISE_MAP_BYTES,
+            1 => crate::pagemap::PROMISE_MAP_SPARE_BYTES,
+            _ => 0,
         };
         leaves
             .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
             .saturating_add(map)
+    }
+
+    /// What a shrink to `new` pages that runs to its end makes the VMO promise more than now (OD230): it sheds the leaves past the new end,
+    /// built ones among them, and its floor is cut to the new size. A leaf the new end cuts, with no entry below the end, may be emptied by
+    /// the steps and freed, when the VMO then holds more leaves than its floor: the larger of the two promises counts, at most a leaf more
+    /// than the shrink needs. In a frame of its own (KT13).
+    #[inline(never)]
+    fn shrink_rise(&self, new: u64) -> u64 {
+        let leaves = new.div_ceil(crate::pagemap::CHUNK);
+        let floor_for = |held: u64| {
+            if self.tracked() {
+                self.leaf_floor.min(leaves.max(held))
+            } else {
+                leaves
+            }
+        };
+        let held = self.committed.leaves_below(leaves) as u64;
+        let cut = new / crate::pagemap::CHUNK;
+        let may_go = !new.is_multiple_of(crate::pagemap::CHUNK)
+            && self.committed.leaves_below(cut.saturating_add(1))
+                > self.committed.leaves_below(cut)
+            && self
+                .committed
+                .next_entry_at_or_after(cut.saturating_mul(crate::pagemap::CHUNK))
+                .is_none_or(|(page, _)| page >= new);
+        let mut after = self.promise_for(floor_for(held), held);
+        if may_go {
+            let fewer = held.saturating_sub(1);
+            after = after.max(self.promise_for(floor_for(fewer), fewer));
+        }
+        after.saturating_sub(self.promised_bytes())
     }
 
     /// Give back up to `gave` pages of the charge of a node whose charge follows its committed pages (a RESERVE VMO's, a pager's).
@@ -565,7 +600,12 @@ impl Vmo {
         };
         // (a leaf below the floor was paid for when the node was made: the heap's frames for it are the promise's, OD228)
         let r = if new_leaf && !charge {
-            crate::pagemap::promised_build(|| insert(&mut self.committed))
+            let first = self.committed.leaf_count() == 0;
+            let r = crate::pagemap::promised_build(|| insert(&mut self.committed));
+            if r.is_ok() {
+                crate::pagemap::note_promised_built(first);
+            }
+            r
         } else {
             insert(&mut self.committed)
         };
@@ -595,10 +635,22 @@ impl Vmo {
         }
     }
 
+    /// The leaves a removal keeps when it empties them (OD229): as many as the floor, which the job paid for ahead and a touch builds from
+    /// the promise (the promise counts leaves, `promised_bytes`, so the keep does too). A built leaf of the floor stays until a shrink's end or
+    /// the VMO's, so the promise never rises again for a leaf it built (what a decommit gives back is the pages, not the index), and the heap's
+    /// frames for it are never needed twice.
+    fn keep(&self) -> u64 {
+        if self.index_charged() {
+            self.leaf_floor
+        } else {
+            0
+        }
+    }
+
     /// Remove whatever the index holds at `page` (a frame or a hole).
     fn clear_page(&mut self, jobs: &mut Jobs, page: u64) -> Entry {
         let before = self.committed.leaf_count();
-        let e = self.committed.clear(page);
+        let e = self.committed.clear_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         e
     }
@@ -689,7 +741,7 @@ impl Vmo {
     /// Remove the frame at `page` (a hole stays).
     fn take_frame(&mut self, jobs: &mut Jobs, page: u64) -> Option<Pfn> {
         let before = self.committed.leaf_count();
-        let f = self.committed.remove(page);
+        let f = self.committed.remove_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         f
     }
@@ -2239,7 +2291,7 @@ impl Vmos {
                 if let Some(v) = Self::vmo_in(&mut self.slots, src) {
                     if hole {
                         let before = v.committed.leaf_count();
-                        let _ = v.committed.clear(page);
+                        let _ = v.committed.clear_keeping(page, v.keep());
                         v.credit_leaves(jobs, before);
                     }
                     if v.reserve && v.charge > 0 {
@@ -2895,8 +2947,9 @@ impl Vmos {
         }
         // the node's reference on its parent passes to the child with the link; its job use goes
         debug_assert!(
-            self.vmo(p).is_none_or(|v| v.committed.leaf_count() == 0),
-            "a merged node leaves nothing in its index"
+            self.vmo(p)
+                .is_none_or(|v| v.committed.next_entry_at_or_after(0).is_none()),
+            "a merged node leaves nothing in its index (but the empty leaves of its floor, OD229)"
         );
         let (floor, handed) = self.vmo(p).map_or((0, 0), |v| (v.leaf_floor, v.charge));
         if self.discard(p) {
@@ -4001,11 +4054,20 @@ impl Vmos {
                 let more = (v.committed.leaf_count() as u64)
                     .max(floor)
                     .saturating_sub(leaves);
-                // (a node that promised no leaf before promises its map now)
-                let maps = u64::from(leaves == 0 && more > 0);
+                // (a node with no leaf left to build promises its map's blocks again, as far as it has not built them)
+                let maps = u64::from(v.promised_bytes() == 0 && more > 0);
                 Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more, maps)?;
                 v.charge = v.charge.saturating_add(new.saturating_sub(v.pages));
                 v.leaf_floor = floor.max(v.leaf_floor);
+            }
+            // (a shrink sheds the leaves past the new end at its end, built ones among them, and its floor is cut to the new size: what the VMO
+            // promises then, which can be more than now, is granted here, where the call can still be refused: NO_MEMORY, and nothing changes; OD230)
+            if new < v.pages && first < end {
+                let rise = v.shrink_rise(new);
+                if rise > 0 {
+                    jobs.charge_heap_grant(crate::pagemap::promise_frames(rise))
+                        .map_err(Self::refusal)?;
+                }
             }
             // (the new size is in force at once: a touch past it is refused; the pages past it go in the steps)
             if first < end {
@@ -4195,13 +4257,26 @@ impl Vmos {
                 if !finished {
                     v.pages = pages;
                     v.inherit = inherit;
-                } else if !v.tracked() {
-                    // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for
-                    let give = v.charge.saturating_sub(v.pages);
-                    v.charge = v.charge.saturating_sub(give);
-                    jobs.credit(v.job, Resource::Pages, give);
+                } else {
+                    // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
+                    // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can
+                    // still have (a RESERVE VMO's, which a SNAPSHOT may have raised, to no fewer than it holds), so it promises none it cannot
+                    // build; what it promises again was granted at `range_begin` (OD229, OD230)
+                    let leaves = v.pages.div_ceil(crate::pagemap::CHUNK);
                     let before = v.leaves_charged();
-                    v.leaf_floor = v.pages.div_ceil(crate::pagemap::CHUNK);
+                    if v.committed.shed_empty_from(leaves) > 0 {
+                        v.committed.trim();
+                    }
+                    if v.tracked() {
+                        v.leaf_floor = v
+                            .leaf_floor
+                            .min(leaves.max(v.committed.leaf_count() as u64));
+                    } else {
+                        let give = v.charge.saturating_sub(v.pages);
+                        v.charge = v.charge.saturating_sub(give);
+                        jobs.credit(v.job, Resource::Pages, give);
+                        v.leaf_floor = leaves;
+                    }
                     let back = before.saturating_sub(v.leaves_charged());
                     jobs.credit(
                         v.job,
