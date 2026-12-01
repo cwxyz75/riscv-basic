@@ -112,7 +112,8 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
     let (status, a1, a2): (usize, usize, usize);
     // SAFETY: `f` is the address of a wrapper in the library the kernel mapped (read-only, executable); it issues the call and returns, touching only `a7` and
     // the result registers (SYSCALLS.md: the kernel preserves every other register), which `clobber_abi` and the outputs declare. No memory is touched
-    // except through pointers the caller passed, which the kernel validates. (`a6` carries the number for the raw entry, which ignores `a7`.)
+    // except through pointers the caller passed, which the kernel validates, and the wrapper's own frame below `sp` (`sys_port_wait`'s record, given back
+    // before it returns: the asm block does not say `nostack`). (`a6` carries the number for the raw entry, which ignores `a7`.)
     unsafe {
         asm!(
             "jalr {f}",
@@ -125,7 +126,7 @@ fn call(f: usize, number: usize, args: [usize; 6]) -> Ret {
             in("a5") args[5],
             in("a6") number,
             clobber_abi("C"),
-            options(nostack),
+            // (no `nostack`: a library function may use the stack, as `sys_port_wait` does for its one record, T313)
         );
     }
     Ret {

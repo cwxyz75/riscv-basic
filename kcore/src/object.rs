@@ -510,6 +510,23 @@ impl<T: Object> Registry<T> {
         self.slot(id).map(|s| s.koid)
     }
 
+    /// Room for `n` more objects (the admission every creating call makes first, PL8 and CNT1): NO_MEMORY when the live and promised objects
+    /// and these would pass the cap, or when the koids left would not cover the promised objects and these (the last value, `u64::MAX`, is
+    /// never issued: the counter refuses at its end, it does not wrap or repeat). Changes nothing.
+    pub fn admit(&self, n: usize) -> Result<(), abi::status::Status> {
+        let want = self.promised.saturating_add(n);
+        let koids_left = u64::MAX.saturating_sub(self.next_koid);
+        if self.live.saturating_add(want) > self.cap || want as u64 > koids_left {
+            return Err(abi::status::Status::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// The koid the next object gets (audits and the end-of-range boot).
+    pub fn next_koid(&self) -> u64 {
+        self.next_koid
+    }
+
     /// For test builds (`ff=koid:<n>`): the next object gets koid `n`.
     pub fn fast_forward_koid(&mut self, n: u64) {
         self.next_koid = n.max(1);
@@ -553,7 +570,12 @@ impl<T: Object> Registry<T> {
         } else {
             self.epoch
         };
-        // (a u64 counter from 1: 2^64 creations is 584 years at a billion a second; saturating keeps the arithmetic total)
+        // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
+        // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out)
+        debug_assert!(
+            self.next_koid < u64::MAX,
+            "an object made past the koid admission (CNT1)"
+        );
         let koid = self.next_koid;
         self.next_koid = self.next_koid.saturating_add(1);
         let key = obj.track_key();
@@ -863,9 +885,7 @@ impl<T: Object> Registry<T> {
     /// Promise the room of one object to be made later with nothing allocated (`create_promised`): NO_MEMORY when the cap, counting the live and the
     /// promised objects, is reached or the tables cannot grow. Nothing changes on `Err`.
     pub fn promise(&mut self) -> Result<(), abi::status::Status> {
-        if self.live.saturating_add(self.promised).saturating_add(1) > self.cap {
-            return Err(abi::status::Status::NoMemory);
-        }
+        self.admit(1)?;
         self.reserve_for(1)?;
         self.promised = self.promised.saturating_add(1);
         Ok(())

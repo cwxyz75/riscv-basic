@@ -138,18 +138,31 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         lib = range;
         Ok(())
     })();
-    let (pid, tag, first_gen) = with_state(|s| {
-        {
-            let pid = s.next_pid;
-            // (CNT1: the counter never wraps or repeats: at its end no process is started)
-            // (the process backstop: the syscall layer checks it, and so does this)
-            let ok = s.procs.len() < s.backstops.processes
-                && pid.checked_add(1).map(|n| s.next_pid = n).is_some();
-            (ok.then_some(pid), s.asids.alloc(), s.first_handle_gen)
+    // (OD158 (5): the process has a real process object, and its id is that object's koid. Nobody holds a handle to it: the kernel's own table
+    // does, so that the object lives, and is reachable for the sweep, as long as the process does; the teardown lets it go. At the end of the koids
+    // (CNT1) or at the process backstop no process is started)
+    let (hold, tag, first_gen) = with_state(|s| {
+        let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
+            .then(|| {
+                ipc::process_object_create_own_in(
+                    &mut s.objs,
+                    &mut s.ktable,
+                    false,
+                    &mut ipc::Quota {
+                        jobs: mem.jobs(),
+                        job: Some(JobId::ROOT),
+                    },
+                )
+                .ok()
+            })
+            .flatten();
+        if let Some((handle, obj, _)) = made {
+            ipc::process_set_kernel_hold(&mut s.objs, obj, handle);
         }
+        (made, s.asids.alloc(), s.first_handle_gen)
     });
-    let built = built.and_then(|()| pid.map(|_| ()).ok_or(LoadError::NoMemory));
-    let pid = pid.unwrap_or(0);
+    let built = built.and_then(|()| hold.map(|_| ()).ok_or(LoadError::NoMemory));
+    let pid = hold.map_or(0, |(_, _, pid)| pid);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner_in(&mut mem, pid);
     if let Err(e) = built {
@@ -177,7 +190,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
-        obj: None,
+        obj: hold.map(|(_, obj, _)| obj),
         state: ProcState::Running,
         detached: false,
         killed: None,
@@ -200,6 +213,12 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 job: Some(JobId::ROOT),
             },
         ) else {
+            // (the process will not start: the kernel's hold on its object goes, and the object with it)
+            if let Some(obj) = process.obj {
+                if let Some(h) = ipc::process_take_kernel_hold(&mut s.objs, obj) {
+                    let _ = s.ktable.close(&mut s.objs, h);
+                }
+            }
             return false;
         };
         let entry = s

@@ -36,14 +36,31 @@ const HARTS: usize = 4;
 /// The caller runs on hart 0.
 const ME: usize = 0;
 
-/// Every hart's TLB: (process, page) -> what it caches.
+/// Every hart's TLB: (ASID, page) -> what it caches (the ASID of the process, `asid_of`).
 struct Harts {
-    tlb: Vec<BTreeMap<(u64, u64), Translation>>,
+    tlb: Vec<BTreeMap<(u16, u64), Translation>>,
     /// The negative control: the remote flush does nothing (`fault-skip-shootdown`).
     skip_remote: bool,
     /// The per-call control: the call with this number leaves out its shootdown (`Machine::skip_shootdown`).
     skip_call: Option<usize>,
     shootdowns: u32,
+    /// The harts that ran process 2's space in the round (the model's threads of it), and so cache its translations (a hart outside this set caches none).
+    ran: Vec<usize>,
+    /// The negative control of `ran_on` (OD158 (1)): a hart that runs the space does not put itself in its `ran_on` set before it caches (`note` left out).
+    skip_note: bool,
+    /// The harts the last shootdown reached.
+    last_reached: u64,
+    /// The flushes made, by what they named: ranges, whole ASIDs, the whole TLB (T312).
+    steps: (u32, u32, u32),
+    /// The negative controls of the ranged form (T312): the flush names the wrong pages (the page after each range), or the wrong ASID (one the space does
+    /// not hold), or only the first ASID the space held.
+    wrong_page: bool,
+    wrong_asid: bool,
+}
+
+/// The ASID process `pid` runs under in this model.
+fn asid_of(pid: u64) -> u16 {
+    10 + pid as u16
 }
 
 impl Harts {
@@ -53,24 +70,75 @@ impl Harts {
             skip_remote,
             skip_call: None,
             shootdowns: 0,
+            ran: (0..HARTS).collect(),
+            skip_note: false,
+            last_reached: 0,
+            steps: (0, 0, 0),
+            wrong_page: false,
+            wrong_asid: false,
+        }
+    }
+    /// One step of a flush on hart `h`'s TLB.
+    fn apply(&mut self, h: usize, step: &kcore::unmapbatch::Step) {
+        use kcore::unmapbatch::Step;
+        let wrong_page = self.wrong_page;
+        let wrong_asid = self.wrong_asid;
+        let t = &mut self.tlb[h];
+        match *step {
+            Step::WholeTlb => t.clear(),
+            Step::Asid(a) => {
+                t.retain(|&(asid, _), _| asid != a.wrapping_add(u16::from(wrong_asid)))
+            }
+            Step::Range { asid, range } => {
+                let shift = if wrong_page { range.bytes() } else { 0 };
+                t.retain(|&(x, va), _| {
+                    !(x == asid.wrapping_add(u16::from(wrong_asid))
+                        && va >= range.start + shift
+                        && va < range.end() + shift)
+                })
+            }
         }
     }
 }
 
 impl Machine for Harts {
-    fn shootdown(&mut self) {
-        self.shootdowns += 1;
-        if self.skip_remote {
-            return;
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        batch: &kcore::unmapbatch::UnmapBatch,
+        remote: bool,
+    ) -> u64 {
+        // (what the kernel's `smp::flush_space` does: nothing for no change; else the harts and the ASIDs, read after the change, and the plan's steps on
+        // the harts reached and on the caller; every hart is online in this model)
+        if batch.is_empty() {
+            return 0;
         }
-        for (h, t) in self.tlb.iter_mut().enumerate() {
-            if h != ME {
-                t.clear();
+        self.shootdowns += 1;
+        let harts = cell.ran_on().targets_after_change();
+        let asids = cell.asids().snapshot_after_change();
+        let reached = if remote && !self.skip_remote {
+            kcore::ranon::targets(harts, (1 << HARTS) - 1, ME)
+        } else {
+            0
+        };
+        let mut steps = Vec::new();
+        batch.plan(&asids, |s| steps.push(s));
+        for s in &steps {
+            cell.ran_on().record_step(s);
+            match s {
+                kcore::unmapbatch::Step::Range { .. } => self.steps.0 += 1,
+                kcore::unmapbatch::Step::Asid(_) => self.steps.1 += 1,
+                kcore::unmapbatch::Step::WholeTlb => self.steps.2 += 1,
+            }
+            for h in 0..HARTS {
+                if reached & (1 << h) != 0 || h == ME {
+                    self.apply(h, s);
+                }
             }
         }
-    }
-    fn flush_tlb(&mut self) {
-        self.tlb[ME].clear();
+        cell.ran_on().record_fence(reached);
+        self.last_reached = reached;
+        reached
     }
     fn skip_shootdown(&self, call: usize) -> bool {
         self.skip_call == Some(call)
@@ -95,7 +163,10 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         handles: kcore::fbox::FBox::try_new(HandleTable::new(256))
             .ok()
             .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
+        tag: kcore::asid::AsTag {
+            asid: asid_of(pid),
+            gen: 1,
+        },
         vmos: Vec::new(),
         entry: 0,
         arg: 0,
@@ -206,17 +277,31 @@ impl World {
             .unwrap();
         }
     }
-    /// Every hart walks process 2's table and caches every translation in it (the pessimistic TLB: it keeps whatever it ever saw).
+    /// Every hart that runs process 2 (`harts.ran`) installs its space, which puts it in the space's `ran_on` first, then walks its table and caches every
+    /// translation in it (the pessimistic TLB: it keeps whatever it ever saw). A hart outside `ran` never runs it and caches nothing.
     fn every_hart_caches_everything(&mut self) {
+        // (each round starts from a clean slate, as if every hart had gone offline and come back: flushed, and out of the set. Otherwise the set is sticky
+        // and the rounds drift to every hart in it, and the model stops telling a narrow set from a broadcast)
+        for h in 0..HARTS {
+            self.harts.tlb[h].clear();
+            self.procs[&2].aspace.ran_on().forget(h);
+        }
+        if !self.harts.skip_note {
+            for &h in &self.harts.ran {
+                self.procs[&2].aspace.ran_on().note(h);
+            }
+            // (the install notes the tag's ASID in the space's set too, before the walks)
+            self.procs[&2].aspace.asids().note(self.procs[&2].tag);
+        }
         let mut leaves = Vec::new();
         self.procs[&2]
             .aspace
             .held_ref()
             .table()
             .for_each_leaf(&self.mm, &mut |va, t, _| leaves.push((va, t)));
-        for t in self.harts.tlb.iter_mut() {
+        for &h in &self.harts.ran {
             for &(va, tr) in &leaves {
-                t.insert((2, va), tr);
+                self.harts.tlb[h].insert((asid_of(2), va), tr);
             }
         }
     }
@@ -225,8 +310,8 @@ impl World {
     fn stale(&self) -> Option<String> {
         let table = self.procs[&2].aspace.held_ref();
         for (h, t) in self.harts.tlb.iter().enumerate() {
-            for (&(pid, va), cached) in t {
-                assert_eq!(pid, 2);
+            for (&(asid, va), cached) in t {
+                assert_eq!(asid, asid_of(2));
                 let now = table.table().translate(&self.mm, va);
                 let ok = now.is_some_and(|n| {
                     n.pfn == cached.pfn
@@ -247,6 +332,19 @@ impl World {
 
 const X: u64 = 0x40_0000;
 
+/// The harts that run process 2 in a round: a random nonempty set of the other harts, and the caller's own half the time (`ran_on` is by hart; a hart
+/// outside it never walks the space, so it caches none of it, and the shootdown need not reach it).
+fn pick_ran(next: &mut impl FnMut(u64) -> u64) -> Vec<usize> {
+    let others = 1 + next((1 << (HARTS - 1)) - 1);
+    let mut ran: Vec<usize> = (1..HARTS)
+        .filter(|h| others & (1 << (h - 1)) != 0)
+        .collect();
+    if next(2) == 0 {
+        ran.insert(0, ME);
+    }
+    ran
+}
+
 /// The seeds each test runs, and the rounds of each seed. Under Miri the file is the same model, smaller (T283): it is deterministic
 /// and loops on nothing but its rounds, but a round is about 1.5 ms of the host's debug build (the fake memory's every word is a
 /// map lookup, and a fault zeroes a frame word by word) and some 6000 times that under Miri, so the host's 40 seeds of 60 rounds
@@ -263,8 +361,30 @@ fn rounds(skip_remote: bool, seed: u64) -> Result<[u32; 3], String> {
 }
 
 fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result<[u32; 3], String> {
+    rounds_full(skip_remote, skip_call, false, seed)
+}
+
+/// `rounds_with` and, when `skip_note`, harts that cache the space without having put themselves in its `ran_on` first.
+fn rounds_full(
+    skip_remote: bool,
+    skip_call: Option<usize>,
+    skip_note: bool,
+    seed: u64,
+) -> Result<[u32; 3], String> {
+    rounds_cfg(
+        skip_remote,
+        &|h| {
+            h.skip_call = skip_call;
+            h.skip_note = skip_note;
+        },
+        seed,
+    )
+}
+
+/// The rounds with the machine set up by `cfg` (the controls of the ranged form set `wrong_page` and `wrong_asid`).
+fn rounds_cfg(skip_remote: bool, cfg: &dyn Fn(&mut Harts), seed: u64) -> Result<[u32; 3], String> {
     let (mut w, ph) = world(skip_remote);
-    w.harts.skip_call = skip_call;
+    cfg(&mut w.harts);
     // (mixed, not `seed | 1`: that made seed 2k the same sequence as 2k + 1, so half the seeds repeated the other half)
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = |n: u64| {
@@ -284,6 +404,7 @@ fn rounds_with(skip_remote: bool, skip_call: Option<usize>, seed: u64) -> Result
                 w.touch(X + p * 4096, next(2) == 0);
             }
         }
+        w.harts.ran = pick_ran(&mut next);
         w.every_hart_caches_everything();
         let kind = next(3);
         let (what, n, a) = match kind {
@@ -371,20 +492,115 @@ fn a_decommit_or_a_protect_without_its_shootdown_is_caught() {
 }
 
 #[test]
-fn an_unmap_reaches_every_other_hart() {
-    // the plain case of the QEMU test, step by step: two harts besides the caller hold the page; after the unmap none does
+fn a_flush_of_the_wrong_pages_or_the_wrong_asid_is_caught() {
+    // the controls of the ranged form (T312): a flush that names the page after each range, or an ASID the space does not hold, leaves the translation
+    // in the other harts' TLBs; every seed is caught (the ranges are read after the change, from the pages the table lost)
+    for seed in 1..=SEEDS {
+        let e = rounds_cfg(false, &|h| h.wrong_page = true, seed)
+            .expect_err("a flush of the wrong pages keeps a stale translation");
+        assert!(e.contains("caches"), "seed {seed}: {e}");
+        let e = rounds_cfg(false, &|h| h.wrong_asid = true, seed)
+            .expect_err("a flush of the wrong ASID keeps a stale translation");
+        assert!(e.contains("caches"), "seed {seed}: {e}");
+    }
+}
+
+#[test]
+fn a_page_is_flushed_by_range_and_a_hundred_pages_in_the_calls_steps() {
+    // an unmap of one page is one ranged flush and no whole-ASID or whole-TLB one; one of 100 pages is two (the call clears 64 entries a step and flushes each
+    // step before the frames of what went are given back, so a step's batch is never more than 64 pages: the ASID whole is for the changes that name more
+    // than 64 pages or 4 ranges, a SNAPSHOT's write-protect of a big VMO or a step over a scatter of pages, `kcore/tests/unmapbatch.rs`)
+    let (mut w, ph) = world(false);
+    let keep = w.vmo(1); // (a neighbour in the same table: the unmaps below free no table, which would be a flush of the ASID whole)
+    w.call(nr::PROCESS_MAP, [ph, keep, X + 0x10_0000, 0, 4096, R]);
+    w.harts.ran = vec![1, 2];
+    for _ in 0..3 {
+        let v = w.vmo(1);
+        w.call(nr::PROCESS_MAP, [ph, v, X, 0, 4096, R]);
+        w.touch(X, false);
+        w.every_hart_caches_everything();
+        let before = w.harts.steps;
+        w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
+        let after = w.harts.steps;
+        assert_eq!(
+            after,
+            (before.0 + 1, before.1, before.2),
+            "one ranged flush"
+        );
+        assert_eq!(w.stale(), None);
+    }
+    let v = w.vmo(100);
+    w.call(nr::PROCESS_MAP, [ph, v, X, 0, 100 * 4096, R]);
+    for p in 0..100 {
+        w.touch(X + p * 4096, false);
+    }
+    w.every_hart_caches_everything();
+    let before = w.harts.steps;
+    w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
+    let after = w.harts.steps;
+    assert_eq!(
+        after,
+        (before.0 + 2, before.1, before.2),
+        "100 pages: a step of 64 and a step of 36, each by range"
+    );
+    assert_eq!(
+        w.procs[&2].aspace.ran_on().steps().3,
+        3 + 100,
+        "pages named"
+    );
+    assert_eq!(w.stale(), None);
+}
+
+#[test]
+fn a_hart_that_caches_the_space_without_noting_itself_in_ran_on_is_caught() {
+    // the negative control of `ran_on` (OD158 (1), TLB2): a hart that ran the space and is not in its set is not flushed, and shows a stale translation. The
+    // kernel's `RanOn::note` before the `satp` write is what the model's `every_hart_caches_everything` stands for; with it left out every seed is caught.
+    for seed in 1..=SEEDS {
+        let e = rounds_full(false, None, true, seed)
+            .expect_err("a hart missing from ran_on keeps a stale translation");
+        assert!(e.contains("caches"), "seed {seed}: {e}");
+    }
+}
+
+#[test]
+fn an_unmap_reaches_the_harts_that_ran_the_space_and_only_those() {
+    // the plain case of the QEMU test, step by step: harts 1 and 2 ran the space and hold the page; hart 3 never ran it. After the unmap neither holds it,
+    // and the shootdown reached exactly harts 1 and 2 (not hart 3, which has nothing to drop, and not the caller, which flushes itself)
     let (mut w, ph) = world(false);
     let v = w.vmo(1);
     w.call(nr::PROCESS_MAP, [ph, v, X, 0, 4096, R]);
     w.touch(X, false);
+    w.harts.ran = vec![1, 2];
     w.every_hart_caches_everything();
-    assert!(w.harts.tlb.iter().all(|t| t.len() == 1));
+    assert!(w.harts.tlb[1].len() == 1 && w.harts.tlb[2].len() == 1 && w.harts.tlb[3].is_empty());
+    assert_eq!(w.procs[&2].aspace.ran_on().peek(), 0b0110);
     w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
     assert_eq!(w.stale(), None);
     assert!(
         w.harts.tlb.iter().all(|t| t.is_empty()),
         "every hart dropped the page"
     );
+    assert_eq!(w.harts.last_reached, 0b0110, "the harts the space ran on");
+    assert_eq!(
+        w.procs[&2].aspace.ran_on().fenced(),
+        2 * u64::from(w.harts.shootdowns),
+        "two harts fenced by each shootdown, on the space's own account"
+    );
+}
+
+#[test]
+fn a_space_that_ran_on_one_hart_fences_nobody_else() {
+    // the one-hart process: the caller's hart is the only one in the set, so nothing is sent
+    let (mut w, ph) = world(false);
+    let v = w.vmo(1);
+    w.call(nr::PROCESS_MAP, [ph, v, X, 0, 4096, R]);
+    w.touch(X, false);
+    w.harts.ran = vec![ME];
+    w.every_hart_caches_everything();
+    w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
+    assert_eq!(w.stale(), None);
+    assert_eq!(w.harts.last_reached, 0);
+    assert_eq!(w.procs[&2].aspace.ran_on().fenced(), 0);
 }
 
 // ---- T306: `process_map` with REPLACE ----
@@ -573,6 +789,7 @@ fn replace_rounds(skip_call: Option<usize>, seed: u64) -> Result<[u32; 2], Strin
             .filter(|&&(_, at, pages)| at >= s && at + pages <= s + n)
             .map(|&(id, _, _)| w.vmos.committed_pages(id).unwrap())
             .sum();
+        w.harts.ran = pick_ran(&mut next);
         w.every_hart_caches_everything();
         let a = [
             ph,

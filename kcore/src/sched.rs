@@ -209,6 +209,8 @@ pub enum SchedError {
     NotExited,
     /// A hart index outside the scheduler's harts.
     BadHart,
+    /// Every thread id has been handed out (CNT1: the counter refuses at its end, never wraps).
+    Exhausted,
 }
 
 struct Thread {
@@ -253,6 +255,11 @@ impl<C: SchedClass> Sched<C> {
     /// A scheduler for one hart (the original interface; hart 0).
     pub fn new(class: C) -> Sched<C> {
         Sched::with_harts(class, 1)
+    }
+
+    /// For tests (CNT1): the next thread gets id `n`, so the end of the counter is reached in a few creations.
+    pub fn fast_forward_tid(&mut self, n: Tid) {
+        self.next_tid = n.max(1);
     }
 
     /// A scheduler for `harts` harts (1 to [`MAX_SCHED_HARTS`]).
@@ -333,8 +340,9 @@ impl<C: SchedClass> Sched<C> {
         if affinity.is_some_and(|h| h >= self.cur.len()) {
             return Err(SchedError::BadHart);
         }
+        // (CNT1: u64::MAX itself is never issued, so the counter never stops on an id it has handed out)
         let tid = self.next_tid;
-        self.next_tid += 1;
+        self.next_tid = tid.checked_add(1).ok_or(SchedError::Exhausted)?;
         self.threads.insert(
             tid,
             Thread {

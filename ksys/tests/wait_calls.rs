@@ -219,32 +219,39 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
     );
 }
 
-// ---- port_wait ----
+// ---- port_wait_many (the system library's `port_wait` is a wrapper of one record, OD158 (3)) ----
 
 #[test]
-fn port_wait_takes_a_full_register_handle_and_reports() {
+fn port_wait_many_takes_a_full_register_handle_and_reports() {
     assert_eq!(
-        ksys::port_wait_check([1 << 32, 7, 0, 0, 0, 0]),
-        Ok((abi::Handle(1 << 32), 7))
+        ksys::port_wait_many_check([1 << 32, MEM, 1, 7, 0, 0]),
+        Ok((abi::Handle(1 << 32), MEM, 1, 7))
     );
     assert_eq!(
-        ksys::port_wait_check([3, 7, 0, 0, 0, 0]),
-        Ok((abi::Handle(3), 7))
+        ksys::port_wait_many_check([3, MEM, 64, 7, 0, 0]),
+        Ok((abi::Handle(3), MEM, 64, 7))
+    );
+    for cap in [0, 65, 1 << 32] {
+        assert_eq!(
+            ksys::port_wait_many_check([3, MEM, cap, 7, 0, 0]),
+            Err(Status::InvalidArgs),
+            "capacity {cap}"
+        );
+    }
+    assert_eq!(
+        ksys::port_wait_many_report(1, 5, || false),
+        Ok((Some(1), None))
     );
     assert_eq!(
-        ksys::port_wait_report(Some((9, 1 << 24)), 5, || false),
-        Ok((Some(9), Some(1 << 24)))
-    );
-    assert_eq!(
-        ksys::port_wait_report(None, 5, || true),
+        ksys::port_wait_many_report(0, 5, || true),
         Err((Status::Interrupted, None, None))
     );
     assert_eq!(
-        ksys::port_wait_report(None, 5, || false),
+        ksys::port_wait_many_report(0, 5, || false),
         Err((Status::TimedOut, None, None))
     );
     assert_eq!(
-        ksys::port_wait_report(None, 0, || true),
+        ksys::port_wait_many_report(0, 0, || true),
         Err((Status::TimedOut, None, None)),
         "a poll is never interrupted"
     );
@@ -267,7 +274,17 @@ fn a_port_poll_finds_a_ready_binding() {
         &mut w.jobs,
     )
     .unwrap();
-    assert_eq!(ksys::port_poll(&mut w.us, &mut w.jobs, 1, port), Ok(None));
+    let poll = |w: &mut W, h: abi::Handle| {
+        ksys::port_poll_many(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            h,
+            MEM,
+            1,
+        )
+    };
+    assert_eq!(poll(&mut w, port), Ok(0));
     ipc::event_signal(
         &mut w.us.objs,
         &w.us.procs[&1].handles,
@@ -276,14 +293,13 @@ fn a_port_poll_finds_a_ready_binding() {
         1 << 24,
     )
     .unwrap();
-    assert_eq!(
-        ksys::port_poll(&mut w.us, &mut w.jobs, 1, port).unwrap(),
-        Some((77, 1 << 24))
-    );
-    assert_eq!(
-        ksys::port_poll(&mut w.us, &mut w.jobs, 1, abi::Handle(0x999)),
-        Err(Status::BadHandle)
-    );
+    assert_eq!(poll(&mut w, port), Ok(1));
+    // the record the library's `port_wait` reads back: the key, the observed signals, four zero bytes
+    let rec = w.peek(MEM, 16);
+    assert_eq!(u64::from_le_bytes(rec[..8].try_into().unwrap()), 77);
+    assert_eq!(u32::from_le_bytes(rec[8..12].try_into().unwrap()), 1 << 24);
+    assert_eq!(&rec[12..], &[0; 4]);
+    assert_eq!(poll(&mut w, abi::Handle(0x999)), Err(Status::BadHandle));
 }
 
 // ---- futex ----

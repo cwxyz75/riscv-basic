@@ -11,6 +11,7 @@ pub const SBI_ERR_NOT_SUPPORTED: isize = -2;
 pub const EID_RFENCE: usize = 0x5246_4E43;
 pub const FID_REMOTE_FENCE_I: usize = 0;
 pub const FID_REMOTE_SFENCE_VMA: usize = 1;
+pub const FID_REMOTE_SFENCE_VMA_ASID: usize = 2;
 pub const EID_IPI: usize = 0x73_5049;
 /// The base extension (function 3 probes for another extension) and the legacy console putchar call.
 pub const EID_BASE: usize = 0x10;
@@ -71,6 +72,58 @@ pub fn sbi5(eid: usize, fid: usize, a: [usize; 5]) -> SbiRet {
         );
     }
     SbiRet { error, value }
+}
+
+/// One SBI RFENCE call (`fid`) for the harts in `set` (a bit per hart index, every one already known to be online and not the caller), as the groups the
+/// firmware wants: one call per group of 64 hart ids sharing a base, not per hart. No array: the first hart of a group makes the call for the whole
+/// group (this runs on the deepest kernel path, the reap on a fresh thread: T173). Synchronous in M-mode, so it reaches a hart that spins with interrupts
+/// off. `start` and `size` are bytes (both 0: everything); `asid` is for function 2. Returns the harts reached, a bit per index.
+fn remote_rfence(fid: usize, set: u64, start: u64, size: u64, asid: u16) -> u64 {
+    let id_of = |i: usize| {
+        crate::percpu::hart(i)
+            .hart_id
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
+    let wanted = |i: usize| i < 64 && set & (1u64 << i) != 0;
+    let mut reached = 0u64;
+    for i in 0..64usize {
+        if !wanted(i) {
+            continue;
+        }
+        let base = id_of(i) & !63usize;
+        if (0..i).any(|j| wanted(j) && id_of(j) & !63usize == base) {
+            continue;
+        }
+        let mut mask = 0usize;
+        for j in i..64usize {
+            if wanted(j) && id_of(j) & !63usize == base {
+                mask |= 1usize << (id_of(j) & 63);
+                reached |= 1u64 << j;
+            }
+        }
+        let r = sbi5(
+            EID_RFENCE,
+            fid,
+            [mask, base, start as usize, size as usize, usize::from(asid)],
+        );
+        assert!(r.error == 0, "SBI remote fence {fid} failed ({})", r.error);
+    }
+    reached
+}
+
+/// Have the harts in `set` drop cached translations (T312, SCHED-SMP-SPEC 3.10): those of address space `asid` (`None`: of every ASID), for the byte range
+/// `(start, length)` (`None`: all of it). `remote_sfence_vma_asid` for an ASID, `remote_sfence_vma` for none. Returns the harts reached.
+pub fn tlb_shootdown(set: u64, asid: Option<u16>, range: Option<(u64, u64)>) -> u64 {
+    let (start, size) = range.unwrap_or((0, 0));
+    match asid {
+        Some(a) => remote_rfence(FID_REMOTE_SFENCE_VMA_ASID, set, start, size, a),
+        None => remote_rfence(FID_REMOTE_SFENCE_VMA, set, start, size, 0),
+    }
+}
+
+/// Have the harts in `set` make their instruction fetches agree with memory (`remote_fence_i`). Returns the harts reached.
+pub fn icache_shootdown(set: u64) -> u64 {
+    remote_rfence(FID_REMOTE_FENCE_I, set, 0, 0, 0)
 }
 
 /// Whether the firmware has the debug console extension: 0 not asked yet, 1 yes, 2 no (then the legacy console putchar call is used).

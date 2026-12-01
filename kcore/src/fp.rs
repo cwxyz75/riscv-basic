@@ -113,7 +113,9 @@ pub enum Fs {
     Clean,
 }
 
-/// A source of unique state tokens (never zero, never reused).
+/// A source of state tokens: each value from 1 to `u64::MAX` is handed out at most once (CNT1). After the last one every state gets
+/// [`NO_TOKEN`] (0), which matches no hart (`FpHart::holds`, `return_to_user`): such a state is always reloaded, slower but never taken
+/// for another's. A token is never repeated, so two states never share one (FP1, FP2, VS1).
 #[derive(Default)]
 pub struct Tokens {
     last: u64,
@@ -129,12 +131,26 @@ impl Tokens {
         Tokens { last: n }
     }
 
-    /// The next token (a u64 counter: 2^64 states is not reachable; at the end it would stop, never wrap).
+    /// The next token, or [`NO_TOKEN`] once every value has been handed out (never a value twice: CNT1).
     fn next(&mut self) -> u64 {
-        self.last = self.last.saturating_add(1);
-        self.last
+        match self.last.checked_add(1) {
+            Some(n) => {
+                self.last = n;
+                n
+            }
+            None => NO_TOKEN,
+        }
+    }
+
+    /// Has every token been handed out (from now on every state gets [`NO_TOKEN`])?
+    pub fn exhausted(&self) -> bool {
+        self.last == u64::MAX
     }
 }
+
+/// The token of a state made after the counter's end, and a hart's "holds nothing known": it never matches (a hart whose owner is
+/// `NO_TOKEN` holds nothing it can name, and a state whose token is `NO_TOKEN` is never taken as held).
+pub const NO_TOKEN: u64 = 0;
 
 /// The state of one unit for a thread.
 pub struct UnitThread<R> {
@@ -191,6 +207,11 @@ impl<R> UnitThread<R> {
     /// Where the saved registers live (the address of the box; stable until the thread's state is dropped), for a save made without a table lookup.
     pub fn regs_ptr(&mut self) -> Option<*mut R> {
         self.state.as_mut().map(|(r, _)| &mut **r as *mut R)
+    }
+
+    /// The token of the thread's state (`None`: it has none; [`NO_TOKEN`]: made after the token counter's end).
+    pub fn token(&self) -> Option<u64> {
+        self.state.as_ref().map(|(_, t)| *t)
     }
 
     /// Does the thread use the FP unit (has it been enabled)?
@@ -259,7 +280,7 @@ impl FpHart {
         thread
             .state
             .as_ref()
-            .is_some_and(|(_, token)| *token == self.owner)
+            .is_some_and(|(_, token)| *token != NO_TOKEN && *token == self.owner)
     }
 
     /// A trap from user mode: if the thread dirtied the registers, save them into the thread. Returns
@@ -291,10 +312,27 @@ impl FpHart {
         thread: &UnitThread<U::Regs>,
         unit: &mut U,
     ) -> Fs {
+        self.return_to_user_unsaved(thread, unit, false)
+    }
+
+    /// `return_to_user` for a return whose unit may still hold the thread's state unsaved (`unsaved_here`: the thread's frame says the unit
+    /// is dirty, a trap that skipped `trap_entry`): that state is the thread's latest, so it is never overwritten by a load, whatever the
+    /// token says (a state with no token, CNT1, would otherwise be reloaded over it).
+    pub fn return_to_user_unsaved<U: StateUnit>(
+        &mut self,
+        thread: &UnitThread<U::Regs>,
+        unit: &mut U,
+        unsaved_here: bool,
+    ) -> Fs {
         let Some((regs, token)) = thread.state.as_ref() else {
             return Fs::Off;
         };
-        if self.owner != *token {
+        if unsaved_here {
+            self.owner = *token;
+            return Fs::Clean;
+        }
+        // (a state with no token, made after the counter's end, is loaded every time: it matches nothing, CNT1)
+        if *token == NO_TOKEN || self.owner != *token {
             unit.load(regs);
             self.owner = *token;
         }
@@ -344,8 +382,12 @@ pub fn claim<R, C: ClaimCells>(
             }
         }
     }
+    // (a state with no token, CNT1, is held all the same: the registers are the thread's; the token only says the next return reloads)
     debug_assert!(
-        harts.get(h).is_some_and(|f| f.holds(t)),
+        harts.get(h).is_some_and(|f| f.holds(t))
+            || t.state
+                .as_ref()
+                .is_some_and(|(_, token)| *token == NO_TOKEN),
         "a claim for thread {tid} on hart {h} that does not hold its state"
     );
     t.set_holder(Some(h));

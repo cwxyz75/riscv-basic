@@ -583,8 +583,14 @@ fn every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean(
 
 struct Tlb;
 impl ksys::Machine for Tlb {
-    fn shootdown(&mut self) {}
-    fn flush_tlb(&mut self) {}
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        _remote: bool,
+    ) -> u64 {
+        cell.ran_on().targets_after_change()
+    }
     fn icache_sync(&mut self, _pages: u64) {}
     fn random_below(&mut self, _n: u64) -> u64 {
         0
@@ -1285,6 +1291,8 @@ fn uscenarios() -> Vec<UScenario> {
             created: false,
             setup: |w| {
                 w.us.fill_as_pool(1);
+                // (a process's id is its object's koid: the one made below gets a koid, which must not meet the ids this world gave its processes by hand)
+                w.us.objs.fast_forward_koid(1000);
                 let kernel = kcore::pagetable::PageTable::new(&mut w.mm).unwrap();
                 let h = ksys::process_create(
                     &mut w.us,

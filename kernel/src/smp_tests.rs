@@ -472,6 +472,10 @@ pub const TESTS: &[Test] = &[
     ),
     ("unmap_while_siblings_touch", unmap_while_siblings_touch),
     (
+        "a_shootdown_reaches_the_harts_the_space_ran_on",
+        a_shootdown_reaches_the_harts_the_space_ran_on,
+    ),
+    (
         "decommit_while_siblings_touch",
         decommit_while_siblings_touch,
     ),
@@ -958,6 +962,21 @@ fn unmap_while_siblings_touch() -> Result<(), String> {
     Ok(())
 }
 
+/// OD158 (1), TLB2: an unmap's shootdown goes to the harts that ran the address space (`ran_on`) less the caller, not to every hart: a process whose
+/// thread has run on one hart fences nobody, one whose siblings read the page on other harts fences exactly those (`debug_stat` 271 to 274 around the
+/// calls: crash mode 145 holds the checks and returns the number of the one that failed). QEMU drops its translations at every `satp` write, so this
+/// shows the paths run and fence the right harts, not that the mask is wide enough: `kcore/tests/asid_model.rs`, `ran_on_concurrency.rs` and
+/// `ksys/tests/shootdown_model.rs` are the oracles for that.
+fn a_shootdown_reaches_the_harts_the_space_ran_on() -> Result<(), String> {
+    use crate::user;
+    let (pid, tid) = user::start(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
+    let code = user::finish(pid, tid);
+    if code != 0 {
+        return Err(format!("the process ended with {code}: the check of that number in `ran_on_fences_only_the_harts_the_space_ran_on` (init/src/bin/crash.rs) failed (1xx: the one-hart part, 2xx: the siblings' part, 9xx: the protocol broke)"));
+    }
+    Ok(())
+}
+
 /// MM6: the same for `vmo_decommit`: two sibling threads read a page whose frame the main thread decommits and gives to another VMO;
 /// through a stale translation a worker would read that VMO's bytes where the decommitted page reads zeros.
 fn decommit_while_siblings_touch() -> Result<(), String> {
@@ -1136,7 +1155,8 @@ fn user_mode_ticks_take_no_big_lock() -> Result<(), String> {
     no_big_lock_for(15, "a spinning user thread")
 }
 
-/// L12c: the same for a user thread that does nothing but call `clock_get`, and for one that only calls `thread_yield`.
+/// L12c: the same for a user thread that does nothing but call `clock_get` (computed by the system library with no kernel entry since AB7; the
+/// kernel answers its old number BAD_SYSCALL since T313), and for one that only calls `thread_yield`.
 fn user_clock_get_and_yield_take_no_big_lock() -> Result<(), String> {
     no_big_lock_for(80, "a user thread calling clock_get")?;
     no_big_lock_for(81, "a user thread calling thread_yield")?;

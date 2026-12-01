@@ -1004,3 +1004,58 @@ fn a_dying_dma_vmo_is_counted_once() {
     let t = vmos.totals();
     assert_eq!((t.frames, t.dma, held(&mm)), (0, 0, 0));
 }
+
+/// T261 PR 3 (OD158 (1)): `invalidate_copies_by` says which spaces lost a translation, once each and after their entries went, so the shootdown can go to
+/// the harts that ran those spaces and no others. Two spaces map a child of a snapshot; only the first has read (and so holds a translation of) the
+/// inherited page; a write to the child then replaces the page it shared.
+#[test]
+fn invalidate_copies_by_names_the_spaces_that_lost_a_translation() {
+    use kcore::aspace::invalidate_copies_by;
+    let mut mm = Mm {
+        db: FrameDb::new(400, 100),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut spaces = [
+        AddressSpace::new(PageTable::new(&mut mm).unwrap()),
+        AddressSpace::new(PageTable::new(&mut mm).unwrap()),
+    ];
+    let src = vmos.create_in(&mut jobs, 1, job).unwrap();
+    vmos.write(&mut mm, &mut jobs, src, 0, &[5]).unwrap();
+    vmos.reserve_n(2).unwrap();
+    let c = vmos
+        .child_prepare(&mut jobs, src, 0, 1, job, ChildMode::Snapshot)
+        .unwrap();
+    vmos.child_attach(&mut jobs, c, src, 0, 1, ChildMode::Snapshot);
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    let at = 0x40_0000u64;
+    for s in spaces.iter_mut() {
+        s.map_region(&mut vmos, at, 1, c, 0, user_rw).unwrap();
+    }
+    spaces[0]
+        .handle_fault(&mut mm, &mut vmos, &mut jobs, at, Access::Read)
+        .unwrap();
+    // the child's page is written: the inherited frame it shared is replaced by a copy, and the copy log owes the spaces that mapped it a clear
+    vmos.write(&mut mm, &mut jobs, c, 0, &[9]).unwrap();
+    let mut named = Vec::new();
+    let cleared =
+        invalidate_copies_by(spaces.iter_mut().enumerate(), &mut mm, &mut vmos, |i, _| {
+            named.push(i)
+        });
+    assert_eq!(
+        named,
+        if cleared > 0 { vec![0] } else { vec![] },
+        "only the space that held a translation is named, and only when one went"
+    );
+    assert!(cleared > 0, "the write must have made a translation stale");
+    for s in spaces {
+        s.destroy(&mut mm, &mut vmos, &mut jobs);
+    }
+    vmos.release(&mut mm, &mut jobs, c).unwrap();
+    vmos.release(&mut mm, &mut jobs, src).unwrap();
+}

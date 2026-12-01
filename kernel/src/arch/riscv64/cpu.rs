@@ -34,7 +34,7 @@ pub unsafe fn aspace_install(token: u64) {
 pub fn asid_bits() -> u32 {
     let old: u64;
     let back: u64;
-    // SAFETY: the caller has interrupts off (nothing can trap while the probe value is installed) and a table is installed (the one caller, user/mod.rs, runs after paging is on). Reads `satp`, writes the same mode and table with every ASID bit set, reads it back and restores the old value: the table is
+    // SAFETY: the caller has interrupts off (nothing can trap while the probe value is installed) and a table is installed (the callers, `smp.rs`: the boot hart before the secondaries start and each secondary at its start, run with the kernel table in and interrupts off). Reads `satp`, writes the same mode and table with every ASID bit set, reads it back and restores the old value: the table is
     // the one already installed, so nothing the hart executes from or touches changes; the flush drops entries cached under the probe.
     unsafe {
         asm!("csrr {old}, satp", old = out(reg) old);
@@ -47,8 +47,8 @@ pub fn asid_bits() -> u32 {
 /// Install the address space `token` **without flushing** (L18, KERNEL-V1-SPEC 5.4): translations are tagged with the ASID, so the ones
 /// cached for the space being left stay out of the way, and the ones cached for another ASID are not this space's. What makes that sound
 /// is outside this function: ASIDs are unique among live spaces of a generation (`kcore::asid`), a hart flushes everything before it
-/// installs a tag of a newer generation (`user::install_token_of`), and every unmap, spawn-stack free and teardown flushes the other
-/// harts before a frame is reused (`smp::shootdown`). Also the way a hart goes back to the kernel's own table (ASID 0) when it leaves a
+/// installs a tag of a newer generation (`user::install_token_of`), and every unmap, spawn-stack free and teardown flushes the harts that ran the space
+/// before a frame is reused (`smp::flush_space`, by ASID and range; `smp::shootdown` for the kernel half). Also the way a hart goes back to the kernel's own table (ASID 0) when it leaves a
 /// user space: the user entries stay cached under their ASID, and nothing runs under that ASID until its owner does.
 ///
 /// # Safety
@@ -78,6 +78,13 @@ pub fn icache_flush_local() {
 pub fn tlb_flush_all() {
     // SAFETY: `sfence.vma` with no operands flushes all translations; no other effect.
     unsafe { asm!("sfence.vma zero, zero") };
+}
+
+/// Flush every translation of address space `asid` on this hart (T312: the ranged form's whole-ASID case).
+#[inline(always)]
+pub fn tlb_flush_asid(asid: u16) {
+    // SAFETY: `sfence.vma` with no address and an ASID drops the cached translations of that address space; no other effect.
+    unsafe { asm!("sfence.vma zero, {}", in(reg) u64::from(asid)) };
 }
 
 /// Flush the translations of the page at `va` in address space `asid` on this hart.

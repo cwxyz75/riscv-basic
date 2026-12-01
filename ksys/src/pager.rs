@@ -226,14 +226,12 @@ fn unmap_everywhere<M: PhysMem>(
     machine: &mut impl Machine,
     (vmo, first, count): (u64, u64, u64),
 ) {
-    let mut cleared = 0u64;
     for p in us.procs.values_mut() {
-        cleared =
-            cleared.saturating_add(p.aspace.held_mut().unmap_vmo_pages(mm, vmo, first, count));
-    }
-    if cleared > 0 {
-        machine.shootdown();
-        machine.flush_tlb();
+        let here = p.aspace.held_mut().unmap_vmo_pages(mm, vmo, first, count);
+        if here > 0 {
+            // (this space's harts and ASIDs, read after its entries went, and the pages that went: OD158 (1), T312)
+            machine.shootdown_of(&p.aspace);
+        }
     }
 }
 

@@ -121,3 +121,156 @@ fn a_vmo_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
         assert!(v.pages(fresh).is_some());
     }
 }
+
+/// T261 A2 (CNT1): the koid counter refuses at its end. Every creating call is admitted first (`Registry::admit`, through `create_room` and
+/// `promise`); with fewer koids left than objects asked for the call is NO_MEMORY and makes nothing; the last value, `u64::MAX`, is never
+/// issued, and no koid is issued twice.
+#[test]
+fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
+    use abi::status::Status;
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{channel_create_in, event_create_in, Kobjs, Quota};
+    use kcore::job::Jobs;
+    let mut reg = Kobjs::new();
+    let mut t = HandleTable::new(64);
+    let mut jobs = Jobs::new();
+    let mut q = Quota {
+        jobs: &mut jobs,
+        job: None,
+    };
+    reg.fast_forward_koid(u64::MAX - 3); // (koids MAX - 3, MAX - 2 and MAX - 1 are left)
+    assert_eq!(reg.admit(3), Ok(()));
+    assert_eq!(
+        reg.admit(4),
+        Err(Status::NoMemory),
+        "u64::MAX is not issued"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let a = event_create_in(&mut reg, &mut t, &mut q).unwrap();
+    // a channel is two objects: two koids left, so it fits exactly
+    let (b, c) = channel_create_in(&mut reg, &mut t, &mut q).unwrap();
+    for h in [a, b, c] {
+        let id = t.get(h).unwrap().obj;
+        assert!(seen.insert(reg.koid(id).unwrap()), "a koid issued twice");
+    }
+    assert_eq!(
+        seen.iter().copied().collect::<Vec<_>>(),
+        vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1]
+    );
+    let live = reg.live();
+    assert_eq!(
+        event_create_in(&mut reg, &mut t, &mut q),
+        Err(Status::NoMemory),
+        "no koid is left"
+    );
+    assert_eq!(reg.promise(), Err(Status::NoMemory), "nor for a promise");
+    assert_eq!(reg.live(), live, "a refusal makes nothing");
+    // freeing objects gives no koid back: the end stays the end
+    t.close(&mut reg, a).unwrap();
+    assert_eq!(
+        event_create_in(&mut reg, &mut t, &mut q),
+        Err(Status::NoMemory)
+    );
+    // with two left, a channel fits but a channel and a promise do not
+    let mut reg = Kobjs::new();
+    reg.fast_forward_koid(u64::MAX - 2);
+    reg.promise().unwrap();
+    assert_eq!(
+        channel_create_in(&mut reg, &mut t, &mut q).err(),
+        Some(Status::NoMemory),
+        "the promised object holds one of the two koids"
+    );
+    reg.unpromise();
+    assert!(channel_create_in(&mut reg, &mut t, &mut q).is_ok());
+}
+
+/// T261 A4 (CNT1): the legacy scheduler's thread ids refuse at their end, like `Sched2`'s.
+#[test]
+fn the_legacy_schedulers_thread_ids_refuse_at_the_end() {
+    use kcore::sched::{FixedPriority, Sched, SchedError};
+    let mut s = Sched::new(FixedPriority::new());
+    s.fast_forward_tid(u64::MAX - 2);
+    assert_eq!(s.spawn(5), Ok(u64::MAX - 2));
+    assert_eq!(s.spawn(5), Ok(u64::MAX - 1));
+    assert_eq!(
+        s.spawn(5),
+        Err(SchedError::Exhausted),
+        "u64::MAX is not issued"
+    );
+    assert_eq!(
+        s.spawn(5),
+        Err(SchedError::Exhausted),
+        "and it stays refused"
+    );
+}
+
+/// T261 A1 (CNT1, OD219): a family's VMO slots have 16 bits of generation; `ff=vmogen` (`set_first_generation`) past them starts at the
+/// last, so the first release retires the slot rather than counting on past the field.
+#[test]
+fn a_family_vmo_slot_starts_at_most_at_its_last_generation_and_retires() {
+    use kcore::aspace::Vmos;
+    use kcore::frame::FrameDb;
+    use kcore::job::Jobs;
+    use kcore::Mm;
+    let mut mm = Mm {
+        db: FrameDb::new(100, 10),
+        mem: common::FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let mut v = Vmos::new_family(5, 0, None);
+    v.set_first_generation(0xffff_fff0);
+    v.reserve_one().unwrap();
+    let a = v.create(&mut jobs, 1);
+    v.release(&mut mm, &mut jobs, a).unwrap();
+    v.reserve_one().unwrap();
+    let b = v.create(&mut jobs, 1);
+    assert_ne!(
+        a, b,
+        "the slot at its last generation was retired, not reused"
+    );
+    assert!(v.pages(a).is_none() && v.pages(b).is_some());
+    for _ in 0..4 {
+        v.reserve_one().unwrap();
+        let c = v.create(&mut jobs, 1);
+        assert!(v.pages(a).is_none() && v.pages(c).is_some());
+        v.release(&mut mm, &mut jobs, c).unwrap();
+    }
+}
+
+/// T261 A1 (CNT1, OD219): a family tag's generation retires its slot at the end (`ff=vmotag`), and no tag of a family that has gone is
+/// valid again; the slots made before the first generation was moved keep counting from where they were.
+#[test]
+fn a_family_tag_slot_retires_at_the_end_of_its_generations() {
+    use kcore::vmofam::FamSlots;
+    let mut f = FamSlots::new();
+    f.set_first_generation(u32::MAX); // (clamped to the last generation)
+    f.reserve().unwrap();
+    let a = f.alloc();
+    assert!(f.index_of(a).is_some());
+    f.free(a); // the slot was at its last generation: retired
+    assert_eq!(f.retired(), 1);
+    assert!(f.index_of(a).is_none());
+    f.reserve().unwrap();
+    let b = f.alloc();
+    assert_ne!(f.index_of(b), Some(0), "a retired slot is not reused");
+    assert!(f.index_of(a).is_none(), "the old tag stays dead");
+    assert_ne!(a, b);
+    // a first generation a few short of the end: the slot cycles through them, each tag distinct, then retires
+    let mut f = FamSlots::new();
+    f.set_first_generation(4093);
+    let mut tags = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        f.reserve().unwrap();
+        let t = f.alloc();
+        assert_eq!(f.index_of(t), Some(0), "the one slot is reused");
+        assert!(tags.insert(t), "a tag came back");
+        f.free(t);
+    }
+    assert_eq!(f.retired(), 1);
+    f.reserve().unwrap();
+    let t = f.alloc();
+    assert_eq!(f.index_of(t), Some(1));
+    for old in &tags {
+        assert!(f.index_of(*old).is_none());
+    }
+}

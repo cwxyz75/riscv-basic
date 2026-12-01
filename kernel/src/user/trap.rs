@@ -12,11 +12,25 @@ pub(super) fn aspace_token_of(p: &Process) -> u64 {
 pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) -> u64 {
     asids.refresh(&mut p.tag);
     let me = crate::percpu::this();
+    // (T312, T205 item 3: the tag's ASID is in the space's set **before** the `satp` write too, so that a flush by ASID names the one this hart caches under, also
+    // when a refresh left another hart on the old one; the old one stays until every hart that ran the space has flushed since)
+    p.aspace.asids().note(p.tag);
+    // (OD158 (1), TLB2: this hart is in the space's `ran_on` **before** it writes `satp` with the space's root, so an unmapper that reads the set after it
+    // changed the table either sees the bit, or this hart's walks see the change; both callers install the token this returns, `activate_current` and
+    // `user_thread_main` through `enter_token`)
+    p.aspace.ran_on().note(me.index.load(Ordering::Relaxed));
     if p.tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
         crate::arch::tlb_flush_all();
         me.asid_seen.store(p.tag.gen, Ordering::Relaxed);
+    }
+    if p.aspace.asids().has_old() {
+        // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
+        let ran = p.aspace.ran_on().peek();
+        p.aspace
+            .asids()
+            .prune(|gen| crate::smp::flushed_beyond(ran, gen));
     }
     aspace_token_of(p)
 }
@@ -141,12 +155,22 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     if b.tag.gen != asid_generation() {
         return false;
     }
+    // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
+    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
+    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
+    // below): the cell lives while a thread of the process does, and this thread is one.
+    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
+    if cell.ran_on().peek() & (1u64 << me.index.load(Ordering::Relaxed).min(63)) == 0 {
+        return false;
+    }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
         crate::arch::tlb_flush_all();
         me.asid_seen.store(b.tag.gen, Ordering::Relaxed);
     }
+    // (OD158 (1), TLB2: in the space's `ran_on` before `satp` is written, as `install_token_of` does for the full path)
+    cell.ran_on().note(me.index.load(Ordering::Relaxed));
     me.attention_seen.store(seen, Ordering::SeqCst);
     me.cur_pid.store(b.pid, Ordering::Relaxed);
     me.cur_lib_start.store(b.lib.0, Ordering::Relaxed);
@@ -554,10 +578,48 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
 #[inline(never)]
 fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
-    match s.procs.get(&me).and_then(|p| family_stat(s, p, a)) {
+    match s
+        .procs
+        .get(&me)
+        .and_then(|p| family_stat(s, p, a).or_else(|| process_stat(s, p, a)))
+    {
         Some(v) => v,
         None => debug_stat_value(s, me, a),
     }
+}
+
+/// `debug_stat` 271 to 274: see the match below. `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
+/// process table whose record names that very object, as the kernel reports it (all ones for a handle that is not a process's, or a process that is gone
+/// or whose record names another object). The suite compares it with `object_info`'s koid of the handle: a process id is the process object's koid
+/// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
+#[inline(never)]
+fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
+    // 271 to 274 (T261 PR 3, OD158 (1), TLB2: `ran_on`): the harts that have run the caller's own address space (a bit per hart index), the harts fenced in all
+    // by the shootdowns made for it, the harts the last of them reached (a bit per index) and the harts that are online now. A test reads them around
+    // one call to see that a shootdown reaches the harts the space ran on and not the others.
+    match a[1] {
+        271 => return Some(p.aspace.ran_on().peek()),
+        272 => return Some(p.aspace.ran_on().fenced()),
+        273 => return Some(p.aspace.ran_on().last_reached()),
+        274 => return Some(crate::smp::online_mask()),
+        // 275 to 279 (T312): the flush steps made for the caller's space: ranges, whole ASIDs, whole TLBs, the pages the ranges named in all, and the ASIDs
+        // the space may be cached under now
+        275 => return Some(p.aspace.ran_on().steps().0),
+        276 => return Some(p.aspace.ran_on().steps().1),
+        277 => return Some(p.aspace.ran_on().steps().2),
+        278 => return Some(p.aspace.ran_on().steps().3),
+        279 => return Some(p.aspace.asids().peek().asids().len() as u64),
+        _ => {}
+    }
+    if a[1] != 270 {
+        return None;
+    }
+    Some(
+        ipc::process_of(&s.objs, &p.handles, Handle(a[2]), Rights::NONE)
+            .ok()
+            .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj == Some(obj)))
+            .map_or(u64::MAX, |(_, pid, _, _)| pid),
+    )
 }
 
 /// `debug_stat` 247 to 249 (T305 B, the VMO families): 247 the times a hart found a family's lock taken since boot, over every family; 248 the
@@ -827,17 +889,15 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
 /// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
 pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
-/// How many times the kernel answered `clock_get` (AB7: the system library computes it in user mode, so a program's reads add nothing; a test reads this to see it).
-static CLOCK_TRAPS: AtomicU64 = AtomicU64::new(0);
+/// Calls of the old numbers of `clock_get` and `port_wait` the kernel refused (BAD_SYSCALL, `debug_stat` 131): the system library answers
+/// them in user mode, or with `port_wait_many`, and the kernel does not (OD158 (3), T313), so a library whose clock entered the kernel would move
+/// it. Only those two numbers count (the fuzzers' and other processes' unknown numbers do not), and they are counted after the reply, so no
+/// call's own path pays for it.
+static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// Count one `clock_get` the kernel answered.
-pub fn note_clock_trap() {
-    CLOCK_TRAPS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// The `clock_get` calls the kernel has answered (`debug_stat` 131).
-pub fn clock_traps() -> u64 {
-    CLOCK_TRAPS.load(Ordering::Relaxed)
+/// The refused calls of the two old numbers since boot (`debug_stat` 131).
+pub fn unknown_calls() -> u64 {
+    UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
 
 /// How much of the reachability sweep one creating call does (MM10): up to this many slices of this many marked objects or slots each.
@@ -884,8 +944,8 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         // thread runs on, and by this fault's own hart, not by whichever hart syncs the global copy log first, so that the duty is not lost to it. The
         // memory locks are let go first, as `cow_sync` does it.
         if space.take_replaced() > 0 {
-            crate::smp::shootdown();
-            kmem::flush_tlb();
+            // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
+            crate::smp::flush_space(cell, &space.take_batch(), true);
         }
         // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
         // one that follows finds what this fault logged. If it is set the big lock serialises with a sync that is already under way.
@@ -936,8 +996,8 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
     };
     if space.take_replaced() > 0 {
-        crate::smp::shootdown();
-        kmem::flush_tlb();
+        // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
+        crate::smp::flush_space(cell, &space.take_batch(), true);
     }
     // (MM8, COW1) a first touch of a page of a VMO that has children logs a copy that every address space must drop before this thread sleeps or
     // returns: the full path syncs it (`cow_sync`), and nothing is queued yet, so it does the call again
@@ -1357,6 +1417,11 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
             None => object_call(frame, n, a),
         }
     }
+    if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
+        && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
+    {
+        UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     settle_handle_table(growth_at_entry);
 }
@@ -1384,10 +1449,6 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
-        nr::CLOCK_GET => {
-            note_clock_trap();
-            frame.set_return(0, Some(thread::now_ns()), None)
-        }
         // (IOMMU6) the device-domain calls: phases under the object lock, `IOMMU` and the memory locks, and the fence waits with none
         nr::IODOMAIN_CREATE
         | nr::IODOMAIN_MAP
@@ -1466,13 +1527,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
             crate::iommu::first_wait(a[0]);
             object_wait(a)
         }
-        nr::PORT_WAIT => {
-            // (a poll moves the port's cursor, which counts as a touch)
-            let r = port_wait(a);
-            commit_wake();
-            r
-        }
         nr::PORT_WAIT_MANY => {
+            // (a poll moves the port's cursor, which counts as a touch)
             let r = port_wait_many(a);
             commit_wake();
             r
