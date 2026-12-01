@@ -199,6 +199,17 @@ fn vmo_resolve(
     })
 }
 
+/// Resolve the VMO handle `h` of the calling thread with no right required, and the handle's rights, in one section (for `vmo_commit`, whose right depends on
+/// the VMO's kind: `ksys::commit_right`).
+#[inline(never)]
+fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
+        ksys::vmo_and_rights(&s.objs, &p.handles, Handle(h)).map_err(|e| (e, None, None))
+    })
+}
+
 /// The address space of the process this hart is running, for the copies that need only it (the same cell `page_fault_quiet` uses).
 fn current_space() -> Option<&'static klock::aslock::AsCell> {
     // (the calling thread's own record, not the hart's `cur_as`: the thread may have been switched out since it entered the call, and the hart then
@@ -401,17 +412,23 @@ fn put_need_back(pager: Option<kcore::aspace::PagerNeed>) {
 /// `vmo_commit` (T215): the handle under the object lock, the zeroing of up to `MAX_COMMIT_PAGES` pages under the memory locks only.
 #[inline(never)]
 fn vmo_commit_call(a: [u64; 6]) -> Reply {
-    let (id, _aspace) = vmo_resolve(a[0], Rights::COMMIT)?;
-    let (r, pager) = vmo_commit_locked(id, a[1], a[2]);
+    // (the right it needs depends on the VMO's kind, which the store knows: checked under the memory locks, `ksys::commit_right`)
+    let (id, rights) = vmo_resolve_rights(a[0])?;
+    let (r, pager) = vmo_commit_locked(id, rights, a[1], a[2]);
     put_need_back(pager);
     r
 }
 
 /// The zeroing of `vmo_commit_call`, under the memory locks: its reply and the pager need it met.
 #[inline(never)]
-fn vmo_commit_locked(id: u64, offset: u64, len: u64) -> (Reply, Option<kcore::aspace::PagerNeed>) {
+fn vmo_commit_locked(
+    id: u64,
+    rights: Rights,
+    offset: u64,
+    len: u64,
+) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let mut mem = crate::vmofam::Session::local();
-    let r = ksys::vmo_commit_resolved(&mut mem, id, offset, len);
+    let r = ksys::vmo_commit_resolved(&mut mem, id, rights, offset, len);
     (r, mem.take_need())
 }
 

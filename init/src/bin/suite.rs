@@ -25119,7 +25119,7 @@ fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
 }
 
 /// Slice V: `vmo_commit` charges the VMO's job now and fails cleanly; a recipient without the COMMIT right
-/// cannot spend the creator's quota; a VMO charged to a stranger's job must be committed before it can be
+/// cannot spend the creator's quota (only a RESERVE VMO's handle has it; an ordinary one is committed with WRITE, T307 B); a VMO charged to a stranger's job must be committed before it can be
 /// mapped, after which touching it is free and safe.
 fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     let root = root_job()?;
@@ -25172,6 +25172,40 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
         Some(S::AccessDenied),
         "no COMMIT, no commit"
     );
+    // (OD213 (6), T307 B: COMMIT is the RESERVE creator's alone; an ordinary VMO, paid for when it was made, is committed with WRITE, and its
+    // handle never had COMMIT to give)
+    let plain = ok(sys::vmo_create(2), "an ordinary VMO")?.a1 as u64;
+    let plain_w = ok(
+        sys::handle_duplicate(plain, Rights::WRITE.0),
+        "a duplicate with WRITE alone",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_commit(plain_w, 0, 4096)),
+        Some(S::Ok),
+        "WRITE commits an ordinary VMO"
+    );
+    let plain_r = ok(
+        sys::handle_duplicate(plain, Rights::READ.0 | Rights::MAP.0),
+        "a duplicate without WRITE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_commit(plain_r, 4096, 4096)),
+        Some(S::AccessDenied),
+        "and nothing less does"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            plain,
+            Rights::WRITE.0 | Rights::COMMIT.0
+        )),
+        Some(S::AccessDenied),
+        "an ordinary VMO's handle has no COMMIT"
+    );
+    for h in [plain, plain_w, plain_r] {
+        sys::handle_close(h);
+    }
     // mapping a stranger's VMO (it is charged to job `j`, we are neither `j` nor in it) needs it committed
     let me = me()?;
     let base = next_fixed(0x10_0000)?;

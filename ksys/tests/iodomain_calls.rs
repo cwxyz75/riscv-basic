@@ -627,6 +627,12 @@ fn vmo_create_dma_in_rows() {
         e.rights,
         Rights((Rights::VMO.0 & !Rights::EXECUTE.0) | Rights::DMA.0)
     );
+    // (no COMMIT: DMA memory is fixed, committed at creation, and a commit of it is refused, OD213 (6), T307 B)
+    assert!(!e.rights.contains(Rights::COMMIT));
+    assert_eq!(
+        h.err(nr::VMO_COMMIT, [v, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
     let f = h.frames(v, 0, pages);
     for &p in &f {
         assert!(

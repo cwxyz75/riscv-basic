@@ -497,7 +497,8 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
-    /// Commit pages `[offset, offset + len)` of a VMO now (needs the COMMIT right); the creator's job pays.
+    /// Commit pages `[offset, offset + len)` of a VMO now: a RESERVE VMO needs the COMMIT right (its creator's job pays now), an ordinary one WRITE (it
+    /// was paid for when it was made).
     pub fn vmo_commit(vmo: u64, offset: u64, len: u64) -> Ret {
         syscall(
             VMO_COMMIT,
