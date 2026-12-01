@@ -1188,6 +1188,36 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::Best,
             teardown: |w| exc_teardown(w, 5),
         },
+        // NEXT from the process's channel to its job's (OD155: a failure to deliver for want of memory cannot happen): the room made when the
+        // second level covered the thread has the next level's object and buffers, so the job's channel takes it whichever refill fails
+        UScenario {
+            name: "exception_resume_next_to_the_job",
+            created: false,
+            setup: |w| {
+                let eh = delivered_with_the_job(w);
+                (
+                    |w, eh| {
+                        let r = ksys::exception::exception_resume(
+                            &mut w.us,
+                            &mut w.jobs,
+                            1,
+                            eh,
+                            abi::exception::NEXT,
+                        )?;
+                        match r {
+                            ksys::exception::Resolved::Passed => Ok(()),
+                            _ => Err(abi::status::Status::BadState),
+                        }
+                    },
+                    eh,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| {
+                exc_teardown(w, 5);
+                ksys::exception::reap_closed_job_channels(&mut w.us);
+            },
+        },
         // the last handle to an exception goes without a decision (the kernel's `exception_gone` from the dead-object cleanup)
         UScenario {
             name: "exception_gone",
@@ -1543,6 +1573,25 @@ fn deliver_once(w: &mut UW, _: u64) -> Result<(), abi::status::Status> {
 /// Thread 5 of process 2 faulted and the fault is in process 1's channel, read: the exception's handle in process 1.
 fn delivered(w: &mut UW) -> u64 {
     w.us.add_thread(5, 2, None).unwrap();
+    let ch = exception_channel_on(w, false);
+    deliver_once(w, 0).unwrap();
+    let p = w.us.procs.get_mut(&1).unwrap();
+    let r = kcore::ipc::channel_read_in(
+        &mut w.us.objs,
+        &mut p.handles,
+        abi::Handle(ch),
+        64,
+        4,
+        &mut w.jobs,
+    )
+    .unwrap();
+    r.handles[1].0
+}
+
+/// `delivered`, with the root job's channel made first and then process 2's (so thread 5's room is made one level deep and deepened to two).
+fn delivered_with_the_job(w: &mut UW) -> u64 {
+    w.us.add_thread(5, 2, None).unwrap();
+    let _ = exception_channel_on(w, true);
     let ch = exception_channel_on(w, false);
     deliver_once(w, 0).unwrap();
     let p = w.us.procs.get_mut(&1).unwrap();

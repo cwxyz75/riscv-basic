@@ -241,7 +241,7 @@ fn room_back(
     room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) {
     if let Some(r) = room {
-        crate::exception::room_release(&mut us.objs, &mut us.ktable, Some(jobs), r);
+        crate::exception::room_release(&mut us.objs, &mut us.ktable, jobs, r);
     }
 }
 

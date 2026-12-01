@@ -215,6 +215,48 @@ fn next_reaches_the_job_then_the_ancestors_and_with_none_left_the_process_ends_a
     let _ = w.child;
 }
 
+// T257, OD155 ("a failure to deliver for want of memory cannot happen"): a thread covered by two levels holds the room for two exceptions, so a
+// NEXT reaches the second level while the handler of the first still holds its exception and the job can be charged nothing more
+#[test]
+fn next_reaches_the_next_level_while_the_job_is_at_its_object_limit() {
+    let mut w = world();
+    let pch =
+        exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).unwrap();
+    let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    assert!(exception::deliver(
+        &mut w.us,
+        &mut w.jobs,
+        2,
+        5,
+        &FAULT,
+        None
+    ));
+    exception::stop_thread(&mut w.us, 5);
+    let (_, h) = w.read(pch);
+    // (the faulting job can be charged no other object or kernel byte: the refill at the NEXT is refused)
+    let u = w.jobs.usage(w.child).unwrap();
+    let mut l = w.jobs.limits(w.child).unwrap();
+    l.objects = u.objects;
+    l.kernel_bytes = u.kernel_bytes;
+    w.jobs.set_limits(w.child, l).unwrap();
+    assert_eq!(
+        exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::NEXT),
+        Ok(Resolved::Passed),
+        "the job's level takes it from the room made for it"
+    );
+    let (_, h2) = w.read(jch);
+    assert_eq!(h2.len(), 2, "the job's channel got it");
+    assert_eq!(
+        exception::exception_resume(&mut w.us, &mut w.jobs, 1, h2[1].0, abi::exception::NEXT),
+        Ok(Resolved::Kill {
+            pid: 2,
+            code: -1002
+        }),
+        "no level left"
+    );
+    let _ = h;
+}
+
 #[test]
 fn a_level_that_cannot_take_it_is_skipped_and_with_no_channel_anywhere_nothing_is_delivered() {
     let mut w = world();

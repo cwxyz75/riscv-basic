@@ -1596,13 +1596,25 @@ fn sweep_before_create(n: usize) {
             break;
         }
     }
-    // near the cap: a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
-    while locked_state(|s| s.objs.live().saturating_add(8) >= s.objs.cap() && s.objs.sweep_active())
-    {
+    // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
+    while locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_add(s.objs.promised())
+            .saturating_add(8)
+            >= s.objs.cap()
+            && s.objs.sweep_active()
+    }) {
         locked_state(|s| s.sweep_slice(SWEEP_SLICE_BUDGET));
         crate::irq::window(); // (T206: interrupts are taken between the slices)
     }
-    if locked_state(|s| s.objs.live().saturating_add(8) >= s.objs.cap()) {
+    if locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_add(s.objs.promised())
+            .saturating_add(8)
+            >= s.objs.cap()
+    }) {
         let began = locked_state(|s| s.sweep_start());
         if began {
             while locked_state(|s| {

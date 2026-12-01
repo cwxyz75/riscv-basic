@@ -438,7 +438,7 @@ impl UserState {
         let mut t = self.threads.remove(&tid)?;
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = t.exc_room.take() {
-            crate::exception::room_release(&mut self.objs, &mut self.ktable, Some(jobs), room);
+            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
         }
         if t.suspend.is_some() {
             self.n_suspended = self.n_suspended.saturating_sub(1);

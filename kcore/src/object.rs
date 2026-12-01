@@ -1048,7 +1048,10 @@ impl<T: Object> Registry<T> {
         }
         // Never past the cap (garbage cycles must not be able to fill it), and never so close
         // to it that every creation sweeps while the objects are all genuinely reachable.
-        self.threshold = SWEEP_MIN.max(self.live * 2).min(self.cap.saturating_sub(4));
+        // (the promised objects take their room from the cap too: T257)
+        self.threshold = SWEEP_MIN
+            .max(self.live * 2)
+            .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
         self.phase = Phase::Idle;
         SweepStep::Done(self.swept)
     }
