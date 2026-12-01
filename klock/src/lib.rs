@@ -163,6 +163,14 @@ impl Held {
         self.stack[..self.len].iter().any(|&(c, _)| c == class)
     }
 
+    /// Is a lock of class `a` or of class `b` held? One pass over the stack (the allocator asks on every request, KT5).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: as `holds`
+    pub fn holds_either(&self, a: Class, b: Class) -> bool {
+        self.stack[..self.len]
+            .iter()
+            .any(|&(c, _)| c == a || c == b)
+    }
+
     /// Would taking `(class, instance)` now be legal? Legal when nothing is held, or the new class is greater than
     /// the top's, or the classes are equal and the table allows two and the instance is greater, or the class is
     /// reentrant and the hart already holds it (a recursive take: it is not pushed again).

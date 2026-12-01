@@ -1122,11 +1122,19 @@ impl<T: Object> Registry<T> {
         let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
         let mut peers: Vec<ObjId> = Vec::new();
         let mut abandoned = false;
-        for index in self.cursor..end {
+        let epoch = self.epoch;
+        let mut index = self.cursor;
+        while index < end {
+            // (the next unmarked object, found a block at a time from where the last one was: a sweep passes every slot, and an index's
+            // arithmetic per slot made the pass of a large registry several times a slice's, KT5)
+            let Some(next) = self
+                .slots
+                .position_in(index, end, |s| s.mark != epoch && s.obj.is_some())
+            else {
+                break;
+            };
+            index = next;
             let slot = &self.slots[index];
-            if slot.obj.is_none() || slot.mark == self.epoch {
-                continue;
-            }
             // (T177: the room for what dooming this object collects, before it is doomed; without it the sweep stops between objects: what was
             // doomed is fully processed below, the rest waits for the next sweep)
             let need = slot.obj.as_ref().map_or(0, |o| o.held_count());
@@ -1137,6 +1145,7 @@ impl<T: Object> Registry<T> {
             }
             self.swept += 1;
             self.doom_slot(index as u32, &mut dropped_refs, &mut peers);
+            index += 1;
         }
         if !abandoned {
             self.cursor = end;

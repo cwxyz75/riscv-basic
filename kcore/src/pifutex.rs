@@ -314,15 +314,7 @@ impl PiFutexes {
                 self.recs.remove(&key);
                 return Ok(Unlock::Free);
             };
-            // the waiter with the best effective priority now (donations that reached a waiter while it was queued count), first come among equals
-            let mut best: Option<(usize, Tid, u8)> = None;
-            for (i, &t) in rec.waiters.iter().enumerate() {
-                let e = d.eff(t).unwrap_or(0);
-                if best.is_none_or(|(_, _, be)| e > be) {
-                    best = Some((i, t, e));
-                }
-            }
-            let Some((at, first, _)) = best else {
+            let Some((at, first)) = best_waiter(d, &rec.waiters) else {
                 continue; // (filtered above: the queue is not empty)
             };
             let more = rec.waiters.len() > 1;
@@ -558,4 +550,17 @@ fn retarget_to(d: &mut Donations, t: Tid, to: Tid, sink: Sink<'_>) {
     if d.retarget_into(t, to, &mut ch).is_ok() {
         sink(ch.as_slice());
     }
+}
+
+/// The waiter with the best effective priority now (donations that reached a waiter while it was queued count), first come among equals,
+/// and its place in the queue (a frame of its own, KT13: the queue's iterator, held by value, counted against `unlock`'s bound).
+fn best_waiter(d: &Donations, waiters: &ChunkVec<Tid>) -> Option<(usize, Tid)> {
+    let mut best: Option<(usize, Tid, u8)> = None;
+    for (i, &t) in waiters.iter().enumerate() {
+        let e = d.eff(t).unwrap_or(0);
+        if best.is_none_or(|(_, _, be)| e > be) {
+            best = Some((i, t, e));
+        }
+    }
+    best.map(|(i, t, _)| (i, t))
 }

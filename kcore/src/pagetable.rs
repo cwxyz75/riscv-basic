@@ -456,7 +456,8 @@ impl<F: PageTableFormat> PageTable<F> {
         }
         // `level` tables are missing below `table`: levels `level` down to 1 need new frames.
         let missing = level as usize;
-        if mm.db.free_count() < missing {
+        // (the free count only when a table is missing: it is a take of the leaf's lock, and a map into tables that exist needs none, KT5)
+        if missing > 0 && mm.db.free_count() < missing {
             return Err(MapError::NoMemory);
         }
         while level > 0 {
@@ -525,7 +526,7 @@ impl<F: PageTableFormat> PageTable<F> {
             l -= 1;
         }
         // tables for levels `l` down to `level + 1` are missing below `table`
-        if mm.db.free_count() < (l - level) as usize {
+        if l > level && mm.db.free_count() < (l - level) as usize {
             return Err(MapError::NoMemory);
         }
         while l > level {
@@ -679,7 +680,7 @@ impl<F: PageTableFormat> PageTable<F> {
         pages: u64,
     ) -> Result<u64, MapError> {
         let want = self.tables_missing(mm, va, pages);
-        if (mm.db.free_count() as u64) < want {
+        if want > 0 && (mm.db.free_count() as u64) < want {
             return Err(MapError::NoMemory);
         }
         let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));

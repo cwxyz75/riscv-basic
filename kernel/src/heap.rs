@@ -320,7 +320,7 @@ pub(crate) fn is_class_n() -> bool {
         || me.promise_draw.load(Ordering::Relaxed)
         || me
             .held
-            .with(|h| h.holds(klock::Class::Tt) || h.holds(klock::Class::Rq))
+            .with(|h| h.holds_either(klock::Class::Tt, klock::Class::Rq))
 }
 
 /// Is the allocation on this hart a promised build (OD228): the build of an index leaf a VMO's job paid for ahead (`kcore::pagemap::

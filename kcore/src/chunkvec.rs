@@ -155,15 +155,22 @@ impl<T> ChunkVec<T> {
         self.len() == 0
     }
 
+    // (`place`, `rest_leaf` and `rest_leaf_mut` are `inline(always)`: the kernel's dev profile builds this crate without optimisation, where
+    // only an always-inline is inlined, and the paths past the head, a sweep's work list of tens of thousands, use them per element, KT5;
+    // the others are not, as each always-inline grows the stack frame of every caller there)
+
     /// Record the length (kept in `rest` when there is one; else it is the head's, which the caller has just changed).
     fn set_len(&mut self, n: usize) {
-        if let Some(r) = self.rest.as_mut() {
+        if let Some(r) = &mut self.rest {
             r.len = n;
         }
     }
 
     fn leaf_count(&self) -> usize {
-        self.rest.as_ref().map_or(0, |r| r.leaves)
+        match &self.rest {
+            Some(r) => r.leaves,
+            None => 0,
+        }
     }
 
     /// The elements it can hold without allocating.
@@ -176,6 +183,7 @@ impl<T> ChunkVec<T> {
         Self::LEAF * (1 + Self::MID * Self::MID)
     }
 
+    #[inline(always)]
     fn place(i: usize) -> Place {
         if i < Self::LEAF {
             (0, i)
@@ -189,11 +197,10 @@ impl<T> ChunkVec<T> {
         if n == 0 {
             Some(&self.head)
         } else {
-            self.rest
-                .as_ref()?
-                .dir
-                .get((n - 1) / Self::MID)?
-                .get((n - 1) % Self::MID)
+            match &self.rest {
+                Some(r) => Self::rest_leaf(r, n),
+                None => None,
+            }
         }
     }
 
@@ -201,12 +208,24 @@ impl<T> ChunkVec<T> {
         if n == 0 {
             Some(&mut self.head)
         } else {
-            self.rest
-                .as_mut()?
-                .dir
-                .get_mut((n - 1) / Self::MID)?
-                .get_mut((n - 1) % Self::MID)
+            match &mut self.rest {
+                Some(r) => Self::rest_leaf_mut(r, n),
+                None => None,
+            }
         }
+    }
+
+    /// Leaf `n` (at least 1) of the leaves after the head.
+    #[inline(always)]
+    fn rest_leaf(r: &Rest<T>, n: usize) -> Option<&Vec<T>> {
+        r.dir.get((n - 1) / Self::MID)?.get((n - 1) % Self::MID)
+    }
+
+    #[inline(always)]
+    fn rest_leaf_mut(r: &mut Rest<T>, n: usize) -> Option<&mut Vec<T>> {
+        r.dir
+            .get_mut((n - 1) / Self::MID)?
+            .get_mut((n - 1) % Self::MID)
     }
 
     /// Make room for `n` more elements, so that the next `n` pushes (or inserts) allocate nothing. On failure what was allocated stays
@@ -267,6 +286,20 @@ impl<T> ChunkVec<T> {
 
     #[allow(clippy::panic)] // INVARIANT: as `push`
     fn push_slow(&mut self, x: T) {
+        // (past the head with room in the last leaf, the common case of a long list: one look at the leaves, no reserve)
+        if let Some(r) = &mut self.rest {
+            let r: &mut Rest<T> = r;
+            let (n, _) = Self::place(r.len);
+            if n > 0 {
+                if let Some(leaf) = Self::rest_leaf_mut(r, n) {
+                    if leaf.len() < leaf.capacity().min(Self::LEAF) {
+                        leaf.push(x); // (room: no allocation)
+                        r.len += 1;
+                        return;
+                    }
+                }
+            }
+        }
         let len = self.len();
         if len == self.capacity() && self.try_reserve(1).is_err() {
             panic!("ChunkVec::push: out of memory");
@@ -280,14 +313,20 @@ impl<T> ChunkVec<T> {
 
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        if self.rest.is_none() {
-            return self.head.pop();
-        }
-        let len = self.len().checked_sub(1)?;
+        let ChunkVec { head, rest } = self;
+        let Some(r) = rest else {
+            return head.pop();
+        };
+        let r: &mut Rest<T> = r;
+        let len = r.len.checked_sub(1)?;
         let (n, _) = Self::place(len);
-        let x = self.leaf_mut(n)?.pop();
+        let x = if n == 0 {
+            head.pop()
+        } else {
+            Self::rest_leaf_mut(r, n)?.pop()
+        };
         if x.is_some() {
-            self.set_len(len);
+            r.len = len;
         }
         x
     }
@@ -304,12 +343,22 @@ impl<T> ChunkVec<T> {
     }
 
     #[inline(never)]
+    #[allow(clippy::question_mark)] // (a match, not `as_ref()?`: a call per access in the unoptimised kernel build)
     fn get_past_head(&self, i: usize) -> Option<&T> {
-        if i >= self.len() {
+        // (only `get`'s path past the head: with no leaves after the head, `i` is past every element)
+        debug_assert!(i >= self.head.len());
+        let r: &Rest<T> = match &self.rest {
+            Some(r) => r,
+            None => return None, // (all head, and `i` is past it)
+        };
+        if i >= r.len {
             return None;
         }
         let (n, k) = Self::place(i);
-        self.leaf(n)?.get(k)
+        if n == 0 {
+            return self.head.get(k);
+        }
+        Self::rest_leaf(r, n)?.get(k)
     }
 
     #[inline(always)]
@@ -321,12 +370,23 @@ impl<T> ChunkVec<T> {
     }
 
     #[inline(never)]
+    #[allow(clippy::question_mark)] // (a match, not `as_ref()?`: a call per access in the unoptimised kernel build)
     fn get_mut_past_head(&mut self, i: usize) -> Option<&mut T> {
-        if i >= self.len() {
+        // (only `get_mut`'s path past the head, as `get_past_head`)
+        debug_assert!(i >= self.head.len());
+        let ChunkVec { head, rest } = self;
+        let r: &mut Rest<T> = match rest {
+            Some(r) => r,
+            None => return None, // (all head, and `i` is past it)
+        };
+        if i >= r.len {
             return None;
         }
         let (n, k) = Self::place(i);
-        self.leaf_mut(n)?.get_mut(k)
+        if n == 0 {
+            return head.get_mut(k);
+        }
+        Self::rest_leaf_mut(r, n)?.get_mut(k)
     }
 
     pub fn first(&self) -> Option<&T> {
@@ -370,9 +430,57 @@ impl<T> ChunkVec<T> {
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             v: self,
+            cur: self.head.iter(),
             front: 0,
             back: self.len(),
         }
+    }
+
+    /// The index of the first element at `from .. to` (`to` held to the length) that `pred` says yes to: a plain loop over each block's
+    /// slice, so a scan of a large table (a sweep's pass over the registry) costs a slice's step and the predicate per element, KT5.
+    pub fn position_in(
+        &self,
+        from: usize,
+        to: usize,
+        mut pred: impl FnMut(&T) -> bool,
+    ) -> Option<usize> {
+        let to = to.min(self.len());
+        let mut at = from;
+        while at < to {
+            let (n, k) = Self::place(at);
+            let block = self.leaf(n)?;
+            // (the block's elements from `at` on, no further than `to`)
+            let end = block.len().min(k + (to - at));
+            // (an index into the slice, not its iterator: the slice's own indexing is built in, where an iterator's `next` is a
+            // call per element in the kernel's unoptimised build)
+            let s = block.get(k..end)?;
+            let mut j = 0;
+            #[allow(clippy::indexing_slicing)] // INVARIANT: j < s.len()
+            while j < s.len() {
+                if pred(&s[j]) {
+                    return Some(at);
+                }
+                at += 1;
+                j += 1;
+            }
+            if end <= k {
+                return None; // (a block shorter than the length says: not a table's state; nothing more to look at)
+            }
+        }
+        None
+    }
+
+    /// The elements at `from .. to` (`to` held to the length), in order: started where `from` is (no walk to it), then a block at a time.
+    pub fn iter_range(&self, from: usize, to: usize) -> Iter<'_, T> {
+        let back = to.min(self.len());
+        let mut it = Iter {
+            v: self,
+            cur: [].iter(),
+            front: from.min(back),
+            back,
+        };
+        it.seek();
+        it
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
@@ -740,9 +848,12 @@ impl<T> Rest<T> {
     }
 }
 
-/// The iterator of [`ChunkVec::iter`]: by index, both ways (three words, so it costs a frame little: KT13).
+/// The iterator of [`ChunkVec::iter`]: forwards a block at a time (a slice's iterator over the block it is in, the next block fetched
+/// when it runs out: a scan costs what a `Vec`'s costs, not an index's arithmetic per element, KT5), backwards by index.
 pub struct Iter<'a, T> {
     v: &'a ChunkVec<T>,
+    /// What is left of the block `front` is in (it may run past `back`: `front < back` is what bounds the iteration).
+    cur: core::slice::Iter<'a, T>,
     front: usize,
     back: usize,
 }
@@ -751,21 +862,43 @@ impl<T> Clone for Iter<'_, T> {
     fn clone(&self) -> Self {
         Iter {
             v: self.v,
+            cur: self.cur.clone(),
             front: self.front,
             back: self.back,
         }
     }
 }
 
+impl<T> Iter<'_, T> {
+    /// Point `cur` at the element `front` (its block, from its place in it).
+    fn seek(&mut self) {
+        let (n, k) = ChunkVec::<T>::place(self.front);
+        self.cur = self
+            .v
+            .leaf(n)
+            .and_then(|b| b.get(k..))
+            .unwrap_or(&[])
+            .iter();
+    }
+}
+
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
+    #[inline]
     fn next(&mut self) -> Option<&'a T> {
         if self.front >= self.back {
             return None;
         }
-        let x = self.v.get(self.front);
+        if let Some(x) = self.cur.next() {
+            self.front += 1;
+            return Some(x);
+        }
+        // (the block ran out: the one `front` is in, the next; no block index is kept, to keep the iterator small: it is held by value
+        // in callers' frames, which clippy's stack-frame bound counts)
+        self.seek();
+        let x = self.cur.next()?;
         self.front += 1;
-        x
+        Some(x)
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.back.saturating_sub(self.front);
@@ -773,6 +906,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
     fn nth(&mut self, n: usize) -> Option<&'a T> {
         self.front = self.front.saturating_add(n).min(self.back);
+        self.seek();
         self.next()
     }
 }
@@ -1023,6 +1157,99 @@ mod tests {
         assert!(b.largest_block() <= BLOCK_BYTES);
         assert_eq!(b.mids(), 2, "a second middle directory");
         assert!(b.heap_bytes() >= (b.capacity() * 1024) as u64);
+    }
+
+    /// The iterator a block at a time agrees with a slice's, from the front, from the back, both at once, through `nth`, and from any start
+    /// (`iter_range`), at lengths that end inside the head, at a leaf's edge, inside a leaf and past a second middle directory.
+    #[test]
+    fn the_iterator_agrees_with_a_slice() {
+        let per = ChunkVec::<Big>::LEAF;
+        let mid = ChunkVec::<Big>::MID;
+        for n in [
+            0,
+            1,
+            per - 1,
+            per,
+            per + 1,
+            3 * per,
+            3 * per + 7,
+            per * (1 + mid + 2) + 3,
+        ] {
+            let v: ChunkVec<Big> = (0..n as u64).map(big).collect();
+            agrees_with_a_slice(&v, n);
+        }
+        // (vectors that kept their blocks after shrinking: a short head with leaves after it, empty leaves at the end, and after a trim)
+        for n in [0, 1, per - 1, per, per + 1, 2 * per + 3] {
+            let mut v: ChunkVec<Big> = ChunkVec::new();
+            for i in 0..(3 * per + 7) as u64 {
+                v.push(big(i));
+            }
+            v.truncate(n);
+            assert!(v.rest.is_some());
+            agrees_with_a_slice(&v, n);
+            v.trim(0);
+            agrees_with_a_slice(&v, n);
+            for i in n as u64..(n + per + 2) as u64 {
+                v.push(big(i)); // (and grown again into the blocks left)
+            }
+            agrees_with_a_slice(&v, n + per + 2);
+        }
+    }
+
+    /// `v`, holding `0 .. n` in order, iterates, ranges, searches and skips as a slice of them does.
+    fn agrees_with_a_slice(v: &ChunkVec<Big>, n: usize) {
+        let per = ChunkVec::<Big>::LEAF;
+        {
+            let flat: Vec<u64> = (0..n as u64).collect();
+            assert!(v.iter().map(|b| b.0).eq(flat.iter().copied()), "{n}");
+            assert!(
+                v.iter().rev().map(|b| b.0).eq(flat.iter().rev().copied()),
+                "{n}"
+            );
+            assert_eq!(v.iter().len(), n);
+            // (both ends at once: they meet in the middle, each element once)
+            let mut it = v.iter();
+            let mut got = Vec::new();
+            loop {
+                match (it.next(), it.next_back()) {
+                    (Some(a), Some(b)) => got.extend([a.0, b.0]),
+                    (Some(a), None) => got.push(a.0),
+                    (None, Some(b)) => got.push(b.0),
+                    (None, None) => break,
+                }
+            }
+            got.sort_unstable();
+            assert_eq!(got, flat, "{n}: both ends");
+            for from in [0, 1, per - 1, per, per + 1, 2 * per + 5, n / 2, n] {
+                for to in [from, from + 1, per + 3, n, n + 10] {
+                    let want: Vec<u64> = flat
+                        .get(from.min(n)..to.clamp(from.min(n), n))
+                        .unwrap_or(&[])
+                        .to_vec();
+                    let have: Vec<u64> = v.iter_range(from, to).map(|b| b.0).collect();
+                    assert_eq!(have, want, "{n}: {from}..{to}");
+                    for m in [1, 3, per as u64, per as u64 + 1] {
+                        let want = want.iter().position(|x| x % m == 0).map(|i| from + i);
+                        assert_eq!(
+                            v.position_in(from, to, |b| b.0 % m == 0),
+                            want,
+                            "{n}: the first multiple of {m} in {from}..{to}"
+                        );
+                    }
+                }
+                let mut it = v.iter();
+                assert_eq!(
+                    it.nth(from).map(|b| b.0),
+                    flat.get(from).copied(),
+                    "{n}: nth({from})"
+                );
+                assert_eq!(
+                    it.next().map(|b| b.0),
+                    flat.get(from + 1).copied(),
+                    "{n}: after nth({from})"
+                );
+            }
+        }
     }
 
     /// A small table is one vector, as before: no directory until it outgrows a block, and its charge is its one block's.

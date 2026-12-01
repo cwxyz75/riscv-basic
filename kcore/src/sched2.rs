@@ -281,13 +281,19 @@ impl PrioQueues {
         true
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
     pub fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
-        (0..=PRIO_MAX).rev().find_map(|p| {
-            self.levels[p as usize]
-                .values()
-                .find(|&&t| ok(t))
-                .map(|&t| (t, p))
-        })
+        // (the occupied levels only, best first, from the mask: a scan of every level's empty map cost a call per level on every push,
+        // pull and placement, KT5)
+        let mut left = self.mask;
+        while left != 0 {
+            let p = 63 - left.leading_zeros() as Prio;
+            left &= !(1u64 << p);
+            if let Some(&t) = self.levels[p as usize].values().find(|&&t| ok(t)) {
+                return Some((t, p));
+            }
+        }
+        None
     }
     pub fn contains(&self, t: Tid) -> bool {
         self.at.contains_key(&t)

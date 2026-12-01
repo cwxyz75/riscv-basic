@@ -3015,6 +3015,34 @@ impl Vmos {
 
     /// `totals` counted from scratch, a walk of every slot (the host checks and audits: `totals` must always equal it).
     pub fn recount(&self) -> VmoTotals {
+        // (one walk for the three sums, each as `frames_held`, `charged_pages` and `promised_bytes` count it: a debug kernel recounts a small
+        // store at every section's end, so five walks were a cost of every fault, KT5; `vmofamily_model` holds it to `recount_by_walks`)
+        let (mut frames, mut charged, mut promised) = (0u64, 0u64, 0u64);
+        for s in self.slots.iter() {
+            if let Some(v) = s.vmo.as_ref() {
+                if v.kind == VmoKind::Plain {
+                    frames = frames.saturating_add(v.committed.len() as u64);
+                    charged = charged.saturating_add(v.charge);
+                }
+                promised = promised.saturating_add(v.promised_bytes());
+            }
+            // (not a dying DMA VMO's frames: they are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
+            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma) {
+                frames = frames.saturating_add(d.committed.len() as u64);
+                charged = charged.saturating_add(d.charge);
+            }
+        }
+        VmoTotals {
+            live: self.live as u64,
+            frames: frames.saturating_add(self.detached),
+            charged,
+            dma: self.dma_pages,
+            promised,
+        }
+    }
+
+    /// `recount` as three walks of their own (`frames_held`, `charged_pages`, `promised_bytes`): the host tests hold the one walk to them.
+    pub fn recount_by_walks(&self) -> VmoTotals {
         VmoTotals {
             live: self.live as u64,
             frames: self.frames_held(),
