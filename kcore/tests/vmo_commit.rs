@@ -1,9 +1,10 @@
 //! `Vmos::commit` (slice V): the creator pays up front. Hand-derived scenarios: a commit charges the VMO's
 //! job and takes frames now, later touches charge nothing, a refusal changes nothing (all or nothing, the
-//! ledger and the frame count exactly as before), and destroying credits exactly what was committed.
+//! ledger and the frame count exactly as before), and destroying credits exactly what was committed. A refused `write` changes nothing either
+//! (T307 B, `write_is_all_or_nothing`).
 mod common;
 use common::FakeMem;
-use kcore::aspace::{Access, AddressSpace, VmoError, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms};
@@ -183,4 +184,200 @@ fn a_failed_commit_over_already_committed_pages_keeps_them_and_double_credits_no
     vmos.release(&mut mm, &mut jobs, id).unwrap();
     assert_eq!(used(&jobs, j), 0);
     assert_eq!(mm.db.free_count(), free + 3);
+}
+
+/// Everything a refused write must leave as it was: the free frames, the job's pages and kernel bytes, and for each VMO its charge, its committed
+/// pages and the frame each page shows (and whether the VMO owns it).
+#[allow(clippy::type_complexity)]
+fn state(
+    mm: &Mm<FakeMem>,
+    vmos: &Vmos,
+    jobs: &kcore::job::Jobs,
+    j: JobId,
+    ids: &[u64],
+) -> (
+    usize,
+    u64,
+    u64,
+    Vec<(Option<u64>, Option<u64>, Vec<Option<(u64, bool)>>)>,
+) {
+    let per = ids
+        .iter()
+        .map(|&id| {
+            let n = vmos.pages(id).unwrap();
+            (
+                vmos.charge_of(id),
+                vmos.committed_pages(id),
+                (0..n).map(|p| vmos.frame_info(id, p)).collect(),
+            )
+        })
+        .collect();
+    (
+        mm.db.free_count(),
+        used(jobs, j),
+        jobs.usage(j).unwrap().get(Resource::KernelBytes),
+        per,
+    )
+}
+
+/// A write of `len` bytes at `off` of VMO `id` when the machine has only `free` frames left: refused with NO_MEMORY, and nothing changed (V2). Then,
+/// with the frames back, the same write succeeds and reads back.
+#[allow(clippy::too_many_arguments)]
+fn refused_then_written(
+    mm: &mut Mm<FakeMem>,
+    vmos: &mut Vmos,
+    jobs: &mut kcore::job::Jobs,
+    j: JobId,
+    ids: &[u64],
+    (id, off, len): (u64, u64, usize),
+    free: usize,
+    what: &str,
+) {
+    let mut held = vec![];
+    while mm.db.free_count() > free {
+        held.push(mm.db.alloc().unwrap());
+    }
+    let before = state(mm, vmos, jobs, j, ids);
+    let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+    assert_eq!(
+        vmos.write(mm, jobs, id, off, &data),
+        Err(VmoError::NoMemory),
+        "{what}: refused"
+    );
+    assert_eq!(
+        state(mm, vmos, jobs, j, ids),
+        before,
+        "{what}: a refused write leaves the frames, the ledger and every page as they were"
+    );
+    vmos.audit_families(false).unwrap();
+    assert_eq!(
+        used(jobs, j),
+        vmos.charged_pages(),
+        "{what}: the job's pages are the VMOs' charge"
+    );
+    for pfn in held {
+        mm.db.dec(pfn).unwrap();
+    }
+    vmos.write(mm, jobs, id, off, &data).unwrap();
+    let mut back = vec![0u8; len];
+    vmos.read(mm, id, off, &mut back).unwrap();
+    assert_eq!(back, data, "{what}: the write, once there are frames");
+    vmos.audit_families(false).unwrap();
+    assert_eq!(used(jobs, j), vmos.charged_pages(), "{what}");
+}
+
+/// T307 B (T58 (3)), V2: `vmo_write` is all or nothing. A write refused part-way (the frames run out after some of its pages had theirs) leaves the
+/// free frames, the job's ledger, the committed pages and what every page shows exactly as before, on a plain VMO, a RESERVE VMO whose pages a SNAPSHOT shares, a PRIVATE child
+/// (over a page decommitted to a hole) and a member of a SNAPSHOT family whose first page would be taken over, not copied. The job is at its page
+/// limit throughout: a write is paid for already, so the limit refuses nothing, and the machine's frames are what runs out. The family audit holds
+/// after each.
+#[test]
+fn write_is_all_or_nothing() {
+    let mut mm = mm(200);
+    let mut vmos = Vmos::new();
+    let mut jobs = kcore::job::Jobs::new();
+    let mut lim = Limits::UNLIMITED;
+    lim.pages = 1000;
+    let j = jobs.create(JobId::ROOT, lim).unwrap();
+    // a plain VMO, and a RESERVE one with pages 0 to 5 committed
+    let plain = vmos.create_in(&mut jobs, 8, j).unwrap();
+    let reserve = vmos.create_with(&mut jobs, 8, j, true).unwrap();
+    vmos.commit(&mut mm, &mut jobs, reserve, 0, 6).unwrap();
+    // (and a SNAPSHOT of it, so that its committed pages are inherited: a write copies them)
+    vmos.reserve_n(2).unwrap();
+    let rsnap = vmos
+        .child_prepare(&mut jobs, reserve, 0, 8, j, ChildMode::Snapshot)
+        .unwrap();
+    vmos.child_attach(&mut jobs, rsnap, reserve, 0, 8, ChildMode::Snapshot);
+    // a PRIVATE child of a source with every page written, and its page 1 decommitted to a hole
+    let src = vmos.create_in(&mut jobs, 8, j).unwrap();
+    vmos.write(&mut mm, &mut jobs, src, 0, &[9u8; 8 * 4096])
+        .unwrap();
+    vmos.reserve_n(2).unwrap();
+    let private = vmos
+        .child_prepare(&mut jobs, src, 0, 8, j, ChildMode::Private)
+        .unwrap();
+    vmos.child_attach(&mut jobs, private, src, 0, 8, ChildMode::Private);
+    vmos.decommit(&mut mm, &mut jobs, private, 1, 1).unwrap();
+    // a SNAPSHOT family: the source's frames go to a hidden node both see; the source writes its page 0, so the snapshot's page 0 is seen by
+    // nobody else and a write takes it over
+    let base = vmos.create_in(&mut jobs, 8, j).unwrap();
+    vmos.write(&mut mm, &mut jobs, base, 0, &[7u8; 8 * 4096])
+        .unwrap();
+    vmos.reserve_n(2).unwrap();
+    let snap = vmos
+        .child_prepare(&mut jobs, base, 0, 8, j, ChildMode::Snapshot)
+        .unwrap();
+    vmos.child_attach(&mut jobs, snap, base, 0, 8, ChildMode::Snapshot);
+    vmos.write(&mut mm, &mut jobs, base, 0, &[8u8; 4096])
+        .unwrap();
+    let _ = vmos.take_copy_log();
+    // the job at its limit: every page it may have is charged
+    lim.pages = used(&jobs, j);
+    jobs.set_limits(j, lim).unwrap();
+    let ids = [plain, reserve, rsnap, src, private, base, snap];
+    let (m, k) = (&mut mm, &mut jobs);
+    refused_then_written(
+        m,
+        &mut vmos,
+        k,
+        j,
+        &ids,
+        (plain, 4096 + 10, 3 * 4096),
+        2,
+        "plain",
+    );
+    refused_then_written(
+        m,
+        &mut vmos,
+        k,
+        j,
+        &ids,
+        (reserve, 0, 4 * 4096),
+        2,
+        "RESERVE under a SNAPSHOT",
+    );
+    // (a write over a RESERVE page that was never committed is refused before anything is done)
+    let before = state(m, &vmos, k, j, &ids);
+    assert_eq!(
+        vmos.write(m, k, reserve, 5 * 4096, &[1u8; 2 * 4096]),
+        Err(VmoError::NotCommitted)
+    );
+    assert_eq!(
+        state(m, &vmos, k, j, &ids),
+        before,
+        "RESERVE past the commit"
+    );
+    refused_then_written(
+        m,
+        &mut vmos,
+        k,
+        j,
+        &ids,
+        (private, 0, 4 * 4096),
+        2,
+        "PRIVATE child over a hole",
+    );
+    let hidden = vmos.frame_info(snap, 0).unwrap();
+    assert!(!hidden.1, "the snapshot's page 0 is the hidden node's");
+    refused_then_written(
+        m,
+        &mut vmos,
+        k,
+        j,
+        &ids,
+        (snap, 0, 4 * 4096),
+        2,
+        "SNAPSHOT member with a takeover",
+    );
+    assert_eq!(
+        vmos.frame_info(snap, 0),
+        Some((hidden.0, true)),
+        "the write took the hidden node's frame over (no copy)"
+    );
+    for id in ids {
+        vmos.release(&mut mm, &mut jobs, id).unwrap();
+    }
+    assert_eq!(used(&jobs, j), 0, "everything is credited back");
+    vmos.audit_families(false).unwrap();
 }

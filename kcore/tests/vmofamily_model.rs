@@ -303,6 +303,40 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                 eprintln!("{ctx}: op {op} alive {alive:?}");
             }
             match op {
+                0 if rng.below(2) == 0 => {
+                    // T307 B (V2): a write of several pages through the kernel while the machine has only a few frames left: it is done whole or
+                    // refused (NO_MEMORY) with nothing changed, the frames, the charges and every page (the check below reads them all)
+                    let i = pick(&mut rng);
+                    let id = w.m.nodes[i].id.unwrap();
+                    let len = w.m.nodes[i].own.len() as u64;
+                    let p = rng.below(len);
+                    let n = 1 + rng.below(len - p);
+                    let v = 1 + rng.below(250) as u8;
+                    let mut held = vec![];
+                    let free = rng.below(3) as usize;
+                    while w.mm.db.free_count() > free {
+                        held.push(w.mm.db.alloc().unwrap());
+                    }
+                    let before = (w.mm.db.free_count(), w.usage(0), w.usage(1));
+                    let data = vec![v; (n * PAGE) as usize];
+                    match w.vmos.write(&mut w.mm, &mut w.jobs, id, p * PAGE, &data) {
+                        Ok(()) => {
+                            for q in p..p + n {
+                                w.m.nodes[i].own[q as usize] = Some(v);
+                            }
+                        }
+                        Err(VmoError::NoMemory) => assert_eq!(
+                            (w.mm.db.free_count(), w.usage(0), w.usage(1)),
+                            before,
+                            "{ctx}: a refused write changed the frames or a charge"
+                        ),
+                        Err(e) => panic!("{ctx}: write {e:?}"),
+                    }
+                    for pfn in held {
+                        w.mm.db.dec(pfn).unwrap();
+                    }
+                    w.sync();
+                }
                 0 | 1 => {
                     // a write through the kernel (`vmo_write`): charged to the member's job at once
                     let i = pick(&mut rng);

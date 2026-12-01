@@ -3341,10 +3341,21 @@ impl Vmos {
         Ok(())
     }
 
-    /// The checks of `access`, and the commit of every page of the range first, so that a failure part-way leaves no half-written data (a
-    /// frame of its own: KT13).
+    /// The checks of `access`, and the commit of every page of the range first, so that a failure part-way leaves no half-written data. All or
+    /// nothing (T307 B, V2): a refused write leaves the VMO, the frames and the ledger exactly as they were. The steps, in an order in which only
+    /// the undoable ones can fail:
+    ///
+    /// 1. `write_plan` looks at every page and changes nothing: a page the VMO owns is done; a RESERVE page nobody committed is `NotCommitted`; a
+    ///    page nobody has in a family with a pager posts the need and is `NeedPager` (the pager is asked once, nothing to undo); an inherited frame
+    ///    nobody else sees is a takeover; every other page needs a new frame.
+    /// 2. The new frames (a zeroed page, or a copy of the inherited one), each recorded; a refusal (the frames, the index's memory or the job's
+    ///    kernel bytes for a leaf) gives back exactly what this call made (`write_undo`).
+    /// 3. A hole for each takeover whose leaf is not there yet (the leaf's memory and charge, undone the same way), so that step 4 needs nothing.
+    /// 4. The takeovers, which cannot fail now: a takeover moves a frame and its charge, and freeing it would lose the family's data, so it comes
+    ///    after everything that could fail. (Step 2 logs only this VMO's own other pages, so a takeover's frame has no stale translation outside
+    ///    this VMO: the condition is the one-page touch's empty log, taken at the plan.)
     #[allow(clippy::arithmetic_side_effects)]
-    // INVARIANT: as `read`: the range is checked first
+    // INVARIANT: as `read`: the range is checked first, and it is not empty, so end - 1 does not underflow
     #[inline(never)]
     fn access_commit<M: PhysMem>(
         &mut self,
@@ -3366,19 +3377,187 @@ impl Vmos {
         if end > pages * PAGE_SIZE {
             return Err(VmoError::OutOfRange);
         }
-        // Commit everything first so a failure part-way leaves no half-written data.
-        let mut at = offset;
-        while at < end {
-            self.page_for(mm, jobs, id, at / PAGE_SIZE, true, true, false)
-                .map_err(|e| match e {
-                    FaultError::NeedPager(_) => VmoError::NeedPager,
-                    FaultError::Quota => VmoError::Quota,
-                    FaultError::Uncommitted => VmoError::NotCommitted,
-                    _ => VmoError::NoMemory,
-                })?;
-            at = (at / PAGE_SIZE + 1) * PAGE_SIZE;
+        if len == 0 {
+            return Ok(());
+        }
+        let (fresh, takes) = self.write_plan(id, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE + 1)?;
+        self.write_steps(mm, jobs, id, &fresh, &takes)
+    }
+
+    /// Steps 2 to 4 of `access_commit`: the new frames for `fresh`, the leaves and then the takeovers of `takes`, undone on a refusal. A frame of its
+    /// own (KT13).
+    #[inline(never)]
+    fn write_steps<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        takes: &[(u64, Pfn)],
+    ) -> Result<(), VmoError> {
+        let mut done: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
+        done.try_reserve_exact(fresh.len())
+            .map_err(|_| VmoError::NoMemory)?;
+        let mut holes: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        holes
+            .try_reserve_exact(takes.len())
+            .map_err(|_| VmoError::NoMemory)?;
+        // (2) the new frames, (3) a leaf for every takeover
+        let made = match self.write_fresh(mm, jobs, id, fresh, &mut done) {
+            Ok(()) => self.write_leaves(jobs, id, takes, &mut holes),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
+            self.write_undo(mm, jobs, id, &done, &holes);
+            return Err(e);
+        }
+        // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since
+        // the plan
+        for &(page, pfn) in takes {
+            if !self.take_over(jobs, id, page, pfn) {
+                // (not reached, as above; a copy would keep the write correct, and its failure is reported as any other)
+                self.write_page(mm, jobs, id, page)
+                    .map_err(|_| VmoError::NoMemory)?;
+            }
         }
         Ok(())
+    }
+
+    /// Step 2 of `access_commit`: a new frame for each page of `fresh`, each recorded in `done` (the page, and whether it was a hole) for the undo. A
+    /// frame of its own (KT13).
+    #[inline(never)]
+    fn write_fresh<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        fresh: &[u64],
+        done: &mut alloc::vec::Vec<(u64, bool)>,
+    ) -> Result<(), VmoError> {
+        for &page in fresh {
+            let was_hole = self
+                .vmo(id)
+                .is_some_and(|v| v.committed.entry(page) == Entry::Hole);
+            self.write_page(mm, jobs, id, page).map_err(|e| match e {
+                FaultError::Quota => VmoError::Quota,
+                _ => VmoError::NoMemory,
+            })?;
+            done.push((page, was_hole));
+        }
+        Ok(())
+    }
+
+    /// Step 3 of `access_commit`: a hole for each takeover of `takes` whose leaf is not there yet, each recorded in `holes` for the undo. A frame of
+    /// its own (KT13).
+    #[inline(never)]
+    fn write_leaves(
+        &mut self,
+        jobs: &mut Jobs,
+        id: u64,
+        takes: &[(u64, Pfn)],
+        holes: &mut alloc::vec::Vec<u64>,
+    ) -> Result<(), VmoError> {
+        for &(page, _) in takes {
+            if self.write_leaf(jobs, id, page)? {
+                holes.push(page);
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 3 of `access_commit` for `page` of VMO `id`: a hole, when the leaf that will hold the page is not there yet (`true`: one was made, for
+    /// the undo). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_leaf(&mut self, jobs: &mut Jobs, id: u64, page: u64) -> Result<bool, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if v.committed.has_leaf(page) {
+            return Ok(false);
+        }
+        v.put(jobs, page, None).map_err(VmoError::from_status)?;
+        Ok(true)
+    }
+
+    /// A page of its own for `page` of VMO `id`, for a write, never by a takeover (`write_steps`). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        page: u64,
+    ) -> Result<(Pfn, bool), FaultError> {
+        self.page_for(mm, jobs, id, page, true, false, false)
+    }
+
+    /// Step 1 of `access_commit`: pages `first .. end` of VMO `id` (in its range, not read-only), changing nothing but a posted pager need. The pages
+    /// that need a new frame, and the takeovers (the page and the inherited frame). A frame of its own (KT13).
+    #[allow(clippy::type_complexity)]
+    #[inline(never)]
+    fn write_plan(
+        &mut self,
+        id: u64,
+        first: u64,
+        end: u64,
+    ) -> Result<(alloc::vec::Vec<u64>, alloc::vec::Vec<(u64, Pfn)>), VmoError> {
+        let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
+        // (not while translations of an older version are still to be dropped: as `page_found`)
+        let may_take = self.copy_log.is_empty();
+        let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
+        for page in first..end {
+            match self.lookup_hit(id, page) {
+                Some(Hit::Frame(_, true)) => continue,
+                Some(Hit::Frame(pfn, false))
+                    if may_take && self.takeover_source(id, page).is_some() =>
+                {
+                    takes.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
+                    takes.push((page, pfn));
+                    continue;
+                }
+                Some(Hit::Frame(..)) => {}
+                // (OD192 point 3) a RESERVE page nobody committed is not there to be written
+                _ if reserve => return Err(VmoError::NotCommitted),
+                // (MM9) a page nobody has, in a family with a pager: asked for, not zero
+                None => {
+                    if self.post_need(id, page).is_some() {
+                        return Err(VmoError::NeedPager);
+                    }
+                }
+                Some(Hit::Zero) => {}
+            }
+            fresh.try_reserve(1).map_err(|_| VmoError::NoMemory)?;
+            fresh.push(page);
+        }
+        Ok((fresh, takes))
+    }
+
+    /// Undo a refused `access_commit`: the new frames back (a page that was a hole is one again, in the leaf it never left, so this needs no memory)
+    /// and the holes made for takeovers cleared, with the leaves they made and their charge. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_undo<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut Jobs,
+        id: u64,
+        done: &[(u64, bool)],
+        holes: &[u64],
+    ) {
+        let Some(vmo) = Self::vmo_in(&mut self.slots, id) else {
+            return;
+        };
+        for &(p, was_hole) in done.iter().rev() {
+            let pfn = if was_hole {
+                vmo.committed.make_hole(p)
+            } else {
+                vmo.take_frame(jobs, p)
+            };
+            if let Some(pfn) = pfn {
+                let _ = mm.db.dec(pfn);
+            }
+        }
+        for &p in holes.iter().rev() {
+            vmo.clear_page(jobs, p);
+        }
     }
 
     /// Commit pages `first .. first + pages` of VMO `id` now: take the frames, so that nothing later is needed. An ordinary VMO was charged its whole size
@@ -3507,12 +3686,15 @@ impl Vmos {
     ) {
         let vmo = Self::vmo_in(&mut self.slots, id).expect("checked above");
         for (p, was_hole) in done {
-            if let Some(pfn) = vmo.take_frame(jobs, p) {
+            // (a page that was an explicit hole is one again, not the ancestor's page, in the leaf it never left, so this needs no memory: taking the
+            // frame out first could free the leaf, and the hole would then need a new one)
+            let pfn = if was_hole {
+                vmo.committed.make_hole(p)
+            } else {
+                vmo.take_frame(jobs, p)
+            };
+            if let Some(pfn) = pfn {
                 let _ = mm.db.dec(pfn);
-            }
-            // (a page that was an explicit hole is one again, not the ancestor's page: its leaf is still there, so this needs no memory)
-            if was_hole {
-                let _ = vmo.committed.insert_hole(p);
             }
         }
         if paid > 0 {

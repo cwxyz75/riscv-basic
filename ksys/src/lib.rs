@@ -55,7 +55,7 @@ pub use thread::{
     thread_resume, thread_spawn, thread_state_target, thread_stop_pending, thread_suspend,
     thread_suspend_forget, thread_unparked, total_threads, Spawn, KSTACK_PAGES,
 };
-pub use vmo::{vmo_call, vmo_commit_resolved, vmo_rw_resolved};
+pub use vmo::{commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_rw_resolved};
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
     channel_call_send_staged, futex_pi_resolve, futex_wait_check, futex_wait_enqueue,

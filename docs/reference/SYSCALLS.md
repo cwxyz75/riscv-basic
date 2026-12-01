@@ -71,7 +71,7 @@ its object kind defines; rights can only be removed, never added (INVARIANTS H3)
 | KILL | 10 | ending a process with `process_kill` (so a service can be given the power to stop a job without being able to map memory into it or add threads) |
 | SET_LIMITS | 11 | changing a job's limits (`job_set_limits`); separate from MANAGE so that making things inside a job does not allow lifting its limits |
 | DMA | 12 | on a VMO: it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (`vmo_phys_addr` is a library stub since IOMMU12) |
-| COMMIT | 13 | committing a VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job |
+| COMMIT | 13 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
 | IO_MAP | 14 | on a device domain: `iodomain_map` |
 | IO_UNMAP | 15 | on a device domain: `iodomain_unmap` |
 | IO_GRANT | 16 | on a device domain: `iodomain_grant_vector` (IOMMU7) |
@@ -248,7 +248,7 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (3), read from the data page |
+| abi_version | | `a1` the ABI version (4), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -502,7 +502,7 @@ closing the last handle to a VMO frees it once nothing maps it.
 ### vmo_create(bytes, job, flags) -> status, handle
 
 New zero-filled VMO, **charged to a job for its whole size when it is made** (OD192, T297): `job` is
-a job handle with MANAGE, or 0 for the caller's own job. The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 652 bytes, its 64 slots at their size class and its share of the index's chunks), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); any other bit is INVALID_ARGS. The size is in bytes, rounded up to whole pages (`vmo_get_size` returns the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
+a job handle with MANAGE, or 0 for the caller's own job. The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 652 bytes, its 64 slots at their size class and its share of the index's chunks), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); any other bit is INVALID_ARGS. The handle carries the VMO rights (DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP), and **COMMIT only for a RESERVE VMO** (OD213 (6), T307: RESERVE is the opt-in, since committing an ordinary VMO spends nobody's quota; the right to charge a job by committing is the RESERVE creator's, to narrow away before handing the VMO on). The size is in bytes, rounded up to whole pages (`vmo_get_size` returns the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
 above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. The machine's commit limit is its RAM less the kernel's own reserve, which is outside the ledger: since T255 (OD216) the kernel's heap, the IOMMU's frames and the kernel-stack slots are charged against the commit as the kernel's own, and the reserve is only what the commit cannot cover (the windows' page tables and the harts' frame caches, sized from RAM and the harts: `debug_stat` 236), so a user's commit can be refused (NO_MEMORY) by the kernel's own use, and the kernel's growth by the users'. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`.
 
 ### vmo_read(vmo, offset, buffer, length) / vmo_write(vmo, offset, buffer, length) -> status
@@ -511,7 +511,12 @@ Copy between a VMO and user memory. Rights: READ / WRITE. Errors, in order: BAD_
 WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (a bad user pointer, or the range does not lie
 inside the VMO: `offset + length` wraps or exceeds its size; a zero `length` is allowed
 anywhere inside or at the end). `length` is limited to `MAX_MSG_BYTES` per call (TOO_BIG).
-Nothing is written on an error. **A page of a pager's VMO that nobody has supplied** (MM9): the kernel asks the pager, waits with no lock held until the page is supplied (or the pager fails or dies, or the thread is killed or interrupted), and the call then returns SHOULD_WAIT (the page is there now: call again) or, when the pager failed it, the pager's status. The same holds for a user pointer into such a page, in every call that copies from or to user memory (`channel_call` waits for a page of its reply buffer inside the call, so the request is never sent twice). A call that was interrupted (`thread_interrupt`) during that wait reports the interruption as any blocking call does and takes the flag; a **fault** ignores `thread_interrupt` and leaves the flag for the next blocking call.
+Nothing is written on an error. **A `vmo_write` is all or nothing** (V2, T307 B): every page it writes is committed before a byte is copied, and a
+refusal part-way (for want of frames, of memory for the page index, or of the job's kernel bytes for an index leaf: the codes `vmo_commit` gives)
+gives back every frame and leaf this call took, so the VMO, the free frames and the job ledger are exactly as before; a page of a family member
+that is only inherited and that no other member sees is taken over from the hidden node (no frame) only after everything that can fail has been
+done. A page of a RESERVE VMO that was never committed (`vmo_create`) and a page a pager owes (below) are found before anything is done. A
+read-only child (`vmo_create_child`) cannot be written (ACCESS_DENIED). **A page of a pager's VMO that nobody has supplied** (MM9): the kernel asks the pager, waits with no lock held until the page is supplied (or the pager fails or dies, or the thread is killed or interrupted), and the call then returns SHOULD_WAIT (the page is there now: call again) or, when the pager failed it, the pager's status. The same holds for a user pointer into such a page, in every call that copies from or to user memory (`channel_call` waits for a page of its reply buffer inside the call, so the request is never sent twice). A call that was interrupted (`thread_interrupt`) during that wait reports the interruption as any blocking call does and takes the flag; a **fault** ignores `thread_interrupt` and leaves the flag for the next blocking call.
 
 ### vmo_decommit(vmo, offset, length) -> status
 
@@ -534,14 +539,16 @@ Map the region of `source` that **starts at** `vaddr` into `target` at the same 
 Commit the pages `[offset, offset + length)` of a VMO **now** (slice V). For a **RESERVE** VMO (OD192) this is where the charge is made: the VMO's *creating job* is charged for
 each page that is not already committed, before the frames are taken (and the charge is undone with them if the call fails), so that a later touch of a committed page can neither fail nor
 charge anyone. For an ordinary VMO the pages were paid for when it was made: the call takes the frames (a page of a family member that is only inherited is taken over from the hidden node that holds it, which needs no frame), and charges nothing. The page index costs the job kernel bytes too, one leaf (`kcore::pagemap::LEAF_BYTES`, 652 bytes) per 64 pages the VMO touches (T249): a leaf the job's kernel-byte allowance (its own limit, or an eighth of a page of kernel memory per page of its page limit) cannot pay is QUOTA like a page it cannot pay, and the same holds for `vmo_write`, a fault, `pager_supply` (the destination's job pays) and a decommit that has to make holes in an inheriting child. All or nothing: if the job's page limit or the frames run out, everything this call committed is
-given back and the call returns QUOTA (the job's limit) or NO_MEMORY (the frames) with the VMO and the job ledger exactly as before. Rights: COMMIT
-(a new right; creating a VMO gives its handle COMMIT, and a creator narrows it away before handing the VMO to
-someone else, since a holder with COMMIT spends the creator's quota). `offset` and `length` must be page
-aligned (INVALID_ARGS), inside the VMO (INVALID_ARGS) and at most 1024 pages (TOO_BIG); a device or DMA VMO's
-handle has no COMMIT (ACCESS_DENIED: those VMOs are fixed memory, already "committed"). Pages that fit neither
+given back and the call returns QUOTA (the job's limit) or NO_MEMORY (the frames) with the VMO and the job ledger exactly as before. Rights
+(OD213 (6), T307): **COMMIT for a RESERVE VMO** (only the handle `vmo_create` returns for it has the right, and a creator narrows it away
+before handing the VMO to someone else, since a holder with COMMIT spends the creator's quota), and for a pager's, a device or a DMA VMO, whose
+handles never have it (ACCESS_DENIED: a commit would put zeros where a pager's data belongs, and device and DMA memory is fixed, already
+"committed"); **WRITE for an ordinary VMO** (and a writable child), which was charged whole when it was made, so a commit only takes frames
+already paid for. The right is checked against the VMO's kind first, before the arguments. `offset` and `length` must be page
+aligned (INVALID_ARGS), inside the VMO (INVALID_ARGS) and at most 1024 pages (TOO_BIG). Pages that fit neither
 the job's room (QUOTA) nor the free frames (NO_MEMORY) are refused up front, nothing changed. A VMO that is the source of a `pager_supply`
 under way is SHOULD_WAIT, nothing changed (T305 B: the supply moves its frames a batch at a time, between two families' sections; try again).
-Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no COMMIT); INVALID_ARGS; TOO_BIG; QUOTA; NO_MEMORY; SHOULD_WAIT.
+Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no COMMIT, or no WRITE for an ordinary VMO; a read-only child); INVALID_ARGS; TOO_BIG; QUOTA; NO_MEMORY; SHOULD_WAIT. Tests: `ksys/tests/vmo_calls.rs` (`only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_write`), `vmo_commit_charges_up_front_and_foreign_maps_need_it`.
 
 ### pager_create() -> status, pager, channel
 
@@ -1495,9 +1502,9 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 3 (it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version, now 4 (it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
-  permission bits, T306). The version changes only when a call is added
+  permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307). The version changes only when a call is added
   or a limit is raised, never when something is removed or made stricter.
 - **Additive only.** A released function keeps its name, its argument registers and its results. A call is added as a new function; a changed one is a new function
   beside the old. A capability that is taken away stays as a function that returns `NOT_SUPPORTED`.

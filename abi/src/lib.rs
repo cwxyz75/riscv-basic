@@ -119,9 +119,10 @@ pub mod rights {
         /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
         /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
         pub const DMA: Rights = Rights(1 << 12);
-        /// Commit a VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
-        /// holder with this right spends the creator's quota (slice V). A creator narrows it away before
-        /// handing a VMO to someone else.
+        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
+        /// holder with this right spends the creator's quota (slice V). Only the handle `vmo_create` returns for a
+        /// RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing the VMO to someone else. An
+        /// ordinary VMO, charged whole when it was made, is committed with WRITE.
         pub const COMMIT: Rights = Rights(1 << 13);
         /// Map a DMA VMO into a device domain (`iodomain_map`; a domain handle only, IOMMU-SPEC 4.1).
         pub const IO_MAP: Rights = Rights(1 << 14);
@@ -148,8 +149,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::EXECUTE.0
-                | Self::MAP.0
-                | Self::COMMIT.0,
+                | Self::MAP.0,
         );
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
@@ -168,8 +168,8 @@ pub mod rights {
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
-        /// The VMO of a pager: every right of a VMO but COMMIT (committing would put zeros where the pager's data belongs).
-        pub const PAGER_VMO: Rights = Rights(Self::VMO.0 & !Self::COMMIT.0);
+        /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
+        pub const PAGER_VMO: Rights = Self::VMO;
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
         );

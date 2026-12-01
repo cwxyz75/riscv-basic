@@ -87,7 +87,13 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         jobs: c.mem.jobs(),
         job: Some(job),
     };
-    match ipc::vmo_object_create_in(c.objs, c.handles, id, &mut quota) {
+    // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
+    let rights = if reserve {
+        Rights(Rights::VMO.0 | Rights::COMMIT.0)
+    } else {
+        Rights::VMO
+    };
+    match ipc::vmo_object_create_with(c.objs, c.handles, id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -147,11 +153,36 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).
 #[inline(never)]
 fn vmo_commit<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let id = match ipc::vmo_of(c.objs, c.handles, Handle(a[0]), Rights::COMMIT) {
-        Ok(id) => id,
+    let (id, rights) = match vmo_and_rights(c.objs, c.handles, Handle(a[0])) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
-    vmo_commit_resolved(&mut *c.mem, id, a[1], a[2])
+    vmo_commit_resolved(&mut *c.mem, id, rights, a[1], a[2])
+}
+
+/// The VMO handle `h` names and the handle's rights, with no right required (`vmo_commit`, whose right depends on the VMO's kind: `commit_right`).
+#[inline(never)]
+pub fn vmo_and_rights(
+    objs: &ipc::Kobjs,
+    handles: &kcore::handle::HandleTable,
+    h: Handle,
+) -> Result<(u64, Rights), Status> {
+    let id = ipc::vmo_of(objs, handles, h, Rights::NONE)?;
+    Ok((id, handles.get(h)?.rights))
+}
+
+/// The right `vmo_commit` needs on a handle to VMO `id` (OD213 (6), OD159, T307 B): COMMIT for a RESERVE VMO, whose commit is where its job is charged
+/// (only the creator's handle has it, and a creator narrows it away before handing the VMO on), and for any VMO that is not plain anonymous memory or
+/// whose pages a pager supplies (their handles never have it: a commit would put zeros where the pager's data belongs, and device and DMA memory is
+/// fixed); WRITE for an ordinary VMO, which was charged whole when it was made, so committing it only takes frames already paid for. `None`: the VMO
+/// is gone (the commit says so).
+pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
+    let plain = vmos.kind(id)? == kcore::aspace::VmoKind::Plain;
+    Some(if plain && !vmos.is_tracked(id) {
+        Rights::WRITE
+    } else {
+        Rights::COMMIT
+    })
 }
 
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a VMO's size in bytes is below the user limit
@@ -184,9 +215,14 @@ fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 pub fn vmo_commit_resolved<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     id: u64,
+    rights: Rights,
     offset: u64,
     len: u64,
 ) -> Reply {
+    // (the right is checked first, as a handle's rights are, but against the VMO's kind, which only the store knows)
+    if commit_right(mem.fam(id).vmos, id).is_some_and(|need| !rights.contains(need)) {
+        return fail(Status::AccessDenied);
+    }
     if !offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
         return fail(Status::InvalidArgs);
     }
@@ -206,7 +242,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
         Err(kcore::aspace::VmoError::Busy) => fail(Status::ShouldWait),
-        // (OD213 (9)) a read-only child is never committed (its handle has no COMMIT: not reached through the call)
+        // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
     }

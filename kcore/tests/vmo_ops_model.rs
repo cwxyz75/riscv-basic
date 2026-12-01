@@ -1,8 +1,8 @@
 //! MM6: `decommit` and `set_size` against a byte-level reference. Random create (resizable), map (into two address spaces), write, touch
-//! (a fault maps the page), decommit, grow, shrink and unmap. The model keeps, for each VMO, the byte every page was last written with
-//! (`None`: never written or decommitted: it reads zero). After every operation: what the VMO reads equals the model, the job ledger's page
-//! usage equals the committed pages, no translation of a decommitted page survives in either address space, and a page past the end of a
-//! shrunk VMO is refused at the fault. At the end everything is returned: no frame is lost.
+//! (a fault maps the page), decommit, grow, shrink and unmap, and a write of several pages refused for want of frames (T307 B: it changes
+//! nothing). The model keeps, for each VMO, the byte every page was last written with (`None`: never written or decommitted: it reads zero).
+//! After every operation: what the VMO reads equals the model, the job ledger's page usage equals the committed pages, no translation of a decommitted
+//! page survives in either address space, and a page past the end of a shrunk VMO is refused at the fault. At the end everything is returned: no frame is lost.
 mod common;
 use common::{FakeMem, Rng};
 use kcore::aspace::{Access, AddressSpace, FaultError, Vmos};
@@ -85,6 +85,37 @@ fn decommit_and_resize_agree_with_a_byte_level_model_and_the_ledger_is_exact() {
             let (id, base) = (ids[v], BASES[v]);
             let size = sizes[v];
             match rng.below(7) {
+                0 if rng.below(2) == 0 => {
+                    // T307 B (V2): write several pages while the machine has only a few frames left: done whole, or refused (NO_MEMORY) with
+                    // nothing changed (the frames here; the bytes, the committed pages and the ledger in the checks below)
+                    let first = rng.below(size);
+                    let n = 1 + rng.below(size - first);
+                    let val = 1 + rng.below(250) as u8;
+                    let mut held = vec![];
+                    let free = rng.below(3) as usize;
+                    while mm.db.free_count() > free {
+                        held.push(mm.db.alloc().unwrap());
+                    }
+                    let data = vec![val; (n * PAGE) as usize];
+                    match vmos.write(&mut mm, &mut jobs, id, first * PAGE, &data) {
+                        Ok(()) => {
+                            for p in first..first + n {
+                                models[v].pages[p as usize] = Some(val);
+                            }
+                        }
+                        Err(kcore::aspace::VmoError::NoMemory) => {
+                            assert_eq!(
+                                mm.db.free_count(),
+                                free,
+                                "{ctx}: a refused write kept a frame"
+                            )
+                        }
+                        Err(e) => panic!("{ctx}: write {e:?}"),
+                    }
+                    for pfn in held {
+                        mm.db.dec(pfn).unwrap();
+                    }
+                }
                 0 | 1 => {
                     // write a byte to a page
                     let p = rng.below(size);
