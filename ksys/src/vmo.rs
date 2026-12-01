@@ -63,25 +63,15 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             Err(e) => return fail(e),
         }
     };
-    // (T305 B: a new VMO is a new family)
-    let f = match c.mem.fresh() {
-        Ok(f) => f,
+    let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
+    let id = match vmo_create_made(
+        c.mem,
+        (pages, job),
+        (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
+    ) {
+        Ok(id) => id,
         Err(e) => return fail(e),
     };
-    if let Err(e) = f.vmos.reserve_one() {
-        return fail(e);
-    }
-    // (OD192) an ordinary VMO is charged its whole size now, and fails with QUOTA (a job's limit) or NO_MEMORY (the machine's commit limit),
-    // changing nothing; a RESERVE one is charged nothing until `vmo_commit`
-    let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
-    let id = match f.vmos.create_with(f.jobs, pages, job, reserve) {
-        Ok(id) => id,
-        Err(kcore::aspace::VmoError::Quota) => return fail(Status::Quota),
-        Err(_) => return fail(Status::NoMemory),
-    };
-    if a[2] & abi::vmo_flags::RESIZABLE != 0 {
-        f.vmos.set_resizable(id);
-    }
     // (the handle's object is charged to the job the memory is charged to)
     let mut quota = ipc::Quota {
         jobs: c.mem.jobs(),
@@ -101,6 +91,28 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             fail(e)
         }
     }
+}
+
+/// `vmo_create`'s VMO, in a family of its own (T305 B): `(pages, job)`, `(RESERVE, RESIZABLE)`. A frame of its own (KT13).
+#[inline(never)]
+fn vmo_create_made<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pages, job): (u64, kcore::job::JobId),
+    (reserve, resizable): (bool, bool),
+) -> Result<u64, Status> {
+    let f = mem.fresh()?;
+    f.vmos.reserve_one()?;
+    // (OD192) an ordinary VMO is charged its whole size now, and fails with QUOTA (a job's limit) or NO_MEMORY (the machine's commit limit),
+    // changing nothing; a RESERVE one is charged nothing until `vmo_commit`
+    let id = match f.vmos.create_with(f.jobs, pages, job, reserve) {
+        Ok(id) => id,
+        Err(kcore::aspace::VmoError::Quota) => return Err(Status::Quota),
+        Err(_) => return Err(Status::NoMemory),
+    };
+    if resizable {
+        f.vmos.set_resizable(id);
+    }
+    Ok(id)
 }
 
 /// `pager_create_vmo(pager, key, bytes)`: a VMO whose pages the pager supplies (MM9); the memory is charged to the caller's job.
@@ -290,20 +302,31 @@ fn vmo_rw_in<M: PhysMem>(
     }
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
-        let f = mem.fam(id);
-        f.vmos
-            .write(f.mm, f.jobs, id, offset, &data)
-            .map_err(|e| match e {
-                kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
-                kcore::aspace::VmoError::Quota => Status::Quota,
-                kcore::aspace::VmoError::NotCommitted => Status::BadState,
-                // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
-                kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
-                _ => Status::NoMemory,
-            })
+        vmo_write_bytes(mem, id, offset, &data)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
     }
+}
+
+/// `vmo_write`'s write of the bytes copied in. A frame of its own (KT13).
+#[inline(never)]
+fn vmo_write_bytes<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    id: u64,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Status> {
+    let f = mem.fam(id);
+    f.vmos
+        .write(f.mm, f.jobs, id, offset, data)
+        .map_err(|e| match e {
+            kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+            kcore::aspace::VmoError::Quota => Status::Quota,
+            kcore::aspace::VmoError::NotCommitted => Status::BadState,
+            // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
+            kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
+            _ => Status::NoMemory,
+        })
 }
 
 /// `vmo_read`'s copy: the destination checked, the bytes read into a buffer (allocated first), then copied out.

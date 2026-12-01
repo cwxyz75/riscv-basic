@@ -1875,7 +1875,7 @@ fn child_publish<M: PhysMem, X: Machine>(
         child,
         rights,
         &mut ipc::Quota {
-            jobs: &mut *f.jobs,
+            jobs: f.jobs.ledger(),
             job: Some(caller_job),
         },
     ) {
@@ -1973,7 +1973,7 @@ fn clone_do<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let (map_vmo, map_page, child) = {
         let f = c.mem.fam(cl.region.vmo);
-        clone_source(f.vmos, f.jobs, &cl.region, cl.vmo_job, cl.snapshot)?
+        clone_source(f.vmos, f.jobs.ledger(), &cl.region, cl.vmo_job, cl.snapshot)?
     };
     clone_map(
         c,

@@ -6,8 +6,12 @@
 //! frame and the kernel's own family. Counters that every section brings up to date with `FRAME` held (the DMA total, the frames in transit) are
 //! atomics, so the frame ledger's audit (J6) reads the families' published totals with `FRAME` held and finds them exact.
 //!
-//! Code reaches the families through a [`Session`], `kcore::vmofam::MemAccess` for the kernel: a section is one family's lock, then `JOBS`, then
-//! `FRAME` (`KASPACE` between them for the kernel's own address space), and asking for another family ends it. A family is found by a region's
+//! Code reaches the families through a [`Session`], `kcore::vmofam::MemAccess` for the kernel: a section is one family's lock, and asking for
+//! another family ends it. After the family's lock a section takes `JOBS` only to charge or credit (its first reach of the ledger, held to the
+//! section's end), and `FRAME` only for a frame operation (a frame leaving the leaf for its first holder or its last holder giving it back,
+//! `kmem::SectionLeaf`), which publishes the frames it moved as the family's before it lets `FRAME` go (T311, OD231). A page fault on committed
+//! memory takes neither. A section that asks for the frame database or the ledger outright (`MemAccess::mm`, `jobs_mm`) and the kernel's own
+//! (`kernel_as`, with `KASPACE` between them) hold `JOBS` and `FRAME` from then to the end, as every section once did. A family is found by a region's
 //! key (the cell's address: a fault takes no store lock, the region's reference to the VMO keeping the family alive) or by the tag of a VMO's id
 //! (a call: the cell is looked up and **pinned** under `VMOSTORE`, so it is not freed while the session reaches it). A section that leaves its
 //! family empty takes the tag back under `VMOSTORE`; the cell is freed when the last pin goes, with its lock let go first.
@@ -27,7 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use kcore::aspace::{AddressSpace, PagerNeed, VmoTotals, Vmos};
 use kcore::chunkvec::ChunkVec;
 use kcore::frame::Pfn;
-use kcore::job::Jobs;
+use kcore::job::{Jobs, JobsAt};
 use kcore::vmofam::{FamSlots, MemAccess, Sec};
 use kcore::Mm;
 
@@ -149,6 +153,45 @@ pub fn promised_bytes() -> u64 {
 
 /// Waits for a family's lock, over every family (`debug_stat` 247).
 static FAMILY_SPINS: AtomicU64 = AtomicU64::new(0);
+/// T311: the takes of `JOBS` by a page fault's sections (`debug_stat` 264), and the charges made in them (265: a fault charges nothing,
+/// OD224 Q2(a); it reaches the ledger only to credit what a copy-on-write takeover or a merge gives back).
+static FAULT_JOBS_TAKES: AtomicU64 = AtomicU64::new(0);
+static FAULT_CHARGES: AtomicU64 = AtomicU64::new(0);
+
+/// `debug_stat` 264 and 265 (T311): the takes of `JOBS` by page faults' sections since boot, and the charges they made.
+pub fn fault_ledger_stats() -> (u64, u64) {
+    (
+        FAULT_JOBS_TAKES.load(Ordering::Relaxed),
+        FAULT_CHARGES.load(Ordering::Relaxed),
+    )
+}
+
+/// A frame operation of this hart's open section moved `delta` frames out of the leaf (negative: back into it), `FRAME` held (`kmem::
+/// SectionLeaf::op_end`, T311): they are its family's, published now, so the ledger's audit, which holds `FRAME`, sees the frames and their
+/// owner change together. The section's end publishes the family's totals again if anything else moved them (`Session::end`).
+pub fn frames_moved(delta: i64) {
+    let at = crate::percpu::this().mem_open.load(Ordering::Relaxed);
+    debug_assert!(
+        at != 0,
+        "a section's frame operation with no family's section open on this hart"
+    );
+    if at == 0 {
+        // (a kernel bug, caught above in a debug kernel: the frames are counted as in transit, so the audit's sum stays exact)
+        TRANSIT.fetch_add(delta, Ordering::AcqRel);
+        return;
+    }
+    // SAFETY: `mem_open` is the open section's cell (`Session::open_cell` sets it and `end` clears it while the family's lock is held): alive, as
+    // that section's cell is (see `end`).
+    let cell = unsafe { CellPtr(at as *const FamCell).cell() };
+    if delta >= 0 {
+        cell.frames
+            .fetch_add(delta.unsigned_abs(), Ordering::AcqRel);
+    } else {
+        cell.frames
+            .fetch_sub(delta.unsigned_abs(), Ordering::AcqRel);
+    }
+}
+
 /// Family cells on the heap: made and not yet freed (`debug_stat` 250; at rest it equals the families alive, 249, as a dead family's cell goes with
 /// its last pin).
 static CELLS: AtomicU64 = AtomicU64::new(0);
@@ -283,13 +326,76 @@ struct Open {
     pinned: bool,
 }
 
+/// A section's ledger (T311): `JOBS` is taken at its first reach (`JobsAt::ledger`, a charge or a credit) and held to the section's end. A
+/// promised build marks the hart (`PerHart::promise_build`), so the heap pays it from the promise whether or not `JOBS` is held.
+struct Ledger {
+    held: Option<Held<'static, Jobs>>,
+    /// The ledger's charges when this section took `JOBS` (a fault's section counts what it charged, `debug_stat` 265).
+    charges_at: u64,
+    /// A page fault's session (`Session::fault`).
+    fault: bool,
+}
+
+impl Ledger {
+    /// Take `JOBS` if it is not held (the heap's headroom settled with the take, OD227).
+    fn take(&mut self) {
+        if self.held.is_some() {
+            return;
+        }
+        let mut g = crate::kmem::jobs_lock(self.fault);
+        if let Some(j) = g.as_mut() {
+            crate::heap::at_jobs(j);
+            self.charges_at = j.charges();
+        }
+        if self.fault {
+            FAULT_JOBS_TAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        self.held = Some(g);
+    }
+
+    /// Let `JOBS` go (a fault's charges counted first).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the ledger's charge count only grows, from `charges_at`
+    fn drop_held(&mut self) {
+        if let Some(g) = self.held.take() {
+            if self.fault {
+                if let Some(j) = g.as_ref() {
+                    FAULT_CHARGES.fetch_add(j.charges() - self.charges_at, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn jobs(&mut self) -> Option<&mut Jobs> {
+        self.held.as_mut().and_then(|g| g.as_mut())
+    }
+}
+
+impl JobsAt for Ledger {
+    #[allow(clippy::expect_used)] // INVARIANT: `take` took it, and `kmem::init` filled it
+    fn ledger(&mut self) -> &mut Jobs {
+        self.take();
+        self.jobs().expect("JOBS")
+    }
+
+    fn promised_build(&mut self, f: &mut dyn FnMut()) {
+        let me = crate::percpu::this();
+        me.promise_build.fetch_add(1, Ordering::Relaxed);
+        f();
+        me.promise_build.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// How code reaches the families, the ledger and the frames (`MemAccess`): one section at a time, family first. Not `Send`; not kept across a
 /// switch or an access that can fault (a fault takes the same locks). Dropping it ends the section.
 pub struct Session {
     open: Option<Open>,
-    jobs: Option<Held<'static, Jobs>>,
+    jobs: Ledger,
     kas: Option<Held<'static, AddressSpace>>,
+    /// `FRAME` held to the section's end (`MemAccess::mm`, `jobs_mm`, a `kernel_as` session); otherwise each frame operation takes it.
     frame: Option<FrameHeld>,
+    /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take of `FRAME`
+    /// to its end), through which each frame operation is one under `FRAME`.
+    claimed: bool,
     /// A call's session: a pager need its sections found goes to the store's slot when the section ends (`pager_after_call` reads it there);
     /// otherwise it stays here for the owner (`take_need`).
     call: bool,
@@ -311,12 +417,24 @@ impl Session {
         Session::with(false, false)
     }
 
+    /// A page fault's session (a local one): its takes of `JOBS` and the waits of its sections are counted apart (`debug_stat` 264 to 269).
+    pub fn fault() -> Session {
+        let mut s = Session::with(false, false);
+        s.jobs.fault = true;
+        s
+    }
+
     fn with(call: bool, with_kas: bool) -> Session {
         Session {
             open: None,
-            jobs: None,
+            jobs: Ledger {
+                held: None,
+                charges_at: 0,
+                fault: false,
+            },
             kas: None,
             frame: None,
+            claimed: false,
             call,
             need: None,
             transit: 0,
@@ -349,38 +467,46 @@ impl Session {
         MemAsParts {
             vmos: open.guard.as_mut().expect("a family's store"),
             mm: self.frame.as_mut().expect("FRAME").mm(),
-            jobs: self.jobs.as_mut().and_then(|g| g.as_mut()).expect("JOBS"),
+            jobs: self.jobs.jobs().expect("JOBS"),
             aspace: self.kas.as_mut().and_then(|g| g.as_mut()).expect("KASPACE"),
         }
     }
 
-    /// Take the locks after the family (or alone): `JOBS`, the kernel's space if asked, `FRAME`.
+    /// Hold the locks after the family (or alone) to the section's end: `JOBS`, the kernel's space if asked, `FRAME` (what asks for the frame
+    /// database or the ledger outright, and the kernel's own sessions).
     fn take_tail(&mut self) {
-        if self.jobs.is_none() {
-            let mut jobs = crate::kmem::JOBS.lock();
-            if let Some(j) = jobs.as_mut() {
-                crate::heap::at_jobs(j); // (OD227: the heap's headroom settled with this hold, if it is low)
-            }
-            self.jobs = Some(jobs);
+        if self.frame.is_none() {
+            self.jobs.take();
             if self.with_kas {
                 self.kas = Some(crate::kmem::KASPACE.lock());
             }
-            self.frame = Some(FrameHeld::take());
+            self.frame = Some(FrameHeld::take_counted());
+            self.claim();
         }
     }
 
-    /// Let the locks after the family go: `FRAME` (the tight flag brought up to date), the kernel's space, `JOBS`.
+    /// Claim this hart's view of the frame database for this session (a family's lock or `FRAME` is held: interrupts are off).
+    fn claim(&mut self) {
+        if !self.claimed {
+            crate::kmem::section_mm_claim();
+            self.claimed = true;
+        }
+    }
+
+    /// The view this session claimed, borrowed from it.
+    fn view(&mut self) -> &mut Mm<DirectMap> {
+        crate::kmem::section_mm(&mut self.claimed)
+    }
+
+    /// Let the locks after the family go (the view given back first): `FRAME`, the kernel's space, `JOBS`.
     fn drop_tail(&mut self) {
-        if self.frame.is_some() {
-            // (frames between two families are counted while `FRAME` is held, in the section that moved them)
-            if self.transit != 0 {
-                TRANSIT.fetch_add(self.transit, Ordering::AcqRel);
-                self.transit = 0;
-            }
+        if self.claimed {
+            crate::kmem::section_mm_release();
+            self.claimed = false;
         }
         self.frame = None;
         self.kas = None;
-        self.jobs = None;
+        self.jobs.drop_held();
     }
 
     /// Open the section of `cell` (`NONE`: the void), the session holding a pin on it if `pinned`.
@@ -392,7 +518,14 @@ impl Session {
             // SAFETY: pinned by the caller, or named by a live region's key, or the kernel's family (pinned for ever).
             unsafe { cell.cell() }.lock()
         };
-        self.take_tail();
+        // (the hart's open family: what this section's frame operations publish to, T311; set with the family's lock held, interrupts off)
+        self.claim();
+        let me = crate::percpu::this();
+        me.mem_open.store(cell.0 as usize, Ordering::Relaxed);
+        me.mem_fault.store(self.jobs.fault, Ordering::Relaxed);
+        if self.with_kas {
+            self.take_tail();
+        }
         if let Some(v) = guard.as_mut() {
             // (what is left of the DMA backstop for this family: the cap less every other family's pages; only calls, which the object lock
             // serializes, make DMA pages, so the others cannot grow meanwhile)
@@ -420,38 +553,37 @@ impl Session {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: DMA counts are page counts far below 2^63; the published total moves by this family's change
     fn end(&mut self) {
         let Some(mut open) = self.open.take() else {
-            self.drop_tail();
+            self.end_alone();
             return;
         };
+        let me = crate::percpu::this();
         if open.cell == CellPtr::NONE {
             debug_assert!(
                 open.guard.as_ref().is_none_or(|v| v.is_empty()),
                 "nothing is made in the store of no family"
             );
-            self.drop_tail();
+            self.end_alone();
+            me.mem_open.store(0, Ordering::Relaxed);
+            me.mem_fault.store(false, Ordering::Relaxed);
             drop(open.guard);
             return;
         }
         // SAFETY: the open section's cell: pinned, or kept by a live region, or the kernel's.
         let cell = unsafe { open.cell.cell() };
         let Some(vmos) = open.guard.as_mut() else {
-            self.drop_tail();
+            self.end_alone();
+            me.mem_open.store(0, Ordering::Relaxed);
+            me.mem_fault.store(false, Ordering::Relaxed);
             return;
         };
-        // (published with FRAME held: the audit, which holds FRAME, reads every family as of the end of its last section)
         let t: VmoTotals = vmos.totals();
-        cell.frames.store(t.frames, Ordering::Release);
-        cell.charged.store(t.charged, Ordering::Release);
         cell.live.store(t.live, Ordering::Release);
-        let was = cell.dma.swap(t.dma, Ordering::AcqRel);
-        if t.dma >= was {
-            DMA_TOTAL.fetch_add(t.dma - was, Ordering::AcqRel);
-        } else {
-            DMA_TOTAL.fetch_sub(was - t.dma, Ordering::AcqRel);
-        }
-        self.publish_promised(&cell.promised, t.promised);
+        self.publish(cell, &t);
         let need = vmos.take_need();
         self.drop_tail();
+        // (no frame operation of this hart publishes to the family once its section is over)
+        me.mem_open.store(0, Ordering::Relaxed);
+        me.mem_fault.store(false, Ordering::Relaxed);
         let copies = vmos.has_copies() && !cell.queued_copy.load(Ordering::Acquire);
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
         let empty = vmos.is_empty() && !cell.dead.load(Ordering::Acquire);
@@ -472,22 +604,93 @@ impl Session {
         }
     }
 
-    /// OD228: the family's index bytes promised and not built published (with `JOBS` still held), and the heap's promised headroom set from
-    /// the total over families and the grant this section charged. A frame of its own (KT13).
+    /// The end of a session's work outside any family's section: frames it moved between families counted (under `FRAME`), the locks let go.
+    fn end_alone(&mut self) {
+        if self.transit != 0 {
+            let _f = if self.frame.is_none() {
+                Some(FrameHeld::take_counted())
+            } else {
+                None
+            };
+            TRANSIT.fetch_add(self.transit, Ordering::AcqRel);
+            self.transit = 0;
+        }
+        self.drop_tail();
+    }
+
+    /// The family's totals published for the ledger's audit (J6, T311). The charge and the promises with `JOBS` held, if the section took it (a
+    /// section that did not charged and credited nothing); the frames, the DMA pages and the frames in transit with `FRAME` held, taken here only
+    /// if they moved otherwise than by this section's frame operations, which published their own (`frames_moved`). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: DMA counts are page counts far below 2^63; the published total moves by this family's change
+    fn publish(&mut self, cell: &FamCell, t: &VmoTotals) {
+        let ledgered = self.jobs.held.is_some();
+        if ledgered {
+            cell.charged.store(t.charged, Ordering::Release);
+        } else {
+            debug_assert_eq!(
+                cell.charged.load(Ordering::Acquire),
+                t.charged,
+                "a section that did not take JOBS changed its family's charge"
+            );
+        }
+        self.publish_promised(&cell.promised, t.promised);
+        let dma_was = cell.dma.load(Ordering::Acquire);
+        let moved = cell.frames.load(Ordering::Acquire) != t.frames
+            || dma_was != t.dma
+            || self.transit != 0;
+        // (the frames its operations moved are published already, each as it went, so a section that moved frames only so (a fault's fresh
+        // page, a free of the family's last reference) finds its family as it holds it and takes no `FRAME` here. One that let go of a frame
+        // something else still holds (a decommit whose mappings a killed caller did not clear, a copy whose old page is mapped elsewhere until
+        // the copy log is synced) holds fewer frames than its operations published: it publishes what it holds, as every section's end did
+        // before T311, and the operation that frees such a frame later publishes the free, in the same family's section)
+        if !moved {
+            return;
+        }
+        let _f = if self.frame.is_none() {
+            Some(FrameHeld::take_counted())
+        } else {
+            None
+        };
+        cell.frames.store(t.frames, Ordering::Release);
+        let was = cell.dma.swap(t.dma, Ordering::AcqRel);
+        if t.dma >= was {
+            DMA_TOTAL.fetch_add(t.dma - was, Ordering::AcqRel);
+        } else {
+            DMA_TOTAL.fetch_sub(was - t.dma, Ordering::AcqRel);
+        }
+        // (frames between two families are counted while `FRAME` is held, in the section that moved them)
+        if self.transit != 0 {
+            TRANSIT.fetch_add(self.transit, Ordering::AcqRel);
+            self.transit = 0;
+        }
+    }
+
+    /// OD228: the family's index bytes promised and not built published, and the heap's promised headroom set from the total over families and
+    /// the grant this section charged (with `JOBS` held), or from the total alone (a section without it: a fault's build lowered a promise, T311).
+    /// A frame of its own (KT13).
     #[inline(never)]
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the total is the sum of the families' published values, each a byte count far below 2^63, and moves by this family's change
     fn publish_promised(&mut self, cell_promised: &AtomicU64, promised: u64) {
         let was = cell_promised.swap(promised, Ordering::AcqRel);
-        let total = if promised >= was {
-            PROMISED.fetch_add(promised - was, Ordering::AcqRel) + (promised - was)
+        if promised >= was {
+            PROMISED.fetch_add(promised - was, Ordering::AcqRel);
         } else {
-            PROMISED.fetch_sub(was - promised, Ordering::AcqRel) - (was - promised)
-        };
+            PROMISED.fetch_sub(was - promised, Ordering::AcqRel);
+        }
         // (nothing to hand over, no promise changed and the heap's promised part not moved since it was last set: it is right as it is, and the
         // section costs it nothing)
-        if let Some(jobs) = self.jobs.as_mut().and_then(|g| g.as_mut()) {
-            if promised != was || jobs.heap_grant() != 0 || crate::heap::promise_moved() {
-                crate::heap::at_section_end(jobs, total);
+        match self.jobs.jobs() {
+            Some(jobs) => {
+                if promised != was || jobs.heap_grant() != 0 || crate::heap::promise_moved() {
+                    crate::heap::at_section_end(jobs);
+                }
+            }
+            None => {
+                debug_assert!(promised <= was, "a promise grew with no charge");
+                if promised != was || crate::heap::promise_moved() {
+                    crate::heap::at_section_end_unledgered();
+                }
             }
         }
     }
@@ -498,8 +701,8 @@ impl Session {
         let open = self.open.as_mut().expect("an open section");
         Sec {
             vmos: open.guard.as_mut().expect("a family's store"),
-            mm: self.frame.as_mut().expect("FRAME").mm(),
-            jobs: self.jobs.as_mut().and_then(|g| g.as_mut()).expect("JOBS"),
+            mm: crate::kmem::section_mm(&mut self.claimed),
+            jobs: &mut self.jobs,
         }
     }
 }
@@ -592,24 +795,21 @@ impl MemAccess<DirectMap> for Session {
         Ok(self.sec())
     }
 
-    #[allow(clippy::expect_used)] // INVARIANT: take_tail took it
     fn jobs(&mut self) -> &mut Jobs {
-        self.take_tail();
-        self.jobs.as_mut().and_then(|g| g.as_mut()).expect("JOBS")
+        self.jobs.ledger()
     }
 
-    #[allow(clippy::expect_used)] // INVARIANT: take_tail took it
     fn mm(&mut self) -> &mut Mm<DirectMap> {
         self.take_tail();
-        self.frame.as_mut().expect("FRAME").mm()
+        self.view()
     }
 
     #[allow(clippy::expect_used)] // INVARIANT: take_tail took them
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<DirectMap>) {
         self.take_tail();
         (
-            self.jobs.as_mut().and_then(|g| g.as_mut()).expect("JOBS"),
-            self.frame.as_mut().expect("FRAME").mm(),
+            self.jobs.jobs().expect("JOBS"),
+            crate::kmem::section_mm(&mut self.claimed),
         )
     }
 

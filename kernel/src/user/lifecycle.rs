@@ -490,35 +490,44 @@ fn teardown_vmos(process: &mut Process) {
             },
         };
         irq::without(|| {}); // a switch point (X4)
-        let pages = {
-            let mut mem = crate::vmofam::Session::call();
-            let f = mem.fam(id);
-            if f.vmos.is_unshared_plain(id) {
-                f.vmos.pages(id).unwrap_or(0)
-            } else {
-                0
-            }
-        };
+        let pages = teardown_vmo_pages(id);
         let mut first = 0;
         while first < pages {
-            {
-                let mut mem = crate::vmofam::Session::call();
-                let f = mem.fam(id);
-                let _ = f.vmos.decommit(
-                    f.mm,
-                    f.jobs,
-                    id,
-                    first,
-                    TEARDOWN_CHUNK.min(pages.saturating_sub(first)),
-                );
-            }
+            teardown_vmo_chunk(id, first, TEARDOWN_CHUNK.min(pages.saturating_sub(first)));
             first = first.saturating_add(TEARDOWN_CHUNK);
             irq::without(|| {});
         }
-        let mut mem = crate::vmofam::Session::call();
-        let f = mem.fam(id);
-        let _ = f.vmos.release(f.mm, f.jobs, id);
+        teardown_vmo_release(id);
     }
+}
+
+/// `teardown_vmos`: how many pages VMO `id` has to give back in chunks (0 for one that is shared or not plain). A frame of its own (KT13: a
+/// section's session is a large local).
+#[inline(never)]
+fn teardown_vmo_pages(id: u64) -> u64 {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    if f.vmos.is_unshared_plain(id) {
+        f.vmos.pages(id).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// `teardown_vmos`: decommit `n` pages of VMO `id` from `first`, in one section. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_vmo_chunk(id: u64, first: u64, n: u64) {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    let _ = f.vmos.decommit(f.mm, f.jobs, id, first, n);
+}
+
+/// `teardown_vmos`: release VMO `id`, in one section. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_vmo_release(id: u64) {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id);
 }
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.

@@ -20,7 +20,7 @@
 
 use crate::aspace::{VmoError, VmoTotals, Vmos, RANGE_STEP};
 use crate::frame::Pfn;
-use crate::job::{JobId, Jobs};
+use crate::job::{JobId, Jobs, JobsAt};
 use crate::pagetable::PhysMem;
 use crate::Mm;
 use abi::status::Status;
@@ -29,7 +29,8 @@ use abi::status::Status;
 pub struct Sec<'a, M: PhysMem> {
     pub mm: &'a mut Mm<M>,
     pub vmos: &'a mut Vmos,
-    pub jobs: &'a mut Jobs,
+    /// The ledger, reached at a charge or credit (`JobsAt::ledger`): the kernel's section takes `JOBS` only then (T311).
+    pub jobs: &'a mut dyn JobsAt,
 }
 
 /// How code reaches VMOs, the ledger and the frames (see the module's text). Every method may end the section held before; what a method
@@ -89,12 +90,12 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
 pub struct Single<'a, M: PhysMem> {
     mm: &'a mut Mm<M>,
     vmos: &'a mut Vmos,
-    jobs: &'a mut Jobs,
+    jobs: &'a mut dyn JobsAt,
     transit: i64,
 }
 
 impl<'a, M: PhysMem> Single<'a, M> {
-    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut Jobs) -> Single<'a, M> {
+    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut dyn JobsAt) -> Single<'a, M> {
         Single {
             mm,
             vmos,
@@ -121,13 +122,13 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
         Ok(self.fam_keyed(0, 0))
     }
     fn jobs(&mut self) -> &mut Jobs {
-        &mut *self.jobs
+        self.jobs.ledger()
     }
     fn mm(&mut self) -> &mut Mm<M> {
         &mut *self.mm
     }
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
-        (&mut *self.jobs, &mut *self.mm)
+        (self.jobs.ledger(), &mut *self.mm)
     }
     fn transit(&mut self, delta: i64) {
         self.transit = self.transit.saturating_add(delta);

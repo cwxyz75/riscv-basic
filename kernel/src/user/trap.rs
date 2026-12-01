@@ -511,8 +511,12 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
 /// slab could serve (refused). 253 and 254: the heap's frames drawn from the class-N reserve now, and the most at once since boot. 255: the
 /// largest heap request since boot, in bytes; 256: the runs of order `a2` asked for since boot (requests above the slabs' largest class). 257:
 /// the bytes of the early-boot arena used (its high-water mark). 258 (OD228): the heap's headroom kept for promised index leaves, in frames (238 is
-/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised builds and those of them paid as such. A frame of its own (KT13). Memory locks after the object lock, as every call
-/// takes them.
+/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised
+/// builds and those of them paid as such.
+/// 264 to 269 (T311): the takes of `JOBS` by page faults' sections since boot (264) and the charges they made (265: none, OD224 Q2(a)); the waits
+/// for `JOBS` by the memory sections and `kmem::jobs` (266) and those in faults' sections (267); the waits for `FRAME` by the memory sections'
+/// frame operations and holds (268) and those in faults' sections (269). A frame of its own (KT13). Memory locks after the object lock, as every
+/// call takes them.
 #[inline(never)]
 fn commit_stat(which: u64, a2: u64) -> Option<u64> {
     Some(match which {
@@ -537,6 +541,12 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         261 => crate::heap::promise_takes().0,
         262 => crate::heap::promise_takes().1,
         263 => kcore::heapacct::PROMISE_SLACK,
+        264 => crate::vmofam::fault_ledger_stats().0,
+        265 => crate::vmofam::fault_ledger_stats().1,
+        266 => kmem::lock_waits().0,
+        267 => kmem::lock_waits().1,
+        268 => kmem::lock_waits().2,
+        269 => kmem::lock_waits().3,
         _ => return None,
     })
 }
@@ -867,7 +877,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         let r = {
             // (a local session: the pager-need slot is the kernel copies' of syscalls on other harts, and this fault leaves it as it found it; the
             // need it may meet is in its error, and the full path asks again)
-            let mut mem = crate::vmofam::Session::local();
+            let mut mem = crate::vmofam::Session::fault();
             space.handle_fault_mapped_in(&mut mem, fault.address, access)
         };
         // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
@@ -1197,7 +1207,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
                 .expect("process exists");
             let _as = klock::aslock::AsCell::hold(&aspace);
             // (a local session: the fault has the need in its error, and the slot a kernel copy reads is not touched)
-            let mut mem = crate::vmofam::Session::local();
+            let mut mem = crate::vmofam::Session::fault();
             let r = aspace
                 .held_mut()
                 .handle_fault_mapped_in(&mut mem, va, access);
@@ -1859,6 +1869,16 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
         Ok(id) => id,
         Err(e) => return fail(e),
     };
+    match dtb_object(objs, p, id) {
+        Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
+        Err(e) => fail(e),
+    }
+}
+
+/// `resource_dtb`'s VMO `id` as an object with a handle in `p`'s table; on a refusal the VMO goes again. A frame of its own (KT13: a section's
+/// session is a large local).
+#[inline(never)]
+fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<Handle, Status> {
     let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(
@@ -1871,14 +1891,11 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
             job: Some(p.job),
         },
     );
-    match made {
-        Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
-        Err(e) => {
-            let f = mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
-            fail(e)
-        }
+    if made.is_err() {
+        let f = mem.fam(id);
+        let _ = f.vmos.release(f.mm, f.jobs, id);
     }
+    made
 }
 
 /// The VMO of `resource_dtb`, charged to `job`: the tree's bytes with the firmware's seeds zeroed (HD1: they are the kernel's), scrubbed in a heap copy

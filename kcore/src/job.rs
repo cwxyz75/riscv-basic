@@ -331,6 +331,29 @@ pub struct Jobs {
     /// Commit charged for index leaves promised to a VMO when it was made (OD228, `charge_heap_grant`) and not yet handed to the heap: the kernel
     /// takes it into `Own::Heap` and the heap's promised headroom (`take_heap_grant`) before it lets `JOBS` go.
     heap_grant: u64,
+    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
+    /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
+    charges: u64,
+}
+
+/// The job ledger as a memory section reaches it (T311, OD231): a section takes the ledger's lock only when it charges or credits, so code
+/// that may charge holds this and asks for the ledger itself ([`JobsAt::ledger`]) at the charge, not before. A `Jobs` is its own (the host
+/// tests, and every holder of the lock already); the kernel's memory session takes `JOBS` at the first `ledger`.
+pub trait JobsAt {
+    /// The ledger, its lock taken now if it was not held.
+    fn ledger(&mut self) -> &mut Jobs;
+    /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
+    /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
+    /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
+    fn promised_build(&mut self, f: &mut dyn FnMut()) {
+        crate::pagemap::promised_build(f)
+    }
+}
+
+impl JobsAt for Jobs {
+    fn ledger(&mut self) -> &mut Jobs {
+        self
+    }
 }
 
 /// Frames one user thread's kernel stack holds, paid for by the thread's job (`charge_frames`, OD152).
@@ -388,7 +411,13 @@ impl Jobs {
             own: [0; OWN_ACCOUNTS],
             stack_frames: 0,
             heap_grant: 0,
+            charges: 0,
         }
+    }
+
+    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`; T311).
+    pub fn charges(&self) -> u64 {
+        self.charges
     }
 
     /// The machine's commit limit in pages.
@@ -422,6 +451,7 @@ impl Jobs {
             return Err(JobError::NoCommit);
         }
         self.heap_grant = self.heap_grant.saturating_add(frames);
+        self.charges = self.charges.wrapping_add(1);
         Ok(())
     }
 
@@ -736,6 +766,7 @@ impl Jobs {
             return Err(JobError::NoCommit);
         }
         self.apply(id, r, n);
+        self.charges = self.charges.wrapping_add(1);
         Ok(())
     }
 
@@ -752,6 +783,7 @@ impl Jobs {
         }
         self.apply(id, Resource::KernelBytes, bytes);
         self.kernel_frames += frames;
+        self.charges = self.charges.wrapping_add(1);
         Ok(())
     }
 
