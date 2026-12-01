@@ -202,7 +202,7 @@ impl<K: Ord + Copy, V> FMap<K, V> {
 
     fn find(&self, k: &K) -> Option<(usize, usize)> {
         let ci = self.chunk_for(k)?;
-        let i = self.chunks[ci].binary_search_by(|e| e.0.cmp(k)).ok()?;
+        let i = self.chunks.get(ci)?.binary_search_by(|e| e.0.cmp(k)).ok()?;
         Some((ci, i))
     }
 

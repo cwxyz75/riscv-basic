@@ -140,14 +140,17 @@ impl<T> ChunkVec<T> {
         v
     }
 
-    #[inline]
+    // (`inline(always)` on the accessors the per-call paths use: a table of a crate built without optimisation (`ksys`, in the dev profile)
+    // instantiates them there, where only an always-inline is inlined, and each layer of calls is counted on every probe of a search, KT5)
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        match self.rest.as_ref() {
+        match &self.rest {
             Some(r) => r.len,
             None => self.head.len(),
         }
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -289,12 +292,19 @@ impl<T> ChunkVec<T> {
         x
     }
 
-    /// The element at `i`. The head holds the first elements, so an index inside it is the head's (as cheap as a `Vec`'s: KT5).
-    #[inline]
+    /// The element at `i`. The head holds the first elements, so an index inside it is the head's (as cheap as a `Vec`'s: KT5). The rest
+    /// is a call of its own, so that what a caller inlines is the head's test alone (a lookup that inlined `Vec::get` must not become a
+    /// call because the leaves' arithmetic made it larger).
+    #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i < self.head.len() {
             return self.head.get(i);
         }
+        self.get_past_head(i)
+    }
+
+    #[inline(never)]
+    fn get_past_head(&self, i: usize) -> Option<&T> {
         if i >= self.len() {
             return None;
         }
@@ -302,11 +312,16 @@ impl<T> ChunkVec<T> {
         self.leaf(n)?.get(k)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         if i < self.head.len() {
             return self.head.get_mut(i);
         }
+        self.get_mut_past_head(i)
+    }
+
+    #[inline(never)]
+    fn get_mut_past_head(&mut self, i: usize) -> Option<&mut T> {
         if i >= self.len() {
             return None;
         }
@@ -580,18 +595,33 @@ impl<T> ChunkVec<T> {
         self.truncate(w);
     }
 
-    /// The first index whose element `pred` says no to, where `pred` says yes to a prefix (as `slice::partition_point`).
-    pub fn partition_point(&self, mut pred: impl FnMut(&T) -> bool) -> usize {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.get(mid).is_some_and(&mut pred) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+    /// The first index whose element `pred` says no to, where `pred` says yes to a prefix (as `slice::partition_point`). A vector that is
+    /// all head is searched as its slice (as cheap as a `Vec`'s, inlined where a `Vec`'s was: KT5); one with leaves a block at a time.
+    #[inline(always)]
+    pub fn partition_point(&self, pred: impl FnMut(&T) -> bool) -> usize {
+        if self.rest.is_none() {
+            return self.head.partition_point(pred);
+        }
+        self.partition_point_blocks(pred)
+    }
+
+    #[inline(never)]
+    fn partition_point_blocks(&self, mut pred: impl FnMut(&T) -> bool) -> usize {
+        // (a block at a time: a block whose last element is before the point is passed whole, and the point is in the first block whose
+        // last is not, found by the slice's own search; a search probes slices, not the leaf arithmetic of `get`, KT5)
+        if !self.head.last().is_some_and(&mut pred) {
+            return self.head.partition_point(pred);
+        }
+        let mut before = self.head.len();
+        if let Some(r) = &self.rest {
+            for leaf in r.dir.iter().flatten() {
+                match leaf.last() {
+                    Some(x) if pred(x) => before += leaf.len(),
+                    _ => return before + leaf.partition_point(pred),
+                }
             }
         }
-        lo
+        before
     }
 
     /// Give back the room that removals left beyond `keep` more elements: leaves past the ones needed go, then middle directories left
@@ -849,24 +879,35 @@ impl<T> FromIterator<T> for ChunkVec<T> {
 
 impl<T> core::ops::Index<usize> for ChunkVec<T> {
     type Output = T;
-    #[allow(clippy::panic)] // INVARIANT: as a slice's indexing: an index past the end is the caller's bug, and the caller's own allow says why its index is in range
+    #[allow(clippy::panic)]
+    // INVARIANT: as a slice's indexing: an index past the end is the caller's bug, and the caller's own allow says why its index is in range
+    #[inline(always)]
     fn index(&self, i: usize) -> &T {
         match self.get(i) {
             Some(x) => x,
-            None => panic!("ChunkVec index {i} out of range (length {})", self.len()),
+            None => index_out_of_range(i, self.len()),
         }
     }
 }
 
 impl<T> core::ops::IndexMut<usize> for ChunkVec<T> {
     #[allow(clippy::panic)] // INVARIANT: as `index`
+    #[inline(always)]
     fn index_mut(&mut self, i: usize) -> &mut T {
         let len = self.len();
         match self.get_mut(i) {
             Some(x) => x,
-            None => panic!("ChunkVec index {i} out of range (length {len})"),
+            None => index_out_of_range(i, len),
         }
     }
+}
+
+/// An index past the end (out of line: the indexing that inlines keeps only the test).
+#[cold]
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: as a slice's indexing: an index past the end is the caller's bug
+fn index_out_of_range(i: usize, len: usize) -> ! {
+    panic!("ChunkVec index {i} out of range (length {len})")
 }
 
 /// The iterator of [`ChunkVec::drain_all`]: the elements in order (each leaf is reversed when it is reached, then popped). Dropping it
@@ -1123,6 +1164,28 @@ mod tests {
             v.push(i);
         }
         assert_eq!(v.partition_point(|&x| x < 31_337), 31_337);
+        // (a block at a time: every point, at a leaf's edges and inside, as the one block's search finds it)
+        let flat = v.to_vec();
+        let leaf = ChunkVec::<u32>::LEAF as u32;
+        for t in [
+            0,
+            1,
+            leaf - 1,
+            leaf,
+            leaf + 1,
+            2 * leaf,
+            2 * leaf + 7,
+            49_999,
+            50_000,
+            60_000,
+        ] {
+            assert_eq!(
+                v.partition_point(|&x| x < t),
+                flat.partition_point(|&x| x < t),
+                "{t}"
+            );
+        }
+        assert_eq!(ChunkVec::<u32>::new().partition_point(|_| true), 0);
         let mut d = v.drain_all();
         assert_eq!(d.next(), Some(0));
         drop(d);

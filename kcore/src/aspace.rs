@@ -1206,14 +1206,23 @@ impl Vmos {
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was bounds-checked by `get`
+    #[inline]
     fn slot_index(&self, id: u64) -> Option<usize> {
         let (index, gen) = self.slots.id_parts(id)?;
         let s = self.slots.get(index)?;
         (s.vmo.is_some() && s.gen == gen).then_some(index)
     }
 
+    /// The VMO `id` names. One look at the slot (the per-page lookups of a fault call it for each node of a family, so it is inlined into
+    /// them: KT5, `count_page_fault_fresh_page`).
+    #[inline]
     fn vmo(&self, id: u64) -> Option<&Vmo> {
-        self.slots.get(self.slot_index(id)?)?.vmo.as_ref()
+        let (index, gen) = self.slots.id_parts(id)?;
+        let s = self.slots.get(index)?;
+        if s.gen != gen {
+            return None;
+        }
+        s.vmo.as_ref()
     }
 
     /// The VMO of `id` for modification, on the slot table alone, so that the caller can still use the other fields (the job ledger) while it holds the VMO.
