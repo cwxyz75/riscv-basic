@@ -35,8 +35,9 @@ struct Tlb {
     randoms: u32,
 }
 impl Machine for Tlb {
-    fn shootdown(&mut self) {
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
         self.shootdowns += 1;
+        harts
     }
     fn flush_tlb(&mut self) {
         self.flushes += 1;

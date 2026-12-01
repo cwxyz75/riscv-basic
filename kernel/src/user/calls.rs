@@ -133,8 +133,8 @@ impl KernelMachine {
 }
 
 impl ksys::Machine for KernelMachine {
-    fn shootdown(&mut self) {
-        crate::smp::shootdown();
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
+        crate::smp::shootdown_harts(harts)
     }
     fn flush_tlb(&mut self) {
         kmem::flush_tlb();
@@ -778,12 +778,16 @@ fn cow_sync_held() {
         // caller's space only (no allocation), so it is done even when there is no memory for the list below
         {
             let _own = AsLocks::caller(s);
+            // (the harts that ran the space, read now that the entries are gone: OD158 (1))
             let replaced = caller_pid(s)
                 .ok()
                 .and_then(|pid| s.procs.get_mut(&pid))
-                .is_some_and(|p| p.aspace.held_mut().take_replaced() > 0);
-            if replaced {
-                crate::smp::shootdown();
+                .and_then(|p| {
+                    (p.aspace.held_mut().take_replaced() > 0)
+                        .then(|| p.aspace.ran_on().targets_after_change())
+                });
+            if let Some(harts) = replaced {
+                crate::smp::shootdown_harts(harts);
                 kmem::flush_tlb();
             }
         }

@@ -24,8 +24,17 @@ const PF_X: u64 = 4;
 
 /// What the process calls need from the machine: the translations other harts may still hold for an address space that changed.
 pub trait Machine {
-    /// Have every other hart drop its cached translations (a region was unmapped).
-    fn shootdown(&mut self);
+    /// Have the harts in `harts` (a set of hart indices, one bit each; the caller's own is not flushed here) drop their cached translations of user
+    /// spaces, and say which it reached (the set less the offline harts and the caller). The mask is what `RanOn::targets_after_change` gave for the
+    /// space or spaces that changed, read **after** the table was changed (OD158 (1), TLB2): a hart missing from it has not walked the space since.
+    fn shootdown_harts(&mut self, harts: u64) -> u64;
+    /// Have every other hart that has run the address space `ran_on` belongs to drop its cached translations (a region was unmapped or a permission
+    /// taken away in that space). Call it after the table changed, and with the space that changed: a hart that ran only another space is not
+    /// flushed, and a stale translation of this one would go unnoticed.
+    fn shootdown_of(&mut self, ran_on: &kcore::ranon::RanOn) {
+        let reached = self.shootdown_harts(ran_on.targets_after_change());
+        ran_on.record_fence(reached);
+    }
     /// Drop this hart's own cached translations.
     fn flush_tlb(&mut self);
     /// `pages` executable pages were just made visible (PL7): make every hart's instruction fetches agree with memory.
@@ -482,7 +491,7 @@ pub fn vmo_range_unmap_owner<M: PhysMem, X: Machine>(
         // the translations go from every hart before the locks drop (SMP5): a sibling that faults the page in meanwhile must not leave another hart
         // writing the frame this clear took away
         if !machine.skip_shootdown(n) {
-            machine.shootdown();
+            machine.shootdown_of(p.aspace.ran_on());
         }
         machine.flush_tlb();
     }
@@ -685,7 +694,7 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     // other harts may still cache the translations of what was just unmapped (also when a step found none mapped: as the one-shot call, it asks
     // once at least)
     let _ = cleared;
-    machine.shootdown();
+    machine.shootdown_of(target.aspace.ran_on());
     machine.flush_tlb();
     // (only now the references of the regions that went: a VMO's last frees its frames, which no hart caches a translation to any more, TLB2)
     gone.release(*mem);
@@ -728,7 +737,7 @@ pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
         .release_tables(mm, jobs, job, from, take);
     if freed > 0 {
         // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it)
-        machine.shootdown();
+        machine.shootdown_of(target.aspace.ran_on());
         machine.flush_tlb();
     }
     *cursor = from.saturating_add(take.saturating_mul(4096));
@@ -933,7 +942,7 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
         );
         if freed > 0 {
             // (TLB2: a hart that touched the range meanwhile may have cached a walk through the tables, and a freed frame is reused at once)
-            machine.shootdown();
+            machine.shootdown_of(target.aspace.ran_on());
             machine.flush_tlb();
         }
     }
@@ -1103,7 +1112,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     if cleared > 0 {
         // (before the locks go: a frame of an old region is given back at the end, and no hart may still reach it then)
         if !machine.skip_shootdown(nr::PROCESS_MAP) {
-            machine.shootdown();
+            machine.shootdown_of(target.aspace.ran_on());
         }
         machine.flush_tlb();
     }
@@ -1320,7 +1329,7 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
         // here, before the call returns: a SNAPSHOT's write-protect (COW1) and any other reader of the table must not see a writable translation
         // the table no longer holds
         if !machine.skip_shootdown(n) {
-            machine.shootdown();
+            machine.shootdown_of(target.aspace.ran_on());
         }
         machine.flush_tlb();
     }
@@ -1484,16 +1493,19 @@ pub fn cow_sync<M: PhysMem, X: Machine>(
         return;
     }
     // (each family owed a sync in turn, T305 B: its log and the address spaces under its section)
+    // (the harts that ran each space a translation went from, read after that space was cleared: OD158 (1))
     let mut cleared = 0u64;
+    let mut harts = 0u64;
     while let Some(f) = mem.copies() {
-        cleared = cleared.saturating_add(kcore::aspace::invalidate_copies(
-            procs.values_mut().map(|p| p.aspace.held_mut()),
+        cleared = cleared.saturating_add(kcore::aspace::invalidate_copies_by(
+            procs.values().map(|p| (&p.aspace, p.aspace.held_mut())),
             f.mm,
             f.vmos,
+            |cell| harts |= cell.ran_on().targets_after_change(),
         ));
     }
     if cleared > 0 {
-        machine.shootdown();
+        machine.shootdown_harts(harts);
         machine.flush_tlb();
     }
 }
@@ -1509,12 +1521,18 @@ fn snapshot_protect<M: PhysMem, X: Machine>(
     if machine.skip_cow_protect() {
         return;
     }
+    let mut harts = 0u64;
     let mut changed = 0u64;
     for p in procs.values_mut() {
-        changed = changed.saturating_add(p.aspace.held_mut().write_protect_vmo(mm, vmo));
+        let here = p.aspace.held_mut().write_protect_vmo(mm, vmo);
+        if here > 0 {
+            // (the harts that ran this space, read after its entries were changed: OD158 (1))
+            harts |= p.aspace.ran_on().targets_after_change();
+        }
+        changed = changed.saturating_add(here);
     }
     if changed > 0 {
-        machine.shootdown();
+        machine.shootdown_harts(harts);
         machine.flush_tlb();
     }
 }

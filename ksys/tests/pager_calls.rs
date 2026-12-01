@@ -19,7 +19,9 @@ use common::FakeMem;
 #[derive(Default)]
 struct Tlb;
 impl Machine for Tlb {
-    fn shootdown(&mut self) {}
+    fn shootdown_harts(&mut self, harts: u64) -> u64 {
+        harts
+    }
     fn flush_tlb(&mut self) {}
 }
 
