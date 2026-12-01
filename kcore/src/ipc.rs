@@ -192,7 +192,8 @@ struct Binding {
 
 /// A wait set. Bindings hold no references: a destroyed object's binding is pruned.
 pub struct PortObj {
-    bindings: Vec<Binding>,
+    /// (in blocks of the stated order: a port may bind thousands, OD227 point 7)
+    bindings: crate::chunkvec::ChunkVec<Binding>,
     /// Where the next poll starts, so ready bindings are reported in turn.
     next: usize,
 }
@@ -246,10 +247,12 @@ impl Object for KObj {
         }
     }
 
-    fn held(&self, out: &mut Vec<ObjId>) {
+    fn held(&self, out: &mut dyn FnMut(ObjId)) {
         if let KObj::Channel(c) = self {
             for m in &c.queue {
-                out.extend(m.handles.iter().map(|e| e.obj));
+                for e in &m.handles {
+                    out(e.obj);
+                }
             }
         }
     }
@@ -1235,18 +1238,25 @@ pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
         return Err("the bound index took an insert with no room reserved".into());
     }
     for port in reg.live_ids() {
-        let Some(KObj::Port(p)) = reg.get(port) else {
-            continue;
-        };
-        for b in p.bindings.iter() {
-            let n = p.bindings.iter().filter(|c| c.obj == b.obj).count();
-            if (reg.bound_count(b.obj, port) as usize) < n {
-                return Err(alloc::format!(
-                    "port {port:?} binds {:?} {n} time(s), the index says {}",
-                    b.obj,
-                    reg.bound_count(b.obj, port)
-                ));
-            }
+        audit_port_bindings(reg, port)?;
+    }
+    Ok(())
+}
+
+/// `audit_bound_index` for one object (a frame of its own: KT13).
+#[inline(never)]
+fn audit_port_bindings(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
+    let Some(KObj::Port(p)) = reg.get(port) else {
+        return Ok(());
+    };
+    for b in p.bindings.iter() {
+        let n = p.bindings.iter().filter(|c| c.obj == b.obj).count();
+        if (reg.bound_count(b.obj, port) as usize) < n {
+            return Err(alloc::format!(
+                "port {port:?} binds {:?} {n} time(s), the index says {}",
+                b.obj,
+                reg.bound_count(b.obj, port)
+            ));
         }
     }
     Ok(())
@@ -1502,9 +1512,16 @@ fn socket_append(
     let Some(KObj::Socket(p)) = reg.get_mut(peer) else {
         return Err(Status::PeerClosed);
     };
-    p.buf
-        .try_reserve(data.len())
-        .map_err(|_| Status::NoMemory)?;
+    // Grow by doubling, but never past the buffer's bound, so the buffer is one block of at most 64 KiB (OD227 point 7).
+    let want = p.buf.len().saturating_add(data.len());
+    if want > p.buf.capacity() {
+        let to = want
+            .max(p.buf.capacity().saturating_mul(2))
+            .min(SOCKET_BUFFER.max(want));
+        p.buf
+            .try_reserve_exact(to.saturating_sub(p.buf.len()))
+            .map_err(|_| Status::NoMemory)?;
+    }
     p.buf.extend(data);
     reg.meter_add(data.len());
     charge_bytes_unchecked(reg, jobs, peer, data.len());
@@ -1664,7 +1681,7 @@ pub fn port_create_in(
     q.objects(reg, 1)?;
     let obj = reg.create_charged(
         KObj::Port(PortObj {
-            bindings: Vec::new(),
+            bindings: crate::chunkvec::ChunkVec::new(),
             next: 0,
         }),
         q.job,
@@ -1833,7 +1850,11 @@ fn bind_add(
 /// Handles to bound objects were removed (`Registry::take_gone`): every binding of every port made through one of them ends (L21c, T61: closing,
 /// replacing or sending the handle a binding was made through ends it). The ports are touched, so that their waiters look again.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bindings.len() (loop bound); `next` is at most the length and counts the bindings before it
-pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjId, u64, u64)]) {
+pub fn end_bindings_made_through(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    gone: &crate::chunkvec::ChunkVec<(ObjId, u64, u64)>,
+) {
     if gone.is_empty() {
         return;
     }
@@ -1841,7 +1862,7 @@ pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjI
     // (inserted one at a time: `collect` into a set sorts first, and the standard stable sort keeps a 4 KiB buffer on the stack, KT13)
     let mut set: alloc::collections::BTreeSet<(ObjId, u64, u64)> =
         alloc::collections::BTreeSet::new();
-    for &g in gone {
+    for &g in gone.iter() {
         set.insert(g);
     }
     let gone = set;
@@ -1942,7 +1963,7 @@ pub fn port_unbind_in(
         .iter()
         .position(|b| b.key == key)
         .ok_or(Status::InvalidArgs)?;
-    let gone_obj = p.bindings.remove(at).obj;
+    let gone_obj = p.bindings.remove(at).ok_or(Status::InvalidArgs)?.obj;
     if p.next > at {
         p.next -= 1;
     }

@@ -373,7 +373,7 @@ fn armed_cleanup(w: &mut World) {
         w.objs.sweep(&roots);
     }
     let mut dead = w.objs.drain_dead();
-    for o in dead.drain(..) {
+    for o in dead.drain_all() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
@@ -706,7 +706,7 @@ impl PW {
             if dead.is_empty() {
                 break;
             }
-            for o in dead.drain(..) {
+            for o in dead.drain_all() {
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
@@ -930,7 +930,7 @@ impl UW {
             if dead.is_empty() {
                 break;
             }
-            for o in dead.drain(..) {
+            for o in dead.drain_all() {
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);

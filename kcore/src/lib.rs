@@ -30,6 +30,7 @@ pub mod asid;
 pub mod aspace;
 pub mod buddy;
 pub mod chaos;
+pub mod chunkvec;
 pub mod devwin;
 pub mod donate;
 pub mod elf;

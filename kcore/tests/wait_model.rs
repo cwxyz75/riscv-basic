@@ -439,7 +439,7 @@ fn a_port_wakes_one_waiter_and_the_poll_passes_the_baton() {
     w.admit(3).unwrap();
     w.register_port(3, pobj, abi::signals::READABLE);
     event_signal(&mut reg, &t, e, 0, 1 << 24).unwrap();
-    let mut first = commit(&mut w, &mut reg);
+    let mut first = commit(&mut w, &mut reg).to_vec();
     first.sort();
     assert_eq!(
         first,

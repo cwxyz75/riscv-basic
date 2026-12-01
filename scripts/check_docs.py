@@ -494,7 +494,7 @@ ATOMICS = {
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
     "kernel/src/ledger.rs": (20, "the kernel's reserve below the commit limit, set once by the audit's `init` and read by `debug_stat` 236 (T255); the frame ledger audit (T294): the baseline of frames boot left that no term counts and the flag that it is taken, the debug check's teardown count, and the table of processes on their way out (a pid, a table root, a charge, the region records it paid and whether its tables are being freed in slices for each, T297, written under the object lock or the memory locks and read by the audit under both)"),
-    "kernel/src/percpu.rs": (105, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only)"),
+    "kernel/src/percpu.rs": (107, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only)"),
     "klock/src/owner.rs": (3, "`OwnerCell`'s mirror of the value (T255, FC1): written only by the owner hart after its closure, read by any hart as a hint (a frame cache's length, which the leak oracle and the frame ledger read)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
@@ -562,8 +562,18 @@ NOFAIL = {
 }
 
 
-def check_nofail():
-    """T177: the number of `heap::nofail(` sites per file is the audited one."""
+# OD227 point 7 (T271 PR B): the `heap::transient(` sites per file, each a buffer of one call that may be a run above the stated order (a debug
+# kernel panics at one outside such a scope): a new one needs a row and a reason, so a table that grows as one block cannot hide in one.
+TRANSIENT = {
+    "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
+    "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
+    "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
+    "kernel/src/user_tests.rs": (1, "the corrupt-program test's copy of the suite's image"),
+}
+
+
+def count_sites(needle, table, tag, what):
+    """The number of `needle` sites per file under kernel/src is the audited one in `table`."""
     out = []
     seen = {}
     for d, _, files in os.walk(os.path.join(ROOT, "kernel", "src")):
@@ -571,17 +581,40 @@ def check_nofail():
             if not f.endswith(".rs"):
                 continue
             rel = os.path.relpath(os.path.join(d, f), ROOT)
-            n = sum(l.split("//")[0].count("heap::nofail(") for l in open(os.path.join(d, f)) if not l.lstrip().startswith("//"))
-            if n:
+            n = sum(l.split("//")[0].count(needle) for l in open(os.path.join(d, f)) if not l.lstrip().startswith("//"))
+            if n and not (needle == "heap::transient(" and rel == "kernel/src/heap.rs"):
                 seen[rel] = n
     for rel, n in sorted(seen.items()):
-        want = NOFAIL.get(rel)
+        want = table.get(rel)
         if want is None or want[0] != n:
-            out.append(f"T177: {rel} has {n} heap::nofail site(s), the audited count is {want[0] if want else 0} (scripts/check_docs.py NOFAIL): a new class-N allocation needs a row and a reason")
-    for rel in NOFAIL:
+            out.append(f"{tag}: {rel} has {n} {needle[:-1]} site(s), the audited count is {want[0] if want else 0}: {what}")
+    for rel in table:
         if rel not in seen:
-            out.append(f"T177: {rel} is in NOFAIL but has no heap::nofail site")
+            out.append(f"{tag}: {rel} is listed but has no {needle[:-1]} site")
     return out
+
+
+# The counts above find the sites by their path, so the two scopes are never imported by name nor the heap module renamed (a bare
+# `transient(` would not be counted).
+SCOPE_IMPORT_RE = re.compile(r"\buse\s+(?:crate|super)::(?:[a-z_]+::)*heap\s*(?:as\b|::\s*(?:\{[^}]*\b(?:nofail|transient)\b|(?:nofail|transient)\b))")
+
+
+def check_scope_imports():
+    out = []
+    for d, _, files in os.walk(os.path.join(ROOT, "kernel", "src")):
+        for f in files:
+            if f.endswith(".rs"):
+                text = open(os.path.join(d, f)).read()
+                for m in SCOPE_IMPORT_RE.finditer(text):
+                    rel = os.path.relpath(os.path.join(d, f), ROOT)
+                    out.append(f"OD227: {rel} imports a heap scope by name or renames the heap module ({m.group(0)!r}): call `heap::nofail(` and `heap::transient(` by that path, so their sites are counted")
+    return out
+
+
+def check_nofail():
+    """T177: the number of `heap::nofail(` sites per file is the audited one; OD227: and of `heap::transient(`."""
+    return count_sites("heap::nofail(", NOFAIL, "T177", "a new class-N allocation needs a row and a reason (scripts/check_docs.py NOFAIL)") + count_sites(
+        "heap::transient(", TRANSIENT, "OD227", "a new buffer above the stated order needs a row and a reason (scripts/check_docs.py TRANSIENT)") + check_scope_imports()
 
 
 # AR1 (OD143, KERNEL-V1-SPEC 2.6): the architecture boundary. No inline assembly, control-register access, TLB or

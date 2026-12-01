@@ -7,7 +7,7 @@ use kcore::sched_smp::Sched2;
 
 struct Plain;
 impl Object for Plain {
-    fn held(&self, _out: &mut Vec<kcore::object::ObjId>) {}
+    fn held(&self, _out: &mut dyn FnMut(kcore::object::ObjId)) {}
 }
 
 #[test]

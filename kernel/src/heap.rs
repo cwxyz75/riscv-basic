@@ -262,8 +262,13 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     let mut got = unsafe { mag.pop(class) };
     if got.is_none() {
         let paying = class_here();
-        // (a refill needs a frame or two: with no headroom left, it is charged now if this hart may take `JOBS`, OD227)
-        if HEADROOM_HINT.load(Ordering::Relaxed) < 2 && !headroom_backing_off() && may_take_jobs() {
+        // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
+        // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
+        // themselves, not what the harts that could have charged took meanwhile; OD227 point 7)
+        if HEADROOM_HINT.load(Ordering::Relaxed) < HEADROOM_LOW
+            && !headroom_backing_off()
+            && may_take_jobs()
+        {
             rebalance_headroom();
         }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
@@ -408,19 +413,32 @@ fn large_alloc(layout: Layout) -> *mut u8 {
         "a class-N heap request of {} bytes: class N takes at most one frame",
         layout.size()
     );
-    let pfn = if (HEADROOM_HINT.load(Ordering::Relaxed) as u64) < n && may_take_jobs() {
-        // (too little headroom, and this hart may take `JOBS`: what is lacking is charged in the same section as the take, so the frame
-        // ledger's audit, which holds `JOBS` and `HEAP`, sees both or neither; OD227)
+    #[cfg(debug_assertions)]
+    run_rules(order, layout.size());
+    let hint = HEADROOM_HINT.load(Ordering::Relaxed) as u64;
+    let low = HEADROOM_LOW as u64;
+    let pfn = if (hint < n || (hint < n + low && !headroom_backing_off())) && may_take_jobs() {
+        // (too little headroom for the run with the low mark left after it, and this hart may take `JOBS`: what is lacking, up to the
+        // target after the run, is charged in the same section as the take, so the frame ledger's audit, which holds `JOBS` and `HEAP`, sees
+        // both or neither; as far as the commit allows, so a refusal is the commit's; and the low mark is left for the holds of `JOBS` and
+        // the locks after it, which cannot charge, OD227 point 7)
         let mut jobs_g = crate::kmem::jobs();
         let jobs = jobs_g.jobs();
         let p = with_heaps(|h| {
-            let short = h.acct.shortfall(n);
-            if short > 0 {
-                if !CHARGED || jobs.charge_own(kcore::job::Own::Heap, short).is_ok() {
-                    let drawn = h.acct.drawn();
-                    h.acct.top_up(short);
-                    settle(h, drawn);
+            let want = h.acct.shortfall(n + HEADROOM_TARGET as u64);
+            if want > 0 {
+                let paid = if CHARGED {
+                    jobs.charge_own_upto(kcore::job::Own::Heap, want)
                 } else {
+                    want
+                };
+                let drawn = h.acct.drawn();
+                h.acct.top_up(paid);
+                settle(h, drawn);
+                if paid < want {
+                    HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+                }
+                if h.acct.headroom() < n {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -647,6 +665,50 @@ pub fn nofail<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     me.nofail_depth.fetch_sub(1, Ordering::Relaxed);
     r
+}
+
+/// Run `f`, which may ask the heap for a block above the stated order (`kcore::chunkvec::BLOCK_ORDER`, OD227 point 7): a buffer that lives for
+/// one call (a program's image or a segment's copy, a self-test's), never a table that grows with the system, which is a `ChunkVec` and asks
+/// for no block above it. Outside such a scope a debug kernel panics at a run above the stated order (`run_rules`). Interrupts are off for
+/// `f`, so the count is this hart's for the whole of it: wrap the allocation, not the work. Each use is counted by the docs check
+/// (`scripts/check_docs.py`), so the exceptions cannot grow silently.
+pub fn transient<R>(f: impl FnOnce() -> R) -> R {
+    irq::off(|| {
+        let me = crate::percpu::this();
+        me.transient_depth.fetch_add(1, Ordering::Relaxed);
+        let r = f();
+        me.transient_depth.fetch_sub(1, Ordering::Relaxed);
+        r
+    })
+}
+
+/// A debug kernel's checks of a run of `order` (for a request of `size` bytes), with interrupts off (OD227):
+///
+/// * point 7: no run above the stated order outside `transient`: the long-lived tables are in blocks of at most it (`ChunkVec`), so a larger
+///   run is a table that grows as one block, which a fragmented machine may not have room for although the commit has;
+/// * point 3: no class-R run larger than the headroom's low mark where this hart may not take `JOBS`: such a run is paid from the headroom
+///   alone, and the headroom is only kept above the low mark (`at_jobs`), so a larger one could be refused while the commit has room. Every
+///   run of the stated order or less fits (16 frames against 512).
+#[cfg(debug_assertions)]
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: a debug kernel's check of a kernel bug (the run's caller), never a user's doing
+fn run_rules(order: usize, size: usize) {
+    use kcore::chunkvec::{run_rule, RunBreak};
+    let transient = crate::percpu::this()
+        .transient_depth
+        .load(Ordering::Relaxed)
+        != 0;
+    match run_rule(order, transient, class_here() == Class::R, may_take_jobs(), HEADROOM_LOW) {
+        Ok(()) => {}
+        Err(RunBreak::AboveOrder) => panic!(
+            "a heap run of order {order} ({size} bytes) outside heap::transient: a table that grows as one block past the stated order (OD227 point 7) {}",
+            crate::Trace
+        ),
+        Err(RunBreak::BeyondHeadroom) => panic!(
+            "a heap run of {size} bytes where JOBS cannot be taken: larger than the headroom's low mark, it could be refused with room in the commit (OD227) {}",
+            crate::Trace
+        ),
+    }
 }
 
 #[global_allocator]

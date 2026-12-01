@@ -76,7 +76,7 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
 /// and kept here for the call to look up.
 #[derive(Default)]
 pub(super) struct KernelMachine {
-    cpu: Vec<(kcore::sched::Tid, u64)>,
+    cpu: kcore::chunkvec::ChunkVec<(kcore::sched::Tid, u64)>, // (one per thread of a process: in blocks of at most the stated order, OD227 point 7)
     current: u64,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
@@ -126,7 +126,7 @@ impl KernelMachine {
     /// Room in the list for `n` more times; `false` (and `no_memory`) when the heap refuses.
     #[inline(never)] // (the reservation's error stays out of `read_cpu`'s frame, KT13)
     fn room(&mut self, n: usize) -> bool {
-        let ok = self.cpu.try_reserve_exact(n).is_ok();
+        let ok = self.cpu.try_reserve(n).is_ok();
         self.no_memory |= !ok;
         ok
     }

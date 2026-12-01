@@ -68,9 +68,9 @@ fn commit_wake_held(sync: bool) {
         // (the scheduler's queues: class N, a wake cannot be refused)
         crate::heap::nofail(|| {
             if sync {
-                thread::wake_many_sync(&woken);
+                woken.slices().for_each(thread::wake_many_sync);
             } else {
-                thread::wake_many(&woken);
+                woken.slices().for_each(thread::wake_many);
             }
         });
         waits.recycle(woken);
@@ -135,7 +135,7 @@ fn cleanup_dead_held() {
             run_deferred_teardowns();
             return;
         }
-        for obj in dead.drain(..) {
+        for obj in dead.drain_all() {
             match obj {
                 // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
                 ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),

@@ -108,6 +108,9 @@ pub struct PerHart {
     pub mem_takes: [AtomicU64; 3],
     /// How deep this hart is inside `heap::nofail` (class N: the class-N reserve of frames may be used, KT9, OD223). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
+    /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
+    /// it). Touched with interrupts off.
+    pub transient_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
@@ -272,6 +275,7 @@ impl PerHart {
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             nofail_depth: AtomicU32::new(0),
+            transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),

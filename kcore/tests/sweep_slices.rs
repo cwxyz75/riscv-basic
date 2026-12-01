@@ -23,7 +23,7 @@ fn assert_reachable_is_alive(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
         let obj = reg.get(id).unwrap_or_else(|| {
             panic!("{ctx}: an object reachable from a handle was freed: {id:?}")
         });
-        obj.held(&mut work);
+        obj.held(&mut |r| work.push(r));
     }
 }
 

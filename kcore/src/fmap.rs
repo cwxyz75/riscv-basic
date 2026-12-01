@@ -14,6 +14,7 @@
     clippy::unreachable
 )] // INVARIANT: chunk and entry indices come from the map's own searches over non-empty chunks; counts are bounded by memory; a one-element vector is a one-element box
 
+use crate::chunkvec::ChunkVec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeBounds};
 
@@ -56,7 +57,9 @@ pub struct NoMem;
 /// An ordered map from `K` to `V` whose allocations are all in `reserve`.
 #[derive(Debug)]
 pub struct FMap<K, V> {
-    chunks: Vec<Vec<(K, V)>>,
+    /// The chunks in key order: the list itself in blocks of the stated order (OD227 point 7), so a map of a hundred thousand entries asks for
+    /// no block above 64 KiB.
+    chunks: ChunkVec<Vec<(K, V)>>,
     /// Empty chunks with room for `CHUNK` entries, for splits and the first insert.
     spare: Vec<Vec<(K, V)>>,
     len: usize,
@@ -76,7 +79,7 @@ type Pos = (usize, usize);
 impl<K, V> FMap<K, V> {
     pub const fn new() -> FMap<K, V> {
         FMap {
-            chunks: Vec::new(),
+            chunks: ChunkVec::new(),
             spare: Vec::new(),
             len: 0,
             short: 0,
@@ -223,24 +226,30 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         let (_, v) = self.chunks[ci].remove(i);
         self.len -= 1;
         if self.chunks[ci].is_empty() {
-            let c = self.chunks.remove(ci);
-            self.give_back(c);
+            if let Some(c) = self.chunks.remove(ci) {
+                self.give_back(c);
+            }
         } else {
-            // merge with the next chunk when both fit in half a chunk (keeps the chunk count within 4n / CHUNK + 1)
-            let half = CHUNK / 2;
-            if ci + 1 < self.chunks.len()
-                && self.chunks[ci].len() + self.chunks[ci + 1].len() <= half
-            {
-                let mut next = self.chunks.remove(ci + 1);
+            self.merge_at(ci);
+        }
+        Some(v)
+    }
+
+    /// Merge chunk `ci` with a neighbour when both fit in half a chunk (keeps the chunk count within 4n / CHUNK + 1). A frame of its own (KT13).
+    #[inline(never)]
+    fn merge_at(&mut self, ci: usize) {
+        let half = CHUNK / 2;
+        if ci + 1 < self.chunks.len() && self.chunks[ci].len() + self.chunks[ci + 1].len() <= half {
+            if let Some(mut next) = self.chunks.remove(ci + 1) {
                 self.chunks[ci].append(&mut next);
                 self.give_back(next);
-            } else if ci > 0 && self.chunks[ci - 1].len() + self.chunks[ci].len() <= half {
-                let mut cur = self.chunks.remove(ci);
+            }
+        } else if ci > 0 && self.chunks[ci - 1].len() + self.chunks[ci].len() <= half {
+            if let Some(mut cur) = self.chunks.remove(ci) {
                 self.chunks[ci - 1].append(&mut cur);
                 self.give_back(cur);
             }
         }
-        Some(v)
     }
 
     fn give_back(&mut self, mut c: Vec<(K, V)>) {
@@ -258,7 +267,7 @@ impl<K: Ord + Copy, V> FMap<K, V> {
     /// removals, where an allocation may be made. Best effort and never fails: if the smaller vector cannot be had, the room stays until the next
     /// `trim` or `reserve`.
     pub fn trim(&mut self) {
-        shrink(&mut self.chunks);
+        self.chunks.trim(MAX_RESERVE);
         shrink(&mut self.spare);
     }
 
