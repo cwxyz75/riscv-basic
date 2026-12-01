@@ -594,6 +594,19 @@ fn stack_map<M: PhysMem>(
             kcore::aspace::VmoError::Quota => Status::Quota,
             _ => Status::NoMemory,
         })?;
+    stack_map_made(t, f, vmo, (region, stack_len))
+}
+
+/// `stack_map`'s VMO `vmo`, made, mapped at `region` with its region record and page tables charged; on `Err` the VMO goes again. A frame of its
+/// own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most MAX_STACK
+#[inline(never)]
+fn stack_map_made<M: PhysMem>(
+    t: &mut crate::Process,
+    f: kcore::vmofam::Sec<'_, M>,
+    vmo: u64,
+    (region, stack_len): (u64, u64),
+) -> Result<u64, Status> {
     let perms = Perms {
         read: true,
         write: true,
@@ -602,7 +615,7 @@ fn stack_map<M: PhysMem>(
     };
     t.aspace
         .held_mut()
-        .set_region_limit(f.jobs.region_limit(t.job));
+        .set_region_limit(f.jobs.ledger().region_limit(t.job));
     let job = t.job;
     // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
     // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)

@@ -180,6 +180,30 @@ impl Record {
         }
     }
 
+    /// Drop a reference that is not the last: `Ok(true)` when the count fell (it was 2 or more), `Ok(false)` when it is 1 (nothing changed: the
+    /// last reference goes through [`Record::dec`], with the frame's return to the allocator). A compare-and-swap, as [`Record::inc`]. A count
+    /// above 1 falls with no lock (T311): no frame leaves its holders, and the audit of the two layers ("free in the allocator exactly when no
+    /// reference") cannot tell.
+    fn dec_shared(&self) -> Result<bool, FrameError> {
+        let mut n = self.refs();
+        loop {
+            match n {
+                0 => return Err(FrameError::NotAllocated),
+                1 => return Ok(false),
+                _ => {}
+            }
+            match self.refs.compare_exchange(
+                n,
+                n.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(true),
+                Err(now) => n = now,
+            }
+        }
+    }
+
     fn io_mark(&self) {
         let n = self.io.load(Ordering::Acquire);
         self.io.store(n.saturating_add(1), Ordering::Release);
@@ -210,6 +234,18 @@ pub trait FrameSource: Send {
     fn has_order(&self, order: usize) -> bool;
     /// The allocator's audit against `held` (is the frame in use above it?).
     fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), AuditError>;
+    /// A frame operation begins: a frame is about to leave the allocator for its first holder, or its last holder is about to give it back
+    /// (T311). The kernel's memory sections take `FRAME` here, for the operation alone, unless the hart holds it already; whether this took it
+    /// (passed to [`FrameSource::op_end`]). The default takes nothing.
+    fn op_begin(&mut self) -> bool {
+        false
+    }
+    /// The operation begun by [`FrameSource::op_begin`] ends, having moved `delta` frames out of the allocator (negative: back into it). With
+    /// `took`, the kernel publishes `delta` as its section's family's frames and lets `FRAME` go: the frames and their owner change in one
+    /// critical section, which the frame ledger's audit (J6) holds. The default does nothing.
+    fn op_end(&mut self, took: bool, delta: i64) {
+        let _ = (took, delta);
+    }
 }
 
 impl FrameSource for Palloc {
@@ -251,6 +287,21 @@ impl Records {
     }
 }
 
+/// Where the ranges live: the database's own (the host tests), or shared by every view of one database (the kernel's: `FrameDb::view`).
+enum Spans {
+    Own(Vec<(Pfn, usize, usize)>),
+    Shared(&'static [(Pfn, usize, usize)]),
+}
+
+impl Spans {
+    fn get(&self) -> &[(Pfn, usize, usize)] {
+        match self {
+            Spans::Own(v) => v,
+            Spans::Shared(s) => s,
+        }
+    }
+}
+
 /// The allocator the database takes from: its own (the host tests), or an outside one (the kernel's leaf, behind its lock).
 enum Source {
     Own(Palloc),
@@ -274,7 +325,7 @@ impl Source {
 
 pub struct FrameDb {
     /// The ranges, `(first frame, count, index of its first record)`.
-    spans: Vec<(Pfn, usize, usize)>,
+    spans: Spans,
     records: Records,
     source: Source,
 }
@@ -293,11 +344,25 @@ fn spans_of(ranges: &[(Pfn, usize)]) -> Vec<(Pfn, usize, usize)> {
         .collect()
 }
 
+/// The record of `pfn` in `records` over `spans` (borrowed apart from the source, which a frame operation holds at the same time).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + i is below the records' length (i is inside the range, checked)
+fn record_in<'r>(spans: &Spans, records: &'r Records, pfn: Pfn) -> Result<&'r Record, FrameError> {
+    for &(base, count, off) in spans.get() {
+        if let Some(i) = pfn.checked_sub(base).filter(|&i| i < count as u64) {
+            return records
+                .get()
+                .get(off + i as usize)
+                .ok_or(FrameError::NotManaged);
+        }
+    }
+    Err(FrameError::NotManaged)
+}
+
 impl FrameDb {
     /// A database over frames `base .. base + count`, all free, with its records and its own allocator on the heap (the host tests).
     pub fn new(base: Pfn, count: usize) -> FrameDb {
         FrameDb {
-            spans: alloc::vec![(base, count, 0)],
+            spans: Spans::Own(alloc::vec![(base, count, 0)]),
             records: Records::Heap((0..count).map(|_| Record::new()).collect()),
             source: Source::Own(Palloc::new(base, count)),
         }
@@ -316,7 +381,7 @@ impl FrameDb {
             return None;
         }
         Some(FrameDb {
-            spans: spans_of(ranges),
+            spans: Spans::Own(spans_of(ranges)),
             records: Records::Shared(records),
             source: Source::Own(palloc),
         })
@@ -337,10 +402,25 @@ impl FrameDb {
             return None;
         }
         Some(FrameDb {
-            spans: spans_of(ranges),
+            // (kept for good, as the records are: every view of this database shares them)
+            spans: Spans::Shared(spans_of(ranges).leak()),
             records: Records::Shared(records),
             source: Source::Outside(source),
         })
+    }
+
+    /// Another database over the same records and ranges with its own way to the allocator, `source` (T311: the kernel's memory sessions each
+    /// have one, whose frame operations take `FRAME` for themselves and publish what they move). Every view sees the same counts: the records are
+    /// atomics, and the allocator is the same leaf behind its own lock. `None` for a database that owns its ranges or records (the host's own).
+    pub fn view(&self, source: Box<dyn FrameSource>) -> Option<FrameDb> {
+        match (&self.spans, &self.records) {
+            (Spans::Shared(spans), Records::Shared(records)) => Some(FrameDb {
+                spans: Spans::Shared(spans),
+                records: Records::Shared(records),
+                source: Source::Outside(source),
+            }),
+            _ => None,
+        }
     }
 
     /// Entries of metadata (records, and the allocator's links) the ranges need: one a frame.
@@ -349,18 +429,8 @@ impl FrameDb {
     }
 
     /// The record of `pfn`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + i is below the records' length (i is inside the range, checked)
     fn record(&self, pfn: Pfn) -> Result<&Record, FrameError> {
-        for &(base, count, off) in &self.spans {
-            if let Some(i) = pfn.checked_sub(base).filter(|&i| i < count as u64) {
-                return self
-                    .records
-                    .get()
-                    .get(off + i as usize)
-                    .ok_or(FrameError::NotManaged);
-            }
-        }
-        Err(FrameError::NotManaged)
+        record_in(&self.spans, &self.records, pfn)
     }
 
     /// The free blocks of every range as `(first frame, order)`, lowest address first within each range (for tests and diagnostics). `None` for
@@ -394,20 +464,54 @@ impl FrameDb {
     /// up to a power of two and gives the unused tail straight back. `None` if no block that large is free.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the run lies inside one range of the allocator
     pub fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
-        let pfn = self.source.get_mut().alloc_contiguous(n)?;
-        for p in pfn..pfn + n as u64 {
-            let held = self.record(p).is_ok_and(Record::hold_sole);
-            debug_assert!(held, "frame {p} came from the allocator with references");
+        let FrameDb {
+            spans,
+            records,
+            source,
+        } = self;
+        let src = source.get_mut();
+        // (one frame operation: the frames leave the allocator and get their counts with nothing in between, T311)
+        let took = src.op_begin();
+        let got = src.alloc_contiguous(n);
+        if let Some(pfn) = got {
+            for p in pfn..pfn + n as u64 {
+                let held = record_in(spans, records, p).is_ok_and(Record::hold_sole);
+                debug_assert!(held, "frame {p} came from the allocator with references");
+            }
         }
-        Some(pfn)
+        src.op_end(took, if got.is_some() { n as i64 } else { 0 });
+        got
+    }
+
+    /// Hold the frame operation open across work of the caller's own (T311): the frames it takes and gives back meanwhile, and what it counts
+    /// of them, change in one critical section (the kernel's: `FRAME`, for a section's page tables, built or pruned and counted at once), and
+    /// none of them is published as a family's. Whether this took it, for [`FrameDb::frames_release`].
+    pub fn frames_hold(&mut self) -> bool {
+        self.source.get_mut().op_begin()
+    }
+
+    /// End a [`FrameDb::frames_hold`].
+    pub fn frames_release(&mut self, took: bool) {
+        self.source.get_mut().op_end(took, 0);
     }
 
     /// Take a free frame (reference count 1).
     pub fn alloc(&mut self) -> Option<Pfn> {
-        let pfn = self.source.get_mut().alloc(0)?;
-        let held = self.record(pfn).is_ok_and(Record::hold_sole);
-        debug_assert!(held, "frame {pfn} came from the allocator with references");
-        Some(pfn)
+        let FrameDb {
+            spans,
+            records,
+            source,
+        } = self;
+        let src = source.get_mut();
+        // (one frame operation, as `alloc_contiguous`)
+        let took = src.op_begin();
+        let got = src.alloc(0);
+        if let Some(pfn) = got {
+            let held = record_in(spans, records, pfn).is_ok_and(Record::hold_sole);
+            debug_assert!(held, "frame {pfn} came from the allocator with references");
+        }
+        src.op_end(took, i64::from(got.is_some()));
+        got
     }
 
     /// Add a reference to an allocated frame.
@@ -417,12 +521,28 @@ impl FrameDb {
 
     /// Drop a reference; `Ok(true)` if that freed the frame. The count is cleared before the frame goes back to the allocator, so the
     /// frame is never on the free lists with a reference.
+    ///
+    /// A count above 1 falls with no frame operation (`Record::dec_shared`); the last reference's fall and the frame's return to the allocator are
+    /// one (`FrameSource::op_begin`, T311).
     pub fn dec(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
-        let freed = self.record(pfn)?.dec()?;
-        if freed {
-            self.source.get_mut().free(pfn, 0);
+        let FrameDb {
+            spans,
+            records,
+            source,
+        } = self;
+        let r = record_in(spans, records, pfn)?;
+        if r.dec_shared()? {
+            return Ok(false);
         }
-        Ok(freed)
+        let src = source.get_mut();
+        let took = src.op_begin();
+        // (the count may have risen since `dec_shared` saw 1: `dec` takes it down by one whatever it is now)
+        let freed = r.dec();
+        if freed == Ok(true) {
+            src.free(pfn, 0);
+        }
+        src.op_end(took, if freed == Ok(true) { -1 } else { 0 });
+        freed
     }
 
     /// A device mapping names the frame (IOMMU6, debug builds: the mark is checked by `dec`, which must never free a marked frame).

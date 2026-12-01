@@ -381,7 +381,7 @@ fn release<E: IoEnv>(e: &mut E, rel: Released) {
                 db: &mut f.mm.db,
                 mem: p,
             },
-            f.jobs,
+            f.jobs.ledger(),
         );
     });
 }
@@ -627,7 +627,7 @@ fn map_resolve<M: PhysMem>(
     if d.destroyed {
         return Err(Status::BadState);
     }
-    let charge = map_hold(f.jobs, f.vmos, d.job, (vmo, first, pages))?;
+    let charge = map_hold(f.jobs.ledger(), f.vmos, d.job, (vmo, first, pages))?;
     Ok((DomainId::from_raw(d.domain), d.job, vmo, charge))
 }
 
@@ -779,7 +779,7 @@ fn undo_hold<E: IoEnv>(e: &mut E, (vmo, first, pages): (u64, u64, u64), charge: 
     mark(e, vmo, first, pages, false);
     e.mem(|m, _| {
         let f = m.fam(vmo);
-        charge.refund(f.jobs);
+        charge.refund(f.jobs.ledger());
         let released = f.vmos.release(f.mm, f.jobs, vmo);
         debug_assert!(released.is_ok(), "the map's hold");
     });

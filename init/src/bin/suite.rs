@@ -355,7 +355,9 @@ fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
 /// threads: the threads of one process take its address-space lock before any family's, which would keep them apart whatever the families
 /// did. The control: the same four processes on one VMO do find its lock taken (required at two harts or more; at one hart a spin lock is
 /// never found taken, as no section is preempted). The ledger's audit balances before, while the workers run, between and after
-/// (`debug_stat` 230), and at the end every family's cell that went is freed (250 meets 249).
+/// (`debug_stat` 230), and at the end every family's cell that went is freed (250 meets 249). T311: the waits for `JOBS` and `FRAME` while the
+/// four unrelated families work are counted (`debug_stat` 266 to 269), and no fault's section waits for `JOBS` (267: a fresh page's fault
+/// charges nothing and credits nothing, so it never reaches the ledger).
 fn unrelated_families_do_not_contend() -> Outcome {
     let harts = job_use(root_job()?, 7)?.0;
     ensure_eq!(sys::debug_stat(230), 0, "the audit before");
@@ -377,7 +379,29 @@ fn unrelated_families_do_not_contend() -> Outcome {
             "four VMOs made {} families, not four",
             sys::debug_stat(249).wrapping_sub(families)
         );
+        let waits0 = [266, 267, 268, 269].map(sys::debug_stat);
+        let fault_takes0 = sys::debug_stat(264);
         run_family_workers(vmos, 64)?;
+        let waits = [266, 267, 268, 269].map(sys::debug_stat);
+        let waits = [
+            waits[0].wrapping_sub(waits0[0]),
+            waits[1].wrapping_sub(waits0[1]),
+            waits[2].wrapping_sub(waits0[2]),
+            waits[3].wrapping_sub(waits0[3]),
+        ];
+        println!(
+            "families: waits for JOBS {} (faults' {}), for FRAME {} (faults' {}); faults' takes of JOBS {}",
+            waits[0],
+            waits[1],
+            waits[2],
+            waits[3],
+            sys::debug_stat(264).wrapping_sub(fault_takes0)
+        );
+        ensure_eq!(
+            waits[1],
+            0,
+            "waits for JOBS by the four unrelated families' faults"
+        );
         let spins = vmos.map(family_spins_of);
         ensure_eq!(
             spins,
@@ -425,6 +449,181 @@ fn unrelated_families_do_not_contend() -> Outcome {
         );
         nap(10)?;
     }
+    Ok(())
+}
+
+/// T311 (OD224 Q2(a), OD231): a page fault on committed memory takes neither `JOBS` nor `FRAME`. A VMO with one committed page in each 64 KiB
+/// window (each committed by a call, before it is mapped) is mapped, and each attempt reads a page of a window not touched yet: the fault maps
+/// the VMO's frame (and fault-around its committed neighbours, none) under its family's lock alone, with no take of `JOBS` or `FRAME` on the
+/// faulting hart (`debug_stat` 241 to 243). The positive control: a write fault that takes over the frame of a hidden node (a SNAPSHOT's, whose
+/// other child has a copy of its own) credits the node's job, so it takes `JOBS`, and is counted as a fault's take (`debug_stat` 264). No
+/// fault charges anything (265 stays 0), and the ledger's audit balances after (230).
+fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
+    const WINDOW: u64 = 16; // (pages of a fault-around window, 64 KiB)
+    const WINDOWS: u64 = 12;
+    let me = me()?;
+    let byte = [1u8];
+    let v = vmo(WINDOW * WINDOWS)?;
+    for w in 0..WINDOWS {
+        ensure_eq!(
+            st(sys::vmo_write(v, w * WINDOW * 4096, byte.as_ptr(), 1)),
+            Some(S::Ok),
+            "commit a page of window {w}"
+        );
+    }
+    let at = map_anywhere(
+        me,
+        v,
+        WINDOW * WINDOWS * 4096,
+        PF_R | PF_W,
+        "the committed VMO",
+    );
+    let r = at.and_then(|at| {
+        let mut next = 0u64;
+        let d = mem_takes_of(
+            || {
+                ensure!(next < WINDOWS, "out of untouched windows");
+                let va = at + next * WINDOW * 4096;
+                next += 1;
+                // SAFETY: inside the mapping just made, readable.
+                let b = unsafe { core::ptr::read_volatile(va as *const u8) };
+                ensure_eq!(b, 1, "the committed page reads what the call wrote");
+                Ok(())
+            },
+            |d| d[1] == 0 && d[2] == 0 && d[0] > 0,
+        )?;
+        println!("fault on committed memory: takes of VMO, JOBS, FRAME {d:?}");
+        ensure!(
+            d[0] > 0,
+            "the fault took no family lock: no fault was counted ({d:?})"
+        );
+        ensure_eq!(d[1], 0, "takes of JOBS by a fault on committed memory");
+        ensure_eq!(d[2], 0, "takes of FRAME by a fault on committed memory");
+        let _ = sys::process_unmap(me, at);
+        Ok(())
+    });
+    sys::handle_close(v);
+    r?;
+    // a first touch of committed memory: the VMO is charged its whole size when made (OD192), so a write fault on a page it has no frame for
+    // takes FRAME for the frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS
+    let fresh = vmo(WINDOW * WINDOWS)?;
+    let at = map_anywhere(
+        me,
+        fresh,
+        WINDOW * WINDOWS * 4096,
+        PF_R | PF_W,
+        "the untouched VMO",
+    );
+    let r = at.and_then(|at| {
+        let mut next = 0u64;
+        let d = mem_takes_of(
+            || {
+                ensure!(next < WINDOWS, "out of untouched windows");
+                let va = at + next * WINDOW * 4096;
+                next += 1;
+                // SAFETY: inside the mapping just made, writable.
+                unsafe { core::ptr::write_volatile(va as *mut u8, 4) };
+                Ok(())
+            },
+            |d| d[1] == 0 && d[2] >= 1 && d[0] > 0,
+        )?;
+        println!("first touch of committed memory: takes of VMO, JOBS, FRAME {d:?}");
+        ensure_eq!(
+            d[1],
+            0,
+            "takes of JOBS by a first touch of committed memory"
+        );
+        ensure!(
+            d[2] >= 1,
+            "a first touch took no FRAME: no frame was made ({d:?})"
+        );
+        let _ = sys::process_unmap(me, at);
+        Ok(())
+    });
+    sys::handle_close(fresh);
+    r?;
+    // the positive control: a takeover credits, so it takes JOBS (once, on the faulting hart, at the least an attempt reads)
+    let src = vmo(WINDOW * WINDOWS)?;
+    let r = (|| {
+        for w in 0..WINDOWS {
+            ensure_eq!(
+                st(sys::vmo_write(src, w * WINDOW * 4096, byte.as_ptr(), 1)),
+                Some(S::Ok),
+                "commit a page of the source's window {w}"
+            );
+        }
+        let c = ok(
+            sys::vmo_create_child(
+                src,
+                0,
+                WINDOW * WINDOWS * 4096,
+                0,
+                rt::abi::child_flags::SNAPSHOT,
+            ),
+            "a SNAPSHOT child",
+        )?
+        .a1 as u64;
+        // (the source writes a copy of its own of each page: the child is then the only one that sees the hidden node's frame, and its write
+        // takes the frame over rather than copying it)
+        let two = [2u8];
+        for w in 0..WINDOWS {
+            ensure_eq!(
+                st(sys::vmo_write(src, w * WINDOW * 4096, two.as_ptr(), 1)),
+                Some(S::Ok),
+                "the source's own copy of window {w}"
+            );
+        }
+        let at = map_anywhere(me, c, WINDOW * WINDOWS * 4096, PF_R | PF_W, "the child");
+        let r = at.and_then(|at| {
+            let takes0 = sys::debug_stat(264);
+            let mut next = 0u64;
+            let d = mem_takes_of(
+                || {
+                    ensure!(next < WINDOWS, "out of untouched windows");
+                    let va = at + next * WINDOW * 4096;
+                    next += 1;
+                    // SAFETY: inside the child's mapping, writable.
+                    unsafe { core::ptr::write_volatile(va as *mut u8, 3) };
+                    // SAFETY: as above.
+                    let b = unsafe { core::ptr::read_volatile(va as *const u8) };
+                    ensure_eq!(b, 3, "the child sees its write");
+                    Ok(())
+                },
+                |d| d[1] == 1,
+            )?;
+            let takes = sys::debug_stat(264).wrapping_sub(takes0);
+            println!("takeover: takes of VMO, JOBS, FRAME {d:?}; faults' takes of JOBS {takes}");
+            ensure_eq!(d[1], 1, "takes of JOBS by a fault that takes a frame over");
+            ensure!(
+                takes >= 1,
+                "the takeovers were not counted as faults' takes of JOBS"
+            );
+            let _ = sys::process_unmap(me, at);
+            Ok(())
+        });
+        sys::handle_close(c);
+        r
+    })();
+    sys::handle_close(src);
+    r?;
+    ensure_eq!(
+        sys::debug_stat(265),
+        0,
+        "charges made by page faults since boot"
+    );
+    nap(10)?;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    Ok(())
+}
+
+/// T311 (OD224 Q2(a)): no page fault charged anything over the whole suite (`debug_stat` 265, the charges made by faults' sections since boot).
+/// Run after every other test, outside the list.
+fn no_page_fault_charged_anything() -> Outcome {
+    ensure_eq!(
+        sys::debug_stat(265),
+        0,
+        "charges made by page faults over the suite"
+    );
     Ok(())
 }
 
@@ -27983,6 +28182,10 @@ pub fn app_main() -> i32 {
             unrelated_families_do_not_contend,
         ),
         (
+            "a_fault_on_committed_memory_takes_no_jobs",
+            a_fault_on_committed_memory_takes_no_jobs,
+        ),
+        (
             "process_suspend_stops_a_spinner_and_resume_restarts_it",
             process_suspend_stops_a_spinner_and_resume_restarts_it,
         ),
@@ -29091,11 +29294,18 @@ pub fn app_main() -> i32 {
             }
         }
     }
+    // (after every test: a fault that charged anywhere in the suite)
+    if !timed(
+        "no_page_fault_charged_anything",
+        no_page_fault_charged_anything,
+    ) {
+        failed += 1;
+    }
     println!("iofaults: suite {}", sys::debug_stat(150) - suite_faults);
     println!(
         "init: {} of {} user tests failed",
         failed,
-        tests.len() + LUA_UPSTREAM.len()
+        tests.len() + LUA_UPSTREAM.len() + 1
     );
     failed
 }

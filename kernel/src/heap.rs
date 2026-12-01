@@ -180,12 +180,9 @@ fn class_for(paid: Paid, class: Class) -> Class {
 }
 
 /// Is a promised build under way on this hart (OD228)? The counters' own reading (`debug_stat` 260), apart from `promised_here`, which decides
-/// how a take is paid. Interrupts are off.
+/// how a take is paid (the same test). Interrupts are off.
 fn building_here() -> bool {
-    kcore::pagemap::building_promised()
-        && crate::percpu::this()
-            .held
-            .with(|h| h.holds(klock::Class::Jobs))
+    promised_here()
 }
 
 /// `n` frames were taken while a promised build was under way on this hart (`build`), paid as `paid`: counted (`debug_stat` 261, 262).
@@ -323,13 +320,14 @@ pub(crate) fn is_class_n() -> bool {
             .with(|h| h.holds_either(klock::Class::Tt, klock::Class::Rq))
 }
 
-/// Is the allocation on this hart a promised build (OD228): the build of an index leaf a VMO's job paid for ahead (`kcore::pagemap::
-/// promised_build`), which only the hart that holds `JOBS` makes? Interrupts are off.
+/// Is the allocation on this hart a promised build (OD228): the build of an index leaf a VMO's job paid for ahead? A memory session's build
+/// marks its hart (`PerHart::promise_build`, T311: builds of unrelated families run at once, each under its own family's lock and without
+/// `JOBS`); a build through the ledger itself (a holder of `JOBS` that passes `Jobs`, `kcore::pagemap::promised_build`, as the kernel's own
+/// family's self-tests do) is the one the hart that holds `JOBS` makes. Interrupts are off.
 fn promised_here() -> bool {
-    kcore::pagemap::building_promised()
-        && crate::percpu::this()
-            .held
-            .with(|h| h.holds(klock::Class::Jobs))
+    let me = crate::percpu::this();
+    me.promise_build.load(Ordering::Relaxed) != 0
+        || (kcore::pagemap::building_promised() && me.held.with(|h| h.holds(klock::Class::Jobs)))
 }
 
 /// The class of an allocation on this hart now. Interrupts are off.
@@ -1065,11 +1063,11 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     }
 }
 
-/// The end of a memory section (`vmofam`, with `JOBS` held and nothing after it but `FRAME`; OD228): the commit the section charged for promised
-/// index leaves (`Jobs::take_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs are now
-/// promised (`promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the headroom is
-/// settled as `at_jobs` would settle it.
-pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
+/// The end of a memory section that holds `JOBS` (`vmofam`, nothing after it held but `FRAME`; OD228): the commit the section charged for
+/// promised index leaves (`Jobs::take_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs
+/// are now promised (`vmofam::promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the
+/// headroom is settled as `at_jobs` would settle it.
+pub fn at_section_end(jobs: &mut kcore::job::Jobs) {
     if !READY.load(Ordering::Relaxed) {
         return;
     }
@@ -1077,15 +1075,38 @@ pub fn at_section_end(jobs: &mut kcore::job::Jobs, promised_bytes: u64) {
     with_heaps(|h| {
         let drawn = h.acct.drawn();
         h.acct.grant(jobs.take_heap_grant());
-        h.acct.set_promised(
-            kcore::pagemap::promise_frames(promised_bytes)
-                .saturating_add(kcore::heapacct::PROMISE_SLACK),
-        );
-        PROMISE_MOVED.store(false, Ordering::Relaxed);
+        set_promised_in(h);
         settle(h, drawn);
     });
     at_jobs(jobs);
     irq::restore(was);
+}
+
+/// The end of a memory section that did not take `JOBS` but whose promises moved (a fault built a promised leaf, T311): the promised part set
+/// as `at_section_end` sets it, under `HEAP` alone (a section without `JOBS` charged no grant).
+pub fn at_section_end_unledgered() {
+    if !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let was = irq::save_and_disable();
+    with_heaps(|h| {
+        let drawn = h.acct.drawn();
+        set_promised_in(h);
+        settle(h, drawn);
+    });
+    irq::restore(was);
+}
+
+/// The promised part set from the families' promises (`vmofam::promised_bytes`), read here under `HEAP`: sections of unrelated families end
+/// at once (T311), and the last to set it reads every change published before (each section publishes its family's promise before it sets
+/// the part), so the part never ends below what the promises need. A setting that reads a promise not yet lowered by a build under way keeps
+/// that build's share once more, until its own section's end: more promised headroom, never less.
+fn set_promised_in(h: &mut Heaps) {
+    h.acct.set_promised(
+        kcore::pagemap::promise_frames(crate::vmofam::promised_bytes())
+            .saturating_add(kcore::heapacct::PROMISE_SLACK),
+    );
+    PROMISE_MOVED.store(false, Ordering::Relaxed);
 }
 
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`

@@ -257,12 +257,198 @@ impl FrameSource for KernelLeaf {
     }
 }
 
+/// A memory section's way to the leaf (T311, OD231): the leaf as [`KernelLeaf`] reaches it, and a **frame operation** of its own. A frame that
+/// leaves the leaf for its first holder, or whose last holder gives it back, is one operation under `FRAME` (`FrameSource::op_begin`), which
+/// this source takes for the operation alone unless the hart holds it already (a section that took it for its whole run, `Session::mm`, or a
+/// holder of `kmem::frames()`); and an operation that took it publishes the frames it moved as the open section's family's
+/// (`vmofam::frames_moved`) before it lets `FRAME` go. So the frame ledger's audit, which holds `FRAME`, finds every frame the leaf handed
+/// out owned by a family's published count or by the terms it reads apart (tables, stacks, the heap), whatever the sections are doing.
+/// A reference taken or dropped that is not the first or the last needs no operation (the records are atomics).
+pub(crate) struct SectionLeaf;
+
+/// The guard of the frame operation under way on each hart (`SectionLeaf::op_begin` to `op_end`). A slot is touched only by its own hart,
+/// with `FRAME` held from the store to the take, so interrupts are off throughout.
+struct OpSlot(core::cell::UnsafeCell<Option<FrameHeld>>);
+
+// SAFETY: each slot is used by one hart only (its index), with interrupts off while it holds a guard (above); no two harts reach one slot.
+unsafe impl Sync for OpSlot {}
+
+static OP_HELD: [OpSlot; crate::percpu::MAX_HARTS] =
+    [const { OpSlot(core::cell::UnsafeCell::new(None)) }; crate::percpu::MAX_HARTS];
+
+/// This hart's slot in [`OP_HELD`].
+#[allow(clippy::expect_used)] // INVARIANT: a hart's index is below MAX_HARTS
+fn op_slot() -> &'static OpSlot {
+    OP_HELD
+        .get(crate::percpu::this().index.load(Ordering::Relaxed))
+        .expect("a hart index below MAX_HARTS")
+}
+
+impl FrameSource for SectionLeaf {
+    fn alloc(&mut self, order: usize) -> Option<Pfn> {
+        KernelLeaf.alloc(order)
+    }
+    fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
+        KernelLeaf.alloc_contiguous(n)
+    }
+    fn free(&mut self, pfn: Pfn, order: usize) {
+        KernelLeaf.free(pfn, order);
+    }
+    fn total(&self) -> usize {
+        KernelLeaf.total()
+    }
+    fn free_count(&self) -> usize {
+        KernelLeaf.free_count()
+    }
+    fn has_order(&self, order: usize) -> bool {
+        KernelLeaf.has_order(order)
+    }
+    fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), kcore::buddy::AuditError> {
+        KernelLeaf.audit(held)
+    }
+    fn op_begin(&mut self) -> bool {
+        if FRAMES.held_by_this_hart() {
+            return false;
+        }
+        let g = FrameHeld::take_counted();
+        // SAFETY: this hart's slot (`OpSlot`), empty (an operation never begins inside another: the hart does not hold `FRAME`, checked above,
+        // and a slot holds a guard only while the hart holds `FRAME`); interrupts are off from here, `FRAME` being held.
+        unsafe { *op_slot().0.get() = Some(g) };
+        true
+    }
+    fn op_end(&mut self, took: bool, delta: i64) {
+        if !took {
+            return;
+        }
+        if delta != 0 {
+            crate::vmofam::frames_moved(delta);
+        }
+        // SAFETY: as in `op_begin`: this hart's slot, which holds the guard `op_begin` stored (`took`); interrupts are off until it drops.
+        let g = unsafe { (*op_slot().0.get()).take() };
+        drop(g);
+    }
+}
+
+/// The frame database as each hart's memory sections reach it (T311): a view over the same records and leaf with a [`SectionLeaf`], one a hart,
+/// made by `init` (the source is a unit: no allocation), kept here rather than in every session (KT13: a session is a local of many frames).
+/// A slot is claimed by the section that uses it (`section_mm_claim`, with its family's lock or `FRAME` held, so interrupts are off on its hart)
+/// and given back at the section's end.
+struct MmSlot {
+    mm: core::cell::UnsafeCell<Option<Mm<DirectMap>>>,
+    claimed: core::sync::atomic::AtomicBool,
+}
+
+// SAFETY: a slot's view is reached only through `section_mm`, by its own hart, while that hart's claim on it holds (`section_mm_claim`, which
+// refuses a second claim): no two references to one view exist; `init` writes every slot once, on the boot hart before any other hart runs.
+unsafe impl Sync for MmSlot {}
+
+static SECTION_MM: [MmSlot; crate::percpu::MAX_HARTS] = [const {
+    MmSlot {
+        mm: core::cell::UnsafeCell::new(None),
+        claimed: core::sync::atomic::AtomicBool::new(false),
+    }
+}; crate::percpu::MAX_HARTS];
+
+/// This hart's slot in [`SECTION_MM`].
+#[allow(clippy::expect_used)] // INVARIANT: a hart's index is below MAX_HARTS
+fn mm_slot() -> &'static MmSlot {
+    SECTION_MM
+        .get(crate::percpu::this().index.load(Ordering::Relaxed))
+        .expect("a hart index below MAX_HARTS")
+}
+
+/// A memory section's claim on its hart's section view (`section_mm_claim`): neither `Copy` nor `Clone` nor `Send`, so at most one exists on a hart
+/// (a second claim panics), it stays on that hart, and the view (`section_mm`) is reached only by borrowing it.
+pub(crate) struct SectionClaim {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+/// Claim this hart's section view for a memory section (its family's lock or `FRAME` is held: interrupts are off, so the claim stays on this
+/// hart until `section_mm_release`). Two claims at once on one hart would be two mutable views of one value: refused with a panic.
+pub(crate) fn section_mm_claim() -> SectionClaim {
+    let was = mm_slot().claimed.swap(true, Ordering::Relaxed);
+    assert!(!was, "two memory sections at once on one hart");
+    SectionClaim {
+        _not_send: core::marker::PhantomData,
+    }
+}
+
+/// Give this hart's section view back (the section's end, before its locks go): the claim is consumed.
+pub(crate) fn section_mm_release(claim: SectionClaim) {
+    let SectionClaim { _not_send: _ } = claim;
+    mm_slot().claimed.store(false, Ordering::Relaxed);
+}
+
+/// This hart's section view, for the section that holds `_claim`, for as long as the claim is borrowed (the claim is consumed only by
+/// `section_mm_release`, so no reference outlives it).
+#[allow(clippy::expect_used)] // INVARIANT: `init` filled every slot before any session (boot order)
+pub(crate) fn section_mm(_claim: &mut SectionClaim) -> &mut Mm<DirectMap> {
+    let slot = mm_slot();
+    assert!(
+        slot.claimed.load(Ordering::Relaxed),
+        "a section's view reached without its claim"
+    );
+    // SAFETY: this hart's slot, claimed by the caller's section (checked above; a second claim on this hart panics, and the claim is a token
+    // that is neither copied nor sent), with interrupts off while the claim holds (the family's lock or `FRAME` is held), so this is the only
+    // reference; it borrows the claim (`_claim`), which `section_mm_release` consumes only after every borrow of it has ended.
+    unsafe { (*slot.mm.get()).as_mut() }.expect("kmem::init made the views")
+}
+
+/// Waits for `FRAME` (T311, `debug_stat` 268) by the frame operations of memory sections and by their whole-run takes, and those of them in a
+/// page fault's section (269).
+static FRAME_WAITS: AtomicU64 = AtomicU64::new(0);
+static FRAME_WAITS_FAULT: AtomicU64 = AtomicU64::new(0);
+/// Waits for `JOBS` (T311, `debug_stat` 266) by `kmem::jobs()` and the memory sections' ledger, and those of them by a page fault's section's
+/// ledger (267: a copy-on-write takeover's or a merge's credit; the heap's own takes inside a fault, a headroom top-up, are not the fault's).
+static JOBS_WAITS: AtomicU64 = AtomicU64::new(0);
+static JOBS_WAITS_FAULT: AtomicU64 = AtomicU64::new(0);
+
+/// Count a wait for `JOBS` or `FRAME` (`frame`), and a page fault's (`in_fault`) apart.
+fn note_wait(frame: bool, in_fault: bool) {
+    let (all, fault) = if frame {
+        (&FRAME_WAITS, &FRAME_WAITS_FAULT)
+    } else {
+        (&JOBS_WAITS, &JOBS_WAITS_FAULT)
+    };
+    all.fetch_add(1, Ordering::Relaxed);
+    if in_fault {
+        fault.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The waits for `JOBS` and `FRAME` since boot: `(JOBS, JOBS in faults, FRAME, FRAME in faults)` (`debug_stat` 266 to 269).
+pub fn lock_waits() -> (u64, u64, u64, u64) {
+    (
+        JOBS_WAITS.load(Ordering::Relaxed),
+        JOBS_WAITS_FAULT.load(Ordering::Relaxed),
+        FRAME_WAITS.load(Ordering::Relaxed),
+        FRAME_WAITS_FAULT.load(Ordering::Relaxed),
+    )
+}
+
+/// Take `JOBS`, counting a wait (`lock_waits`), a page fault's section's ledger's (`fault`) apart.
+#[track_caller]
+pub(crate) fn jobs_lock(fault: bool) -> Held<'static, kcore::job::Jobs> {
+    if let Some(g) = JOBS.try_lock() {
+        return g;
+    }
+    note_wait(false, fault);
+    JOBS.lock()
+}
+
 /// The guard of `FRAME`.
 pub(crate) struct FrameHeld(Held<'static, Mm<DirectMap>>);
 
 impl FrameHeld {
-    /// Take `FRAME`.
-    pub(crate) fn take() -> FrameHeld {
+    /// Take `FRAME`, counting a wait (`lock_waits`): a memory section's takes.
+    pub(crate) fn take_counted() -> FrameHeld {
+        if let Some(g) = FRAMES.try_lock() {
+            return FrameHeld(g);
+        }
+        note_wait(
+            true,
+            crate::percpu::this().mem_fault.load(Ordering::Relaxed),
+        );
         FrameHeld(FRAMES.lock())
     }
     /// The frame database and the physical memory, borrowed from the guard.
@@ -548,7 +734,7 @@ impl JobsRef {
 /// Take `JOBS` alone (not inside `get`'s three locks: taking it again would be a recursive take).
 #[track_caller]
 pub fn jobs() -> JobsRef {
-    let mut g = JOBS.lock();
+    let mut g = jobs_lock(false);
     if let Some(j) = g.as_mut() {
         crate::heap::at_jobs(j); // (OD227: the heap's headroom settled with this hold, if it is low)
     }
@@ -881,6 +1067,15 @@ pub fn init() {
     )
     .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());
+    for slot in &SECTION_MM {
+        // SAFETY: boot, one hart, before any session: nothing reaches the slots yet (`MmSlot`).
+        unsafe {
+            *slot.mm.get() = mm
+                .db
+                .view(alloc::boxed::Box::new(SectionLeaf))
+                .map(|db| Mm { db, mem: DirectMap })
+        };
+    }
     *FRAMES.lock() = Some(mm);
     // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
     crate::vmofam::init(zero, dma_cap);
