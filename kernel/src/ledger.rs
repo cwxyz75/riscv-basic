@@ -3,7 +3,7 @@
 //!
 //! **The physical side** (`in_use`): the frames the leaf allocator has handed out and not been given back, less the ones in the harts'
 //! frame caches (free). They are held by the VMOs (plain, hidden, dying, detached, and DMA), the page tables of the processes and the
-//! kernel's own table, the kernel stacks' pages, the heap (grown pages and slabs) and the IOMMU's structures; one more term, the
+//! kernel's own table, the kernel stacks' pages, the heap (slabs and runs) and the IOMMU's structures; one more term, the
 //! `baseline`, is what boot left that none of those count (read once, before the first process runs).
 //!
 //! **The charged side** (the root job's usage, which holds every job's, and the ledger's own account of kernel frames): `Pages` is the pages the VMOs
@@ -13,7 +13,7 @@
 //! stack of each user thread are kernel memory: their jobs pay for them in kernel bytes, and their frames are the ledger's `kernel_frames`, inside
 //! the commit (`Jobs::charge_frames`, OD152, T254), and so are a domain's IOMMU frames, its root, MSI table and page tables (`Jobs::io_frames`,
 //! T255). The kernel's own memory is charged against the commit too, as the kernel's own accounts (T255, OD216, NT's non-paged pool): the heap's
-//! frames (`Own::Heap`: grown pages, slabs, and the headroom charged ahead of the slabs' frames, OD225), the IOMMU's directory pages and interrupt files (`Own::Io`), and the kernel stacks no user
+//! frames (`Own::Heap`: slabs and runs, and the headroom charged ahead of them, OD225, less what the heap drew from the class-N reserve, OD223), the IOMMU's directory pages and interrupt files (`Own::Io`), and the kernel stacks no user
 //! thread pays for (`Jobs::stack_own`: free slots and kernel threads' stacks). The machine commits no more than its commit limit (RAM less the
 //! kernel's reserve, `init`, `kcore::limits::kernel_reserve_frames`), all of these together, so every page charged can be backed.
 //!
@@ -31,17 +31,18 @@
 //! * **L6, the kernel frames jobs pay for are their stacks, tables and IOMMU frames** (T254, T255): `kernel_frames == table_charge + 4 * threads +
 //!   io_frames`, which is to say the kernel bytes charged for them are exactly their frames (each is `FRAME_BYTES` of kernel bytes with its frame of
 //!   commit).
-//! * **L7, the kernel's own charge is its frames** (T255): `own(Heap) == heap + headroom` (the heap's grown pages and slabs, and the headroom
-//!   charged ahead of the slabs' frames, OD225) and the stack frames the job ledger counts are the frames the stack slots hold
+//! * **L7, the kernel's own charge is its frames** (T255): `own(Heap) == heap + headroom - drawn` (the heap's slabs and runs, the headroom
+//!   charged ahead of them, OD225, less the frames it drew from the class-N reserve, which are outside the commit, OD223) and the stack frames the job ledger counts are the frames the stack slots hold
 //!   (`stack_frames == kstack`).
 //! * **L3, a process's tables are exactly its charge**: the table frames a live process holds are its root and the tables its regions need, which it counts
 //!   as it builds them and its job is charged for (T297); a process on its way out holds that many (counted when it left the process table) until it
 //!   starts freeing them in slices, and no more after.
 //! * **L4, every committed page can be backed** (enforced, T255): the pages committed and not yet backed by a frame (`Jobs::committed`: `pages_used`,
-//!   `kernel_frames` and the kernel's own charge, less the frames VMOs, DMA VMOs, process tables, kernel stacks, the heap and the IOMMU hold) are at
-//!   most the free frames (the heap's headroom is such a charge: commit with a free frame behind it). No VMO's frames pass what the VMOs are charged (`vmo <= charged`), and the IOMMU holds no frame its jobs or the kernel's
+//!   `kernel_frames` and the kernel's own charge, less the frames VMOs, DMA VMOs, process tables, kernel stacks, the heap (less what it drew from
+//!   the class-N reserve) and the IOMMU hold) are at most the free frames (the heap's headroom is such a charge: commit with a free frame behind it). No VMO's frames pass what the VMOs are charged (`vmo <= charged`), and the IOMMU holds no frame its jobs or the kernel's
 //!   own account did not pay for (`iommu <= io_frames + own(Io)`; a charge may come before its frame, never after). What is outside the commit is
-//!   the kernel's table (the windows' page tables), the harts' frame caches and what boot left: they fit in the reserve.
+//!   the kernel's table (the stack window's page tables), the harts' frame caches, what boot left and the class-N reserve: they fit in the
+//!   reserve.
 //!
 //! The kernel's heap is in bytes, not frames, and its high-water and retained capacity make an absolute bound meaningless; what each kind of
 //! record holds is charged (`kcore::job::THREAD_RECORD_BYTES` and the like) and the suite's `kernel_records_are_charged_for_what_they_hold`
@@ -83,8 +84,10 @@ pub struct Terms {
     pub committed: u64,
     /// The kernel's own charge for the heap (`Own::Heap`), and for the IOMMU (`Own::Io`).
     pub heap_charge: u64,
-    /// The heap's charged headroom (`heap::headroom`, OD225): frames of `Own::Heap` no slab holds yet.
+    /// The heap's charged headroom (OD225): frames of `Own::Heap` no slab or run holds yet.
     pub headroom: u64,
+    /// The heap's frames drawn from the class-N reserve, uncharged (OD223).
+    pub drawn: u64,
     pub own_io: u64,
     /// The IOMMU frames jobs pay for (`Jobs::io_frames`, inside `kernel_frames`).
     pub io_frames: u64,
@@ -114,6 +117,7 @@ impl Terms {
         committed: 0,
         heap_charge: 0,
         headroom: 0,
+        drawn: 0,
         own_io: 0,
         io_frames: 0,
         stack_frames: 0,
@@ -245,8 +249,8 @@ fn read_dying(t: &mut Terms) {
 /// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms, s: &ksys::UserState) {
-    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, the heap window not grown, no family's section
-    // half-published, T305 B, and no slab refilled or emptied, T271)
+    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, no family's section half-published, T305 B,
+    // and no slab refilled or emptied and no heap run taken or given back, T271)
     crate::vmofam::audit(|families| read_locked(t, s, families));
 }
 
@@ -262,19 +266,22 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     read_dying(t);
     t.kernel_tables = kmem::kernel_table().table_frames(&DirectMap, false);
     t.kstack = crate::kstack::leaf_frames_held() as u64;
-    // (the heap's slabs, its headroom, the leaf's free count and the caches under one take of `HEAP`: a slab's frame moves between a cache and
-    // the heap only under it, and its headroom with it; the leaf's lock, `PALLOC`, is taken inside for the counts)
-    let (slabs, headroom, total, free, cached) = crate::heap::locked(|h| {
+    // (the heap's frames, its headroom and what it drew, the leaf's free count and the caches under one take of `HEAP`: a slab's frame moves
+    // between a cache and the heap, and a run between the leaf and the heap, only under it, and the account with them; the leaf's lock,
+    // `PALLOC`, is taken inside for the counts)
+    let (heap, headroom, drawn, total, free, cached) = crate::heap::locked(|h| {
         (
-            h.slab_frames as u64,
+            h.frames_held as u64,
             h.headroom as u64,
+            h.drawn as u64,
             mm.db.total() as u64,
             mm.db.free_count() as u64,
             kmem::cached_frames() as u64,
         )
     });
-    t.heap = crate::heap::grown_frames() as u64 + slabs;
+    t.heap = heap;
     t.headroom = headroom;
+    t.drawn = drawn;
     // (every family's published totals, and the frames between two families: `pager_supply` took them out of one and has not put them in the
     // other; they are still the VMOs' frames)
     let (v, transit) = families();
@@ -326,9 +333,10 @@ pub fn init() {
 }
 
 /// The machine's commit limit, from the books at the end of boot (KERNEL-V1-SPEC 4.7, OD192, T255): what is charged now, and every free frame no
-/// charge is waiting for, less the kernel's reserve (`kcore::limits::kernel_reserve_frames`: what the commit does not cover, the windows' page
-/// tables and the harts' frame caches, sized from RAM, the harts and the user-thread backstop). A page charged after this can be backed, and a
-/// call that would pass it is refused (NO_MEMORY). The marks of `FRAMES_TIGHT` are set from the same reserve.
+/// charge is waiting for, less the kernel's reserve (`kcore::limits::kernel_reserve_frames`: what the commit does not cover, the stack window's
+/// page tables, the harts' frame caches and the class-N reserve, sized from the harts and the user-thread backstop). A page charged after this
+/// can be backed, and a call that would pass it is refused (NO_MEMORY). The marks of `FRAMES_TIGHT` are set from the same reserve, and the leaf's
+/// floor from its class-N part (OD223: from here class R is refused below it).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40
 fn set_commit_limit(t: &Terms) {
     let total = t.in_use + t.free;
@@ -336,12 +344,13 @@ fn set_commit_limit(t: &Terms) {
     let harts = crate::smp::started();
     let slots =
         kcore::limits::Backstops::for_ram(ram, crate::kstack::MAX_SLOTS as usize).user_threads;
-    let reserve = kcore::limits::kernel_reserve_frames(ram, harts, slots);
+    let reserve = kcore::limits::kernel_reserve_frames(harts, slots);
     let unbacked = t.committed.saturating_sub(backed(t));
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
     kmem::jobs().jobs().set_commit_limit(t.committed + room);
     RESERVE.store(reserve, Ordering::Relaxed);
     kmem::set_tight_marks(reserve, harts);
+    kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }
 
 /// The kernel's reserve, set by [`init`] (`debug_stat` 236).
@@ -352,10 +361,11 @@ pub fn reserve() -> u64 {
     RESERVE.load(Ordering::Relaxed)
 }
 
-/// The frames that back the commit: the ones VMOs, DMA VMOs, process tables, kernel stacks, the heap and the IOMMU hold.
+/// The frames that back the commit: the ones VMOs, DMA VMOs, process tables, kernel stacks, the heap (but what it drew from the class-N
+/// reserve, outside the commit) and the IOMMU hold.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: sums of frame counts below 2^40
 fn backed(t: &Terms) -> u64 {
-    t.vmo + t.dma + t.user_tables + t.kstack + t.heap + t.iommu
+    t.vmo + t.dma + t.user_tables + t.kstack + t.heap.saturating_sub(t.drawn) + t.iommu
 }
 
 /// Frames the terms account for (everything but the baseline).
@@ -405,12 +415,12 @@ fn l6(t: &Terms) -> i64 {
     t.kernel_frames as i64 - (t.table_charge + t.threads * ksys::KSTACK_PAGES + t.io_frames) as i64
 }
 
-/// The kernel's own heap charge less the heap's frames and headroom (OD225), and the stack frames the job ledger counts less the frames the slots
+/// The kernel's own heap charge less the heap's frames and headroom, with what it drew from the class-N reserve added back (OD223, OD225), and the stack frames the job ledger counts less the frames the slots
 /// hold (T255).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts below 2^40 as i64
 fn l7(t: &Terms) -> (i64, i64) {
     (
-        t.heap_charge as i64 - (t.heap + t.headroom) as i64,
+        (t.heap_charge + t.drawn) as i64 - (t.heap + t.headroom) as i64,
         t.stack_frames as i64 - t.kstack as i64,
     )
 }
@@ -515,8 +525,8 @@ fn report_l7(t: &Terms) {
     let (heap, stack) = l7(t);
     let _ = writeln!(
         c,
-        "ledger: L7: the kernel's heap charge {} against {} heap frames and {} headroom ({heap:+}); stack frames counted {} against {} held ({stack:+})",
-        t.heap_charge, t.heap, t.headroom, t.stack_frames, t.kstack
+        "ledger: L7: the kernel's heap charge {} against {} heap frames, {} headroom and {} drawn from the class-N reserve ({heap:+}); stack frames counted {} against {} held ({stack:+})",
+        t.heap_charge, t.heap, t.headroom, t.drawn, t.stack_frames, t.kstack
     );
 }
 

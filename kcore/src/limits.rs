@@ -63,30 +63,43 @@ pub const RESERVE_KERNEL_THREADS: u64 = 16;
 /// What the reserve keeps besides its derived parts: the kernel's own address space's tables (its lazy regions, which the self-tests use),
 /// and room for the page tables a mapping of the kernel's own can need while the commit is full (1 MiB).
 pub const RESERVE_MARGIN_FRAMES: u64 = 256;
+/// The class-N reserve's base (OD223): 1 MiB, the figure of the heap's byte reserve it replaces (T177), kept (T257's plan: not re-tuned
+/// unmeasured; the reserve's use is measured, `debug_stat` 254).
+pub const CLASS_N_BASE_FRAMES: u64 = 256;
+/// The class-N reserve's share for every user thread the backstop allows (OD223): 256 bytes, the per-thread figure of the byte reserve it
+/// replaces (the scheduler's records of a thread in its queues and timers, T247; T268 removes them).
+pub const CLASS_N_BYTES_PER_THREAD: u64 = 256;
 
-/// The kernel's reserve (OD192, OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)): the frames below the commit limit that the commit never
-/// promises, for what the kernel takes that no account charges. Since T255 the heap, the IOMMU's structures and the kernel-stack slots are inside the
-/// commit, so what is left is the kernel table's own growth and the frames the harts' caches hold:
+/// The class-N reserve (OD223, T271 PR B): frames the leaf allocator keeps below its floor for the allocations that must not fail (class N:
+/// `heap::nofail`, the scheduler's locks), outside the commit, so a commit and a class-N allocation never compete for a frame. A base and a
+/// share for every user thread the backstop allows (`user_threads`): what class N needs grows with the population, which the backstop bounds.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a thread count below 2^32 times a small constant
+pub fn class_n_reserve_frames(user_threads: usize) -> u64 {
+    CLASS_N_BASE_FRAMES + (user_threads as u64 * CLASS_N_BYTES_PER_THREAD).div_ceil(PAGE)
+}
+
+/// The kernel's reserve (OD192, OD216, OD223; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)): the frames below the commit limit that the
+/// commit never promises, sized from the harts and the user-thread backstop (itself derived from RAM, `Backstops::for_ram`), for what the kernel takes that no account charges. Since T255 the heap, the IOMMU's structures and the kernel-stack
+/// slots are inside the commit, so what is left is the kernel table's own growth, the frames the harts' caches hold and the class-N reserve:
 ///
 /// * a hart's frame cache holds up to `fcache::CACHE_MAX` frames that the frame ledger counts as free and no other hart can take (FC1), until the
 ///   hart's next safe point flushes it when frames are tight (`FRAMES_TIGHT`): `CACHE_MAX` for every hart;
-/// * the heap window's page tables: one level-1 table and one level-0 table per 2 MiB of heap, and the heap can grow to the commit, at most the
-///   machine's RAM;
 /// * the kernel-stack window's page tables: one level-1 table and one level-0 table per 64 slots, for the slots the user-thread backstop allows
 ///   (`stack_slots`) and [`RESERVE_KERNEL_THREADS`] more, whose stacks too (a kernel thread's slot is made past the commit limit);
+/// * the class-N reserve ([`class_n_reserve_frames`] of the same backstop): the leaf's floor, which only class N may take (T271 PR B; the
+///   kernel heap has no window of its own since then, so no page tables);
 /// * [`RESERVE_MARGIN_FRAMES`].
-///
-/// The allocations that must not fail (class N, T177) are served from the heap's byte reserve, inside the heap's charge (T257 moves them to a frame
-/// reserve of their own).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frame counts of a machine's RAM (below 2^52) and small constants
-pub fn kernel_reserve_frames(ram: u64, harts: usize, stack_slots: usize) -> u64 {
-    let ram_frames = ram / PAGE;
+pub fn kernel_reserve_frames(harts: usize, stack_slots: usize) -> u64 {
     let caches = crate::fcache::CACHE_MAX as u64 * harts as u64;
-    let heap_tables = 1 + ram_frames.div_ceil(512);
     let slots = stack_slots as u64 + RESERVE_KERNEL_THREADS;
     let stack_tables = 1 + slots.div_ceil(64);
     let kernel_stacks = RESERVE_KERNEL_THREADS * crate::job::STACK_FRAMES;
-    caches + heap_tables + stack_tables + kernel_stacks + RESERVE_MARGIN_FRAMES
+    caches
+        + stack_tables
+        + kernel_stacks
+        + class_n_reserve_frames(stack_slots)
+        + RESERVE_MARGIN_FRAMES
 }
 
 /// The device backstops (IOMMU-SPEC 5.3) behind the two job limits of `kcore::job::IoResource`, which have no default: whatever a job's

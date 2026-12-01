@@ -501,25 +501,34 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     Ok((Some(stat_value(s, me, a)), None))
 }
 
-/// `debug_stat` 233 to 240 (T255): the kernel's own charge against the commit. 233: the times frames became tight (`kmem::FRAMES_TIGHT`); 234: the
-/// heap's growths the commit refused; 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
-/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's free bytes (both free lists, not the
-/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). 251 and
-/// 252 (T271): the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no slab could serve
-/// (they fell back to the free lists). A frame of its own (KT13). Memory locks after the object lock, as every call takes them.
+/// `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
+/// tight (`kmem::FRAMES_TIGHT`); 234: the heap's charges the commit refused at an allocation (an allocation that lacked headroom and charged
+/// what it lacked itself, OD227); 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
+/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's charged headroom, in frames; 239: the
+/// frames the heap holds (slabs and runs); 240: the class-N reserve in frames (OD223: the leaf's floor before what the heap drew; class R is
+/// refused below it). 251 and 252: the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no
+/// slab could serve (refused). 253 and 254: the heap's frames drawn from the class-N reserve now, and the most at once since boot. 255: the
+/// largest heap request since boot, in bytes; 256: the runs of order `a2` asked for since boot (requests above the slabs' largest class). 257:
+/// the bytes of the early-boot arena used (its high-water mark). A frame of its own (KT13). Memory locks after the object lock, as every call
+/// takes them.
 #[inline(never)]
-fn commit_stat(which: u64) -> Option<u64> {
+fn commit_stat(which: u64, a2: u64) -> Option<u64> {
     Some(match which {
         233 => kmem::tight_rises(),
         234 => crate::heap::refusals().0,
         235 => crate::heap::refusals().1,
         236 => crate::ledger::reserve(),
         237 => kmem::jobs().jobs().own(kcore::job::Own::Heap),
-        238 => crate::heap::free_bytes() as u64,
-        239 => crate::heap::grown_bytes() as u64,
-        240 => crate::heap::reserve() as u64,
+        238 => crate::heap::headroom() as u64,
+        239 => crate::heap::frames_held() as u64,
+        240 => kmem::class_n_reserve(),
         251 => crate::heap::inline_stats().0,
         252 => crate::heap::inline_stats().1,
+        253 => crate::heap::drawn().0,
+        254 => crate::heap::drawn().1,
+        255 => crate::heap::run_stats(0).0,
+        256 => crate::heap::run_stats(a2).1,
+        257 => crate::heap::arena_stats().0 as u64,
         _ => return None,
     })
 }
@@ -692,7 +701,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     if a[1] == 232 {
         return kmem::jobs().jobs().kernel_frames();
     }
-    if let Some(v) = commit_stat(a[1]) {
+    if let Some(v) = commit_stat(a[1], a[2]) {
         return v;
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
@@ -1669,6 +1678,10 @@ fn dispatch_in(
         ..
     } = s;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
+    // (T271 PR B, OD227: the registry's tables are grown here, under the object lock alone, for the most objects one call makes (two: a
+    // channel's or a socket's ends), so the growth inside the call, under `JOBS`, where the heap cannot charge what it lacks, finds the room
+    // made; a doubling of a large registry is more than the heap's headroom. A refusal here is left to the call, which reports it)
+    let _ = objs.reserve_for(2);
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;

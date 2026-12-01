@@ -5,13 +5,16 @@
 //!   allocation would take the heap's lock again). A bitmap says which frames are out, and the free count, the caches and the frames out
 //!   add up to the whole after every step.
 //! * **The floor**: a request that is not class N never leaves fewer free frames than the floor; class N may take it.
+//! * **The heap's runs** (T271 PR B): `palloc::RunLeaf` takes and gives back blocks for the kernel heap's large requests inside the same walk,
+//!   allocation-free; every frame of a run has the heap's one reference and its first frame's record its order, and a free that names the
+//!   wrong order, a frame inside a run or a run already given back changes nothing (mutation: drop the order check in `RunLeaf::give`).
 //! * **The two layers**: the frame database over the leaf (`FrameDb::over`, as the kernel builds it) with the caches on the leaf's side
 //!   (`palloc::CacheLeaf`): reference counts against a count map (M3), and after every step the database's audit, which holds a frame free in
 //!   the allocator exactly when its record has no reference (a frame never both free and counted).
 
 use kcore::fcache::{tight_next, FrameCache, Shared};
 use kcore::frame::{FrameDb, FrameSource, Pfn, Record};
-use kcore::palloc::{CacheLeaf, Class, Palloc};
+use kcore::palloc::{CacheLeaf, Class, Palloc, RunLeaf};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -64,6 +67,8 @@ const TOTAL: usize = 1000;
 struct Out {
     blocks: Vec<(Pfn, usize)>,
     frames: Vec<Pfn>,
+    /// the heap's runs `(first, order)`
+    runs: Vec<(Pfn, usize)>,
 }
 
 #[test]
@@ -78,6 +83,7 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
         let mut out = Out {
             blocks: Vec::with_capacity(4096),
             frames: Vec::with_capacity(4096),
+            runs: Vec::with_capacity(4096),
         };
         let marks = (120, 240);
         let mut tight = false;
@@ -91,7 +97,44 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
                 records: recs,
                 class: Class::R,
             };
-            match rng.below(10) {
+            match rng.below(12) {
+                10 => {
+                    let order = rng.below(4) as usize;
+                    let mut heap = RunLeaf {
+                        palloc: &mut *side.palloc,
+                        records: recs,
+                    };
+                    if let Some(p) = heap.take(order, Class::R) {
+                        assert_eq!(p % (1 << order), 0, "{ctx}: a run is aligned to its size");
+                        out.runs.push((p, order));
+                    }
+                }
+                11 => {
+                    if !out.runs.is_empty() {
+                        let k = rng.below(out.runs.len() as u64) as usize;
+                        let (p, order) = out.runs[k];
+                        let mut heap = RunLeaf {
+                            palloc: &mut *side.palloc,
+                            records: recs,
+                        };
+                        // (a free of the wrong order, or of a frame inside the run, is refused and changes nothing)
+                        let free = heap.palloc.free_count();
+                        assert!(
+                            !heap.give(p, order + 1),
+                            "{ctx}: the wrong order is refused"
+                        );
+                        if order > 0 {
+                            assert!(
+                                !heap.give(p + 1, order - 1),
+                                "{ctx}: a frame inside a run is refused"
+                            );
+                        }
+                        assert_eq!(heap.palloc.free_count(), free, "{ctx}: and nothing changed");
+                        assert!(heap.give(p, order), "{ctx}: the run goes back");
+                        assert!(!heap.give(p, order), "{ctx}: but not twice");
+                        out.runs.swap_remove(k);
+                    }
+                }
                 0 => {
                     let order = rng.below(5) as usize;
                     if let Some(p) = side.palloc.alloc(order, Class::R) {
@@ -154,8 +197,9 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
             assert_eq!(allocs(), at, "{ctx}: a step of the leaf allocated");
             let cached: usize = caches.iter().map(FrameCache::len).sum();
             let blocks: usize = out.blocks.iter().map(|b| b.1).sum();
+            let runs: usize = out.runs.iter().map(|r| 1usize << r.1).sum();
             assert_eq!(
-                leaf.free_count() + cached + blocks + out.frames.len(),
+                leaf.free_count() + cached + blocks + runs + out.frames.len(),
                 TOTAL,
                 "{ctx}: free, cached and out add up"
             );
@@ -171,6 +215,24 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
                 let i = leaf.index(p).unwrap();
                 assert!(!used[i], "{ctx}: frame {p} out twice");
                 used[i] = true;
+            }
+            for &(p, order) in &out.runs {
+                for f in p..p + (1u64 << order) {
+                    let i = leaf.index(f).unwrap();
+                    assert!(!used[i], "{ctx}: frame {f} out twice");
+                    assert_eq!(
+                        recs[i].refs(),
+                        1,
+                        "{ctx}: a run's frame has the heap's reference"
+                    );
+                    let mark = if f == p { Some(order) } else { None };
+                    assert_eq!(
+                        recs[i].run_order(),
+                        mark,
+                        "{ctx}: the run's first frame keeps its order"
+                    );
+                    used[i] = true;
+                }
             }
             let held = |p: Pfn| {
                 let i = leaf.index(p).unwrap();
@@ -197,10 +259,47 @@ fn the_leaf_allocates_nothing_and_accounts_for_every_frame() {
         for (p, k) in out.blocks.drain(..) {
             side.palloc.free_run(p, k);
         }
+        for (p, order) in out.runs.drain(..) {
+            assert!(RunLeaf {
+                palloc: &mut *side.palloc,
+                records: recs,
+            }
+            .give(p, order));
+        }
         assert_eq!(leaf.free_count(), TOTAL, "seed {seed}");
         leaf.audit(&|_| false).unwrap();
-        assert!(recs.iter().all(|r| r.refs() == 0));
+        assert!(recs
+            .iter()
+            .all(|r| r.refs() == 0 && r.run_order().is_none()));
     }
+}
+
+/// T271 PR B: a heap run below the floor is class N's alone, as any block is; and a run taken whole comes back whole (the free count returns
+/// exactly).
+#[test]
+fn a_heap_run_respects_the_floor_and_comes_back_exactly() {
+    let mut leaf = Palloc::new(0, 64);
+    let records: Vec<Record> = (0..64).map(|_| Record::new()).collect();
+    leaf.set_floor(40);
+    let mut heap = RunLeaf {
+        palloc: &mut leaf,
+        records: &records,
+    };
+    let a = heap
+        .take(4, Class::R)
+        .expect("16 frames above a floor of 40");
+    assert_eq!(heap.palloc.free_count(), 48);
+    assert!(
+        heap.take(4, Class::R).is_none(),
+        "class R would pass the floor"
+    );
+    let b = heap.take(4, Class::N).expect("class N may");
+    assert_eq!(heap.palloc.free_count(), 32);
+    assert!(heap.give(b, 4) && heap.give(a, 4));
+    assert_eq!(heap.palloc.free_count(), 64, "every frame back");
+    assert!(records
+        .iter()
+        .all(|r| r.refs() == 0 && r.run_order().is_none()));
 }
 
 #[test]

@@ -13,9 +13,7 @@ rngcore = { path = "../rngcore" }
 ksys = { path = "../ksys" }
 klock = { path = "../klock" }
 iommucore = { path = "../iommucore" }
-# Free-list heap for the kernel (OD29). Small utility crate, as the home computer's
-# kernel uses (decision D10 there).
-linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
+# (no `linked_list_allocator` since T271 PR B: the heap is slabs and frame runs, KERNEL-V1-SPEC 4.2; `rt` and the home computer keep theirs)
 
 [build-dependencies]
 proto = { path = "../proto" }
@@ -55,7 +53,7 @@ chaos = []
 # Negative controls for the SMP tests (S5d): each disables one safety mechanism, and the test
 # that guards it must then fail (the harness runs these builds and requires that).
 fault-skip-shootdown = []
-# T255: the heap grows and stocks its pool without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
+# T255, T271 PR B: the heap tops its headroom up and charges what an allocation lacks without charging the commit (`kcore::job::Own::Heap`); the frame ledger's audit (L7) and the exhaustion
 # boot (`make os-ktest-exhaust`) must then fail. Run by hand.
 fault-heap-uncharged = []
 # IOMMU5 (IOMMU-SPEC 13): the IOMMU is brought up and then `ddtp` is written Bare (pass-through, no isolation): the forbidden state of IO2.

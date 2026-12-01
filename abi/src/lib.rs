@@ -707,10 +707,6 @@ pub mod layout {
     pub const KSTACK_SLOT_BYTES: u64 = 32 * 1024;
     /// The mapped, usable part of a slot (the top half).
     pub const KSTACK_BYTES: u64 = KSTACK_SLOT_BYTES / 2;
-    /// The grown kernel heap's window (slice T step 2): the pages the heap adds after boot are mapped here,
-    /// contiguously, so the allocator can extend. One top-level slot of its own.
-    pub const HEAP_WINDOW_BASE: u64 = 0xffff_ffe8_0000_0000;
-    pub const HEAP_WINDOW_SIZE: u64 = 256 * 1024 * 1024;
 }
 
 #[cfg(test)]
@@ -750,8 +746,6 @@ mod tests {
             KSTACK_WINDOW_BASE
         );
         assert_eq!(slot(KSTACK_WINDOW_BASE), 384);
-        assert_eq!(slot(HEAP_WINDOW_BASE), 416);
-        assert_eq!((HEAP_WINDOW_BASE as i64) >> 38, -1);
         assert_eq!((KSTACK_WINDOW_BASE as i64) >> 38, -1);
         // the trap entry's guard test: `srai 30` of an address in the window is -128, and the window is
         // exactly one top-level slot

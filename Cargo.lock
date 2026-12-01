@@ -334,7 +334,6 @@ dependencies = [
  "klock",
  "ksys",
  "libsys",
- "linked_list_allocator",
  "proto",
  "rngcore",
 ]

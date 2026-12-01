@@ -1845,12 +1845,7 @@ pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjI
         set.insert(g);
     }
     let gone = set;
-    let ports: Vec<ObjId> = reg
-        .live_ids()
-        .into_iter()
-        .filter(|&i| matches!(reg.get(i), Some(KObj::Port(_))))
-        .collect();
-    for port in ports {
+    for port in ports_binding(reg, &gone) {
         // (looked at without logging it: only a port that loses a binding is touched)
         let any = match reg.get(port) {
             Some(KObj::Port(p)) => p
@@ -1864,6 +1859,27 @@ pub fn end_bindings_made_through(reg: &mut Kobjs, jobs: &mut Jobs, gone: &[(ObjI
         }
         end_port_bindings(reg, jobs, port, &gone);
     }
+}
+
+/// The ports that bind one of the objects in `gone` (`end_bindings_made_through`), from the binder index: a set of small nodes, not a vector of
+/// every live object, which would be one block the size of the registry; this runs in class N, where the heap takes at most a frame at a time
+/// (T271 PR B). A frame of its own (KT13).
+#[inline(never)]
+fn ports_binding(
+    reg: &Kobjs,
+    gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
+) -> alloc::collections::BTreeSet<ObjId> {
+    let mut ports = alloc::collections::BTreeSet::new();
+    let mut last = None;
+    for &(obj, _, _) in gone {
+        if last != Some(obj) {
+            reg.for_each_binder(obj, &mut |p| {
+                ports.insert(p);
+            });
+            last = Some(obj);
+        }
+    }
+    ports
 }
 
 /// `end_bindings_made_through` for one port that has bindings in `gone`: they go, with their watches, their charges and the port's cursor.

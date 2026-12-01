@@ -650,53 +650,96 @@ fn churn_does_not_leak() -> Outcome {
 /// Every test, in order. The boot test requires exactly these names.
 type Test = (&'static str, fn() -> Outcome);
 
-/// The heap grows at a safe point when it runs low: fill the boot heap's free space, call `service`, and a block
-/// that no longer fits the boot heap is allocated in the grown one (in the window), then everything is freed.
+/// T271 PR B (KERNEL-V1-SPEC 4.2): a request above the slabs' largest class is a whole run of frames from the leaf, addressed through the direct
+/// map: 8 MiB is one block of 2048 frames (`slab::run_order`), aligned to its size, its first frame's record keeping the order, handed out
+/// zeroed (OD226), paid for by a charge the allocation makes itself (it is more than the headroom's target: OD227); and when it is freed every
+/// frame comes back to the leaf, exactly (the leaf's free count is what it was), the heap's run frames with it, and the next safe point credits
+/// the units above the high mark (L7 holds). Boot quiet (the boot hart alone, before the scheduler): nothing else takes a frame between its
+/// steps.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-fn heap_grows_at_a_safe_point() -> Outcome {
-    use alloc::vec::Vec;
-    let grown_before = crate::heap::grown_bytes();
-    let frames_before = crate::kmem::free_frames_accounted();
-    let window = abi::layout::HEAP_WINDOW_BASE as usize
-        ..(abi::layout::HEAP_WINDOW_BASE + abi::layout::HEAP_WINDOW_SIZE) as usize;
-    // take nearly everything that is free in both heaps, in 256 KiB blocks
-    let mut hold: Vec<Vec<u8>> = Vec::new();
-    while crate::heap::free_bytes() > 600 * 1024 {
-        let mut v = Vec::new();
-        if v.try_reserve_exact(256 * 1024).is_err() {
-            break;
-        }
-        v.resize(256 * 1024, 1);
-        hold.push(v);
-    }
+fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
+    const BYTES: usize = 8 * 1024 * 1024;
+    const FRAMES: usize = BYTES / 4096;
+    irq_service(); // (the headroom at its target, the magazines settled)
     ensure(
-        crate::heap::free_bytes() < crate::heap::LOW_WATER,
-        "the heap is low",
+        crate::heap::headroom() < FRAMES,
+        "the run is more than the headroom, so it charges itself",
     )?;
-    // the safe point: the heap grows
-    irq_service();
+    let leaf_free = || crate::irq::without(|| kmem::frames().mm().db.free_count());
+    let runs = || crate::heap::locked(|h| h.run_frames);
+    let charge = || kmem::jobs().jobs().own(kcore::job::Own::Heap);
+    let (free0, runs0, refused0) = (leaf_free(), runs(), crate::heap::refusals().0);
+    let accounted = kmem::free_frames_accounted();
+    let layout = core::alloc::Layout::from_size_align(BYTES, 8).map_err(|_| "a layout")?;
+    // SAFETY: a valid layout of non-zero size; the block is freed below with the same layout and not used after.
+    let p = unsafe { alloc::alloc::alloc(layout) };
+    ensure(!p.is_null(), "8 MiB from the heap")?;
+    let addr = p as u64;
+    let base = kmem::direct_base();
+    let checks = (|| -> Outcome {
+        ensure(
+            addr >= base && addr < base + abi::layout::DIRECT_MAP_PHYS_LIMIT,
+            "the run is in the direct map",
+        )?;
+        ensure(addr.is_multiple_of(BYTES as u64), "aligned to its size")?;
+        let pfn = (addr - base) >> 12;
+        ensure_eq(
+            kmem::run_order_of(pfn),
+            Some(11),
+            "its first frame's record keeps the order",
+        )?;
+        ensure_eq(kmem::run_order_of(pfn + 1), None, "and only the first")?;
+        ensure_eq(free0 - leaf_free(), FRAMES, "2048 frames left the leaf")?;
+        ensure_eq(runs() - runs0, FRAMES, "and are the heap's")?;
+        ensure_eq(
+            kmem::free_frames_accounted(),
+            accounted,
+            "held by the heap, not lost",
+        )?;
+        ensure_eq(
+            crate::heap::refusals().0,
+            refused0,
+            "the charge went through",
+        )?;
+        // SAFETY: the run this test was just given, alive until the free below, page-aligned (so word-aligned).
+        let words = unsafe { core::slice::from_raw_parts_mut(p.cast::<u64>(), BYTES / 8) };
+        ensure(words.iter().all(|&w| w == 0), "handed out zeroed")?;
+        words.fill(0x3c3c_3c3c_3c3c_3c3c);
+        ensure(
+            words.iter().all(|&w| w == 0x3c3c_3c3c_3c3c_3c3c),
+            "and holds what was written",
+        )
+    })();
+    // SAFETY: allocated above with this layout, not used after.
+    unsafe { alloc::alloc::dealloc(p, layout) };
+    checks?;
+    ensure_eq(leaf_free(), free0, "every frame came back to the leaf")?;
+    ensure_eq(runs(), runs0, "the heap holds no run frame more")?;
+    ensure_eq(
+        crate::heap::slab_violations(),
+        0,
+        "the heap refused no free",
+    )?;
+    irq_service(); // (the units the run gave back, above the high mark, are credited)
+                   // (the charge is the heap's frames and headroom less what class N drew, L7: with the run's units credited back the headroom is at most the
+                   // high mark, and the account balances as before)
+    let after = (
+        charge(),
+        crate::heap::frames_held() as u64,
+        crate::heap::headroom() as u64,
+        crate::heap::drawn().0,
+    );
     ensure(
-        crate::heap::grown_bytes() > grown_before,
-        "the heap grew at the safe point",
+        after.2 <= crate::heap::HEADROOM_HIGH as u64,
+        &format!(
+            "the run's units went back to the commit (charge, frames, headroom, drawn {after:?})"
+        ),
     )?;
-    ensure(
-        crate::heap::free_bytes() >= 1024 * 1024,
-        "and has room again",
-    )?;
-    // (the frames it took are accounted for: held by the heap, not lost)
-    ensure(
-        crate::kmem::free_frames_accounted() == frames_before,
-        "growth moves frames to the heap without losing any",
-    )?;
-    let big: Vec<u8> = alloc::vec![7u8; 1024 * 1024];
-    ensure(
-        window.contains(&(big.as_ptr() as usize)),
-        "a block taken after the boot heap ran out lives in the window",
-    )?;
-    ensure(big.iter().all(|&b| b == 7), "and holds what was written")?;
-    drop(big);
-    drop(hold);
-    Ok(())
+    ensure_eq(
+        after.0 + after.3,
+        after.1 + after.2,
+        "and the heap's charge is its frames and headroom (L7)",
+    )
 }
 
 /// L16: this hart's frame cache hands out frames with one reference, refills in batches (the database's free count drops by whole
@@ -768,7 +811,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
         let size = [8usize, 16, 24, 48, 100, 200, 400, 1000, 2000][round % 9];
         let pattern = (round % 251) as u8;
         if round % 40 == 0 {
-            irq_service(); // (a safe point: the headroom is topped up again; a burst past it falls back to the free-list heap, which is allowed)
+            irq_service(); // (a safe point: the headroom is topped up again; a burst past it charges what it lacks itself, OD227)
         }
         let b: Box<[u8]> = alloc::vec![pattern; size].into_boxed_slice();
         let addr = b.as_ptr() as usize;
@@ -786,11 +829,12 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
         held.iter().all(|(b, p)| b.iter().all(|x| x == p)),
         "every object holds what was written",
     )?;
-    // something big goes to the free-list heaps, not the slabs
+    // something big is a run of frames (two, for 8 KiB), not a slab object
     let big: Vec<u8> = alloc::vec![3u8; 8192];
-    ensure(
-        !direct.contains(&(big.as_ptr() as usize)),
-        "a large block is not a slab object",
+    ensure_eq(
+        kmem::run_order_of((big.as_ptr() as u64).wrapping_sub(crate::kmem::direct_base()) >> 12),
+        Some(1),
+        "a large block is a run of frames, not a slab object",
     )?;
     ensure(
         crate::thread::heap_free() != bytes_before,
@@ -923,18 +967,17 @@ fn kernel_frames_come_zeroed() -> Outcome {
     })
 }
 
-/// T315 (OD226): a heap growth zeroes the pages it takes: 64 frames are taken from the database, dirtied and given back (the leaf's lists are
-/// LIFO, so the growth's page is one of them), and the page a one-page growth maps is zero past the free-list heap's own header words. Boot
-/// quiet, as `kernel_frames_come_zeroed`.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one page of the heap window
+/// T315 (OD226), T271 PR B: a heap run is zeroed as it is handed out: 64 frames are taken from the database, dirtied and given back (the
+/// leaf's lists are LIFO, so a one-frame run, a page-aligned page, is one of them), and the run is zero, all of it. Boot quiet, as
+/// `kernel_frames_come_zeroed`.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one direct-mapped frame
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-fn a_heap_growth_takes_zeroed_pages() -> Outcome {
-    use alloc::vec::Vec;
+fn a_heap_run_takes_zeroed_frames() -> Outcome {
     let base = kmem::direct_base();
     let dirtied: Vec<u64> = {
         let mut f = kmem::frames();
         let mm = f.mm();
-        let mut got = Vec::new();
+        let mut got = Vec::with_capacity(64);
         for _ in 0..64 {
             got.push(mm.db.alloc().ok_or("a frame")?);
         }
@@ -945,40 +988,56 @@ fn a_heap_growth_takes_zeroed_pages() -> Outcome {
         }
         got
     };
-    let have = crate::heap::grown_bytes() as u64;
-    let added = crate::irq::without(|| crate::heap::grow(4096));
-    ensure_eq(added, 4096, "a one-page growth")?;
-    let va = abi::layout::HEAP_WINDOW_BASE + have;
-    let pfn = {
-        let mut f = kmem::frames();
-        kmem::kernel_table()
-            .translate(f.mm(), va)
-            .map(|t| t.pfn)
-            .ok_or("the new page is mapped")?
-    };
+    let layout = core::alloc::Layout::from_size_align(4096, 4096).map_err(|_| "a layout")?;
+    // SAFETY: a valid layout of non-zero size; freed below with the same layout.
+    let p = unsafe { alloc::alloc::alloc(layout) };
+    ensure(!p.is_null(), "a page from the heap")?;
+    let pfn = (p as u64 - base) >> 12;
+    let left = (0..4096u64)
+        .step_by(8)
+        // SAFETY: an aligned word of the page the heap just gave this test, direct-mapped.
+        .find(|&o| unsafe { core::ptr::read_volatile((p as u64 + o) as *const u64) } != 0);
+    // SAFETY: allocated above with this layout, not used after.
+    unsafe { alloc::alloc::dealloc(p, layout) };
     ensure(
         dirtied.contains(&pfn),
-        "the growth took one of the frames just dirtied",
+        "the run took one of the frames just dirtied",
     )?;
-    // (the free-list heap may write its hole's header at the page's start: the rest is nobody's yet)
-    let left = (64..4096u64)
-        .step_by(8)
-        // SAFETY: an aligned word of the heap window page just mapped read-write by the growth, which no allocation has been given yet.
-        .find(|&o| unsafe { core::ptr::read_volatile((va + o) as *const u64) } != 0);
     ensure(
         left.is_none(),
-        &format!("the growth's page is zero (byte {left:?} is not)"),
+        &format!("the run is zero (byte {left:?} is not)"),
+    )
+}
+
+/// T271 PR B (KERNEL-V1-SPEC 4.2): the early-boot arena served boot until frames existed and kept a margin: at most half of it used (its
+/// size is the measured high-water mark with a margin, `heap::ARENA_BYTES`), and nothing is taken from it once the heap has frames (its mark
+/// stands still across an allocation).
+fn the_early_boot_arena_kept_its_margin() -> Outcome {
+    let (used, cap, _, refused) = crate::heap::arena_stats();
+    ensure(used > 0, "boot used the arena")?;
+    ensure_eq(refused, 0, "and it refused nothing")?;
+    ensure(
+        used * 2 <= cap,
+        &format!("the arena is at most half used ({used} of {cap} bytes)"),
+    )?;
+    let v: Vec<u64> = (0..100).collect();
+    let after = crate::heap::arena_stats().0;
+    drop(v);
+    ensure_eq(
+        after,
+        used,
+        "an allocation after boot does not touch the arena",
     )
 }
 
 /// T271 (OD225): a slab's frames come inline, from the frame cache and the leaf under `HEAP`, with no pool between: a burst of small objects
-/// with no safe point in it refills slabs inline (`debug_stat` 251 moves) and none falls back to the free lists (252 does not), the headroom
-/// standing ahead of it.
+/// with no safe point in it refills slabs inline (`debug_stat` 251 moves) and none is refused (252 does not), the headroom standing ahead of
+/// it.
 fn slabs_refill_inline_without_a_pool() -> Outcome {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     irq_service(); // (the magazines settled)
-                   // (the headroom at its target, 64 units: the burst below needs about 32 slab frames, three 1024-byte objects to a frame)
+                   // (the headroom at its target, 1024 units: the burst below needs about 32 slab frames, three 1024-byte objects to a frame)
     crate::heap::top_up_headroom();
     let (refills, fallbacks) = crate::heap::inline_stats();
     let mut held: Vec<Box<[u8]>> = Vec::with_capacity(96);
@@ -992,7 +1051,7 @@ fn slabs_refill_inline_without_a_pool() -> Outcome {
     ensure_eq(
         fallbacks_after,
         fallbacks,
-        "and no small object fell back to the free lists",
+        "and no small object was refused",
     )
 }
 
@@ -1011,7 +1070,14 @@ pub const TESTS: &[Test] = &[
         "iommu_translation_matches_the_tables",
         iommu_translation_matches_the_tables,
     ),
-    ("heap_grows_at_a_safe_point", heap_grows_at_a_safe_point),
+    (
+        "a_large_allocation_is_a_frame_run_that_comes_back_exactly",
+        a_large_allocation_is_a_frame_run_that_comes_back_exactly,
+    ),
+    (
+        "the_early_boot_arena_kept_its_margin",
+        the_early_boot_arena_kept_its_margin,
+    ),
     (
         "frame_cache_serves_and_accounts",
         frame_cache_serves_and_accounts,
@@ -1030,8 +1096,8 @@ pub const TESTS: &[Test] = &[
     ),
     ("kernel_frames_come_zeroed", kernel_frames_come_zeroed),
     (
-        "a_heap_growth_takes_zeroed_pages",
-        a_heap_growth_takes_zeroed_pages,
+        "a_heap_run_takes_zeroed_frames",
+        a_heap_run_takes_zeroed_frames,
     ),
     ("paging_enabled", paging_enabled),
     ("runs_in_the_upper_half", runs_in_the_upper_half),

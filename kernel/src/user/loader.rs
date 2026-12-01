@@ -27,6 +27,25 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     if !kmem::kernel_half_unchanged() {
         return Err(LoadError::KernelHalfChanged);
     }
+    // (the copies of a static-PIE's segments its relocations are applied to are made before any memory lock is taken: a segment is larger
+    // than the heap's headroom, and an allocation under `JOBS` cannot charge what it lacks itself, T271 PR B, OD227; a refusal is NO_MEMORY)
+    let mut copies: Vec<Option<Vec<u8>>> = Vec::new();
+    copies
+        .try_reserve_exact(parsed.segments.len())
+        .map_err(|_| LoadError::NoMemory)?;
+    for seg in &parsed.segments {
+        copies.push(if parsed.pie && !parsed.relocs.is_empty() {
+            let bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bytes.len())
+                .map_err(|_| LoadError::NoMemory)?;
+            copy.extend_from_slice(bytes);
+            Some(copy)
+        } else {
+            None
+        });
+    }
+    let mut copies = copies.iter_mut().map(Option::as_mut);
     // (the caller took the big kernel lock: the closures below run under it, and must not take it again after the memory locks `k` holds)
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
@@ -55,6 +74,13 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         for seg in &parsed.segments {
             let (first, end) = seg.pages();
             let (first, end) = (first + base / 4096, end + base / 4096);
+            let bytes = match copies.next().flatten() {
+                Some(copy) => {
+                    parsed.relocate(seg, copy, base);
+                    &copy[..]
+                }
+                None => &image[seg.offset as usize..(seg.offset + seg.filesz) as usize],
+            };
             // (each segment a family of its own, T305 B)
             let k = mem.fresh().map_err(|_| LoadError::NoMemory)?;
             k.vmos.reserve_one().map_err(|_| LoadError::NoMemory)?; // (KT9: the slot's room first)
@@ -63,16 +89,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .create_in(k.jobs, end - first, JobId::ROOT)
                 .map_err(|_| LoadError::NoMemory)?;
             vmo_ids.push(id);
-            let bytes = &image[seg.offset as usize..(seg.offset + seg.filesz) as usize];
-            let relocated;
-            let bytes = if parsed.pie && !parsed.relocs.is_empty() {
-                let mut copy = bytes.to_vec();
-                parsed.relocate(seg, &mut copy, base);
-                relocated = copy;
-                &relocated[..]
-            } else {
-                bytes
-            };
             k.vmos
                 .write(k.mm, k.jobs, id, seg.vaddr % 4096, bytes)
                 .map_err(|_| LoadError::NoMemory)?;

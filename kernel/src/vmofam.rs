@@ -345,7 +345,11 @@ impl Session {
     /// Take the locks after the family (or alone): `JOBS`, the kernel's space if asked, `FRAME`.
     fn take_tail(&mut self) {
         if self.jobs.is_none() {
-            self.jobs = Some(crate::kmem::JOBS.lock());
+            let mut jobs = crate::kmem::JOBS.lock();
+            if let Some(j) = jobs.as_mut() {
+                crate::heap::at_jobs(j); // (OD227: the heap's headroom settled with this hold, if it is low)
+            }
+            self.jobs = Some(jobs);
             if self.with_kas {
                 self.kas = Some(crate::kmem::KASPACE.lock());
             }
