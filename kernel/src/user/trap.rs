@@ -155,6 +155,14 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     if b.tag.gen != asid_generation() {
         return false;
     }
+    // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
+    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
+    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
+    // below): the cell lives while a thread of the process does, and this thread is one.
+    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
+    if cell.ran_on().peek() & (1u64 << me.index.load(Ordering::Relaxed).min(63)) == 0 {
+        return false;
+    }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
         && !cfg!(feature = "fault-asid-reuse-no-flush")
     {
@@ -162,11 +170,7 @@ pub fn activate_current_quiet(seen: u64) -> bool {
         me.asid_seen.store(b.tag.gen, Ordering::Relaxed);
     }
     // (OD158 (1), TLB2: in the space's `ran_on` before `satp` is written, as `install_token_of` does for the full path)
-    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
-    // below): the cell lives while a thread of the process does, and this thread is one.
-    unsafe { &*(b.aspace as *const klock::aslock::AsCell) }
-        .ran_on()
-        .note(me.index.load(Ordering::Relaxed));
+    cell.ran_on().note(me.index.load(Ordering::Relaxed));
     me.attention_seen.store(seen, Ordering::SeqCst);
     me.cur_pid.store(b.pid, Ordering::Relaxed);
     me.cur_lib_start.store(b.lib.0, Ordering::Relaxed);

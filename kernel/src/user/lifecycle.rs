@@ -642,13 +642,21 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     );
     let job = p.job;
     let (jobs, mm) = mem.jobs_mm();
-    p.aspace
-        .held_mut()
-        .release_tables(mm, jobs, job, st.region, st.len / 4096);
     // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1), T312: by the ASIDs the space
-    // ran under and the pages that went; the tables released above make it a flush of each ASID whole)
-    let batch = p.aspace.held_mut().take_batch();
-    crate::smp::flush_space(&p.aspace, &batch, true);
+    // ran under and the pages that went; a table released makes it a flush of each ASID whole, made before the frame operation of the release ends)
+    let cell = &p.aspace;
+    let freed = p.aspace.held_mut().release_tables_flushed(
+        mm,
+        jobs,
+        job,
+        (st.region, st.len / 4096),
+        |a| {
+            crate::smp::flush_space(cell, &a.take_batch(), true);
+        },
+    );
+    if freed == 0 {
+        crate::smp::flush_space(&p.aspace, &p.aspace.held_mut().take_batch(), true);
+    }
     let f = mem.fam(st.vmo);
     let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
 }

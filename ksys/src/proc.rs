@@ -697,8 +697,7 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
         UNMAP_STEP_PTES.saturating_mul(kcore::aspace::SCAN_PER_PTE),
         &mut gone,
     );
-    // other harts may still cache the translations of what was just unmapped (also when a step found none mapped: as the one-shot call, it asks
-    // once at least)
+    // other harts may still cache the translations of what was just unmapped (a step that cleared nothing has an empty batch and flushes nothing)
     let _ = cleared;
     machine.shootdown_of(&target.aspace);
     // (only now the references of the regions that went: a VMO's last frees its frames, which no hart caches a translation to any more, TLB2)
@@ -736,14 +735,14 @@ pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
     let from = (*cursor).max(call.start);
     let left = call.end.saturating_sub(from) / 4096;
     let take = left.min(TABLE_CHUNK_PAGES);
-    let freed = target
+    // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it: the flush is made before the frame operation ends)
+    let cell = &target.aspace;
+    target
         .aspace
         .held_mut()
-        .release_tables(mm, jobs, job, from, take);
-    if freed > 0 {
-        // (TLB2: a table's frame can be reused at once, so no hart's walk may still reach it)
-        machine.shootdown_of(&target.aspace);
-    }
+        .release_tables_flushed(mm, jobs, job, (from, take), |a| {
+            machine.shootdown_batch(cell, &a.take_batch(), true);
+        });
     *cursor = from.saturating_add(take.saturating_mul(4096));
     *cursor >= call.end
 }
@@ -937,17 +936,18 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
     plan.done -= take;
     if let Some(target) = procs.get_mut(&plan.tpid) {
         // (a target that is gone has its tables credited by its teardown)
-        let freed = target.aspace.held_mut().release_tables(
+        // (TLB2: a hart that touched the range meanwhile may have cached a walk through the tables, and a freed frame is reused at once: the flush is
+        // made before the frame operation ends)
+        let cell = &target.aspace;
+        target.aspace.held_mut().release_tables_flushed(
             mm,
             jobs,
             plan.job,
-            plan.start + plan.done * 4096,
-            take,
+            (plan.start + plan.done * 4096, take),
+            |a| {
+                machine.shootdown_batch(cell, &a.take_batch(), true);
+            },
         );
-        if freed > 0 {
-            // (TLB2: a hart that touched the range meanwhile may have cached a walk through the tables, and a freed frame is reused at once)
-            machine.shootdown_of(&target.aspace);
-        }
     }
     plan.done == 0
 }

@@ -67,7 +67,7 @@ fn ranges_are_merged_ascending_and_apart() {
 }
 
 #[test]
-fn the_batch_is_whole_above_64_pages_and_above_8_ranges() {
+fn the_batch_is_whole_above_64_pages_and_above_the_range_limit() {
     // 64 pages are a range; 65 are the ASID whole
     let mut b = UnmapBatch::new();
     b.note_range(BASE, BATCH_PAGES, Change::Removal);
@@ -82,7 +82,7 @@ fn the_batch_is_whole_above_64_pages_and_above_8_ranges() {
         b.note_page(BASE + i * PAGE, Change::Removal);
     }
     assert!(b.is_whole(), "65 pages one at a time");
-    // nine separate pages: more ranges than the batch holds
+    // BATCH_RANGES separate pages fill the batch; one more is more ranges than it holds
     let mut b = UnmapBatch::new();
     for i in 0..BATCH_RANGES as u64 {
         b.note_page(BASE + i * 2 * PAGE, Change::Removal);
@@ -90,7 +90,7 @@ fn the_batch_is_whole_above_64_pages_and_above_8_ranges() {
     assert!(!b.is_whole() && b.ranges().len() == BATCH_RANGES);
     b.note_page(BASE + 100 * PAGE, Change::Removal);
     assert!(b.is_whole(), "{} ranges and one more", BATCH_RANGES);
-    // but a ninth that joins a run is no new range
+    // but a page that joins a run is no new range
     let mut b = UnmapBatch::new();
     for i in 0..BATCH_RANGES as u64 {
         b.note_page(BASE + i * 2 * PAGE, Change::Removal);

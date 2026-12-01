@@ -196,7 +196,10 @@ impl UnmapBatch {
         }
         let start = va & !(PAGE - 1);
         let end = start.saturating_add(pages.saturating_mul(PAGE));
-        if end <= start || pages > BATCH_PAGES {
+        if end <= start
+            || end.saturating_sub(start) < pages.saturating_mul(PAGE)
+            || pages > BATCH_PAGES
+        {
             self.make_whole();
             return;
         }

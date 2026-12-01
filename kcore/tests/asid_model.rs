@@ -802,6 +802,46 @@ mod ranged {
         assert_eq!(m.set[0].peek().asids(), &[m.tag[0].asid]);
     }
 
+    /// The quiet return path (`activate_current_quiet`) installs the thread's cached tag without refreshing it, and only on a hart already in the space's
+    /// `ran_on` (the review of T312): a hart not in it takes the full path. Here a thread bound under tag `a` wakes on hart 2 while hart 1 refreshes the space.
+    #[test]
+    fn the_quiet_return_path_only_installs_on_a_hart_the_space_has_run_on() {
+        // hart 1 alone has run space 0; hart 2 holds a thread bound with the tag (a, g)
+        let mut m = Machine::new(Fault::Right, 2);
+        m.map(0, 5);
+        m.install(1, 0);
+        let bound = m.tag[0];
+        let quiet_ok = |m: &Machine, h: usize| m.ran[0].peek() & (1 << h) != 0;
+        // hart 2 checks the generation (current) and, not being in `ran_on`, would go on to install quietly: the rule says it must not
+        assert!(
+            !quiet_ok(&m, 2),
+            "a first run on a hart takes the full path"
+        );
+        // meanwhile the generation turns and hart 1 refreshes the space and prunes the old ASID (no hart that ran the space holds it any more)
+        for _ in 0..2 {
+            m.churn();
+        }
+        m.install(1, 0);
+        assert!(
+            !m.set[0].has_old(),
+            "the old ASID is pruned: only hart 1 ran the space and it has flushed"
+        );
+        // the full path of hart 2 takes the refreshed tag, not the bound one
+        m.install(2, 0);
+        assert_ne!(m.tag[0].asid, bound.asid);
+        m.walk(2);
+        assert!(m.tlb[2].keys().all(|&(a, _)| a == m.tag[0].asid));
+        // a hart already in `ran_on` (hart 2 now) that goes on quietly under a tag is protected by its own `asid_seen`: the old ASID is kept until it has flushed
+        for _ in 0..1 {
+            m.churn();
+        }
+        m.install(1, 0);
+        assert!(
+            m.set[0].has_old(),
+            "hart 2 has not flushed for the new generation, so the ASID it may run under stays"
+        );
+    }
+
     #[test]
     fn one_page_is_one_ranged_flush_and_a_big_batch_is_the_asid_whole() {
         let mut m = Machine::new(Fault::Right, 16);

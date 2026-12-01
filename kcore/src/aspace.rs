@@ -5180,7 +5180,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Free the tables on the walks of `[start, start + pages)` that hold nothing and that no region needs, and credit `job` for them. Called when a region
-    /// has gone (its pages are unmapped), with the range it covered. Allocates nothing. Returns how many tables went.
+    /// has gone (its pages are unmapped), with the range it covered. Allocates nothing. Returns how many tables went. The caller flushes after it
+    /// (`release_tables_flushed` does it before the frames can be taken again).
     pub fn release_tables<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -5188,6 +5189,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         job: JobId,
         start: u64,
         pages: u64,
+    ) -> u64 {
+        self.release_tables_flushed(mm, jobs, job, (start, pages), |_| {})
+    }
+
+    /// [`AddressSpace::release_tables`] with the flush inside the frame operation (TLB2, T312 review): `flush` runs, when any table went, after they are
+    /// pruned and before the frame operation ends, so no hart can take a freed table's frame and write to it while another still reaches it through a cached
+    /// walk (a ranged flush of the leaf entries that went need not have dropped the walks cached through the table). `flush` takes the space, to take its
+    /// batch.
+    pub fn release_tables_flushed<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (start, pages): (u64, u64),
+        flush: impl FnOnce(&mut Self),
     ) -> u64 {
         // (the ledger first, T311: the tables that go and their job's credit are seen by the ledger's audit, which holds `JOBS`, together; then
         // the tables pruned and counted in one frame operation, as `reserve_tables` builds them)
@@ -5200,10 +5216,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (saturating: a miscount must not wrap into the audit)
         // (one writer at a time, under the memory locks: a load and a store)
         self.tables.set(self.tables.get().saturating_sub(n));
-        mm.db.frames_release(held);
         if n > 0 {
             // (a table's frame is reusable at once, and a ranged flush need not drop the walks cached through it: the flush is by ASID, T312)
             self.batch.note_tables();
+            flush(self);
+        }
+        mm.db.frames_release(held);
+        if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
             jobs.ledger().credit_frames(job, n);
         }
