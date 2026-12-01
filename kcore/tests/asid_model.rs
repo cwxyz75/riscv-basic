@@ -464,6 +464,8 @@ mod ranged {
         BigBatchAsRanges,
         /// The old ASIDs are forgotten at once, not when every hart that ran the space has flushed since.
         PruneAtOnce,
+        /// The quiet return path installs on any hart, also one the space has not run on (the review of T312).
+        QuietAnywhere,
     }
 
     /// An unmap in three steps (clear and note the pages; read the harts and the ASIDs; flush and free), so that installs and walks fall between them.
@@ -536,6 +538,23 @@ mod ranged {
                 });
             }
             self.running[h] = Some((s, tag));
+        }
+
+        /// The first half of the quiet return path (`activate_current_quiet`): the generation check, and the rule that the hart is already in the space's
+        /// `ran_on` (a first run on a hart takes the full path). True: go on to `quiet_finish`.
+        fn quiet_check(&self, h: usize, s: usize, bound: AsTag) -> bool {
+            bound.gen == self.asids.generation()
+                && (self.fault == Fault::QuietAnywhere || self.ran[s].peek() & (1 << h) != 0)
+        }
+
+        /// The second half: note the hart and install the thread's bound tag, as it was (no refresh, no set note).
+        fn quiet_finish(&mut self, h: usize, s: usize, bound: AsTag) {
+            self.ran[s].note(h);
+            if self.hg[h].needs_flush(bound.gen) {
+                self.tlb[h].clear();
+                self.hg[h].flushed(bound.gen);
+            }
+            self.running[h] = Some((s, bound));
         }
 
         /// Hart `h` walks the table of the space it runs and caches every translation under the tag it installed.
@@ -802,43 +821,41 @@ mod ranged {
         assert_eq!(m.set[0].peek().asids(), &[m.tag[0].asid]);
     }
 
-    /// The quiet return path (`activate_current_quiet`) installs the thread's cached tag without refreshing it, and only on a hart already in the space's
-    /// `ran_on` (the review of T312): a hart not in it takes the full path. Here a thread bound under tag `a` wakes on hart 2 while hart 1 refreshes the space.
-    #[test]
-    fn the_quiet_return_path_only_installs_on_a_hart_the_space_has_run_on() {
-        // hart 1 alone has run space 0; hart 2 holds a thread bound with the tag (a, g)
-        let mut m = Machine::new(Fault::Right, 2);
+    /// A thread bound under tag `a` of space 0 wakes on hart 2, which has not run the space, and passes the quiet path's generation check; before it
+    /// installs, the generation turns and hart 1, the only hart that ran the space, refreshes it and prunes `a`. Then hart 2 walks and an unmap runs.
+    fn quiet_race(fault: Fault) -> Result<(), String> {
+        let mut m = Machine::new(fault, 2);
         m.map(0, 5);
         m.install(1, 0);
         let bound = m.tag[0];
-        let quiet_ok = |m: &Machine, h: usize| m.ran[0].peek() & (1 << h) != 0;
-        // hart 2 checks the generation (current) and, not being in `ran_on`, would go on to install quietly: the rule says it must not
-        assert!(
-            !quiet_ok(&m, 2),
-            "a first run on a hart takes the full path"
-        );
-        // meanwhile the generation turns and hart 1 refreshes the space and prunes the old ASID (no hart that ran the space holds it any more)
+        let go_quiet = m.quiet_check(2, 0, bound);
         for _ in 0..2 {
             m.churn();
         }
         m.install(1, 0);
-        assert!(
-            !m.set[0].has_old(),
-            "the old ASID is pruned: only hart 1 ran the space and it has flushed"
-        );
-        // the full path of hart 2 takes the refreshed tag, not the bound one
-        m.install(2, 0);
-        assert_ne!(m.tag[0].asid, bound.asid);
-        m.walk(2);
-        assert!(m.tlb[2].keys().all(|&(a, _)| a == m.tag[0].asid));
-        // a hart already in `ran_on` (hart 2 now) that goes on quietly under a tag is protected by its own `asid_seen`: the old ASID is kept until it has flushed
-        for _ in 0..1 {
-            m.churn();
+        if go_quiet {
+            m.quiet_finish(2, 0, bound);
+        } else {
+            m.install(2, 0);
         }
-        m.install(1, 0);
+        m.walk(2);
+        m.install(0, 0);
+        m.begin_unmap(0, 0, vec![5]);
+        for _ in 0..3 {
+            if let Some(e) = m.unmap_step() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_quiet_return_path_only_installs_on_a_hart_the_space_has_run_on() {
+        assert_eq!(quiet_race(Fault::Right), Ok(()));
+        // the control: a quiet install on a hart the space has not run on runs under an ASID the flush no longer names
         assert!(
-            m.set[0].has_old(),
-            "hart 2 has not flushed for the new generation, so the ASID it may run under stays"
+            quiet_race(Fault::QuietAnywhere).is_err(),
+            "the quiet path anywhere leaves a stale translation"
         );
     }
 
