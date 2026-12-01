@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: allocator-leaf
-blocked_by: [Q-ALFTLB]
+blocked_by: []
 refs: [KERNEL-V1-SPEC, SCHED-SMP-SPEC, OD138, OD154, OD155, OD209, OD213, OD216, OD217, OD219, OD223, MEM0, TLB0, TESTING, docs/prompts/allocator-leaf.md]
 ---
 
@@ -98,3 +98,8 @@ No child adds a boot to smoke (rule 2).
   free-list room struck as done by T303.
 - **T311** made (T204's remainder).
 - **Q-ALFTLB** filed (two questions).
+
+## Answers (2026-11-30, OD224)
+
+Q-ALFTLB is answered as recommended: Q1 (a), `PALLOC` after `HEAP`; Q2 (a), a fault credits the ledger only for a
+copy-on-write takeover or merge. The spec amendments of 2026-11-30 (Q-ALFTLB) are written; the blocker is lifted.
