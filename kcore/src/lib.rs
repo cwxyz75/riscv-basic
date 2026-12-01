@@ -25,10 +25,12 @@
 extern crate alloc;
 
 pub mod aiatree;
+pub mod arena;
 pub mod asid;
 pub mod aspace;
 pub mod buddy;
 pub mod chaos;
+pub mod chunkvec;
 pub mod devwin;
 pub mod donate;
 pub mod elf;
@@ -41,6 +43,7 @@ pub mod frame;
 pub mod futex;
 pub mod handle;
 pub mod harts;
+pub mod heapacct;
 pub mod iodomain;
 pub mod iommutree;
 pub mod iovec;
@@ -60,6 +63,7 @@ pub mod object;
 pub mod pagemap;
 pub mod pager;
 pub mod pagetable;
+pub mod palloc;
 pub mod park;
 pub mod pause;
 pub mod pifutex;

@@ -125,8 +125,8 @@ fn release_vmo(k: &Kernel, vmo: u64) {
     let mut v = k.vmos.lock().unwrap();
     let mut j = k.jobs.lock().unwrap();
     let mut f = k.frames.lock().unwrap();
-    v.release(&mut f.mm, &mut j, vmo).unwrap();
-    v.drain_all(&mut f.mm, &mut j);
+    v.release(&mut f.mm, &mut *j, vmo).unwrap();
+    v.drain_all(&mut f.mm, &mut *j);
 }
 
 /// 6.1 step 4, with no store lock held across: the hold (VMO, then the VMO store's own release), then the record (JOBS, FRAME).

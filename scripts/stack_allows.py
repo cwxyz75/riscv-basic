@@ -64,6 +64,8 @@ BOOT = {
     ("kcore/src/elf.rs", "parse"),
     ("kcore/src/elf.rs", "check_relocations"),
     ("kcore/src/iodomain.rs", "new"),
+    # the object registry: made once at boot by `UserState::new` (and by the host tests)
+    ("kcore/src/object.rs", "new"),
     ("kcore/src/aspace.rs", "audit_maps"),
     ("kcore/src/buddy.rs", "audit"),
     ("kcore/src/donate.rs", "audit"),

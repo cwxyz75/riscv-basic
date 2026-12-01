@@ -132,7 +132,6 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         }
     });
 
-    heap::init();
     dtb::init_chosen(); // (the command line and the seeds' places, found once: the tree is parsed by boot code only, KT13)
     trap::init();
     dtb::init_timebase(); // (the clock's rate: before anything reads the time)
@@ -146,7 +145,14 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             kmem::direct_base()
         );
     }
-    heap::init_window(); // (before the kernel half is snapshotted, like the stack window)
+    heap::init_frames(); // (the early-boot arena is done: from here the heap's frames come from the leaf, paid for, T271)
+    if !RELEASE {
+        let (used, cap, frees, refused) = heap::arena_stats();
+        let _ = writeln!(
+            out,
+            "heap: the early-boot arena used {used} of {cap} bytes ({frees} frees counted, {refused} requests refused)"
+        );
+    }
     dtb::require_extensions(); // PL1: every hart has the profile's extensions, or the kernel stops here
     if let Some(line) = dtb::ff_report() {
         let _ = writeln!(out, "{line}"); // (T189: what `ff=` asked for, so the harness can insist on it)
@@ -201,7 +207,6 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             core::hint::spin_loop();
         }
     }
-    heap::enable_reserve(); // (from here class R is refused below the reserve, KT9)
     timer::start();
     irq::enable_timer_interrupt();
     irq::enable();

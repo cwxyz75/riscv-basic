@@ -106,8 +106,24 @@ pub struct PerHart {
     /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
     /// without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
-    /// How deep this hart is inside `heap::nofail` (class N: the allocator's reserve may be used, KT9). Touched with interrupts off.
+    /// The family whose section this hart has open in a memory session (`vmofam::Session`, T311): the address of its cell, 0 for none. A frame
+    /// operation a section's view of the frame database makes for itself (`kmem::SectionLeaf`) publishes what it moved to this family's frames,
+    /// with `FRAME` held. Written and read by this hart only.
+    pub mem_open: AtomicUsize,
+    /// The open section is a page fault's (`vmofam::Session::fault`): its waits and takes are counted apart (`debug_stat` 264 to 269).
+    pub mem_fault: AtomicBool,
+    /// How deep this hart is inside the build of a promised index leaf for a memory session (OD228, T311: `vmofam`'s ledger slot marks the
+    /// hart, since builds of unrelated families run at once without `JOBS`). Touched with the family's lock held (interrupts off).
+    pub promise_build: AtomicU32,
+    /// How deep this hart is inside `heap::nofail` (class N: the class-N reserve of frames may be used, KT9, OD223). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
+    /// Set while this hart takes a frame for a promised build (OD228) that its promise could not pay, so paid from the class-N reserve: the
+    /// frame is taken as class N (below the leaf's floor, which `heap::settle` lowers for the draw after it), as the reserve was drawn for it.
+    /// Touched with interrupts off, under `HEAP`.
+    pub promise_draw: AtomicBool,
+    /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
+    /// it). Touched with interrupts off.
+    pub transient_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
@@ -271,7 +287,12 @@ impl PerHart {
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
+            mem_open: AtomicUsize::new(0),
+            mem_fault: AtomicBool::new(false),
+            promise_build: AtomicU32::new(0),
             nofail_depth: AtomicU32::new(0),
+            promise_draw: AtomicBool::new(false),
+            transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),

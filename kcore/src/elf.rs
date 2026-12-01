@@ -95,7 +95,7 @@ pub struct Image {
     /// For a static-PIE, the bytes from the base to the end of its last segment, rounded up to a page (what one reservation must cover); 0 for `ET_EXEC`.
     pub span: u64,
     /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one segment's file bytes).
-    pub relocs: Vec<Reloc>,
+    pub relocs: crate::chunkvec::ChunkVec<Reloc>, // (one per pointer in the image: in blocks of at most the stated order, OD227 point 7)
 }
 
 /// One `R_RISCV_RELATIVE` relocation: the 8-byte word at link address `offset` becomes `base + addend`.
@@ -309,7 +309,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
     };
     let relocs = match dynamic {
         Some((doff, dsz)) => check_relocations(bytes, &segments, doff, dsz, span)?,
-        None => Vec::new(),
+        None => crate::chunkvec::ChunkVec::new(),
     };
     Ok(Image {
         entry,
@@ -331,7 +331,7 @@ fn check_relocations(
     doff: u64,
     dsz: u64,
     span: u64,
-) -> Result<Vec<Reloc>, ElfError> {
+) -> Result<crate::chunkvec::ChunkVec<Reloc>, ElfError> {
     let end = doff.checked_add(dsz).ok_or(ElfError::Dynamic)?;
     if end > bytes.len() as u64 || !dsz.is_multiple_of(16) {
         return Err(ElfError::Dynamic);
@@ -359,7 +359,7 @@ fn check_relocations(
         return Err(ElfError::Dynamic);
     }
     let Some(rela) = rela.filter(|_| relasz > 0) else {
-        return Ok(Vec::new()); // no relocations at all: a position-independent program that needs none
+        return Ok(crate::chunkvec::ChunkVec::new()); // no relocations at all: a position-independent program that needs none
     };
     // the table lies in the file bytes of one loaded segment (its address is a link address: a vaddr)
     let table_end = rela.checked_add(relasz).ok_or(ElfError::Relocation)?;
@@ -368,7 +368,7 @@ fn check_relocations(
         .find(|s| s.vaddr <= rela && table_end <= s.vaddr.saturating_add(s.filesz))
         .ok_or(ElfError::Relocation)?;
     let at0 = (seg.offset + (rela - seg.vaddr)) as usize; // (inside the file: the segment's file range was checked)
-    let mut out = Vec::new();
+    let mut out = crate::chunkvec::ChunkVec::new();
     for i in 0..(relasz / 24) as usize {
         let at = at0 + i * 24;
         let (r_off, info, addend) = (

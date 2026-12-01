@@ -31,7 +31,7 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
 | Tier | Gate | Runs | What | Budget | Make target | CI |
 |---|---|---|---|---|---|---|
 | | the commit hook | every commit, locally | format, the docs check, clippy (which does the whole of `cargo check`); **no tests** | seconds when warm | `make hooks` installs it; it runs `fmt-check`, `docs-check`, `lint` | none |
-| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, the host tests of every crate, the loom and shuttle model checkers, the kernel against the AArch64 stub, a build of the OS kernel with its user programs, the home kernel and the optimised system image; **no QEMU** | 7 minutes per job | `make feature` | `ci.yml`: `host`, `models`, `build`, `build (release)` |
+| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, the host tests of every crate, the loom and shuttle model checkers, the kernel against the AArch64 stub, a build of the OS kernel with its user programs, the home kernel and the optimised system image; **no QEMU** | 7 minutes per job | `make feature` | `ci.yml`: `host`, `host (rest)`, `models`, `build`, `build (release)` |
 | 1 | the epic gate (smoke) | a pull request into `main`; a push to `main`; by hand on any branch | tier 0, then the boots: the whole suite on the default machine at four harts (two shards), the kernel-only boot at one, two and four harts and in the optimised build, the instruction counts, the release smoke, the shell test, the home computer's boot | 7 minutes per job, the jobs side by side: **10 minutes for the whole gate** | `make smoke` (`make check`) | `ci.yml`: the `kernel (...)` jobs |
 | 2 | soak | **only when the owner asks** (OD142) | the full matrix (hart counts, round-robin, release, RVA23, no disk, the serial sessions), every negative control, the benchmarks, Miri | none; a piece, 120 minutes | `make soak` (one target at a time, `SOAK_JOBS=1`), `make soak-piece` | `soak.yml`, manual start only (inputs: one target as a piece) |
 | 3 | overnight | **only when the owner asks** (OD142) | the long runs: repeat boots, the checked release kernel, schedule perturbation, mutation testing, coverage, the host fuzzer at length, the persistent allocation-failure sweep | 300 minutes per job; a piece, 120 minutes | `OVERNIGHT_TARGETS`, `make overnight-piece` | `overnight.yml`, manual start only (inputs: one target with its seeds, count or shard) |
@@ -110,6 +110,9 @@ is that of its slowest job, inside 10 minutes. A job that outgrows its budget fa
 3. move the logic of QEMU tests to the host (the syscall layer in `ksys`, server protocols over in-memory channels).
 
 Measure before choosing (`TEST-TOOLS.md`, "Measuring"); do not guess. Raising a budget is a decision recorded here.
+
+The host tests were split the same way (2026-12-01): one `host` job outgrew its 7 minutes (kcore's tests about 127 s, every other crate's about
+96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
 
 **The one exception: the tool-build job** (2026-11-26). CI's QEMU is built from its release tarball and cached (`TEST-TOOLS.md`,
 "CI's QEMU"), because the distribution's QEMU is too old for the IOMMU. The `qemu` job of `ci.yml` looks the cache entry up and, only

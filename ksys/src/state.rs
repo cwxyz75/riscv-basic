@@ -52,6 +52,9 @@ pub struct UThread {
     pub interrupt: bool,
     /// Inside `cleanup_dead` (a per-thread recursion guard, T63).
     pub cleaning: bool,
+    /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
+    /// given back when the thread's record goes (`unregister_thread`).
+    pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 }
 
 /// What `thread_write_state` leaves for a parked thread to apply to its own frame when it wakes.
@@ -147,6 +150,16 @@ impl UserState {
         if self.as_pool.len() < self.as_pool.capacity() {
             self.as_pool.push(cell);
         }
+    }
+
+    /// Room in the sweep's root list for one more process than the table holds (T257): made by whatever puts a process in the table
+    /// (`process_create`, the boot loader), so a sweep begun while that process is torn down (its kill, which cannot be refused) allocates nothing.
+    /// The list keeps its room between sweeps.
+    pub fn reserve_root_scan(&mut self) -> Result<(), abi::status::Status> {
+        let need = self.procs.len().saturating_add(1);
+        self.root_scan
+            .try_reserve_exact(need.saturating_sub(self.root_scan.len()))
+            .map_err(|_| abi::status::Status::NoMemory)
     }
 
     /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
@@ -421,8 +434,12 @@ impl UserState {
 
     /// Drop a thread's record (it ended), keeping the counts.
     #[inline(never)]
-    pub fn unregister_thread(&mut self, tid: Tid) -> Option<UThread> {
-        let t = self.threads.remove(&tid)?;
+    pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
+        let mut t = self.threads.remove(&tid)?;
+        // (the room for its exceptions goes with the thread, J2: once)
+        if let Some(room) = t.exc_room.take() {
+            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
+        }
         if t.suspend.is_some() {
             self.n_suspended = self.n_suspended.saturating_sub(1);
         }

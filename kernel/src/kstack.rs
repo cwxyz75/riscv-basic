@@ -410,7 +410,7 @@ impl SlotPages for Trim<'_> {
     }
 }
 
-/// How many kernel stacks are in use (one per thread): the allocator's reserve for the allocations that cannot be refused grows with it (KT9, `heap::reserve`).
+/// How many kernel stacks are in use (one per thread).
 pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// A zeroed kernel stack for a kernel thread, or `None` if there is no slot or no memory. A slot is mapped whatever the commit says (a kernel
@@ -605,12 +605,17 @@ pub fn frames_held() -> usize {
     formula(&slots())
 }
 
-/// The frames free in the database and the frames the stack window holds, read under one take of the slot lock (with the frame lock inside
-/// it): a trim moves frames from the second to the first, and a slot made or mapped again moves them the other way, each with the slot lock
-/// held throughout, so the sum of the two is never read half moved (the leak oracle, `kmem::free_frames_accounted`).
+/// The frames free (the leaf's, the harts' caches') with the frames the heap holds, and the frames the stack window holds, read under one take of
+/// the slot lock (with the frame lock and the heap's lock inside it): a trim moves frames from the second to the first, and a slot made or
+/// mapped again moves them the other way, each with the slot lock held throughout, and a slab refilled or emptied inline moves a frame between
+/// a cache and the heap under the heap's lock (T271), so neither sum is read half moved (the leak oracle, `kmem::free_frames_accounted`).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of frame counts, each at most the number of frames
 pub fn free_and_held() -> (usize, usize) {
     let s = slots();
-    let free = crate::kmem::frames().mm().db.free_count();
+    let mut f = crate::kmem::frames();
+    let free = crate::heap::locked(|h| {
+        f.mm().db.free_count() + crate::kmem::cached_frames() + h.frames_held
+    });
     (free, formula(&s))
 }
 

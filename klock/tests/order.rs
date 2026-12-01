@@ -28,9 +28,9 @@ fn every_pair_of_classes_follows_the_hierarchy() {
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
 const TWO: [Class; 4] = [Class::As, Class::Tt, Class::Rq, Class::Kstack];
 const REENTRANT: [Class; 2] = [Class::Obj, Class::Uart];
-/// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1), written
+/// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 16] = [
+const ORDER: [Class; 17] = [
     Class::Obj,
     Class::As,
     Class::Procs,
@@ -45,6 +45,7 @@ const ORDER: [Class; 16] = [
     Class::Iommu,
     Class::Frame,
     Class::Heap,
+    Class::Palloc,
     Class::Entropy,
     Class::Uart,
 ];
@@ -102,7 +103,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 16 * 16 * 9);
+    assert_eq!(pairs, 17 * 17 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -278,6 +279,11 @@ fn a_lock_can_be_released_out_of_order() {
     h.pop(Class::Futex, 0); // a guard dropped before the later ones
     assert_eq!(h.len(), 2);
     assert!(h.holds(Class::Procs) && h.holds(Class::Heap) && !h.holds(Class::Futex));
+    // (`holds_either` is the two `holds` in one pass)
+    assert!(
+        h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::Procs, Class::Futex)
+    );
+    assert!(!h.holds_either(Class::Futex, Class::Obj));
     assert!(
         h.check(Class::Futex, 0).is_err(),
         "FUTEX under HEAP is still wrong"
@@ -296,7 +302,7 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 16, since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 17, since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }

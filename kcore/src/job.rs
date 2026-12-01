@@ -308,8 +308,9 @@ struct Rec {
 }
 
 pub struct Jobs {
-    recs: Vec<Option<Rec>>,
-    free: Vec<u32>,
+    /// The records and the free list, in blocks of the stated order (OD227 point 7).
+    recs: crate::chunkvec::ChunkVec<Option<Rec>>,
+    free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
     /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it, and so is every frame a job
@@ -327,6 +328,32 @@ pub struct Jobs {
     /// The frames the kernel-stack slots hold (`set_stack_frames`): what the user threads do not pay for (a free slot's frames, a kernel thread's
     /// stack) is the kernel's own charge (`stack_own`).
     stack_frames: u64,
+    /// Commit charged for index leaves promised to a VMO when it was made (OD228, `charge_heap_grant`) and not yet handed to the heap: the kernel
+    /// takes it into `Own::Heap` and the heap's promised headroom (`take_heap_grant`) before it lets `JOBS` go.
+    heap_grant: u64,
+    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
+    /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
+    charges: u64,
+}
+
+/// The job ledger as a memory section reaches it (T311, OD231): a section takes the ledger's lock only when it charges or credits, so code
+/// that may charge holds this and asks for the ledger itself ([`JobsAt::ledger`]) at the charge, not before. A `Jobs` is its own (the host
+/// tests, and every holder of the lock already); the kernel's memory session takes `JOBS` at the first `ledger`.
+pub trait JobsAt {
+    /// The ledger, its lock taken now if it was not held.
+    fn ledger(&mut self) -> &mut Jobs;
+    /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
+    /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
+    /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
+    fn promised_build(&mut self, f: &mut dyn FnMut()) {
+        crate::pagemap::promised_build(f)
+    }
+}
+
+impl JobsAt for Jobs {
+    fn ledger(&mut self) -> &mut Jobs {
+        self
+    }
 }
 
 /// Frames one user thread's kernel stack holds, paid for by the thread's job (`charge_frames`, OD152).
@@ -335,7 +362,7 @@ pub const STACK_FRAMES: u64 = abi::layout::KSTACK_BYTES / PAGE_BYTES;
 /// The kernel's own accounts against the machine's commit (OD216): no job pays for these frames, and no limit but the commit limit bounds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Own {
-    /// The kernel heap's frames: its grown pages, its slabs and its slab pool (the free room in them included, as the pool is charged whole).
+    /// The kernel heap's frames: its grown pages and its slabs (the free room in them included), and the headroom charged ahead of the slabs' frames (OD225).
     Heap,
     /// The IOMMU's frames no job pays for: the device directory's pages below its root (kept for good once made) and the frames of the domains'
     /// interrupt files (eight files to a frame, freed with the domain).
@@ -362,7 +389,7 @@ impl Default for Jobs {
 impl Jobs {
     /// A ledger with only the root job (held by the kernel).
     pub fn new() -> Jobs {
-        let mut recs = Vec::with_capacity(MAX_JOBS);
+        let mut recs = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         recs.push(Some(Rec {
             parent: None,
             limits: Limits::UNLIMITED,
@@ -376,14 +403,21 @@ impl Jobs {
         Jobs {
             recs,
             // (a release never allocates: the free list can hold every record there can be, KT9)
-            free: Vec::with_capacity(MAX_JOBS),
+            free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
             commit_limit: UNLIMITED,
             kernel_frames: 0,
             io_frames: 0,
             own: [0; OWN_ACCOUNTS],
             stack_frames: 0,
+            heap_grant: 0,
+            charges: 0,
         }
+    }
+
+    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`; T311).
+    pub fn charges(&self) -> u64 {
+        self.charges
     }
 
     /// The machine's commit limit in pages.
@@ -406,6 +440,33 @@ impl Jobs {
             .saturating_add(self.kernel_frames)
             .saturating_add(self.own_total())
             .saturating_add(self.stack_own())
+            .saturating_add(self.heap_grant)
+    }
+
+    /// Charge `frames` of commit for the heap's frames of index leaves promised to a VMO (OD228: a VMO is charged its index when it is made, and a
+    /// page touched later builds a leaf with no charge, so the heap's frames for it are committed here): `NoCommit` (nothing changes) when the
+    /// machine would pass its limit. Held as a grant until the kernel hands it to the heap (`take_heap_grant`).
+    pub fn charge_heap_grant(&mut self, frames: u64) -> Result<(), JobError> {
+        if frames > self.commit_room() {
+            return Err(JobError::NoCommit);
+        }
+        self.heap_grant = self.heap_grant.saturating_add(frames);
+        self.charges = self.charges.wrapping_add(1);
+        Ok(())
+    }
+
+    /// The grant `charge_heap_grant` made, moved into `Own::Heap`: the caller adds it to the heap's promised headroom in the same hold (J6 L7).
+    pub fn take_heap_grant(&mut self) -> u64 {
+        let n = core::mem::take(&mut self.heap_grant);
+        if let Some(slot) = self.own.get_mut(Own::Heap.index()) {
+            *slot = slot.saturating_add(n);
+        }
+        n
+    }
+
+    /// The grant not yet handed to the heap.
+    pub fn heap_grant(&self) -> u64 {
+        self.heap_grant
     }
 
     /// The kernel's own charge in account `a`.
@@ -429,7 +490,7 @@ impl Jobs {
         Ok(())
     }
 
-    /// As much of `frames` as the commit has room for, charged to account `a` (the heap's pool, stocked as far as the commit allows); returns it.
+    /// As much of `frames` as the commit has room for, charged to account `a` (the heap's headroom, topped up as far as the commit allows); returns it.
     pub fn charge_own_upto(&mut self, a: Own, frames: u64) -> u64 {
         let n = frames.min(self.commit_room());
         let _ = self.charge_own(a, n);
@@ -705,6 +766,7 @@ impl Jobs {
             return Err(JobError::NoCommit);
         }
         self.apply(id, r, n);
+        self.charges = self.charges.wrapping_add(1);
         Ok(())
     }
 
@@ -721,6 +783,7 @@ impl Jobs {
         }
         self.apply(id, Resource::KernelBytes, bytes);
         self.kernel_frames += frames;
+        self.charges = self.charges.wrapping_add(1);
         Ok(())
     }
 
@@ -1007,7 +1070,7 @@ mod tests {
         assert_eq!(
             j.charge_own_upto(Own::Heap, 70),
             60,
-            "the pool takes what fits"
+            "the headroom takes what fits"
         );
         assert_eq!(j.commit_room(), 0);
         j.credit_own(Own::Heap, 60);

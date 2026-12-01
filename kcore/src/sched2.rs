@@ -17,7 +17,7 @@
 //! belong to the later tasks (6b, 11). Pure: no locks, a simulated clock.
 
 use crate::sched::{State, Tid, PRIO_MAX};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -191,12 +191,20 @@ pub enum Deq {
     Gone,
 }
 
-/// One deque per level and a 64-bit occupancy mask (best level in one instruction), and an index from thread to level so
-/// that `contains` is a lookup and `remove` touches one level.
+/// One queue per level and a 64-bit occupancy mask (best level in one instruction), and an index from thread to level and place so
+/// that `contains` is a lookup and `remove` touches one level. A level is an ordered map from a sequence number to the thread (a push to the
+/// back takes the next number above every other, a push to the front the next below), not a ring buffer: its nodes are small, where a deque
+/// of a thousand runnable threads is one block of several frames, and the queues are class N (KT9), whose heap requests are at most a frame
+/// each (T271 PR B, OD223).
 pub struct PrioQueues {
-    levels: Vec<VecDeque<Tid>>,
+    levels: Vec<BTreeMap<u64, Tid>>,
     mask: u64,
-    at: BTreeMap<Tid, Prio>,
+    /// Each queued thread's place: its level in the top byte, its sequence number below (one word, so the index's nodes stay in a small size
+    /// class: the scheduler's records are charged per thread, `THREAD_RECORD_BYTES`).
+    at: BTreeMap<Tid, u64>,
+    /// The sequence number the next push to the back takes (counting up from the middle of the range), and to the front (counting down).
+    next_back: u64,
+    next_front: u64,
 }
 
 impl Default for PrioQueues {
@@ -208,22 +216,31 @@ impl Default for PrioQueues {
 impl PrioQueues {
     pub fn new() -> PrioQueues {
         PrioQueues {
-            levels: (0..=PRIO_MAX as usize).map(|_| VecDeque::new()).collect(),
+            levels: (0..=PRIO_MAX as usize).map(|_| BTreeMap::new()).collect(),
             mask: 0,
             at: BTreeMap::new(),
+            next_back: 1 << 55,
+            next_front: (1 << 55) - 1,
         }
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
-    pub fn push_back(&mut self, p: Prio, t: Tid) {
-        self.levels[p as usize].push_back(t);
+    fn put(&mut self, p: Prio, t: Tid, seq: u64) {
+        self.remove(t); // (a thread is queued once: a second push moves it)
+        self.levels[p as usize].insert(seq, t);
         self.mask |= 1 << p;
-        self.at.insert(t, p);
+        self.at.insert(t, (u64::from(p) << 56) | seq);
     }
-    #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
+    pub fn push_back(&mut self, p: Prio, t: Tid) {
+        let seq = self.next_back;
+        self.next_back += 1;
+        self.put(p, t, seq);
+    }
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
     pub fn push_front(&mut self, p: Prio, t: Tid) {
-        self.levels[p as usize].push_front(t);
-        self.mask |= 1 << p;
-        self.at.insert(t, p);
+        let seq = self.next_front;
+        self.next_front -= 1;
+        self.put(p, t, seq);
     }
     /// The best queued level.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask is non-zero, so leading_zeros <= 63
@@ -233,37 +250,50 @@ impl PrioQueues {
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
     pub fn pop_best(&mut self) -> Option<Tid> {
         let p = self.top()?;
-        let t = self.levels[p as usize].pop_front();
+        let t = self.levels[p as usize].pop_first().map(|(_, t)| t);
         if self.levels[p as usize].is_empty() {
             self.mask &= !(1 << p);
+            self.levels[p as usize] = BTreeMap::new(); // (an empty map keeps its root node; an idle queue holds nothing)
         }
         if let Some(t) = t {
             self.at.remove(&t);
+            if self.at.is_empty() {
+                self.at = BTreeMap::new();
+            }
         }
         t
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
     pub fn remove(&mut self, t: Tid) -> bool {
-        let Some(p) = self.at.remove(&t) else {
+        let Some(place) = self.at.remove(&t) else {
             return false;
         };
-        let level = &mut self.levels[p as usize];
-        if let Some(i) = level.iter().position(|&x| x == t) {
-            level.remove(i);
+        let (p, seq) = ((place >> 56) as Prio, place & ((1 << 56) - 1));
+        if self.at.is_empty() {
+            self.at = BTreeMap::new();
         }
+        let level = &mut self.levels[p as usize];
+        level.remove(&seq);
         if level.is_empty() {
             self.mask &= !(1 << p);
+            *level = BTreeMap::new();
         }
         true
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
     pub fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
-        (0..=PRIO_MAX).rev().find_map(|p| {
-            self.levels[p as usize]
-                .iter()
-                .find(|&&t| ok(t))
-                .map(|&t| (t, p))
-        })
+        // (the occupied levels only, best first, from the mask: a scan of every level's empty map cost a call per level on every push,
+        // pull and placement, KT5)
+        let mut left = self.mask;
+        while left != 0 {
+            let p = 63 - left.leading_zeros() as Prio;
+            left &= !(1u64 << p);
+            if let Some(&t) = self.levels[p as usize].values().find(|&&t| ok(t)) {
+                return Some((t, p));
+            }
+        }
+        None
     }
     pub fn contains(&self, t: Tid) -> bool {
         self.at.contains_key(&t)

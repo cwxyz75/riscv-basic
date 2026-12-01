@@ -58,7 +58,7 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 | `make os-ktest-shuffle` | AB8: the kernel-only boot (two harts) of a release build whose syscall numbers are shuffled by a seed (`ABI_SHUFFLE_SEED`): a program or kernel path that uses a literal number fails |
 | `make os-ktest-entry-neg` | AB8: negative control `fault-skip-entry-check` (no `sepc` check); `child_faults_are_contained` must fail (the boot stops there) |
 | `make os-ktest-exhaust` | T255: the exhaustion boot (`OS_SHARD=x`, 128 MiB, two harts): a job commits until NO_MEMORY, then calls that take only the kernel's heap are refused at the heap's gate (NO_MEMORY) after the commit refused a growth, and the frame ledger balances once all is back. A targeted boot, in neither smoke nor soak (the owner decides where it runs) |
-| `make os-ktest-exhaust-neg` | T255: its negative control, `fault-heap-uncharged` (the heap grows and stocks its pool with no charge); `user_memory_is_refused_before_the_kernel_runs_dry` must fail (the ledger's L7 catches it first) |
+| `make os-ktest-exhaust-neg` | T255: its negative control, `fault-heap-uncharged` (the heap tops its headroom up and charges what an allocation lacks with no charge); `user_memory_is_refused_before_the_kernel_runs_dry` must fail (the ledger's L7 catches it first) |
 | `make os-ktest-release-content` | the kernel-only boot at four harts of a kernel with the release content (feature `release-suite`: no boot self-tests, no scheduler or SMP tests), run from the separately built suite (HD4 part 3) |
 | `make kquick` | format, the pure kernel crates' host tests and the four-hart kernel-only boot: one targeted boot for a kernel change |
 | `make os-release-smoke` | the release image boots to the shell and shows no test banners, and its symbol table holds no test-only code (`scripts/release_symbols.py`: the self-tests, the user-mode test driver, the SMP and scheduler tests are not compiled into a `release` kernel, HD4; the deny-list is in the script and its self-test plants a name) |
@@ -169,10 +169,11 @@ slide taken off), so `resolve_trace.py <ELF> 0x...` names them directly. `OS_SHO
 `leak: dying <pid>` lines (T265) name every process on its way out, in the table or already out of it (a process the job still counts after
 `teardown_take`): its stage (ending, closing handles, draining devices, freeing memory), the thread that noted it, and how long it has
 been ending and out of the table (`kernel/src/user/dying.rs`). When `process_teardown_returns_every_frame` fails, it prints the per-hart
-frame-cache fill, a frame the heap's pool has in hand, the live kernel stacks, the exited threads not yet reaped, the FP and vector
-records, and the **walk oracle** for the kernel-stack and heap windows: what a walk of the kernel's page table finds under each window
-(`PageTable::frames_in_range`) against what the leak oracle's formula counts (`kcore::kwindow`, proved by Kani; the boot self-test
-`kernel_windows_hold_what_their_formulas_say` and its twin after init check that the two agree). Since T303 the stack window has holes: a
+frame-cache fill, the heap's headroom, what it drew from the class-N reserve and its inline slab refills, the live kernel stacks, the
+exited threads not yet reaped, the FP and vector records, and the **walk oracle** for the kernel-stack window: what a walk of the kernel's page
+table finds under the window (`PageTable::frames_in_range`) against what the leak oracle's formula counts (`kcore::kwindow`, proved by Kani;
+the boot self-test `kernel_windows_hold_what_their_formulas_say` and its twin after init check that the two agree). The heap has had no window
+since T271 PR B: its frames are slabs and runs, which it counts itself (`heap::frames_held`). Since T303 the stack window has holes: a
 trimmed slot keeps its tables and gives its pages back, and the formula is the mapped slots' pages and the tables of every slot made
 (`debug_stat` 244 is that count, 246 the oracle from user mode, which `kernel_stack_slots_are_trimmed_when_idle` reads after a trim).
 

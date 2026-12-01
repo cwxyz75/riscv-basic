@@ -12,7 +12,7 @@
 //! exactly when the last holder lets go.
 
 use crate::frame::{Pfn, PAGE_SIZE};
-use crate::job::{JobId, Jobs, Resource};
+use crate::job::{JobId, JobsAt, Resource};
 use crate::pagemap::{Entry, PageMap};
 use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
 use crate::vmofam::Sec;
@@ -469,7 +469,7 @@ struct Vmo {
     /// The node this one inherits from (MM8): a page it has not committed itself is found there, window `offset`.
     parent: Option<Link>,
     /// Nodes that have this one as their parent (a hidden node has two or more: with one left it is merged into it).
-    children: alloc::vec::Vec<u64>,
+    children: crate::chunkvec::ChunkVec<u64>,
     /// Pages `0 .. inherit` that this node has not committed are found in the parent; the rest read as zeros (a child that was shrunk and
     /// grown again, or decommitted past what its parent shows).
     inherit: u64,
@@ -513,41 +513,116 @@ impl Vmo {
         (self.committed.leaf_count() as u64).max(self.leaf_floor)
     }
 
+    /// The heap's bytes of this node's index that its job paid for ahead and no page has built yet (OD228): the leaves below its floor that it
+    /// does not hold (and those its attach will give a hidden node, `hidden_floor_paid`), at `PROMISE_LEAF_BYTES` each, and the map's first
+    /// blocks: all of them while it holds no leaf, the spare chunk while it holds one (its second leaf takes it; OD229 review). A touch builds
+    /// them with no charge, so the commit keeps the heap's frames for them (`Jobs::charge_heap_grant`).
+    fn promised_bytes(&self) -> u64 {
+        self.promise_for(self.leaf_floor, self.committed.leaf_count() as u64)
+    }
+
+    /// What `promised_bytes` would be with a floor of `floor` leaves and `held` leaves in the index (a shrink's, ahead: OD230).
+    fn promise_for(&self, floor: u64, held: u64) -> u64 {
+        if !self.index_charged() {
+            return 0;
+        }
+        let leaves = floor
+            .saturating_sub(held)
+            .saturating_add(self.hidden_floor_paid);
+        if leaves == 0 {
+            return 0;
+        }
+        let map = match held {
+            0 => crate::pagemap::PROMISE_MAP_BYTES,
+            1 => crate::pagemap::PROMISE_MAP_SPARE_BYTES,
+            _ => 0,
+        };
+        leaves
+            .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
+            .saturating_add(map)
+    }
+
+    /// What a shrink to `new` pages that runs to its end makes the VMO promise more than now (OD230): it sheds the leaves past the new end,
+    /// built ones among them, and its floor is cut to the new size. A leaf the new end cuts, with no entry below the end, may be emptied by
+    /// the steps and freed, when the VMO then holds more leaves than its floor: the larger of the two promises counts, at most a leaf more
+    /// than the shrink needs. In a frame of its own (KT13).
+    #[inline(never)]
+    fn shrink_rise(&self, new: u64) -> u64 {
+        let leaves = new.div_ceil(crate::pagemap::CHUNK);
+        let floor_for = |held: u64| {
+            if self.tracked() {
+                self.leaf_floor.min(leaves.max(held))
+            } else {
+                leaves
+            }
+        };
+        let held = self.committed.leaves_below(leaves) as u64;
+        let cut = new / crate::pagemap::CHUNK;
+        let may_go = !new.is_multiple_of(crate::pagemap::CHUNK)
+            && self.committed.leaves_below(cut.saturating_add(1))
+                > self.committed.leaves_below(cut)
+            && self
+                .committed
+                .next_entry_at_or_after(cut.saturating_mul(crate::pagemap::CHUNK))
+                .is_none_or(|(page, _)| page >= new);
+        let mut after = self.promise_for(floor_for(held), held);
+        if may_go {
+            let fewer = held.saturating_sub(1);
+            after = after.max(self.promise_for(floor_for(fewer), fewer));
+        }
+        after.saturating_sub(self.promised_bytes())
+    }
+
     /// Give back up to `gave` pages of the charge of a node whose charge follows its committed pages (a RESERVE VMO's, a pager's).
-    fn credit_tracked(&mut self, jobs: &mut Jobs, gave: u64) {
+    fn credit_tracked(&mut self, jobs: &mut dyn JobsAt, gave: u64) {
         let gave = gave.min(self.charge);
         self.charge = self.charge.saturating_sub(gave);
-        jobs.credit(self.job, Resource::Pages, gave);
+        jobs.ledger().credit(self.job, Resource::Pages, gave);
     }
 
     /// Record `raw` (a frame, or `None` for a hole) at `page`. A new leaf is charged to the VMO's job first unless the floor already paid for it
     /// (`Quota` when the job refuses, `NoMemory` when the memory is not there; nothing changed); the charge goes back if the insert fails.
     fn put(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         page: u64,
         raw: Option<Pfn>,
     ) -> Result<(), abi::status::Status> {
-        let charge = self.index_charged()
-            && !self.committed.has_leaf(page)
-            && self.committed.leaf_count() as u64 >= self.leaf_floor;
+        let new_leaf = self.index_charged() && !self.committed.has_leaf(page);
+        let charge = new_leaf && self.committed.leaf_count() as u64 >= self.leaf_floor;
         if charge {
-            jobs.charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
+            jobs.ledger()
+                .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
                 .map_err(|e| e.status())?;
         }
-        let r = match raw {
-            Some(pfn) => self.committed.insert(page, pfn),
-            None => self.committed.insert_hole(page),
+        let insert = |m: &mut PageMap| match raw {
+            Some(pfn) => m.insert(page, pfn),
+            None => m.insert_hole(page),
+        };
+        // (a leaf below the floor was paid for when the node was made: the heap's frames for it are the promise's, OD228)
+        let r = if new_leaf && !charge {
+            let first = self.committed.leaf_count() == 0;
+            // (the ledger's holder marks the build: the kernel's section marks its hart, T311)
+            let mut r = Ok(());
+            let committed = &mut self.committed;
+            jobs.promised_build(&mut || r = insert(committed));
+            if r.is_ok() {
+                crate::pagemap::note_promised_built(first);
+            }
+            r
+        } else {
+            insert(&mut self.committed)
         };
         if r.is_err() && charge {
-            jobs.credit(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES);
+            jobs.ledger()
+                .credit(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES);
         }
         r
     }
 
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
-    fn credit_leaves(&mut self, jobs: &mut Jobs, before: usize) {
+    fn credit_leaves(&mut self, jobs: &mut dyn JobsAt, before: usize) {
         if self.committed.leaf_count() < before {
             // (a leaf went: the room its map's vectors kept goes too, T254)
             self.committed.trim();
@@ -557,7 +632,7 @@ impl Vmo {
             .max(self.leaf_floor)
             .saturating_sub((self.committed.leaf_count() as u64).max(self.leaf_floor));
         if freed > 0 && self.index_charged() {
-            jobs.credit(
+            jobs.ledger().credit(
                 self.job,
                 Resource::KernelBytes,
                 freed.saturating_mul(crate::pagemap::LEAF_BYTES),
@@ -565,10 +640,22 @@ impl Vmo {
         }
     }
 
+    /// The leaves a removal keeps when it empties them (OD229): as many as the floor, which the job paid for ahead and a touch builds from
+    /// the promise (the promise counts leaves, `promised_bytes`, so the keep does too). A built leaf of the floor stays until a shrink's end or
+    /// the VMO's, so the promise never rises again for a leaf it built (what a decommit gives back is the pages, not the index), and the heap's
+    /// frames for it are never needed twice.
+    fn keep(&self) -> u64 {
+        if self.index_charged() {
+            self.leaf_floor
+        } else {
+            0
+        }
+    }
+
     /// Remove whatever the index holds at `page` (a frame or a hole).
-    fn clear_page(&mut self, jobs: &mut Jobs, page: u64) -> Entry {
+    fn clear_page(&mut self, jobs: &mut dyn JobsAt, page: u64) -> Entry {
         let before = self.committed.leaf_count();
-        let e = self.committed.clear(page);
+        let e = self.committed.clear_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         e
     }
@@ -578,7 +665,7 @@ impl Vmo {
     #[inline(never)]
     fn hole_step(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         mut at: u64,
         stop: u64,
         out: &mut [Pfn],
@@ -607,7 +694,7 @@ impl Vmo {
     #[inline(never)]
     fn clear_step(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         mut at: u64,
         end: u64,
         out: &mut [Pfn],
@@ -642,7 +729,7 @@ impl Vmo {
     fn new_page<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         page: u64,
     ) -> Result<Pfn, FaultError> {
         let Some(pfn) = mm.db.alloc() else {
@@ -657,9 +744,9 @@ impl Vmo {
     }
 
     /// Remove the frame at `page` (a hole stays).
-    fn take_frame(&mut self, jobs: &mut Jobs, page: u64) -> Option<Pfn> {
+    fn take_frame(&mut self, jobs: &mut dyn JobsAt, page: u64) -> Option<Pfn> {
         let before = self.committed.leaf_count();
-        let f = self.committed.remove(page);
+        let f = self.committed.remove_keeping(page, self.keep());
         self.credit_leaves(jobs, before);
         f
     }
@@ -723,6 +810,8 @@ pub struct VmoTotals {
     pub charged: u64,
     /// Pages held by DMA VMOs (`dma_frames`).
     pub dma: u64,
+    /// The heap's bytes of index promised to the live VMOs and not yet built (OD228, `Vmo::promised_bytes`): the commit the heap keeps for them.
+    pub promised: u64,
 }
 
 impl core::ops::AddAssign for VmoTotals {
@@ -731,6 +820,7 @@ impl core::ops::AddAssign for VmoTotals {
         self.frames = self.frames.saturating_add(o.frames);
         self.charged = self.charged.saturating_add(o.charged);
         self.dma = self.dma.saturating_add(o.dma);
+        self.promised = self.promised.saturating_add(o.promised);
     }
 }
 
@@ -755,26 +845,31 @@ struct VmoSlot {
     /// The slot's place on the list of slots changed since the totals were last settled (`SlotTable::settle`): the next one's index + 1, `DIRTY_END`
     /// for the last, 0 when the slot is not on it. Threaded through the slots, so marking one allocates nothing (T305 B).
     dirty_next: u32,
-    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index) and pages charged (a
-    /// plain VMO's, or a dying one's that is not DMA), as `Vmos::recount` counts them.
-    counted: (u64, u64),
+    /// What this slot adds to the running totals as of the last settle: frames held (a plain VMO's or a dying one's index), pages charged (a
+    /// plain VMO's, or a dying one's that is not DMA) and the index promised and not built (a live VMO's), as `Vmos::recount` counts them.
+    counted: (u64, u64, u64),
 }
 
 /// The end of the list of dirty slots (`VmoSlot::dirty_next`).
 const DIRTY_END: u32 = u32::MAX;
 
 impl VmoSlot {
-    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held` and `Vmos::charged_pages` count each slot.
-    fn count(&self) -> (u64, u64) {
-        let mut c = (0u64, 0u64);
-        if let Some(v) = self.vmo.as_ref().filter(|v| v.kind == VmoKind::Plain) {
-            c = (v.committed.len() as u64, v.charge);
+    /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held`, `Vmos::charged_pages` and `Vmos::promised_bytes` count
+    /// each slot.
+    fn count(&self) -> (u64, u64, u64) {
+        let mut c = (0u64, 0u64, 0u64);
+        if let Some(v) = self.vmo.as_ref() {
+            if v.kind == VmoKind::Plain {
+                c = (v.committed.len() as u64, v.charge, 0);
+            }
+            c.2 = v.promised_bytes();
         }
         // (a dying DMA VMO's frames are in `Vmos::dma_pages` until `drain_dying` frees them, which the ledger counts apart: not here too)
         if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
             c = (
                 c.0.saturating_add(d.committed.len() as u64),
                 c.1.saturating_add(d.charge),
+                c.2,
             );
         }
         c
@@ -798,10 +893,11 @@ struct DyingVmo {
 /// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
 /// memory as VMOs are made (2048 to 4096 slots is 1.3 MiB, and the old block is alive while the new one is made): a heap that is fragmented has no such
 /// hole while it has many times that much free, and `thread_spawn` found it so in a release kernel (T297). A chunk is `SLOT_CHUNK` slots, whatever
-/// the table's size, so the largest block it asks for is a few tens of KiB (the list of chunks is a pointer each).
+/// the table's size, so the largest block it asks for is a few tens of KiB (the list of chunks is a pointer and two words each, itself in blocks of
+/// the stated order: OD227 point 7).
 #[derive(Default)]
 struct SlotTable {
-    chunks: alloc::vec::Vec<alloc::vec::Vec<VmoSlot>>,
+    chunks: crate::chunkvec::ChunkVec<alloc::vec::Vec<VmoSlot>>,
     len: usize,
     /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
     /// must not hold a 27 KiB chunk).
@@ -811,9 +907,10 @@ struct SlotTable {
     /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
     /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
     dirty_head: u32,
-    /// The running totals over every slot, as of the last settle: frames held and pages charged (`VmoSlot::counted`, summed).
+    /// The running totals over every slot, as of the last settle: frames held, pages charged and index promised (`VmoSlot::counted`, summed).
     frames: u64,
     charged: u64,
+    promised: u64,
 }
 
 /// Slots in a chunk of a family's table (T305 B): most families are one VMO, and a chunk of two held one slot spare in each
@@ -824,8 +921,8 @@ const FAMILY_CHUNK: usize = 1;
 const SLOT_CHUNK: usize = 64;
 
 /// The bytes of one chunk of the slot table: the largest block the table of VMOs asks the heap for (OD203, T305 A; `kcore/tests/vmo_table_alloc.rs`
-/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, so it stays below a chunk up to about 65,000 VMOs and grows past it
-/// slowly (48 KiB at 2,048 chunks).
+/// holds it at 20,000 VMOs). The list of chunks is a pointer and two words a chunk, in blocks of at most 64 KiB (`chunkvec::BLOCK_BYTES`, OD227 point 7)
+/// however many VMOs there are.
 pub const VMO_SLOT_CHUNK_BYTES: usize = SLOT_CHUNK * core::mem::size_of::<VmoSlot>();
 
 impl SlotTable {
@@ -867,11 +964,14 @@ impl SlotTable {
             n <= SLOT_CHUNK,
             "a reservation covers at most a store's chunk"
         );
-        let no_memory = |_| abi::status::Status::NoMemory;
         while self.chunks.len() * size - self.len < n {
-            self.chunks.try_reserve(1).map_err(no_memory)?;
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| abi::status::Status::NoMemory)?;
             let mut chunk = alloc::vec::Vec::new();
-            chunk.try_reserve_exact(size).map_err(no_memory)?;
+            chunk
+                .try_reserve_exact(size)
+                .map_err(|_| abi::status::Status::NoMemory)?;
             self.chunks.push(chunk);
         }
         Ok(())
@@ -923,6 +1023,7 @@ impl SlotTable {
             let was = core::mem::replace(&mut s.counted, now);
             self.frames = self.frames - was.0 + now.0;
             self.charged = self.charged - was.1 + now.1;
+            self.promised = self.promised - was.2 + now.2;
         }
     }
 
@@ -953,7 +1054,7 @@ impl SlotTable {
                 dying_next: 0,
                 free_next: 0,
                 dirty_next: 0,
-                counted: (0, 0),
+                counted: (0, 0, 0),
             });
             self.len = self.len.saturating_add(1);
         }
@@ -1162,14 +1263,23 @@ impl Vmos {
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the index was bounds-checked by `get`
+    #[inline]
     fn slot_index(&self, id: u64) -> Option<usize> {
         let (index, gen) = self.slots.id_parts(id)?;
         let s = self.slots.get(index)?;
         (s.vmo.is_some() && s.gen == gen).then_some(index)
     }
 
+    /// The VMO `id` names. One look at the slot (the per-page lookups of a fault call it for each node of a family, so it is inlined into
+    /// them: KT5, `count_page_fault_fresh_page`).
+    #[inline]
     fn vmo(&self, id: u64) -> Option<&Vmo> {
-        self.slots.get(self.slot_index(id)?)?.vmo.as_ref()
+        let (index, gen) = self.slots.id_parts(id)?;
+        let s = self.slots.get(index)?;
+        if s.gen != gen {
+            return None;
+        }
+        s.vmo.as_ref()
     }
 
     /// The VMO of `id` for modification, on the slot table alone, so that the caller can still use the other fields (the job ledger) while it holds the VMO.
@@ -1196,22 +1306,22 @@ impl Vmos {
     fn free_committed<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         job: JobId,
         slot_i: usize,
         (charge, floor): (u64, u64),
     ) {
         let mut committed = self.take_index(slot_i);
-        jobs.credit(job, Resource::Pages, charge);
+        jobs.ledger().credit(job, Resource::Pages, charge);
         // (the index: one charge per leaf it still holds, holes included, and never fewer than the floor)
-        jobs.credit(
+        jobs.ledger().credit(
             job,
             Resource::KernelBytes,
             (committed.leaf_count() as u64)
                 .max(floor)
                 .saturating_mul(crate::pagemap::LEAF_BYTES),
         );
-        jobs.release(job);
+        jobs.ledger().release(job);
         committed.drain_pfns(|pfn| {
             let dropped = mm.db.dec(pfn);
             debug_assert!(
@@ -1463,7 +1573,7 @@ impl Vmos {
     /// # Panics
     /// When the machine's commit limit is spent: the kernel's own VMOs are made at boot and at a program's start through `create_in`, which says so.
     #[allow(clippy::expect_used)] // INVARIANT: the root job has no limit and the commit limit is only set by the kernel, after its own VMOs
-    pub fn create(&mut self, jobs: &mut Jobs, pages: u64) -> u64 {
+    pub fn create(&mut self, jobs: &mut dyn JobsAt, pages: u64) -> u64 {
         self.create_in(jobs, pages, JobId::ROOT)
             .expect("the root job can commit")
     }
@@ -1472,14 +1582,19 @@ impl Vmos {
     /// checked, the index leaves the VMO can need are paid for (`KernelBytes`), and the call fails with `Quota` (a job limit) or `NoMemory` (the commit
     /// limit), changing nothing. Its frames are taken as its pages are touched, and a touch never fails for want of one. Room for it in the store must
     /// have been made (`reserve_one`).
-    pub fn create_in(&mut self, jobs: &mut Jobs, pages: u64, job: JobId) -> Result<u64, VmoError> {
+    pub fn create_in(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        pages: u64,
+        job: JobId,
+    ) -> Result<u64, VmoError> {
         self.create_with(jobs, pages, job, false)
     }
 
     /// `create_in` for a RESERVE VMO (`reserve`): nothing is charged, a page is committed by `vmo_commit` before it is used.
     pub fn create_with(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
         reserve: bool,
@@ -1489,25 +1604,43 @@ impl Vmos {
         } else {
             (pages, pages.div_ceil(crate::pagemap::CHUNK))
         };
-        Self::charge_whole(jobs, job, charge, floor)?;
+        Self::charge_whole(jobs, job, charge, floor, u64::from(floor > 0))?;
         Ok(self.create_node(jobs, pages, job, (reserve, charge, floor)))
     }
 
     /// Charge `pages` pages and `floor` index leaves to `job`, all or nothing: `Quota` for a job's limit, `NoMemory` for the machine's.
+    ///
+    /// `maps` is the nodes whose index map the call promises with those leaves (a node that holds no leaf promises its map's first blocks too,
+    /// `Vmo::promised_bytes`): one for a create, up to three for a SNAPSHOT (the child, its hidden node, a RESERVE source raised), so that every
+    /// byte the nodes promise was granted (OD228).
     pub(crate) fn charge_whole(
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         job: JobId,
         pages: u64,
         floor: u64,
+        maps: u64,
     ) -> Result<(), VmoError> {
         if pages > 0 {
-            jobs.charge(job, Resource::Pages, pages)
+            jobs.ledger()
+                .charge(job, Resource::Pages, pages)
                 .map_err(Self::refusal)?;
         }
         let bytes = floor.saturating_mul(crate::pagemap::LEAF_BYTES);
         if bytes > 0 {
-            if let Err(e) = jobs.charge(job, Resource::KernelBytes, bytes) {
-                jobs.credit(job, Resource::Pages, pages);
+            if let Err(e) = jobs.ledger().charge(job, Resource::KernelBytes, bytes) {
+                jobs.ledger().credit(job, Resource::Pages, pages);
+                return Err(Self::refusal(e));
+            }
+            // (OD228: the leaves are built by touches, which charge nothing, so the heap's frames for them are committed now, with the pages)
+            let promise = floor
+                .saturating_mul(crate::pagemap::PROMISE_LEAF_BYTES)
+                .saturating_add(maps.saturating_mul(crate::pagemap::PROMISE_MAP_BYTES));
+            if let Err(e) = jobs
+                .ledger()
+                .charge_heap_grant(crate::pagemap::promise_frames(promise))
+            {
+                jobs.ledger().credit(job, Resource::KernelBytes, bytes);
+                jobs.ledger().credit(job, Resource::Pages, pages);
                 return Err(Self::refusal(e));
             }
         }
@@ -1527,12 +1660,12 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the id counter is a u64 that starts at 1 and gains one per VMO, bounded by the object quota
     fn create_node(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
         paid: (bool, u64, u64),
     ) -> u64 {
-        jobs.retain(job);
+        jobs.ledger().retain(job);
         self.place_plain(VmoKind::Plain, job, pages, PageMap::new(), paid)
     }
 
@@ -1559,7 +1692,7 @@ impl Vmos {
             committed,
             resizable: false,
             parent: None,
-            children: alloc::vec::Vec::new(),
+            children: crate::chunkvec::ChunkVec::new(),
             hidden: false,
             had_parent: false,
             maps: crate::fmap::FMap::new(),
@@ -1575,8 +1708,8 @@ impl Vmos {
     /// A VMO over device memory starting at frame `first` (the caller has checked the range is
     /// inside an allowed device window). Holds one use of the root job.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the id counter as above; `first + i` for i < pages: the caller passed the device-window check (a range inside one window, so no overflow)
-    pub fn create_physical(&mut self, jobs: &mut Jobs, first: Pfn, pages: u64) -> u64 {
-        jobs.retain(JobId::ROOT);
+    pub fn create_physical(&mut self, jobs: &mut dyn JobsAt, first: Pfn, pages: u64) -> u64 {
+        jobs.ledger().retain(JobId::ROOT);
         self.place(Vmo {
             kind: VmoKind::Device,
             job: JobId::ROOT,
@@ -1590,7 +1723,7 @@ impl Vmos {
             committed: PageMap::from_run(pages, first),
             resizable: false,
             parent: None,
-            children: alloc::vec::Vec::new(),
+            children: crate::chunkvec::ChunkVec::new(),
             hidden: false,
             had_parent: false,
             maps: crate::fmap::FMap::new(),
@@ -1632,7 +1765,7 @@ impl Vmos {
     pub fn create_dma_in<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
     ) -> Result<u64, VmoError> {
@@ -1655,7 +1788,7 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: pages <= dma_total_cap - dma_pages, checked first, so the sum does not overflow
     pub fn dma_begin(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
     ) -> Result<DmaBuild, VmoError> {
@@ -1665,14 +1798,19 @@ impl Vmos {
         if pages > self.dma_total_cap.saturating_sub(self.dma_pages) {
             return Err(VmoError::NoMemory);
         }
-        jobs.charge(job, Resource::Pages, pages)
+        jobs.ledger()
+            .charge(job, Resource::Pages, pages)
             .map_err(Self::refusal)?;
         // (the index: one leaf for every 64 pages, all of them full)
         let leaf_bytes = pages
             .div_ceil(64)
             .saturating_mul(crate::pagemap::LEAF_BYTES);
-        if jobs.charge(job, Resource::KernelBytes, leaf_bytes).is_err() {
-            jobs.credit(job, Resource::Pages, pages);
+        if jobs
+            .ledger()
+            .charge(job, Resource::KernelBytes, leaf_bytes)
+            .is_err()
+        {
+            jobs.ledger().credit(job, Resource::Pages, pages);
             return Err(VmoError::Quota);
         }
         self.dma_pages += pages;
@@ -1692,7 +1830,7 @@ impl Vmos {
     pub fn dma_finish<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         b: DmaBuild,
     ) -> Result<u64, VmoError> {
         debug_assert_eq!(b.done, b.pages, "dma_finish after every step");
@@ -1700,7 +1838,7 @@ impl Vmos {
             self.dma_abort(mm, jobs, b);
             return Err(VmoError::NoMemory);
         }
-        jobs.retain(b.job);
+        jobs.ledger().retain(b.job);
         Ok(self.place_plain(
             VmoKind::Dma,
             b.job,
@@ -1712,13 +1850,19 @@ impl Vmos {
 
     /// Undo a build (under `VMO`, `JOBS` and `FRAME`): its frames back, its charge and the backstop's room returned. Allocates nothing.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the backstop count holds this build's pages
-    pub fn dma_abort<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut Jobs, mut b: DmaBuild) {
+    pub fn dma_abort<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        mut b: DmaBuild,
+    ) {
         b.committed.drain_pfns(|pfn| {
             let dropped = mm.db.dec(pfn);
             debug_assert!(dropped.is_ok(), "a frame this build took");
         });
-        jobs.credit(b.job, Resource::KernelBytes, b.leaf_bytes);
-        jobs.credit(b.job, Resource::Pages, b.pages);
+        jobs.ledger()
+            .credit(b.job, Resource::KernelBytes, b.leaf_bytes);
+        jobs.ledger().credit(b.job, Resource::Pages, b.pages);
         self.dma_pages -= b.pages;
     }
 
@@ -1910,7 +2054,7 @@ impl Vmos {
     /// the pager's requests for it carry.
     pub fn create_pager_in(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         pages: u64,
         job: JobId,
         pager: u64,
@@ -1985,7 +2129,7 @@ impl Vmos {
     pub fn supply<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         dst: u64,
         dpage: u64,
         count: u64,
@@ -2101,7 +2245,7 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frames.len() <= 64 (a batch, `RANGE_STEP`), so the shifts are in range; dpage + i < dend, checked
     pub fn supply_in(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         dst: u64,
         dpage: u64,
         frames: &[Pfn],
@@ -2129,7 +2273,7 @@ impl Vmos {
                 done += 1; // (already supplied: the waiter is served as well, and the source keeps its page)
                 continue;
             }
-            if let Err(e) = jobs.charge(djob, Resource::Pages, 1) {
+            if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
                 return (taken, done, Some(Self::refusal(e)));
             }
             let inserted = match Self::vmo_in(&mut self.slots, dst) {
@@ -2137,7 +2281,7 @@ impl Vmos {
                 None => Err(abi::status::Status::NoMemory),
             };
             if let Err(e) = inserted {
-                jobs.credit(djob, Resource::Pages, 1);
+                jobs.ledger().credit(djob, Resource::Pages, 1);
                 return (taken, done, Some(VmoError::from_status(e)));
             }
             if let Some(v) = Self::vmo_in(&mut self.slots, dst) {
@@ -2157,12 +2301,15 @@ impl Vmos {
     pub fn supply_back<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         (src, sjob): (u64, JobId),
         spage: u64,
         frames: &[Pfn],
         taken: u64,
     ) {
+        // (the ledger first, T311: a frame in transit that goes back here was never the family's published frames, so the audit, which takes the
+        // ledger, must not run until the section's end stores the totals again)
+        let _ = jobs.ledger();
         for (i, &pfn) in frames.iter().enumerate() {
             let page = spage + i as u64;
             let hole = self
@@ -2172,12 +2319,12 @@ impl Vmos {
                 if let Some(v) = Self::vmo_in(&mut self.slots, src) {
                     if hole {
                         let before = v.committed.leaf_count();
-                        let _ = v.committed.clear(page);
+                        let _ = v.committed.clear_keeping(page, v.keep());
                         v.credit_leaves(jobs, before);
                     }
                     if v.reserve && v.charge > 0 {
                         v.charge -= 1;
-                        jobs.credit(sjob, Resource::Pages, 1);
+                        jobs.ledger().credit(sjob, Resource::Pages, 1);
                     }
                 }
                 continue;
@@ -2326,7 +2473,7 @@ impl Vmos {
     /// VMOs must have been made (`reserve_n`). `Gone`, `OutOfRange`, `NotCopyable`, `JobMismatch`, `TooDeep` and `NoMemory` change nothing.
     pub fn child_prepare(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         source: u64,
         offset: u64,
         pages: u64,
@@ -2342,7 +2489,7 @@ impl Vmos {
     #[allow(clippy::too_many_arguments)]
     pub fn child_prepare_as(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         source: u64,
         offset: u64,
         pages: u64,
@@ -2382,6 +2529,9 @@ impl Vmos {
             child_floor
                 .saturating_add(hidden_floor)
                 .saturating_add(raise),
+            u64::from(child_floor > 0)
+                .saturating_add(u64::from(hidden_floor > 0))
+                .saturating_add(u64::from(raise > 0)),
         )?;
         // (the source's floor becomes what it is now charged for, even when nothing was raised: the leaves its commits charged one by one move to the
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
@@ -2393,7 +2543,7 @@ impl Vmos {
                     .max(v.committed.leaf_count() as u64);
             }
         }
-        jobs.retain(job);
+        jobs.ledger().retain(job);
         let child = self.place_child(job, pages, stash, (hidden_floor, hidden_frames));
         if !writable {
             if let Some(c) = Self::vmo_in(&mut self.slots, child) {
@@ -2471,10 +2621,10 @@ impl Vmos {
         source: u64,
         mode: ChildMode,
         reuse: bool,
-    ) -> Result<alloc::vec::Vec<u64>, VmoError> {
+    ) -> Result<crate::chunkvec::ChunkVec<u64>, VmoError> {
         let no_memory = |_| VmoError::NoMemory;
         // the lists the attach will push to, and the one a new hidden node will own (kept in the child until then)
-        let mut stash: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut stash: crate::chunkvec::ChunkVec<u64> = crate::chunkvec::ChunkVec::new();
         match mode {
             ChildMode::Private => {
                 let v = Self::vmo_in(&mut self.slots, source).ok_or(VmoError::Gone)?;
@@ -2489,7 +2639,7 @@ impl Vmos {
                 hv.children.try_reserve(1).map_err(no_memory)?;
             }
             ChildMode::Snapshot => {
-                stash.try_reserve_exact(2).map_err(no_memory)?;
+                stash.try_reserve(2).map_err(|_| VmoError::NoMemory)?;
                 // (the old parent's list has the source in it, which the hidden node replaces: no growth)
             }
         }
@@ -2502,7 +2652,7 @@ impl Vmos {
         &mut self,
         job: JobId,
         pages: u64,
-        stash: alloc::vec::Vec<u64>,
+        stash: crate::chunkvec::ChunkVec<u64>,
         (hidden_floor_paid, hidden_frames_paid): (u64, u64),
     ) -> u64 {
         self.place(Vmo {
@@ -2538,7 +2688,7 @@ impl Vmos {
     /// stays as it is.
     pub fn child_attach(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         child: u64,
         source: u64,
         offset: u64,
@@ -2579,10 +2729,10 @@ impl Vmos {
     /// A SNAPSHOT that makes a new hidden node: it takes the source's pages and the source's place under its old parent (that link keeps its
     /// reference), and the source and the child hang under it. The node's id (`None`: the source is gone). A frame of its own (KT13).
     #[inline(never)]
-    fn snapshot_hidden(&mut self, jobs: &mut Jobs, child: u64, source: u64) -> Option<u64> {
+    fn snapshot_hidden(&mut self, jobs: &mut dyn JobsAt, child: u64, source: u64) -> Option<u64> {
         let (src_job, src_pages, old_parent) =
             Self::vmo_in(&mut self.slots, source).map(|v| (v.job, v.pages, v.parent))?;
-        jobs.retain(src_job);
+        jobs.ledger().retain(src_job);
         let mut kids = Self::vmo_in(&mut self.slots, child)
             .map(|c| core::mem::take(&mut c.children))
             .unwrap_or_default();
@@ -2596,9 +2746,9 @@ impl Vmos {
         // (and the index leaves it was charged one by one, its floor being 0: the node's own floor, which the child paid, covers them now)
         if let Some(v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.read_only) {
             let gave = core::mem::take(&mut v.charge);
-            jobs.credit(v.job, Resource::Pages, gave);
+            jobs.ledger().credit(v.job, Resource::Pages, gave);
             let leaves = v.leaves_charged();
-            jobs.credit(
+            jobs.ledger().credit(
                 v.job,
                 Resource::KernelBytes,
                 leaves.saturating_mul(crate::pagemap::LEAF_BYTES),
@@ -2646,7 +2796,7 @@ impl Vmos {
     /// is charged for the frames it holds (a shortfall that the job's limit refuses, which cannot happen under that hold, leaves it short by the
     /// difference in a release kernel and stops a debug one: T297 review).
     #[inline(never)]
-    fn settle_frames_paid(&mut self, jobs: &mut Jobs, source: u64, paid: u64) -> u64 {
+    fn settle_frames_paid(&mut self, jobs: &mut dyn JobsAt, source: u64, paid: u64) -> u64 {
         let Some(v) = self.vmo(source) else {
             return 0;
         };
@@ -2654,13 +2804,14 @@ impl Vmos {
         if held > paid {
             // (the node's frames are all charged: the shortfall now, which fits unless the job's limit was reached since the prepare)
             let extra = held.saturating_sub(paid);
-            if jobs.charge(v.job, Resource::Pages, extra).is_ok() {
+            if jobs.ledger().charge(v.job, Resource::Pages, extra).is_ok() {
                 return held;
             }
             debug_assert!(false, "the shortfall of a hidden node's frames was refused");
             return paid;
         }
-        jobs.credit(v.job, Resource::Pages, paid.saturating_sub(held));
+        jobs.ledger()
+            .credit(v.job, Resource::Pages, paid.saturating_sub(held));
         held
     }
 
@@ -2670,7 +2821,7 @@ impl Vmos {
     fn place_hidden(
         &mut self,
         source: u64,
-        children: alloc::vec::Vec<u64>,
+        children: crate::chunkvec::ChunkVec<u64>,
         (floor, charge): (u64, u64),
     ) -> u64 {
         let Some(v) = Self::vmo_in(&mut self.slots, source) else {
@@ -2702,7 +2853,7 @@ impl Vmos {
     /// goes. Nothing changes if the bookkeeping for a move cannot be had (the node stays and the next release tries again).
     #[allow(clippy::arithmetic_side_effects)]
     // INVARIANT: page numbers are below the VMO limit and offsets were checked when the links were made
-    fn try_merge<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut Jobs, p: u64) {
+    fn try_merge<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut dyn JobsAt, p: u64) {
         let Some((c, pjob, pparent, pinherit, off_c, c_inherit)) = self.merge_target(p) else {
             return;
         };
@@ -2742,7 +2893,7 @@ impl Vmos {
     fn merge_page<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         (p, c): (u64, u64),
         pg: u64,
         entry: Entry,
@@ -2751,7 +2902,7 @@ impl Vmos {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
         // (a frame the child cannot see goes back; the charge stays where it was: nobody was charged for the hidden node's pages but their owners)
-        let drop_frame = |mm: &mut Mm<M>, _jobs: &mut Jobs| {
+        let drop_frame = |mm: &mut Mm<M>, _jobs: &mut dyn JobsAt| {
             if let Entry::Frame(pfn) = entry {
                 mm.db.dec(pfn).ok();
             }
@@ -2788,7 +2939,7 @@ impl Vmos {
                 // (the frame is the child's now, or gone: the hidden node's page for it goes back, or passes to a hidden child with it)
                 pvm.charge = pvm.charge.saturating_sub(1);
                 if !transferred {
-                    jobs.credit(pvm.job, Resource::Pages, 1);
+                    jobs.ledger().credit(pvm.job, Resource::Pages, 1);
                 }
             }
         }
@@ -2800,7 +2951,7 @@ impl Vmos {
     fn merge_relink<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         (p, pjob, pparent, pinherit): (u64, JobId, Option<Link>, u64),
         c: u64,
         off_c: u64,
@@ -2825,20 +2976,21 @@ impl Vmos {
         }
         // the node's reference on its parent passes to the child with the link; its job use goes
         debug_assert!(
-            self.vmo(p).is_none_or(|v| v.committed.leaf_count() == 0),
-            "a merged node leaves nothing in its index"
+            self.vmo(p)
+                .is_none_or(|v| v.committed.next_entry_at_or_after(0).is_none()),
+            "a merged node leaves nothing in its index (but the empty leaves of its floor, OD229)"
         );
         let (floor, handed) = self.vmo(p).map_or((0, 0), |v| (v.leaf_floor, v.charge));
         if self.discard(p) {
             // (what the children that left handed it: the frames it held are the last child's now, or gone)
-            jobs.credit(pjob, Resource::Pages, handed);
+            jobs.ledger().credit(pjob, Resource::Pages, handed);
             // (the hidden node's leaves were paid ahead: every one of its entries has gone, so only the floor is charged)
-            jobs.credit(
+            jobs.ledger().credit(
                 pjob,
                 Resource::KernelBytes,
                 floor.saturating_mul(crate::pagemap::LEAF_BYTES),
             );
-            jobs.release(pjob);
+            jobs.ledger().release(pjob);
         }
         if self.live == 0 {
             self.free_zero(mm);
@@ -2881,6 +3033,7 @@ impl Vmos {
             frames: self.slots.frames.saturating_add(self.detached),
             charged: self.slots.charged,
             dma: self.dma_pages,
+            promised: self.slots.promised,
         };
         debug_assert!(
             self.slots.len() > 64 || t == self.recount(),
@@ -2891,12 +3044,50 @@ impl Vmos {
 
     /// `totals` counted from scratch, a walk of every slot (the host checks and audits: `totals` must always equal it).
     pub fn recount(&self) -> VmoTotals {
+        // (one walk for the three sums, each as `frames_held`, `charged_pages` and `promised_bytes` count it: a debug kernel recounts a small
+        // store at every section's end, so five walks were a cost of every fault, KT5; `vmofamily_model` holds it to `recount_by_walks`)
+        let (mut frames, mut charged, mut promised) = (0u64, 0u64, 0u64);
+        for s in self.slots.iter() {
+            if let Some(v) = s.vmo.as_ref() {
+                if v.kind == VmoKind::Plain {
+                    frames = frames.saturating_add(v.committed.len() as u64);
+                    charged = charged.saturating_add(v.charge);
+                }
+                promised = promised.saturating_add(v.promised_bytes());
+            }
+            // (not a dying DMA VMO's frames: they are in `dma_pages` until `drain_dying` frees them, J6 L1 counts them there)
+            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma) {
+                frames = frames.saturating_add(d.committed.len() as u64);
+                charged = charged.saturating_add(d.charge);
+            }
+        }
+        VmoTotals {
+            live: self.live as u64,
+            frames: frames.saturating_add(self.detached),
+            charged,
+            dma: self.dma_pages,
+            promised,
+        }
+    }
+
+    /// `recount` as three walks of their own (`frames_held`, `charged_pages`, `promised_bytes`): the host tests hold the one walk to them.
+    pub fn recount_by_walks(&self) -> VmoTotals {
         VmoTotals {
             live: self.live as u64,
             frames: self.frames_held(),
             charged: self.charged_pages(),
             dma: self.dma_pages,
+            promised: self.promised_bytes(),
         }
+    }
+
+    /// The heap's bytes of index promised to every live VMO and not built yet (OD228, `Vmo::promised_bytes`; tests and audits).
+    pub fn promised_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter_map(|s| s.vmo.as_ref())
+            .map(Vmo::promised_bytes)
+            .sum()
     }
 
     /// Does a VMO of this store wait to be given back in batches (`drain_dying`)?
@@ -3006,7 +3197,7 @@ impl Vmos {
     pub fn release<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
     ) -> Result<(), VmoGone> {
         // (a child holds a reference on its parent: when it goes, the parent loses one, and so on up the family, without recursion)
@@ -3044,7 +3235,7 @@ impl Vmos {
     fn release_last<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         cur: u64,
     ) -> Result<Option<u64>, VmoGone> {
         let Some((slot_i, retire)) = self.end_slot(cur) else {
@@ -3064,7 +3255,7 @@ impl Vmos {
         }
         if kind == VmoKind::Device {
             // device frames are not ours: nothing was charged and nothing is freed
-            jobs.release(job);
+            jobs.ledger().release(job);
             drop(self.take_index(slot_i));
             self.free_slot(slot_i, retire);
             return Ok(None);
@@ -3111,12 +3302,12 @@ impl Vmos {
     /// A SNAPSHOT child that never joined its family goes: what it paid ahead for the hidden node (its leaves, and a page for each frame it would have taken
     /// over) is credited.
     #[inline(never)]
-    fn credit_unattached(jobs: &mut Jobs, job: JobId, (floor, frames): (u64, u64)) {
+    fn credit_unattached(jobs: &mut dyn JobsAt, job: JobId, (floor, frames): (u64, u64)) {
         if frames > 0 {
-            jobs.credit(job, Resource::Pages, frames);
+            jobs.ledger().credit(job, Resource::Pages, frames);
         }
         if floor > 0 {
-            jobs.credit(
+            jobs.ledger().credit(
                 job,
                 Resource::KernelBytes,
                 floor.saturating_mul(crate::pagemap::LEAF_BYTES),
@@ -3158,7 +3349,7 @@ impl Vmos {
     pub fn drain_dying<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         budget: usize,
     ) -> bool {
         let head = self.dying_head;
@@ -3174,6 +3365,9 @@ impl Vmos {
             return self.dying_head != 0;
         };
         let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor);
+        // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
+        // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
+        let _ = jobs.ledger();
         let (mut n, mut freed) = (0usize, 0u64);
         while n < budget {
             let Some((pg, _)) = d.committed.next_entry_at_or_after(0) else {
@@ -3193,13 +3387,14 @@ impl Vmos {
         // and is charged nothing, credits none; whatever of the charge no frame was held for goes with the last)
         let now = freed.min(d.charge);
         d.charge -= now;
-        jobs.credit(d.job, Resource::Pages, now);
+        let ledger = jobs.ledger();
+        ledger.credit(d.job, Resource::Pages, now);
         if d.dma {
             // (its frames leave the DMA backstop as they go back: D4)
             self.dma_pages -= freed;
         }
         if d.charged {
-            jobs.credit(
+            ledger.credit(
                 d.job,
                 Resource::KernelBytes,
                 (leaves - (d.committed.leaf_count() as u64).max(d.leaf_floor))
@@ -3207,15 +3402,15 @@ impl Vmos {
             );
         }
         if d.committed.next_entry_at_or_after(0).is_none() {
-            jobs.credit(d.job, Resource::Pages, d.charge);
+            ledger.credit(d.job, Resource::Pages, d.charge);
             if d.charged {
-                jobs.credit(
+                ledger.credit(
                     d.job,
                     Resource::KernelBytes,
                     d.leaf_floor.saturating_mul(crate::pagemap::LEAF_BYTES),
                 );
             }
-            jobs.release(d.job);
+            ledger.release(d.job);
             let retire = d.retire;
             slot.dying = None;
             slot.dying_next = 0;
@@ -3230,7 +3425,7 @@ impl Vmos {
     }
 
     /// Drain every dying VMO (the host tests, which have no switch points to run it between).
-    pub fn drain_all<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut Jobs) {
+    pub fn drain_all<M: PhysMem>(&mut self, mm: &mut Mm<M>, jobs: &mut dyn JobsAt) {
         while self.drain_dying(mm, jobs, usize::MAX) {}
     }
 
@@ -3241,7 +3436,7 @@ impl Vmos {
     pub fn write<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         offset: u64,
         data: &[u8],
@@ -3326,7 +3521,7 @@ impl Vmos {
     fn access<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         offset: u64,
         len: usize,
@@ -3365,7 +3560,7 @@ impl Vmos {
     fn access_commit<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         offset: u64,
         len: usize,
@@ -3395,7 +3590,7 @@ impl Vmos {
     fn write_steps<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         fresh: &[u64],
         takes: &[(u64, Pfn)],
@@ -3420,7 +3615,7 @@ impl Vmos {
     fn write_make<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         fresh: &[u64],
         takes: &[(u64, Pfn)],
@@ -3451,7 +3646,7 @@ impl Vmos {
     fn write_fresh<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         fresh: &[u64],
         done: &mut alloc::vec::Vec<(u64, bool)>,
@@ -3474,7 +3669,7 @@ impl Vmos {
     #[inline(never)]
     fn write_leaves(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         takes: &[(u64, Pfn)],
         holes: &mut alloc::vec::Vec<u64>,
@@ -3490,7 +3685,7 @@ impl Vmos {
     /// Step 3 of `access_commit` for `page` of VMO `id`: a hole, when the leaf that will hold the page is not there yet (`true`: one was made, for
     /// the undo). A frame of its own (KT13).
     #[inline(never)]
-    fn write_leaf(&mut self, jobs: &mut Jobs, id: u64, page: u64) -> Result<bool, VmoError> {
+    fn write_leaf(&mut self, jobs: &mut dyn JobsAt, id: u64, page: u64) -> Result<bool, VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         if v.committed.has_leaf(page) {
             return Ok(false);
@@ -3504,7 +3699,7 @@ impl Vmos {
     fn write_page<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
     ) -> Result<(Pfn, bool), FaultError> {
@@ -3560,7 +3755,7 @@ impl Vmos {
     fn write_undo<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         (done, holes): (&[(u64, bool)], &[u64]),
         (len, last): (usize, Option<(u64, u64, u64)>),
@@ -3600,7 +3795,7 @@ impl Vmos {
     pub fn commit<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
         pages: u64,
@@ -3656,7 +3851,7 @@ impl Vmos {
     fn commit_plan<M: PhysMem>(
         &mut self,
         mm: &Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
         pages: u64,
@@ -3694,7 +3889,8 @@ impl Vmos {
         done.try_reserve_exact(needed as usize)
             .map_err(|_| VmoError::NoMemory)?;
         if fresh > 0 {
-            jobs.charge(job, Resource::Pages, fresh)
+            jobs.ledger()
+                .charge(job, Resource::Pages, fresh)
                 .map_err(Self::refusal)?;
             if let Some(v) = Self::vmo_in(&mut self.slots, id) {
                 v.charge = v.charge.saturating_add(fresh);
@@ -3709,7 +3905,7 @@ impl Vmos {
     fn commit_undo<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         done: alloc::vec::Vec<(u64, bool)>,
         paid: u64,
@@ -3729,7 +3925,7 @@ impl Vmos {
         }
         if paid > 0 {
             vmo.charge = vmo.charge.saturating_sub(paid);
-            jobs.credit(vmo.job, Resource::Pages, paid);
+            jobs.ledger().credit(vmo.job, Resource::Pages, paid);
         }
     }
 
@@ -3880,7 +4076,7 @@ impl Vmos {
     /// Returns whether there are pages to take. `Busy` when another such call is under way.
     pub fn range_begin(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
         end: u64,
@@ -3920,9 +4116,21 @@ impl Vmos {
                 let more = (v.committed.leaf_count() as u64)
                     .max(floor)
                     .saturating_sub(leaves);
-                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more)?;
+                // (a node with no leaf left to build promises its map's blocks again, as far as it has not built them)
+                let maps = u64::from(v.promised_bytes() == 0 && more > 0);
+                Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more, maps)?;
                 v.charge = v.charge.saturating_add(new.saturating_sub(v.pages));
                 v.leaf_floor = floor.max(v.leaf_floor);
+            }
+            // (a shrink sheds the leaves past the new end at its end, built ones among them, and its floor is cut to the new size: what the VMO
+            // promises then, which can be more than now, is granted here, where the call can still be refused: NO_MEMORY, and nothing changes; OD230)
+            if new < v.pages && first < end {
+                let rise = v.shrink_rise(new);
+                if rise > 0 {
+                    jobs.ledger()
+                        .charge_heap_grant(crate::pagemap::promise_frames(rise))
+                        .map_err(Self::refusal)?;
+                }
             }
             // (the new size is in force at once: a touch past it is refused; the pages past it go in the steps)
             if first < end {
@@ -3950,7 +4158,7 @@ impl Vmos {
     /// gives back one page of its charge for each page it had committed, in this section, as the frames are detached.
     pub fn range_step(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         out: &mut [Pfn],
     ) -> Result<RangeStep, VmoError> {
@@ -3972,17 +4180,14 @@ impl Vmos {
             (lo, end, inherit),
             (reserve && windowed, out_len as u64),
         );
-        let (at, n, err, tracked) =
-            self.step_take(jobs, id, (lo, end, inherit), (windowed, out))?;
+        let (at, n, err) = self.step_take_credit(
+            jobs,
+            id,
+            (lo, end, inherit),
+            (windowed, out),
+            (reserve, shown, was),
+        )?;
         let done = err.is_none() && at >= end;
-        if tracked {
-            self.credit_step(
-                jobs,
-                id,
-                (lo, at, n as u64),
-                (reserve, windowed, shown, was),
-            );
-        }
         self.detached = self.detached.saturating_add(n as u64);
         Ok(RangeStep {
             lo,
@@ -3993,11 +4198,36 @@ impl Vmos {
         })
     }
 
+    /// `step_take`, then `credit_step` for a VMO whose charge is tracked (one call from `range_step`, whose frame stays under KT13's bound with
+    /// the ledger a wide reference since T311): the cursor after the step, how many frames went to `out`, and a refusal.
+    #[inline(never)]
+    fn step_take_credit(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        at: (u64, u64, u64),
+        how: (bool, &mut [Pfn]),
+        credit: (bool, u64, Option<u64>),
+    ) -> Result<(u64, usize, Option<VmoError>), VmoError> {
+        let (lo, windowed) = (at.0, how.0);
+        let (next, n, err, tracked) = self.step_take(jobs, id, at, how)?;
+        if tracked {
+            let (reserve, shown, was) = credit;
+            self.credit_step(
+                jobs,
+                id,
+                (lo, next, n as u64),
+                (reserve, windowed, shown, was),
+            );
+        }
+        Ok((next, n, err))
+    }
+
     /// The part of a step that takes the pages: the cursor after it, how many frames went to `out`, a refusal, and whether the VMO's charge is tracked.
     #[inline(never)]
     fn step_take(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         at: (u64, u64, u64),
         how: (bool, &mut [Pfn]),
@@ -4032,7 +4262,7 @@ impl Vmos {
     #[inline(never)]
     fn credit_step(
         &mut self,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         span: (u64, u64, u64),
         how: (bool, bool, u64, Option<u64>),
@@ -4101,7 +4331,7 @@ impl Vmos {
     pub fn range_end<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         finished: bool,
     ) {
@@ -4112,15 +4342,28 @@ impl Vmos {
                 if !finished {
                     v.pages = pages;
                     v.inherit = inherit;
-                } else if !v.tracked() {
-                    // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for
-                    let give = v.charge.saturating_sub(v.pages);
-                    v.charge = v.charge.saturating_sub(give);
-                    jobs.credit(v.job, Resource::Pages, give);
+                } else {
+                    // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
+                    // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can
+                    // still have (a RESERVE VMO's, which a SNAPSHOT may have raised, to no fewer than it holds), so it promises none it cannot
+                    // build; what it promises again was granted at `range_begin` (OD229, OD230)
+                    let leaves = v.pages.div_ceil(crate::pagemap::CHUNK);
                     let before = v.leaves_charged();
-                    v.leaf_floor = v.pages.div_ceil(crate::pagemap::CHUNK);
+                    if v.committed.shed_empty_from(leaves) > 0 {
+                        v.committed.trim();
+                    }
+                    if v.tracked() {
+                        v.leaf_floor = v
+                            .leaf_floor
+                            .min(leaves.max(v.committed.leaf_count() as u64));
+                    } else {
+                        let give = v.charge.saturating_sub(v.pages);
+                        v.charge = v.charge.saturating_sub(give);
+                        jobs.ledger().credit(v.job, Resource::Pages, give);
+                        v.leaf_floor = leaves;
+                    }
                     let back = before.saturating_sub(v.leaves_charged());
-                    jobs.credit(
+                    jobs.ledger().credit(
                         v.job,
                         Resource::KernelBytes,
                         back.saturating_mul(crate::pagemap::LEAF_BYTES),
@@ -4142,7 +4385,7 @@ impl Vmos {
     pub fn decommit<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
         pages: u64,
@@ -4158,7 +4401,7 @@ impl Vmos {
     fn range_run<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
     ) -> Result<u64, VmoError> {
         let mut freed = 0u64;
@@ -4190,7 +4433,7 @@ impl Vmos {
     pub fn set_size<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         pages: u64,
     ) -> Result<(), VmoError> {
@@ -4216,7 +4459,7 @@ impl Vmos {
     fn page_for<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
         write: bool,
@@ -4241,7 +4484,7 @@ impl Vmos {
     fn page_found<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
         write: bool,
@@ -4331,7 +4574,7 @@ impl Vmos {
     /// Take over inherited frame `pfn` at `page` of VMO `id` when no other node can see it (`page_found`): it moves to the VMO's index from the
     /// node that held it. Whether it did (no: another node sees it, or the index found no memory, and nothing changed). A frame of its own (KT13).
     #[inline(never)]
-    fn take_over(&mut self, jobs: &mut Jobs, id: u64, page: u64, pfn: Pfn) -> bool {
+    fn take_over(&mut self, jobs: &mut dyn JobsAt, id: u64, page: u64, pfn: Pfn) -> bool {
         let Some((node, op)) = self.takeover_source(id, page) else {
             return false;
         };
@@ -4342,7 +4585,7 @@ impl Vmos {
                 o.take_frame(jobs, op);
                 // (the hidden node is charged a page for each frame it holds, and the VMO that has it now is charged its whole size already)
                 o.charge = o.charge.saturating_sub(1);
-                jobs.credit(o.job, Resource::Pages, 1);
+                jobs.ledger().credit(o.job, Resource::Pages, 1);
             }
         }
         inserted
@@ -4368,7 +4611,7 @@ impl Vmos {
     fn page_make<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
         hit: Option<Hit>,
@@ -4879,7 +5122,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn reserve_tables<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         job: JobId,
         start: u64,
         pages: u64,
@@ -4889,20 +5132,25 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Ok(());
         }
         // (kernel bytes to the job, and frames of the machine's commit: OD152)
-        jobs.charge_frames(job, n).map_err(|e| {
+        jobs.ledger().charge_frames(job, n).map_err(|e| {
             if e == crate::job::JobError::Exceeded {
                 RegionError::Quota
             } else {
                 RegionError::TooMany
             }
         })?;
-        match self.table.build_tables(mm, start, pages) {
-            Ok(built) => {
-                self.tables.add(built);
-                Ok(())
-            }
+        // (the tables built and counted in one frame operation, T311: the ledger's audit walks a space's tables and reads its count with `FRAME`
+        // held, and finds them equal)
+        let held = mm.db.frames_hold();
+        let r = self.table.build_tables(mm, start, pages);
+        if let Ok(built) = r {
+            self.tables.add(built);
+        }
+        mm.db.frames_release(held);
+        match r {
+            Ok(_) => Ok(()),
             Err(_) => {
-                jobs.credit_frames(job, n);
+                jobs.ledger().credit_frames(job, n);
                 Err(RegionError::TooMany)
             }
         }
@@ -4913,21 +5161,26 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn release_tables<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         job: JobId,
         start: u64,
         pages: u64,
     ) -> u64 {
+        // (the ledger first, T311: the tables that go and their job's credit are seen by the ledger's audit, which holds `JOBS`, together; then
+        // the tables pruned and counted in one frame operation, as `reserve_tables` builds them)
+        let _ = jobs.ledger();
         let regions = &self.regions;
+        let held = mm.db.frames_hold();
         let n = self.table.prune_tables(mm, start, pages, &|lo, hi| {
             Self::regions_in(regions, lo, hi)
         });
         // (saturating: a miscount must not wrap into the audit)
         // (one writer at a time, under the memory locks: a load and a store)
         self.tables.set(self.tables.get().saturating_sub(n));
+        mm.db.frames_release(held);
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
-            jobs.credit_frames(job, n);
+            jobs.ledger().credit_frames(job, n);
         }
         n
     }
@@ -4955,7 +5208,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// Room, before anything changes, for `extra` more regions than there are: their records are charged to the space's job (all or nothing). `Quota`:
     /// the job's limit; `TooMany`: the machine's. Nothing for an unmetered space.
-    pub fn reserve_regions(&mut self, jobs: &mut Jobs, extra: usize) -> Result<(), RegionError> {
+    pub fn reserve_regions(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        extra: usize,
+    ) -> Result<(), RegionError> {
         let Some(job) = self.meter else {
             return Ok(());
         };
@@ -4964,24 +5221,25 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Ok(());
         }
         let more = want.saturating_sub(u64::from(self.region_paid));
-        jobs.charge(
-            job,
-            Resource::KernelBytes,
-            more.saturating_mul(crate::job::REGION_RECORD_BYTES),
-        )
-        .map_err(|e| {
-            if e == crate::job::JobError::Exceeded {
-                RegionError::Quota
-            } else {
-                RegionError::TooMany
-            }
-        })?;
+        jobs.ledger()
+            .charge(
+                job,
+                Resource::KernelBytes,
+                more.saturating_mul(crate::job::REGION_RECORD_BYTES),
+            )
+            .map_err(|e| {
+                if e == crate::job::JobError::Exceeded {
+                    RegionError::Quota
+                } else {
+                    RegionError::TooMany
+                }
+            })?;
         self.region_paid = u16::try_from(want).unwrap_or(u16::MAX);
         Ok(())
     }
 
     /// Give back the records of regions that are gone (the charge falls to the regions there are). Cannot fail.
-    pub fn settle_regions(&mut self, jobs: &mut Jobs) {
+    pub fn settle_regions(&mut self, jobs: &mut dyn JobsAt) {
         let Some(job) = self.meter else {
             return;
         };
@@ -4989,7 +5247,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if self.region_paid > have {
             // (the room the map's vectors kept for the regions that went goes with their records, T254)
             self.regions.trim();
-            jobs.credit(
+            jobs.ledger().credit(
                 job,
                 Resource::KernelBytes,
                 u64::from(self.region_paid.saturating_sub(have))
@@ -5128,7 +5386,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         start: u64,
         len: u64,
     ) -> Result<u64, RegionError> {
@@ -5258,7 +5516,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         start: u64,
         end: u64,
         ptes: u64,
@@ -5415,7 +5673,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         start: u64,
         len: u64,
         perms: Perms,
@@ -5523,7 +5781,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         cursor: &mut u64,
         end: u64,
         ptes: u64,
@@ -5616,7 +5874,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         start: u64,
         len: u64,
         perms: Perms,
@@ -5642,7 +5900,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         lo: u64,
         hi: u64,
     ) {
@@ -5818,7 +6076,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         start: u64,
     ) -> Result<(), RegionError> {
         self.unmap_region_in(&mut crate::vmofam::Single::new(mm, vmos, jobs), start)
@@ -6243,7 +6501,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         va: u64,
         access: Access,
     ) -> Result<(), FaultError> {
@@ -6260,7 +6518,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         va: u64,
         access: Access,
     ) -> Result<MappedPages, FaultError> {
@@ -6297,7 +6555,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
     ) -> Result<Option<MappedPages>, FaultError> {
         let (pfn, own, replaced) = self.fault_fetch(mm, vmos, jobs, plan)?;
@@ -6319,7 +6577,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
     ) -> Result<(Pfn, bool, u64), FaultError> {
         let (fetch_vmo, fetch_page) = plan.vmo_page();
@@ -6426,7 +6684,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.refaults = self.refaults.wrapping_add(1);
         }
         // a page the VMO only inherits is mapped read-only: a write fault copies it first
-        let (page_va, vmo) = (plan.page_va, plan.vmo);
+        let page_va = plan.page_va;
         let perms = Perms {
             write: plan.perms.write && own,
             ..plan.perms
@@ -6443,6 +6701,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.meter.is_none() || self.table.tables_missing(mm, page_va, 1) == 0,
             "a fault in a metered address space would build a page table nobody was charged for"
         );
+        // (an unmetered space's fault may build a table: built and linked in one frame operation, T311, and published as no family's frames)
+        let held = self.meter.is_none() && mm.db.frames_hold();
+        let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed));
+        mm.db.frames_release(held);
+        r
+    }
+
+    /// `fault_map`'s map of the page and of its neighbours (fault-around). A frame of its own (KT13).
+    #[inline(never)]
+    fn fault_map_held<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        plan: &FaultPlan,
+        (pfn, perms, managed): (Pfn, Perms, bool),
+    ) -> Result<MappedPages, FaultMapError> {
+        let (page_va, vmo) = (plan.page_va, plan.vmo);
         if let Err(e) = self.table.map(mm, page_va, pfn, perms) {
             if managed {
                 let dropped = mm.db.dec(pfn);
@@ -6529,7 +6804,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
 
     /// Unmap everything and free the tables of a process whose table shares the kernel's
     /// upper half (`PageTable::new_with_kernel_half`): the shared half is left alone.
-    pub fn destroy_user<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+    pub fn destroy_user<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut dyn JobsAt) {
         self.destroy_user_in(&mut crate::vmofam::Single::new(mm, vmos, jobs));
     }
 
@@ -6551,7 +6826,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mm: &mut Mm<M>,
         vmos: &mut Vmos,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         budget: u64,
     ) -> bool {
         let mut mem = crate::vmofam::Single::new(mm, vmos, jobs);
@@ -6592,7 +6867,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Unmap everything and free the tables.
-    pub fn destroy<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut Jobs) {
+    pub fn destroy<M: PhysMem>(self, mm: &mut Mm<M>, vmos: &mut Vmos, jobs: &mut dyn JobsAt) {
         self.destroy_in(&mut crate::vmofam::Single::new(mm, vmos, jobs));
     }
 

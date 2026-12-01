@@ -671,10 +671,14 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
     let probe = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.us.procs.get_mut(&2).unwrap().job = probe;
     let frames0 = w.jobs.kernel_frames();
+    let grant0 = w.jobs.heap_grant();
     w.spawn(w.plain()).unwrap();
     let u = w.jobs.usage(probe).unwrap();
     let (pages, bytes) = (u.pages, u.get(Resource::KernelBytes));
     let frames = w.jobs.kernel_frames() - frames0;
+    // (and the heap's frames for the index leaves its VMOs promise, which their creates commit too: OD228)
+    let grant = w.jobs.heap_grant() - grant0;
+    assert!(grant > 0, "the stack VMO promises its index");
     assert!(
         frames >= ksys::KSTACK_PAGES && bytes >= frames * 4096 + kcore::job::THREAD_RECORD_BYTES,
         "the stack and the tables are kernel frames, in kernel bytes ({frames} frames, {bytes} bytes)"
@@ -689,7 +693,9 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         (
             w.jobs.usage(j).unwrap(),
             w.jobs.kernel_frames(),
-            w.jobs.committed(),
+            // (less a grant for promised index leaves the refused spawn's stack VMO charged and its release left for the kernel heap, which
+            // credits at its safe point what it does not need: OD228)
+            w.jobs.committed() - w.jobs.heap_grant(),
             w.mm.db.free_count(),
             w.us.procs[&2].threads_alive,
             w.us.procs[&2].stacks.len(),
@@ -744,6 +750,7 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
     w.us.procs.get_mut(&2).unwrap().job = open;
     let before = snapshot(&w, open);
     let committed = w.jobs.committed();
+    let pages = pages + grant;
     w.jobs.set_commit_limit(committed + frames + pages - 1);
     assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::NoMemory));
     assert_eq!(
@@ -751,7 +758,10 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         before,
         "a NO_MEMORY spawn changed nothing"
     );
-    // and with the commit's room exactly, it spawns
+    // and with the commit's room exactly, it spawns (after the kernel heap's safe point, which credits a grant the refused spawn's stack VMO
+    // left it and no leaf needed: OD228)
+    let g = w.jobs.take_heap_grant();
+    w.jobs.credit_own(kcore::job::Own::Heap, g);
     w.jobs.set_commit_limit(committed + frames + pages);
     w.spawn(w.plain()).unwrap();
 }

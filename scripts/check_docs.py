@@ -476,9 +476,11 @@ PROGRESS = re.compile(r"(?i)\b(nothing (here )?is built|nothing in it is built|n
 # file that is not listed, or one more than recorded, fails the docs check: add it to the audited layer, or raise the count here
 # with a reason a reviewer can judge.
 ATOMICS = {
-    "kernel/src/vmofam.rs": (32, "T305 B: the count of family cells on the heap (debug_stat 250); each VMO family cell's counts published for the ledger audit at a section's end with FRAME held (frames, charged, DMA, live), its pins, queued flags and dead flag (changed under VMOSTORE), its count of lock waits (debug_stat 248); the totals over families: the DMA pages, the DMA backstop, the frames in transit of a two-phase supply (changed with FRAME held) and the waits (247)"),
+    "kernel/src/vmofam.rs": (41, "T305 B: the count of family cells on the heap (debug_stat 250); each VMO family cell's counts published for the ledger audit at a section's end with FRAME held (frames, charged, DMA, live; OD228: the index bytes promised and not built, published with JOBS held, and their total over families, read by the heap at the section's end and by debug_stat 259), its pins, queued flags and dead flag (changed under VMOSTORE), its count of lock waits (debug_stat 248); the totals over families: the DMA pages, the DMA backstop, the frames in transit of a two-phase supply (changed with FRAME held) and the waits (247); T311: a family's frames are also published by each frame operation of its section, with FRAME held (`frames_moved`), and the takes of JOBS by faults' sections and the charges they made (debug_stat 264, 265), counters only"),
+    "kcore/src/pagemap.rs": (4, "OD228: `PROMISED_BUILDS`, the count of promised index-leaf builds in progress (`promised_build`), set and cleared by the hart that holds `JOBS` around its insert of a leaf; the heap reads it with its own check that this hart holds `JOBS`, so another hart's read means nothing; and `PROMISED_BYTES_BUILT` (OD229), a statistic of the bytes promised to the leaves built, added to under `JOBS` and read by `debug_stat` 260"),
     "kcore/src/sync.rs": (15, "the re-export of the atomics (core's, loom's or shuttle's): the layer itself"),
     "kcore/src/ticket.rs": (13, "the ticket lock protocol, modelled under loom and shuttle"),
+    "kcore/src/frame.rs": (7, "the frame database's per-frame `Record` (T271, OD224, OD225): a reference count, the debug IOMMU mark (IO3) and, since T271 PR B, a heap run's order on its first frame (set and cleared under `HEAP` and `PALLOC` by `palloc::RunLeaf` as the run is taken and given back) as atomic words, written by `FrameDb` under `FRAME` and, for a frame moving between the leaf allocator and a hart's cache, by `palloc::CacheLeaf` under `PALLOC` with compare-and-swaps 0 to 1 and 1 to 0 (no holder of `FRAME` can name such a frame); the shuttle test `fcache_concurrency::two_layers` runs both sides"),
     "kcore/src/handle.rs": (6, "two process-wide counters of the handle tables: slot growth events and clamped tables (MM5), read by the kernel so a syscall that grew nothing skips the charging pass; and the next table identity, the counter a port binding names the table it was made through by (L21c)"),
     "kcore/src/aspace.rs": (11, "`DRAIN_PENDING` (T207 PR 3c: set when a VMO is dying, read after every call and fault so the common case costs one load; the list itself is under the VMO lock), `NEXT_OWNER` (T207: the counter of address-space owner ids, one fetch_add per space made, never reused), `PAGER_NEED_PENDING` (MM9: set when a pager page was missing, read after every call so the common case takes no lock), `COPY_PENDING`: set when the VMO store logged a page that makes translations stale (MM8), read by the kernel after every call and fault so the common case costs one load; the log itself is under the VMO lock), the shared table counter `TableCount` (T297: the tables built for a space's regions, read by the frame audit through the AsCell with no AS lock while it holds the memory locks)"),
     "kcore/src/jobsched.rs": (9, "per-job CPU and real-time accounting (SCHED-SMP-SPEC 4.10, L8): each hart charges the running thread's job with no lock, one atomic for the CPU total and one that packs the real-time window with its used time so a boundary is one compare-and-swap; tested under real threads in `kcore/tests/jobsched.rs`"),
@@ -493,7 +495,7 @@ ATOMICS = {
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
     "kernel/src/ledger.rs": (20, "the kernel's reserve below the commit limit, set once by the audit's `init` and read by `debug_stat` 236 (T255); the frame ledger audit (T294): the baseline of frames boot left that no term counts and the flag that it is taken, the debug check's teardown count, and the table of processes on their way out (a pid, a table root, a charge, the region records it paid and whether its tables are being freed in slices for each, T297, written under the object lock or the memory locks and read by the audit under both)"),
-    "kernel/src/percpu.rs": (105, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only)"),
+    "kernel/src/percpu.rs": (115, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the promised build's reserve-draw flag of OD228: set and read by its own hart only, under HEAP with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only, and T311's open family, fault mark and promised-build depth of a memory section: set and read by its own hart only, with the family's lock held and interrupts off)"),
     "klock/src/owner.rs": (3, "`OwnerCell`'s mirror of the value (T255, FC1): written only by the owner hart after its closure, read by any hart as a hint (a frame cache's length, which the leak oracle and the frame ledger read)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
@@ -512,8 +514,8 @@ ATOMICS = {
     "kernel/src/user/trap.rs": (8, "diagnostic counters, the deferred-reap flag and the attention epoch (L12b: kill and stop bump it, a user return reads it) (the attention epoch); the pointer to the allocator's published generation (L19), set once at boot; the count of `clock_get` calls the kernel answers (AB7: a test reads it to see that the library's clock does not enter the kernel)"),
     "kernel/src/arch/riscv64/trap.rs": (14, "the expected-fault test hook and its log words, and the per-hart stale-page retry word (T241), and the count of interrupts taken inside a syscall window (T206, a statistic)"),
     "kernel/src/kstack.rs": (10, "the mapped slots' mirror for the frame ledger's audit (T294, T303: set under the kernel table lock in the section that maps or frees the frames it counts, read by the audit under the same lock) and the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9); the poison self-test's catch (T164: test kernels only, armed by that one test); the flag that a trim is wanted (T303: set under the slot lock after every change of the free list, read with no lock by the idle loop, which then takes the lock: a stale value costs one look or one idle pass)"),
-    "kernel/src/heap.rs": (43, "the commit's refusals of the heap (T255: when a growth and a stocking of the pool were last refused, the growths and pool stockings refused; statistics and a back-off hint, read by `debug_stat` 234 and 235); heap statistics, the growth guard, the frame pool's readiness, size mirror, starvation flag and refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only), and the reserve's switch (RESERVE_ON, KT9), and the pool's frame in hand and its finished moves (IN_TRANSIT, POOL_MOVES: the leak oracle's quiet reading, T227)"),
-    "kernel/src/kmem.rs": (21, "`FRAMES_TIGHT` and its two marks and rises (T255, FC1: the flag is written only under `FRAME` as its guard is released and read without it as a hint; the marks are set once by the frame ledger's `init`); the hart frame-cache flushes under way and begun or ended (a count and a generation, T255; T294: the frame ledger's audit waits them out), and the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224)"),
+    "kernel/src/heap.rs": (47, "the commit's refusals of the heap (T255, OD227: when a charge was last cut short, the charges an allocation made and the top-ups refused; statistics and a back-off hint, read by `debug_stat` 234 and 235); mirrors of the charged headroom and of what class N drew from its reserve (OD225, OD223: stored under `HEAP` as the account changes, read without it as hints and by `debug_stat` 238, 253; OD228: the promised part of the headroom, `debug_stat` 258, the frames taken for promised builds and those not paid from the promise, 261 and 262 (OD229), and whether the promised part moved since a section end last set it) and the readiness flag (the early-boot arena is done); the inline-refill and refused-small-request counters (`debug_stat` 251, 252); the largest request and the runs asked for by order (`debug_stat` 255, 256); the refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only)"),
+    "kernel/src/kmem.rs": (35, "the class-N reserve in frames and what the heap drew from it (T271 PR B, OD223: written under `PALLOC` with the leaf's floor, read as hints and by `debug_stat` 240); `FRAMES_TIGHT` and its two marks and rises (T255, FC1, T271: the flag is written only under `PALLOC` as its guard is released, from the leaf's free count, and read without it as a hint; the marks are set once by the frame ledger's `init`); the hart frame-cache flushes under way and begun or ended (a count and a generation, T255; T294: the frame ledger's audit waits them out), and the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224); T311: the waits for JOBS and FRAME by the memory sections, and those in faults' sections (debug_stat 266 to 269), counters only; each hart's section view's claim flag (`SECTION_MM`, set and cleared by that hart's own section, a panic on a second claim)"),
     "kernel/src/user/waits.rs": (2, "the flag that says a PI futex has had a waiter, so a thread's exit looks for owned PI futexes only then (L23)"),
     "kernel/src/dtb.rs": (17, "the device tree's address and length, set once at boot (PL4a), the boot-argument and device-tree flags, and where the /chosen properties the kernel reads after boot lie in the blob, found once at boot (T289)"),
     "kernel/src/arch/riscv64/fp.rs": (2, "the vector register length, read once on the boot hart (PL2)"),
@@ -555,17 +557,24 @@ def check_atomics():
 # silently: a new use is a new row here, with the reason.
 NOFAIL = {
     "kernel/src/thread.rs": (2, "the scheduler's spawn tail and the kernel thread registration"),
-    "kernel/src/user/lifecycle.rs": (1, "a thread's exit from its PI futexes"),
-    "kernel/src/user/trap.rs": (1, "the calls that end or deliver something for a process that exists (kill, exception resume, thread resume, the pager calls): their own tables are prepaid, what they reach is the scheduler's and teardown's (class N)"),
-    "kernel/src/user/calls.rs": (2, "the kill of a process and of each process of a job (the caller's own exit, which does not return, is outside)"),
     "kernel/src/user/kobjects.rs": (1, "a kernel thread's admission to the wait table"),
     "kernel/src/user/waits.rs": (1, "the wake of the threads a pager step ended (a wake cannot be refused); the pager tables themselves are prepaid per thread (T248)"),
-    "kernel/src/user/wake.rs": (5, "the epilogue's wakes, kills and teardown arms: a wake or a teardown cannot be refused"),
+    "kernel/src/user/wake.rs": (3, "the scheduler's: the wakes of a commit and of a kill (a wake cannot be refused), and the end of the port bindings made through a removed handle"),
 }
 
 
-def check_nofail():
-    """T177: the number of `heap::nofail(` sites per file is the audited one."""
+# OD227 point 7 (T271 PR B): the `heap::transient(` sites per file, each a buffer of one call that may be a run above the stated order (a debug
+# kernel panics at one outside such a scope): a new one needs a row and a reason, so a table that grows as one block cannot hide in one.
+TRANSIENT = {
+    "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
+    "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
+    "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
+    "kernel/src/user_tests.rs": (1, "the corrupt-program test's copy of the suite's image"),
+}
+
+
+def count_sites(needle, table, tag, what):
+    """The number of `needle` sites per file under kernel/src is the audited one in `table`."""
     out = []
     seen = {}
     for d, _, files in os.walk(os.path.join(ROOT, "kernel", "src")):
@@ -573,17 +582,40 @@ def check_nofail():
             if not f.endswith(".rs"):
                 continue
             rel = os.path.relpath(os.path.join(d, f), ROOT)
-            n = sum(l.split("//")[0].count("heap::nofail(") for l in open(os.path.join(d, f)) if not l.lstrip().startswith("//"))
-            if n:
+            n = sum(l.split("//")[0].count(needle) for l in open(os.path.join(d, f)) if not l.lstrip().startswith("//"))
+            if n and not (needle == "heap::transient(" and rel == "kernel/src/heap.rs"):
                 seen[rel] = n
     for rel, n in sorted(seen.items()):
-        want = NOFAIL.get(rel)
+        want = table.get(rel)
         if want is None or want[0] != n:
-            out.append(f"T177: {rel} has {n} heap::nofail site(s), the audited count is {want[0] if want else 0} (scripts/check_docs.py NOFAIL): a new class-N allocation needs a row and a reason")
-    for rel in NOFAIL:
+            out.append(f"{tag}: {rel} has {n} {needle[:-1]} site(s), the audited count is {want[0] if want else 0}: {what}")
+    for rel in table:
         if rel not in seen:
-            out.append(f"T177: {rel} is in NOFAIL but has no heap::nofail site")
+            out.append(f"{tag}: {rel} is listed but has no {needle[:-1]} site")
     return out
+
+
+# The counts above find the sites by their path, so the two scopes are never imported by name nor the heap module renamed (a bare
+# `transient(` would not be counted).
+SCOPE_IMPORT_RE = re.compile(r"\buse\s+(?:crate|super)::(?:[a-z_]+::)*heap\s*(?:as\b|::\s*(?:\{[^}]*\b(?:nofail|transient)\b|(?:nofail|transient)\b))")
+
+
+def check_scope_imports():
+    out = []
+    for d, _, files in os.walk(os.path.join(ROOT, "kernel", "src")):
+        for f in files:
+            if f.endswith(".rs"):
+                text = open(os.path.join(d, f)).read()
+                for m in SCOPE_IMPORT_RE.finditer(text):
+                    rel = os.path.relpath(os.path.join(d, f), ROOT)
+                    out.append(f"OD227: {rel} imports a heap scope by name or renames the heap module ({m.group(0)!r}): call `heap::nofail(` and `heap::transient(` by that path, so their sites are counted")
+    return out
+
+
+def check_nofail():
+    """T177: the number of `heap::nofail(` sites per file is the audited one; OD227: and of `heap::transient(`."""
+    return count_sites("heap::nofail(", NOFAIL, "T177", "a new class-N allocation needs a row and a reason (scripts/check_docs.py NOFAIL)") + count_sites(
+        "heap::transient(", TRANSIENT, "OD227", "a new buffer above the stated order needs a row and a reason (scripts/check_docs.py TRANSIENT)") + check_scope_imports()
 
 
 # AR1 (OD143, KERNEL-V1-SPEC 2.6): the architecture boundary. No inline assembly, control-register access, TLB or

@@ -295,7 +295,10 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             }
             for tid in p.live_tids.iter() {
                 // (the threads that end with the process: their CPU time goes to their objects and the process's total, AB6)
-                let tobj = s.unregister_thread(*tid).and_then(|t| t.obj);
+                // (its exception room goes back to its job: T257)
+                let tobj = s
+                    .unregister_thread(*tid, kmem::jobs().jobs())
+                    .and_then(|t| t.obj);
                 ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
             }
         }
@@ -487,35 +490,44 @@ fn teardown_vmos(process: &mut Process) {
             },
         };
         irq::without(|| {}); // a switch point (X4)
-        let pages = {
-            let mut mem = crate::vmofam::Session::call();
-            let f = mem.fam(id);
-            if f.vmos.is_unshared_plain(id) {
-                f.vmos.pages(id).unwrap_or(0)
-            } else {
-                0
-            }
-        };
+        let pages = teardown_vmo_pages(id);
         let mut first = 0;
         while first < pages {
-            {
-                let mut mem = crate::vmofam::Session::call();
-                let f = mem.fam(id);
-                let _ = f.vmos.decommit(
-                    f.mm,
-                    f.jobs,
-                    id,
-                    first,
-                    TEARDOWN_CHUNK.min(pages.saturating_sub(first)),
-                );
-            }
+            teardown_vmo_chunk(id, first, TEARDOWN_CHUNK.min(pages.saturating_sub(first)));
             first = first.saturating_add(TEARDOWN_CHUNK);
             irq::without(|| {});
         }
-        let mut mem = crate::vmofam::Session::call();
-        let f = mem.fam(id);
-        let _ = f.vmos.release(f.mm, f.jobs, id);
+        teardown_vmo_release(id);
     }
+}
+
+/// `teardown_vmos`: how many pages VMO `id` has to give back in chunks (0 for one that is shared or not plain). A frame of its own (KT13: a
+/// section's session is a large local).
+#[inline(never)]
+fn teardown_vmo_pages(id: u64) -> u64 {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    if f.vmos.is_unshared_plain(id) {
+        f.vmos.pages(id).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// `teardown_vmos`: decommit `n` pages of VMO `id` from `first`, in one section. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_vmo_chunk(id: u64, first: u64, n: u64) {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    let _ = f.vmos.decommit(f.mm, f.jobs, id, first, n);
+}
+
+/// `teardown_vmos`: release VMO `id`, in one section. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_vmo_release(id: u64) {
+    let mut mem = crate::vmofam::Session::call();
+    let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id);
 }
 
 /// `teardown_memory`, part 3: the credits of what the process was charged.
@@ -620,7 +632,7 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
 fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize, bool)> {
     let tid = thread::current();
     let (pid, tobj) = retire_thread(s, tid)?;
-    crate::heap::nofail(|| pi_thread_gone(s, tid, pid)); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23)
+    pi_thread_gone(s, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
     let UserState { objs, procs, .. } = s;
     let p = procs.get_mut(&pid)?;
     p.live_tids.remove(&tid);
@@ -659,7 +671,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
     s.waits.retire(tid);
-    let rec = s.unregister_thread(tid);
+    let rec = s.unregister_thread(tid, kmem::jobs().jobs()); // (its exception room goes back to its job: T257)
     sync_interrupts(s);
     sync_suspends(s);
     rec.map(|r| (r.pid, r.obj))

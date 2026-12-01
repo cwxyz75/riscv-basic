@@ -233,7 +233,8 @@ const COPY_CHUNK: usize = 16 * 1024;
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
 fn copy_in_chunked(cell: &klock::aslock::AsCell, ptr: u64, len: usize) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(len).ok()?;
+    // (a buffer for this call alone, as long as the user asked: OD227 point 7)
+    crate::heap::transient(|| out.try_reserve_exact(len)).ok()?;
     let mut done = 0usize;
     while done < len {
         let n = COPY_CHUNK.min(len - done);
@@ -501,22 +502,51 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     Ok((Some(stat_value(s, me, a)), None))
 }
 
-/// `debug_stat` 233 to 240 (T255): the kernel's own charge against the commit. 233: the times frames became tight (`kmem::FRAMES_TIGHT`); 234: the
-/// heap's growths the commit refused; 235: the pool's stockings it cut short; 236: the kernel's reserve (frames outside the commit,
-/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's free bytes (both free lists, not the
-/// slabs); 239: the bytes the heap has grown by; 240: the heap's class-N reserve in bytes (`heap::reserve`: class R is refused below it). A
-/// frame of its own (KT13). Memory locks after the object lock, as every call takes them.
+/// `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
+/// tight (`kmem::FRAMES_TIGHT`); 234: the heap's charges the commit refused at an allocation (an allocation that lacked headroom and charged
+/// what it lacked itself, OD227); 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
+/// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's ordinary charged headroom, in frames; 239: the
+/// frames the heap holds (slabs and runs); 240: the class-N reserve in frames (OD223: the leaf's floor before what the heap drew; class R is
+/// refused below it). 251 and 252: the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no
+/// slab could serve (refused). 253 and 254: the heap's frames drawn from the class-N reserve now, and the most at once since boot. 255: the
+/// largest heap request since boot, in bytes; 256: the runs of order `a2` asked for since boot (requests above the slabs' largest class). 257:
+/// the bytes of the early-boot arena used (its high-water mark). 258 (OD228): the heap's headroom kept for promised index leaves, in frames (238 is
+/// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised
+/// builds and those of them paid as such.
+/// 264 to 269 (T311): the takes of `JOBS` by page faults' sections since boot (264) and the charges they made (265: none, OD224 Q2(a)); the waits
+/// for `JOBS` by the memory sections and `kmem::jobs` (266) and those in faults' sections (267); the waits for `FRAME` by the memory sections'
+/// frame operations and holds (268) and those in faults' sections (269). A frame of its own (KT13). Memory locks after the object lock, as every
+/// call takes them.
 #[inline(never)]
-fn commit_stat(which: u64) -> Option<u64> {
+fn commit_stat(which: u64, a2: u64) -> Option<u64> {
     Some(match which {
         233 => kmem::tight_rises(),
         234 => crate::heap::refusals().0,
         235 => crate::heap::refusals().1,
         236 => crate::ledger::reserve(),
         237 => kmem::jobs().jobs().own(kcore::job::Own::Heap),
-        238 => crate::heap::free_bytes() as u64,
-        239 => crate::heap::grown_bytes() as u64,
-        240 => crate::heap::reserve() as u64,
+        238 => crate::heap::headroom() as u64,
+        239 => crate::heap::frames_held() as u64,
+        240 => kmem::class_n_reserve(),
+        251 => crate::heap::inline_stats().0,
+        252 => crate::heap::inline_stats().1,
+        253 => crate::heap::drawn().0,
+        254 => crate::heap::drawn().1,
+        255 => crate::heap::run_stats(0).0,
+        256 => crate::heap::run_stats(a2).1,
+        257 => crate::heap::arena_stats().0 as u64,
+        258 => crate::heap::promised() as u64,
+        259 => crate::vmofam::promised_bytes(),
+        260 => kcore::pagemap::promised_bytes_built(),
+        261 => crate::heap::promise_takes().0,
+        262 => crate::heap::promise_takes().1,
+        263 => kcore::heapacct::PROMISE_SLACK,
+        264 => crate::vmofam::fault_ledger_stats().0,
+        265 => crate::vmofam::fault_ledger_stats().1,
+        266 => kmem::lock_waits().0,
+        267 => kmem::lock_waits().1,
+        268 => kmem::lock_waits().2,
+        269 => kmem::lock_waits().3,
         _ => return None,
     })
 }
@@ -689,7 +719,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     if a[1] == 232 {
         return kmem::jobs().jobs().kernel_frames();
     }
-    if let Some(v) = commit_stat(a[1]) {
+    if let Some(v) = commit_stat(a[1], a[2]) {
         return v;
     }
     // 132 (T243, debug builds): print every hart's scheduler state, the record of every thread that is not idle and the processes that are not
@@ -847,7 +877,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         let r = {
             // (a local session: the pager-need slot is the kernel copies' of syscalls on other harts, and this fault leaves it as it found it; the
             // need it may meet is in its error, and the full path asks again)
-            let mut mem = crate::vmofam::Session::local();
+            let mut mem = crate::vmofam::Session::fault();
             space.handle_fault_mapped_in(&mut mem, fault.address, access)
         };
         // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
@@ -1177,7 +1207,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
                 .expect("process exists");
             let _as = klock::aslock::AsCell::hold(&aspace);
             // (a local session: the fault has the need in its error, and the slot a kernel copy reads is not touched)
-            let mut mem = crate::vmofam::Session::local();
+            let mut mem = crate::vmofam::Session::fault();
             let r = aspace
                 .held_mut()
                 .handle_fault_mapped_in(&mut mem, va, access);
@@ -1410,21 +1440,10 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PAGER_FAIL
         | nr::PAGER_QUERY_DIRTY
         | nr::PAGER_WRITEBACK_DONE => {
-            // (the calls that end or deliver something for a process that exists cannot be refused for want of memory: class N, T248; the creating and
-            // mapping calls are reportable and stay outside)
-            let r = if matches!(
-                n,
-                nr::EXCEPTION_RESUME
-                    | nr::THREAD_RESUME
-                    | nr::PAGER_SUPPLY
-                    | nr::PAGER_FAIL
-                    | nr::PAGER_QUERY_DIRTY
-                    | nr::PAGER_WRITEBACK_DONE
-            ) {
-                crate::heap::nofail(|| process_call(n, a))
-            } else {
-                process_call(n, a)
-            };
+            // (T257: none of these runs in class N. `exception_resume`, `thread_resume` and `pager_fail` allocate nothing (`ksys/tests/allocfail.rs`
+            // counts them), and what `exception_resume` refills afterwards is best effort; `pager_supply` is reportable, NO_MEMORY for a page index
+            // leaf it cannot have, as SYSCALLS.md says; the creating and mapping calls are reportable)
+            let r = process_call(n, a);
             notify();
             reply(frame, r);
         }
@@ -1607,13 +1626,25 @@ fn sweep_before_create(n: usize) {
             break;
         }
     }
-    // near the cap: a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
-    while locked_state(|s| s.objs.live().saturating_add(8) >= s.objs.cap() && s.objs.sweep_active())
-    {
+    // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
+    while locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_add(s.objs.promised())
+            .saturating_add(8)
+            >= s.objs.cap()
+            && s.objs.sweep_active()
+    }) {
         locked_state(|s| s.sweep_slice(SWEEP_SLICE_BUDGET));
         crate::irq::window(); // (T206: interrupts are taken between the slices)
     }
-    if locked_state(|s| s.objs.live().saturating_add(8) >= s.objs.cap()) {
+    if locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_add(s.objs.promised())
+            .saturating_add(8)
+            >= s.objs.cap()
+    }) {
         let began = locked_state(|s| s.sweep_start());
         if began {
             while locked_state(|s| {
@@ -1838,6 +1869,16 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
         Ok(id) => id,
         Err(e) => return fail(e),
     };
+    match dtb_object(objs, p, id) {
+        Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
+        Err(e) => fail(e),
+    }
+}
+
+/// `resource_dtb`'s VMO `id` as an object with a handle in `p`'s table; on a refusal the VMO goes again. A frame of its own (KT13: a section's
+/// session is a large local).
+#[inline(never)]
+fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<Handle, Status> {
     let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(
@@ -1850,14 +1891,11 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
             job: Some(p.job),
         },
     );
-    match made {
-        Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
-        Err(e) => {
-            let f = mem.fam(id);
-            let _ = f.vmos.release(f.mm, f.jobs, id);
-            fail(e)
-        }
+    if made.is_err() {
+        let f = mem.fam(id);
+        let _ = f.vmos.release(f.mm, f.jobs, id);
     }
+    made
 }
 
 /// The VMO of `resource_dtb`, charged to `job`: the tree's bytes with the firmware's seeds zeroed (HD1: they are the kernel's), scrubbed in a heap copy
@@ -1889,7 +1927,7 @@ fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
 fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     let seeds = crate::dtb::chosen_seeds();
     let mut copy = Vec::new();
-    copy.try_reserve_exact(blob.len()).ok()?;
+    crate::heap::transient(|| copy.try_reserve_exact(blob.len())).ok()?;
     copy.extend_from_slice(blob);
     for (off, len) in [seeds.rng_seed, seeds.kaslr_seed].into_iter().flatten() {
         if let Some(range) = copy.get_mut(off..off.saturating_add(len)) {

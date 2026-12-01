@@ -373,7 +373,7 @@ fn armed_cleanup(w: &mut World) {
         w.objs.sweep(&roots);
     }
     let mut dead = w.objs.drain_dead();
-    for o in dead.drain(..) {
+    for o in dead.drain_all() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
@@ -706,7 +706,7 @@ impl PW {
             if dead.is_empty() {
                 break;
             }
-            for o in dead.drain(..) {
+            for o in dead.drain_all() {
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
@@ -930,7 +930,7 @@ impl UW {
             if dead.is_empty() {
                 break;
             }
-            for o in dead.drain(..) {
+            for o in dead.drain_all() {
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
@@ -979,6 +979,29 @@ struct UScenario {
     created: bool,
     /// Unarmed setup: the call and what it needs.
     setup: fn(&mut UW) -> (UCall, u64),
+    /// What the call may do when an allocation fails.
+    class: Class,
+    /// Unarmed, after the call: what the kernel would do at the end (a thread ends, a kernel channel end closes), so every object goes.
+    teardown: fn(&mut UW),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// Reportable: an allocation that fails makes the call say NO_MEMORY, and the same call made again succeeds.
+    R,
+    /// Class N (T257): the call makes no allocation at all, so it succeeds with every allocation failing.
+    N,
+    /// Class N with best-effort work after it (an exception's room made whole again): it succeeds whichever of its allocations fails, and they
+    /// are fallible (a failure aborts nothing).
+    Best,
+}
+
+/// The kernel's half of an exception setup undone: thread `tid` ends (its room goes) and process 2's kernel end of its exception channel closes.
+fn exc_teardown(w: &mut UW, tid: kcore::sched::Tid) {
+    w.us.unregister_thread(tid, &mut w.jobs);
+    if let Some(h) = w.us.procs.get_mut(&2).unwrap().exc_channel.take() {
+        let _ = w.us.ktable.close(&mut w.us.objs, h);
+    }
 }
 
 fn uscenarios() -> Vec<UScenario> {
@@ -1003,6 +1026,8 @@ fn uscenarios() -> Vec<UScenario> {
                     bh,
                 )
             },
+            class: Class::R,
+            teardown: |_| {},
         },
         // admission is the one place a wait may fail; registering, forgetting and retiring after it allocate nothing (an allocation there aborts)
         UScenario {
@@ -1029,6 +1054,8 @@ fn uscenarios() -> Vec<UScenario> {
                     0,
                 )
             },
+            class: Class::R,
+            teardown: |_| {},
         },
         UScenario {
             name: "thread_spawn",
@@ -1050,8 +1077,534 @@ fn uscenarios() -> Vec<UScenario> {
                     0,
                 )
             },
+            class: Class::R,
+            teardown: |_| {},
+        },
+        // T257: a thread spawned into a process an exception channel covers gets its exception room in the call: a room that cannot be made is
+        // NO_MEMORY with nothing changed (the spawner registers what the call made, as the kernel does)
+        UScenario {
+            name: "thread_spawn_covered",
+            created: false,
+            setup: |w| {
+                w.record([CODE, 7, 0x1234, 0, 0, 0, 0, 0]);
+                let _ = exception_channel_on(w, false);
+                (
+                    |w, _| {
+                        let a = [w.ph, REC, 0, 0, 0, 0];
+                        let mut sp = ksys::thread_spawn(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            1,
+                            10,
+                            a,
+                        )?;
+                        ksys::thread_registered_by_spawner(&mut w.us, 50, &mut sp);
+                        Ok(())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
+            teardown: |w| {
+                let covered = w.us.threads.get(&50).is_some_and(|t| t.exc_room.is_some());
+                assert!(covered, "the spawned thread has its room");
+                exc_teardown(w, 50);
+            },
+        },
+        // T257, OD155 (4): a fault is delivered with nothing allocated (the thread's room, made when it was covered, has the object, the buffers
+        // and the queue's room), and the thread stops
+        UScenario {
+            name: "exception_delivered",
+            created: false,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                let ch = exception_channel_on(w, false);
+                (deliver_once, ch)
+            },
+            class: Class::N,
+            teardown: |w| exc_teardown(w, 5),
+        },
+        // the same through the job's channel: the process has none, so the level of its job takes it
+        UScenario {
+            name: "exception_delivered_to_the_job",
+            created: false,
+            setup: |w| {
+                w.us.add_thread(5, 2, None).unwrap();
+                let ch = exception_channel_on(w, true);
+                (deliver_once, ch)
+            },
+            class: Class::N,
+            teardown: |w| {
+                exc_teardown(w, 5);
+                ksys::exception::reap_closed_job_channels(&mut w.us);
+            },
+        },
+        // RETRY: the thread is released (nothing allocated) and its room made whole again, best effort
+        UScenario {
+            name: "exception_resume_retry",
+            created: false,
+            setup: |w| {
+                let eh = delivered(w);
+                (
+                    |w, eh| {
+                        ksys::exception::exception_resume(
+                            &mut w.us,
+                            &mut w.jobs,
+                            1,
+                            eh,
+                            abi::exception::RETRY,
+                        )
+                        .map(|_| ())
+                    },
+                    eh,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| exc_teardown(w, 5),
+        },
+        // NEXT with no level left: the process is to end (the kernel then kills it, as the kill scenario does)
+        UScenario {
+            name: "exception_resume_next",
+            created: false,
+            setup: |w| {
+                let eh = delivered(w);
+                (
+                    |w, eh| {
+                        let r = ksys::exception::exception_resume(
+                            &mut w.us,
+                            &mut w.jobs,
+                            1,
+                            eh,
+                            abi::exception::NEXT,
+                        )?;
+                        match r {
+                            ksys::exception::Resolved::Kill { pid: 2, .. } => Ok(()),
+                            _ => Err(abi::status::Status::BadState),
+                        }
+                    },
+                    eh,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| exc_teardown(w, 5),
+        },
+        // NEXT from the process's channel to its job's (OD155: a failure to deliver for want of memory cannot happen): the room made when the
+        // second level covered the thread has the next level's object and buffers, so the job's channel takes it whichever refill fails
+        UScenario {
+            name: "exception_resume_next_to_the_job",
+            created: false,
+            setup: |w| {
+                let eh = delivered_with_the_job(w);
+                (
+                    |w, eh| {
+                        let r = ksys::exception::exception_resume(
+                            &mut w.us,
+                            &mut w.jobs,
+                            1,
+                            eh,
+                            abi::exception::NEXT,
+                        )?;
+                        match r {
+                            ksys::exception::Resolved::Passed => Ok(()),
+                            _ => Err(abi::status::Status::BadState),
+                        }
+                    },
+                    eh,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| {
+                exc_teardown(w, 5);
+                ksys::exception::reap_closed_job_channels(&mut w.us);
+            },
+        },
+        // the last handle to an exception goes without a decision (the kernel's `exception_gone` from the dead-object cleanup)
+        UScenario {
+            name: "exception_gone",
+            created: false,
+            setup: |w| {
+                let eh = delivered(w);
+                let p = w.us.procs.get_mut(&1).unwrap();
+                let obj = p.handles.get(abi::Handle(eh)).unwrap().obj;
+                let e = match w.us.objs.get(obj) {
+                    Some(kcore::ipc::KObj::Exception(e)) => e.clone(),
+                    _ => panic!("an exception"),
+                };
+                let _ = p.handles.close(&mut w.us.objs, abi::Handle(eh));
+                GONE.with(|g| *g.borrow_mut() = Some(e));
+                (
+                    |w, _| {
+                        let e = GONE.with(|g| g.borrow_mut().take()).unwrap();
+                        ksys::exception::exception_gone(&mut w.us, &mut w.jobs, &e)
+                            .map(|_| ())
+                            .ok_or(abi::status::Status::BadState)
+                    },
+                    0,
+                )
+            },
+            class: Class::Best,
+            teardown: |w| exc_teardown(w, 5),
+        },
+        // `thread_resume` of a suspended thread allocates nothing
+        UScenario {
+            name: "thread_resume",
+            created: false,
+            setup: |w| {
+                let h = {
+                    let p1 = w.us.procs.get_mut(&1).unwrap();
+                    let mut q = kcore::ipc::Quota {
+                        jobs: &mut w.jobs,
+                        job: Some(kcore::job::JobId::ROOT),
+                    };
+                    let (h, obj) = kcore::ipc::thread_object_create_in(
+                        &mut w.us.objs,
+                        &mut p1.handles,
+                        2,
+                        &mut q,
+                    )
+                    .unwrap();
+                    w.us.add_thread(5, 2, Some(obj)).unwrap();
+                    h
+                };
+                ksys::thread_suspend(&mut w.us, 1, 7, h.0, |_| true).unwrap();
+                (
+                    |w, h| ksys::thread_resume(&mut w.us, 1, 7, h).map(|_| ()),
+                    h.0,
+                )
+            },
+            class: Class::N,
+            teardown: |w| {
+                w.us.unregister_thread(5, &mut w.jobs);
+            },
+        },
+        // T257: the kill of a process that has not started is its teardown, done by the killer at once (`request_kill`, which cannot be refused):
+        // with a process made by `process_create` (which made the sweep's room), holding an exception channel's kernel end and a handle (so the
+        // teardown must sweep), it allocates nothing
+        UScenario {
+            name: "kill_unstarted",
+            created: false,
+            setup: |w| {
+                w.us.fill_as_pool(1);
+                let kernel = kcore::pagetable::PageTable::new(&mut w.mm).unwrap();
+                let h = ksys::process_create(
+                    &mut w.us,
+                    &mut w.mm,
+                    &mut w.jobs,
+                    &kernel,
+                    true,
+                    1,
+                    0,
+                    [0; 6],
+                )
+                .unwrap();
+                let pid = *w.us.procs.keys().max().unwrap();
+                ksys::exception::exception_channel(
+                    &mut w.us,
+                    &mut w.jobs,
+                    1,
+                    ksys::exception::Target::Process(h),
+                )
+                .unwrap();
+                // (a handle of its own: a channel whose other end process 1 holds)
+                let p1 = w.us.procs.get_mut(&1).unwrap();
+                let (a, _b) = kcore::ipc::channel_create_in(
+                    &mut w.us.objs,
+                    &mut p1.handles,
+                    &mut PW::quota(&mut w.jobs),
+                )
+                .unwrap();
+                let e = p1.handles.remove_for_transfer(&mut w.us.objs, a).unwrap();
+                let p = w.us.procs.get_mut(&pid).unwrap();
+                p.handles.insert(&mut w.us.objs, e.obj, e.rights).unwrap();
+                (kill_unstarted, pid)
+            },
+            class: Class::N,
+            teardown: |_| {},
+        },
+        // `pager_supply` (T257) is reportable, as SYSCALLS.md says: the destination's page index may need a leaf, and a leaf that cannot be had is
+        // NO_MEMORY (pages that moved stay moved; here both pages share the leaf, so nothing has); nothing else on its path allocates (the pager
+        // tables' room was made at `pager_create` and at the wait)
+        UScenario {
+            name: "pager_supply",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                (
+                    |w, _| {
+                        let [pager, vh, sh, _] = PAGER.with(|p| p.get());
+                        ksys::pager::pager_supply(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut Tlb,
+                            1,
+                            [pager, vh, 3 * 4096, 2 * 4096, sh, 0],
+                        )
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
+            teardown: pager_teardown,
+        },
+        // `pager_fail` allocates nothing
+        UScenario {
+            name: "pager_fail",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                (
+                    |w, _| {
+                        let [pager, vh, _, _] = PAGER.with(|p| p.get());
+                        ksys::pager::pager_fail(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            1,
+                            [
+                                pager,
+                                vh,
+                                3 * 4096,
+                                2 * 4096,
+                                abi::status::Status::TimedOut.code() as i64 as u64,
+                                0,
+                            ],
+                        )
+                    },
+                    0,
+                )
+            },
+            class: Class::N,
+            teardown: pager_teardown,
         },
     ]
+}
+
+/// `request_kill` of process `pid`, which has not started, as the kernel does it (`wake.rs` `request_kill_held`, then `lifecycle.rs` `teardown`):
+/// out of the table, its handles drained and the kernel's ends closed, a sweep for what it left, the dead objects' cleanup, its address space
+/// and VMOs, its credits, and its object TERMINATED. An allocation anywhere here would be one a kill cannot refuse.
+fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
+    use kcore::job::Resource;
+    let p =
+        w.us.procs
+            .get_mut(&pid)
+            .ok_or(abi::status::Status::BadState)?;
+    if p.state != ksys::ProcState::Created {
+        return Err(abi::status::Status::BadState);
+    }
+    p.exit_code = Some(-9);
+    let mut process = w.us.procs.remove(&pid).unwrap();
+    let (charge, regions) = {
+        let a = process.aspace.held_ref();
+        (a.table_pages().saturating_add(1), a.regions_paid())
+    };
+    // the handles and the kernel's ends
+    while !process.handles.drain_some(&mut w.us.objs, 256) {}
+    for end in [process.kernel_end.take(), process.exc_channel.take()]
+        .into_iter()
+        .flatten()
+    {
+        let _ = w.us.ktable.close(&mut w.us.objs, end);
+    }
+    ksys::exception::reap_closed_job_channels(&mut w.us);
+    let mark = w.us.objs.sweep_epoch();
+    // the sweep (the kernel tries a refused start again after a window: here, a refusal is the allocation the scenario looks for)
+    let mut steps = 0;
+    loop {
+        match kcore::object::collect_step(mark, w.us.objs.sweep_epoch(), w.us.objs.sweep_active()) {
+            kcore::object::CollectStep::Covered => break,
+            kcore::object::CollectStep::Help => {
+                let _ = w.us.sweep_slice(256);
+            }
+            kcore::object::CollectStep::Start => {
+                if !w.us.sweep_start() {
+                    return Err(abi::status::Status::NoMemory);
+                }
+            }
+        }
+        steps += 1;
+        assert!(steps < 10_000, "the sweep does not end");
+    }
+    while !w.us.objs.release_step(kcore::object::RELEASE_UNITS) {}
+    w.cleanup();
+    // the memory: the mappings, the tables, the VMOs
+    let mut aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
+    let mut gone = kcore::aspace::Gone::new();
+    loop {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let done = aspace.destroy_user_chunk_in(&mut mem, 64, &mut gone);
+        gone.release(&mut mem);
+        if done {
+            break;
+        }
+    }
+    while !aspace.destroy_tables_chunk(&mut w.mm, 64) {}
+    aspace.finish_destroy_user(&mut w.mm);
+    while let Some(id) = process.vmos.pop() {
+        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+    }
+    // the credits, and the end
+    let job = process.job;
+    w.jobs.credit_frames(job, charge);
+    w.jobs.credit(
+        job,
+        Resource::KernelBytes,
+        regions * kcore::job::REGION_RECORD_BYTES,
+    );
+    w.jobs
+        .credit(job, Resource::KernelBytes, process.handles.charged());
+    w.jobs
+        .credit(job, Resource::KernelBytes, kcore::job::PROCESS_RECORD_BYTES);
+    let cell = std::sync::Arc::clone(&process.aspace);
+    let obj = process.obj;
+    drop(process);
+    w.us.return_as_cell(cell);
+    w.jobs.credit(job, Resource::Processes, 1);
+    kcore::ipc::sync_job_signals(&mut w.us.objs, &w.jobs, job);
+    w.jobs.release(job);
+    if let Some(obj) = obj {
+        kcore::ipc::process_mark_terminated(&mut w.us.objs, obj, -9);
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// The pager scenarios' handles in process 1: the pager, its VMO, the source VMO; and the pager's id.
+    static PAGER: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// A pager of process 1's, a VMO of 8 pages it serves with threads 10 and 11 waiting for pages 3 and 4, and a source VMO of two committed pages.
+fn pager_setup(w: &mut UW) {
+    use abi::rights::Rights;
+    use kcore::job::JobId;
+    w.us.pagers.reserve_room(16).unwrap();
+    let id = w.us.next_pager;
+    let (pager, _chan) = ksys::pager::pager_create(&mut w.us, &mut w.jobs, 1).unwrap();
+    let vmo = w
+        .vmos
+        .create_pager_in(&mut w.jobs, 8, JobId::ROOT, id, 0x77);
+    let src = w.vmos.create(&mut w.jobs, 2);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
+        .unwrap();
+    let handle = |w: &mut UW, v, rights| {
+        let p = w.us.procs.get_mut(&1).unwrap();
+        kcore::ipc::vmo_object_create_with(
+            &mut w.us.objs,
+            &mut p.handles,
+            v,
+            rights,
+            &mut kcore::ipc::Quota {
+                jobs: &mut w.jobs,
+                job: Some(JobId::ROOT),
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let vh = handle(w, vmo, Rights::PAGER_VMO);
+    let sh = handle(w, src, Rights::VMO);
+    for (tid, page) in [(10, 3), (11, 4)] {
+        ksys::pager::pager_wait_begin(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            tid,
+            kcore::aspace::PagerNeed {
+                pager: id,
+                vmo,
+                page,
+            },
+        )
+        .unwrap();
+    }
+    PAGER.with(|p| p.set([pager, vh, sh, id]));
+}
+
+/// The pager goes (as the kernel does when its last handle closes), and the waits it ended are collected.
+fn pager_teardown(w: &mut UW) {
+    let id = PAGER.with(|p| p.get())[3];
+    for tid in [10, 11] {
+        let _ = ksys::pager::pager_wait_end(&mut w.us, tid);
+    }
+    ksys::pager::pager_destroyed(&mut w.us, id);
+    w.us.pagers.drain_woken(&mut |_| {});
+}
+
+thread_local! {
+    /// The exception `exception_gone`'s scenario hands from its setup to its call.
+    static GONE: std::cell::RefCell<Option<kcore::ipc::ExceptionObj>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An exception channel set by process 1 on process 2 (`job`: on its job, the root), unarmed: the user end's handle.
+fn exception_channel_on(w: &mut UW, job: bool) -> u64 {
+    let target = if job {
+        let p = w.us.procs.get_mut(&1).unwrap();
+        let h = kcore::ipc::job_object_create(
+            &mut w.us.objs,
+            &mut p.handles,
+            kcore::job::JobId::ROOT,
+            abi::rights::Rights::JOB,
+            &mut kcore::ipc::Quota {
+                jobs: &mut w.jobs,
+                job: Some(kcore::job::JobId::ROOT),
+            },
+        )
+        .unwrap();
+        ksys::exception::Target::Job(h.0)
+    } else {
+        ksys::exception::Target::Process(w.ph)
+    };
+    ksys::exception::exception_channel(&mut w.us, &mut w.jobs, 1, target).unwrap()
+}
+
+/// Thread 5 of process 2 faults once: delivered, and it stops. NO_MEMORY when no level took it.
+fn deliver_once(w: &mut UW, _: u64) -> Result<(), abi::status::Status> {
+    let f = ksys::exception::Fault {
+        kind: 2,
+        pc: CODE,
+        address: 0,
+        cause: 2,
+    };
+    if !ksys::exception::deliver(&mut w.us, &mut w.jobs, 2, 5, &f, None) {
+        return Err(abi::status::Status::NoMemory);
+    }
+    ksys::exception::stop_thread(&mut w.us, 5);
+    Ok(())
+}
+
+/// Thread 5 of process 2 faulted and the fault is in process 1's channel, read: the exception's handle in process 1.
+fn delivered(w: &mut UW) -> u64 {
+    w.us.add_thread(5, 2, None).unwrap();
+    let ch = exception_channel_on(w, false);
+    deliver_once(w, 0).unwrap();
+    let p = w.us.procs.get_mut(&1).unwrap();
+    let r = kcore::ipc::channel_read_in(
+        &mut w.us.objs,
+        &mut p.handles,
+        abi::Handle(ch),
+        64,
+        4,
+        &mut w.jobs,
+    )
+    .unwrap();
+    r.handles[1].0
+}
+
+/// `delivered`, with the root job's channel made first and then process 2's (so thread 5's room is made one level deep and deepened to two).
+fn delivered_with_the_job(w: &mut UW) -> u64 {
+    w.us.add_thread(5, 2, None).unwrap();
+    let _ = exception_channel_on(w, true);
+    let ch = exception_channel_on(w, false);
+    deliver_once(w, 0).unwrap();
+    let p = w.us.procs.get_mut(&1).unwrap();
+    let r = kcore::ipc::channel_read_in(
+        &mut w.us.objs,
+        &mut p.handles,
+        abi::Handle(ch),
+        64,
+        4,
+        &mut w.jobs,
+    )
+    .unwrap();
+    r.handles[1].0
 }
 
 fn uchild(name: &str, n: usize, persist: bool) {
@@ -1067,7 +1620,18 @@ fn uchild(name: &str, n: usize, persist: bool) {
     let r = call(&mut w, aux);
     w.cleanup();
     let made = disarm();
-    if n <= made {
+    if sc.class == Class::N {
+        assert_eq!(
+            made, 0,
+            "scenario {name}: a class-N call made {made} allocations"
+        );
+    }
+    if sc.class != Class::R {
+        assert!(
+            r.is_ok(),
+            "scenario {name}, failing allocation {n}: the call failed with {r:?}"
+        );
+    } else if n <= made {
         // the failing allocation was reached: the call must say NO_MEMORY, and the same call made again, with memory, must succeed
         assert_eq!(
             r,
@@ -1085,6 +1649,7 @@ fn uchild(name: &str, n: usize, persist: bool) {
         assert!(r.is_ok(), "scenario {name}: the call failed with {r:?}");
     }
     PERSIST.store(0, Ordering::Relaxed);
+    (sc.teardown)(&mut w);
     for p in w.us.procs.values_mut() {
         p.handles.drain(&mut w.us.objs);
     }

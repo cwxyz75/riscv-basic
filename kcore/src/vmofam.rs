@@ -20,17 +20,17 @@
 
 use crate::aspace::{VmoError, VmoTotals, Vmos, RANGE_STEP};
 use crate::frame::Pfn;
-use crate::job::{JobId, Jobs};
+use crate::job::{JobId, Jobs, JobsAt};
 use crate::pagetable::PhysMem;
 use crate::Mm;
 use abi::status::Status;
-use alloc::vec::Vec;
 
 /// One family's section: its store, the job ledger and the frame database, borrowed together.
 pub struct Sec<'a, M: PhysMem> {
     pub mm: &'a mut Mm<M>,
     pub vmos: &'a mut Vmos,
-    pub jobs: &'a mut Jobs,
+    /// The ledger, reached at a charge or credit (`JobsAt::ledger`): the kernel's section takes `JOBS` only then (T311).
+    pub jobs: &'a mut dyn JobsAt,
 }
 
 /// How code reaches VMOs, the ledger and the frames (see the module's text). Every method may end the section held before; what a method
@@ -90,12 +90,12 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
 pub struct Single<'a, M: PhysMem> {
     mm: &'a mut Mm<M>,
     vmos: &'a mut Vmos,
-    jobs: &'a mut Jobs,
+    jobs: &'a mut dyn JobsAt,
     transit: i64,
 }
 
 impl<'a, M: PhysMem> Single<'a, M> {
-    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut Jobs) -> Single<'a, M> {
+    pub fn new(mm: &'a mut Mm<M>, vmos: &'a mut Vmos, jobs: &'a mut dyn JobsAt) -> Single<'a, M> {
         Single {
             mm,
             vmos,
@@ -122,13 +122,13 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
         Ok(self.fam_keyed(0, 0))
     }
     fn jobs(&mut self) -> &mut Jobs {
-        &mut *self.jobs
+        self.jobs.ledger()
     }
     fn mm(&mut self) -> &mut Mm<M> {
         &mut *self.mm
     }
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
-        (&mut *self.jobs, &mut *self.mm)
+        (self.jobs.ledger(), &mut *self.mm)
     }
     fn transit(&mut self, delta: i64) {
         self.transit = self.transit.saturating_add(delta);
@@ -161,9 +161,9 @@ const TAG_GEN_MAX: u32 = (1 << (32 - TAG_INDEX_BITS)) - 1;
 #[derive(Default)]
 pub struct FamSlots {
     /// Per slot: its generation, and whether a family holds it.
-    gens: Vec<(u32, bool)>,
+    gens: crate::chunkvec::ChunkVec<(u32, bool)>,
     /// Per slot on the free list: the next free slot (index + 1, 0 for none).
-    next: Vec<u32>,
+    next: crate::chunkvec::ChunkVec<u32>,
     free_head: u32,
     live: usize,
 }
@@ -259,7 +259,8 @@ impl FamSlots {
 /// another family's section, and the model checkers wrap its parts in their own locks.
 pub struct Families {
     tags: FamSlots,
-    fams: Vec<Option<Vmos>>,
+    /// The families by tag slot, in blocks of the stated order (OD227 point 7), as the tags are.
+    fams: crate::chunkvec::ChunkVec<Option<Vmos>>,
     /// The store a section of an id of no family is over: always empty.
     void: Vmos,
     /// The shared zero frame every family shows (`ensure_zero`).
@@ -279,7 +280,7 @@ impl Families {
     pub fn new() -> Families {
         Families {
             tags: FamSlots::new(),
-            fams: Vec::new(),
+            fams: crate::chunkvec::ChunkVec::new(),
             void: Vmos::new(),
             zero: None,
             transit: 0,

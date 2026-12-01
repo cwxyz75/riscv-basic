@@ -45,7 +45,8 @@ pub enum Class {
     Vmo = 5,
     /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
     /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
-    /// lists) and, in the frame ledger's audit alone, `JOBS`, the kernel table's lock and `FRAME`.
+    /// lists; an allocation short of headroom may charge it under `JOBS` itself, T271 PR B, OD227) and, in the frame ledger's audit alone,
+    /// `JOBS`, the kernel table's lock and `FRAME`.
     VmoStore = 6,
     Jobs = 7,
     Pi = 8,
@@ -55,15 +56,20 @@ pub enum Class {
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
     Iommu = 12,
+    /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
     Frame = 13,
     Heap = 14,
-    Entropy = 15,
-    Uart = 16,
+    /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
+    /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
+    /// nothing takes another lock and nothing allocates.
+    Palloc = 15,
+    Entropy = 16,
+    Uart = 17,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 16] = [
+    pub const ALL: [Class; 17] = [
         Class::Obj,
         Class::As,
         Class::Procs,
@@ -78,6 +84,7 @@ impl Class {
         Class::Iommu,
         Class::Frame,
         Class::Heap,
+        Class::Palloc,
         Class::Entropy,
         Class::Uart,
     ];
@@ -154,6 +161,14 @@ impl Held {
     #[allow(clippy::indexing_slicing)] // INVARIANT: len <= MAX_HELD, the stack's length, by `push`
     pub fn holds(&self, class: Class) -> bool {
         self.stack[..self.len].iter().any(|&(c, _)| c == class)
+    }
+
+    /// Is a lock of class `a` or of class `b` held? One pass over the stack (the allocator asks on every request, KT5).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: as `holds`
+    pub fn holds_either(&self, a: Class, b: Class) -> bool {
+        self.stack[..self.len]
+            .iter()
+            .any(|&(c, _)| c == a || c == b)
     }
 
     /// Would taking `(class, instance)` now be legal? Legal when nothing is held, or the new class is greater than
@@ -446,7 +461,7 @@ mod proofs {
         ok
     }
 
-    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 16 (the kernel's masks rely on
+    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 17 (the kernel's masks rely on
     /// the numbers).
     #[kani::proof]
     fn the_classes_are_strictly_and_totally_ordered() {

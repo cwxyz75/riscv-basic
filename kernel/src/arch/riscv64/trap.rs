@@ -805,10 +805,10 @@ fn trap_body(frame: &mut TrapFrame) {
         15 => Access::Write,
         _ => fatal(frame, format_args!("unexpected trap")),
     };
-    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping `heap::grow` or
+    // A page the kernel's own table maps with the right permission is no fault: this hart cached the entry while it was invalid (a mapping
     // `kstack`'s `Map` made valid on another hart; QEMU never caches invalid entries, hardware without Svvptc may; T241). Flush that page here and retry;
     // a second fault at the same place with a valid entry is not stale (an access or dirty bit, say) and is reported as before. Checked with no lock, before
-    // the lock check below (T82): a stale entry met while a memory lock is held (the first touch of heap pages another hart mapped, say) is retried, not fatal.
+    // the lock check below (T82): a stale entry met while a memory lock is held (the first touch of a stack page another hart mapped, say) is retried, not fatal.
     if cause != 12 && stale_entry(frame, access) {
         return;
     }
@@ -861,8 +861,8 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
     // Why the walk is safe with no lock (it is safe code over `RamOnly`'s reads): the guarantee is `RamOnly`, which reads nothing outside the usable RAM
     // the direct map covers, where every table frame lives, so no entry the walk follows, however stale, makes it read an unmapped address, fault in the
     // fault handler or recurse. The root is the kernel's, set once at boot, and its top-level entries never change (OD41); a walk racing an edit reads each
-    // entry once, an aligned 64-bit read: the entry before the edit or after it. The windows' tables are kept for good (`heap::grow` only adds; the stack
-    // window's tables are built when a slot is first made, and a trim or a failed map takes leaves out with `PageTable::unmap_keep`, never a table: kernel
+    // entry once, an aligned 64-bit read: the entry before the edit or after it. The stack window's tables are kept for good (they are built when a slot is
+    // first made, and a trim or a failed map takes leaves out with `PageTable::unmap_keep`, never a table: kernel
     // table frames are never freed, T303), but tables under
     // the kernel's lazy regions are pruned when the self-tests unmap them (`PageTable::unmap`): a walk that meets a table freed and reused under it gives a
     // wrong answer, nothing worse. A wrong "mapped" costs one needless flush and retry (the second fault at the same place is reported as before), a wrong

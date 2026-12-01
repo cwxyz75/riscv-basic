@@ -535,8 +535,9 @@ fn hart_idle_step() -> bool {
             if left != 0 {
                 return true;
             }
-            crate::kmem::flush_frame_cache();
+            // (the magazines first: an emptied slab's frame goes to this hart's frame cache since T271, so the cache is flushed after them, FC1)
             crate::heap::return_magazines();
+            crate::kmem::flush_frame_cache();
             crate::arch::tlb_flush_all();
             me.online.store(false, Ordering::SeqCst);
             crate::pause::forget_armed(); // (T287: what it armed before going offline must not read as overdue when it comes back)

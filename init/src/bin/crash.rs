@@ -34,6 +34,15 @@ pub fn app_main() -> i32 {
             // SAFETY: as above.
             unsafe { asm!("jr {}", in(reg) DATA.as_ptr() as usize) };
         }
+        144 => {
+            // T257: say it is ready (its start-up done: its vector state, charged at its first vector instruction, is charged by now; a later
+            // lazy charge is waited out by the parent or refused at the limit), wait until the bootstrap channel has a message (the parent sets
+            // the job's limits first; nothing is read, so nothing more is charged), then an instruction user mode may not run
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            // SAFETY: deliberately invalid; the kernel must stop this thread for its exception channel.
+            unsafe { asm!("csrr t0, sstatus") };
+        }
         5 => {
             // an instruction user mode may not run
             // SAFETY: as above.

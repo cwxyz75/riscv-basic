@@ -11,9 +11,9 @@
 //! calls `forget`. A port's waiters are looked at when an object it binds is touched (L21a); `channel_call`'s exact reply registration comes
 //! later (L21d).
 
+use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
 use crate::object::{Dirty, ObjId};
-use alloc::vec::Vec;
 
 /// A thread id as the kernel names it.
 pub type Waiter = u64;
@@ -45,18 +45,18 @@ struct Rec {
 #[derive(Default)]
 pub struct WaitTable {
     /// The records of the admitted threads (a slot is reused through `free`; the vectors never grow outside `admit`).
-    recs: Vec<Rec>,
-    free: Vec<u32>,
+    recs: ChunkVec<Rec>,
+    free: ChunkVec<u32>,
     /// The record of each admitted thread.
     idx: FMap<Waiter, u32>,
     /// Head and tail of the chain of registrations whose object hashes to the bucket, in arrival order (a power of two long, at least the admitted
     /// count). A chain may hold several objects' registrations; each is filtered by its object.
-    buckets: Vec<(u32, u32)>,
+    buckets: ChunkVec<(u32, u32)>,
     /// How many threads are registered.
     registered: usize,
     /// The scratch `commit` returns (capacity for every admitted thread) and gets back through `recycle`.
-    woken: Vec<Waiter>,
-    fired: Vec<ObjId>,
+    woken: ChunkVec<Waiter>,
+    fired: ChunkVec<ObjId>,
 }
 
 impl WaitTable {
@@ -127,9 +127,11 @@ impl WaitTable {
 
     /// A bigger bucket array, the chains moved over in order: each object's registrations stay in arrival order, which the baton of L21b depends on.
     fn grow_buckets(&mut self, n: usize) -> Result<(), NoMem> {
-        let mut nb: Vec<(u32, u32)> = Vec::new();
-        nb.try_reserve_exact(n).map_err(|_| NoMem)?;
-        nb.resize(n, (NIL, NIL));
+        let mut nb: ChunkVec<(u32, u32)> = ChunkVec::new();
+        nb.try_reserve(n)?;
+        for _ in 0..n {
+            nb.push((NIL, NIL)); // (room was reserved: no allocation)
+        }
         let old = core::mem::replace(&mut self.buckets, nb);
         for (head, _) in old {
             let mut cur = head;
@@ -281,7 +283,7 @@ impl WaitTable {
     }
 
     /// Give the vector `commit` returned back, emptied, so that the next commit allocates nothing.
-    pub fn recycle(&mut self, mut v: Vec<Waiter>) {
+    pub fn recycle(&mut self, mut v: ChunkVec<Waiter>) {
         v.clear();
         if v.capacity() >= self.woken.capacity() {
             self.woken = v;
@@ -301,7 +303,7 @@ impl WaitTable {
         binders: impl Fn(ObjId, &mut dyn FnMut(ObjId)),
         call_ready: impl Fn(ObjId, u32) -> bool,
         dirty: impl core::borrow::Borrow<Dirty>,
-    ) -> Vec<Waiter> {
+    ) -> ChunkVec<Waiter> {
         let dirty: &Dirty = dirty.borrow();
         let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
@@ -344,8 +346,8 @@ impl WaitTable {
         signals: &impl Fn(ObjId) -> Option<u32>,
         binders: &impl Fn(ObjId, &mut dyn FnMut(ObjId)),
         call_ready: &impl Fn(ObjId, u32) -> bool,
-        fired: &mut Vec<ObjId>,
-        woken: &mut Vec<Waiter>,
+        fired: &mut ChunkVec<ObjId>,
+        woken: &mut ChunkVec<Waiter>,
     ) -> bool {
         for (i, &(obj, forced)) in items.iter().enumerate() {
             if items.iter().take(i).any(|&(o, _)| o == obj) {
@@ -407,7 +409,7 @@ impl WaitTable {
     }
 
     /// Release every registration (the log lost entries, or there was no room to look at them one by one).
-    fn release_all(&mut self, woken: &mut Vec<Waiter>) {
+    fn release_all(&mut self, woken: &mut ChunkVec<Waiter>) {
         for slot in 0..self.recs.len() {
             let Some(r) = self.recs.get(slot) else {
                 continue;
@@ -432,7 +434,7 @@ impl WaitTable {
         forced: bool,
         signals: &impl Fn(ObjId) -> Option<u32>,
         call_ready: &impl Fn(ObjId, u32) -> bool,
-        woken: &mut Vec<Waiter>,
+        woken: &mut ChunkVec<Waiter>,
     ) {
         if self.buckets.is_empty() {
             return;
