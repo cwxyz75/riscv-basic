@@ -133,11 +133,13 @@ impl KernelMachine {
 }
 
 impl ksys::Machine for KernelMachine {
-    fn shootdown_harts(&mut self, harts: u64) -> u64 {
-        crate::smp::shootdown_harts(harts)
-    }
-    fn flush_tlb(&mut self) {
-        kmem::flush_tlb();
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        batch: &kcore::unmapbatch::UnmapBatch,
+        remote: bool,
+    ) -> u64 {
+        crate::smp::flush_space(cell, batch, remote)
     }
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
@@ -778,17 +780,12 @@ fn cow_sync_held() {
         // caller's space only (no allocation), so it is done even when there is no memory for the list below
         {
             let _own = AsLocks::caller(s);
-            // (the harts that ran the space, read now that the entries are gone: OD158 (1))
-            let replaced = caller_pid(s)
-                .ok()
-                .and_then(|pid| s.procs.get_mut(&pid))
-                .and_then(|p| {
-                    (p.aspace.held_mut().take_replaced() > 0)
-                        .then(|| p.aspace.ran_on().targets_after_change())
-                });
-            if let Some(harts) = replaced {
-                crate::smp::shootdown_harts(harts);
-                kmem::flush_tlb();
+            // (the harts and ASIDs that ran the space, read now that the entries are gone, and the pages that went: OD158 (1), T312)
+            if let Some(p) = caller_pid(s).ok().and_then(|pid| s.procs.get_mut(&pid)) {
+                if p.aspace.held_mut().take_replaced() > 0 {
+                    let batch = p.aspace.held_mut().take_batch();
+                    crate::smp::flush_space(&p.aspace, &batch, true);
+                }
             }
         }
         // (every address space: the copy log names pages of any; before the memory locks. No memory for the list: the log stays pending, which keeps the

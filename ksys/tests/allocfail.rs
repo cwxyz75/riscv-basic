@@ -583,10 +583,14 @@ fn every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean(
 
 struct Tlb;
 impl ksys::Machine for Tlb {
-    fn shootdown_harts(&mut self, harts: u64) -> u64 {
-        harts
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        _remote: bool,
+    ) -> u64 {
+        cell.ran_on().targets_after_change()
     }
-    fn flush_tlb(&mut self) {}
     fn icache_sync(&mut self, _pages: u64) {}
     fn random_below(&mut self, _n: u64) -> u64 {
         0

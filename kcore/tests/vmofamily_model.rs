@@ -1043,9 +1043,10 @@ fn invalidate_copies_by_names_the_spaces_that_lost_a_translation() {
     // the child's page is written: the inherited frame it shared is replaced by a copy, and the copy log owes the spaces that mapped it a clear
     vmos.write(&mut mm, &mut jobs, c, 0, &[9]).unwrap();
     let mut named = Vec::new();
-    let cleared = invalidate_copies_by(spaces.iter_mut().enumerate(), &mut mm, &mut vmos, |i| {
-        named.push(i)
-    });
+    let cleared =
+        invalidate_copies_by(spaces.iter_mut().enumerate(), &mut mm, &mut vmos, |i, _| {
+            named.push(i)
+        });
     assert_eq!(
         named,
         if cleared > 0 { vec![0] } else { vec![] },

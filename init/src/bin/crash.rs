@@ -1449,7 +1449,93 @@ fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
     }
     RO_STOP.store(1, Ordering::Release);
     rt::sys::handle_close(v.a1 as u64);
-    0
+    // (3) T312: the flush by range
+    match flush_counts(300) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+/// T312 (OD158 (1), SCHED-SMP-SPEC 3.10) as the machine shows it: an unmap of one page is one flush by range (`debug_stat` 275 counts the ranges, 276 the whole
+/// ASIDs, 277 the whole TLBs, 278 the pages the ranges named in all, 279 the ASIDs the space may be cached under), so five of them are five ranged flushes and no
+/// whole-TLB one; one of a hundred pages is two (the call clears 64 entries a step and flushes each before the frames of what went are given back). A resident
+/// neighbour in the same table keeps the unmaps from freeing it, which would be a flush of the ASID whole. Returns the number of the check that failed. QEMU drops
+/// its translations at every `satp` write, so this shows that the paths make the flushes they should and count them, not that a flush by range reaches
+/// far enough (`kcore/tests/asid_model.rs`, `kcore/tests/unmapbatch.rs` and `ksys/tests/shootdown_model.rs` do that).
+fn flush_counts(tag: i32) -> Result<(), i32> {
+    let me = rt::sys::process_self().a1 as u64;
+    let y = X + 0x4000_0000;
+    let stat = || {
+        (
+            rt::sys::debug_stat(275),
+            rt::sys::debug_stat(276),
+            rt::sys::debug_stat(277),
+            rt::sys::debug_stat(278),
+        )
+    };
+    let map = |va: u64, pages: u64| -> Result<u64, i32> {
+        let v = rt::sys::vmo_create(pages);
+        if v.status != 0 {
+            return Err(tag + 1);
+        }
+        if rt::sys::process_map(me, v.a1 as u64, va, 0, pages * 4096, 1).status != 0 {
+            return Err(tag + 2);
+        }
+        Ok(v.a1 as u64)
+    };
+    let neighbour = map(y + 0x10_0000, 1)?;
+    // SAFETY: the neighbour was just mapped read-only for one page; nothing unmaps it until the end of this function.
+    let _ = unsafe { core::ptr::read_volatile((y + 0x10_0000) as *const u64) };
+    let n = rt::sys::debug_stat(279);
+    if n == 0 || n > 4 {
+        return Err(tag + 3); // (the space is cached under at least one ASID, and under few)
+    }
+    let before = stat();
+    for _ in 0..5 {
+        let v = map(y, 1)?;
+        // SAFETY: mapped read-only for one page just above.
+        let _ = unsafe { core::ptr::read_volatile(y as *const u64) };
+        if rt::sys::process_unmap(me, y).status != 0 {
+            return Err(tag + 4);
+        }
+        rt::sys::handle_close(v);
+    }
+    let after = stat();
+    if after.0 != before.0 + 5 * n {
+        return Err(tag + 5); // (a ranged flush under each ASID the space holds, one unmap each)
+    }
+    if after.2 != before.2 {
+        return Err(tag + 6); // (a whole-TLB flush)
+    }
+    if after.3 != before.3 + 5 * n {
+        return Err(tag + 7); // (one page named by each)
+    }
+    // a hundred pages, every one touched
+    let v = map(y, 100)?;
+    for p in 0..100u64 {
+        // SAFETY: the hundred pages were just mapped read-only.
+        let _ = unsafe { core::ptr::read_volatile((y + p * 4096) as *const u64) };
+    }
+    let before = stat();
+    if rt::sys::process_unmap(me, y).status != 0 {
+        return Err(tag + 8);
+    }
+    let after = stat();
+    rt::sys::handle_close(v);
+    if after.0 != before.0 + 2 * n {
+        return Err(tag + 9); // (a step of 64 and a step of 36)
+    }
+    if after.2 != before.2 {
+        return Err(tag + 10);
+    }
+    if after.3 != before.3 + 100 * n {
+        return Err(tag + 11);
+    }
+    if rt::sys::process_unmap(me, y + 0x10_0000).status != 0 {
+        return Err(tag + 12);
+    }
+    rt::sys::handle_close(neighbour);
+    Ok(())
 }
 
 // ---- MM6/MM7: decommit and protect against sibling threads ----

@@ -4776,6 +4776,10 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     refaults: u64,
     /// The last replacement token handed out (`replace_begin_in`; never 0).
     replace_token: u32,
+    /// The pages whose translations this space has taken away or downgraded since the last [`AddressSpace::take_batch`] (T312, OD158 (1), TLB2):
+    /// every path that writes an entry to less notes it here, and the shootdown that follows flushes exactly these, by the ASIDs the space ran under.
+    /// Under the space's `AS` lock like the rest of it.
+    batch: crate::unmapbatch::UnmapBatch,
 }
 
 /// The next owner id.
@@ -4818,6 +4822,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             prune_gen: 0,
             refaults: 0,
             replace_token: 0,
+            batch: crate::unmapbatch::UnmapBatch::new(),
         }
     }
 
@@ -4855,6 +4860,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             prune_gen: 0,
             refaults: 0,
             replace_token: 0,
+            batch: crate::unmapbatch::UnmapBatch::new(),
         }
     }
 
@@ -4915,6 +4921,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.region_limit = u16::try_from(limit)
             .unwrap_or(u16::MAX)
             .min(abi::limits::MAX_REGIONS as u16);
+    }
+
+    /// The changes made to the space's translations since the last call, and forget them: the caller flushes them (`unmapbatch`) on every hart that
+    /// ran the space **before** it drops the frames they freed. Empty when nothing was taken away.
+    pub fn take_batch(&mut self) -> crate::unmapbatch::UnmapBatch {
+        core::mem::take(&mut self.batch)
+    }
+
+    /// Is a change waiting for its flush (a test's look; the paths take the batch with `take_batch`)?
+    pub fn batch_pending(&self) -> bool {
+        !self.batch.is_empty()
+    }
+
+    /// The batch as it stands (the host tests compare it with the page table).
+    pub fn batch(&self) -> &crate::unmapbatch::UnmapBatch {
+        &self.batch
     }
 
     /// How many translations copy-on-write faults replaced since the last call, and forget them: the caller shoots down every hart's TLB
@@ -5158,7 +5180,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// Free the tables on the walks of `[start, start + pages)` that hold nothing and that no region needs, and credit `job` for them. Called when a region
-    /// has gone (its pages are unmapped), with the range it covered. Allocates nothing. Returns how many tables went.
+    /// has gone (its pages are unmapped), with the range it covered. Allocates nothing. Returns how many tables went. The caller flushes after it
+    /// (`release_tables_flushed` does it before the frames can be taken again).
     pub fn release_tables<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -5166,6 +5189,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         job: JobId,
         start: u64,
         pages: u64,
+    ) -> u64 {
+        self.release_tables_flushed(mm, jobs, job, (start, pages), |_| {})
+    }
+
+    /// [`AddressSpace::release_tables`] with the flush inside the frame operation (TLB2, T312 review): `flush` runs, when any table went, after they are
+    /// pruned and before the frame operation ends, so no hart can take a freed table's frame and write to it while another still reaches it through a cached
+    /// walk (a ranged flush of the leaf entries that went need not have dropped the walks cached through the table). `flush` takes the space, to take its
+    /// batch.
+    pub fn release_tables_flushed<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (start, pages): (u64, u64),
+        flush: impl FnOnce(&mut Self),
     ) -> u64 {
         // (the ledger first, T311: the tables that go and their job's credit are seen by the ledger's audit, which holds `JOBS`, together; then
         // the tables pruned and counted in one frame operation, as `reserve_tables` builds them)
@@ -5178,6 +5216,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (saturating: a miscount must not wrap into the audit)
         // (one writer at a time, under the memory locks: a load and a store)
         self.tables.set(self.tables.get().saturating_sub(n));
+        if n > 0 {
+            // (a table's frame is reusable at once, and a ranged flush need not drop the walks cached through it: the flush is by ASID, T312)
+            self.batch.note_tables();
+            flush(self);
+        }
         mm.db.frames_release(held);
         if n > 0 {
             self.prune_gen = self.prune_gen.wrapping_add(1);
@@ -5586,6 +5629,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             match self.table.next_mapped_budgeted(mm, va, end_va, scan) {
                 Ok(Some(at)) => {
                     if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
+                        self.batch.note_page(at, crate::unmapbatch::Change::Removal);
                         if mm.db.is_managed(pfn) {
                             let _ = mm.db.dec(pfn);
                         }
@@ -5833,6 +5877,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                         // the mapping's reference on the frame goes, the VMO keeps its own (the frame is not freed: its contents stay for a later
                         // protect up), and every hart drops what it cached before the call returns
                         if let Some((pfn, _)) = self.table.unmap_keep(sec.mm, at) {
+                            self.batch.note_page(at, crate::unmapbatch::Change::Removal);
                             if sec.mm.db.is_managed(pfn) {
                                 let _ = sec.mm.db.dec(pfn);
                             }
@@ -5852,6 +5897,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                         if old.read && !new.read || old.write && !new.write || old.exec && !new.exec
                         {
                             stats.downgraded = true;
+                            self.batch
+                                .note_page(at, crate::unmapbatch::Change::Downgrade);
                         }
                         if !old.exec && new.exec {
                             stats.exec_pages += 1;
@@ -6019,6 +6066,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                             ..t.perms
                         };
                         if self.table.protect(mm, va, ro).is_some() {
+                            self.batch
+                                .note_page(va, crate::unmapbatch::Change::Downgrade);
                             changed += 1;
                         }
                     }
@@ -6058,6 +6107,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             let mut va = first_va;
             while let Some(at) = self.table.next_mapped(mm, va, end_va) {
                 if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
+                    self.batch.note_page(at, crate::unmapbatch::Change::Removal);
                     if mm.db.is_managed(pfn) {
                         let _ = mm.db.dec(pfn);
                     }
@@ -6095,6 +6145,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos.maps_remove(region.vmo, (self.owner, start));
         for p in 0..region.pages {
             if let Some((pfn, _)) = self.table.unmap_keep(mm, start + p * PAGE_SIZE) {
+                self.batch
+                    .note_page(start + p * PAGE_SIZE, crate::unmapbatch::Change::Removal);
                 if !mm.db.is_managed(pfn) {
                     continue; // device memory: the mapping holds no reference
                 }
@@ -6270,6 +6322,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             match self.table.next_mapped_budgeted(mm, *cursor, end, &mut scan) {
                 Ok(Some(at)) => {
                     if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
+                        self.batch.note_page(at, crate::unmapbatch::Change::Removal);
                         if mm.db.is_managed(pfn) {
                             let _ = mm.db.dec(pfn);
                         }
@@ -6858,6 +6911,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Free up to `budget` of a dying space's page tables (after `destroy_user_chunk` said it is done), and say whether none is left: the tables of a
     /// huge sparse mapping go in slices, as its pages did (T297, X4). `finish_destroy_user` then frees the root.
     pub fn destroy_tables_chunk<M: PhysMem>(&mut self, mm: &mut Mm<M>, budget: u64) -> bool {
+        self.batch.note_tables();
         self.table.free_user_tables_step(mm, budget)
     }
 
@@ -6891,17 +6945,18 @@ pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
     mm: &mut Mm<M>,
     vmos: &mut Vmos,
 ) -> u64 {
-    invalidate_copies_by(spaces.map(|s| ((), s)), mm, vmos, |()| {})
+    invalidate_copies_by(spaces.map(|s| ((), s)), mm, vmos, |(), _| {})
 }
 
-/// `invalidate_copies` that says, as each space finishes, which ones lost a translation: `changed(key)` is called once for every space (with the
-/// `key` it came with) from which at least one translation went, **after** that space's entries were cleared, so the caller can read the hart set of
-/// that space then (`kcore::ranon`: the shootdown reaches the harts that ran the spaces that changed, not every hart).
+/// `invalidate_copies` that says, as each space finishes, which ones lost a translation: `changed(key, batch)` is called once for every space (with the
+/// `key` it came with) from which at least one translation went, **after** that space's entries were cleared, with the space (whose `take_batch` has the
+/// changes it made), so the caller can read the hart set and the ASIDs of that space then and flush the pages that went (`kcore::ranon`, `kcore::unmapbatch`: the
+/// shootdown reaches the harts that ran the spaces that changed, by ASID and range, not every hart).
 pub fn invalidate_copies_by<'a, K, F: PageTableFormat + 'a, M: PhysMem>(
     spaces: impl Iterator<Item = (K, &'a mut AddressSpace<F>)>,
     mm: &mut Mm<M>,
     vmos: &mut Vmos,
-    mut changed: impl FnMut(K),
+    mut changed: impl FnMut(K, &mut AddressSpace<F>),
 ) -> u64 {
     vmos.flag(&COPY_PENDING, false);
     let log = vmos.take_copy_log();
@@ -6921,7 +6976,7 @@ pub fn invalidate_copies_by<'a, K, F: PageTableFormat + 'a, M: PhysMem>(
                 });
             }
             if here > 0 {
-                changed(key);
+                changed(key, space);
             }
             cleared = cleared.saturating_add(here);
         }

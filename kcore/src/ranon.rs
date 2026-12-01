@@ -14,8 +14,10 @@
 //! The only clear is a hart's own, when it goes offline ([`RanOn::forget`], KERNEL-V1-SPEC 5.3: it flushes its TLB first and starts with an empty
 //! one when it comes back), which is why a hart's bit is only ever written by that hart.
 //!
-//! A hart index is below 64 (`MAX_HARTS`), so the mask is one word. The set is by hart, not by ASID: a shootdown still flushes every ASID on the
-//! harts it reaches (stage 1; the ranged form is T312).
+//! The mask says which harts; **which ASIDs and which pages** a flush on them names is the space's [`crate::asid::AsidSet`] and the changes' [`crate::unmapbatch::UnmapBatch`] (T312).
+//!
+//! A hart index is below 64 (`MAX_HARTS`), so the mask is one word. The set is by hart, not by ASID or page: the flush on each hart it reaches is by the
+//! ASIDs the space held and the pages that changed (stage 2, T312).
 
 use crate::sync::{fence, AtomicU64, Ordering};
 
@@ -27,6 +29,12 @@ pub struct RanOn {
     fenced: AtomicU64,
     /// The harts the last such shootdown reached (`debug_stat` 273).
     last: AtomicU64,
+    /// The flushes made for this space, by what they named: ranges (`debug_stat` 275), whole ASIDs (276), the whole TLB (277), and the pages the
+    /// ranges named in all (278). A step of a flush counts once, whatever number of harts it reached (T312).
+    ranged: AtomicU64,
+    whole_asid: AtomicU64,
+    whole_tlb: AtomicU64,
+    pages: AtomicU64,
 }
 
 impl Default for RanOn {
@@ -42,6 +50,10 @@ impl RanOn {
             mask: AtomicU64::new(0),
             fenced: AtomicU64::new(0),
             last: AtomicU64::new(0),
+            ranged: AtomicU64::new(0),
+            whole_asid: AtomicU64::new(0),
+            whole_tlb: AtomicU64::new(0),
+            pages: AtomicU64::new(0),
         }
     }
 
@@ -83,6 +95,33 @@ impl RanOn {
         self.fenced
             .fetch_add(u64::from(reached.count_ones()), Ordering::Relaxed);
         self.last.store(reached, Ordering::Relaxed);
+    }
+
+    /// A flush step made for this space (see the fields).
+    pub fn record_step(&self, step: &crate::unmapbatch::Step) {
+        use crate::unmapbatch::Step;
+        match step {
+            Step::Range { range, .. } => {
+                self.ranged.fetch_add(1, Ordering::Relaxed);
+                self.pages.fetch_add(range.pages, Ordering::Relaxed);
+            }
+            Step::Asid(_) => {
+                self.whole_asid.fetch_add(1, Ordering::Relaxed);
+            }
+            Step::WholeTlb => {
+                self.whole_tlb.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Flush steps made for this space: ranges, whole ASIDs, whole TLBs, pages named.
+    pub fn steps(&self) -> (u64, u64, u64, u64) {
+        (
+            self.ranged.load(Ordering::Relaxed),
+            self.whole_asid.load(Ordering::Relaxed),
+            self.whole_tlb.load(Ordering::Relaxed),
+            self.pages.load(Ordering::Relaxed),
+        )
     }
 
     /// Harts fenced in all for this space.

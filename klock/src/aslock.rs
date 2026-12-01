@@ -95,6 +95,10 @@ pub struct AsCell {
     /// read by the unmapper after it changed the table (`kcore::ranon` has the protocol). It belongs to the cell, so a pooled cell starts every process
     /// with an empty set (`arm` makes a new cell) and the quiet fault and the install paths reach it with no lock.
     ran_on: kcore::ranon::RanOn,
+    /// The ASIDs the space may be cached under (`kcore::asid::AsidSet`, T312, T205 item 3): its current one and the old ones a hart may still run under after
+    /// the tag was refreshed. Written by the install paths before their `satp` write (under the object lock, where the tag changes), read by the unmapper after
+    /// it changed the table, like `ran_on`; it belongs to the cell, so a pooled cell starts every process with an empty set.
+    asids: kcore::asid::AsidSet,
 }
 
 impl AsCell {
@@ -103,6 +107,7 @@ impl AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
             ran_on: kcore::ranon::RanOn::new(),
+            asids: kcore::asid::AsidSet::new(),
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -153,6 +158,11 @@ impl AsCell {
     /// The harts that have run the space (see the field): the install paths `note` themselves into it, the shootdowns read it.
     pub fn ran_on(&self) -> &kcore::ranon::RanOn {
         &self.ran_on
+    }
+
+    /// The ASIDs the space may be cached under (see the field): the install paths `note` the tag into it, the flushes read it.
+    pub fn asids(&self) -> &kcore::asid::AsidSet {
+        &self.asids
     }
 
     /// The page-table root of the space: fixed for its life, readable with no lock.

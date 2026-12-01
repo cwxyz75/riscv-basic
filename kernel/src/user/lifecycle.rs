@@ -430,8 +430,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (the harts that ran the space, taken before the cell is vacated: its threads are all gone, so no hart can install it again, and a hart that ran it
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
     let ran = process.aspace.ran_on().targets_after_change();
+    let asids = process.aspace.asids().snapshot_after_change();
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    teardown_mappings(pid, aspace, ran);
+    teardown_mappings(pid, aspace, ran, &asids);
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
     super::calls::drain_dying();
@@ -447,22 +448,18 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
 
 /// `teardown_memory`, part 1.
 #[inline(never)]
-fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64) {
+fn teardown_mappings(
+    pid: u64,
+    mut aspace: kcore::aspace::AddressSpace,
+    ran: u64,
+    asids: &kcore::asid::AsidSnapshot,
+) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
     // then a switch point (X4: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick's switch is taken)
     loop {
         let was = irq::save_and_disable();
-        let done = {
-            let mut mem = crate::vmofam::Session::call();
-            let mut gone = kcore::aspace::Gone::new();
-            let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, &mut gone);
-            crate::smp::shootdown_harts(ran);
-            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
-                               // (the references of the regions that went, after the shootdown: a VMO's last frees its frames, TLB2)
-            gone.release(&mut mem);
-            done
-        };
+        let done = teardown_user_chunk(&mut aspace, ran, asids);
         irq::restore(was);
         irq::without(|| {});
         if done {
@@ -474,13 +471,7 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64
     loop {
         // the tables go in slices, each with a shootdown of its own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        let done = {
-            let mut f_g = kmem::frames();
-            let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
-            crate::smp::shootdown_harts(ran);
-            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
-            done
-        };
+        let done = teardown_tables_chunk(&mut aspace, ran, asids);
         irq::restore(was);
         irq::without(|| {});
         if done {
@@ -491,15 +482,60 @@ fn teardown_mappings(pid: u64, mut aspace: kcore::aspace::AddressSpace, ran: u64
     {
         // the root, and what is left, go with a shootdown of their own, inside the locks, so no hart's walk cache outlives them
         let was = irq::save_and_disable();
-        {
-            let mut f_g = kmem::frames();
-            aspace.finish_destroy_user(f_g.mm());
-            crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
-            crate::smp::shootdown_harts(ran);
-            kmem::flush_tlb(); // (this hart too: it may have run the space itself, and the shootdown leaves the caller out)
-        }
+        teardown_finish(pid, aspace, ran, asids);
         irq::restore(was);
     }
+}
+
+/// One chunk of a dying space's mappings (interrupts off): cleared, flushed by the pages it cleared, then the references of the regions that went (a
+/// VMO's last frees its frames, TLB2). A frame of its own (KT13).
+#[inline(never)]
+fn teardown_user_chunk(
+    aspace: &mut kcore::aspace::AddressSpace,
+    ran: u64,
+    asids: &kcore::asid::AsidSnapshot,
+) -> bool {
+    let mut mem = crate::vmofam::Session::call();
+    let mut gone = kcore::aspace::Gone::new();
+    let done = aspace.destroy_user_chunk_in(&mut mem, TEARDOWN_CHUNK, &mut gone);
+    // (by the ASIDs the space ran under, on the harts that ran it and on this one)
+    let batch = aspace.take_batch();
+    batch.commit(
+        |batch| {
+            crate::smp::flush_gone_space(ran, asids, batch);
+        },
+        || gone.release(&mut mem),
+    );
+    done
+}
+
+/// One slice of a dying space's tables (interrupts off): a table's frame is reusable at once, so each ASID is flushed whole. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_tables_chunk(
+    aspace: &mut kcore::aspace::AddressSpace,
+    ran: u64,
+    asids: &kcore::asid::AsidSnapshot,
+) -> bool {
+    let mut f_g = kmem::frames();
+    let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
+    crate::smp::flush_gone_space(ran, asids, &aspace.take_batch());
+    done
+}
+
+/// The root and what is left of a dying space (interrupts off), with the flush of each ASID whole. A frame of its own (KT13).
+#[inline(never)]
+fn teardown_finish(
+    pid: u64,
+    mut aspace: kcore::aspace::AddressSpace,
+    ran: u64,
+    asids: &kcore::asid::AsidSnapshot,
+) {
+    let mut f_g = kmem::frames();
+    let mut batch = aspace.take_batch();
+    batch.note_tables();
+    aspace.finish_destroy_user(f_g.mm());
+    crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
+    crate::smp::flush_gone_space(ran, asids, &batch);
 }
 
 /// `teardown_memory`, part 2.
@@ -606,12 +642,21 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     );
     let job = p.job;
     let (jobs, mm) = mem.jobs_mm();
-    p.aspace
-        .held_mut()
-        .release_tables(mm, jobs, job, st.region, st.len / 4096);
-    // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1))
-    crate::smp::shootdown_of(p.aspace.ran_on());
-    kmem::flush_tlb();
+    // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1), T312: by the ASIDs the space
+    // ran under and the pages that went; a table released makes it a flush of each ASID whole, made before the frame operation of the release ends)
+    let cell = &p.aspace;
+    let freed = p.aspace.held_mut().release_tables_flushed(
+        mm,
+        jobs,
+        job,
+        (st.region, st.len / 4096),
+        |a| {
+            crate::smp::flush_space(cell, &a.take_batch(), true);
+        },
+    );
+    if freed == 0 {
+        crate::smp::flush_space(&p.aspace, &p.aspace.held_mut().take_batch(), true);
+    }
     let f = mem.fam(st.vmo);
     let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
 }

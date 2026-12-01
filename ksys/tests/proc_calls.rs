@@ -37,13 +37,23 @@ struct Tlb {
     randoms: u32,
 }
 impl Machine for Tlb {
-    fn shootdown_harts(&mut self, harts: u64) -> u64 {
-        self.shootdowns += 1;
-        self.asked.push(harts);
-        harts
-    }
-    fn flush_tlb(&mut self) {
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        remote: bool,
+    ) -> u64 {
+        let harts = cell.ran_on().targets_after_change();
+        if remote {
+            self.shootdowns += 1;
+            self.asked.push(harts);
+        }
         self.flushes += 1;
+        if remote {
+            harts
+        } else {
+            0
+        }
     }
     fn icache_sync(&mut self, pages: u64) {
         self.icache_pages += pages;

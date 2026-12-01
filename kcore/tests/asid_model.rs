@@ -437,3 +437,451 @@ mod ran_on {
         assert_eq!(targets(u64::MAX, u64::MAX, 63), u64::MAX >> 1);
     }
 }
+
+// ---- T312: the ranged and per-ASID flush, with generations and a refresh that leaves a hart under the old ASID ----
+
+mod ranged {
+    use super::Lcg;
+    use kcore::asid::{AsTag, AsidSet, AsidSnapshot, Asids, HartGen};
+    use kcore::ranon::{targets, RanOn};
+    use kcore::unmapbatch::{Change, Step, UnmapBatch, BATCH_PAGES, PAGE};
+    use std::collections::BTreeMap;
+
+    const HARTS: usize = 3;
+    const SPACES: usize = 3;
+    const PAGES: u64 = 90;
+    const BASE: u64 = 0x4000_0000;
+
+    /// What is wrong with the machine (`Right` is the kernel's protocol).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault {
+        Right,
+        /// The flush names only the space's current ASID: a hart that runs on under the ASID a refresh replaced keeps its translations (T205 item 3).
+        OnlyCurrentAsid,
+        /// The frames are given back before the flush is made (TLB2).
+        FreeBeforeFlush,
+        /// A batch of more than 64 pages is flushed as ranges (the first 64 pages) instead of as the whole ASID.
+        BigBatchAsRanges,
+        /// The old ASIDs are forgotten at once, not when every hart that ran the space has flushed since.
+        PruneAtOnce,
+        /// The quiet return path installs on any hart, also one the space has not run on (the review of T312).
+        QuietAnywhere,
+    }
+
+    /// An unmap in three steps (clear and note the pages; read the harts and the ASIDs; flush and free), so that installs and walks fall between them.
+    struct Unmap {
+        me: usize,
+        space: usize,
+        pages: Vec<u64>,
+        frames: Vec<u64>,
+        batch: UnmapBatch,
+        read: Option<(u64, AsidSnapshot)>,
+        step: u8,
+    }
+
+    struct Machine {
+        asids: Asids,
+        hg: Vec<HartGen>,
+        tag: Vec<AsTag>,
+        set: Vec<AsidSet>,
+        ran: Vec<RanOn>,
+        table: Vec<BTreeMap<u64, u64>>,
+        /// What each hart caches: (ASID, page) -> (the space that walked it, the frame).
+        tlb: Vec<BTreeMap<(u16, u64), (usize, u64)>>,
+        /// What each hart is running: the space and the tag it installed (it walks under that tag until it installs again, whatever the space's tag is now).
+        running: Vec<Option<(usize, AsTag)>>,
+        next_frame: u64,
+        fault: Fault,
+        unmapping: Option<Unmap>,
+        ranged: u64,
+        whole_asid: u64,
+    }
+
+    impl Machine {
+        fn new(fault: Fault, bits: u32) -> Machine {
+            let mut asids = Asids::new(bits);
+            let tag: Vec<AsTag> = (0..SPACES).map(|_| asids.alloc()).collect();
+            Machine {
+                asids,
+                hg: (0..HARTS).map(|_| HartGen::new()).collect(),
+                tag,
+                set: (0..SPACES).map(|_| AsidSet::new()).collect(),
+                ran: (0..SPACES).map(|_| RanOn::new()).collect(),
+                table: vec![BTreeMap::new(); SPACES],
+                tlb: vec![BTreeMap::new(); HARTS],
+                running: vec![None; HARTS],
+                next_frame: 1000,
+                fault,
+                unmapping: None,
+                ranged: 0,
+                whole_asid: 0,
+            }
+        }
+
+        /// Hart `h` installs space `s` (`install_token_of`): a stale tag is refreshed, the tag's ASID and the hart are noted before the walks, the hart flushes
+        /// everything if the generation turned, and the old ASIDs that no hart can hold any more are dropped.
+        fn install(&mut self, h: usize, s: usize) {
+            self.asids.refresh(&mut self.tag[s]);
+            let tag = self.tag[s];
+            self.set[s].note(tag);
+            self.ran[s].note(h);
+            if self.hg[h].needs_flush(tag.gen) {
+                self.tlb[h].clear();
+                self.hg[h].flushed(tag.gen);
+            }
+            if self.set[s].has_old() {
+                let ran = self.ran[s].peek();
+                let hg = &self.hg;
+                let all = self.fault == Fault::PruneAtOnce;
+                self.set[s].prune(|gen| {
+                    all || (0..HARTS).all(|i| ran & (1 << i) == 0 || hg[i].seen() > gen)
+                });
+            }
+            self.running[h] = Some((s, tag));
+        }
+
+        /// The first half of the quiet return path (`activate_current_quiet`): the generation check, and the rule that the hart is already in the space's
+        /// `ran_on` (a first run on a hart takes the full path). True: go on to `quiet_finish`.
+        fn quiet_check(&self, h: usize, s: usize, bound: AsTag) -> bool {
+            bound.gen == self.asids.generation()
+                && (self.fault == Fault::QuietAnywhere || self.ran[s].peek() & (1 << h) != 0)
+        }
+
+        /// The second half: note the hart and install the thread's bound tag, as it was (no refresh, no set note).
+        fn quiet_finish(&mut self, h: usize, s: usize, bound: AsTag) {
+            self.ran[s].note(h);
+            if self.hg[h].needs_flush(bound.gen) {
+                self.tlb[h].clear();
+                self.hg[h].flushed(bound.gen);
+            }
+            self.running[h] = Some((s, bound));
+        }
+
+        /// Hart `h` walks the table of the space it runs and caches every translation under the tag it installed.
+        fn walk(&mut self, h: usize) {
+            if let Some((s, tag)) = self.running[h] {
+                for (&page, &frame) in &self.table[s] {
+                    self.tlb[h].insert((tag.asid, page), (s, frame));
+                }
+            }
+        }
+
+        fn map(&mut self, s: usize, page: u64) {
+            self.next_frame += 1;
+            self.table[s].insert(page, self.next_frame);
+        }
+
+        /// Another process takes an ASID: the generation turns now and then.
+        fn churn(&mut self) {
+            self.asids.alloc();
+        }
+
+        fn begin_unmap(&mut self, me: usize, space: usize, pages: Vec<u64>) {
+            self.unmapping = Some(Unmap {
+                me,
+                space,
+                pages,
+                frames: vec![],
+                batch: UnmapBatch::new(),
+                read: None,
+                step: 0,
+            });
+        }
+
+        fn flush(&mut self, u: &Unmap) {
+            let (harts, snap) = u.read.expect("read before the flush");
+            let reached = targets(harts, (1 << HARTS) - 1, u.me);
+            let mut batch = u.batch.clone();
+            if self.fault == Fault::BigBatchAsRanges && batch.is_whole() {
+                batch = UnmapBatch::new();
+                for &p in u.pages.iter().take(BATCH_PAGES as usize) {
+                    batch.note_page(BASE + p * PAGE, Change::Removal);
+                }
+            }
+            let mut snap = snap;
+            if self.fault == Fault::OnlyCurrentAsid {
+                // (the ASID the space holds now, the one a refresh made, not the ones before)
+                snap = AsidSnapshot::of(&[self.tag[u.space].asid]);
+            }
+            let mut steps = vec![];
+            batch.plan(&snap, |s| steps.push(s));
+            for s in steps {
+                match s {
+                    Step::Range { .. } => self.ranged += 1,
+                    Step::Asid(_) => self.whole_asid += 1,
+                    Step::WholeTlb => {}
+                }
+                #[allow(clippy::needless_range_loop)]
+                // (the hart index is the bit in `reached` too)
+                for h in 0..HARTS {
+                    if reached & (1 << h) == 0 && h != u.me {
+                        continue;
+                    }
+                    match s {
+                        Step::WholeTlb => self.tlb[h].clear(),
+                        Step::Asid(a) => self.tlb[h].retain(|&(x, _), _| x != a),
+                        Step::Range { asid, range } => self.tlb[h].retain(|&(x, p), _| {
+                            let va = BASE + p * PAGE;
+                            !(x == asid && va >= range.start && va < range.end())
+                        }),
+                    }
+                }
+            }
+        }
+
+        /// The first stale translation of a frame that is being given back.
+        fn stale(&self, u: &Unmap) -> Option<String> {
+            for (h, t) in self.tlb.iter().enumerate() {
+                for (&(asid, page), &(s, frame)) in t {
+                    if s == u.space && u.pages.contains(&page) && u.frames.contains(&frame) {
+                        return Some(format!(
+                            "hart {h} still maps frame {frame} (page {page} of space {s}, under ASID {asid}), the space's tag is {:?}, its set {:?}",
+                            self.tag[u.space],
+                            self.set[u.space].peek()
+                        ));
+                    }
+                }
+            }
+            None
+        }
+
+        /// One step of the unmap in progress. `Some(error)` is a stale translation of a freed frame.
+        fn unmap_step(&mut self) -> Option<String> {
+            let mut u = self.unmapping.take()?;
+            match u.step {
+                0 => {
+                    // the clear: the table loses the pages, the batch names them
+                    for &p in &u.pages {
+                        if let Some(f) = self.table[u.space].remove(&p) {
+                            u.frames.push(f);
+                            u.batch.note_page(BASE + p * PAGE, Change::Removal);
+                        }
+                    }
+                    u.step = 1;
+                    self.unmapping = Some(u);
+                    None
+                }
+                1 => {
+                    // the harts, then the ASIDs, read after the change
+                    u.read = Some((
+                        self.ran[u.space].targets_after_change(),
+                        self.set[u.space].snapshot_after_change(),
+                    ));
+                    u.step = 2;
+                    self.unmapping = Some(u);
+                    None
+                }
+                _ => {
+                    if u.batch.is_empty() {
+                        return None;
+                    }
+                    if self.fault == Fault::FreeBeforeFlush {
+                        // (the frames go first: the check at the free finds the translations the flush has not yet dropped)
+                        let e = self.stale(&u);
+                        self.flush(&u);
+                        return e;
+                    }
+                    self.flush(&u);
+                    // (the frames are given back here)
+                    self.stale(&u)
+                }
+            }
+        }
+    }
+
+    fn rounds(fault: Fault, seed: u64) -> Result<(u64, u64, u64), String> {
+        let mut rng = Lcg(seed);
+        let bits = 2 + (rng.next() % 2) as u32; // 3 or 7 ASIDs a generation: the generation turns often
+        let mut m = Machine::new(fault, bits);
+        let mut checked = 0u64;
+        for step in 0..1500 {
+            let h = (rng.next() as usize) % HARTS;
+            let s = (rng.next() as usize) % SPACES;
+            match rng.next() % 12 {
+                0 | 1 => {
+                    for _ in 0..(1 + rng.next() % 12) {
+                        let page = rng.next() % PAGES;
+                        m.map(s, page);
+                    }
+                }
+                2..=4 => m.install(h, s),
+                5..=6 => m.walk(h),
+                7 => m.churn(),
+                8..=10 => {
+                    if m.unmapping.is_some() {
+                        if let Some(e) = m.unmap_step() {
+                            return Err(format!("seed {seed} step {step}: {e}"));
+                        }
+                        checked += 1;
+                    } else {
+                        // a batch of one page, a few, a run of 64, 65 or 80 pages, or a scatter
+                        let first = rng.next() % 8;
+                        let pages: Vec<u64> = match rng.next() % 6 {
+                            0 => vec![rng.next() % PAGES],
+                            1 => (first..first + 2 + rng.next() % 6).collect(),
+                            2 => (first..first + 64).collect(),
+                            3 => (first..first + 65).collect(),
+                            4 => (0..PAGES)
+                                .filter(|_| rng.next().is_multiple_of(2))
+                                .take(30)
+                                .collect(),
+                            _ => (first..first + 80).collect(),
+                        };
+                        m.begin_unmap(h, s, pages);
+                        if let Some(e) = m.unmap_step() {
+                            return Err(format!("seed {seed} step {step}: {e}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((checked, m.ranged, m.whole_asid))
+    }
+
+    #[test]
+    fn a_ranged_flush_by_every_asid_the_space_held_leaves_no_stale_translation() {
+        let (mut checked, mut ranged, mut whole) = (0, 0, 0);
+        for seed in 1..=120 {
+            let (c, r, w) = rounds(Fault::Right, seed).unwrap_or_else(|e| panic!("{e}"));
+            checked += c;
+            ranged += r;
+            whole += w;
+        }
+        assert!(checked > 2000, "the model unmapped {checked} times");
+        assert!(
+            ranged > 0 && whole > 0,
+            "both forms ran: {ranged} ranges, {whole} whole ASIDs"
+        );
+    }
+
+    #[test]
+    fn every_way_to_flush_too_little_shows_a_stale_translation() {
+        // the mutations the ticket lists: only the current ASID after a refresh, the frames freed before the flush, a 65-page batch counted as ranges; and
+        // the old ASIDs forgotten too early. Each is caught on a good many seeds, the kernel's own order on none.
+        for fault in [
+            Fault::OnlyCurrentAsid,
+            Fault::FreeBeforeFlush,
+            Fault::BigBatchAsRanges,
+            Fault::PruneAtOnce,
+        ] {
+            let caught = (1..=120)
+                .filter(|&seed| {
+                    rounds(fault, seed).is_err_and(|e| {
+                        assert!(e.contains("still maps"), "{fault:?}: {e}");
+                        true
+                    })
+                })
+                .count();
+            assert!(
+                caught >= 12,
+                "{fault:?} was caught on {caught} of 120 seeds"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hart_that_runs_on_under_the_old_asid_is_flushed_by_it() {
+        // the plain case: hart 1 installs space 0 (ASID a, generation 1) and caches a page; the generation turns; hart 2 installs space 0, which takes a
+        // fresh tag; hart 1 walks on under the old ASID and caches the page again. An unmap by hart 0 must flush the old ASID on hart 1 too.
+        let mut m = Machine::new(Fault::Right, 2);
+        m.map(0, 5);
+        m.install(1, 0);
+        let old = m.tag[0];
+        m.walk(1);
+        for _ in 0..2 {
+            m.churn();
+        }
+        m.install(2, 0);
+        assert_ne!(
+            m.tag[0].asid, old.asid,
+            "the tag was refreshed, to another ASID"
+        );
+        assert!(m.set[0].peek().asids().contains(&old.asid));
+        m.walk(1); // (hart 1 still runs under the old tag)
+        assert!(m.tlb[1].contains_key(&(old.asid, 5)));
+        m.install(0, 0);
+        m.begin_unmap(0, 0, vec![5]);
+        for _ in 0..3 {
+            assert_eq!(m.unmap_step(), None);
+        }
+        assert!(
+            m.tlb.iter().all(|t| t.keys().all(|&(_, p)| p != 5)),
+            "no hart keeps the page, under either ASID"
+        );
+        // the old ASID is still in the set while hart 1 has not flushed since its generation, and is dropped when it has
+        assert!(m.set[0].has_old());
+        m.install(1, 0);
+        m.install(2, 0);
+        m.install(0, 0);
+        assert!(
+            !m.set[0].has_old(),
+            "every hart that ran the space has flushed since"
+        );
+        assert_eq!(m.set[0].peek().asids(), &[m.tag[0].asid]);
+    }
+
+    /// A thread bound under tag `a` of space 0 wakes on hart 2, which has not run the space, and passes the quiet path's generation check; before it
+    /// installs, the generation turns and hart 1, the only hart that ran the space, refreshes it and prunes `a`. Then hart 2 walks and an unmap runs.
+    fn quiet_race(fault: Fault) -> Result<(), String> {
+        let mut m = Machine::new(fault, 2);
+        m.map(0, 5);
+        m.install(1, 0);
+        let bound = m.tag[0];
+        let go_quiet = m.quiet_check(2, 0, bound);
+        for _ in 0..2 {
+            m.churn();
+        }
+        m.install(1, 0);
+        if go_quiet {
+            m.quiet_finish(2, 0, bound);
+        } else {
+            m.install(2, 0);
+        }
+        m.walk(2);
+        m.install(0, 0);
+        m.begin_unmap(0, 0, vec![5]);
+        for _ in 0..3 {
+            if let Some(e) = m.unmap_step() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_quiet_return_path_only_installs_on_a_hart_the_space_has_run_on() {
+        assert_eq!(quiet_race(Fault::Right), Ok(()));
+        // the control: a quiet install on a hart the space has not run on runs under an ASID the flush no longer names
+        assert!(
+            quiet_race(Fault::QuietAnywhere).is_err(),
+            "the quiet path anywhere leaves a stale translation"
+        );
+    }
+
+    #[test]
+    fn one_page_is_one_ranged_flush_and_a_big_batch_is_the_asid_whole() {
+        let mut m = Machine::new(Fault::Right, 16);
+        for p in 0..100 {
+            m.map(0, p);
+        }
+        m.install(0, 0);
+        m.install(1, 0);
+        m.walk(1);
+        m.begin_unmap(0, 0, vec![3]);
+        for _ in 0..3 {
+            assert_eq!(m.unmap_step(), None);
+        }
+        assert_eq!((m.ranged, m.whole_asid), (1, 0));
+        m.begin_unmap(0, 0, (10..10 + 65).collect());
+        for _ in 0..3 {
+            assert_eq!(m.unmap_step(), None);
+        }
+        assert_eq!((m.ranged, m.whole_asid), (1, 1), "65 pages: the ASID whole");
+        m.begin_unmap(0, 0, (80..80 + 20).collect());
+        for _ in 0..3 {
+            assert_eq!(m.unmap_step(), None);
+        }
+        assert_eq!((m.ranged, m.whole_asid), (2, 1), "20 pages: a range");
+    }
+}
