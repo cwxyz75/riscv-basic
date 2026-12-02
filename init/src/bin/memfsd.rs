@@ -80,7 +80,7 @@ impl Vmos for SysVmos {
 
     fn commit(&mut self, v: &u64, offset: usize, len: usize) -> Result<(), StoreError> {
         // (the call takes at most 1024 pages at a time and skips pages already committed; a slice that fails commits nothing, and the earlier
-        // slices stay: what the caller does about that is its own, `PagedStore`'s growth puts the size back and the pages go with it)
+        // slices stay: what the caller does about that is its own: `PagedStore`'s growth decommits what it committed and puts the size back)
         let mut at = offset;
         let end = offset + len;
         while at < end {

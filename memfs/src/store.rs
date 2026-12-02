@@ -300,7 +300,8 @@ impl<V: Vmos> Store for PagedStore<V> {
             } else if pages_change {
                 let v = f.vmo.as_ref().expect("checked");
                 let have = self.vmos.size(v);
-                if have != size {
+                // (only a growth: a VMO may be larger than the file needs, and a shrink is refused while a child of it exists, T326)
+                if have < size {
                     self.vmos.set_size(v, size)?;
                     old_size = Some(have);
                 }
@@ -309,14 +310,18 @@ impl<V: Vmos> Store for PagedStore<V> {
             if pages_change {
                 let (from, to) = (round_up(len), round_up(new_len));
                 if let Err(e) = self.vmos.commit(v, from, to - from) {
-                    // Put it back. (The pages past the old size were never committed, so no stranger maps them: the shrink cannot be
-                    // refused for that; a failure here leaves a VMO larger than it needs to be, which the invariant allows.)
+                    // Put it back. The slices that did commit are given back first (a size put back takes the pages past it with it, but a
+                    // shrink is refused while a child of the VMO exists, T326); the pages past the old size were never committed before, so no
+                    // stranger maps them. A VMO that stays larger than it needs to be is allowed by the invariant.
                     if made {
                         if let Some(v) = f.vmo.take() {
                             self.vmos.close(v);
                         }
-                    } else if let Some(old) = old_size {
-                        let _ = self.vmos.set_size(v, old);
+                    } else {
+                        let _ = self.vmos.decommit(v, from, to - from);
+                        if let Some(old) = old_size {
+                            let _ = self.vmos.set_size(v, old);
+                        }
                     }
                     return Err(e);
                 }
@@ -352,7 +357,7 @@ impl<V: Vmos> Store for PagedStore<V> {
             self.vmos.set_size(v, size)?;
         }
         // The pages that stay but are now partly or wholly past the end must read as zeros when the file grows again. (These pages are
-        // committed and the handle has WRITE, so the write has nowhere to fail unless a client took them: then they read as zeros anyway.)
+        // committed and the handle has WRITE, so the write has nowhere to fail.)
         let zero_to = round_up(len).min(size);
         if zero_to > new_len {
             let zeros = [0u8; PAGE];

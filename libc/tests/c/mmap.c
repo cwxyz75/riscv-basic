@@ -338,7 +338,7 @@ static int resize_test(void) {
     printf("of a read-only private one %s\n", q != MAP_FAILED && mprotect(q, PG, PROT_READ | PROT_EXEC) == -1 && errno == EACCES ? "EACCES" : (printf("[%d] ", errno), "other"));
     if (q != MAP_FAILED) munmap(q, PG);
     munmap(p, 2 * PG);
-    r = pwrite(fd, &b, 1, 6 * PG);
+    r = pwrite(fd, &b, 1, 8 * PG);
     printf("grow after it is unmapped: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
     r = ftruncate(fd, 4 * PG);
     printf("shrink after it is unmapped: %s\n", r == 0 ? "ok" : errno == EBUSY ? "EBUSY" : "other");

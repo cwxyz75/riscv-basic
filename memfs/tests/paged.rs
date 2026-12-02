@@ -280,3 +280,21 @@ fn the_vmo_store_and_the_heap_store_count_alike() {
         assert_eq!(a.read(fa, 0, 100_000), b.read(fb, 0, 100_000));
     }
 }
+
+#[test]
+fn a_file_whose_vmo_has_a_child_still_grows_when_the_vmo_is_larger_than_it_needs() {
+    // T326: a shrink of the VMO is refused while a child of it exists, so an emptied shared file keeps a VMO of its old size; a later small growth
+    // must not try to shrink it
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    fs.write(f, 0, &vec![4u8; pages(3)]).unwrap();
+    fs.share_file(f, |st, file, len| st.share(file, len).copied())
+        .unwrap();
+    fs.store_mut().vmos.has_child = true;
+    fs.set_size(f, 0).unwrap();
+    fs.write(f, 0, &vec![6u8; pages(1)]).unwrap();
+    assert_eq!(fs.read(f, 0, pages(1)), Ok(vec![6u8; pages(1)]));
+    fs.write(f, pages(1) as u64, b"x").unwrap();
+    fs.set_size(f, pages(5) as u64).unwrap();
+    check_paged_invariants(&fs, "grown under a child");
+}

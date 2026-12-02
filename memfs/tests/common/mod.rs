@@ -20,6 +20,8 @@ pub struct Fake {
     /// A stranger has the file's tail mapped: a shrink is refused.
     pub stranger_maps: bool,
     pub commits: usize,
+    /// A child of the VMOs exists (T326): a growth is fine, a shrink is refused.
+    pub has_child: bool,
 }
 
 impl Fake {
@@ -67,7 +69,7 @@ impl Vmos for Fake {
         let stranger = self.stranger_maps;
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
         if bytes < vmo.size {
-            if stranger {
+            if stranger || self.has_child {
                 return Err(StoreError::Busy);
             }
             vmo.pages.truncate(bytes / PAGE);
