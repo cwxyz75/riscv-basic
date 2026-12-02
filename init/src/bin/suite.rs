@@ -18495,6 +18495,525 @@ fn fsd_pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 13 + i / 251) as u8).collect()
 }
 
+/// What the page-cache tests of `fsd` (T316) share: `devmgr` and the small second disk made into an empty doofs volume, `fsd` started in a job
+/// of its own (so that the test, and the `Mapper` it starts, are strangers to it: V1, V4), and the teardown.
+struct DiskRig {
+    res: u64,
+    mgr_ch: u64,
+    mgr: u64,
+    mj: u64,
+    guard: KillOnDrop,
+    servers: KillProcsOnDrop,
+    blk: u64,
+    txid: u32,
+}
+
+impl DiskRig {
+    /// `None` without the PCI disks (`OS_DISK=0`).
+    fn start(label: &str) -> Result<Option<DiskRig>, Detail> {
+        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        if !pci_disks_present()? {
+            return Ok(None);
+        }
+        let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+        let guard = KillOnDrop(mj);
+        let blk = open_disk(mgr_ch, 1, 1)?;
+        {
+            let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|_| msg_at(line!()))?;
+        }
+        Ok(Some(DiskRig {
+            res,
+            mgr_ch,
+            mgr,
+            mj,
+            guard,
+            servers: KillProcsOnDrop(Vec::new()),
+            blk,
+            txid: 2,
+        }))
+    }
+
+    /// `fsd` on the volume (with `env` in its startup message, `CACHE_PAGES=8` say), in a job of its own: (its process, a root connection, its job).
+    fn fsd(&mut self, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+        let blk = if self.blk != 0 {
+            core::mem::take(&mut self.blk)
+        } else {
+            self.txid += 1;
+            open_disk(self.mgr_ch, self.txid, 1)?
+        };
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/fsd")?;
+        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let (mine, theirs) = channel()?;
+        let s = Startup {
+            args: vec![b"fsd".to_vec()],
+            env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+            roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let rootj = root_job()?;
+        let fj = job(rootj, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(rootj);
+        let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+            .map(track)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
+                d
+            })?;
+        self.servers.0.push(p);
+        Ok((p, Fs::new(mine), fj))
+    }
+
+    /// `fsd` has gone (it ends once its last connection is closed): let go of it and of its job.
+    fn fsd_gone(&mut self, p: u64, fj: u64) -> Outcome {
+        wait_ended(p, 5000)?;
+        self.servers.done(p);
+        sys::handle_close(p);
+        sys::handle_close(fj);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Outcome {
+        sys::handle_close(self.mgr_ch);
+        wait_ended(self.mgr, 3000)?;
+        sys::handle_close(self.mgr);
+        job_settled(self.mj, 0, 0)?;
+        job_settled(self.mj, 1, 0)?;
+        job_settled(self.mj, 2, 0)?;
+        self.guard.0 = 0;
+        sys::handle_close(self.mj);
+        sys::handle_close(self.res);
+        Ok(())
+    }
+}
+
+/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, waits and answers "try again").
+fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
+    let mut out = alloc::vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(16 * 1024);
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
+            if r.status == 0 {
+                break;
+            }
+            ensure_eq!(
+                st(r),
+                Some(S::ShouldWait),
+                "a pager's page is 'try again' at worst"
+            );
+            tries += 1;
+            ensure!(tries < 50, "the pager never supplied the page");
+        }
+        done += n;
+    }
+    Ok(out)
+}
+
+/// T316: a disk file's bytes are the same through `read` and through a mapping. `fsd` pages the file's VMO (`GetVmo`): a process of another job maps it
+/// read-only and a kernel copy reads it; a write and a growth show in it at once; a truncate under a stranger's mapping or a child is allowed and a touch
+/// past the new end is a PAGER fault (a pager's VMO cannot be resized, so it is as big as a file can be, and the file's length says which pages are
+/// there: `Q-PXM-PAGERSIZE`); the page that held the old tail reads as zeros after, whatever grows the file again; a PRIVATE child sees the file's later
+/// writes to the pages it has not written and keeps its own; the handle has no WRITE (a store through it would need T317's writeback), no COMMIT and
+/// no RESIZE, even from a writable connection.
+fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdmap")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(5 * 4096 + 1234);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (v, off, len) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (off, len),
+        (0, data.len() as u64),
+        "the file at offset 0, its length"
+    );
+    let size = sys::vmo_get_size(v).a1 as u64;
+    ensure!(
+        size >= 6 * 4096 && size.is_multiple_of(4096),
+        "the VMO is as big as a file on the volume can be, not as big as this one ({size})"
+    );
+    // the handle's rights, from a writable connection too
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_write(wv, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "no WRITE until T317 writes mapped pages back"
+    );
+    for (what, r) in [
+        ("COMMIT", sys::vmo_commit(wv, 0, 4096)),
+        ("RESIZE: no decommit", sys::vmo_decommit(wv, 0, 4096)),
+        ("RESIZE: no resize", sys::vmo_set_size(wv, 4096)),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    ensure_eq!(
+        st(sys::handle_duplicate(wv, Rights::VMO.0)),
+        Some(S::AccessDenied),
+        "a duplicate only narrows"
+    );
+    // a stranger maps it read-only; every byte it loads is what `read` says
+    let m = start_mapper(v)?;
+    ensure!(!m.writable, "a disk file's handle maps read-only");
+    for at in (0..data.len()).step_by(997) {
+        ensure_eq!(
+            m.cmd(b'R', at as u64, 0)?,
+            Some(data[at]),
+            "a load through the mapping"
+        );
+    }
+    ensure_eq!(
+        m.cmd(b'R', data.len() as u64 + 5, 0)?,
+        Some(0),
+        "zeros past the end of the file"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "a kernel copy of the whole file"
+    );
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "`read` says the same"
+    );
+    // a write is seen at once, the pages it touches asked for again (a fault in the mapping, served from the new blocks)
+    f.write(5000, &[0xab; 9000])
+        .map_err(|e| msg_e(e, line!()))?;
+    data[5000..14000].fill(0xab);
+    for at in [4999u64, 5000, 8191, 8192, 13_999, 14_000] {
+        ensure_eq!(
+            m.cmd(b'R', at, 0)?,
+            Some(data[at as usize]),
+            "a load after a write"
+        );
+    }
+    ensure_eq!(vmo_bytes(v, 0, data.len())?, data, "and a kernel copy");
+    // a PRIVATE child: a view of the file for the pages it has not written
+    let c = ok(
+        sys::vmo_create_child(v, 0, 3 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a read-only private child",
+    )?
+    .a1 as u64;
+    let cw = ok(
+        sys::vmo_create_child(
+            v,
+            0,
+            3 * 4096,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        ),
+        "a writable private child of a read-only handle",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_bytes(c, 0, 3 * 4096)?,
+        data[..3 * 4096],
+        "the child holds the file"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(cw, 10, b"mine".as_ptr(), 4)),
+        Some(S::Ok),
+        "the copy is the child's own"
+    );
+    f.write(2 * 4096 + 7, b"LATE")
+        .map_err(|e| msg_e(e, line!()))?;
+    data[2 * 4096 + 7..2 * 4096 + 11].copy_from_slice(b"LATE");
+    ensure_eq!(
+        vmo_bytes(c, 2 * 4096, 4096)?,
+        data[2 * 4096..3 * 4096],
+        "a page the child never wrote shows the later write"
+    );
+    ensure_eq!(
+        vmo_bytes(cw, 2 * 4096, 4096)?,
+        data[2 * 4096..3 * 4096],
+        "so does the writable child's page it never wrote"
+    );
+    ensure_eq!(
+        vmo_bytes(cw, 10, 4)?,
+        b"mine".to_vec(),
+        "and the page it wrote keeps its copy"
+    );
+    ensure_eq!(vmo_bytes(v, 10, 4)?, data[10..14], "the file never saw it");
+    // the file grows by three pages: the VMO is as it was (it is as big as a file can be), and the new pages are the file's
+    f.write(8 * 4096, &[7u8; 10])
+        .map_err(|e| msg_e(e, line!()))?;
+    data.resize(8 * 4096, 0);
+    data.extend_from_slice(&[7u8; 10]);
+    ensure_eq!(
+        sys::vmo_get_size(v).a1 as u64,
+        size,
+        "the VMO does not change size"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
+        data[6 * 4096..],
+        "the new pages: the gap is zeros, then the bytes"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 8 * 4096 + 3, 0)?,
+        Some(7),
+        "and a mapping that is already there sees them"
+    );
+    // a truncate under a stranger's mapping and under children is allowed (a pager's decommit is not stopped by V4): the pages it cuts are gone
+    ensure_eq!(
+        f.set_size(4096 + 100),
+        Ok(()),
+        "a truncate under another job's mapping"
+    );
+    data.truncate(4096 + 100);
+    ensure_eq!(f.size(), Ok(data.len() as u64), "the file is shorter");
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, size, "its VMO is not");
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 50, 0)?,
+        Some(data[4096 + 50]),
+        "the page that holds the new end is the file's"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "and so is every byte before it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 3 * 4096, 0)?,
+        None,
+        "a touch of a page past the new end ends the toucher"
+    );
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with a PAGER fault"
+    );
+    m.end();
+    // a kernel copy of such a page, and a child's of a page it inherits, say what the pager said
+    for (what, vmo, at) in [
+        ("the file's VMO", v, 3 * 4096),
+        ("a child of it", c, 2 * 4096),
+    ] {
+        let mut b = [0u8; 1];
+        let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
+        ensure!(
+            r.status != 0 && st(r) != Some(S::ShouldWait),
+            "a kernel copy of a page past the end of the file fails ({what})"
+        );
+    }
+    ensure_eq!(
+        vmo_bytes(cw, 10, 4)?,
+        b"mine".to_vec(),
+        "a child keeps the page it wrote"
+    );
+    sys::handle_close(c);
+    sys::handle_close(cw);
+    // the page that held the tail was dropped: the bytes that were cut read as zeros when the file grows again, in the middle of a page too
+    ensure_eq!(f.set_size(8000), Ok(()), "a growth");
+    data.resize(8000, 0);
+    ensure_eq!(vmo_bytes(v, 0, 8000)?, data, "what was cut reads as zeros");
+    ensure_eq!(f.set_size(5000), Ok(()), "a shrink to the middle of a page");
+    data.truncate(5000);
+    ensure_eq!(f.set_size(8000), Ok(()), "and a growth");
+    data.resize(8000, 0);
+    ensure_eq!(
+        vmo_bytes(v, 0, 8000)?,
+        data,
+        "the bytes that were cut read as zeros again"
+    );
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "through `read` too"
+    );
+    // to nothing: no page is the file's
+    ensure_eq!(f.set_size(0), Ok(()), "an empty file");
+    let mut b = [0u8; 1];
+    let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
+    ensure!(
+        r.status != 0 && st(r) != Some(S::ShouldWait),
+        "an empty file has no page to read"
+    );
+    // a directory has no bytes to map; a connection that cannot read is refused
+    let (nv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(nv);
+    let mut dir = root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(dir.get_vmo()),
+        Some(pst::IS_DIRECTORY),
+        "a directory has no bytes to map (the library says EISDIR, as for memfsd)"
+    );
+    let mut wo = f.clone_conn(prt::WRITE).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(wo.get_vmo()),
+        Some(S::AccessDenied.code()),
+        "a write-only connection may not"
+    );
+    for h in [v, wv] {
+        sys::handle_close(h);
+    }
+    for c in [f, ro, dir, wo] {
+        c.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T316: a file that is unlinked while somebody holds its VMO keeps its bytes for that holder (a mapping keeps the file, as on every system that has
+/// mappings): the page cache holds the node, so pages nobody has read yet can still be asked for after the name and the connection are gone.
+fn an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdgone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"doomed", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, 100)?,
+        data[..100],
+        "one page is in the cache, the rest are not"
+    );
+    ensure_eq!(root.unlink(b"doomed"), Ok(()), "unlinked");
+    f.close();
+    let _ = root.stat(b""); // (a round trip: fsd has seen the close)
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "every page is still the file's"
+    );
+    // the name means a new, empty file
+    let mut again = root
+        .open(b"doomed", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(again.size(), Ok(0), "a new file under the name");
+    again.close();
+    sys::handle_close(v);
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T316: the cache stays within its limit. `fsd` runs with `CACHE_PAGES=8`; a file of 48 pages is read through its VMO twice over, a page at a
+/// time, and `fsd`'s job never holds more than the cap plus what the server itself needs (its heap, the page in flight): without the trimming the
+/// pass would leave all 48 pages in its job. The bytes are the file's every time (a page evicted is asked for again).
+fn fsd_cache_stays_within_its_limit() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdcap")? else {
+        return Ok(());
+    };
+    const CAP: u64 = 8;
+    const PAGES: usize = 48;
+    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let base = job_use(fj, 2)?.0;
+    let mut high = 0;
+    for pass in 0..2 {
+        for page in 0..PAGES {
+            let got = vmo_bytes(v, (page * 4096) as u64, 4096)?;
+            ensure_eq!(
+                got,
+                data[page * 4096..(page + 1) * 4096],
+                "pass {pass} page {page}"
+            );
+            high = high.max(job_use(fj, 2)?.0);
+        }
+    }
+    ensure!(
+        high <= base + CAP + 4,
+        "fsd's job held {high} pages ({base} before the passes) with a cap of {CAP} and a file of {PAGES}"
+    );
+    // (the trimming that follows the last request has run by now)
+    let until = sys::clock_get() + 1000;
+    loop {
+        let now = job_use(fj, 2)?.0;
+        if now <= base + CAP {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the cache settled at {now} pages ({base} before, cap {CAP})"
+        );
+        rt::io::nap(2);
+    }
+    // a write drops the pages it touched even when they are resident, and the cap still holds
+    f.write(40 * 4096, &[0x5a; 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 40 * 4096, 4096)?,
+        alloc::vec![0x5a; 4096],
+        "the write is seen"
+    );
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// PG1, T316: the pager is `fsd`; when it dies a reader of the file's mapping that touches a page nobody supplied fails with a PAGER fault (and does
+/// not wait for ever), while the pages already in the cache are still read.
+fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsddie")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(v)?;
+    ensure_eq!(
+        m.cmd(b'R', 100, 0)?,
+        Some(data[100]),
+        "page 0 is read while fsd is alive"
+    );
+    ensure_eq!(sys::process_kill(p, -1).status, 0, "fsd is killed");
+    wait_ended(p, 3000)?;
+    // the reader of a page that is not in the cache: ended by the fault
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096 + 5, 0)?,
+        None,
+        "a touch of a page nobody supplied ends the reader"
+    );
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with a PAGER fault"
+    );
+    // a kernel copy fails with the pager's status instead of waiting
+    let mut b = [0u8; 1];
+    let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
+    ensure!(
+        r.status != 0 && st(r) != Some(S::ShouldWait),
+        "a kernel copy of a page nobody supplied fails"
+    );
+    m.end();
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
 fn fsd_keeps_files_across_a_restart() -> Outcome {
     let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
     let have_disk = pci_disks_present()?;
@@ -30521,6 +31040,22 @@ pub fn app_main() -> i32 {
         (
             "fsd_keeps_files_across_a_restart",
             fsd_keeps_files_across_a_restart,
+        ),
+        (
+            "a_disk_file_reads_the_same_through_read_and_a_mapping",
+            a_disk_file_reads_the_same_through_read_and_a_mapping,
+        ),
+        (
+            "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",
+            an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo,
+        ),
+        (
+            "fsd_cache_stays_within_its_limit",
+            fsd_cache_stays_within_its_limit,
+        ),
+        (
+            "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",
+            killing_fsd_fails_the_mapped_reader_with_a_pager_fault,
         ),
         (
             "fsd_a_full_volume_is_no_space_and_the_space_comes_back",

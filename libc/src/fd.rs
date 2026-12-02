@@ -1344,7 +1344,7 @@ pub struct MapSource {
 }
 
 /// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
-/// not a regular file or whose server has no VMO to give (a disk file until T316).
+/// not a regular file or whose server has no VMO to give (every file server has one since T316).
 pub fn map_source(fd: c_int) -> Result<MapSource, c_int> {
     let mut t = FDS.lock();
     let Some(e) = usize::try_from(fd)

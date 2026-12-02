@@ -471,6 +471,10 @@ def main():
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
     vol = "sqlite3 /mnt/store/s.db 'create table if not exists t(a); delete from t; insert into t values (1),(2),(3); select count(*) from t'\n"
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
+    # ... with `PRAGMA mmap_size`: SQLite maps the file when it can and reads it when it cannot (a writable shared mapping of a disk file is ENODEV
+    # until T317), so the answers are the host's either way; the transcript is the same as the /tmp one above
+    cmd = f"busybox hush -c 'busybox rm -f /mnt/store/m.db; sqlite3 /mnt/store/m.db \"{mm1}\"; sqlite3 /mnt/store/m.db \"{mm2}\"'\n"
+    step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database on the disk volume with mmap_size set, across processes")
     step(b"sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'\n", [b"$ sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'", b"6", b"ok"], "sqlite: it is still there, and intact")
     # GNU gzip, unmodified: it reads what the host's gzip wrote, and what it writes the host's zlib reads (the oracles)
     import gzip as pygz
@@ -822,6 +826,9 @@ def main():
           b"errors: a directory EISDIR, an offset that overflows EOVERFLOW",
           b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok", b"shrink after it is unmapped: ok"],
          "mmap: neither kind of mapping stops its file from growing; a private one stops it shrinking until it is unmapped (Q-PXM-RESIZE's child case, T326)")
+    # a file on the disk volume (T316): fsd's page cache is a pager VMO per file; read-only and private mappings, coherent with read and write
+    disk_exp = open(os.path.join(here_c, "mmap_disk.expected"), "rb").read().splitlines()
+    step(b"ctest mmap disk /mnt/store\n", [b"$ ctest mmap disk /mnt/store"] + disk_exp, "mmap of a disk file: read-only and private mappings follow read, write and truncate (fsd's page cache, T316)")
     if posix_tests.fetched():
         pts = [l.encode() for l in posix_tests.pts_expected()]
         step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
