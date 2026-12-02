@@ -405,6 +405,9 @@ impl MemAccess<SharedMem> for Acc {
     fn notices(&mut self) -> Option<Sec<'_, SharedMem>> {
         None // (no pager here)
     }
+    fn reclaimable(&mut self) -> Option<Sec<'_, SharedMem>> {
+        None // (no pager here)
+    }
 }
 
 /// The leaf with no frame operation: the setup's and the teardown's, which run alone.
