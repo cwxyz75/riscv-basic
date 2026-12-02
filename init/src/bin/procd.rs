@@ -104,6 +104,8 @@ struct Procd {
     job: Option<u64>,
     /// A connection to `memd` (the session's scope), asked synchronously for the cache and swap lines.
     memd: Option<u64>,
+    /// The id of the last request to `memd` (a reply to an earlier one is never taken for the current).
+    memd_txid: core::cell::Cell<u32>,
     ctl: u64,
     entries: Vec<Entry>,
 }
@@ -131,7 +133,8 @@ impl Procd {
         while sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
             == 0
         {}
-        let txid = 1;
+        let txid = self.memd_txid.get().wrapping_add(1).max(1);
+        self.memd_txid.set(txid);
         let req = proto::memd::encode_request(txid, proto::memd::OP_STAT, &[]);
         if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
             return None;
@@ -250,9 +253,9 @@ impl Procd {
                 // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
                 let (cached, swap_total, swap_free) = match self.memd_stat() {
                     Some(st) => (
-                        st.cache_pages * PAGE_KB,
-                        st.swap_total * PAGE_KB,
-                        st.swap_free * PAGE_KB,
+                        st.cache_pages.saturating_mul(PAGE_KB),
+                        st.swap_total.saturating_mul(PAGE_KB),
+                        st.swap_free.saturating_mul(PAGE_KB),
                     ),
                     None => (0, 0, 0),
                 };
@@ -593,6 +596,7 @@ pub fn app_main() -> i32 {
         core: Core::new(port, POOL, file::MAX_MESSAGE, 1, 30_000),
         job: env.handle(Role::Job),
         memd: env.handle(Role::ServiceMemd),
+        memd_txid: core::cell::Cell::new(0),
         ctl,
         entries: Vec::new(),
     };

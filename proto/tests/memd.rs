@@ -284,7 +284,7 @@ fn the_reactor_never_kills_outside_critical_or_twice_in_a_settle_time() {
                     Act::Trim(l) => assert_eq!(l, level, "a trim for the level it is at"),
                 }
             }
-            if let Some(w) = re.next_wake(t) {
+            if let Some(w) = re.next_wake(t, victim) {
                 assert!(w >= t, "the next wake is not in the past");
             }
         }
@@ -371,4 +371,38 @@ fn no_malformed_message_panics_the_decoders() {
             let _ = Stat::decode(&m);
         }
     }
+}
+
+#[test]
+fn a_critical_level_with_nothing_to_end_does_not_wake_the_service_in_a_loop() {
+    // the default image marks nothing: the service waits for the next trim or a change of level, never for a deadline that has passed
+    let mut re = Reactor::new();
+    let mut t = 0;
+    let mut wakes = 0u64;
+    while t <= 5_000 {
+        let mut n = 0;
+        while let Some(a) = re.step(t, Level::Critical, false) {
+            n += 1;
+            assert!(n <= 8, "the reactor answers without end at {t}");
+            assert!(matches!(a, Act::Trim(_)), "{a:?}");
+        }
+        let w = re.next_wake(t, false).expect("a trim is still due");
+        assert!(
+            w > t,
+            "the next wake at {t} is {w}: a service asked for it would spin"
+        );
+        wakes += 1;
+        t = w;
+    }
+    assert!(wakes <= 8, "{wakes} wakes in 5 s: one a trim period");
+    // with a victim, after a kill and the level still CRITICAL, the settle time is waited for, and once it has passed it is not asked for again
+    let mut re = Reactor::new();
+    let acts = run(&mut re, Level::Critical, true, 0, 400);
+    assert!(acts.iter().any(|a| a.1 == Act::Kill));
+    let w = re.next_wake(400, true).expect("a deadline");
+    assert!(w > 400, "{w}");
+    let late = 400 + SETTLE + 50;
+    let _ = run(&mut re, Level::Critical, true, 410, late);
+    let w = re.next_wake(late, true).expect("the next trim");
+    assert!(w > late, "no deadline in the past: {w}");
 }

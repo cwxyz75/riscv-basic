@@ -413,10 +413,16 @@ impl Service for Server {
 impl Server {
     /// A message from `memd`: a notice asks for a trim for a level; anything else (the replies) is not looked at.
     fn memd_message(&mut self, msg: &[u8]) {
-        let Some(level) = proto::memd::decode_reply(msg)
-            .as_ref()
-            .and_then(proto::memd::notice_level)
-        else {
+        let reply = proto::memd::decode_reply(msg);
+        let Some(level) = reply.as_ref().and_then(proto::memd::notice_level) else {
+            // the answer to the registration (txid 1): a refusal means this cache is not a pager, and it stops reporting
+            if reply
+                .as_ref()
+                .is_some_and(|r| r.txid == 1 && r.status != proto::memd::status::OK)
+            {
+                rt::println!("fsd: memd refused the registration: the cache is not trimmed");
+                self.memd = None;
+            }
             return;
         };
         // (dirty pages are written back first: the kernel keeps them, and the cache can only give back clean ones)
@@ -445,7 +451,7 @@ impl Server {
         if m.reported == resident || (!now && t < m.last_report + REPORT_INTERVAL) {
             return;
         }
-        m.txid = m.txid.wrapping_add(1).max(1);
+        m.txid = m.txid.wrapping_add(1).max(2); // (1 is the registration's)
         let req = proto::memd::encode_request(
             m.txid,
             proto::memd::OP_REPORT,

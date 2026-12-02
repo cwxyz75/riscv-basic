@@ -4563,6 +4563,26 @@ struct MemdScope {
 impl Drop for MemdRig {
     fn drop(&mut self) {
         let _ = sys::job_kill(self.job, -1);
+        for h in [self.proc, self.ctl, self.attach] {
+            sys::handle_close(h);
+        }
+    }
+}
+
+/// Whether `p` is still alive (`process_info` is BAD_STATE for a process that has not ended).
+fn memd_alive(p: u64) -> bool {
+    sys::process_info(p).status != 0
+}
+
+/// VMOs a test commits to move the pressure level: closed when the test ends, whichever way, so a failed test does not leave the machine short for the ones after.
+#[derive(Default)]
+struct HeldVmos(Vec<u64>);
+
+impl Drop for HeldVmos {
+    fn drop(&mut self) {
+        for &v in &self.0 {
+            sys::handle_close(v);
+        }
     }
 }
 
@@ -4839,8 +4859,8 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
         "the hogs got what they asked for: {got_a} (marked) and {got_b}"
     );
     // the rest of the way down to CRITICAL, from the unmarked job (the suite's own VMOs: nothing ends them but this test)
-    let mut held = Vec::new();
-    memd_climb(jb, &mut held, 2, crit)?;
+    let mut held = HeldVmos::default();
+    memd_climb(jb, &mut held.0, 2, crit)?;
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     // NT's default: a commit that does not fit is refused
     ensure_eq!(
@@ -4858,16 +4878,13 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     let me = MemdRig::client(scope.listener)?;
     rt::io::nap(700);
-    let before = MemdRig::stat(me)?;
+    let before = MemdRig::stat(memd.ctl)?;
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),
         "memd is at CRITICAL with nothing marked: it ends nothing"
     );
-    ensure!(
-        sys::process_info(pa).status != 0 && sys::process_info(pb).status != 0,
-        "both hogs are alive"
-    );
+    ensure!(memd_alive(pa) && memd_alive(pb), "both hogs are alive");
     // `init`'s control connection marks the smaller hog; a client connection cannot
     let (denied, _) = memd_call(me, 2, proto::memd::OP_MARK, &[], &[])?;
     ensure_eq!(denied, proto::memd::status::DENIED, "a client cannot mark");
@@ -4878,7 +4895,7 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     wait_ended(pa, 10_000)?;
     job_settled(ja, 2, 0)?;
     ensure!(
-        sys::process_info(pb).status != 0,
+        memd_alive(pb),
         "the unmarked hog, the larger, was not ended"
     );
     ensure!(
@@ -4890,19 +4907,20 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
         memd_until(5000, || Ok(sys::debug_stat(280) != 2))?,
         "the level leaves CRITICAL once the victim's pages are back"
     );
-    let after = MemdRig::stat(me)?;
+    let after = MemdRig::stat(memd.ctl)?;
+    let mine = MemdRig::stat(me)?;
+    ensure_eq!(
+        (mine.kills, mine.last_victim, mine.marks),
+        (0, 0, 0),
+        "a session sees nothing of a job it did not offer, nor of the machine's kills"
+    );
     ensure_eq!(
         (after.kills, after.last_victim, after.marks),
         (1, ok(sys::object_info(ja), "object_info")?.a1 as u64, 0),
         "memd ended one job, the marked one, and let go of the mark"
     );
-    ensure!(
-        sys::process_info(memd.proc).status != 0,
-        "memd itself is up"
-    );
-    for v in held {
-        sys::handle_close(v);
-    }
+    ensure!(memd_alive(memd.proc), "memd itself is up");
+    drop(held);
     let _ = sys::job_kill(jb, -1);
     for h in [me, scope.listener, pa, pb, ja, jb, root] {
         sys::handle_close(h);
@@ -4926,11 +4944,11 @@ fn memd_connection_classes_are_enforced() -> Outcome {
     // each connection refuses the other classes' requests
     for (ch, op, want) in [
         (ctl, OP_SCOPE, ms::DENIED),
-        (ctl, OP_STAT, ms::DENIED),
         (ctl, OP_PAGER, ms::DENIED),
         (attach, OP_MARK, ms::DENIED),
         (attach, OP_POLICY, ms::DENIED),
         (attach, OP_STAT, ms::DENIED),
+        (attach, OP_REPORT, ms::DENIED),
     ] {
         let (status, _) = memd_call(ch, t + 100 + u32::from(op), op, &[], &[])?;
         ensure_eq!(
@@ -4982,11 +5000,20 @@ fn memd_connection_classes_are_enforced() -> Outcome {
         (0, true),
         "another scope sees none of it"
     );
+    // a pager that reports the largest number cannot make `memd` (or a reader of its figures) overflow
+    let me2 = MemdRig::client(scope.listener)?;
+    let (status, _) = memd_call(me2, 9, OP_PAGER, &u64::MAX.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a second pager");
+    let (status, _) = memd_call(me, 10, OP_REPORT, &u64::MAX.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a pager reports the largest count");
+    let s = MemdRig::stat(me)?;
+    ensure_eq!(s.cache_pages, u64::MAX, "the sum saturates");
+    sys::handle_close(me2);
     // closing the client, then the listener's last holder, ends the scope and its mark
     sys::handle_close(me);
     sys::handle_close(scope.listener);
     ensure!(
-        memd_until(5000, || Ok(MemdRig::stat(other)?.marks == 0))?,
+        memd_until(5000, || Ok(MemdRig::stat(ctl)?.marks == 0))?,
         "a scope's marks go with the scope"
     );
     for h in [other, scope2.listener, j, root] {
@@ -5038,8 +5065,8 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
     // LOW: commit memory in a job of the test's own down to just below LOW's mark
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guard_hog = KillOnDrop(hog);
-    let mut held = Vec::new();
-    memd_climb(hog, &mut held, 1, sys::debug_stat(281))?;
+    let mut held = HeldVmos::default();
+    memd_climb(hog, &mut held.0, 1, sys::debug_stat(281))?;
     ensure_eq!(sys::debug_stat(280), 1, "the level is LOW");
     ensure!(
         memd_until(8000, || {
@@ -5058,9 +5085,7 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
         job_use(fj, 2)?.0
     );
     // the level comes back and the file is served again
-    for v in held {
-        sys::handle_close(v);
-    }
+    drop(held);
     ensure!(
         memd_until(8000, || Ok(sys::debug_stat(280) == 0))?,
         "the level returns to NORMAL"

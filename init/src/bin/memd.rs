@@ -41,14 +41,17 @@ const LEVELS: u32 = signals::PRESSURE_NORMAL | signals::PRESSURE_LOW | signals::
 /// The most jobs marked, scopes and pagers at once.
 const MAX_MARKS: usize = 64;
 const MAX_SCOPES: usize = 64;
-const MAX_PAGERS: usize = 64;
+const MAX_PAGERS: usize = 256;
+/// What one scope (one session) may hold, so that one session cannot take the tables from the others: client connections and pagers.
+const MAX_CLIENTS_PER_SCOPE: u32 = 8;
+const MAX_PAGERS_PER_SCOPE: usize = 4;
 /// The exit code a job ended by `memd` is given.
 const OOM_EXIT: i32 = -137;
 
 const POOL: Limits = Limits {
-    conns: 256,
-    held_bytes: 64 * 1024,
-    inflight: 16,
+    conns: 1024,
+    held_bytes: 1536 * 1024,
+    inflight: 1024,
     stream_bytes: 0,
     file_bytes: u32::MAX,
 };
@@ -77,6 +80,11 @@ struct Scope {
     /// The scope's listener is still open, and how many client connections it has made.
     listening: bool,
     clients: u32,
+    /// What this scope's pagers and offered job account for (a session's `OP_STAT` shows these, never the machine's).
+    trims: u64,
+    released: u64,
+    kills: u64,
+    last_victim: u64,
 }
 
 struct Mark {
@@ -149,6 +157,20 @@ impl Memd {
             .send(key, pm::encode_reply(txid, status, payload), None);
     }
 
+    /// A marked job that has ended some other way (its limits are zeroed when a job is killed, and nothing can be charged to a job like that) is no longer a mark.
+    fn prune_marks(&mut self) {
+        let mut j = 0;
+        while j < self.marks.len() {
+            let r = sys::job_info(self.marks[j].job, 2);
+            if r.status != 0 || r.a2 == 0 {
+                let m = self.marks.remove(j);
+                sys::handle_close(m.job);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
     fn jobs(&self) -> Vec<Job> {
         self.marks
             .iter()
@@ -167,6 +189,7 @@ impl Memd {
             self.bind_away_from(level);
         }
         let now = sys::clock_get();
+        self.prune_marks();
         for _ in 0..8 {
             let jobs = self.jobs();
             let victim = pm::choose_victim(&jobs);
@@ -192,8 +215,15 @@ impl Memd {
                 Sent::Closed => {}
                 _ => {
                     sent += 1;
+                    let mut of = None;
                     if let Some(c) = self.core.conn_mut(*k) {
                         c.noticed = true;
+                        if let Class::Client(s) = c.class {
+                            of = Some(s);
+                        }
+                    }
+                    if let Some(i) = of.and_then(|s| self.scope_index(s)) {
+                        self.scopes[i].trims += 1;
                     }
                 }
             }
@@ -215,6 +245,10 @@ impl Memd {
         let r = sys::job_kill(m.job, OOM_EXIT);
         self.kills += 1;
         self.last_victim = victim.koid;
+        if let Some(i) = m.scope.and_then(|s| self.scope_index(s)) {
+            self.scopes[i].kills += 1;
+            self.scopes[i].last_victim = victim.koid;
+        }
         say!(
             "memd: oom-kill job={} pages={} level={} status={}",
             victim.koid,
@@ -281,21 +315,37 @@ impl Memd {
         true
     }
 
-    fn stat_for(&self, scope: u32) -> Stat {
-        let (committed, limit) = match self.scope_index(scope) {
+    /// The figures of a scope (a session's connection) or, for `init`'s control connection (`None`), the machine-wide ones: a session never sees another's.
+    fn stat_for(&self, scope: Option<u32>) -> Stat {
+        let (committed, limit) = match scope.and_then(|s| self.scope_index(s)) {
             Some(i) => {
                 let r = sys::job_info(self.scopes[i].job, 2);
                 (r.a1 as u64, r.a2 as u64)
             }
             None => (0, u64::MAX),
         };
-        let cache_pages = self
+        let mine = |c: &Conn| match scope {
+            Some(s) => matches!(c.class, Class::Client(t) if t == s),
+            None => true,
+        };
+        let pagers = self
             .pagers
             .iter()
             .filter_map(|k| self.core.conn(*k))
-            .filter(|c| matches!(c.class, Class::Client(s) if s == scope))
-            .filter_map(|c| c.pager)
-            .sum();
+            .filter(|c| mine(c));
+        let (mut cache_pages, mut n) = (0u64, 0u64);
+        for c in pagers {
+            cache_pages = cache_pages.saturating_add(c.pager.unwrap_or(0));
+            n += 1;
+        }
+        let sc = scope
+            .and_then(|s| self.scope_index(s))
+            .map(|i| &self.scopes[i]);
+        let marks = self
+            .marks
+            .iter()
+            .filter(|m| scope.is_none() || m.scope == scope)
+            .count() as u64;
         Stat {
             level: self.level(),
             committed,
@@ -303,12 +353,12 @@ impl Memd {
             cache_pages,
             swap_total: 0,
             swap_free: 0,
-            trims: self.trims,
-            released: self.released,
-            kills: self.kills,
-            last_victim: self.last_victim,
-            marks: self.marks.len() as u64,
-            pagers: self.pagers.len() as u64,
+            trims: sc.map_or(self.trims, |s| s.trims),
+            released: sc.map_or(self.released, |s| s.released),
+            kills: sc.map_or(self.kills, |s| s.kills),
+            last_victim: sc.map_or(self.last_victim, |s| s.last_victim),
+            marks,
+            pagers: n,
         }
     }
 
@@ -323,10 +373,17 @@ impl Memd {
             }
             return;
         }
+        let full = self
+            .scope_index(scope)
+            .is_none_or(|i| self.scopes[i].clients >= MAX_CLIENTS_PER_SCOPE);
+        if full {
+            sys::handle_close(hs[0]);
+            return;
+        }
         let limits = Limits {
-            conns: 4,
-            held_bytes: 8 * 1024,
-            inflight: 4,
+            conns: 1,
+            held_bytes: 2048,
+            inflight: 2,
             stream_bytes: 0,
             file_bytes: u32::MAX,
         };
@@ -361,7 +418,15 @@ impl Service for Memd {
         &mut self.core
     }
 
-    fn request_key(&mut self, _key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+    fn request_key(&mut self, key: u64, msg: &[u8]) -> Option<proto::retry::Key> {
+        // (a scope's listener carries forwarded opens, not requests of this protocol)
+        if self
+            .core
+            .conn(key)
+            .is_some_and(|c| matches!(c.class, Class::Listener(_)))
+        {
+            return None;
+        }
         pm::request_key(msg)
     }
 
@@ -397,7 +462,7 @@ impl Service for Memd {
         };
         let allowed = matches!(
             (class, req.op),
-            (Class::Control, pm::OP_MARK | pm::OP_POLICY)
+            (Class::Control, pm::OP_MARK | pm::OP_POLICY | pm::OP_STAT)
                 | (Class::Attach, pm::OP_SCOPE)
                 | (Class::Client(_), pm::OP_PAGER | pm::OP_REPORT | pm::OP_STAT)
         );
@@ -435,9 +500,17 @@ impl Service for Memd {
             pm::OP_SCOPE => self.open_scope(key, txid, req.payload, hs),
             pm::OP_PAGER => match word(req.payload) {
                 Some(pages) => {
-                    let Class::Client(_) = class else { return };
+                    let Class::Client(scope) = class else { return };
                     let already = self.core.conn(key).is_some_and(|c| c.pager.is_some());
-                    if !already && self.pagers.len() >= MAX_PAGERS {
+                    let in_scope = self
+                        .pagers
+                        .iter()
+                        .filter_map(|k| self.core.conn(*k))
+                        .filter(|c| matches!(c.class, Class::Client(t) if t == scope))
+                        .count();
+                    if !already
+                        && (self.pagers.len() >= MAX_PAGERS || in_scope >= MAX_PAGERS_PER_SCOPE)
+                    {
                         return self.reply(key, txid, pm::status::NO_ROOM, &[]);
                     }
                     if let Some(c) = self.core.conn_mut(key) {
@@ -455,6 +528,9 @@ impl Service for Memd {
                             c.noticed = true;
                         }
                         self.trims += 1;
+                        if let Some(i) = self.scope_index(scope) {
+                            self.scopes[i].trims += 1;
+                        }
                     }
                 }
                 None => self.reply(key, txid, pm::status::BAD_REQUEST, &[]),
@@ -469,8 +545,15 @@ impl Service for Memd {
                     };
                     c.pager = Some(pages);
                     let answered = core::mem::take(&mut c.noticed);
+                    let class = c.class;
                     if answered && pages < old {
-                        self.released += old - pages;
+                        self.released = self.released.saturating_add(old - pages);
+                        if let Class::Client(s) = class {
+                            if let Some(i) = self.scope_index(s) {
+                                self.scopes[i].released =
+                                    self.scopes[i].released.saturating_add(old - pages);
+                            }
+                        }
                         say!("memd: pager={key} released={} held={pages}", old - pages);
                     }
                     self.reply(key, txid, pm::status::OK, &[]);
@@ -478,7 +561,11 @@ impl Service for Memd {
                 None => self.reply(key, txid, pm::status::BAD_REQUEST, &[]),
             },
             _ => {
-                let Class::Client(scope) = class else { return };
+                let scope = match class {
+                    Class::Client(scope) => Some(scope),
+                    Class::Control => None,
+                    _ => return,
+                };
                 let s = self.stat_for(scope).encode();
                 self.reply(key, txid, pm::status::OK, &s);
             }
@@ -516,18 +603,13 @@ impl Service for Memd {
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
-        self.reactor.next_wake(sys::clock_get())
+        let victim = pm::choose_victim(&self.jobs()).is_some();
+        self.reactor.next_wake(sys::clock_get(), victim)
     }
 
     fn tick(&mut self) {
         // (a timer that fell due; the level's changes arrive as events)
-        if self
-            .reactor
-            .next_wake(sys::clock_get())
-            .is_some_and(|t| t <= sys::clock_get())
-        {
-            self.evaluate();
-        }
+        self.evaluate();
     }
 }
 
@@ -578,6 +660,10 @@ impl Memd {
             job,
             listening: true,
             clients: 0,
+            trims: 0,
+            released: 0,
+            kills: 0,
+            last_victim: 0,
         });
         let mut marked = 0u8;
         if offered {

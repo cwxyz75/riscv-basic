@@ -218,14 +218,19 @@ impl Reactor {
     }
 
     /// The time (ms) the reactor wants to be stepped again at if nothing else happens, or none (at NORMAL there is nothing to wait for). Never before
-    /// `now`.
-    pub fn next_wake(&self, now: u64) -> Option<u64> {
+    /// `now`, and a deadline that has passed is not waited for again: the grace and the settle time only matter while they are still to come, and only
+    /// if there is a victim they could lead to (a service that asked for the time of a deadline already gone would be woken at once, for ever).
+    pub fn next_wake(&self, now: u64, have_victim: bool) -> Option<u64> {
         if self.level == Level::Normal {
             return None;
         }
         let mut at = self.trimmed.map(|(_, t)| t.saturating_add(TRIM_PERIOD));
-        let mut soon = |t: u64| at = Some(at.map_or(t, |a| a.min(t)));
-        if self.level == Level::Critical {
+        let mut soon = |t: u64| {
+            if t > now {
+                at = Some(at.map_or(t, |a| a.min(t)));
+            }
+        };
+        if self.level == Level::Critical && have_victim {
             if let Some(s) = self.critical_since {
                 soon(s.saturating_add(TRIM_GRACE));
             }
@@ -322,7 +327,8 @@ pub fn notice_level(r: &Reply<'_>) -> Option<Level> {
 }
 
 /// What `OP_STAT` answers: the level, the scope's committed pages and its limit (`u64::MAX` for none), the cache pages its pagers hold, swap (pages; none
-/// until `swapd`, T325), and memd's own counters. All `u64` words.
+/// until `swapd`, T325), and memd's own counters. All `u64` words. On a session's connection every count is that scope's own (its pagers, the job it
+/// offered); on `init`'s control connection they are the machine's (UVI3: a session never sees another's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
     pub level: Level,
@@ -337,7 +343,7 @@ pub struct Stat {
     /// Jobs ended, and the koid of the last.
     pub kills: u64,
     pub last_victim: u64,
-    /// Jobs marked, and pagers registered (machine-wide).
+    /// Jobs marked, and pagers registered.
     pub marks: u64,
     pub pagers: u64,
 }

@@ -168,8 +168,11 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
     let hs = hs.map(|h| h.unwrap_or(0));
     let txid = ATTACH_TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let req = pm::encode_request(txid, pm::OP_SCOPE, &[1]);
-    // (the handles go with the request, or are closed by the failed call)
+    // (the handles go with the request; a failed call leaves them with this one)
     if sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status != 0 {
+        for h in hs {
+            sys::handle_close(h);
+        }
         sys::handle_close(l_theirs);
         return None;
     }
@@ -214,10 +217,12 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         b: 0,
         payload: &[],
     }
-    .encode()
-    .ok()?;
-    let w = sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1);
-    if w.status != 0 {
+    .encode();
+    let sent = open.as_ref().is_ok_and(|open| {
+        sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1).status == 0
+    });
+    if !sent {
+        sys::handle_close(c_theirs);
         sys::handle_close(c_mine);
         sys::handle_close(l_theirs);
         return None;
@@ -351,6 +356,11 @@ pub fn start_stack(
     let scope = powers
         .memd_attach
         .and_then(|a| open_scope(a, session, apps));
+    // (an error that ends the start closes both ends of the scope's connections, so that `memd` drops the scope and its mark)
+    if let Some((listener, conn)) = &scope {
+        pending.0.push(*listener);
+        pending.0.push(*conn);
+    }
     sys::handle_close(apps);
     if apps_for_launcher.status != 0 {
         return Err(39);
@@ -475,6 +485,10 @@ pub fn start_stack(
             hs.push(*conn);
         }
         start(b"procd", roles, &hs).ok()?;
+        // (procd has its connection)
+        if let Some((_, conn)) = &scope {
+            pending.0.retain(|h| h != conn);
+        }
         let mut d = rt::fs::Fs::new(root_mine);
         let c = d
             .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
@@ -612,6 +626,7 @@ pub fn start_stack(
     })();
     // (the registry holds the scope's listener now, or there is no registry: this one is not needed)
     if let Some((listener, _)) = &scope {
+        pending.0.retain(|h| h != listener);
         sys::handle_close(*listener);
     }
     let (registry, sh_registry) = match volumes {
