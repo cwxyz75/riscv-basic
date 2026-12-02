@@ -838,7 +838,7 @@ fn map_anon(
 }
 
 /// What a file mapping asks of the kernel went wrong with `st`: the `errno`. A shared writable mapping the connection may make but the VMO's
-/// handle cannot (a file server that does not back one: a disk file until T317) is `ENODEV`.
+/// handle cannot (a file server that does not back one: a disk file whose handle has no WRITE until T317) is `ENODEV`.
 fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
     if rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::AccessDenied) {
         return if shared && pf & 2 != 0 && writable {

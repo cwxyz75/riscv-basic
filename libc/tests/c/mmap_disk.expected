@@ -1,0 +1,18 @@
+disk: a read-only shared mapping: ok
+disk: it holds the file: ok
+disk: pwrite: ok
+disk: a write is seen through the map: ok
+disk: and the rest of the page is as it was: ok
+disk: msync: ok
+disk: pread agrees: ok
+disk: a private writable mapping: ok
+disk: it holds the file: ok
+disk: a store is in the map: ok
+disk: and the file never sees it: ok
+disk: a mapping longer than the file: ok
+disk: ftruncate smaller: ok
+disk: a mapping after the truncate: ok
+disk: ftruncate larger: ok
+disk: the grown part reads as zeros: ok
+disk: a mapping reads on after close and unlink: ok
+disk: done

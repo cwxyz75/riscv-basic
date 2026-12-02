@@ -75,7 +75,7 @@ sectors, on a channel with one client) is idempotent.
 | `file::GETSIZE` | read-only | Reads the size. |
 | `file::SETSIZE` | id | Sets the size; a late repeat would cut or extend what another connection wrote since. |
 | `file::FSTAT` | read-only | Reads attributes. |
-| `file::GETVMO` | read-only | Hands out a handle to the file's own VMO: a boot-image file's pages (read-only), or a file of `/tmp`, which **is** its VMO (T16: memfsd makes it at the first request or the first byte, and keeps it for as long as the file lives); changes nothing else a client can see (the handle travels once; a repeat hands out another handle to the same VMO, WRITE on it only for a connection that may write). |
+| `file::GETVMO` | read-only | Hands out a handle to the file's own VMO: a boot-image file's pages (read-only), a file of `fsd`'s disk (T316: a pager VMO of fsd's, the file's page cache, made at the first request; its handle has READ and MAP but neither WRITE, COMMIT nor RESIZE, so a writable shared mapping of a disk file is refused (`ENODEV`) until T317; a directory is `IS_DIRECTORY`, a file larger than the cache's capacity `TOO_BIG`, the cache's file limit `QUOTA`), or a file of `/tmp`, which **is** its VMO (T16: memfsd makes it at the first request or the first byte, and keeps it for as long as the file lives); changes nothing else a client can see (the handle travels once; a repeat hands out another handle to the same VMO, WRITE on it only for a connection that may write). |
 | `file::ATTR_SET` | id | Replaces an attribute; a late repeat would undo a newer value. |
 | `file::ATTR_GET` | read-only | Reads an attribute. |
 | `file::ATTR_REMOVE` | id | The second one is `NO_ATTR`, and a late repeat would remove a newer value. |

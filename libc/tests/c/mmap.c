@@ -347,9 +347,64 @@ static int resize_test(void) {
     return 0;
 }
 
+/* a file on a disk volume (T316): what a read-only or private mapping of it shows, kept coherent with `read` and `write` (the file server's cache is
+ * written through and the pages the write touched are dropped); a shared writable mapping is not asked (it is ENODEV here until T317, a mapping on a host) */
+static int disk_test(const char *dir) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/s316mmap", dir);
+    if (make_file(path) != 0) { printf("disk: could not make the file\n"); return 1; }
+    int fd = open(path, O_RDWR);
+    unsigned char *m = mmap(NULL, FILE_LEN, PROT_READ, MAP_SHARED, fd, 0);
+    chk("disk: a read-only shared mapping", m != MAP_FAILED);
+    if (m == MAP_FAILED) { close(fd); return 1; }
+    chk("disk: it holds the file", matches(m, 0, FILE_LEN));
+    unsigned char w = 0x5a;
+    chk("disk: pwrite", pwrite(fd, &w, 1, 5000) == 1);
+    chk("disk: a write is seen through the map", m[5000] == 0x5a);
+    chk("disk: and the rest of the page is as it was", matches(m, 0, 4000) && matches(m + 5001, 5001, 1000));
+    chk("disk: msync", msync(m, FILE_LEN, MS_SYNC) == 0);
+    unsigned char b = 0;
+    chk("disk: pread agrees", pread(fd, &b, 1, 5000) == 1 && b == 0x5a);
+    munmap(m, FILE_LEN);
+    /* a private mapping: its stores stay in it */
+    unsigned char *p = mmap(NULL, FILE_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    chk("disk: a private writable mapping", p != MAP_FAILED);
+    if (p != MAP_FAILED) {
+        chk("disk: it holds the file", p[5000] == 0x5a && matches(p, 0, 100));
+        p[10] = 0xee;
+        chk("disk: a store is in the map", p[10] == 0xee);
+        chk("disk: and the file never sees it", pread(fd, &b, 1, 10) == 1 && b == pat(10));
+        munmap(p, FILE_LEN);
+    }
+    /* growth reads on, and a mapping longer than the file reads zeros past its end */
+    unsigned char *e = mmap(NULL, 6 * PG, PROT_READ, MAP_SHARED, fd, 0);
+    chk("disk: a mapping longer than the file", e != MAP_FAILED && matches(e + PG, PG, 100) && e[FILE_LEN] == 0);
+    if (e != MAP_FAILED) munmap(e, 6 * PG);
+    w = pat(5000);
+    pwrite(fd, &w, 1, 5000);
+    /* truncate to inside a page and grow again: the old bytes are gone */
+    chk("disk: ftruncate smaller", ftruncate(fd, PG + 10) == 0);
+    unsigned char *t = mmap(NULL, 2 * PG, PROT_READ, MAP_SHARED, fd, 0);
+    chk("disk: a mapping after the truncate", t != MAP_FAILED && matches(t, 0, PG + 10));
+    chk("disk: ftruncate larger", ftruncate(fd, 3 * PG) == 0);
+    unsigned char *g = mmap(NULL, 3 * PG, PROT_READ, MAP_SHARED, fd, 0);
+    chk("disk: the grown part reads as zeros", g != MAP_FAILED && matches(g, 0, PG + 10) && g[PG + 10] == 0 && g[2 * PG + 5] == 0);
+    if (g != MAP_FAILED) munmap(g, 3 * PG);
+    if (t != MAP_FAILED) munmap(t, 2 * PG);
+    /* a mapping outlives its descriptor and the file's name */
+    unsigned char *k = mmap(NULL, PG, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    unlink(path);
+    chk("disk: a mapping reads on after close and unlink", k != MAP_FAILED && matches(k, 0, 100));
+    if (k != MAP_FAILED) munmap(k, PG);
+    printf("disk: done\n");
+    return 0;
+}
+
 int mmap_test(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[2], "resize") == 0) return resize_test();
     PG = sysconf(_SC_PAGESIZE);
+    if (argc > 3 && strcmp(argv[2], "disk") == 0) return disk_test(argv[3]);
     if (argc > 4 && strcmp(argv[2], "child") == 0) return child(argv[3], argv[4]);
     const char *path = "/tmp/s11mmap_a";
     if (make_file(path) != 0) { printf("could not make the file\n"); return 1; }
