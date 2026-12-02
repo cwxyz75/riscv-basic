@@ -19,3 +19,9 @@ munmap/3-1
 munmap/4-1
 munmap/8-1
 munmap/9-1
+fork/12-1
+fork/3-1
+fork/4-1
+fork/9-1
+pthread_atfork/1-1
+pthread_atfork/2-1

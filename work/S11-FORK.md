@@ -53,3 +53,11 @@ limit fails `ENOMEM` with nothing left behind.
 **Invariants.** COW1, COW2 (a fork child is in its parent's job), H1 (handles), J6.
 
 **Review:** default reviewer (the C library); the kernel half is T315's Fable review.
+
+## Note (2026-12-01, PR 2: the C library's `fork`)
+
+Built: `libc/src/fork.rs` (OD245), the suite's six `fork_*` tests and `open_posix_fork_cases_match_the_host` (the Open POSIX `fork` and `pthread_atfork` cases: list in
+`libc/tests/c/pts.list`, the rest and why in `pts.skipped`). **Not built: the BusyBox `ash` MMU build as `sh` and the shell test's runs of it**, blocked by `Q-FORK-JOB` (a
+program the launcher starts has a job of one process, so it cannot fork); the change and the test edit are written in that item. The item stays open until it is
+answered and the ash build and its shell-test runs are done. Also open: when T318's LARGE VMO exists, `fork` must fail `ENOMEM` for a private one and clone a
+shared one `SHARE` (the plan's rule).

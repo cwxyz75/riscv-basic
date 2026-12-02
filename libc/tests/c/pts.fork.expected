@@ -1,0 +1,25 @@
+[??:??:??]
+SIGUSR1 and SIGUSR2 are pending, we can fork
+[??:??:??]
+SIGUSR1 and SIGUSR2 are blocked in child
+[??:??:??]
+SIGUSR1 and SIGUSR2 are not pending in child
+[??:??:??]
+SIGUSR1 and SIGUSR2 are pending, we can fork
+[??:??:??]
+Test passed
+fork/12-1: exit 0
+[??:??:??]
+Test passed
+fork/3-1: exit 0
+[??:??:??]
+Test passed
+fork/4-1: exit 0
+[??:??:??]
+Test passed
+fork/9-1: exit 0
+Test PASSED
+pthread_atfork/1-1: exit 0
+Test PASSED
+pthread_atfork/2-1: exit 0
+pts: 6 of 6 passed

@@ -71,6 +71,14 @@ pub(crate) fn with_net_pub<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -
     with_net(f)
 }
 
+/// In a `fork` child: the connection to the stack is the parent's and is forgotten (opened afresh at the first use); the sockets are gone.
+pub(crate) fn fork_child() {
+    crate::fd::forget_sockets();
+    let old = NET.lock().take();
+    core::mem::forget(old);
+    NET_TXIDS.fetch_add(1 << 12, Ordering::Relaxed);
+}
+
 fn errno_of_net(e: NetError) -> c_int {
     match e {
         NetError::Stack(s) => sockshim::errno_of_status(s),

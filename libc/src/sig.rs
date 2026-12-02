@@ -101,6 +101,21 @@ pub fn init(chan: u64, pid: u32, ppid: u32) {
     PARENT_PID.store(ppid, Ordering::Relaxed);
 }
 
+/// In a `fork` child: the signals of the shell's channel are not its (the parent reads that channel), nothing is pending, no `alarm` runs (POSIX), and
+/// the pids are its own and its parent's. The handler table and the mask are the parent's, as they must be.
+pub fn fork_child(pid: u32, ppid: u32) {
+    let ch = CHAN.swap(0, Ordering::Relaxed);
+    if ch != 0 {
+        sys::handle_close(ch);
+    }
+    OWN_PID.store(pid, Ordering::Relaxed);
+    PARENT_PID.store(ppid, Ordering::Relaxed);
+    ALARM_AT.store(0, Ordering::Relaxed);
+    ALARM_EVERY.store(0, Ordering::Relaxed);
+    TABLE.lock().pending = 0;
+    *VFORK_SAVED.lock() = None;
+}
+
 pub fn own_pid() -> u32 {
     OWN_PID.load(Ordering::Relaxed)
 }

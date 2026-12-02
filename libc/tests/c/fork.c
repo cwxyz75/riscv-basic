@@ -1,0 +1,215 @@
+/* S11-FORK: `fork` as the C library gives it, run by the suite (`ctest fork <case>`) in jobs the suite can look at afterwards. The return value says
+ * which check failed (0: none); the suite names the cases. A child's own failures are its exit code, 1 to 99, which the parent passes up as 100 plus it. */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int global = 7;
+static char big[3 * 4096] = "in the image";
+static int pre = 0, par = 0, chi = 0;
+static void on_prepare(void) { pre++; }
+static void on_parent(void) { par++; }
+static void on_child(void) { chi++; }
+
+static int wait_code(pid_t p) {
+    int st = 0;
+    if (waitpid(p, &st, 0) != p) return -1;
+    if (!WIFEXITED(st)) return -2;
+    return WEXITSTATUS(st);
+}
+
+/* Copy-on-write: the child sees what the parent had at the call (the data, the heap, the stack, a private mapping) and what it writes is its own;
+ * what the parent writes after the call is not the child's. The handlers run once each in their process. */
+static int snapshot(void) {
+    int local = 11;
+    char *heap = malloc(10000);
+    char *map = mmap(NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!heap || map == MAP_FAILED) return 1;
+    memset(heap, 'h', 10000);
+    memset(map, 'm', 8 * 4096);
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 2;
+    if (pthread_atfork(on_prepare, on_parent, on_child)) return 3;
+    pid_t p = fork();
+    if (p < 0) return 4;
+    if (p == 0) {
+        int bad = 0;
+        if (chi != 1 || pre != 1 || par != 0) bad = 1;
+        if (global != 7 || local != 11 || heap[9999] != 'h' || map[8 * 4096 - 1] != 'm' || strcmp(big, "in the image")) bad = 2;
+        global = 70; local = 110; heap[0] = 'C'; map[0] = 'C'; big[0] = 'C';
+        char *more = malloc(50000); /* the child's allocator works */
+        if (!more) bad = 3; else { memset(more, 1, 50000); free(more); }
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the parent has now written its own */
+        if (global != 70) bad = 4;
+        else if (heap[1] != 'h') bad = 5;
+        else if (map[1] != 'm') bad = 6;
+        else if (big[1] != 'n') bad = 7;
+        _exit(bad);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (pre != 1 || par != 1 || chi != 0) return 5;
+    if (global != 7 || local != 11 || heap[0] != 'h' || map[0] != 'm' || big[0] != 'i') return 6; /* the child's writes were not ours */
+    global = 8; heap[1] = 'P'; map[1] = 'P'; big[1] = 'P';
+    write(toc[1], &c, 1);
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    if (global != 8) return 7;
+    /* a second fork from the same process, and the child's child */
+    p = fork();
+    if (p < 0) return 8;
+    if (p == 0) {
+        pid_t q = fork();
+        if (q < 0) _exit(1);
+        if (q == 0) _exit(map[0] == 'm' ? 0 : 2);
+        _exit(wait_code(q) == 0 ? 0 : 3);
+    }
+    if (wait_code(p) != 0) return 9;
+    return 0;
+}
+
+/* MAP_SHARED|MAP_ANONYMOUS is one memory for the parent and the child. */
+static int shared(void) {
+    volatile int *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 1;
+    m[0] = 1;
+    pid_t p = fork();
+    if (p < 0) return 2;
+    if (p == 0) {
+        if (m[0] != 1) _exit(1);
+        m[0] = 2; m[1] = 3;
+        _exit(0);
+    }
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    if (m[0] != 2 || m[1] != 3) return 3;
+    /* and what the parent writes after is the child's to see */
+    int toc[2];
+    if (pipe(toc)) return 4;
+    p = fork();
+    if (p == 0) {
+        char c;
+        read(toc[0], &c, 1);
+        _exit(m[2] == 9 ? 0 : 1);
+    }
+    m[2] = 9;
+    write(toc[1], "x", 1);
+    return wait_code(p) == 0 ? 0 : 5;
+}
+
+/* A descriptor's offset is one for the parent and the child (an open file description). */
+static int offsets(void) {
+    int fd = open("fork-offsets.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 1;
+    if (write(fd, "abcdefghijklmnop", 16) != 16 || lseek(fd, 0, SEEK_SET) != 0) return 2;
+    pid_t p = fork();
+    if (p < 0) return 3;
+    if (p == 0) {
+        char b[2];
+        if (read(fd, b, 2) != 2 || memcmp(b, "ab", 2)) _exit(1);
+        _exit(0);
+    }
+    if (wait_code(p) != 0) return 4;
+    char b[2];
+    if (read(fd, b, 2) != 2 || memcmp(b, "cd", 2)) return 5; /* the child's read moved our offset */
+    if (lseek(fd, 10, SEEK_SET) != 10) return 6;
+    p = fork();
+    if (p == 0) {
+        char c;
+        if (read(fd, &c, 1) != 1 || c != 'k') _exit(1); /* and our seek moved the child's */
+        if (lseek(fd, 1, SEEK_SET) != 1) _exit(2);
+        _exit(0);
+    }
+    if (wait_code(p) != 0) return 7;
+    if (read(fd, b, 2) != 2 || memcmp(b, "bc", 2)) return 8; /* the child's seek moved ours */
+    /* the descriptor table is the child's own: a close there is not ours */
+    p = fork();
+    if (p == 0) { close(fd); _exit(0); }
+    if (wait_code(p) != 0) return 9;
+    if (read(fd, b, 2) != 2) return 10;
+    close(fd);
+    unlink("fork-offsets.txt");
+    return 0;
+}
+
+/* A child that is killed (blocked in a read, or running) goes without a trace: the suite looks at the job afterwards. */
+static int killed(void) {
+    int fds[2];
+    if (pipe(fds)) return 1;
+    char *m = mmap(NULL, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 2;
+    memset(m, 1, 64 * 4096);
+    pid_t blocked = fork();
+    if (blocked == 0) { char c; memset(m, 2, 64 * 4096); read(fds[0], &c, 1); _exit(0); }
+    pid_t spinning = fork();
+    if (spinning == 0) { for (volatile unsigned long i = 0;; i++) m[i % (64 * 4096)] = 3; }
+    if (blocked < 0 || spinning < 0) return 3;
+    usleep(100000);
+    if (kill(blocked, SIGKILL) || kill(spinning, SIGKILL)) return 4;
+    int st;
+    if (waitpid(blocked, &st, 0) != blocked || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 5;
+    if (waitpid(spinning, &st, 0) != spinning || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 6;
+    if (m[0] != 1) return 7;
+    /* a child left behind when the parent ends ends with it: this one is the suite's to find gone */
+    pid_t orphan = fork();
+    if (orphan == 0) { for (;;) usleep(1000); }
+    if (orphan < 0) return 8;
+    return 0;
+}
+
+static void *idle(void *a) { usleep(300000); return a; }
+
+/* A process with a second thread cannot be forked (SCHED-SMP-SPEC 5.9): ENOSYS, and nothing is left. */
+static int threaded(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, idle, NULL)) return 1;
+    errno = 0;
+    pid_t p = fork();
+    if (p != -1 || errno != ENOSYS) return 2;
+    pthread_join(t, NULL);
+    p = fork(); /* the thread is gone: a fork works again */
+    if (p == 0) _exit(0);
+    if (p < 0 || wait_code(p) != 0) return 3;
+    return 0;
+}
+
+/* At the job's page limit a fork is ENOMEM with nothing left behind, and works again once the memory is given back. The suite runs it in a job of the
+ * program's own pages and 2048 more. */
+static int limit(void) {
+    enum { PAGES = 1300 };
+    char *m = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 1;
+    for (int i = 0; i < PAGES; i++) m[i * 4096] = (char)(i + 1);
+    for (int round = 0; round < 3; round++) {
+        errno = 0;
+        pid_t p = fork();
+        if (p == 0) _exit(0);
+        if (p != -1 || errno != ENOMEM) return 2;
+    }
+    for (int i = 0; i < PAGES; i++)
+        if (m[i * 4096] != (char)(i + 1)) return 3;
+    if (munmap(m, PAGES * 4096)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5;
+    if (p == 0) _exit(0);
+    return wait_code(p) == 0 ? 0 : 6;
+}
+
+int fork_test(const char *which) {
+    if (!strcmp(which, "snapshot")) return snapshot();
+    if (!strcmp(which, "shared")) return shared();
+    if (!strcmp(which, "offsets")) return offsets();
+    if (!strcmp(which, "killed")) return killed();
+    if (!strcmp(which, "threaded")) return threaded();
+    if (!strcmp(which, "limit")) return limit();
+    return 90;
+}

@@ -11,7 +11,7 @@ error (`scripts/request_ids.py`).
 ## The mechanism
 
 - **The id is the transaction id.** Every protocol that has replies starts a request with `txid: u32`, chosen by the client and
-  unique among the requests it has outstanding on a connection (the client libraries count up from 1 per connection; a view that shares a connection, such as libc's, takes its own range, and a client must keep the ids it has outstanding distinct, which is all the table relies on). That is the
+  unique among the requests it has outstanding on a connection (the client libraries count up from 1 per connection; a view that shares a connection, such as libc's, takes its own range, and so does a `fork` child (S11-FORK: its requests on every connection it shares with its parent start at `(prefix << 16) | 1`, the prefix 16 bits taken from its pid, and `rt::fs` and the spawn channel use `channel_call`, which takes the reply of its own id and leaves the others for the one waiting for them), and a client must keep the ids it has outstanding distinct, which is all the table relies on). That is the
   request id; no protocol grew a field.
 - **A retry is the same request again, byte for byte, with bit 15 of its operation field set** (`proto::retry::RETRY`: bytes 4 and 5
   of every request header; no operation number is above 0x7fff). The retry carries **no handles**: the handles of the first

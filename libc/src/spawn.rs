@@ -63,6 +63,25 @@ fn register(pid: c_int, h: u64, done: Option<i32>) -> c_int {
     pid
 }
 
+/// A `fork` parent holds its child like a program it started: `waitpid`, `kill` and SIGCHLD see it by its process handle `h` and pid `pid`.
+pub fn adopt_child(pid: c_int, h: u64) {
+    register(pid, h, None);
+}
+
+/// In a `fork` child: it has no children (the handles it copied of its parent's are closed here, in its own table), no `vfork` is running, and its
+/// requests to the shell are numbered from a range of its own (`prefix`), since the channel is the parent's too.
+pub fn fork_child(prefix: u32) {
+    let old = core::mem::take(&mut *CHILDREN.lock());
+    for c in old {
+        if c.h != 0 {
+            sys::handle_close(c.h);
+        }
+    }
+    VFORK_ACTIVE.store(0, Ordering::Relaxed);
+    FORWARD_TO.store(0, Ordering::Relaxed);
+    NEXT_TX.store((prefix << 16) | 1, Ordering::Relaxed);
+}
+
 /// Have children ended since the last look? (Each end is reported once; the library posts SIGCHLD for it.)
 pub fn newly_exited() -> bool {
     let mut any = false;
@@ -161,6 +180,47 @@ fn status_errno(st: i32) -> c_int {
     }
 }
 
+/// One request to the shell and the reply to it: a `channel_call` (the kernel takes the reply with this request's transaction id and leaves the
+/// others for whoever waits for them: after a `fork` the parent and the child both hold this channel). Unanswered at the first half of `total_ms`
+/// the request is sent again, once, with the same id and the retry mark and no handles (they went with the first): the shell answers a request
+/// it already did with the first outcome and does nothing twice (OD189). The reply's bytes (at most 16) and its handle; on an error whether the
+/// request had left (its handles are then gone), and the `errno`.
+fn shell_call(
+    ch: u64,
+    req: &[u8],
+    hs: &[u64],
+    total_ms: u64,
+) -> Result<(Vec<u8>, Option<u64>), (c_int, bool)> {
+    let start = sys::clock_get();
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 1];
+    let call = |bytes: &[u8], hs: &[u64], until: u64, buf: &mut [u8; 16], got: &mut [u64; 1]| {
+        let args = rt::CallArgs {
+            req_bytes: bytes.as_ptr() as u64,
+            req_handles: hs.as_ptr() as u64,
+            req_nbytes: bytes.len() as u32,
+            req_nhandles: hs.len() as u32,
+            rep_bytes: buf.as_mut_ptr() as u64,
+            rep_handles: got.as_mut_ptr() as u64,
+            rep_max_bytes: buf.len() as u32,
+            rep_max_handles: 1,
+            deadline: until,
+        };
+        sys::channel_call(ch, &args)
+    };
+    let timed_out = rt::abi::status::Status::TimedOut.code();
+    let mut r = call(req, hs, start + total_ms / 2, &mut buf, &mut got);
+    if r.status == timed_out {
+        let again = proto::retry::marked(req);
+        r = call(&again, &[], start + total_ms, &mut buf, &mut got);
+    }
+    if r.status != 0 {
+        let sent = r.status == timed_out || r.status == rt::abi::status::Status::PeerClosed.code();
+        return Err((if r.status == timed_out { 110 } else { 5 }, sent));
+    }
+    Ok((buf[..r.a1.min(16)].to_vec(), (r.a2 == 1).then_some(got[0])))
+}
+
 /// Ask the shell to start `argv` with `env` and the three standard streams from `fds`; the process handle, or an `errno`.
 fn start(
     prog: &[u8],
@@ -222,54 +282,30 @@ fn start(
             return Err(7);
         }
     };
-    let w = sys::channel_write(ch, req.as_ptr(), req.len(), hs.as_ptr(), hs.len());
-    if w.status != 0 {
-        for &h in &hs {
-            sys::handle_close(h);
-        }
-        return Err(5);
-    }
-    // Unanswered at the half of the time, the request is sent again, once, with the same id, the retry mark and no handles (they
-    // went with the first): the shell answers a spawn it already did with the first outcome and starts nothing twice (OD189).
-    let start = sys::clock_get();
-    let deadline = start + 120_000;
-    let mut wait_until = start + 60_000;
-    let mut retried = false;
-    loop {
-        let wt = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until);
-        if wt.status != 0 {
-            if !retried {
-                retried = true;
-                wait_until = deadline;
-                let again = proto::retry::marked(&req);
-                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
-                    != 0
-                {
-                    return Err(5);
-                }
-                continue;
-            }
-            return Err(110); // ETIMEDOUT
-        }
-        let mut buf = [0u8; 16];
-        let mut h = [0u64; 1];
-        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), h.len());
-        if r.status != 0 {
-            return Err(5);
-        }
-        match proto::spawn::decode_reply(&buf[..r.a1]) {
-            Some((id, 0, pid)) if id == txid && r.a2 == 1 => return Ok((h[0], pid as c_int)),
+    match shell_call(ch, &req, &hs, 120_000) {
+        Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
+            Some((id, 0, pid)) if id == txid && h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
             Some((id, st, _)) if id == txid => {
-                for &x in &h[..r.a2] {
+                if let Some(x) = h {
                     sys::handle_close(x);
                 }
-                return Err(status_errno(st));
+                Err(status_errno(st))
             }
             _ => {
-                for &x in &h[..r.a2] {
+                if let Some(x) = h {
                     sys::handle_close(x);
                 }
+                Err(5)
             }
+        },
+        Err((e, sent)) => {
+            if !sent {
+                // E2BIG-like refusals before anything left: the duplicated handles were not sent
+                for &h in &hs {
+                    sys::handle_close(h);
+                }
+            }
+            Err(e)
         }
     }
 }
@@ -284,45 +320,18 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
     let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_signal(txid, pid as u32, sig as u32);
-    if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
-        return Err(3);
-    }
-    // (unanswered at the half of the time: sent again once with the same id and the retry mark; OD189)
-    let start = sys::clock_get();
-    let deadline = start + 30_000;
-    let mut wait_until = start + 15_000;
-    let mut retried = false;
-    loop {
-        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, wait_until).status != 0 {
-            if !retried {
-                retried = true;
-                wait_until = deadline;
-                let again = proto::retry::marked(&req);
-                if sys::channel_write(ch, again.as_ptr(), again.len(), core::ptr::null(), 0).status
-                    != 0
-                {
-                    return Err(3);
-                }
-                continue;
+    match shell_call(ch, &req, &[], 30_000) {
+        Ok((reply, h)) => {
+            if let Some(x) = h {
+                sys::handle_close(x);
             }
-            return Err(110);
-        }
-        let mut buf = [0u8; 16];
-        let mut h = [0u64; 1];
-        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), h.len());
-        if r.status != 0 {
-            return Err(5);
-        }
-        for &x in &h[..r.a2] {
-            sys::handle_close(x);
-        }
-        match proto::spawn::decode_reply(&buf[..r.a1]) {
-            Some((id, 0, _)) if id == txid => return Ok(()),
-            Some((id, st, _)) if id == txid => {
-                return Err(if st == ps::NOT_FOUND { 3 } else { 22 });
+            match proto::spawn::decode_reply(&reply) {
+                Some((id, 0, _)) if id == txid => Ok(()),
+                Some((id, st, _)) if id == txid => Err(if st == ps::NOT_FOUND { 3 } else { 22 }),
+                _ => Err(5),
             }
-            _ => {}
         }
+        Err((e, sent)) => Err(if sent { e } else { 3 }),
     }
 }
 
@@ -403,29 +412,19 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
     let _x = EXCHANGE.lock();
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
     let req = proto::spawn::encode_term(txid, what, value);
-    if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
-        return Err(25);
-    }
-    // (a terminal request is repeatable: the shell does it again, so it is not sent twice)
-    let deadline = sys::clock_get() + 30_000;
-    loop {
-        if sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, deadline).status != 0 {
-            return Err(110);
+    // (a terminal request is repeatable: the shell does it again, so a second send does no harm)
+    match shell_call(ch, &req, &[], 30_000) {
+        Ok((reply, h)) => {
+            if let Some(x) = h {
+                sys::handle_close(x);
+            }
+            match proto::spawn::decode_reply(&reply) {
+                Some((id, 0, v)) if id == txid => Ok(v),
+                Some((id, _, _)) if id == txid => Err(25),
+                _ => Err(5),
+            }
         }
-        let mut buf = [0u8; 16];
-        let mut h = [0u64; 1];
-        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), h.as_mut_ptr(), h.len());
-        if r.status != 0 {
-            return Err(5);
-        }
-        for &x in &h[..r.a2] {
-            sys::handle_close(x);
-        }
-        match proto::spawn::decode_reply(&buf[..r.a1]) {
-            Some((id, 0, v)) if id == txid => return Ok(v),
-            Some((id, _, _)) if id == txid => return Err(25),
-            _ => {}
-        }
+        Err((e, sent)) => Err(if sent { e } else { 25 }),
     }
 }
 

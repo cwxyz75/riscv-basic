@@ -159,6 +159,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/posix2.c"),
             Path::new(dir).join("../libc/tests/c/mmap.c"),
             Path::new(dir).join("../libc/tests/c/pts.c"),
+            Path::new(dir).join("../libc/tests/c/fork.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -197,7 +198,7 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
         std::fs::write(
             &w,
             format!(
-                "#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
+                "#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
                 src.display()
             ),
         )

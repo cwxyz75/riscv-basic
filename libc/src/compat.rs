@@ -458,6 +458,7 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
     match name {
         4 => crate::fd::MAX_FDS as core::ffi::c_long, // _SC_OPEN_MAX
         30 => 4096,                                   // _SC_PAGESIZE
+        2 => CLK_TCK as core::ffi::c_long,            // _SC_CLK_TCK
         _ => {
             crate::errno::set(22);
             -1
@@ -509,8 +510,9 @@ const PAGE: usize = 4096;
 const COMMIT_CHUNK: u64 = 1024 * 4096;
 
 /// The process's own handle, fetched once (every `process_self` call makes a new handle).
-fn my_process() -> Option<u64> {
-    static ME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn my_process() -> Option<u64> {
     let known = ME.load(core::sync::atomic::Ordering::Acquire);
     if known != 0 {
         return Some(known);
@@ -531,6 +533,31 @@ fn my_process() -> Option<u64> {
             rt::sys::handle_close(r.a1 as u64);
             Some(winner)
         }
+    }
+}
+
+/// What `fork` needs of the pieces table (S11-FORK): a copy of it, taken before the child is made (it allocates).
+pub(crate) fn pieces_for_fork() -> alloc::vec::Vec<mapcore::Piece> {
+    MAPS.lock().pieces.clone()
+}
+
+/// In a `fork` child: the handle to its parent's process this table cached is closed (it names the parent), and every anonymous private VMO the
+/// parent made a snapshot child of is now the child's own: the table's handle `old` (the parent's VMO) is closed in this process and replaced by
+/// `new` (a handle to the child's), in every piece that held it.
+pub(crate) fn fork_child_fix(remap: &[(u64, u64)]) {
+    let me = ME.swap(0, core::sync::atomic::Ordering::AcqRel);
+    if me != 0 {
+        rt::sys::handle_close(me);
+    }
+    let mut t = MAPS.lock();
+    for p in t.pieces.iter_mut() {
+        if let Some(&(_, new)) = remap.iter().find(|&&(old, _)| old == p.vmo && p.vmo != 0) {
+            p.vmo = new;
+        }
+    }
+    drop(t);
+    for &(old, _) in remap {
+        rt::sys::handle_close(old);
     }
 }
 
@@ -1440,6 +1467,7 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn _exit(code: c_int) -> ! {
     crate::spawn::vfork_child_exit(code);
+    crate::fd::release_all();
     rt::sys::exit(code)
 }
 
@@ -1961,7 +1989,6 @@ unsupported! {
     utime(a: *const c_char, b: *const c_void) -> c_int = -1;
     setsid() -> c_int = -1;
     getsid(a: c_int) -> c_int = -1;
-    fork() -> c_int = -1;
 }
 
 /// `getrusage`: the process's CPU time (AB6) as `ru_utime` (the kernel does not split user from system time); everything else zero.
@@ -1979,6 +2006,65 @@ pub unsafe extern "C" fn getrusage(_who: c_int, ru: *mut u8) -> c_int {
         (ru as *mut i64).add(1).write(usec);
     }
     0
+}
+
+/// Ticks per second of `times` and `_SC_CLK_TCK`.
+const CLK_TCK: u64 = 100;
+
+#[repr(C)]
+pub struct Tms {
+    utime: i64,
+    stime: i64,
+    cutime: i64,
+    cstime: i64,
+}
+
+/// `times`: the process's CPU time (AB6) as `tms_utime` (the kernel does not split user from system time), in `CLK_TCK` ticks; the return value is
+/// the ticks of the monotonic clock. The children's times (`tms_cutime`, `tms_cstime`) are 0: the C library does not collect what a waited child ran.
+#[no_mangle]
+pub unsafe extern "C" fn times(buf: *mut Tms) -> i64 {
+    if !buf.is_null() {
+        let ns = rt::sys::process_cpu_ns(rt::sys::process_self().a1 as u64).a1 as u64;
+        *buf = Tms {
+            utime: (ns / (1_000_000_000 / CLK_TCK)) as i64,
+            stime: 0,
+            cutime: 0,
+            cstime: 0,
+        };
+    }
+    (rt::sys::clock_get() * CLK_TCK / 1000) as i64
+}
+
+/// `getrlimit`: a process's limits are its job's, set by whoever made the job (`job_create`), not by the process: the descriptor table's size and
+/// the stack of the main thread are what they are, a core file is never written, everything else has no limit of the process's own.
+#[no_mangle]
+pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_int {
+    let v = match resource {
+        4 => 0,                         // RLIMIT_CORE
+        7 => crate::fd::MAX_FDS as u64, // RLIMIT_NOFILE
+        3 => 1024 * 1024,               // RLIMIT_STACK (the main thread's stack)
+        0 | 1 | 2 | 9 => u64::MAX,      // CPU, FSIZE, DATA, AS
+        _ => {
+            crate::errno::set(22);
+            return -1;
+        }
+    };
+    *rlim = [v, v];
+    0
+}
+
+/// `setrlimit`: asking for what `getrlimit` says is accepted (nothing changes); any other value is `EPERM`: only the job's maker can change a limit.
+#[no_mangle]
+pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const [u64; 2]) -> c_int {
+    let mut cur = [0u64; 2];
+    if getrlimit(resource, &mut cur) != 0 {
+        return -1;
+    }
+    if (*rlim)[0] == cur[0] && (*rlim)[1] == cur[1] {
+        return 0;
+    }
+    crate::errno::set(1);
+    -1
 }
 
 // ---- the user database: the session's own identity (USER, UID, GID, HOME in the environment) ----
