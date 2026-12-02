@@ -1691,8 +1691,28 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         _ => return None,
     };
 
-    cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
+    // (a call that holds no address space leaves the sync to the kernel's own, which takes every space's lock first: the sync reaches all of them, and
+    // another hart's copy may have set the flag at any moment)
+    if !call_holds_no_space(n) {
+        cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
+    }
     Some(r.map_err(e))
+}
+
+/// The calls of `proc_call` that touch no address space, so the kernel runs them with none of the address-space locks held (`kernel::user::calls`):
+/// they read and change the process table and the handle tables only. They must not run `cow_sync`, which reaches every space (`held_mut` panics
+/// without the lock: a hart that took a copy-on-write fault meanwhile set the flag, and a call of these found it set).
+pub fn call_holds_no_space(n: usize) -> bool {
+    matches!(
+        n,
+        nr::PROCESS_SELF
+            | nr::JOB_ROOT
+            | nr::RESOURCE_ROOT
+            | nr::DEBUG_ROOT
+            | nr::PROCESS_CLONE_HANDLES
+            | nr::PROCESS_INFO
+            | nr::THREAD_INFO
+    )
 }
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).

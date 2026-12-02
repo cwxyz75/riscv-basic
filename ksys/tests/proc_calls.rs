@@ -1431,6 +1431,52 @@ fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     );
 }
 
+/// The calls the kernel runs with no address-space lock (`ksys::call_holds_no_space`) must not run the copy sync, which reaches every address space
+/// (the lock of each is asserted by `held_mut`): the sync is the kernel's own, after the call, under every lock. A copy another hart took sets the flag
+/// at any moment, so a lock-free call that synced would panic (the CI failure of the posix-memory smoke: `process_clone_handles` in the shuffled boot).
+#[test]
+fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() {
+    let (mut w, _) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    // a store to the snapshotted page copies it: the log has an entry nobody synced
+    let t = w.procs.get_mut(&1).unwrap();
+    kcore::usercopy::copy_to_user_in(
+        t.aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA,
+        &[9],
+    )
+    .unwrap();
+    assert!(w.vmos.has_copies(), "a copy is owed a sync");
+    let calls = [
+        (nr::PROCESS_SELF, [0; 6]),
+        (nr::JOB_ROOT, [0; 6]),
+        (nr::RESOURCE_ROOT, [0; 6]),
+        (nr::DEBUG_ROOT, [0; 6]),
+        (nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
+        (nr::PROCESS_INFO, [ph1, 0, 0, 0, 0, 0]),
+        (nr::PROCESS_INFO, [ph1, 1, 0, 0, 0, 0]),
+        (nr::THREAD_INFO, [0, 1, 0, 0, 0, 0]),
+    ];
+    for (n, a) in calls {
+        assert!(ksys::call_holds_no_space(n), "call {n} holds no space");
+        let _ = w.call(n, a);
+        assert!(
+            w.vmos.has_copies(),
+            "call {n} left the log to the kernel's sync"
+        );
+    }
+    // (the log is applied by the kernel's own sync after the call, under every lock; not asserted here: COPY_PENDING is a process-wide flag that
+    // tests running in parallel clear)
+}
+
 #[test]
 fn a_snapshot_child_keeps_the_contents_as_they_were_and_the_source_write_protects_and_copies() {
     let (mut w, ph) = world();

@@ -782,16 +782,7 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
         }
     }
     // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none)
-    let _as = if matches!(
-        n,
-        nr::PROCESS_SELF
-            | nr::JOB_ROOT
-            | nr::RESOURCE_ROOT
-            | nr::DEBUG_ROOT
-            | nr::PROCESS_CLONE_HANDLES
-            | nr::PROCESS_INFO
-            | nr::THREAD_INFO
-    ) {
+    let _as = if ksys::call_holds_no_space(n) {
         AsLocks::none()
     } else {
         AsLocks::all(s).map_err(|e| (e, None, None))?
