@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: posix-memory
-blocked_by: [Q-PXM]
+blocked_by: []
 refs: [KERNEL-V1-SPEC, OS-ARCHITECTURE, S4-SPEC, FS-SPEC, USER-VIEW-SPEC, OD133, OD141, OD209, OD212, OD213, OD220, OD221, OD234, RCL0, TESTING, docs/prompts/posix-memory.md]
 ---
 

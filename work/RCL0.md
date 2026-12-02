@@ -1,13 +1,13 @@
 ---
 id: RCL0
 kind: slice
-title: The reclaim epic (umbrella): a pressure signal, the kernel drops clean file pages, a user-space memory policy, then optional swap
+title: The reclaim epic (umbrella): a pressure signal, the kernel drops clean file pages, a user-space memory policy, then the kernel half of optional swap
 area: kernel
 horizon: long
 complexity: H
 change_risk: H
 epic: reclaim
-blocked_by: [Q-RCL, PXM0]
+blocked_by: [PXM0]
 refs: [KERNEL-V1-SPEC, SCHED-SMP-SPEC, OS-ARCHITECTURE, S6-SPEC, FS-SPEC, OD135, OD153, OD187, OD192, OD209, OD216, OD223, OD233, PXM0, TESTING, docs/prompts/reclaim.md]
 ---
 
@@ -86,3 +86,10 @@ a smaller-RAM run, if one is needed to reach pressure fast, uses the small-RAM b
 ## Created by this plan (2026-12-01)
 
 Filed **Q-RCL**; made **T319** to **T325** and this umbrella.
+
+## Answers and scope (2026-12-01, OD236)
+
+`Q-RCL` is answered and the amendments are written (KERNEL-V1-SPEC, SCHED-SMP-SPEC, S6-SPEC, OS-ARCHITECTURE of 2026-12-01), so T319
+is done. **The swap implementation is deferred** (the owner: when the work returns to I/O and the file system, with the swap area a
+file on doofs whose extents are resolved at attach): **T325 leaves this epic**, and T324 is tested against a fake swap backend in the
+suite. The epic's last child is T324. `FZ1` (the freeze) follows this epic (OD235 (1)).

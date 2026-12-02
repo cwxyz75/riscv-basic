@@ -280,3 +280,11 @@ amplification under an `fsync` loop; full-volume behaviour; a shared misreading 
 
 Whether the commit interval is time or dirty-size driven first; whether `proto::blk` FUA is worth having if flush is trusted
 anyway; the exact `INDEX` right name and where it is granted; whether step 0 should be its own PR (recommended: yes); the manifest's format (S10); the goldfish RTC facts (section 7) are from memory.
+
+## Amendment 2026-12-01: file mappings and the file cache (Q-PXM 3, 4; OD235) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-01, answering Q-PXM and Q-RCL one question at a time: "Yes, (a)" and the like, and "that's all fine for now" to Q-RCL Q3, after the owner's statement that "we should be able to use swap, although it should not be required"); an agent may not amend a spec without it.**
+
+1. Section 13's shortcut "`GetVmo` on a disk file read-only or copied until Q4" ends: `GetVmo` is as the S4-SPEC amendment of the same date says.
+2. Section 1's non-goal "writable shared mappings of disk files (needs Q4)" and section 14's risk "writeback of mapped files (Q4)" are withdrawn: `fsd`'s cache is one pager VMO per file, `fsd` writes mapped pages back through the dirty tracking of KERNEL-V1-SPEC 4.4 (as amended 2026-12-01) on its commit interval, on `msync` and on `fsync`.
+3. F5's "charged to `fsd`'s own job with a cap until pager-backed VMOs (Q4) allow per-client charging" is replaced by the creator-pays rule of OD212: the cache is `fsd`'s, and `fsd` trims it when the pressure signal says LOW.
