@@ -533,16 +533,18 @@ pub mod syscall {
         EXCEPTION_RESUME = 97,
         /// `pager_create() -> (pager, channel)` (MM9).
         PAGER_CREATE = 103,
-        /// `pager_create_vmo(pager, key, bytes) -> vmo`.
+        /// `pager_create_vmo(pager, key, bytes, flags) -> vmo`; `flags` is `vmo_flags::RESIZABLE` or 0 (OD248).
         PAGER_CREATE_VMO = 104,
         /// `pager_supply(pager, vmo, offset, length, source, source_offset)`.
         PAGER_SUPPLY = 105,
         /// `pager_fail(pager, vmo, offset, length, status)`.
         PAGER_FAIL = 106,
-        /// Reserved for dirty tracking (MM9 names it, answers NOT_SUPPORTED).
+        /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)`: the runs of dirty pages (T317).
         PAGER_QUERY_DIRTY = 107,
-        /// Reserved for dirty tracking (MM9 names it, answers NOT_SUPPORTED).
+        /// `pager_writeback_done(pager, vmo, offset, length) -> pages`: the pages in transit are clean (T317).
         PAGER_WRITEBACK_DONE = 108,
+        /// `pager_writeback_begin(pager, vmo, offset, length) -> pages`: the dirty pages are in transit and write-protected (T317).
+        PAGER_WRITEBACK_BEGIN = 109,
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
@@ -620,7 +622,8 @@ pub mod pager {
     pub const REQUEST_BYTES: usize = 40;
     /// Read: supply these pages.
     pub const READ: u64 = 1;
-    /// Reserved for dirty tracking: write these pages back (not produced).
+    /// Write these pages back (T317): the VMO has gone dirty. Offset and length are the first run of dirty pages; a hint, sent when the first
+    /// page goes dirty since the pager last asked (`pager_query_dirty` of the whole VMO), never queued: the pager also asks on its own interval.
     pub const WRITEBACK: u64 = 2;
 }
 

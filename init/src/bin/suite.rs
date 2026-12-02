@@ -6219,6 +6219,9 @@ static PG_STOP: AtomicU32 = AtomicU32::new(0);
 static PG_SERVED: AtomicU32 = AtomicU32::new(0);
 static PG_BAD: AtomicU32 = AtomicU32::new(0);
 static PG_SEEN: AtomicU32 = AtomicU32::new(0);
+static PG_NOTICES: AtomicU32 = AtomicU32::new(0);
+static PG_NOTICE_OFF: AtomicU64 = AtomicU64::new(0);
+static PG_NOTICE_LEN: AtomicU64 = AtomicU64::new(0);
 const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
@@ -6237,6 +6240,13 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         }
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         let (key, off, len, kind) = (w(0), w(1), w(2), w(3));
+        // (T317: a request of kind WRITEBACK says the VMO has dirty pages; the server notes it and serves nothing)
+        if key == PG_KEY && kind == rt::abi::pager::WRITEBACK {
+            PG_NOTICE_OFF.store(off, Ordering::SeqCst);
+            PG_NOTICE_LEN.store(len, Ordering::SeqCst);
+            PG_NOTICES.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
         if key != PG_KEY || kind != rt::abi::pager::READ || len != 4096 || off % 4096 != 0 {
             PG_BAD.fetch_add(1, Ordering::SeqCst);
             continue;
@@ -6267,7 +6277,7 @@ fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096),
+        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
         "pager_create_vmo",
     )?
     .a1 as u64;
@@ -6503,32 +6513,226 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     Ok(())
 }
 
+/// The runs `pager_query_dirty` lists for the whole of `v`: (actual, avail, first run's byte offset and length).
+fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let mut out = [0u64; 4];
+    let r = ok(
+        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        "pager_query_dirty",
+    )?;
+    Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
+}
+
+/// T317: a store through a mapping of a pager's VMO makes the page dirty (the page is mapped read-only until then: the store takes a fault, which the
+/// kernel serves), and the pager is told; a writeback's begin puts it in transit and takes write away, so a store meanwhile makes it dirty again, which
+/// `pager_writeback_done` leaves so; a decommit keeps dirty pages; a RESIZABLE pager VMO is resized and the others are not.
+fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    PG_NOTICES.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO read-write"
+    );
+    let page2 = (PG_MAP + 2 * 4096) as *mut u8;
+    // a load: the page is asked for and served (it holds 2 + 1), and it is clean
+    // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, 16 pages; the access waits for the pager.
+    let first = unsafe { core::ptr::read_volatile(page2) };
+    ensure_eq!(first, 3, "page 2 holds 2 + 1");
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (0, 0, 0, 0),
+        "a page that was only read is clean"
+    );
+    ensure_eq!(PG_NOTICES.load(Ordering::SeqCst), 0, "and nobody was told");
+    // a store: the page is mapped read-only, so the store faults; the kernel makes the page dirty and the store goes through
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(page2, 0x41) };
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (1, 1, 2 * 4096, 4096),
+        "the stored page is dirty, as a run of one"
+    );
+    let deadline = sys::clock_get() + 500;
+    while PG_NOTICES.load(Ordering::SeqCst) == 0 {
+        ensure!(sys::clock_get() < deadline, "the pager was never told");
+        sys::thread_yield();
+    }
+    ensure_eq!(
+        (
+            PG_NOTICE_OFF.load(Ordering::SeqCst),
+            PG_NOTICE_LEN.load(Ordering::SeqCst)
+        ),
+        (2 * 4096, 4096),
+        "the notice names the dirty run"
+    );
+    // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        Some(S::BadState),
+        "a decommit keeps a dirty page"
+    );
+    // SAFETY: as above.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(page2) },
+        0x41,
+        "its bytes are still there"
+    );
+    // begin: the dirty page is in transit, and write is taken away from the mapping
+    let r = ok(
+        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+        "begin",
+    )?;
+    ensure_eq!(r.a1, 1, "one page went in transit");
+    ensure_eq!(
+        dirty_runs_of(pager, v)?.1,
+        0,
+        "a page in transit is not dirty"
+    );
+    // a store meanwhile: it faults again, and the page is dirty again
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(page2, 0x42) };
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (1, 1, 2 * 4096, 4096),
+        "a store during a writeback makes the page dirty again"
+    );
+    let r = ok(
+        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+        "done",
+    )?;
+    ensure_eq!(
+        r.a1,
+        0,
+        "done cleaned nothing: the page was stored to meanwhile"
+    );
+    ensure_eq!(dirty_runs_of(pager, v)?.1, 1, "and it is still dirty");
+    // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
+    ensure_eq!(
+        ok(
+            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+            "begin"
+        )?
+        .a1,
+        1,
+        "in transit again"
+    );
+    ensure_eq!(
+        ok(
+            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+            "done"
+        )?
+        .a1,
+        1,
+        "and clean"
+    );
+    ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        Some(S::Ok),
+        "a clean page may be decommitted"
+    );
+    // SAFETY: as above.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(page2) },
+        3,
+        "the pager served it again"
+    );
+    // the calls refuse what they should
+    ensure_eq!(
+        st(sys::pager_writeback_begin(
+            pager,
+            v,
+            0,
+            (PG_PAGES + 1) * 4096
+        )),
+        Some(S::InvalidArgs),
+        "past the end"
+    );
+    // a RESIZABLE pager VMO is resized (the one without the flag is not); a shrink drops the pages past the end
+    let r = ok(
+        sys::pager_create_vmo(pager, PG_KEY + 1, 8 * 4096, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable pager VMO",
+    )?;
+    let rv = r.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_set_size(rv, 2 * 4096)),
+        Some(S::Ok),
+        "shrink it"
+    );
+    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 2 * 4096, "its size");
+    ensure_eq!(st(sys::vmo_set_size(rv, 5 * 4096)), Some(S::Ok), "grow it");
+    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 5 * 4096, "its size");
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4096)),
+        Some(S::AccessDenied),
+        "one made without RESIZABLE keeps its size"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pager, PG_KEY, 4096, 2)),
+        Some(S::InvalidArgs),
+        "an unknown flag"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    ensure_eq!(
+        sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the pager thread ends"
+    );
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    for h in [v, mine, rv, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: the argument rows of the pager calls, the reserved dirty-tracking names, and PRIVATE children of a pager's VMO.
 fn pager_calls_check_their_arguments() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
     ensure_eq!(
-        st(sys::pager_create_vmo(BAD, 1, 4096)),
+        st(sys::pager_create_vmo(BAD, 1, 4096, 0)),
         Some(S::BadHandle),
         "bad pager handle"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(v, 1, 4096)),
+        st(sys::pager_create_vmo(v, 1, 4096, 0)),
         Some(S::WrongType),
         "a VMO is not a pager"
     );
     let weak = weaker(pager, Rights::DUPLICATE.0)?;
     ensure_eq!(
-        st(sys::pager_create_vmo(weak, 1, 4096)),
+        st(sys::pager_create_vmo(weak, 1, 4096, 0)),
         Some(S::AccessDenied),
         "no MANAGE"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 0)),
+        st(sys::pager_create_vmo(pager, 1, 0, 0)),
         Some(S::InvalidArgs),
         "zero bytes"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 100)),
+        st(sys::pager_create_vmo(pager, 1, 100, 0)),
         Some(S::InvalidArgs),
         "not a whole page"
     );
@@ -6561,14 +6765,31 @@ fn pager_calls_check_their_arguments() -> Outcome {
         "OK is not a failure"
     );
     ensure_eq!(
-        st(sys::pager_query_dirty()),
-        Some(S::NotSupported),
-        "dirty tracking is reserved"
+        st(sys::pager_query_dirty(
+            BAD,
+            v,
+            0,
+            4096,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::BadHandle),
+        "pager_query_dirty needs a pager"
     );
     ensure_eq!(
-        st(sys::pager_writeback_done()),
-        Some(S::NotSupported),
-        "writeback is reserved"
+        st(sys::pager_writeback_begin(pager, v, 1, 4096)),
+        Some(S::InvalidArgs),
+        "pager_writeback_begin: offset not aligned"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, v, 0, 0)),
+        Some(S::InvalidArgs),
+        "pager_writeback_done: an empty range"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, 0, 0, 4096)),
+        Some(S::BadHandle),
+        "pager_writeback_done needs a VMO"
     );
     // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
@@ -7589,7 +7810,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             let p = sys::pager_create();
             if p.status == 0 {
                 let (pager, chan) = (p.a1 as u64, p.a2 as u64);
-                let v = sys::pager_create_vmo(pager, 7, 4096);
+                let v = sys::pager_create_vmo(pager, 7, 4096, 0);
                 let src = sys::vmo_create(1);
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
@@ -30862,6 +31083,10 @@ pub fn app_main() -> i32 {
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",
             a_pager_serves_a_vmo_to_a_reader_in_another_process,
+        ),
+        (
+            "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it",
+            a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it,
         ),
         (
             "killing_a_reader_waiting_for_a_pager_leaks_nothing",

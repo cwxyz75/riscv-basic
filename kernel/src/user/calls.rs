@@ -62,8 +62,9 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
         nr::PAGER_CREATE => pager_create_call(),
         nr::PAGER_SUPPLY => pager_supply_call(a),
         nr::PAGER_FAIL => pager_fail_call(a),
-        // (dirty tracking is reserved: the names exist, the calls answer NOT_SUPPORTED, MM9)
-        nr::PAGER_QUERY_DIRTY | nr::PAGER_WRITEBACK_DONE => bad(Status::NotSupported),
+        nr::PAGER_QUERY_DIRTY => pager_query_dirty_call(a),
+        nr::PAGER_WRITEBACK_BEGIN => pager_writeback_begin_call(a),
+        nr::PAGER_WRITEBACK_DONE => pager_writeback_done_call(a),
         nr::THREAD_SUSPEND => thread_suspend_call(a),
         nr::THREAD_RESUME => thread_resume_call(a),
         nr::THREAD_READ_STATE => thread_state_call(a, false),
@@ -245,16 +246,30 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
         irq::without(|| {});
     })();
-    let ok = r.is_ok();
-    locked_state(|_| {
-        let mut mem = crate::vmofam::Session::call();
-        let f = mem.fam(call.id);
-        f.vmos.range_end(f.mm, f.jobs, call.id, ok)
-    });
+    // (T317: a pager's VMO kept its dirty pages: the clean ones went, and the call says BAD_STATE)
+    let kept = range_finish_call(call, r.is_ok());
     match r {
+        Ok(()) if kept => bad(Status::BadState),
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
+}
+
+/// The end of `vmo_range_call` (whether the call kept pages of a pager's VMO that were dirty): the VMO is no longer busy; for a shrink that ran to its end, the pages it took from a pager's VMO are not there to be
+/// supplied, so the waits for them end (T317). A frame of its own (KT13).
+#[inline(never)]
+fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
+    let kept = locked_state(|s| {
+        let mut mem = crate::vmofam::Session::call();
+        let f = mem.fam(call.id);
+        let kept = f.vmos.range_end(f.mm, f.jobs, call.id, ok);
+        if ok {
+            ksys::pager::pager_shrunk(s, &mut mem, call.id);
+        }
+        kept
+    });
+    super::waits::wake_pager_waiters();
+    kept
 }
 
 /// `process_map` and `process_clone_region` (T297, X4): a mapping of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built (and charged) a
@@ -753,10 +768,23 @@ pub(crate) fn cow_sync() {
     }
     // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
     crate::iommu::drain();
+    // (T317) a pager whose VMO went dirty is told: a hint written to its channel, once, never queued
+    if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        send_notices();
+    }
     if !kcore::aspace::COPY_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
     cow_sync_held();
+}
+
+/// Write the dirty notices that are owed (T317, `ksys::pager::pager_send_notices`). A frame of its own (KT13).
+#[inline(never)]
+fn send_notices() {
+    any_state(|s| {
+        let mut mem = crate::vmofam::Session::call();
+        ksys::pager::pager_send_notices(s, &mut mem);
+    });
 }
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
@@ -1068,6 +1096,50 @@ fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
     let _as = AsLocks::all(s)?;
     let mut mem = crate::vmofam::Session::call();
     ksys::pager::pager_supply(s, &mut mem, &mut KernelMachine::default(), me, a)
+}
+
+/// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317).
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
+    locked_state(|s| -> Reply {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        // (the caller's own space: the buffer is written, and a copy that faults is the caller's)
+        let _own = AsLocks::caller(s);
+        let (actual, avail) =
+            ksys::pager::pager_query_dirty(s, &mut crate::vmofam::Session::call(), me, a)
+                .map_err(|e| (e, None, None))?;
+        Ok((Some(actual), Some(avail)))
+    })
+}
+
+/// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317): every address space is held, as `pager_supply`'s: the write permission goes
+/// off every mapping of the pages, and the harts that ran them drop their translations, before the call answers.
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn pager_writeback_begin_call(a: [u64; 6]) -> Reply {
+    locked_state(|s| match pager_writeback_begin_locked(s, a) {
+        Ok(n) => Ok((Some(n), None)),
+        Err(e) => bad(e),
+    })
+}
+
+/// `pager_writeback_begin` under the object lock, every address space held.
+#[inline(never)]
+fn pager_writeback_begin_locked(s: &mut UserState, a: [u64; 6]) -> Result<u64, Status> {
+    let me = caller_pid(s)?;
+    let _as = AsLocks::all(s)?;
+    let mut mem = crate::vmofam::Session::call();
+    ksys::pager::pager_writeback_begin(s, &mut mem, &mut KernelMachine::default(), me, a)
+}
+
+/// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317).
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn pager_writeback_done_call(a: [u64; 6]) -> Reply {
+    locked_state(|s| -> Reply {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let n = ksys::pager::pager_writeback_done(s, &mut crate::vmofam::Session::call(), me, a)
+            .map_err(|e| (e, None, None))?;
+        Ok((Some(n), None))
+    })
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9).

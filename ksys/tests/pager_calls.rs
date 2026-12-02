@@ -436,3 +436,183 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
         w.tlb.asked
     );
 }
+
+/// T317: the dirty calls. A store makes a page dirty and the pager is told once; `pager_query_dirty` writes the runs to the caller's buffer;
+/// `pager_writeback_begin` write-protects every mapping and fences the harts of the spaces that held a dirty page (and only those); `done` makes the
+/// pages clean; a shrink ends the waits for the pages it took.
+#[test]
+fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_waits_of_a_shrink() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    let p2 = new_process(&mut w.mm, &kernel, 2);
+    ksys::put_process(&mut w.us.procs, 2, p2);
+    let (src, sh) = w.source(4, 7);
+    let _ = src;
+    let (pv, vh) = w.pager_vmo(5, 4);
+    w.vmos.set_resizable(pv);
+    w.supply(vh, 0, 4 * 4096, sh, 0).unwrap();
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    // process 1 maps the pager's VMO and stores to pages 1 and 2; process 2 maps it and only reads, after (a read of a dirty page maps it writable)
+    for (pid, harts) in [(1u64, [1usize, 2]), (2, [3, 4])] {
+        let p = w.us.procs.get_mut(&pid).unwrap();
+        for h in harts {
+            p.aspace.ran_on().note(h);
+        }
+        let a = p.aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 4, pv, 0, user_rw)
+            .unwrap();
+        for page in 0..4u64 {
+            let write = pid == 1 && (page == 1 || page == 2);
+            let access = if write { Access::Write } else { Access::Read };
+            a.handle_fault(
+                &mut w.mm,
+                &mut w.vmos,
+                &mut w.jobs,
+                0x50_0000 + page * 4096,
+                access,
+            )
+            .unwrap();
+        }
+    }
+    // the caller's buffer for the query: a page of its own
+    let buf = w.vmos.create(&mut w.jobs, 1);
+    {
+        let a = w.us.procs.get_mut(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x40_0000, 1, buf, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x40_0000,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    // the pager is told once, when the first page went dirty: the key, the first run, the kind WRITEBACK
+    pager_send_notices(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+    );
+    assert_eq!(
+        w.requests(),
+        vec![[5, 4096, 8192, abi::pager::WRITEBACK, 0]],
+        "one notice, for the run the store made"
+    );
+    pager_send_notices(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+    );
+    assert!(w.requests().is_empty(), "never twice");
+    // the query: one run, in bytes, and `avail` says how many there are
+    macro_rules! mem {
+        ($w:ident) => {
+            &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs)
+        };
+    }
+    let r = pager_query_dirty(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        [w.pager, vh, 0, 4 * 4096, 0x40_0000, 8],
+    );
+    assert_eq!(r, Ok((1, 1)));
+    let mut got = [0u8; 16];
+    w.vmos.read(&mut w.mm, buf, 0, &mut got).unwrap();
+    let words: Vec<u64> = got
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(words, vec![4096, 8192]);
+    // refused: a buffer that is not the caller's memory (nothing is changed), a VMO that is not this pager's range, an empty or unaligned range
+    assert!(pager_query_dirty(
+        &mut w.us,
+        mem!(w),
+        1,
+        [w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8]
+    )
+    .is_err());
+    assert_eq!(
+        pager_query_dirty(&mut w.us, mem!(w), 1, [w.pager, vh, 1, 4096, 0x40_0000, 8]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        pager_writeback_done(&mut w.us, mem!(w), 1, [w.pager, vh, 0, 0, 0, 0]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        pager_writeback_begin(
+            &mut w.us,
+            mem!(w),
+            &mut w.tlb,
+            1,
+            [w.pager, vh, 0, 5 * 4096, 0, 0]
+        ),
+        Err(Status::InvalidArgs),
+        "past the end"
+    );
+    // begin: two pages go in transit; the harts of each space that held a writable translation of them are fenced, one flush for each
+    w.tlb.asked.clear();
+    let moved = {
+        let (us, vmos, mm, jobs, tlb) =
+            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
+        pager_writeback_begin(
+            us,
+            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
+            tlb,
+            1,
+            [w.pager, vh, 0, 4 * 4096, 0, 0],
+        )
+    };
+    assert_eq!(moved, Ok(2));
+    assert_eq!(w.tlb.asked, vec![0b0000_0110, 0b0001_1000]);
+    // a begin with nothing dirty fences nobody
+    w.tlb.asked.clear();
+    let again = {
+        let (us, vmos, mm, jobs, tlb) =
+            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
+        pager_writeback_begin(
+            us,
+            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
+            tlb,
+            1,
+            [w.pager, vh, 0, 4 * 4096, 0, 0],
+        )
+    };
+    assert_eq!(again, Ok(0));
+    assert!(w.tlb.asked.is_empty());
+    // a store in process 1 now faults (write was taken away) and makes page 1 dirty again; done cleans the other one only
+    w.us.procs
+        .get_mut(&1)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000 + 4096,
+            Access::Write,
+        )
+        .unwrap();
+    assert_eq!(
+        pager_writeback_done(&mut w.us, mem!(w), 1, [w.pager, vh, 0, 4 * 4096, 0, 0]),
+        Ok(1)
+    );
+    // a shrink to two pages: the thread waiting for page 3 (a pager's page that cannot be supplied now) ends with a status
+    let (_, vh2) = w.pager_vmo(6, 4);
+    let id2 = w.vmos.create_pager_in(&mut w.jobs, 4, JobId::ROOT, 1, 6);
+    w.vmos.set_resizable(id2);
+    w.begin(9, id2, 3).unwrap();
+    assert_eq!(w.requests().len(), 1);
+    w.vmos.set_size(&mut w.mm, &mut w.jobs, id2, 2).unwrap();
+    pager_shrunk(&mut w.us, mem!(w), id2);
+    assert_eq!(w.woken(), vec![9]);
+    assert_eq!(pager_wait_end(&mut w.us, 9), Some(Err(Status::InvalidArgs)));
+    let _ = vh2;
+}

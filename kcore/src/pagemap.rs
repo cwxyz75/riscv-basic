@@ -124,6 +124,18 @@ fn new_slots() -> Option<alloc::boxed::Box<[u64]>> {
     Some(v.into_boxed_slice())
 }
 
+/// The state of a page of a pager's VMO (T317, KERNEL-V1-SPEC 4.4 as amended): **clean** when it is supplied, **dirty** once something wrote it
+/// (a store through a mapping, a `vmo_write`), **in transit** from the pager's `pager_writeback_begin` until its `pager_writeback_done`; a page
+/// written meanwhile is dirty again (NT's mapped page writer and Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`/`END` have the same three states: clean,
+/// dirty, and dirty-being-written). The two bits live in the page's leaf, so reclaim (T321) reads them with no mapping, a page takes no memory
+/// for its state, and a slot's encodings stay the three they were (a frame, `NONE`, `HOLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageState {
+    Clean,
+    Dirty,
+    Transit,
+}
+
 /// One chunk: 64 slots and how many of them are not `NONE` (a frame or a hole). A leaf with `used == 0` exists only where a removal kept it
 /// (`clear_keeping`).
 #[derive(Debug)]
@@ -131,6 +143,19 @@ struct Leaf {
     /// (a boxed slice filled in place, not a boxed array: the array would be built on the stack first, half a KiB, KT13)
     slots: alloc::boxed::Box<[u64]>,
     used: u8,
+    /// Bit `i` is set when the page in slot `i` is dirty (T317). Only a frame has a bit.
+    dirty: u64,
+    /// Bit `i` is set when the page in slot `i` is in transit: written back and not yet confirmed (T317). Never both bits of a slot.
+    transit: u64,
+}
+
+impl Leaf {
+    /// The bits of slot `slot` cleared (its frame went, or a new one came: the page is clean, whatever it was).
+    fn forget(&mut self, slot: usize) {
+        let m = !(1u64 << (slot & 63));
+        self.dirty &= m;
+        self.transit &= m;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +163,47 @@ pub struct PageMap {
     leaves: FMap<u64, Leaf>,
     /// Frames (not holes).
     len: usize,
+}
+
+/// The runs of dirty pages `PageMap::dirty_runs` is building: those written to the caller's buffer, those counted, and the one still open (its first
+/// page and the page after its last).
+struct Runs<'a> {
+    out: &'a mut [(u64, u64)],
+    written: usize,
+    total: usize,
+    open: Option<(u64, u64)>,
+}
+
+impl Runs<'_> {
+    /// The open run is over.
+    fn flush(&mut self) {
+        if let Some((a, b)) = self.open.take() {
+            if let Some(slot) = self.out.get_mut(self.written) {
+                *slot = (a, b.saturating_sub(a));
+                self.written = self.written.saturating_add(1);
+            }
+            self.total = self.total.saturating_add(1);
+        }
+    }
+
+    /// The dirty bits of leaf `key`, masked to the window: runs grow, join across leaves, and end at a clean page.
+    #[inline(never)]
+    fn leaf(&mut self, key: u64, bits: u64) {
+        for slot in 0..CHUNK {
+            let page = key.saturating_mul(CHUNK).saturating_add(slot);
+            if bits >> slot & 1 == 0 {
+                self.flush();
+                continue;
+            }
+            match self.open {
+                Some((a, next)) if next == page => self.open = Some((a, page.saturating_add(1))),
+                _ => {
+                    self.flush();
+                    self.open = Some((page, page.saturating_add(1)));
+                }
+            }
+        }
+    }
 }
 
 impl PageMap {
@@ -225,6 +291,7 @@ impl PageMap {
             return None;
         }
         let old = core::mem::replace(slot, HOLE);
+        leaf.forget((page % CHUNK) as usize);
         match Self::decode(old) {
             Entry::Frame(pfn) => {
                 self.len -= 1;
@@ -242,7 +309,15 @@ impl PageMap {
                 .reserve(1)
                 .map_err(|_| abi::status::Status::NoMemory)?;
             let slots = new_slots().ok_or(abi::status::Status::NoMemory)?;
-            self.leaves.insert_reserved(key, Leaf { slots, used: 0 });
+            self.leaves.insert_reserved(
+                key,
+                Leaf {
+                    slots,
+                    used: 0,
+                    dirty: 0,
+                    transit: 0,
+                },
+            );
         }
         if let Some(leaf) = self.leaves.get_mut(&key) {
             let slot = &mut leaf.slots[(page % CHUNK) as usize];
@@ -250,6 +325,7 @@ impl PageMap {
             let was_none = *slot == NONE;
             let is_frame = matches!(Self::decode(raw), Entry::Frame(_));
             *slot = raw;
+            leaf.forget((page % CHUNK) as usize);
             if was_none {
                 leaf.used += 1;
             }
@@ -260,6 +336,145 @@ impl PageMap {
             }
         }
         Ok(())
+    }
+
+    /// The state of the page at `page` (T317): `None` unless it has a frame. A VMO that is not a pager's never has a bit set, so its pages read `Clean`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn state(&self, page: u64) -> Option<PageState> {
+        let leaf = self.leaves.get(&(page / CHUNK))?;
+        let slot = (page % CHUNK) as usize;
+        let v = leaf.slots[slot];
+        if v == NONE || v == HOLE {
+            return None;
+        }
+        let bit = 1u64 << slot;
+        Some(if leaf.dirty & bit != 0 {
+            PageState::Dirty
+        } else if leaf.transit & bit != 0 {
+            PageState::Transit
+        } else {
+            PageState::Clean
+        })
+    }
+
+    /// The page was written: it is dirty now, whatever it was (a page in transit that is written meanwhile is dirty again, and `writeback_done` leaves
+    /// it so). Returns whether its state changed (it was not dirty); a page with no frame is left alone (false). Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn mark_dirty(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = (page % CHUNK) as usize;
+        let v = leaf.slots[slot];
+        if v == NONE || v == HOLE {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        let was = leaf.dirty & bit != 0;
+        leaf.dirty |= bit;
+        leaf.transit &= !bit;
+        !was
+    }
+
+    /// The bits of the pages `first .. end` that `leaf` (number `key`) holds, as a mask over its slots.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: lo < hi <= CHUNK = 64, so the shifts are below 64 and the range arithmetic cannot wrap
+    fn window(key: u64, first: u64, end: u64) -> u64 {
+        let base = key * CHUNK;
+        let lo = first.max(base) - base;
+        let hi = end.min(base + CHUNK) - base;
+        if hi <= lo {
+            return 0;
+        }
+        let upto = if hi >= 64 { u64::MAX } else { (1u64 << hi) - 1 };
+        upto & !((1u64 << lo) - 1)
+    }
+
+    /// Begin a writeback of the pages `first .. end`: each dirty page is in transit now. Returns how many changed. Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the key range is the leaves the page range touches
+    pub fn begin_writeback(&mut self, first: u64, end: u64) -> u64 {
+        if first >= end {
+            return 0;
+        }
+        let mut n = 0u64;
+        let mut at = first / CHUNK;
+        while let Some(key) = self.next_leaf(at, (end - 1) / CHUNK) {
+            if let Some(leaf) = self.leaves.get_mut(&key) {
+                let moved = leaf.dirty & Self::window(key, first, end);
+                leaf.dirty &= !moved;
+                leaf.transit |= moved;
+                n += u64::from(moved.count_ones());
+            }
+            at = key + 1;
+        }
+        n
+    }
+
+    /// The number of the first leaf from `at` to `last` (inclusive) that the map holds (a cursor: the leaves are mutated one at a time).
+    fn next_leaf(&self, at: u64, last: u64) -> Option<u64> {
+        if at > last {
+            return None;
+        }
+        self.leaves.range(at..=last).next().map(|(&k, _)| k)
+    }
+
+    /// End a writeback of the pages `first .. end`: each page still in transit is clean; a page written meanwhile (dirty again) stays dirty. Returns
+    /// how many became clean. Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `begin_writeback`
+    pub fn end_writeback(&mut self, first: u64, end: u64) -> u64 {
+        if first >= end {
+            return 0;
+        }
+        let mut n = 0u64;
+        let mut at = first / CHUNK;
+        while let Some(key) = self.next_leaf(at, (end - 1) / CHUNK) {
+            if let Some(leaf) = self.leaves.get_mut(&key) {
+                let moved = leaf.transit & Self::window(key, first, end);
+                leaf.transit &= !moved;
+                n += u64::from(moved.count_ones());
+            }
+            at = key + 1;
+        }
+        n
+    }
+
+    /// Is any page of `first .. end` dirty or in transit (a page that must not be dropped)? Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `begin_writeback`
+    pub fn any_unclean(&self, first: u64, end: u64) -> bool {
+        if first >= end {
+            return false;
+        }
+        self.leaves
+            .range(first / CHUNK..=(end - 1) / CHUNK)
+            .any(|(&key, leaf)| (leaf.dirty | leaf.transit) & Self::window(key, first, end) != 0)
+    }
+
+    /// How many pages of the map are dirty or in transit (a leak check, and what reclaim must skip).
+    pub fn unclean_count(&self) -> u64 {
+        self.leaves
+            .values()
+            .map(|l| u64::from((l.dirty | l.transit).count_ones()))
+            .sum()
+    }
+
+    /// The runs of dirty pages (not those in transit) inside `first .. end`, in order, as (first page, pages): up to `out.len()` of them go to `out`.
+    /// Returns (runs written, runs in all), so a caller whose buffer was short knows how many there were (Zircon's `actual` and `avail`). A run stops
+    /// at a page that is not dirty, and at the end of the window. The cost is the leaves the window touches. Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: first < end, so end - 1 does not wrap
+    pub fn dirty_runs(&self, first: u64, end: u64, out: &mut [(u64, u64)]) -> (usize, usize) {
+        if first >= end {
+            return (0, 0);
+        }
+        let mut runs = Runs {
+            out,
+            written: 0,
+            total: 0,
+            open: None,
+        };
+        for (&key, leaf) in self.leaves.range(first / CHUNK..=(end - 1) / CHUNK) {
+            runs.leaf(key, leaf.dirty & Self::window(key, first, end));
+        }
+        runs.flush();
+        (runs.written, runs.total)
     }
 
     /// The first page at or after `from` with an entry (a frame or a hole), and what it is (an allocation-free walk over the map).
@@ -353,6 +568,7 @@ impl PageMap {
             return Entry::None;
         }
         *slot = NONE;
+        leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         if v != HOLE {
@@ -380,6 +596,7 @@ impl PageMap {
             return None;
         }
         *slot = NONE;
+        leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
         self.len -= 1;

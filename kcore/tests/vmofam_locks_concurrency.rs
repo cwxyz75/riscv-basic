@@ -402,6 +402,9 @@ impl MemAccess<SharedMem> for Acc {
     fn copies(&mut self) -> Option<Sec<'_, SharedMem>> {
         None // (family A's copy log is synced by its writer, under A)
     }
+    fn notices(&mut self) -> Option<Sec<'_, SharedMem>> {
+        None // (no pager here)
+    }
 }
 
 /// The leaf with no frame operation: the setup's and the teardown's, which run alone.

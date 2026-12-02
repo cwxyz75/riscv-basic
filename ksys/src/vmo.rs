@@ -115,14 +115,19 @@ fn vmo_create_made<M: PhysMem>(
     Ok(id)
 }
 
-/// `pager_create_vmo(pager, key, bytes)`: a VMO whose pages the pager supplies (MM9); the memory is charged to the caller's job.
+/// `pager_create_vmo(pager, key, bytes, flags)`: a VMO whose pages the pager supplies (MM9); the memory is charged to the caller's job. `flags` is
+/// `RESIZABLE` or 0 (OD248, T317): a resizable one can be grown and shrunk with `vmo_set_size`, by a handle with RESIZE.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let pager = match ipc::pager_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    if a[2] == 0 || !a[2].is_multiple_of(4096) || a[2] > abi::user::TOP {
+    if a[2] == 0
+        || !a[2].is_multiple_of(4096)
+        || a[2] > abi::user::TOP
+        || a[3] & !abi::vmo_flags::RESIZABLE != 0
+    {
         return fail(Status::InvalidArgs);
     }
     let f = match c.mem.fresh() {
@@ -135,6 +140,9 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let id = f
         .vmos
         .create_pager_in(f.jobs, a[2] / 4096, c.job, pager, a[1]);
+    if a[3] & abi::vmo_flags::RESIZABLE != 0 {
+        f.vmos.set_resizable(id);
+    }
     vmo_publish(c, id, Rights::PAGER_VMO)
 }
 

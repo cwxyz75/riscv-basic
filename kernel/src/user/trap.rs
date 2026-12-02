@@ -1501,6 +1501,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PAGER_SUPPLY
         | nr::PAGER_FAIL
         | nr::PAGER_QUERY_DIRTY
+        | nr::PAGER_WRITEBACK_BEGIN
         | nr::PAGER_WRITEBACK_DONE => {
             // (T257: none of these runs in class N. `exception_resume`, `thread_resume` and `pager_fail` allocate nothing (`ksys/tests/allocfail.rs`
             // counts them), and what `exception_resume` refills afterwards is best effort; `pager_supply` is reportable, NO_MEMORY for a page index

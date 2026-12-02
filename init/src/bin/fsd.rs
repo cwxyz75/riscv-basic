@@ -88,7 +88,7 @@ fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
 
 impl Pages for Kernel {
     fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
-        let r = retry(|| sys::pager_create_vmo(self.pager, node, pages * PAGE))?;
+        let r = retry(|| sys::pager_create_vmo(self.pager, node, pages * PAGE, 0))?;
         self.vmos.insert(node, r.a1 as u64);
         Ok(())
     }
