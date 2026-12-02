@@ -208,8 +208,8 @@ def main():
          "a pipeline with a volume path")
     # a program that is not named in /etc/trusted gets no volume, and nothing named by the table leaks to it
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
-         "probe has no volume")
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
+         "probe has no volume (and its job has room for a process, OD247)")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
     step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
          "ns lists the shell's table")
@@ -308,7 +308,7 @@ def main():
     # confinement: `probe` has only a read-only working directory
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108",
                       b"write ./f: -3", b"clone: ok", b"clone all: -3", b"root: absent",
-                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe: nothing outside the working directory")
 
     # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
@@ -343,10 +343,10 @@ def main():
     if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
         fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
-    # limits (S4.5): a program is the only process of its job, runs at most four threads, and
+    # limits (S4.5): a program's job allows 256 processes, it runs at most 31 threads, and
     # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -15", b"bomb: threads: 31 then -15"],
-         "a process and thread bomb is refused")
+    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
+         "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
     # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
     s.prompt()
     s.p.stdin.write(b"free\n")
@@ -464,8 +464,9 @@ def main():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         hostdb = os.path.join(td, "m.db")
-        want = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
-        want += sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+        want1 = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
+        want2 = sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+        want = want1 + want2
     cmd = f"busybox hush -c 'sqlite3 /tmp/m.db \"{mm1}\"; sqlite3 /tmp/m.db \"{mm2}\"'\n"
     step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file mapped into memory, across processes")
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
@@ -473,8 +474,10 @@ def main():
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
     # ... with `PRAGMA mmap_size`: SQLite maps the file when it can and reads it when it cannot (a writable shared mapping of a disk file is ENODEV
     # until T317), so the answers are the host's either way; the transcript is the same as the /tmp one above
-    cmd = f"busybox hush -c 'busybox rm -f /mnt/store/m.db; sqlite3 /mnt/store/m.db \"{mm1}\"; sqlite3 /mnt/store/m.db \"{mm2}\"'\n"
-    step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database on the disk volume with mmap_size set, across processes")
+    # (two commands of the shell, not one of hush: `busybox` holds no volume and what it starts holds no more, so a hush could not open the disk)
+    for sql, w in ((mm1, want1), (mm2, want2)):
+        cmd = f"sqlite3 /mnt/store/m.db \"{sql}\"\n"
+        step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a database on the disk volume with mmap_size set, across processes")
     step(b"sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'\n", [b"$ sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'", b"6", b"ok"], "sqlite: it is still there, and intact")
     # GNU gzip, unmodified: it reads what the host's gzip wrote, and what it writes the host's zlib reads (the oracles)
     import gzip as pygz
@@ -785,10 +788,12 @@ def main():
         "echo x > /tmp/h; { read l; echo got $l; } < /tmp/h",
     ]
     import subprocess as sp
-    for script in hush_scripts:
+    # (twice: the NOMMU-free build has two shells, hush and ash as `busybox sh`, which fork: OD247 gives a program 256 processes)
+    for shname in ("hush", "sh"):
+      for script in hush_scripts:
         want = sp.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = "busybox hush -c '" + script.replace("'", "") + "'\n"
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: " + script)
+        send = f"busybox {shname} -c '" + script.replace("'", "") + "'\n"
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: " + script)
     # here-documents (T139): scripts with newlines, typed as ish strings (`\n` and `\t` are JSON escapes there)
     heredocs = [
         "cat <<EOF\\nhello $((1+2))\\nEOF\\n",
@@ -799,11 +804,12 @@ def main():
         "f() {\\n  if [ $1 = a ]; then\\n    echo is-a\\n  else\\n    echo not-a\\n  fi\\n}\\nf a\\nf b\\n",
         "for w in x y; do\\n  cat <<EOF\\nword $w\\nEOF\\ndone\\n",
     ]
-    for script in heredocs:
+    for shname in ("hush", "sh"):
+      for script in heredocs:
         real = script.replace("\\n", "\n").replace("\\t", "\t")
         want = sp.run(["/bin/sh", "-c", real], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = 'busybox hush -c "' + script + '"\n'
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: here-document script " + script[:30])
+        send = f'busybox {shname} -c "' + script + '"\n'
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: here-document script " + script[:30])
     # a program a subshell starts inherits the subshell's redirected output (an open file in the vfork child's table)
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)
@@ -840,7 +846,7 @@ def main():
     step(b"busybox env /bin/ls /\n", [b"$ busybox env /bin/ls /", b"/bin/ls: /: not found", b"[exit 1]"], "a trusted program started by an untrusted one gets no root")
     step(b"busybox env /bin/ls /mnt/store\n", [b"$ busybox env /bin/ls /mnt/store", b"/bin/ls: /mnt/store: not found", b"[exit 1]"], "... and no volume")
     step(b"busybox env /bin/probe\n", [b"$ busybox env /bin/probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "a child started by a program sees what a program started by the shell sees")
     # Ctrl-C ends the whole chain, not only the program the shell started
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")

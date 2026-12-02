@@ -10277,12 +10277,27 @@ fn ask_launcher(
     startup: &[u8],
     forward: &[u64],
 ) -> Result<(i32, Option<u64>), Detail> {
+    ask_launcher_for(ch, bi, txid, off, len, startup, forward, 0)
+}
+
+/// `ask_launcher` for a program whose job may hold `processes` processes (OD247; 0: the default).
+#[allow(clippy::too_many_arguments)]
+fn ask_launcher_for(
+    ch: u64,
+    bi: u64,
+    txid: u32,
+    off: u64,
+    len: u64,
+    startup: &[u8],
+    forward: &[u64],
+    processes: u16,
+) -> Result<(i32, Option<u64>), Detail> {
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     // Built by hand: the encoder refuses the invalid extents some tests need to send.
     let mut req = Vec::new();
     req.extend_from_slice(&txid.to_le_bytes());
     req.extend_from_slice(&1u16.to_le_bytes());
-    req.extend_from_slice(&0u16.to_le_bytes());
+    req.extend_from_slice(&processes.to_le_bytes());
     req.extend_from_slice(&off.to_le_bytes());
     req.extend_from_slice(&len.to_le_bytes());
     req.extend_from_slice(&(startup.len() as u32).to_le_bytes());
@@ -26640,6 +26655,121 @@ fn killing_a_fork_child_leaks_nothing() -> Outcome {
     Ok(())
 }
 
+/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is the
+/// default). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
+fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>), Detail> {
+    let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let out_child = weaker(
+        out_theirs,
+        Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
+    sys::handle_close(out_theirs);
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher_for(
+        ch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_child, slash.ch, dot.ch],
+        processes,
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let got = read_to_end(out_mine)?;
+    wait_ended(proc, 60_000)?;
+    let code = sys::process_info(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    job_settled(programs, 0, 0)?;
+    job_is(programs, 2, 0)?;
+    sys::handle_close(programs);
+    Ok((code, got))
+}
+
+/// "forks N errno E" as `ctest fork bomb` prints it.
+fn bomb_line(out: &[u8]) -> Result<(u64, u64), Detail> {
+    let text = core::str::from_utf8(out).map_err(|_| msg_at(line!()))?;
+    let mut w = text.split_whitespace();
+    let (a, n, b, e) = (w.next(), w.next(), w.next(), w.next());
+    ensure!(
+        a == Some("forks") && b == Some("errno"),
+        "ctest fork bomb printed {text:?}"
+    );
+    let n = n
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    let e = e
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    Ok((n, e))
+}
+
+/// OD247: a program the launcher starts has 256 processes by default, so it can `fork`, and what it forked ends with it (the job the launcher made
+/// for it is empty, with every page back).
+fn a_launcher_started_program_may_fork_and_its_children_end_with_it() -> Outcome {
+    let (code, _) = ctest_fork_via_launcher(b"killed", 0)?;
+    ensure_eq!(code, 0, "ctest fork killed exits 0 as a launcher program");
+    let (code, _) = ctest_fork_via_launcher(b"snapshot", 0)?;
+    ensure_eq!(code, 0, "ctest fork snapshot exits 0 as a launcher program");
+    Ok(())
+}
+
+/// OD247: a program whose request names one process (what a profile entry with `processes: 1` makes the shell send) gets `EAGAIN` from `fork`.
+fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
+    let (code, _) = ctest_fork_via_launcher(b"refused", 1)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork refused exits 0 (1: a fork was not EAGAIN, 2: the parent lost its memory)"
+    );
+    Ok(())
+}
+
+/// OD247: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`); a request above the
+/// ceiling is clamped to the default; and at the default the bomb stops at whichever limit of the job comes first: the job's 256 objects (each fork
+/// child costs the parent's job several, with its process, thread and the snapshots), which is reached before 256 processes (T328 revisits the numbers).
+fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 3)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 3");
+    ensure_eq!(bomb_line(&out)?, (2, 11), "two children, then EAGAIN");
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 40)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 40");
+    ensure_eq!(
+        bomb_line(&out)?,
+        (39, 11),
+        "the request's count, not a constant"
+    );
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 0)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 at the default");
+    let (n, e) = bomb_line(&out)?;
+    ensure!(e == 11 || e == 12, "refused with EAGAIN or ENOMEM, not {e}");
+    ensure!((16..255).contains(&n), "the bomb stopped after {n} forks: more than a few, and by the object quota before 256 processes");
+    let (code, out) = ctest_fork_via_launcher(b"bomb", u16::MAX)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 above the ceiling");
+    // (where the object quota stops it varies by a few forks with when each child's objects are given back)
+    let (n2, e2) = bomb_line(&out)?;
+    ensure!(
+        e2 == e && (16..255).contains(&n2),
+        "a count above 256 is the default: {n2} forks and errno {e2}, as {n} and {e}"
+    );
+    Ok(())
+}
+
 /// S11-FORK (SCHED-SMP-SPEC 5.9): a process with a second thread is refused `fork` with `ENOSYS`, and forks again once the thread is gone.
 fn fork_in_a_threaded_process_is_refused() -> Outcome {
     let code = ctest_fork_case(b"threaded", u64::MAX)?;
@@ -26661,8 +26791,8 @@ fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
 
 /// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
 /// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
-/// here and not in the shell test because a program the launcher starts has a job of one process (S4-SPEC 4.5b), which a `fork` has no room in; the
-/// job here has no limits. The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
+/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
+/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
 fn open_posix_fork_cases_match_the_host() -> Outcome {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
@@ -30589,6 +30719,18 @@ pub fn app_main() -> i32 {
         (
             "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
             a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not,
+        ),
+        (
+            "a_launcher_started_program_may_fork_and_its_children_end_with_it",
+            a_launcher_started_program_may_fork_and_its_children_end_with_it,
+        ),
+        (
+            "a_program_lowered_to_one_process_gets_eagain_from_fork",
+            a_program_lowered_to_one_process_gets_eagain_from_fork,
+        ),
+        (
+            "a_fork_bomb_stops_at_the_allowance",
+            a_fork_bomb_stops_at_the_allowance,
         ),
         (
             "job_limits_stop_a_process_bomb_and_usage_comes_back",

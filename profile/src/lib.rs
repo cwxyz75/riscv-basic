@@ -10,7 +10,8 @@
 //!   "home": "homes/alice",
 //!   "shell": "sh",
 //!   "env": { "EDITOR": "kilo" },
-//!   "programs": { "ls": { "root": true, "mounts": [ { "path": "/mnt/store", "volume": "store", "rights": "rw" } ] } },
+//!   "programs": { "ls": { "root": true, "mounts": [ { "path": "/mnt/store", "volume": "store", "rights": "rw" } ] },
+//!                 "untrusted": { "processes": 1 } },
 //!   "quota": { "memory_mib": 64, "processes": 32 },
 //!   "autologin": true,
 //!   "spawn": true }
@@ -20,7 +21,9 @@
 //! `system`: the spawn grant, OD118); false denies it for the whole session.
 //!
 //! `home` names the directory of the boot image that is `/home` in the session (until home volumes exist), `programs` replaces
-//! `/etc/trusted`: a program listed gets a read-only root if `root` is true and the listed volumes at the listed paths.
+//! `/etc/trusted`: a program listed gets a read-only root if `root` is true and the listed volumes at the listed paths. An entry may also
+//! carry `processes` (1 to 256): how many processes the program's job may hold. Every program has 256 (OD247) and an entry can only lower
+//! that; 1 keeps a program from ever starting another (`fork`, `posix_spawn`), and what a program starts has no more than it has.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -52,6 +55,9 @@ pub struct Grant {
     /// Gets a read-only root (`/`).
     pub root: bool,
     pub mounts: Vec<Mount>,
+    /// How many processes the program's job may hold (OD247): none is the default, `proto::launch::MAX_PROCESSES` (256); an entry can only lower
+    /// it (1 keeps the program from ever starting another). Never 0, never above the ceiling.
+    pub processes: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,13 +277,23 @@ impl Profile {
                         "each program is an object",
                     ));
                 };
-                only_keys(gm, &["root", "mounts"])?;
+                only_keys(gm, &["root", "mounts", "processes"])?;
                 let mut grant = Grant::default();
                 if let Some(r) = gm.get("root") {
                     match r {
                         Value::Bool(b) => grant.root = *b,
                         _ => return Err(ProfileError::Bad(String::from("root"), "true or false")),
                     }
+                }
+                if let Some(n) = gm.get("processes") {
+                    let n = uint_of("processes", n, u64::from(proto::launch::MAX_PROCESSES))?;
+                    if n == 0 {
+                        return Err(ProfileError::Bad(
+                            String::from("processes"),
+                            "at least 1 (1 keeps a program from starting another)",
+                        ));
+                    }
+                    grant.processes = Some(n as u16);
                 }
                 if let Some(ms) = gm.get("mounts") {
                     let Value::List(list) = ms else {
