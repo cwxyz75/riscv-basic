@@ -4805,8 +4805,8 @@ fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
     }
     ensure_eq!(
         st(sys::vmo_decommit(v, 0, 4096)),
-        Some(S::NotSupported),
-        "decommit"
+        Some(S::AccessDenied),
+        "decommit (the handle has no RESIZE)"
     );
     ensure_eq!(
         st(sys::vmo_set_size(v, 4 * MIB2)),
@@ -4863,16 +4863,19 @@ fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
         Some(S::Ok),
         "clone SHARE"
     );
+    // (into a process of its own: the first clone left a region at `at` in `p`)
+    let q = proc_create()?;
     ensure_eq!(
         st(sys::process_clone_region(
             me,
-            p,
+            q,
             at,
             rt::abi::clone_mode::SNAPSHOT
         )),
         Some(S::NotSupported),
         "clone SNAPSHOT"
     );
+    sys::handle_close(q);
     ensure_eq!(
         st(sys::process_unmap_range(me, at + MIB2, MIB2)),
         Some(S::Ok),
