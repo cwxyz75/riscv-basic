@@ -1,5 +1,5 @@
 //! The memory filesystem's tree (S4-SPEC section 7), with no I/O: directories as ordered
-//! maps, files as byte vectors, boot-image files as read-only `(offset, length)` extents,
+//! maps, files whose bytes live in a `Store` (the heap's chunks, or a VMO per file, T16), boot-image files as read-only `(offset, length)` extents,
 //! quota accounting, read-only subtrees, and reference counts so a node that is unlinked while
 //! a connection has it open lives on until the last connection lets go. `no_std`,
 //! `forbid(unsafe_code)`, host-tested against an independent path-keyed model.
@@ -13,8 +13,12 @@
 
 extern crate alloc;
 
+mod store;
+
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+pub use store::{ChunkStore, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
 
 pub type NodeId = u32;
 
@@ -194,14 +198,8 @@ pub enum Error {
     BadValue,
     /// A symlink target that is malformed, absolute, or could climb above the connection root.
     BadTarget,
-}
-
-/// File contents: fixed-size chunks, so a file holds (about) the bytes it counts. One growing
-/// `Vec` either doubled its capacity (twice the counted memory) or, grown exactly, copied the
-/// whole file on every append and needed old plus new at once.
-struct Blob {
-    len: usize,
-    chunks: Vec<alloc::boxed::Box<[u8]>>,
+    /// A shrink the store refuses because a process holds the tail of the file mapped (NT's `STATUS_USER_MAPPED_FILE`, T16).
+    Busy,
 }
 
 /// Owners alive at once: the table of owners is `max_nodes` plus this (a living owner is held by a connection or by a living owner under
@@ -211,99 +209,39 @@ pub const OWNER_SPARE: usize = 1024;
 /// The owner of nodes made when the owner asked for is gone: it has no room, and nothing is charged to it.
 const NO_OWNER: OwnerId = OwnerId::MAX;
 
-/// Bytes per chunk.
-const CHUNK: usize = 16 * 1024;
-
 /// What a file of `len` bytes holds: whole chunks. Every owner's quota counts this, not the length (T294: a one-byte file holds a chunk, and
 /// the server's memory is what it holds). `Limits::max_bytes` stays a count of lengths, as doofs's is.
 fn held(len: usize) -> usize {
     len.div_ceil(CHUNK).saturating_mul(CHUNK)
 }
 
-impl Blob {
-    fn new() -> Blob {
-        Blob {
-            len: 0,
-            chunks: Vec::new(),
-        }
-    }
-
-    /// Heap bytes held.
-    fn capacity(&self) -> usize {
-        self.chunks.len() * CHUNK
-    }
-
-    fn read(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
-        let start = offset.min(self.len);
-        let end = start.saturating_add(len).min(self.len);
-        let mut out = Vec::new();
-        out.try_reserve_exact(end - start).ok()?;
-        let mut at = start;
-        while at < end {
-            let (c, o) = (at / CHUNK, at % CHUNK);
-            let n = (CHUNK - o).min(end - at);
-            out.extend_from_slice(&self.chunks[c][o..o + n]);
-            at += n;
-        }
-        Some(out)
-    }
-
-    /// Copy `data` in at `offset` (the blob is already long enough).
-    fn write_at(&mut self, offset: usize, data: &[u8]) {
-        let mut at = offset;
-        let mut rest = data;
-        while !rest.is_empty() {
-            let (c, o) = (at / CHUNK, at % CHUNK);
-            let n = (CHUNK - o).min(rest.len());
-            self.chunks[c][o..o + n].copy_from_slice(&rest[..n]);
-            at += n;
-            rest = &rest[n..];
-        }
-    }
-
-    /// Grow to `new_len` (zero-filled) or shrink. `Err` if memory ran out, with nothing changed.
-    fn resize(&mut self, new_len: usize) -> Result<(), ()> {
-        let need = new_len.div_ceil(CHUNK);
-        if need > self.chunks.len() {
-            self.chunks
-                .try_reserve_exact(need - self.chunks.len())
-                .map_err(|_| ())?;
-            let mut fresh: Vec<alloc::boxed::Box<[u8]>> = Vec::new();
-            fresh
-                .try_reserve_exact(need - self.chunks.len())
-                .map_err(|_| ())?;
-            for _ in self.chunks.len()..need {
-                let mut c: Vec<u8> = Vec::new();
-                c.try_reserve_exact(CHUNK).map_err(|_| ())?;
-                c.resize(CHUNK, 0);
-                fresh.push(c.into_boxed_slice());
-            }
-            self.chunks.extend(fresh);
-        } else {
-            self.chunks.truncate(need);
-            // the unused tail of the last chunk must read as zeros if the file grows again
-            if !new_len.is_multiple_of(CHUNK) {
-                if let Some(last) = self.chunks.last_mut() {
-                    last[new_len % CHUNK..].fill(0);
-                }
-            }
-        }
-        self.len = new_len;
-        Ok(())
+/// `held`, for a file a store object of which has been handed out: at least one chunk.
+fn held_of(len: usize, pinned: bool) -> usize {
+    if pinned {
+        held(len).max(CHUNK)
+    } else {
+        held(len)
     }
 }
 
-enum Data {
-    File(Blob),
+enum Data<F> {
+    /// A regular file: its length, and what its store keeps of it.
+    File {
+        len: usize,
+        file: F,
+    },
     Dir(BTreeMap<Vec<u8>, NodeId>),
-    Image { offset: u64, len: u64 },
+    Image {
+        offset: u64,
+        len: u64,
+    },
     Symlink(Vec<u8>),
 }
 
-struct Node {
+struct Node<F> {
     /// Name length plus overhead, charged to `max_meta` while the node lives.
     cost: usize,
-    data: Data,
+    data: Data<F>,
     /// Directory entries that name this node (0 once unlinked, 1 while linked).
     links: u32,
     /// Open connections holding this node.
@@ -319,11 +257,15 @@ struct Node {
     attr_cost: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
     owner: OwnerId,
+    /// A handle to the file's store object has been handed out (`share_file`): the file then holds, and is charged, at least one chunk, so a
+    /// client cannot hold a store object per empty file for nothing (the object costs the server memory whatever the file's length).
+    pinned: bool,
 }
 
-pub struct Fs {
+pub struct Fs<S: Store = ChunkStore> {
     limits: Limits,
-    nodes: Vec<Option<Node>>,
+    store: S,
+    nodes: Vec<Option<Node<S::File>>>,
     free: Vec<NodeId>,
     live: usize,
     bytes: usize,
@@ -339,6 +281,13 @@ pub struct Fs {
     actor: OwnerId,
 }
 
+fn store_error(e: StoreError) -> Error {
+    match e {
+        StoreError::NoMemory => Error::Quota,
+        StoreError::Busy => Error::Busy,
+    }
+}
+
 /// The file-system error for a name the rule refuses.
 pub fn name_error(e: proto::file::PathError) -> Error {
     match e {
@@ -351,8 +300,14 @@ fn check_name(n: &[u8]) -> Result<(), Error> {
     proto::file::valid_name(n).map_err(name_error)
 }
 
-impl Fs {
+impl Fs<ChunkStore> {
     pub fn new(limits: Limits) -> Fs {
+        Fs::with_store(limits, ChunkStore)
+    }
+}
+
+impl<S: Store> Fs<S> {
+    pub fn with_store(limits: Limits, store: S) -> Fs<S> {
         let root = Node {
             data: Data::Dir(BTreeMap::new()),
             links: 1,
@@ -364,6 +319,7 @@ impl Fs {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: ROOT_OWNER,
+            pinned: false,
         };
         let owners = alloc::vec![(
             ROOT_OWNER,
@@ -377,6 +333,7 @@ impl Fs {
         )];
         Fs {
             limits,
+            store,
             nodes: alloc::vec![Some(root)],
             free: Vec::new(),
             live: 1,
@@ -588,20 +545,20 @@ impl Fs {
             .iter()
             .flatten()
             .map(|n| match &n.data {
-                Data::File(b) => b.capacity(),
+                Data::File { file, .. } => self.store.capacity(file),
                 _ => 0,
             })
             .sum()
     }
 
-    fn node(&self, id: NodeId) -> Result<&Node, Error> {
+    fn node(&self, id: NodeId) -> Result<&Node<S::File>, Error> {
         self.nodes
             .get(id as usize)
             .and_then(|n| n.as_ref())
             .ok_or(Error::NotFound)
     }
 
-    fn node_mut(&mut self, id: NodeId) -> Result<&mut Node, Error> {
+    fn node_mut(&mut self, id: NodeId) -> Result<&mut Node<S::File>, Error> {
         self.nodes
             .get_mut(id as usize)
             .and_then(|n| n.as_mut())
@@ -610,7 +567,7 @@ impl Fs {
 
     pub fn kind(&self, id: NodeId) -> Result<Kind, Error> {
         Ok(match self.node(id)?.data {
-            Data::File(_) => Kind::File,
+            Data::File { .. } => Kind::File,
             Data::Dir(_) => Kind::Dir,
             Data::Image { .. } => Kind::Image,
             Data::Symlink(_) => Kind::Symlink,
@@ -620,7 +577,7 @@ impl Fs {
     /// Size of a file or image extent in bytes (a directory has the number of its entries).
     pub fn size(&self, id: NodeId) -> Result<u64, Error> {
         Ok(match &self.node(id)?.data {
-            Data::File(b) => b.len as u64,
+            Data::File { len, .. } => *len as u64,
             Data::Dir(m) => m.len() as u64,
             Data::Image { len, .. } => *len,
             Data::Symlink(t) => t.len() as u64,
@@ -661,7 +618,7 @@ impl Fs {
         &mut self,
         dir: NodeId,
         name: &[u8],
-        data: Data,
+        data: Data<S::File>,
         extra: usize,
     ) -> Result<NodeId, Error> {
         check_name(name)?;
@@ -699,6 +656,7 @@ impl Fs {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: self.actor,
+            pinned: false,
         };
         let id = if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Some(node);
@@ -720,7 +678,8 @@ impl Fs {
     }
 
     pub fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, Error> {
-        self.insert(dir, name, Data::File(Blob::new()), 0)
+        let file = self.store.new_file();
+        self.insert(dir, name, Data::File { len: 0, file }, 0)
     }
 
     pub fn mkdir(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, Error> {
@@ -744,7 +703,7 @@ impl Fs {
         match self.node(id)?.data {
             Data::Image { offset, len } => Ok((offset, len)),
             Data::Dir(_) => Err(Error::IsDirectory),
-            Data::File(_) | Data::Symlink(_) => Err(Error::NotFound),
+            Data::File { .. } | Data::Symlink(_) => Err(Error::NotFound),
         }
     }
 
@@ -907,12 +866,11 @@ impl Fs {
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
                 self.meta -= n.cost + n.attr_cost;
-                if let Data::File(b) = &n.data {
-                    self.owner_credit(n.owner, held(b.len));
-                }
-                match &n.data {
-                    Data::File(b) => {
-                        self.bytes -= b.len;
+                match n.data {
+                    Data::File { len, file } => {
+                        self.owner_credit(n.owner, held_of(len, n.pinned));
+                        self.bytes -= len;
+                        self.store.discard(file, len);
                     }
                     // Defence in depth: whatever a dying directory still names dies with it.
                     Data::Dir(m) => {
@@ -934,8 +892,14 @@ impl Fs {
     /// Up to `len` bytes of a file at `offset` (fewer at the end; empty past it).
     pub fn read(&self, id: NodeId, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         match &self.node(id)?.data {
-            Data::File(b) => b
-                .read(usize::try_from(offset).unwrap_or(usize::MAX), len)
+            Data::File { len: flen, file } => self
+                .store
+                .read(
+                    file,
+                    *flen,
+                    usize::try_from(offset).unwrap_or(usize::MAX),
+                    len,
+                )
                 .ok_or(Error::Quota),
             Data::Dir(_) => Err(Error::IsDirectory),
             Data::Image { .. } => Err(Error::ReadOnly),
@@ -950,12 +914,12 @@ impl Fs {
             .checked_add(data.len() as u64)
             .ok_or(Error::BadRange)?;
         let n = self.node(id)?;
-        match &n.data {
+        let old_len = match &n.data {
             Data::Dir(_) => return Err(Error::IsDirectory),
             Data::Image { .. } => return Err(Error::ReadOnly),
             Data::Symlink(_) => return Err(Error::Invalid),
-            Data::File(_) => {}
-        }
+            Data::File { len, .. } => *len,
+        };
         if n.readonly {
             return Err(Error::ReadOnly);
         }
@@ -966,11 +930,19 @@ impl Fs {
         self.resize_for(id, end)?;
         let offset = offset as usize;
         let now = self.now;
-        let node = self.node_mut(id)?;
-        node.mtime = now;
-        if let Data::File(b) = &mut node.data {
-            b.write_at(offset, data);
+        let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
+            return Err(Error::NotFound);
+        };
+        let written = match &mut node.data {
+            Data::File { len, file } => self.store.write(file, *len, offset, data),
+            _ => Ok(()),
+        };
+        if let Err(e) = written {
+            // (a store that has the room it was just given does not fail here; if it does, the file goes back to its old length when it can)
+            let _ = self.shrink_to(id, old_len);
+            return Err(store_error(e));
         }
+        self.node_mut(id)?.mtime = now;
         Ok(data.len())
     }
 
@@ -981,7 +953,7 @@ impl Fs {
             Data::Dir(_) => return Err(Error::IsDirectory),
             Data::Image { .. } => return Err(Error::ReadOnly),
             Data::Symlink(_) => return Err(Error::Invalid),
-            Data::File(_) => {}
+            Data::File { .. } => {}
         }
         if n.readonly {
             return Err(Error::ReadOnly);
@@ -991,29 +963,43 @@ impl Fs {
             return Err(Error::TooBig);
         }
         let cur = match &self.node(id)?.data {
-            Data::File(b) => b.len,
+            Data::File { len, .. } => *len,
             _ => 0,
         };
         let now = self.now;
         if size > cur {
             self.resize_for(id, size)?;
         } else {
-            if let Data::File(b) = &mut self.node_mut(id)?.data {
-                let _ = b.resize(size); // shrinking frees; it cannot fail
-            }
-            self.bytes -= cur - size;
-            let back = held(cur) - held(size);
-            let owner = self.node(id)?.owner;
-            self.owner_credit(owner, back);
+            self.shrink_to(id, size)?;
         }
         self.node_mut(id)?.mtime = now;
+        Ok(())
+    }
+
+    /// Shorten the file to `size` (at most its length): the store first (it may refuse, `Busy`), then the counts.
+    fn shrink_to(&mut self, id: NodeId, size: usize) -> Result<(), Error> {
+        let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
+            return Err(Error::NotFound);
+        };
+        let (owner, pinned) = (node.owner, node.pinned);
+        let Data::File { len, file } = &mut node.data else {
+            return Err(Error::IsDirectory);
+        };
+        let cur = *len;
+        if size >= cur {
+            return Ok(());
+        }
+        self.store.resize(file, cur, size).map_err(store_error)?;
+        *len = size;
+        self.bytes -= cur - size;
+        self.owner_credit(owner, held_of(cur, pinned) - held_of(size, pinned));
         Ok(())
     }
 
     /// Grow the file to at least `new_len` bytes, checking limits before changing anything.
     fn resize_for(&mut self, id: NodeId, new_len: usize) -> Result<(), Error> {
         let cur = match &self.node(id)?.data {
-            Data::File(b) => b.len,
+            Data::File { len, .. } => *len,
             _ => return Err(Error::IsDirectory),
         };
         if new_len <= cur {
@@ -1026,17 +1012,80 @@ impl Fs {
             return Err(Error::Quota);
         }
         // the owner of the file pays, and so does every owner above it: for the whole chunks the file holds (T294), not its length
-        let grow = held(new_len) - held(cur);
+        let pinned = self.node(id)?.pinned;
+        let grow = held_of(new_len, pinned) - held_of(cur, pinned);
         let owner = self.node(id)?.owner;
         if !self.owner_room(owner, grow) {
             return Err(Error::Quota);
         }
-        if let Data::File(b) = &mut self.node_mut(id)?.data {
-            b.resize(new_len).map_err(|_| Error::Quota)?;
+        if let Some(Some(node)) = self.nodes.get_mut(id as usize) {
+            if let Data::File { len, file } = &mut node.data {
+                self.store.resize(file, cur, new_len).map_err(store_error)?;
+                *len = new_len;
+            }
         }
         self.bytes += new_len - cur;
         self.owner_charge(owner, grow);
         Ok(())
+    }
+
+    /// Hand out the store's own object for file `id` (`GetVmo`, T16): `f` gets the store and the file's record and length and makes or finds the
+    /// object. From the first call on the file is **pinned**: it holds, and its owner is charged, at least one chunk (`Quota` and nothing
+    /// done when the owner has no room), credited when the node goes. `Err(IsDirectory)` for anything that is not a regular file (an image
+    /// file's extent is `image_extent`).
+    pub fn share_file<R>(
+        &mut self,
+        id: NodeId,
+        f: impl FnOnce(&mut S, &mut S::File, usize) -> Result<R, StoreError>,
+    ) -> Result<R, Error> {
+        let node = self.node(id)?;
+        let (owner, pinned) = (node.owner, node.pinned);
+        let len = match &node.data {
+            Data::File { len, .. } => *len,
+            Data::Dir(_) => return Err(Error::IsDirectory),
+            _ => return Err(Error::Invalid),
+        };
+        let grow = held_of(len, true) - held_of(len, pinned);
+        if grow > 0 && !self.owner_room(owner, grow) {
+            return Err(Error::Quota);
+        }
+        let Some(Some(Node {
+            data: Data::File { file, .. },
+            ..
+        })) = self.nodes.get_mut(id as usize)
+        else {
+            return Err(Error::NotFound);
+        };
+        let r = f(&mut self.store, file, len).map_err(store_error)?;
+        if grow > 0 {
+            self.owner_charge(owner, grow);
+        }
+        if let Some(Some(node)) = self.nodes.get_mut(id as usize) {
+            node.pinned = true;
+        }
+        Ok(r)
+    }
+
+    /// The store itself (a server's own view of what it holds).
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Every regular file's node, length and store record (a server's audit; the tests').
+    pub fn for_each_file(&self, mut f: impl FnMut(NodeId, usize, &S::File)) {
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Some(Node {
+                data: Data::File { len, file },
+                ..
+            }) = n
+            {
+                f(i as NodeId, *len, file);
+            }
+        }
+    }
+
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     // ------------------------------------------------------------------------------------------------ step 0 (FS-SPEC 9.1)

@@ -176,8 +176,9 @@ fn errno_of(status: i32) -> c_int {
         ps::SYMLINK | LOOP => 40, // ELOOP
         ps::BAD_TARGET => 22, // EINVAL: a link target the server refuses
         -3 => 13,           // EACCES
-        -5 | -15 => 12,     // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        _ => 5,             // EIO
+        -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
+        -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
+        _ => 5,    // EIO
     }
 }
 

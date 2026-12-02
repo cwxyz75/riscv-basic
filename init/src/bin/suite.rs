@@ -12649,7 +12649,7 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         "and it runs"
     );
     wait_ended(proc.ok_or_else(|| msg_at(line!()))?, 2000)?;
-    // only image files have a VMO
+    // (the boot-image files' VMOs are read-only children of the image)
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
@@ -12668,10 +12668,14 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     let mut mine = tmp
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
+    // (a file of /tmp has a VMO of its own too since T16: its tests are below)
+    let (mv, _, mlen) = mine.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(mlen, 0, "an empty file has an empty VMO");
+    sys::handle_close(mv);
     ensure_eq!(
-        code(mine.get_vmo()),
+        code(tmp.get_vmo()),
         Some(pst::BAD_REQUEST),
-        "nor is a writable file"
+        "a directory has none"
     );
     Ok(())
 }
@@ -12766,6 +12770,427 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     }
     prog.close();
     text.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T16: a client of memfsd that maps a file's VMO (`crash` mode 146, started in our own job). It is sent a duplicate of `vmo` and answers whether it
+/// could map it read-write.
+struct Mapper {
+    proc: u64,
+    ch: u64,
+    writable: bool,
+}
+
+fn start_mapper(vmo: u64) -> Result<Mapper, Detail> {
+    let (proc, ch) = launch(146)?;
+    let d = ok(
+        sys::handle_duplicate(vmo, Rights::SAME.0),
+        "duplicate the file's VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::channel_write(ch, b"vmo!".as_ptr(), 4, &d, 1)),
+        Some(S::Ok),
+        "send the mapper the file's VMO"
+    );
+    wait_signal(ch, sig::READABLE, 2000, "the mapper maps the file")?;
+    let mut b = [0u8; 1];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "the mapper's answer");
+    Ok(Mapper {
+        proc,
+        ch,
+        writable: b[0] == 1,
+    })
+}
+
+impl Mapper {
+    /// One command (`b'R'` load, `b'W'` store): the answer, or `None` when the mapper was ended by the touch (a fault).
+    fn cmd(&self, op: u8, offset: u64, value: u8) -> Result<Option<u8>, Detail> {
+        let mut c = [0u8; 10];
+        c[0] = op;
+        c[1..9].copy_from_slice(&offset.to_le_bytes());
+        c[9] = value;
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the mapper a command"
+        );
+        let until = sys::clock_get() + 3000;
+        loop {
+            let sigs = sys::object_signals(self.ch).a1 as u32;
+            if sigs & sig::READABLE != 0 {
+                let mut b = [0u8; 1];
+                let r = sys::channel_read(self.ch, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+                ensure_eq!(st(r), Some(S::Ok), "the mapper's answer");
+                return Ok(Some(b[0]));
+            }
+            if sys::object_signals(self.proc).a1 as u32 & sig::TERMINATED != 0 {
+                return Ok(None);
+            }
+            ensure!(sys::clock_get() < until, "the mapper did not answer");
+            rt::io::nap(1);
+        }
+    }
+
+    /// The exit code of the mapper once it has ended.
+    fn exit_code(&self) -> Result<i64, Detail> {
+        wait_ended(self.proc, 2000)?;
+        let r = sys::process_info(self.proc);
+        ensure_eq!(r.status, 0, "process_info of the mapper");
+        Ok(r.a1 as i64)
+    }
+
+    fn end(self) {
+        sys::process_kill(self.proc, 1);
+        // (its mappings are gone when it has ended: a test that goes on to cut the file needs that)
+        let _ = wait_ended(self.proc, 2000);
+        sys::handle_close(self.proc);
+        sys::handle_close(self.ch);
+    }
+}
+
+/// T16: a file in memory is its own VMO, so a process that maps it shared, `read` and `write` see one thing. Another process maps the file
+/// (`GetVmo` on a writable connection: read-write handle) and stores through the mapping; `read` shows the store; a `write` shows in the mapping; a
+/// file that grows is still the same VMO (bigger); a truncate below the mapping leaves the part inside the VMO's last page zero and makes a touch past the
+/// VMO's end a fault that ends the toucher (SYSCALLS `vmo_set_size`; here the mapper and memfsd share a job, so the shrink is not refused for V4, which
+/// `a_truncate_under_another_jobs_mapping_is_refused` shows).
+fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let first: Vec<u8> = (0..3 * 4096 + 100).map(|i| (i % 251) as u8).collect();
+    for (i, c) in first.chunks(16 * 1024).enumerate() {
+        f.write((i * 16 * 1024) as u64, c)
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    let (v, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, first.len() as u64), "the file at offset 0");
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4 * 4096, "its pages");
+    let m = start_mapper(v)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    // a store through the mapping is a `read`
+    ensure_eq!(
+        m.cmd(b'R', 5000, 0)?,
+        Some((5000 % 251) as u8),
+        "the mapping holds the file"
+    );
+    ensure_eq!(
+        m.cmd(b'W', 5000, 0x5a)?,
+        Some(1),
+        "a store through the mapping"
+    );
+    let got = f.read(4990, 20).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(got[10], 0x5a, "read sees the mapped store");
+    ensure_eq!(&got[..10], &first[4990..5000], "and the bytes around it");
+    // a `write` is seen through the mapping
+    f.write(8200, b"WXYZ").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(m.cmd(b'R', 8202, 0)?, Some(b'Y'), "the mapping sees write");
+    // the tail of the last page is zeros, then the file grows into it: still zeros, and the mapping sees the new bytes
+    ensure_eq!(
+        m.cmd(b'R', first.len() as u64 + 1, 0)?,
+        Some(0),
+        "zeros past the end"
+    );
+    f.write(first.len() as u64, b"more")
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', first.len() as u64 + 2, 0)?,
+        Some(b'r'),
+        "the file grew in place"
+    );
+    // the size is the file's, not the pages'
+    ensure_eq!(
+        f.size(),
+        Ok(first.len() as u64 + 4),
+        "the length is the file's"
+    );
+    ensure_eq!(
+        f.fstat().map_err(|e| msg_e(e, line!()))?.size,
+        first.len() as u64 + 4,
+        "fstat"
+    );
+    // a truncate below the mapping: what stays in the last page is zero, the pages past it are gone
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4096, "one page");
+    ensure_eq!(m.cmd(b'R', 99, 0)?, Some(99), "what stays");
+    ensure_eq!(
+        m.cmd(b'R', 100, 0)?,
+        Some(0),
+        "zero past the new end, inside the page"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4000, 0)?,
+        Some(0),
+        "the page's tail was cleared"
+    );
+    // a store through the mapping past the file's end, inside its page, is gone when the file grows over it
+    ensure_eq!(m.cmd(b'W', 4000, 0x77)?, Some(1), "a store past the end");
+    f.set_size(4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 4000, 0)?,
+        Some(0),
+        "a file that grows again has no old bytes, and none a mapping left"
+    );
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096, 0)?,
+        None,
+        "a touch past the VMO's end ends the toucher"
+    );
+    ensure_eq!(m.exit_code()?, -1001, "with a page fault");
+    m.end();
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a
+/// way to take the file's pages; a file of the boot image is read-only whatever the connection says; an empty file has a page that can be
+/// mapped; a directory has none. And the file's pages are memfsd's job's, given back when the file goes.
+fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut rw = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut ro = rw.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    // an empty file: a page, zeros, mappable
+    let (ev, eoff, elen) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (eoff, elen, sys::vmo_get_size(ev).a1),
+        (0, 0, 4096),
+        "an empty file's VMO"
+    );
+    // (the first request settles what memfsd allocates on its first reply)
+    let base = job_use(mj, 2)?.0;
+    for i in 0..16u64 {
+        rw.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    let used = job_use(mj, 2)?.0;
+    ensure!(
+        used >= base + 127,
+        "the file's pages are memfsd's job's ({base} to {used})"
+    );
+    // the same VMO, grown: the handle taken when the file was empty is the file
+    ensure_eq!(
+        sys::vmo_get_size(ev).a1 as u64,
+        512 * 1024,
+        "the handle follows the file"
+    );
+    let mut one = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(ev, 100_000, one.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure_eq!(one[0], 0x42, "it holds the file's bytes");
+    // a read-only connection's handle cannot write, resize or commit; a writable one's can write but not commit
+    ensure_eq!(
+        st(sys::vmo_write(ev, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "read-only handle"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(ev, 4096)),
+        Some(S::AccessDenied),
+        "read-only handle: no resize"
+    );
+    let (wv, _, _) = rw.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_write(wv, 0, b"hi".as_ptr(), 2)),
+        Some(S::Ok),
+        "a writable connection's handle writes"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
+        b"hi"[..],
+        "and `read` sees it"
+    );
+    ensure_eq!(
+        st(sys::vmo_commit(wv, 0, 4096)),
+        Some(S::AccessDenied),
+        "never COMMIT"
+    );
+    // the handle can be passed on but not made bigger than the connection's rights (a duplicate only narrows)
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::handle_duplicate(rv, Rights::SAME.0)),
+        Some(S::Ok),
+        "duplicable"
+    );
+    ensure!(
+        st(sys::handle_duplicate(rv, Rights::VMO.0)) != Some(S::Ok),
+        "rights only shrink"
+    );
+    // a boot-image file is read-only (no connection to it may write)
+    let mut text = root
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (tv, _, _) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_write(tv, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "an image file is read-only"
+    );
+    // the pages go with the file: emptied by a truncate, then by an unlink (nothing but memory holds the VMO then)
+    for h in [ev, wv, rv, tv] {
+        sys::handle_close(h);
+    }
+    rw.set_size(0).map_err(|e| msg_e(e, line!()))?;
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    rw.close();
+    ro.close();
+    let until = sys::clock_get() + 2000;
+    loop {
+        let now = job_use(mj, 2)?.0;
+        if now < base + 16 {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the file's pages came back ({base}, now {now})"
+        );
+        rt::io::nap(2);
+    }
+    text.close();
+    tmp.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T16: an unlinked file whose VMO a client holds and maps keeps its data (POSIX: a mapping keeps the file's contents), after the name and the
+/// connection are gone and memfsd has let go of the node; the name then means a new empty file.
+fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data: Vec<u8> = (0..2 * 4096 + 7).map(|i| (i % 13) as u8 + 1).collect();
+    f.write(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, data.len() as u64, "the length");
+    let m = start_mapper(v)?;
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    // (a round trip on another connection: memfsd has seen the close by now and let go of the node and its handle)
+    let _ = tmp.stat(b"");
+    let mut back = alloc::vec![0u8; 3 * 4096];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, back.as_mut_ptr(), back.len())),
+        Some(S::Ok),
+        "read the VMO"
+    );
+    ensure!(
+        back[..data.len()] == data[..],
+        "the VMO still holds the file"
+    );
+    ensure!(
+        back[data.len()..].iter().all(|&b| b == 0),
+        "and zeros after it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 3, 0)?,
+        Some(data[4096 + 3]),
+        "so does the mapping"
+    );
+    ensure_eq!(
+        m.cmd(b'W', 4096 + 3, 99)?,
+        Some(1),
+        "which can still be written"
+    );
+    let mut one = [0u8; 1];
+    sys::vmo_read(v, 4096 + 3, one.as_mut_ptr(), 1);
+    ensure_eq!(one[0], 99, "and shows in the VMO");
+    ensure_eq!(
+        code(tmp.open(b"f", 0, prt::READ)),
+        Some(pst::NOT_FOUND),
+        "the name is gone"
+    );
+    let mut g = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.read_all(),
+        Ok(vec![]),
+        "the name now means a new, empty file"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 3, 0)?,
+        Some(99),
+        "the old file is untouched by it"
+    );
+    m.end();
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T16 (V4, NT's `STATUS_USER_MAPPED_FILE`): when the mapper is in another job than memfsd, a truncate that would take pages it has mapped is
+/// refused, and changes nothing: the file keeps its length and bytes, and the mapper is not ended. Growing is allowed; a truncate of what nobody maps is.
+fn a_truncate_under_another_jobs_mapping_is_refused() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write(0, &alloc::vec![7u8; 3 * 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(v)?; // (a child of ours: in our job, not memfsd's)
+    ensure_eq!(m.cmd(b'R', 2 * 4096, 0)?, Some(7), "the mapping works");
+    let busy = S::BadState.code();
+    ensure_eq!(
+        code(f.set_size(100)),
+        Some(busy),
+        "a truncate under the mapping is refused"
+    );
+    ensure_eq!(f.size(), Ok(3 * 4096), "the length is as it was");
+    ensure_eq!(
+        f.read(2 * 4096, 4).map_err(|e| msg_e(e, line!()))?,
+        vec![7u8; 4],
+        "and the bytes"
+    );
+    ensure_eq!(code(f.write(0, b"ok")), None, "writing is fine");
+    ensure_eq!(m.cmd(b'R', 1, 0)?, Some(b'k'), "and shows in the mapping");
+    f.set_size(5 * 4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096, 0)?,
+        Some(7),
+        "growing takes nothing away"
+    );
+    m.end();
+    sys::handle_close(v);
+    // (the mapper is gone: the file can be cut)
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.size(), Ok(100), "a truncate nobody maps is done");
+    f.close();
+    tmp.close();
     root.close();
     sys::handle_close(mj);
     sys::handle_close(rootj);
@@ -29170,6 +29595,22 @@ pub fn app_main() -> i32 {
         (
             "memfsd_gives_each_file_its_own_vmo",
             memfsd_gives_each_file_its_own_vmo,
+        ),
+        (
+            "memfsd_get_vmo_answers_for_every_regular_file",
+            memfsd_get_vmo_answers_for_every_regular_file,
+        ),
+        (
+            "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
+            a_file_reads_the_same_through_read_write_and_a_shared_mapping,
+        ),
+        (
+            "an_unlinked_mapped_file_keeps_its_data",
+            an_unlinked_mapped_file_keeps_its_data,
+        ),
+        (
+            "a_truncate_under_another_jobs_mapping_is_refused",
+            a_truncate_under_another_jobs_mapping_is_refused,
         ),
         (
             "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",
