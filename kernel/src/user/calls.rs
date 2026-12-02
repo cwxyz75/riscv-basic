@@ -280,22 +280,30 @@ fn reclaim_section<R>(
     own: Option<u64>,
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> R {
-    locked_state(|s| -> R {
-        let mut machine = KernelMachine::default();
-        let _as = match own {
-            Some(pid) => AsLocks::one(s, pid),
-            None => AsLocks::none(),
-        };
-        let mut mem = crate::vmofam::Session::local();
-        let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
-            procs: &mut s.procs,
-            me: 0,
-            mem: &mut mem,
-            machine: &mut machine,
-        };
-        f(&mut ctx)
-    })
+    locked_state(|s| reclaim_in(s, own, f))
+}
+
+/// `reclaim_section` inside a hold of the object lock the caller has (the drop of a run is one hold: see `reclaim_drop`).
+#[inline(never)]
+fn reclaim_in<R>(
+    s: &mut UserState,
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    let mut machine = KernelMachine::default();
+    let _as = match own {
+        Some(pid) => AsLocks::one(s, pid),
+        None => AsLocks::none(),
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me: 0,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    f(&mut ctx)
 }
 
 /// One step of the reclaim sweep (T321, `ksys::reclaim`): pick a leaf of a pager's VMO, take the accessed flag from the mappings of the pages it ages and
@@ -316,27 +324,29 @@ fn reclaim_step() -> Option<u64> {
     if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
         return Some(0);
     }
-    Some(reclaim_drop(&step))
+    // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
+    // supply and a mapping of the VMO would answer SHOULD_WAIT until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    Some(locked_state(|s| reclaim_drop(s, &step)))
 }
 
 /// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
 /// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
 #[inline(never)]
-fn reclaim_drop(step: &ksys::reclaim::Step) -> u64 {
-    let Some(call) = reclaim_section(None, |c| ksys::reclaim::reclaim_begin(c, step)) else {
+fn reclaim_drop(s: &mut UserState, step: &ksys::reclaim::Step) -> u64 {
+    let Some(call) = reclaim_in(s, None, |c| ksys::reclaim::reclaim_begin(c, step)) else {
         return 0;
     };
     let mut dropped = 0u64;
     let mut ok = true;
     let mut batch = ksys::RangeBatch::EMPTY;
     loop {
-        if reclaim_section(None, |c| ksys::vmo_range_take(c, call, &mut batch)).is_err() {
+        if reclaim_in(s, None, |c| ksys::vmo_range_take(c, call, &mut batch)).is_err() {
             ok = false;
             break;
         }
-        reclaim_unmap_all(call, &mut batch);
+        reclaim_unmap_all(s, call, &mut batch);
         dropped = dropped.saturating_add(batch.pages());
-        let done = reclaim_section(None, |c| {
+        let done = reclaim_in(s, None, |c| {
             ksys::vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch)
         });
         match done {
@@ -348,16 +358,18 @@ fn reclaim_drop(step: &ksys::reclaim::Step) -> u64 {
             }
         }
     }
-    reclaim_section(None, |c| ksys::reclaim::reclaim_end(c, call, dropped, ok));
+    reclaim_in(s, None, |c| {
+        ksys::reclaim::reclaim_end(c, call, dropped, ok)
+    });
     dropped
 }
 
 /// Part B of the drop (`reclaim_drop`): every process that maps the pages taken has them cleared, one address space at a time, and the harts that ran it are
 /// shot down. A frame of its own (KT13).
 #[inline(never)]
-fn reclaim_unmap_all(call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
-    while let Some(owner) = reclaim_section(None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
-        reclaim_section(Some(owner), |c| {
+fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
+    while let Some(owner) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
+        reclaim_in(s, Some(owner), |c| {
             ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, call, batch, owner)
         });
     }

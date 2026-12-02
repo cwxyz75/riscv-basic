@@ -2405,7 +2405,7 @@ impl Vmos {
     /// Is a reclaim sweep of this family due (a clean page of a pager's VMO may be there, T321)? The holder of the families keeps the family on its
     /// reclaim list while this is true.
     pub fn has_reclaim(&self) -> bool {
-        self.reclaim_due
+        self.reclaim_due && !self.is_empty()
     }
 
     /// One step of the reclaim sweep (T321, NT's working-set aging with a standby list's oldest-first order, as a clock): in the family's pager VMOs, from the

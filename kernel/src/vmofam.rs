@@ -790,6 +790,14 @@ fn tell_store(
     // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
     // section emptied it since): the list holds its address, so it stays alive until the pop that takes it off opens a section, whose end
     // retires it then. So a family on a list is never dead, and a pop never finds a cell that was freed.
+    // (a family with nothing left has nothing to sweep: it leaves the reclaim list here, or its flag would keep it from being retired with no pressure
+    // to pop it)
+    if empty && cell.queued_reclaim.load(Ordering::Acquire) {
+        if let Some(i) = st.reclaim.iter().position(|c| *c == at) {
+            st.reclaim.remove(i);
+        }
+        cell.queued_reclaim.store(false, Ordering::Release);
+    }
     let queued = cell.queued_copy.load(Ordering::Acquire)
         || cell.queued_drain.load(Ordering::Acquire)
         || cell.queued_notice.load(Ordering::Acquire)
@@ -925,7 +933,12 @@ impl MemAccess<DirectMap> for Session {
         let next = {
             let mut g = STORE.lock();
             let st = store(&mut g);
-            match st.reclaim.pop() {
+            let first = if st.reclaim.is_empty() {
+                None
+            } else {
+                st.reclaim.remove(0)
+            };
+            match first {
                 Some(c) => {
                     // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
                     // store's lock.

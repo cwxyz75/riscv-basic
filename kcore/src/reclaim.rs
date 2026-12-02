@@ -21,7 +21,7 @@ static KEPT: AtomicU64 = AtomicU64::new(0);
 pub const PASS_MAX_PAGES: u64 = 4096;
 
 /// The most steps of the sweep one pass takes (a step looks at one leaf of a page index: 64 pages): a pass over a family of clean, recently used pages ages
-/// them and a second round takes them, so this bounds two rounds of a big cache, never more.
+/// them and a second round takes them, so this bounds three rounds of a cache of up to about 340 MiB (a mapped page is aged twice before it goes), never more; a bigger one is taken over several refusals.
 pub const PASS_MAX_STEPS: u64 = 4096;
 
 /// The pages an idle batch drops at most (OD218's shape: eight at a time, one shootdown).
