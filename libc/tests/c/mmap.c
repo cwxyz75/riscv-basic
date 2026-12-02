@@ -271,7 +271,34 @@ static void more(const char *self, const char *path) {
         munmap(a, 5 * PG);
     }
     /* a page past the end of the file ends the program that touches it */
-    chk("touch: a store past the end of the file does not succeed", run(self, "touch", path) != 0);
+    /* (not 2 or 3: the child could not open or map the file at all) */
+    int tr = run(self, "touch", path);
+    chk("touch: a store past the end of the file ends the program", tr != 0 && tr != 2 && tr != 3);
+    /* only the middle page of a private mapping gets write access: the pages around it stay the file's and read-only, the mapping unmaps piece by piece */
+    unsigned char *m3 = mmap(NULL, 3 * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m3 != MAP_FAILED) {
+        chk("middle: mprotect of the middle page", mprotect(m3 + PG, PG, PROT_READ | PROT_WRITE) == 0);
+        m3[PG + 5] ^= 0xff;
+        unsigned char b = 0;
+        chk("middle: the store is there and private", m3[PG + 5] == (unsigned char)(pat(PG + 5) ^ 0xff) && pread(fd, &b, 1, PG + 5) == 1 && b == pat(PG + 5));
+        chk("middle: the outer pages are the file", matches(m3, 0, PG) && matches(m3 + 2 * PG, 2 * PG, PG));
+        chk("middle: munmap of the first page", munmap(m3, PG) == 0);
+        chk("middle: and the rest", munmap(m3 + PG, 2 * PG) == 0);
+    }
+    /* what is mapped and unmapped again leaves nothing behind (a leaked handle runs the quota out) */
+    int ro = open(path, O_RDONLY);
+    int leaks = 0;
+    for (int i = 0; i < 1500; i++) {
+        unsigned char *x = mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (x == MAP_FAILED) { leaks = 1; break; }
+        munmap(x, PG);
+        x = mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (x == MAP_FAILED || mprotect(x, PG, PROT_READ | PROT_WRITE) != 0) { leaks = 2; break; }
+        munmap(x, PG);
+        if (mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) != MAP_FAILED || errno != EACCES) { leaks = 3; break; }
+    }
+    chk("loop: 1500 rounds of mapping, writing, unmapping and refusing leave nothing behind", leaks == 0);
+    close(ro);
     close(fd);
 }
 
@@ -295,6 +322,19 @@ static int resize_test(void) {
     if (p == MAP_FAILED) { printf("private mapping failed\n"); return 1; }
     r = pwrite(fd, &b, 1, 6 * PG);
     printf("grow under a private mapping: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    /* a file is never executable (OS only: Linux allows it), by mmap or by mprotect */
+    /* a directory has no pages (the file server says EISDIR; Linux says ENODEV); an offset that cannot be added to the length is EOVERFLOW (the host's errors differ: Apple's) */
+    int dd = open("/tmp", O_RDONLY);
+    void *dm = dd >= 0 ? mmap(NULL, PG, PROT_READ, MAP_SHARED, dd, 0) : MAP_FAILED;
+    printf("errors: a directory %s, ", dd < 0 ? "not opened" : dm != MAP_FAILED ? "mapped" : errno == EISDIR ? "EISDIR" : "other");
+    printf("an offset that overflows %s\n",
+           mmap(NULL, 2 * PG, PROT_READ, MAP_SHARED, fd, (long)((0x7fffffffffffffffL / PG) * PG)) == MAP_FAILED && errno == EOVERFLOW ? "EOVERFLOW" : "other");
+    close(dd);
+    printf("exec: mmap %s, ", mmap(NULL, PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == ENOTSUP ? "ENOTSUP" : "other");
+    printf("mprotect of a private mapping %s, ", mprotect(p, PG, PROT_READ | PROT_EXEC) == -1 && errno == EACCES ? "EACCES" : (printf("[%d] ", errno), "other"));
+    unsigned char *q = mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    printf("of a read-only private one %s\n", q != MAP_FAILED && mprotect(q, PG, PROT_READ | PROT_EXEC) == -1 && errno == EACCES ? "EACCES" : (printf("[%d] ", errno), "other"));
+    if (q != MAP_FAILED) munmap(q, PG);
     munmap(p, 2 * PG);
     r = pwrite(fd, &b, 1, 6 * PG);
     printf("grow after it is unmapped: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");

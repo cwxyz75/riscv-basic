@@ -646,6 +646,16 @@ impl Drop for Own {
     }
 }
 
+/// `h` with no more rights than `rights` (a new handle; `h` is closed): a child of a VMO comes with the full rights of a VMO, EXECUTE among
+/// them, and a file's mapping must not be raised to executable by `mprotect` (M2; ENOTSUP/EACCES until DL1).
+fn narrow(h: Own, rights: u32) -> Result<Own, c_int> {
+    let d = rt::sys::handle_duplicate(h.0, rights);
+    if d.status != 0 {
+        return Err(mem_errno(d.status));
+    }
+    Ok(Own(d.a1 as u64))
+}
+
 /// The room a cut of `[lo, hi)` and the pieces a mapping adds need, made before any kernel call (`None`: no memory, `ENOMEM` with nothing
 /// changed): three pieces for each of the cuts and inserts of one `mmap`, and lists for what its cuts give back.
 fn cut_room(
@@ -707,8 +717,8 @@ pub extern "C" fn mmap(
     let shared = flags & 1 != 0;
     let r = if anon {
         map_anon(me, addr as usize, size, pf, shared, fixed)
-    } else if (off as u64).checked_add(size as u64).is_none() {
-        Err(75) // EOVERFLOW
+    } else if off.checked_add(size as i64).is_none() {
+        Err(75) // EOVERFLOW (the last byte's offset is not an `off_t`)
     } else {
         map_file(me, addr as usize, size, pf, shared, fixed, fd, off as u64)
     };
@@ -851,7 +861,9 @@ fn map_file(
     let page_len = src.len.div_ceil(PAGE as u64) * PAGE as u64;
     let window = (vsz.a1 as u64).saturating_sub(src.off).min(page_len);
     let avail = window.saturating_sub(off).min(size as u64) as usize;
-    let at_file = src.off + off;
+    let Some(at_file) = src.off.checked_add(off) else {
+        return Err(75);
+    };
     // the VMO the file part maps and where in it, and the read-only handle a private read-only mapping keeps
     let mut fv = Own(0);
     let mut fvoff = 0;
@@ -884,7 +896,11 @@ fn map_file(
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
-            fv = Own(c.a1 as u64);
+            use rt::abi::rights::Rights;
+            fv = narrow(
+                Own(c.a1 as u64),
+                Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+            )?;
         } else {
             use rt::abi::rights::Rights;
             let d = rt::sys::handle_duplicate(
@@ -905,7 +921,10 @@ fn map_file(
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
-            fv = Own(c.a1 as u64);
+            fv = narrow(
+                Own(c.a1 as u64),
+                Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+            )?;
         }
     }
     let mut maps = MAPS.lock();
@@ -940,6 +959,12 @@ fn map_file(
     // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
     if fixed && avail > 0 && avail < size {
+        let tail = size - avail;
+        let v = rt::sys::vmo_create_bytes(tail as u64, 0, rt::abi::vmo_flags::RESERVE);
+        if v.status != 0 {
+            return Err(12); // (before anything is replaced)
+        }
+        let hv = Own(v.a1 as u64);
         let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf);
         if done > 0 {
             cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
@@ -949,12 +974,6 @@ fn map_file(
         if st != 0 {
             return Err(errno(st));
         }
-        let tail = size - avail;
-        let v = rt::sys::vmo_create_bytes(tail as u64, 0, rt::abi::vmo_flags::RESERVE);
-        if v.status != 0 {
-            return Err(12);
-        }
-        let hv = Own(v.a1 as u64);
         let (d2, st2) = replace(me, hv.0, addr + avail, 0, tail, 0);
         if d2 > 0 {
             cut(
@@ -1138,7 +1157,11 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
         if c.status != 0 {
             return Err(mem_errno(c.status));
         }
-        let child = Own(c.a1 as u64);
+        use rt::abi::rights::Rights;
+        let child = narrow(
+            Own(c.a1 as u64),
+            Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+        )?;
         let (done, st) = replace(me, child.0, a, 0, b - a, 1);
         if done > 0 {
             cut(maps, &mut gone, &mut rel, a, a + done);

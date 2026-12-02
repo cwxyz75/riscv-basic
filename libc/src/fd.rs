@@ -445,9 +445,10 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             }
             match f.fs.read(f.off, n.min(CHUNK)) {
                 Ok(data) => {
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, data.len());
-                    f.off += data.len() as u64;
-                    data.len() as isize
+                    let k = data.len().min(n);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
+                    f.off += k as u64;
+                    k as isize
                 }
                 Err(e) => fail(e) as isize,
             }
@@ -540,8 +541,10 @@ pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_lon
             }
             match f.fs.read(off as u64, n.min(CHUNK)) {
                 Ok(data) => {
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, data.len());
-                    data.len() as isize
+                    // (never more than was asked: a server's reply is not trusted to fit the caller's buffer)
+                    let k = data.len().min(n);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
+                    k as isize
                 }
                 Err(e) => fail(e) as isize,
             }

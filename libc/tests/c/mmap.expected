@@ -61,5 +61,11 @@ none: mprotect to read: ok
 range: mprotect over an unmapped page is ENOMEM: ok
 range: the mapped page still works: ok
 tail: a fixed mapping longer than the file: ok
-touch: a store past the end of the file does not succeed: ok
+touch: a store past the end of the file ends the program: ok
+middle: mprotect of the middle page: ok
+middle: the store is there and private: ok
+middle: the outer pages are the file: ok
+middle: munmap of the first page: ok
+middle: and the rest: ok
+loop: 1500 rounds of mapping, writing, unmapping and refusing leave nothing behind: ok
 mmap: done
