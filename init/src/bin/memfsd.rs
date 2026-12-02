@@ -1,14 +1,15 @@
 //! The memory filesystem server (S4c, S4-SPEC section 7): speaks the file protocol over channels,
 //! one connection per open node, on top of the pure `memfs` crate. The boot image supplies
 //! `/bin`, `/etc` and `/home` (read-only, backed by the image VMO); `/tmp` is the one writable
-//! directory. Single-threaded: one port, every connection bound.
+//! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`, `GetVmo` hands out the file itself); the boot image's files are
+//! read-only children of the image's VMO. Single-threaded: one port, every connection bound.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
-use memfs::{AttrType, Error, Fs, Kind, Limits, NodeId, ROOT};
+use memfs::{AttrType, Error, Kind, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::rights::Rights;
@@ -19,8 +20,8 @@ use rt::sys;
 use svc::Limits as Limits2;
 
 /// The server's total pool (R-SPEC.md, OD84): at most this many live connections, and this many bytes of
-/// replies held for clients that have no room (all connections together). With the file quota (8 MiB), the
-/// name budget (2 MiB) and this, the worst case fits the heap; a connection that would push the total over is
+/// replies held for clients that have no room (all connections together). With the name budget (2 MiB) and this, the worst case fits the heap (the file
+/// quota, 8 MiB, is in VMOs since T16, charged to the server's job); a connection that would push the total over is
 /// dropped. (Each program the launcher starts holds its connections in an account of its own, 16 connections and 64 KiB held, T293; this is the pool they share with the servers' other clients.)
 const POOL: Limits2 = Limits2 {
     conns: 200,
@@ -33,6 +34,95 @@ const POOL: Limits2 = Limits2 {
 /// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
 const FILE_VMO_RIGHTS: u32 =
     Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+/// The rights of the handle a client gets to a file's VMO from a connection that may write it (Q-PXM Q3): the read-only rights and WRITE, so a
+/// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages). WRITE also lets the holder decommit or resize
+/// the VMO (the rights have no finer cut); the store puts the file's pages back (`PagedStore::repair`).
+const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
+
+/// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`.
+struct SysVmos;
+
+fn store_status(status: i32) -> StoreError {
+    if status == Status::BadState.code() || status == Status::ShouldWait.code() {
+        StoreError::Busy
+    } else {
+        StoreError::NoMemory
+    }
+}
+
+impl Vmos for SysVmos {
+    type Vmo = u64;
+
+    fn create(&mut self, bytes: usize) -> Result<u64, StoreError> {
+        // (a RESERVE VMO: nothing is charged until its pages are committed, and then to memfsd's job: OD212, the server pays)
+        let r = sys::vmo_create_bytes(
+            bytes as u64,
+            0,
+            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+        );
+        if r.status != 0 {
+            return Err(StoreError::NoMemory);
+        }
+        Ok(r.a1 as u64)
+    }
+
+    fn size(&self, v: &u64) -> usize {
+        sys::vmo_get_size(*v).a1
+    }
+
+    fn set_size(&mut self, v: &u64, bytes: usize) -> Result<(), StoreError> {
+        let r = sys::vmo_set_size(*v, bytes as u64);
+        if r.status != 0 {
+            return Err(store_status(r.status));
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, v: &u64, offset: usize, len: usize) -> Result<(), StoreError> {
+        // (the call takes at most 1024 pages at a time; a call that fails has committed nothing, but an earlier slice of this range stays
+        // committed: the store's growth goes back to the old size, and the pages past it are decommitted with it)
+        let mut at = offset;
+        let end = offset + len;
+        while at < end {
+            let n = (end - at).min(1024 * 4096);
+            let r = sys::vmo_commit(*v, at as u64, n as u64);
+            if r.status != 0 {
+                if at > offset {
+                    sys::vmo_decommit(*v, offset as u64, (at - offset) as u64);
+                }
+                return Err(StoreError::NoMemory);
+            }
+            at += n;
+        }
+        Ok(())
+    }
+
+    fn read(&self, v: &u64, offset: usize, out: &mut [u8]) -> Result<(), StoreError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let r = sys::vmo_read(*v, offset as u64, out.as_mut_ptr(), out.len());
+        if r.status != 0 {
+            return Err(StoreError::NoMemory);
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, v: &u64, offset: usize, data: &[u8]) -> Result<(), StoreError> {
+        let r = sys::vmo_write(*v, offset as u64, data.as_ptr(), data.len());
+        if r.status != 0 {
+            return Err(StoreError::NoMemory);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, v: u64) {
+        sys::handle_close(v);
+    }
+}
+
+type Fs = memfs::Fs<PagedStore<SysVmos>>;
+
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 
@@ -93,6 +183,8 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
         Error::BadTarget => status::BAD_TARGET,
+        // a shrink under a client's mapping of the file (V4): refused, as NT refuses to truncate a file with a mapped view
+        Error::Busy => Status::BadState.code(),
     }
 }
 
@@ -606,8 +698,16 @@ impl Server {
                 if !need(pr::READ) {
                     return self.send(key, txid, denied, 0, &[], None);
                 }
-                match self.fs.image_extent(node) {
-                    Ok((off, len)) => {
+                // The handle's rights: WRITE only on a connection that may write (Q-PXM Q3). A file of the boot image is read-only
+                // whatever the connection says.
+                let rights = if need(pr::WRITE) {
+                    FILE_VMO_RIGHTS_WRITE
+                } else {
+                    FILE_VMO_RIGHTS
+                };
+                match self.fs.kind(node) {
+                    Ok(Kind::Image) => {
+                        let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
                         // The file's own VMO, read-only: the file starts at offset 0 of it.
                         let v = match self.file_vmo(node, off, len) {
                             Ok(v) => v,
@@ -619,7 +719,25 @@ impl Server {
                         }
                         self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(d.a1 as u64));
                     }
-                    Err(_) => self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
+                    Ok(Kind::File) => {
+                        // A file in memory is its own VMO (T16): made at the first request (or the first byte), kept while the file lives, so
+                        // what a mapping shows, `read` and `write` are one thing. The server's handle is the only one with COMMIT.
+                        let made = self.fs.with_file(node, |st, file, len| {
+                            st.share(file, len).map(|v| (*v, len as u64))
+                        });
+                        let (v, len) = match made {
+                            Ok(Ok(x)) => x,
+                            Ok(Err(_)) => return self.send(key, txid, status::QUOTA, 0, &[], None),
+                            Err(e) => return self.send(key, txid, err_status(e, 0), 0, &[], None),
+                        };
+                        let d = sys::handle_duplicate(v, rights);
+                        if d.status != 0 {
+                            return self.send(key, txid, d.status, 0, &[], None);
+                        }
+                        self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(d.a1 as u64));
+                    }
+                    // a directory or a symlink has no bytes to map
+                    _ => self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
                 }
             }
             _ => self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
@@ -903,7 +1021,7 @@ pub fn app_main() -> i32 {
         return 5;
     };
     drop(prefix);
-    let mut fs = Fs::new(Limits::default());
+    let mut fs = Fs::with_store(Limits::default(), PagedStore::new(SysVmos));
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)

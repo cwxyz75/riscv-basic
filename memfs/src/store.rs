@@ -1,0 +1,396 @@
+//! Where a file's bytes live (T16). The tree (`Fs`) keeps names, lengths, quotas and owners; the bytes are a **store**'s: `ChunkStore`
+//! keeps them in the heap (host tests, the reference every other store must match), `PagedStore` keeps each file in a VMO of its own
+//! (`memfsd`: the file *is* its VMO, so `GetVmo` can hand it out and a mapping, `read` and `write` all see the same bytes).
+//!
+//! `PagedStore` is written against the narrow `Vmos` trait (the few calls it needs on a RESIZABLE **RESERVE** VMO, KERNEL-V1-SPEC 4.3,
+//! SYSCALLS `vmo_create`, `vmo_commit`, `vmo_set_size`), so the host tests run its arithmetic against a fake that enforces the kernel's rules.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+/// Why a store could not do what the tree asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// No memory, or the creating job's quota (becomes `Error::Quota`).
+    NoMemory,
+    /// A shrink the kernel refuses because a process of another job has the tail mapped (V4; becomes `Error::Busy`, NT's
+    /// `STATUS_USER_MAPPED_FILE`).
+    Busy,
+}
+
+/// The bytes of the files of one `Fs`. The tree holds each file's length and passes it to every call, so a store need not keep it; a store
+/// keeps only what a file needs besides its length (`File`), which is empty when the file is.
+pub trait Store {
+    type File;
+
+    /// A file of length 0 (must not allocate: a node costs the tree's budget, not the store's).
+    fn new_file(&mut self) -> Self::File;
+
+    /// Up to `n` bytes at `offset` of a file of length `len` (fewer at the end, none past it). `None`: no memory for the answer.
+    fn read(&self, f: &Self::File, len: usize, offset: usize, n: usize) -> Option<Vec<u8>>;
+
+    /// Copy `data` in at `offset`; the tree has made the file long enough (`resize`) first.
+    fn write(
+        &mut self,
+        f: &mut Self::File,
+        len: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// Make a file of length `len` hold `new_len` bytes: growth reads as zeros, a shrink drops the tail (and what it held). On an error
+    /// nothing has changed.
+    fn resize(&mut self, f: &mut Self::File, len: usize, new_len: usize) -> Result<(), StoreError>;
+
+    /// The file is gone (its node was freed): give back everything it held.
+    fn discard(&mut self, f: Self::File, len: usize);
+
+    /// Bytes of memory the file holds now.
+    fn capacity(&self, f: &Self::File) -> usize;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- the heap
+
+/// Bytes per chunk.
+pub const CHUNK: usize = 16 * 1024;
+
+/// File contents in the heap: fixed-size chunks, so a file holds (about) the bytes it counts. One growing `Vec` either doubled its capacity
+/// (twice the counted memory) or, grown exactly, copied the whole file on every append and needed old plus new at once.
+pub struct Blob {
+    len: usize,
+    chunks: Vec<Box<[u8]>>,
+}
+
+impl Blob {
+    fn read(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+        let start = offset.min(self.len);
+        let end = start.saturating_add(len).min(self.len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(end - start).ok()?;
+        let mut at = start;
+        while at < end {
+            let (c, o) = (at / CHUNK, at % CHUNK);
+            let n = (CHUNK - o).min(end - at);
+            out.extend_from_slice(&self.chunks[c][o..o + n]);
+            at += n;
+        }
+        Some(out)
+    }
+
+    /// Copy `data` in at `offset` (the blob is already long enough).
+    fn write_at(&mut self, offset: usize, data: &[u8]) {
+        let mut at = offset;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (c, o) = (at / CHUNK, at % CHUNK);
+            let n = (CHUNK - o).min(rest.len());
+            self.chunks[c][o..o + n].copy_from_slice(&rest[..n]);
+            at += n;
+            rest = &rest[n..];
+        }
+    }
+
+    /// Grow to `new_len` (zero-filled) or shrink. `Err` if memory ran out, with nothing changed.
+    fn resize(&mut self, new_len: usize) -> Result<(), StoreError> {
+        let need = new_len.div_ceil(CHUNK);
+        if need > self.chunks.len() {
+            let missing = need - self.chunks.len();
+            self.chunks
+                .try_reserve_exact(missing)
+                .map_err(|_| StoreError::NoMemory)?;
+            let mut fresh: Vec<Box<[u8]>> = Vec::new();
+            fresh
+                .try_reserve_exact(missing)
+                .map_err(|_| StoreError::NoMemory)?;
+            for _ in 0..missing {
+                let mut c: Vec<u8> = Vec::new();
+                c.try_reserve_exact(CHUNK)
+                    .map_err(|_| StoreError::NoMemory)?;
+                c.resize(CHUNK, 0);
+                fresh.push(c.into_boxed_slice());
+            }
+            self.chunks.extend(fresh);
+        } else {
+            self.chunks.truncate(need);
+            // the unused tail of the last chunk must read as zeros if the file grows again
+            if !new_len.is_multiple_of(CHUNK) {
+                if let Some(last) = self.chunks.last_mut() {
+                    last[new_len % CHUNK..].fill(0);
+                }
+            }
+        }
+        self.len = new_len;
+        Ok(())
+    }
+}
+
+/// The heap store.
+#[derive(Default)]
+pub struct ChunkStore;
+
+impl Store for ChunkStore {
+    type File = Blob;
+
+    fn new_file(&mut self) -> Blob {
+        Blob {
+            len: 0,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn read(&self, f: &Blob, _len: usize, offset: usize, n: usize) -> Option<Vec<u8>> {
+        f.read(offset, n)
+    }
+
+    fn write(
+        &mut self,
+        f: &mut Blob,
+        _len: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StoreError> {
+        f.write_at(offset, data);
+        Ok(())
+    }
+
+    fn resize(&mut self, f: &mut Blob, _len: usize, new_len: usize) -> Result<(), StoreError> {
+        f.resize(new_len)
+    }
+
+    fn discard(&mut self, _f: Blob, _len: usize) {}
+
+    fn capacity(&self, f: &Blob) -> usize {
+        f.chunks.len() * CHUNK
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- VMOs
+
+/// The page size of a VMO.
+pub const PAGE: usize = 4096;
+
+fn round_up(n: usize) -> usize {
+    n.div_ceil(PAGE).saturating_mul(PAGE)
+}
+
+/// The calls `PagedStore` makes on a VMO (a RESIZABLE **RESERVE** VMO: nothing is charged when it is made, `commit` charges the pages, a read
+/// of an uncommitted page is zeros, a write to one is an error, and a touch through a mapping is a fault that ends the toucher).
+pub trait Vmos {
+    type Vmo;
+
+    /// A VMO of `bytes` (a whole number of pages, not 0) with nothing committed.
+    fn create(&mut self, bytes: usize) -> Result<Self::Vmo, StoreError>;
+    /// Its size in bytes now (a client with a writable handle may have changed it).
+    fn size(&self, v: &Self::Vmo) -> usize;
+    /// Resize it (whole pages, not 0). Growing charges nothing and commits nothing; a shrink drops the pages past the end (and may be
+    /// `Busy`: a stranger has part of the tail mapped).
+    fn set_size(&mut self, v: &Self::Vmo, bytes: usize) -> Result<(), StoreError>;
+    /// Commit `[offset, offset + len)` (pages): all or nothing.
+    fn commit(&mut self, v: &Self::Vmo, offset: usize, len: usize) -> Result<(), StoreError>;
+    fn read(&self, v: &Self::Vmo, offset: usize, out: &mut [u8]) -> Result<(), StoreError>;
+    fn write(&mut self, v: &Self::Vmo, offset: usize, data: &[u8]) -> Result<(), StoreError>;
+    /// The file is gone: drop the server's handle (mappings and clients' handles keep the pages).
+    fn close(&mut self, v: Self::Vmo);
+}
+
+/// A file in a VMO. **The invariant:** the VMO exists exactly when the file has ever held a byte or been asked for (`share`) and still does
+/// (`len > 0`, or `shared`); its size is `max(PAGE, round_up(len))`; the pages `[0, commit_end)` are committed, where `commit_end` is
+/// `round_up(len)` (and at least one page once shared, so a stranger may map any shared file, V1: a RESERVE VMO is mapped only over
+/// committed pages); every byte of the committed pages at or past `len` is zero.
+pub struct PagedFile<H> {
+    vmo: Option<H>,
+    /// A handle to the VMO has been handed out (`share`): it is kept (a client's mapping must stay the file) while the file lives.
+    shared: bool,
+}
+
+impl<H> PagedFile<H> {
+    /// Has a handle to the file's VMO been handed out?
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+}
+
+pub struct PagedStore<V: Vmos> {
+    pub vmos: V,
+}
+
+impl<V: Vmos> PagedStore<V> {
+    pub fn new(vmos: V) -> PagedStore<V> {
+        PagedStore { vmos }
+    }
+
+    fn commit_end(len: usize, shared: bool) -> usize {
+        let e = round_up(len);
+        if shared {
+            e.max(PAGE)
+        } else {
+            e
+        }
+    }
+
+    /// The file's VMO, made if it has none yet, and kept for as long as the file lives. `len` is the file's length. Returns the VMO and
+    /// whether the call made it. The caller hands out handles to it.
+    pub fn share<'a>(
+        &mut self,
+        f: &'a mut PagedFile<V::Vmo>,
+        len: usize,
+    ) -> Result<&'a V::Vmo, StoreError> {
+        if f.vmo.is_none() {
+            let size = round_up(len).max(PAGE);
+            f.vmo = Some(self.vmos.create(size)?);
+        }
+        if !f.shared {
+            let (from, to) = (Self::commit_end(len, false), Self::commit_end(len, true));
+            if to > from {
+                let v = f.vmo.as_ref().expect("made above");
+                self.vmos.commit(v, from, to - from)?;
+            }
+            f.shared = true;
+        }
+        Ok(f.vmo.as_ref().expect("made above"))
+    }
+
+    /// Make the VMO what the invariant says again after a client changed it: its size, and every page the file has committed.
+    fn repair(&mut self, v: &V::Vmo, len: usize, shared: bool) -> Result<(), StoreError> {
+        let size = round_up(len).max(PAGE);
+        if self.vmos.size(v) != size {
+            self.vmos.set_size(v, size)?;
+        }
+        let end = Self::commit_end(len, shared);
+        if end > 0 {
+            self.vmos.commit(v, 0, end)?;
+        }
+        Ok(())
+    }
+
+    /// The file's VMO if it has one.
+    pub fn vmo<'a>(&self, f: &'a PagedFile<V::Vmo>) -> Option<&'a V::Vmo> {
+        f.vmo.as_ref()
+    }
+}
+
+impl<V: Vmos> Store for PagedStore<V> {
+    type File = PagedFile<V::Vmo>;
+
+    fn new_file(&mut self) -> PagedFile<V::Vmo> {
+        PagedFile {
+            vmo: None,
+            shared: false,
+        }
+    }
+
+    fn read(&self, f: &PagedFile<V::Vmo>, len: usize, offset: usize, n: usize) -> Option<Vec<u8>> {
+        let start = offset.min(len);
+        let end = start.saturating_add(n).min(len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(end - start).ok()?;
+        out.resize(end - start, 0);
+        if end > start {
+            let v = f.vmo.as_ref()?;
+            self.vmos.read(v, start, &mut out).ok()?;
+        }
+        Some(out)
+    }
+
+    fn write(
+        &mut self,
+        f: &mut PagedFile<V::Vmo>,
+        len: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StoreError> {
+        let Some(v) = f.vmo.as_ref() else {
+            return Err(StoreError::NoMemory);
+        };
+        if self.vmos.write(v, offset, data).is_ok() {
+            return Ok(());
+        }
+        // A client that holds a writable handle to the VMO can `vmo_decommit` or resize it (the rights have no finer cut than WRITE): the
+        // pages are the file's, so put them back as the invariant says (what the client took reads as zeros) and write again.
+        self.repair(v, len, f.shared)?;
+        self.vmos.write(v, offset, data)
+    }
+
+    fn resize(
+        &mut self,
+        f: &mut PagedFile<V::Vmo>,
+        len: usize,
+        new_len: usize,
+    ) -> Result<(), StoreError> {
+        if new_len == len {
+            return Ok(());
+        }
+        let size = round_up(new_len).max(PAGE);
+        if new_len > len {
+            // Grow: the VMO first (so the pages have a place), then their commit; either failing leaves the file as it was.
+            let made = f.vmo.is_none();
+            let mut old_size = None;
+            if made {
+                f.vmo = Some(self.vmos.create(size)?);
+            } else {
+                let v = f.vmo.as_ref().expect("checked");
+                let have = self.vmos.size(v);
+                if have != size {
+                    self.vmos.set_size(v, size)?;
+                    old_size = Some(have);
+                }
+            }
+            let (from, to) = (
+                Self::commit_end(len, f.shared),
+                Self::commit_end(new_len, f.shared),
+            );
+            if to > from {
+                let v = f.vmo.as_ref().expect("made above");
+                if let Err(e) = self.vmos.commit(v, from, to - from) {
+                    // Put it back. (The pages past the old size were never committed, so no stranger maps them: the shrink cannot be
+                    // refused for that; a failure here leaves a VMO larger than it needs to be, which the invariant allows.)
+                    if made {
+                        if let Some(v) = f.vmo.take() {
+                            self.vmos.close(v);
+                        }
+                    } else if let Some(old) = old_size {
+                        let _ = self.vmos.set_size(v, old);
+                    }
+                    return Err(e);
+                }
+            }
+            return Ok(());
+        }
+        // Shrink. A file nobody was handed a handle to goes when it is emptied; the pages are the file's alone.
+        if new_len == 0 && !f.shared {
+            if let Some(v) = f.vmo.take() {
+                self.vmos.close(v);
+            }
+            return Ok(());
+        }
+        let v = f.vmo.as_ref().ok_or(StoreError::NoMemory)?;
+        if size != self.vmos.size(v) {
+            // (the kernel drops the pages past the new end, and refuses with `Busy` if a stranger maps part of them)
+            self.vmos.set_size(v, size)?;
+        }
+        // The pages that stay but are now partly or wholly past the end must read as zeros when the file grows again. (These pages are
+        // committed and the handle has WRITE, so the write has nowhere to fail unless a client took them: then they read as zeros anyway.)
+        let zero_to = Self::commit_end(len, f.shared).min(size);
+        if zero_to > new_len {
+            let zeros = [0u8; PAGE];
+            let mut at = new_len;
+            while at < zero_to {
+                let n = (zero_to - at).min(PAGE);
+                let _ = self.vmos.write(v, at, &zeros[..n]);
+                at += n;
+            }
+        }
+        // (a shared file keeps the page it must have to be mapped)
+        Ok(())
+    }
+
+    fn discard(&mut self, f: PagedFile<V::Vmo>, _len: usize) {
+        if let Some(v) = f.vmo {
+            self.vmos.close(v);
+        }
+    }
+
+    fn capacity(&self, f: &PagedFile<V::Vmo>) -> usize {
+        f.vmo.as_ref().map_or(0, |v| self.vmos.size(v))
+    }
+}

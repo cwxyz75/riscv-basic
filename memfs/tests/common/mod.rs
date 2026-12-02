@@ -1,0 +1,201 @@
+//! A fake of the kernel's RESERVE VMOs, as `Vmos` needs them, that enforces the rules the kernel does (SYSCALLS `vmo_create`, `vmo_commit`,
+//! `vmo_set_size`, `vmo_write`): whole pages, nothing charged until committed, a write to a page nobody committed is refused (here a
+//! panic: the store must never do it), a shrink drops the tail and may be refused while a stranger maps it, and a commit that the creating
+//! job cannot pay is refused with nothing committed. Written from the kernel's text, not from the store.
+#![allow(dead_code)]
+
+use memfs::{Fs, Limits, PagedStore, StoreError, Vmos, PAGE};
+
+pub struct Vmo {
+    pub size: usize,
+    /// One slot per page: `None` is uncommitted.
+    pub pages: Vec<Option<Box<[u8; PAGE]>>>,
+}
+
+#[derive(Default)]
+pub struct Fake {
+    pub vmos: Vec<Option<Vmo>>,
+    /// Pages the creating job can still pay for.
+    pub budget: usize,
+    /// A stranger has the file's tail mapped: a shrink is refused.
+    pub stranger_maps: bool,
+    pub commits: usize,
+    /// A client with a writable handle has decommitted or resized a file's VMO: a write to a page nobody committed is an error, not a bug.
+    pub tampered: bool,
+}
+
+impl Fake {
+    /// What a client with a writable handle can do to a file's VMO: take a page, or change its size.
+    pub fn decommit(&mut self, v: usize, page: usize) {
+        self.tampered = true;
+        self.vmos[v].as_mut().unwrap().pages[page] = None;
+    }
+    pub fn resize(&mut self, v: usize, bytes: usize) {
+        self.tampered = true;
+        let vmo = self.vmos[v].as_mut().unwrap();
+        vmo.pages.resize_with(bytes / PAGE, || None);
+        vmo.size = bytes;
+    }
+    pub fn live(&self) -> usize {
+        self.vmos.iter().flatten().count()
+    }
+    pub fn committed_pages(&self) -> usize {
+        self.vmos
+            .iter()
+            .flatten()
+            .map(|v| v.pages.iter().flatten().count())
+            .sum()
+    }
+}
+
+impl Vmos for Fake {
+    type Vmo = usize;
+
+    fn create(&mut self, bytes: usize) -> Result<usize, StoreError> {
+        assert!(bytes > 0 && bytes.is_multiple_of(PAGE), "create({bytes})");
+        self.vmos.push(Some(Vmo {
+            size: bytes,
+            pages: (0..bytes / PAGE).map(|_| None).collect(),
+        }));
+        Ok(self.vmos.len() - 1)
+    }
+
+    fn size(&self, v: &usize) -> usize {
+        self.vmos[*v].as_ref().expect("a closed VMO").size
+    }
+
+    fn set_size(&mut self, v: &usize, bytes: usize) -> Result<(), StoreError> {
+        assert!(bytes > 0 && bytes.is_multiple_of(PAGE), "set_size({bytes})");
+        let stranger = self.stranger_maps;
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        if bytes < vmo.size {
+            if stranger {
+                return Err(StoreError::Busy);
+            }
+            vmo.pages.truncate(bytes / PAGE);
+        } else {
+            vmo.pages.resize_with(bytes / PAGE, || None);
+        }
+        vmo.size = bytes;
+        Ok(())
+    }
+
+    fn commit(&mut self, v: &usize, offset: usize, len: usize) -> Result<(), StoreError> {
+        assert!(
+            offset.is_multiple_of(PAGE) && len.is_multiple_of(PAGE) && len > 0,
+            "commit"
+        );
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        assert!(offset + len <= vmo.size, "commit past the end");
+        let need = vmo.pages[offset / PAGE..(offset + len) / PAGE]
+            .iter()
+            .filter(|p| p.is_none())
+            .count();
+        if need > self.budget {
+            return Err(StoreError::NoMemory);
+        }
+        self.budget -= need;
+        self.commits += need;
+        for p in &mut vmo.pages[offset / PAGE..(offset + len) / PAGE] {
+            p.get_or_insert_with(|| Box::new([0; PAGE]));
+        }
+        Ok(())
+    }
+
+    fn read(&self, v: &usize, offset: usize, out: &mut [u8]) -> Result<(), StoreError> {
+        let vmo = self.vmos[*v].as_ref().expect("a closed VMO");
+        assert!(offset + out.len() <= vmo.size, "read past the end");
+        for (i, b) in out.iter_mut().enumerate() {
+            let at = offset + i;
+            *b = vmo.pages[at / PAGE].as_ref().map_or(0, |p| p[at % PAGE]);
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, v: &usize, offset: usize, data: &[u8]) -> Result<(), StoreError> {
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        assert!(
+            self.tampered || offset + data.len() <= vmo.size,
+            "write past the end"
+        );
+        for (i, b) in data.iter().enumerate() {
+            let at = offset + i;
+            let Some(page) = vmo.pages.get_mut(at / PAGE).and_then(|p| p.as_mut()) else {
+                assert!(self.tampered, "a write to a page nobody committed");
+                return Err(StoreError::NoMemory);
+            };
+            page[at % PAGE] = *b;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, v: usize) {
+        assert!(self.vmos[v].take().is_some(), "closed twice");
+    }
+}
+
+pub type PagedFs = Fs<PagedStore<Fake>>;
+
+/// A tree over the fake with room for everything the walks make.
+pub fn paged_fs() -> PagedFs {
+    paged_fs_with(Limits::default(), usize::MAX / 2)
+}
+
+pub fn paged_fs_with(limits: Limits, budget_pages: usize) -> PagedFs {
+    Fs::with_store(
+        limits,
+        PagedStore::new(Fake {
+            budget: budget_pages,
+            ..Fake::default()
+        }),
+    )
+}
+
+fn round_up(n: usize) -> usize {
+    n.div_ceil(PAGE) * PAGE
+}
+
+/// The store's own invariants (`PagedFile`): the VMO exists exactly for a file that has length or was shared; its size is the file's
+/// pages, at least one; the committed pages are exactly `[0, round_up(len))` (one page at least once shared); every byte of them at or
+/// past the length is zero; and no VMO is left that no file owns.
+pub fn check_paged_invariants(fs: &PagedFs, ctx: &str) {
+    let mut owned = 0;
+    fs.for_each_file(|id, len, f| {
+        let shared = f.is_shared();
+        match fs.store().vmo(f) {
+            None => assert!(
+                len == 0 && !shared,
+                "{ctx}: file {id} of {len} bytes has no VMO"
+            ),
+            Some(h) => {
+                owned += 1;
+                let v = fs.store().vmos.vmos[*h].as_ref().expect("closed");
+                assert!(
+                    len > 0 || shared,
+                    "{ctx}: empty unshared file {id} keeps a VMO"
+                );
+                assert_eq!(v.size, round_up(len).max(PAGE), "{ctx}: size of {id}");
+                let commit = if shared {
+                    round_up(len).max(PAGE)
+                } else {
+                    round_up(len)
+                };
+                for (i, p) in v.pages.iter().enumerate() {
+                    assert_eq!(
+                        p.is_some(),
+                        i * PAGE < commit,
+                        "{ctx}: page {i} of {id} (len {len})"
+                    );
+                    if let Some(p) = p {
+                        for (j, b) in p.iter().enumerate() {
+                            if i * PAGE + j >= len {
+                                assert_eq!(*b, 0, "{ctx}: stale byte at {} of {id}", i * PAGE + j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(fs.store().vmos.live(), owned, "{ctx}: a VMO nobody owns");
+}

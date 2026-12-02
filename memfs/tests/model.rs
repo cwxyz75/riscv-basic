@@ -1,7 +1,9 @@
 //! memfs: hand-derived scenarios for every error, and a random walk against an independent
 //! reference model (a path-keyed map written separately from the implementation).
 
-use memfs::{Error, Fs, Kind, Limits, NodeId, ROOT};
+use memfs::{Error, Fs, Kind, Limits, NodeId, Store, ROOT};
+
+mod common;
 use std::collections::BTreeMap;
 
 struct Rng(u64);
@@ -402,7 +404,7 @@ impl Model {
 }
 
 /// Walk a path in the implementation, mapping errors the way the model's `parent_ok` does.
-fn parent(fs: &Fs, path: &[&[u8]]) -> Result<NodeId, Error> {
+fn parent<S: Store>(fs: &Fs<S>, path: &[&[u8]]) -> Result<NodeId, Error> {
     let mut at = ROOT;
     for c in &path[..path.len() - 1] {
         at = fs.lookup(at, c)?;
@@ -413,12 +415,18 @@ fn parent(fs: &Fs, path: &[&[u8]]) -> Result<NodeId, Error> {
     Ok(at)
 }
 
-#[test]
-fn random_operations_agree_with_the_model() {
+/// The random walk against the model, over any store: `scale` stretches offsets, lengths and sizes (1: a few bytes, as the model's
+/// first author wrote it; a few hundred: across the pages of a VMO store), and `check` looks at the store after every step.
+fn random_walk<S: Store>(
+    make: impl Fn() -> Fs<S>,
+    scale: usize,
+    seeds: std::ops::Range<u64>,
+    check: impl Fn(&Fs<S>, &str),
+) {
     let names: [&[u8]; 3] = [b"a", b"b", b"c"];
-    for seed in 1..300u64 {
+    for seed in seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut fs = Fs::new(Limits::default());
+        let mut fs = make();
         let mut model = Model::default();
         for step in 0..300 {
             let depth = 1 + rng.below(3) as usize;
@@ -450,8 +458,10 @@ fn random_operations_agree_with_the_model() {
                     assert_eq!(got, want, "unlink {ctx}");
                 }
                 3 => {
-                    let off = rng.below(20) as usize;
-                    let data: Vec<u8> = (0..rng.below(12)).map(|_| rng.next() as u8).collect();
+                    let off = rng.below(20) as usize * scale;
+                    let data: Vec<u8> = (0..rng.below(12) as usize * scale)
+                        .map(|_| rng.next() as u8)
+                        .collect();
                     let want = model.write(&path, off, &data);
                     let got = parent(&fs, &path)
                         .and_then(|p| fs.lookup(p, path[path.len() - 1]))
@@ -459,7 +469,10 @@ fn random_operations_agree_with_the_model() {
                     assert_eq!(got, want, "write {ctx}");
                 }
                 4 => {
-                    let (off, len) = (rng.below(30) as usize, rng.below(30) as usize);
+                    let (off, len) = (
+                        rng.below(30) as usize * scale,
+                        rng.below(30) as usize * scale,
+                    );
                     let want = model.read(&path, off, len);
                     let got = parent(&fs, &path)
                         .and_then(|p| fs.lookup(p, path[path.len() - 1]))
@@ -467,7 +480,7 @@ fn random_operations_agree_with_the_model() {
                     assert_eq!(got, want, "read {ctx}");
                 }
                 5 => {
-                    let n = rng.below(40) as usize;
+                    let n = rng.below(40) as usize * scale;
                     let want = model.set_size(&path, n);
                     let got = parent(&fs, &path)
                         .and_then(|p| fs.lookup(p, path[path.len() - 1]))
@@ -494,8 +507,30 @@ fn random_operations_agree_with_the_model() {
                 .sum();
             assert_eq!(fs.bytes_used(), total, "bytes {ctx}");
             assert_eq!(fs.node_count(), model.entries.len() + 1, "nodes {ctx}");
+            check(&fs, &ctx);
         }
     }
+}
+
+#[test]
+fn random_operations_agree_with_the_model() {
+    random_walk(|| Fs::new(Limits::default()), 1, 1..300, |_, _| {});
+    // and across the chunks of the heap store
+    random_walk(|| Fs::new(Limits::default()), 900, 1..120, |_, _| {});
+}
+
+/// The same walk over the VMO store (T16), against the kernel's rules as a fake enforces them: the files read back as the model says, and
+/// after every step the store's own invariants hold (the committed pages are exactly the file's, the bytes past its end are zero, nothing
+/// leaks).
+#[test]
+fn random_operations_agree_with_the_model_over_the_vmo_store() {
+    random_walk(common::paged_fs, 700, 1..200, |fs, ctx| {
+        common::check_paged_invariants(fs, ctx)
+    });
+    // a few bytes at a time too (one page holds the whole file)
+    random_walk(common::paged_fs, 1, 1..100, |fs, ctx| {
+        common::check_paged_invariants(fs, ctx)
+    });
 }
 
 #[test]

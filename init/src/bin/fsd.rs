@@ -110,6 +110,8 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
         Error::BadTarget => status::BAD_TARGET,
+        // (a shrink under a mapping: only memfsd's VMO store can say it)
+        Error::Busy => Status::BadState.code(),
     }
 }
 
