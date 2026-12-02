@@ -69,6 +69,50 @@ def host_transcript():
         return run.stdout.splitlines()
 
 
+def linux():
+    return sys.platform.startswith("linux")
+
+
+def host_mmap_transcript():
+    """`libc/tests/c/mmap.c` built and run on the host, as `mmap_host mmap`: the transcript `ctest mmap` must print."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "mmap_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "mmap.c")], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host mmap program: " + cc.stderr[-600:])
+        run = subprocess.run([exe, "mmap"], capture_output=True, text=True, timeout=120, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host mmap program exited {run.returncode}: {run.stdout[-300:]}")
+        return run.stdout.splitlines()
+
+
+def committed(name):
+    with open(os.path.join(ROOT, "libc", "tests", "c", name)) as f:
+        return f.read().splitlines()
+
+
+def mmap_expected():
+    """What `ctest mmap` must print. On a Linux host (CI) the program is built and run there, and must agree with the committed `mmap.expected`
+    (so the file cannot go stale); on any other host (an Apple host has other page sizes and other errors) the committed file is the transcript."""
+    want = committed("mmap.expected")
+    if linux():
+        live = host_mmap_transcript()
+        if live != want:
+            raise SystemExit("mmap.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
+def pts_expected():
+    """The Open POSIX Test Suite transcript `ctest pts` must print: live from the host on Linux (and then equal to the committed `pts.expected`, which
+    other hosts use: an Apple host fails `mmap/5-1` and `mmap/23-1`, whose expectations are Linux's)."""
+    want = committed("pts.expected")
+    if linux():
+        live = host_transcript()
+        if live != want:
+            raise SystemExit("pts.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
+    return want
+
+
 def self_test():
     assert cases(), "no cases"
     assert len(set(cases())) == len(cases()), "a case twice"
@@ -80,8 +124,14 @@ def self_test():
         return
     for n in cases():
         assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
+    if linux():
+        pts_expected()
+        mmap_expected()
     t = host_transcript()
     assert t and t[-1].startswith("pts: "), t[-3:]
+    bad = [l for l in t if ": exit " in l and not l.endswith((" 0", " 4"))]
+    # (the list is what passes on the Linux hosts CI uses; an Apple host differs in a few cases)
+    assert not bad or not sys.platform.startswith("linux"), f"the host itself does not pass: {bad}"
     print("posix_tests: self-test ok,", t[-1])
 
 

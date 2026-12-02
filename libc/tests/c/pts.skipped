@@ -3,6 +3,7 @@
 #
 # test        why
 mmap/1-2      needs shm_open (no shared memory objects: a file in /tmp is the system's way)
+mmap/10-1     100000 rounds of map and unmap of a file: minutes under emulation, past the shell test's step timeout (the same code is run by mmap.c)
 mmap/11-2     needs a SIGSEGV handler to run on a fault (asynchronous signals are SIG3's)
 mmap/11-3     shm_open and a SIGSEGV handler
 mmap/11-4     fork (S11-FORK)

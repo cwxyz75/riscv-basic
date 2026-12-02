@@ -858,7 +858,20 @@ fn map_file(
     let mut keep = Own(0);
     if avail > 0 {
         if shared {
-            fv = h;
+            if src.writable {
+                fv = h;
+            } else {
+                // (a descriptor that may not write, or is append-only, maps a handle that cannot be raised to write access by `mprotect`)
+                use rt::abi::rights::Rights;
+                let d = rt::sys::handle_duplicate(
+                    h.0,
+                    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+                );
+                if d.status != 0 {
+                    return Err(mem_errno(d.status));
+                }
+                fv = Own(d.a1 as u64);
+            }
             fvoff = at_file;
         } else if pf & 2 != 0 {
             let c = rt::sys::vmo_create_child(
@@ -924,6 +937,41 @@ fn map_file(
         committed: true,
     };
     let errno = |st| file_errno(st, pf, shared, src.writable);
+    // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
+    // no stretch of what was there is ever left as the placeholder while the file's part is refused
+    if fixed && avail > 0 && avail < size {
+        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf);
+        if done > 0 {
+            cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
+            maps.insert(file_piece(addr, done));
+            keep.take();
+        }
+        if st != 0 {
+            return Err(errno(st));
+        }
+        let tail = size - avail;
+        let v = rt::sys::vmo_create_bytes(tail as u64, 0, rt::abi::vmo_flags::RESERVE);
+        if v.status != 0 {
+            return Err(12);
+        }
+        let hv = Own(v.a1 as u64);
+        let (d2, st2) = replace(me, hv.0, addr + avail, 0, tail, 0);
+        if d2 > 0 {
+            cut(
+                &mut maps,
+                &mut gone,
+                &mut rel,
+                addr + avail,
+                addr + avail + d2,
+            );
+            maps.insert(hole_piece(addr + avail, d2));
+        }
+        return if st2 != 0 {
+            Err(mem_errno(st2))
+        } else {
+            Ok(addr)
+        };
+    }
     // the whole range, or the part past the file when there is one, is a placeholder nothing can touch
     let mut base = addr;
     if avail < size {
@@ -1053,6 +1101,13 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
 /// nothing of the old child was written, so nothing is lost. The charge is the whole piece, at the call: `ENOMEM` when it cannot be paid, with
 /// the earlier pieces done.
 fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), c_int> {
+    // (a range that is not all mapped is refused before any child is charged: ENOMEM, as for the rest of `mprotect`)
+    let has = |p: &Piece| {
+        p.end() > lo && p.base < hi && p.src != 0 && p.kind == (Kind::File { shared: false })
+    };
+    if maps.pieces.iter().any(has) && !maps.covered(lo, hi) {
+        return Err(12);
+    }
     let mut at = lo;
     loop {
         // (the table changes under the loop: look again from where we are)

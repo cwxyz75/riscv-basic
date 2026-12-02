@@ -815,14 +815,14 @@ def main():
     # mmap of files (S11-MMAP): the same C program the host runs, its transcript (the host's, `mmap.expected`) the expected lines; then the Open POSIX Test
     # Suite's `mmap` and `munmap` conformance tests (fetched, pinned by sha256), whose host transcript is built by `posix_tests.py`
     here_c = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c")
-    mm = open(os.path.join(here_c, "mmap.expected"), "rb").read().splitlines()
+    import posix_tests
+    mm = [l.encode() for l in posix_tests.mmap_expected()]
     step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
     step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: EBUSY", b"grow after it is unmapped: ok"],
          "mmap: a shared mapping lets its file grow; a private one does not until it is unmapped (Q-PXM-RESIZE's child case, T326's)")
-    import posix_tests
     if posix_tests.fetched():
-        pts = [l.encode() for l in posix_tests.host_transcript()]
-        step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on the host")
+        pts = [l.encode() for l in posix_tests.pts_expected()]
+        step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
     else:
         print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")

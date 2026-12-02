@@ -37,7 +37,7 @@ fn expand(t: &Table) -> BTreeMap<usize, Cell> {
 
 #[test]
 fn random_maps_and_cuts_agree_with_a_page_reference() {
-    for seed in 1..200u64 {
+    for seed in 1..=200u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut t = Table::new();
         let mut want: BTreeMap<usize, Cell> = BTreeMap::new();
@@ -128,6 +128,22 @@ fn do_cut(t: &mut Table, want: &mut BTreeMap<usize, Cell>, lo: usize, hi: usize)
             }
         }
     }
+    // the pages given back are exactly those cut from an anonymous VMO another piece still maps
+    let mut want_dec: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for (_, c) in before.range(lo / PAGE..hi / PAGE) {
+        if c.0 != 0 && held.contains(&c.0) {
+            want_dec.insert((c.0, c.1));
+        }
+    }
+    let mut got_dec: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for r in &rel {
+        if let Release::Decommit { vmo, off, len } = *r {
+            for k in 0..len / PAGE as u64 {
+                got_dec.insert((vmo, off / PAGE as u64 + k));
+            }
+        }
+    }
+    assert_eq!(got_dec, want_dec, "what a cut decommits");
     // every handle that was held and is not now was closed
     for h in held_before.difference(&held) {
         assert!(closed.contains(h), "handle {h} leaked");

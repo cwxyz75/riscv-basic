@@ -186,6 +186,13 @@ static void fixed_and_partial(const char *path) {
 static int child(const char *mode, const char *path) {
     int fd = open(path, O_RDWR);
     if (fd < 0) return 2;
+    if (strcmp(mode, "touch") == 0) {
+        /* a store to a page that lies wholly past the end of the file: SIGBUS on a host, the end of the program here (until signals) */
+        volatile unsigned char *m = mmap(NULL, 5 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == (void *)MAP_FAILED) return 3;
+        m[4 * PG] = 1;
+        return 0;
+    }
     int shared = strcmp(mode, "shared") == 0;
     unsigned char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
     if (m == MAP_FAILED) return 3;
@@ -223,6 +230,48 @@ static void two_processes(const char *self, const char *path) {
     chk("two: its stores are never seen", m[30] == pat(30) && m[PG + 40] == pat(PG + 40));
     chk("two: nor by read", pread(fd, &b, 1, 30) == 1 && b == pat(30));
     munmap(m, 2 * PG);
+    close(fd);
+}
+
+static void more(const char *self, const char *path) {
+    make_file(path);
+    int fd = open(path, O_RDWR);
+    /* PROT_NONE, then access */
+    unsigned char *n = mmap(NULL, 2 * PG, PROT_NONE, MAP_PRIVATE, fd, 0);
+    chk("none: a PROT_NONE private mapping", n != MAP_FAILED);
+    if (n != MAP_FAILED) {
+        chk("none: mprotect to read shows the file", mprotect(n, 2 * PG, PROT_READ) == 0 && matches(n, 0, 2 * PG));
+        chk("none: mprotect to write", mprotect(n, 2 * PG, PROT_READ | PROT_WRITE) == 0);
+        n[5] ^= 0xff;
+        unsigned char b = 0;
+        chk("none: the store is private", pread(fd, &b, 1, 5) == 1 && b == pat(5) && n[5] == (unsigned char)(pat(5) ^ 0xff));
+        munmap(n, 2 * PG);
+    }
+    unsigned char *s = mmap(NULL, 2 * PG, PROT_NONE, MAP_SHARED, fd, 0);
+    chk("none: a PROT_NONE shared mapping", s != MAP_FAILED);
+    if (s != MAP_FAILED) {
+        chk("none: mprotect to read", mprotect(s, 2 * PG, PROT_READ) == 0 && matches(s, 0, 2 * PG));
+        munmap(s, 2 * PG);
+    }
+    /* mprotect over a range that is not all mapped changes nothing */
+    unsigned char *r = mmap(NULL, 2 * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (r != MAP_FAILED) {
+        munmap(r + PG, PG);
+        chk("range: mprotect over an unmapped page is ENOMEM", mprotect(r, 2 * PG, PROT_READ | PROT_WRITE) == -1 && errno == ENOMEM);
+        chk("range: the mapped page still works", mprotect(r, PG, PROT_READ | PROT_WRITE) == 0 && matches(r, 0, PG));
+        munmap(r, PG);
+    }
+    /* a fixed mapping longer than the file: the file, then zeros, over what was there */
+    unsigned char *a = mmap(NULL, 5 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a != MAP_FAILED) {
+        memset(a, 0xcc, 5 * PG);
+        /* (the last page that has file in it is readable to its end; the page after it is past the end: a touch is the `touch` case) */
+        unsigned char *f = mmap(a, 5 * PG, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+        chk("tail: a fixed mapping longer than the file", f == a && matches(a, 0, FILE_LEN) && a[FILE_LEN] == 0 && a[4 * PG - 1] == 0);
+        munmap(a, 5 * PG);
+    }
+    /* a page past the end of the file ends the program that touches it */
+    chk("touch: a store past the end of the file does not succeed", run(self, "touch", path) != 0);
     close(fd);
 }
 
@@ -265,6 +314,7 @@ int mmap_test(int argc, char **argv) {
     errors(path);
     fixed_and_partial(path);
     two_processes(argv[0], path);
+    more(argv[0], path);
     unlink(path);
     printf("mmap: done\n");
     return 0;
@@ -272,6 +322,7 @@ int mmap_test(int argc, char **argv) {
 
 #ifdef STANDALONE
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0); /* (a crash must not lose the lines before it) */
     return mmap_test(argc, argv);
 }
 #endif

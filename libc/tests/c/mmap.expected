@@ -52,4 +52,14 @@ two: and is read: ok
 two: a private child's run: ok
 two: its stores are never seen: ok
 two: nor by read: ok
+none: a PROT_NONE private mapping: ok
+none: mprotect to read shows the file: ok
+none: mprotect to write: ok
+none: the store is private: ok
+none: a PROT_NONE shared mapping: ok
+none: mprotect to read: ok
+range: mprotect over an unmapped page is ENOMEM: ok
+range: the mapped page still works: ok
+tail: a fixed mapping longer than the file: ok
+touch: a store past the end of the file does not succeed: ok
 mmap: done

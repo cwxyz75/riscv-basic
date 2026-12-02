@@ -165,7 +165,6 @@ impl Table {
     /// What giving up `gone` releases (the table has already lost it): the range of an anonymous VMO another piece still maps is decommitted;
     /// a handle no piece holds is closed, once however many pieces of it went.
     fn releases(&self, gone: &[Gone], rel: &mut Vec<Release>) {
-        let mut closed: Vec<u64> = Vec::new();
         for g in gone {
             if g.vmo != 0 {
                 if self.holds(g.vmo) {
@@ -176,13 +175,11 @@ impl Table {
                             len: g.len,
                         });
                     }
-                } else if !closed.contains(&g.vmo) {
-                    closed.push(g.vmo);
+                } else if !rel.contains(&Release::Close(g.vmo)) {
                     rel.push(Release::Close(g.vmo));
                 }
             }
-            if g.src != 0 && !self.holds(g.src) && !closed.contains(&g.src) {
-                closed.push(g.src);
+            if g.src != 0 && !self.holds(g.src) && !rel.contains(&Release::Close(g.src)) {
                 rel.push(Release::Close(g.src));
             }
         }
