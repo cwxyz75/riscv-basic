@@ -345,6 +345,9 @@ pub struct Jobs {
     /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
     /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
     charges: u64,
+    /// Where the free commit is noted for the memory-pressure level (T320): a store of one word at every change of what is committed or of the
+    /// limit, under the lock the change was made under. `None` until the kernel sets it (and in the host tests that do not look at pressure).
+    pressure: Option<&'static crate::pressure::PressureCell>,
 }
 
 /// The job ledger as a memory section reaches it (T311, OD231): a section takes the ledger's lock only when it charges or credits, so code
@@ -423,7 +426,28 @@ impl Jobs {
             stack_frames: 0,
             heap_grant: 0,
             charges: 0,
+            pressure: None,
         }
+    }
+
+    /// Note the free commit in the pressure cell (T320). Called at the end of every change of what is committed or of the limit; one store, and no lock
+    /// beyond the one the change holds.
+    fn note_pressure(&self) {
+        if let Some(c) = self.pressure {
+            c.note_room(self.commit_room());
+        }
+    }
+
+    /// Give the ledger the cell its free commit is noted in (the kernel, once, at the end of boot), and note it now.
+    pub fn set_pressure(&mut self, cell: &'static crate::pressure::PressureCell) {
+        self.pressure = Some(cell);
+        self.note_pressure();
+    }
+
+    /// The level of memory pressure now (`Normal` where no cell is set).
+    pub fn pressure_level(&self) -> crate::pressure::Level {
+        self.pressure
+            .map_or(crate::pressure::Level::Normal, |c| c.level())
     }
 
     /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`; T311).
@@ -440,6 +464,7 @@ impl Jobs {
     /// until usage is back under it.
     pub fn set_commit_limit(&mut self, pages: u64) {
         self.commit_limit = pages;
+        self.note_pressure();
     }
 
     /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), the frames of kernel stacks, page tables and IOMMU
@@ -463,6 +488,7 @@ impl Jobs {
         }
         self.heap_grant = self.heap_grant.saturating_add(frames);
         self.charges = self.charges.wrapping_add(1);
+        self.note_pressure();
         Ok(())
     }
 
@@ -498,6 +524,7 @@ impl Jobs {
         if let Some(slot) = self.own.get_mut(a.index()) {
             *slot = slot.saturating_add(frames);
         }
+        self.note_pressure();
         Ok(())
     }
 
@@ -517,11 +544,13 @@ impl Jobs {
             );
             *slot = slot.saturating_sub(frames);
         }
+        self.note_pressure();
     }
 
     /// The frames the kernel-stack slots hold now (set by the stack allocator as it makes or returns a slot, under `JOBS`).
     pub fn set_stack_frames(&mut self, frames: u64) {
         self.stack_frames = frames;
+        self.note_pressure();
     }
 
     /// [`Jobs::set_stack_frames`].
@@ -778,6 +807,9 @@ impl Jobs {
         }
         self.apply(id, r, n);
         self.charges = self.charges.wrapping_add(1);
+        if r == Resource::Pages {
+            self.note_pressure();
+        }
         Ok(())
     }
 
@@ -795,6 +827,7 @@ impl Jobs {
         self.apply(id, Resource::KernelBytes, bytes);
         self.kernel_frames += frames;
         self.charges = self.charges.wrapping_add(1);
+        self.note_pressure();
         Ok(())
     }
 
@@ -810,6 +843,7 @@ impl Jobs {
             Resource::KernelBytes,
             frames.saturating_mul(FRAME_BYTES),
         );
+        self.note_pressure();
     }
 
     /// `charge_frames` for the frames of the IOMMU's structures a job pays for (a domain's root and MSI table, its page tables, IOMMU-SPEC 5.3):
@@ -966,6 +1000,9 @@ impl Jobs {
             debug_assert!(*slot >= n, "credit of more than was charged");
             *slot = slot.saturating_sub(n);
             cur = rec.parent;
+        }
+        if r == Resource::Pages {
+            self.note_pressure();
         }
     }
 }

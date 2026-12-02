@@ -198,6 +198,8 @@ pub mod rights {
         pub const INTERRUPT: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0 | Self::INSPECT.0 | Self::MANAGE.0,
         );
+        /// A memory-pressure object (T320, OD236 (4)): wait for its level signals; no right to change anything.
+        pub const PRESSURE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0);
         pub const EVENT: Rights =
             Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::SIGNAL.0 | Self::WAIT.0);
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
@@ -353,6 +355,11 @@ pub mod signals {
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
     /// a job's.
     pub const NO_PROCESSES: u32 = 1 << 8;
+    /// A memory-pressure object's level (T320, OD236 (4)): exactly one of the three is set, the level the machine's free memory is at. Signal bits are
+    /// per object kind: these are a pressure object's.
+    pub const PRESSURE_NORMAL: u32 = 1 << 9;
+    pub const PRESSURE_LOW: u32 = 1 << 10;
+    pub const PRESSURE_CRITICAL: u32 = 1 << 11;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -365,6 +372,9 @@ pub mod signals {
         | STOPPED
         | SUSPENDED
         | NO_PROCESSES
+        | PRESSURE_NORMAL
+        | PRESSURE_LOW
+        | PRESSURE_CRITICAL
         | USER_MASK;
 }
 
@@ -582,6 +592,8 @@ pub mod syscall {
         FUTEX_UNLOCK_PI = 113,
         /// The debug resource (HD4): a privileged process (the one the kernel started) gets the handle that `debug_write` and `debug_stat` now need.
         DEBUG_ROOT = 114,
+        /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
+        MEMORY_PRESSURE_CREATE = 89,
         /// Choose how a wake picks a hart (PM4): `a0` the root resource (MANAGE), `a1` the policy, 0 spread or 1 pack.
         SYSTEM_SET_PLACEMENT = 115,
         /// Take a hart out of the scheduler or bring it back (PM1): `a0` the root resource (MANAGE), `a1` the hart's index, `a2` 1 online or 0 offline.

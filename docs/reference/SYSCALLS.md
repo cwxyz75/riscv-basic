@@ -99,6 +99,7 @@ change.
 | INTERRUPT | 5 | an interrupt object's source fired and has not been acknowledged |
 | WRITE_CLOSED | 4 | the peer socket end called `socket_shutdown`: no data beyond what is queued will arrive |
 | DEVICE_FAULT | 6 | a device domain has a fault record waiting in its ring (IOMMU-SPEC 7.4); cleared by the `iodomain_fault_read` that empties it |
+| PRESSURE_NORMAL, PRESSURE_LOW, PRESSURE_CRITICAL | 9, 10, 11 | a memory-pressure object's level (T320, OD236 (4)): **exactly one** of the three is set, the level the machine's free memory is at (see `memory_pressure_create`); signal bits are per object kind |
 | NO_PROCESSES | 8 | a job (and every job below it) has no process, and the teardown of every one that was there has credited what it was charged (a level: it falls when a process is made in the job or below it; T308, OD214) |
 | USER_0 .. USER_7 | 24..31 | set and cleared by `event_signal` |
 
@@ -197,6 +198,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | job_set_limits | `a0` job, `a1` pointer to the limits |  |
 | job_set_region_limit | `a0` job, `a1` the most regions one address space of its processes may hold |  |
 | job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
+| memory_pressure_create | `a0` resource (MANAGE) | `a1` handle |
 | object_info | `a0` handle | `a1` koid, `a2` peer koid |
 | object_signals | `a0` handle | `a1` the signal word |
 | object_wait | `a0` handle, `a1` mask, `a2` deadline | `a1` observed signals |
@@ -412,6 +414,31 @@ Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG (len over 4096)
 ### debug_root() -> debug
 
 The debug resource (HD4): a new object of kind debug, with a handle carrying DUPLICATE, TRANSFER, WRITE and INSPECT. Only a privileged process (the one the kernel starts) may ask: ACCESS_DENIED otherwise; NO_MEMORY; QUOTA (the handle table, the job's objects). Test: `the_root_handles_are_for_privileged_processes_only` (`ksys/tests/proc_calls.rs`), `debug_calls_need_a_debug_resource`.
+
+### memory_pressure_create(resource) -> status, pressure
+
+A **memory-pressure object** (T320, KERNEL-V1-SPEC 3.5, 3.6 and 4.7 as amended 2026-12-01, OD236 (4): NT's memory resource notification, whose precedent
+OD239 keeps for the memory subsystem). `resource` is a root resource handle with MANAGE (the holder of the root resource's line); the handle returned carries
+**WAIT, DUPLICATE and TRANSFER** and nothing else (it cannot signal, inspect or manage anything: the level is the kernel's). The object has one signal word:
+**exactly one** of `PRESSURE_NORMAL` (bit 9), `PRESSURE_LOW` (10), `PRESSURE_CRITICAL` (11), the level the machine's free memory is at. It is a *level*, never
+an edge: a waiter that wants to be told of a change waits for the levels other than the one it saw (`object_wait` returns the observed word), and a level that
+changes once wakes each such waiter once. Any number of objects may exist (each is an ordinary object of the caller's job and counts against its object limit);
+every one shows the same level.
+
+*The level* is computed by the ledger from the **available memory**: the smaller of the free commit (the commit limit less what is committed,
+`Jobs::commit_room`) and the free frames the leaf allocator holds above the kernel's reserve. Its marks are derived from the machine's RAM (KERNEL-V1-SPEC 2.5:
+no tuned constant): LOW is entered below a sixteenth of the RAM and CRITICAL below a sixty-fourth of it; **hysteresis**: LOW is left when the available memory
+reaches the mark and a quarter of it more, CRITICAL likewise (at least one page of band), so a charge and a credit of one page at a mark cannot make the level flap
+(`kcore::pressure`, property-tested and mutation-checked in `kcore/tests/pressure_model.rs`). The level is a word in a cell the ledger writes at every charge,
+credit and change of the limit (`Jobs`, under the lock the change holds) and the leaf allocator at every change of its free count: one store, and no lock beyond the
+ones those paths already hold (INVARIANTS LN1). The object's signals follow at the **next wake commit** (`commit_wake`, after every call and wherever a signal can
+change), which takes only the object lock and reads the cell: a change moves every object once, and a level that came and went between two commits is not seen. A
+new object starts at the level the ledger is at. `debug_stat` 280 to 286 read the level, its four marks, the available memory and the number of changes.
+The kernel only reports: there is no killer, and what is done about LOW and CRITICAL is a user service's (`memd`, T322).
+
+Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource); ACCESS_DENIED (no MANAGE); QUOTA (the job's objects or the handle table); NO_MEMORY (the registry
+or the table is out of room). A refused call changes nothing. Tests: `pressure_rises_and_falls_with_the_commit`, `pressure_needs_the_resource`
+(`init`), `memory_pressure_create_needs_the_resource_and_the_object_shows_the_level` (`ksys/tests/proc_calls.rs`), `kcore/tests/pressure_model.rs`.
 
 ### process_exit(code) -> does not return
 
@@ -1406,6 +1433,7 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read, job_set_io_limits | specified and implemented (IOMMU6) |
 | iodomain_grant_vector, interrupt_deliver_here | specified and implemented (IOMMU7) |
 | resource_dtb | specified and implemented (S6c) |
+| memory_pressure_create | specified and implemented (T320, OD236 (4)) |
 | system_set_placement | specified and implemented (PM4) |
 | hart_set_online, hart_info | specified and implemented (PM1) |
 | system_suspend | specified; the firmware path is not built (PM3, T229): always NOT_SUPPORTED |
@@ -1560,7 +1588,7 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 8 (8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version, now 9 (9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213

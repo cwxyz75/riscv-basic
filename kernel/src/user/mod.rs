@@ -284,7 +284,7 @@ pub fn sweep_epoch() -> u64 {
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
-const KIND_NAMES: [&str; 15] = [
+const KIND_NAMES: [&str; 16] = [
     "channel",
     "event",
     "vmo",
@@ -299,11 +299,12 @@ const KIND_NAMES: [&str; 15] = [
     "resource",
     "iodomain",
     "debug",
+    "pressure",
     "gone",
 ];
 
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
-const KIND_GONE: usize = 14;
+const KIND_GONE: usize = 15;
 
 fn kind_index(o: &ipc::KObj) -> usize {
     use ipc::KObj as K;
@@ -322,6 +323,7 @@ fn kind_index(o: &ipc::KObj) -> usize {
         K::Resource => 11,
         K::IoDomain(_) => 12,
         K::Debug => 13,
+        K::Pressure(_) => 14,
     }
 }
 

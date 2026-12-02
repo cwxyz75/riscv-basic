@@ -334,6 +334,10 @@ pub mod sys {
     pub fn debug_root() -> Ret {
         syscall(DEBUG_ROOT, [0, 0, 0, 0, 0, 0])
     }
+    /// `memory_pressure_create(resource)`: a memory-pressure object (T320); its level signals are `signals::PRESSURE_NORMAL`, `PRESSURE_LOW` and `PRESSURE_CRITICAL`.
+    pub fn memory_pressure_create(resource: u64) -> Ret {
+        syscall(MEMORY_PRESSURE_CREATE, [resource as usize, 0, 0, 0, 0, 0])
+    }
     pub fn handle_close(h: u64) -> Ret {
         syscall(HANDLE_CLOSE, [h as usize, 0, 0, 0, 0, 0])
     }

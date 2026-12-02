@@ -682,6 +682,137 @@ fn the_root_handles_are_for_privileged_processes_only() {
     );
 }
 
+/// T320 (OD236 (4)): `memory_pressure_create` needs the root resource (MANAGE) and nothing else; the object it makes carries WAIT, DUPLICATE and
+/// TRANSFER only, shows the level the ledger is at when it is made, and follows the level at the commit (`sync_pressure_signals`), one touch per
+/// change.
+#[test]
+fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
+    use kcore::pressure::{Level, PressureCell, Thresholds};
+    let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+    let (mut w, ph) = world();
+    cell.set_thresholds(Thresholds::for_ram(1000));
+    w.jobs.set_pressure(cell);
+    w.jobs.set_commit_limit(1000);
+    // no handle: BAD_HANDLE; a handle of another kind: WRONG_TYPE; nothing was made
+    let objects = w.objs.live();
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [0x999, 0, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [ph, 0, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    let dbg = {
+        w.procs.get_mut(&1).unwrap().privileged = true;
+        w.ok(nr::DEBUG_ROOT, [0; 6]).0.unwrap()
+    };
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [dbg, 0, 0, 0, 0, 0]),
+        Status::WrongType,
+        "the debug resource is not the root resource"
+    );
+    // the root resource, narrowed to a right that is not MANAGE
+    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let weak = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(&mut w.objs, abi::Handle(root), Rights::DUPLICATE)
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [weak, 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    let made = w.objs.live();
+    assert_eq!(
+        made,
+        objects + 2,
+        "the refusals made nothing (the debug and root resources are the only new objects)"
+    );
+    // the resource makes one, at the level the ledger is at
+    let h = w
+        .ok(nr::MEMORY_PRESSURE_CREATE, [root, 0, 0, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(w.objs.live(), made + 1);
+    let entry = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
+    assert_eq!(
+        entry.rights,
+        Rights::PRESSURE,
+        "WAIT, DUPLICATE and TRANSFER only"
+    );
+    assert!(!entry.rights.contains(Rights::MANAGE) && !entry.rights.contains(Rights::INSPECT));
+    let sig = |w: &W, h: u64| {
+        let e = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
+        ipc::signals_of_object(&w.objs, e.obj).unwrap()
+    };
+    assert_eq!(sig(&w, h), abi::signals::PRESSURE_NORMAL);
+    // the commit rises towards the limit: the ledger notes LOW, and the object follows at the sync (the kernel's wake commit), once
+    w.jobs.charge(JobId::ROOT, Resource::Pages, 939).unwrap();
+    assert_eq!(w.jobs.pressure_level(), Level::Low);
+    assert_eq!(
+        sig(&w, h),
+        abi::signals::PRESSURE_NORMAL,
+        "the object follows at the commit, not before"
+    );
+    let _ = w.objs.take_dirty();
+    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    assert_eq!(sig(&w, h), abi::signals::PRESSURE_LOW);
+    assert!(
+        w.objs.has_pending(),
+        "the change is logged: the wait table looks at the object"
+    );
+    let _ = w.objs.take_dirty();
+    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    assert!(
+        !w.objs.has_pending(),
+        "no change, no touch: a waiter wakes once per change"
+    );
+    // an object the caller's job cannot pay for is QUOTA, and nothing is made
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            kcore::job::Limits {
+                objects: 0,
+                ..kcore::job::Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let live = w.objs.live();
+    w.procs.get_mut(&1).unwrap().job = tight;
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [root, 0, 0, 0, 0, 0]),
+        Status::Quota
+    );
+    w.procs.get_mut(&1).unwrap().job = JobId::ROOT;
+    assert_eq!(w.objs.live(), live);
+    // an object made now shows LOW at once
+    let h2 = w
+        .ok(nr::MEMORY_PRESSURE_CREATE, [root, 0, 0, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(sig(&w, h2), abi::signals::PRESSURE_LOW);
+    // CRITICAL, then everything given back
+    w.jobs.charge(JobId::ROOT, Resource::Pages, 47).unwrap();
+    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    assert_eq!(
+        (sig(&w, h), sig(&w, h2)),
+        (
+            abi::signals::PRESSURE_CRITICAL,
+            abi::signals::PRESSURE_CRITICAL
+        )
+    );
+    w.jobs.credit(JobId::ROOT, Resource::Pages, 939 + 47);
+    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    assert_eq!(
+        (sig(&w, h), sig(&w, h2)),
+        (abi::signals::PRESSURE_NORMAL, abi::signals::PRESSURE_NORMAL)
+    );
+}
+
 #[test]
 fn process_self_gives_views_that_cannot_be_sent_away() {
     let (mut w, _) = world();

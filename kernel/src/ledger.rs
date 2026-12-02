@@ -347,11 +347,23 @@ fn set_commit_limit(t: &Terms) {
     let reserve = kcore::limits::kernel_reserve_frames(harts, slots);
     let unbacked = t.committed.saturating_sub(backed(t));
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
-    kmem::jobs().jobs().set_commit_limit(t.committed + room);
+    // (T320) the pressure level's marks come from the RAM, and the ledger notes its free commit in the cell from now on; the leaf notes its free
+    // frames in it at every change of its count (`kmem::with_leaf`), above the reserve set just below
+    PRESSURE.set_thresholds(kcore::pressure::Thresholds::for_ram(total));
+    {
+        let mut j = kmem::jobs();
+        j.jobs().set_pressure(&PRESSURE);
+        j.jobs().set_commit_limit(t.committed + room);
+    }
     RESERVE.store(reserve, Ordering::Relaxed);
     kmem::set_tight_marks(reserve, harts);
     kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }
+
+/// The memory-pressure level and its inputs (T320, OD236 (4)): the job ledger notes the free commit in it at every charge and credit, the leaf allocator
+/// the free frames above [`reserve`] at every change of its count, each a store of one word. `kernel::user::wake` brings the pressure objects up to date
+/// with its level at the next wake commit.
+pub static PRESSURE: kcore::pressure::PressureCell = kcore::pressure::PressureCell::new();
 
 /// The kernel's reserve, set by [`init`] (`debug_stat` 236).
 static RESERVE: AtomicU64 = AtomicU64::new(0);

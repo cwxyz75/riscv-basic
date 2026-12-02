@@ -4540,6 +4540,242 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
     Ok(())
 }
 
+/// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
+static PRESSURE_H: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_STOP: AtomicU32 = AtomicU32::new(0);
+/// How many times the waiter woke, and the level signal it saw last (0 until it first woke).
+static PRESSURE_WAKES: AtomicU32 = AtomicU32::new(0);
+static PRESSURE_SEEN: AtomicU32 = AtomicU32::new(0);
+const PRESSURE_ALL: u32 = sig::PRESSURE_NORMAL | sig::PRESSURE_LOW | sig::PRESSURE_CRITICAL;
+
+/// The waiter: waits for any level but the one it last saw, and counts each wake, so a level that changes once wakes it once.
+extern "C" fn pressure_waiter(_arg: u64, _tid: u64) -> ! {
+    let h = PRESSURE_H.load(Ordering::SeqCst);
+    let mut last = sig::PRESSURE_NORMAL;
+    while PRESSURE_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::object_wait(h, PRESSURE_ALL & !last, sys::clock_get() + 20);
+        if r.status == 0 {
+            last = r.a1 as u32 & PRESSURE_ALL;
+            PRESSURE_SEEN.store(last, Ordering::SeqCst);
+            PRESSURE_WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// T320 (OD236 (4), NT's memory resource notification): a job commits towards the machine's limit and the pressure object signals LOW, then CRITICAL
+/// (the marks are `debug_stat` 281 to 284, derived from the RAM: a sixteenth and a sixty-fourth, each left a quarter higher up); it gives the memory
+/// back and the object signals LOW, then NORMAL; the level the kernel reports (`debug_stat` 280) is the object's. A thread waiting on the object for
+/// any level but the one it saw wakes once for each of the four changes and not again. The commit is the VMOs' (each is charged whole at the call and
+/// takes no frame), so the machine is never short of a frame, and only down to just below CRITICAL's mark, which is a sixty-fourth of the RAM.
+fn pressure_rises_and_falls_with_the_commit() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    let marks = (
+        sys::debug_stat(281),
+        sys::debug_stat(282),
+        sys::debug_stat(283),
+        sys::debug_stat(284),
+    );
+    ensure!(
+        marks.2 > 0 && marks.3 > marks.2 && marks.3 <= marks.0 && marks.1 > marks.0,
+        "marks in order with a band above each: {marks:?}"
+    );
+    ensure_eq!(
+        marks.0 / 4,
+        marks.2,
+        "CRITICAL's mark is a quarter of LOW's (a sixty-fourth and a sixteenth of the RAM)"
+    );
+    ensure_eq!(
+        (sys::debug_stat(280), level_of(p)),
+        (0, sig::PRESSURE_NORMAL),
+        "the machine starts the test with plenty"
+    );
+    // the waiter
+    PRESSURE_H.store(p, Ordering::SeqCst);
+    PRESSURE_STOP.store(0, Ordering::SeqCst);
+    PRESSURE_WAKES.store(0, Ordering::SeqCst);
+    PRESSURE_SEEN.store(0, Ordering::SeqCst);
+    let t = ok(
+        sys::thread_spawn(me()?, &spawn_rec(pressure_waiter)),
+        "the waiter",
+    )?
+    .a1 as u64;
+    let mut vmos: Vec<Vec<u64>> = vec![Vec::new(), Vec::new()];
+    // commit until the level is `want` (1 LOW, 2 CRITICAL): each step takes the available memory down to one page below the level's mark (or less: a VMO
+    // costs a little more than its pages, its index is committed with it)
+    let climb = |vmos: &mut Vec<Vec<u64>>, want: u64, mark: u64, into: usize| -> Outcome {
+        for _ in 0..64 {
+            if sys::debug_stat(280) >= want {
+                return Ok(());
+            }
+            let avail = sys::debug_stat(285);
+            let mut pages = avail.saturating_sub(mark) + 1;
+            loop {
+                let v = sys::vmo_create_in(pages, hog);
+                match st(v) {
+                    Some(S::Ok) => {
+                        vmos[into].push(v.a1 as u64);
+                        break;
+                    }
+                    Some(S::NoMemory) if pages > 1 => pages /= 2,
+                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
+                }
+            }
+        }
+        ensure!(false, "the level did not reach {want}");
+        Ok(())
+    };
+    let wait_wakes = |n: u32| -> Outcome {
+        let until = sys::clock_get() + 2000;
+        while PRESSURE_WAKES.load(Ordering::SeqCst) < n && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            PRESSURE_WAKES.load(Ordering::SeqCst),
+            n,
+            "the waiter woke once for each change so far"
+        );
+        // and does not wake again with nothing changed
+        rt::io::nap(30);
+        ensure_eq!(
+            PRESSURE_WAKES.load(Ordering::SeqCst),
+            n,
+            "no change, no wake"
+        );
+        Ok(())
+    };
+    let r = (|| -> Outcome {
+        climb(&mut vmos, 1, marks.0, 0)?;
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (1, sig::PRESSURE_LOW),
+            "committing towards the limit: LOW"
+        );
+        wait_wakes(1)?;
+        ensure_eq!(
+            PRESSURE_SEEN.load(Ordering::SeqCst),
+            sig::PRESSURE_LOW,
+            "the waiter saw LOW"
+        );
+        // (a handle made now shows the level it was made at)
+        let p2 = ok(sys::memory_pressure_create(res), "a second object")?.a1 as u64;
+        ensure_eq!(
+            level_of(p2),
+            sig::PRESSURE_LOW,
+            "a new object is at the level"
+        );
+        sys::handle_close(p2);
+        climb(&mut vmos, 2, marks.2, 1)?;
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (2, sig::PRESSURE_CRITICAL),
+            "committing on: CRITICAL, and only that signal"
+        );
+        wait_wakes(2)?;
+        // it gives the second part back: out of CRITICAL into LOW (the band is passed, LOW's exit is not)
+        for v in vmos[1].drain(..).rev() {
+            sys::handle_close(v);
+        }
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(280) != 1 && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (1, sig::PRESSURE_LOW),
+            "memory given back: LOW"
+        );
+        wait_wakes(3)?;
+        for v in vmos[0].drain(..).rev() {
+            sys::handle_close(v);
+        }
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(280) != 0 && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (0, sig::PRESSURE_NORMAL),
+            "all given back: NORMAL"
+        );
+        wait_wakes(4)?;
+        ensure_eq!(
+            PRESSURE_SEEN.load(Ordering::SeqCst),
+            sig::PRESSURE_NORMAL,
+            "the waiter saw NORMAL last"
+        );
+        Ok(())
+    })();
+    PRESSURE_STOP.store(1, Ordering::SeqCst);
+    for v in vmos.iter().flatten() {
+        sys::handle_close(*v);
+    }
+    let ended = wait_signal(t, sig::TERMINATED, 2000, "the waiter ended");
+    sys::handle_close(t);
+    sys::handle_close(p);
+    sys::handle_close(hog);
+    sys::handle_close(root);
+    sys::handle_close(res);
+    r?;
+    ended?;
+    Ok(())
+}
+
+/// T320 (OD236 (4)): no handle to the root resource, no pressure object; the object's handle carries WAIT, DUPLICATE and TRANSFER and nothing else
+/// (it is not a resource, and cannot be narrowed up).
+fn pressure_needs_the_resource() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::memory_pressure_create(0xdead)),
+        Some(S::BadHandle),
+        "no handle"
+    );
+    ensure_eq!(
+        st(sys::memory_pressure_create(ev)),
+        Some(S::WrongType),
+        "an event is no resource"
+    );
+    let weak = ok(sys::handle_duplicate(res, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::memory_pressure_create(weak)),
+        Some(S::AccessDenied),
+        "a resource handle without MANAGE"
+    );
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::memory_pressure_create(p)),
+        Some(S::WrongType),
+        "a pressure object is no resource"
+    );
+    // the rights: WAIT (a wait on it works), and no more than it had (a duplicate may drop rights, never add one)
+    ensure!(
+        sys::object_wait(p, PRESSURE_ALL, sys::clock_get()).status == 0,
+        "WAIT: a level is always signalled"
+    );
+    let d = ok(
+        sys::handle_duplicate(p, Rights::WAIT.0),
+        "a duplicate with WAIT only",
+    )?
+    .a1 as u64;
+    ensure!(
+        sys::handle_duplicate(p, Rights::MANAGE.0).status != 0,
+        "no MANAGE to hand out"
+    );
+    ensure!(
+        sys::handle_duplicate(p, Rights::SIGNAL.0).status != 0,
+        "no SIGNAL: the level is the kernel's"
+    );
+    for h in [d, p, weak, ev, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T207 PR 4 (MM6), T297: there is no size cap below the user half. A 2 GiB RESERVE VMO (an ordinary one is charged its whole size, which the machine's
 /// commit limit refuses, OD192) is created, mapped whole, and one page per 2 MiB is committed and touched (1024 pages committed, and a page table
 /// each), read back, then decommitted whole in one call; the job's page usage is back where it started, and a page read afterwards is a fresh zero
@@ -31708,6 +31944,14 @@ pub fn app_main() -> i32 {
         (
             "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
+        ),
+        (
+            "pressure_rises_and_falls_with_the_commit",
+            pressure_rises_and_falls_with_the_commit,
+        ),
+        (
+            "pressure_needs_the_resource",
+            pressure_needs_the_resource,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",

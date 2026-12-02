@@ -163,6 +163,16 @@ pub struct JobObj {
     pub no_processes: bool,
 }
 
+/// A memory-pressure object (T320, OD236 (4)): the level the machine's free memory was at when the kernel last brought the object up to date
+/// (`sync_pressure_signals`, at the wake commit): exactly one of the signals `PRESSURE_NORMAL`, `PRESSURE_LOW`, `PRESSURE_CRITICAL`.
+pub struct PressureObj {
+    pub level: crate::pressure::Level,
+}
+
+/// The key under which pressure objects are listed (`Object::track_key`): a job object's key is its job's index, below `MAX_JOBS`, so this one is
+/// no job's.
+pub const PRESSURE_KEY: u64 = u64::MAX;
+
 pub struct IoDomainObj {
     pub domain: u64,
     pub job: JobId,
@@ -225,12 +235,15 @@ pub enum KObj {
     IoDomain(IoDomainObj),
     /// The debug resource (HD4): the authority to write to the kernel's console and read its counters.
     Debug,
+    /// A memory-pressure object (T320): the level signals of the machine's free memory.
+    Pressure(PressureObj),
 }
 
 impl Object for KObj {
     fn track_key(&self) -> Option<u64> {
         match self {
             KObj::Job(j) => Some(u64::from(j.id.index())),
+            KObj::Pressure(_) => Some(PRESSURE_KEY),
             _ => None,
         }
     }
@@ -1293,6 +1306,11 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
                 0
             }
         }
+        KObj::Pressure(p) => match p.level {
+            crate::pressure::Level::Normal => signals::PRESSURE_NORMAL,
+            crate::pressure::Level::Low => signals::PRESSURE_LOW,
+            crate::pressure::Level::Critical => signals::PRESSURE_CRITICAL,
+        },
         KObj::Vmo(_) | KObj::Resource | KObj::Debug | KObj::Exception(_) | KObj::Pager(_) => 0,
         KObj::Interrupt(i) => {
             if i.fired {
@@ -2452,6 +2470,40 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
             }
         }
         cur = jobs.parent(id);
+    }
+}
+
+/// A memory-pressure object at `level`, with a handle carrying `Rights::PRESSURE` (T320, OD236 (4)): charged to the caller's job as an object. The caller
+/// has checked the root resource (`resource_of`).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn pressure_object_create_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    level: crate::pressure::Level,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    create_room(reg, table, 1)?;
+    reg.reserve_tracked()?;
+    q.objects(reg, 1)?;
+    let obj = reg.create_charged(KObj::Pressure(PressureObj { level }), q.job);
+    Ok(table
+        .insert(reg, obj, Rights::PRESSURE)
+        .expect("room was checked"))
+}
+
+/// Bring every pressure object up to date with `level` (T320): called at the wake commit, with the object lock held, when the level the ledger and
+/// the frame allocator noted differs from the one the objects show. Only the objects whose level changes are touched (`get_mut` logs them: the
+/// wait table looks at them in the same commit), so a waiter wakes once per change. Reads no lock of the ledger or the frames: `level` is the
+/// cell's word.
+pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
+    let mut after = None;
+    while let Some(o) = reg.tracked_next(PRESSURE_KEY, after) {
+        after = Some(o);
+        if matches!(reg.get(o), Some(KObj::Pressure(p)) if p.level != level) {
+            if let Some(KObj::Pressure(p)) = reg.get_mut(o) {
+                p.level = level;
+            }
+        }
     }
 }
 

@@ -1,0 +1,261 @@
+//! Memory pressure (T320, KERNEL-V1-SPEC 3.5, 3.6 and 4.7 as amended 2026-12-01; OD236 (4)): the level the machine's free memory is at, NORMAL, LOW or
+//! CRITICAL, as NT's memory resource notification reports it. The kernel only reports the level; the policy (trimming caches on LOW, ending a marked
+//! job on CRITICAL) is a user service's (`memd`, T322).
+//!
+//! **The input** is the memory the machine can still give: the smaller of the free commit (the commit limit less what is committed, the ledger's
+//! `Jobs::commit_room`) and the free frames the leaf allocator holds above the kernel's reserve. A commit is refused when the first runs out, a fault
+//! cannot be served when the second does, and a user service acts before either.
+//!
+//! **The thresholds** are derived from the machine's RAM and nothing else (2.5: no tuned constant per machine): the level is LOW below a sixteenth
+//! of the RAM and CRITICAL below a sixty-fourth of it (NT's low-memory mark is a fixed fraction of RAM, too). **Hysteresis**: a level is left only
+//! once the input is a quarter of the threshold above it (`Thresholds::for_ram`), so a charge and a credit of one page at a threshold cannot make the
+//! level flap, and the signals of the object follow a change, not a wobble.
+//!
+//! **The cell** ([`PressureCell`]) is what the ledger and the frame allocator write and the kernel reads: three words (the free commit, the free
+//! frames, the level), each a plain atomic, so no lock is taken to note a change and the object's signals follow at the next wake commit (the
+//! signal update takes no lock of the ledger or the frames).
+
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+/// The level of memory pressure. Ordered: a worse level is greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Level {
+    /// Enough memory: nothing to do.
+    Normal = 0,
+    /// Memory is getting short: user services should give back what they can spare (a cache, a pager's clean pages).
+    Low = 1,
+    /// Memory is nearly gone: a refusal is close.
+    Critical = 2,
+}
+
+impl Level {
+    /// The level a stored word names (anything above CRITICAL is CRITICAL, so a corrupt word is the safe answer).
+    pub const fn from_u8(v: u8) -> Level {
+        match v {
+            0 => Level::Normal,
+            1 => Level::Low,
+            _ => Level::Critical,
+        }
+    }
+}
+
+/// The marks, in pages of available memory, for one machine: enter a level when the input falls below its `enter`, leave it when the input reaches
+/// its `exit` (`exit > enter`: the hysteresis band).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    pub low_enter: u64,
+    pub low_exit: u64,
+    pub critical_enter: u64,
+    pub critical_exit: u64,
+}
+
+/// The part of the RAM below which memory is LOW: a sixteenth (as a shift).
+const LOW_SHIFT: u32 = 4;
+/// The part of the RAM below which memory is CRITICAL: a sixty-fourth (as a shift).
+const CRITICAL_SHIFT: u32 = 6;
+
+impl Thresholds {
+    /// No marks: no input is below any of them, so the level is NORMAL (before the kernel has set the machine's).
+    pub const NONE: Thresholds = Thresholds {
+        low_enter: 0,
+        low_exit: 0,
+        critical_enter: 0,
+        critical_exit: 0,
+    };
+
+    /// The marks of a machine of `ram_pages` pages: LOW below a sixteenth, CRITICAL below a sixty-fourth, each left a quarter of its mark higher (at
+    /// least one page, so the band exists on the smallest machine).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a mark is at most RAM / 16 and its band at most a quarter of it, far below u64::MAX
+    pub const fn for_ram(ram_pages: u64) -> Thresholds {
+        let low = ram_pages >> LOW_SHIFT;
+        let critical = ram_pages >> CRITICAL_SHIFT;
+        Thresholds {
+            low_enter: low,
+            low_exit: low + band(low),
+            critical_enter: critical,
+            critical_exit: critical + band(critical),
+        }
+    }
+
+    /// The same marks with no hysteresis: a level is left at the mark it was entered at. **The negative control** of the tests: the property
+    /// tests must fail on it (a charge and a credit of one page at a mark flap the level).
+    pub const fn without_hysteresis(self) -> Thresholds {
+        Thresholds {
+            low_enter: self.low_enter,
+            low_exit: self.low_enter,
+            critical_enter: self.critical_enter,
+            critical_exit: self.critical_enter,
+        }
+    }
+
+    /// Are the marks in order (`critical_enter < critical_exit <= low_enter < low_exit`, or all zero)?
+    pub const fn is_ordered(&self) -> bool {
+        (self.low_enter == 0
+            && self.critical_enter == 0
+            && self.low_exit == 0
+            && self.critical_exit == 0)
+            || (self.critical_enter < self.critical_exit
+                && self.critical_exit <= self.low_enter
+                && self.low_enter < self.low_exit)
+    }
+}
+
+/// The hysteresis band above a mark: a quarter of it, at least one page.
+const fn band(mark: u64) -> u64 {
+    let q = mark >> 2;
+    if q == 0 {
+        1
+    } else {
+        q
+    }
+}
+
+/// The level after the machine has `avail` pages of available memory, when it was at `prev`: a pure function of the three, **monotone in
+/// `avail`** (more memory is never a worse level, for a given `prev`) and with hysteresis (a level is left only at its `exit` mark).
+pub fn next_level(t: &Thresholds, prev: Level, avail: u64) -> Level {
+    if avail < t.critical_enter {
+        return Level::Critical;
+    }
+    match prev {
+        Level::Normal => {
+            if avail < t.low_enter {
+                Level::Low
+            } else {
+                Level::Normal
+            }
+        }
+        Level::Low => {
+            if avail >= t.low_exit {
+                Level::Normal
+            } else {
+                Level::Low
+            }
+        }
+        Level::Critical => {
+            if avail < t.critical_exit {
+                Level::Critical
+            } else if avail >= t.low_exit {
+                Level::Normal
+            } else {
+                Level::Low
+            }
+        }
+    }
+}
+
+/// The available memory a reading of the two inputs is: the smaller of the free commit and the free frames above the reserve.
+pub const fn available(free_commit: u64, free_frames: u64) -> u64 {
+    if free_commit < free_frames {
+        free_commit
+    } else {
+        free_frames
+    }
+}
+
+/// "Not known yet" for an input: it never lowers the available memory.
+const UNKNOWN: u64 = u64::MAX;
+
+/// The words the ledger and the frame allocator write and the kernel reads (see the module comment). A `static` of the kernel's, or a leaked box
+/// of a host test's, shared by reference with the ledger (`Jobs::set_pressure`).
+pub struct PressureCell {
+    /// The marks, set once the machine's RAM is known (`set_thresholds`).
+    marks: [AtomicU64; 4],
+    /// The free commit, as the ledger last noted it (a charge or a credit of commit).
+    room: AtomicU64,
+    /// The leaf's free frames above the kernel's reserve, as the allocator last noted it.
+    frames: AtomicU64,
+    /// The level, as of the last note.
+    level: AtomicU8,
+    /// How many times the level has changed since the cell was made.
+    changes: AtomicU64,
+}
+
+impl Default for PressureCell {
+    fn default() -> Self {
+        PressureCell::new()
+    }
+}
+
+impl PressureCell {
+    pub const fn new() -> PressureCell {
+        PressureCell {
+            marks: [const { AtomicU64::new(0) }; 4],
+            room: AtomicU64::new(UNKNOWN),
+            frames: AtomicU64::new(UNKNOWN),
+            level: AtomicU8::new(Level::Normal as u8),
+            changes: AtomicU64::new(0),
+        }
+    }
+
+    /// Set the marks (the kernel, at the end of boot, from the machine's RAM) and settle the level against them.
+    pub fn set_thresholds(&self, t: Thresholds) {
+        let w = [t.low_enter, t.low_exit, t.critical_enter, t.critical_exit];
+        for (m, v) in self.marks.iter().zip(w) {
+            m.store(v, Ordering::Relaxed);
+        }
+        self.settle();
+    }
+
+    /// The marks now.
+    pub fn thresholds(&self) -> Thresholds {
+        let r = |i: usize| self.marks.get(i).map_or(0, |m| m.load(Ordering::Relaxed));
+        Thresholds {
+            low_enter: r(0),
+            low_exit: r(1),
+            critical_enter: r(2),
+            critical_exit: r(3),
+        }
+    }
+
+    /// The ledger's free commit changed: a store of one word, then the level is settled.
+    pub fn note_room(&self, free_commit: u64) {
+        self.room.store(free_commit, Ordering::Relaxed);
+        self.settle();
+    }
+
+    /// The allocator's free frames above the reserve changed.
+    pub fn note_frames(&self, free_frames: u64) {
+        self.frames.store(free_frames, Ordering::Relaxed);
+        self.settle();
+    }
+
+    /// The level now (a load of one word).
+    pub fn level(&self) -> Level {
+        Level::from_u8(self.level.load(Ordering::Acquire))
+    }
+
+    /// The available memory the cell's two inputs say (`u64::MAX` while neither is known).
+    pub fn available(&self) -> u64 {
+        available(
+            self.room.load(Ordering::Relaxed),
+            self.frames.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The times the level has changed.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    /// Recompute the level from the inputs now stored. Lock-free: a writer's store comes before its own settle, so the last writer's settle sees every
+    /// store made before it, and the compare-and-swap keeps two settles from undoing one another's step with a stale reading of the previous level.
+    fn settle(&self) {
+        loop {
+            let t = self.thresholds();
+            let prev = self.level.load(Ordering::Acquire);
+            let now = next_level(&t, Level::from_u8(prev), self.available()) as u8;
+            if now == prev {
+                return;
+            }
+            if self
+                .level
+                .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.changes.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}

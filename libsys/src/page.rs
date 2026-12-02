@@ -26,8 +26,8 @@ pub const WORDS: usize = 9;
 
 /// The version the kernel writes in word 0 (AB9 gives the numbering its rules): 2 since the limits record of `job_create` and `job_set_limits` gained
 /// its kernel-bytes word (OD213 (8), T254); 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no permissions (a guard
-/// page) (T306); 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT (OD213 (6), T307); 5 since `process_clone_handles` and the `WRITABLE` flag of `vmo_create_child` (OD235 (2), (5), T315); 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, and a VMO with children may grow (OD241, T326); 7 since `process_start`'s `NO_BOOTSTRAP` feature bit (OD238); 8 since the limits record's large-pages word and `vmo_create`'s `LARGE` flag (OD235 (6), T318).
-pub const ABI: u64 = 8;
+/// page) (T306); 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT (OD213 (6), T307); 5 since `process_clone_handles` and the `WRITABLE` flag of `vmo_create_child` (OD235 (2), (5), T315); 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, and a VMO with children may grow (OD241, T326); 7 since `process_start`'s `NO_BOOTSTRAP` feature bit (OD238); 8 since the limits record's large-pages word and `vmo_create`'s `LARGE` flag (OD235 (6), T318); 9 since `memory_pressure_create` and the pressure object's signals (OD236 (4), T320).
+pub const ABI: u64 = 9;
 
 /// What the kernel puts in the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
