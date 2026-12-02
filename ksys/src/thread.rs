@@ -839,13 +839,15 @@ fn start_target(us: &UserState, me: u64, a: &[u64; 6]) -> Result<u64, Status> {
     Ok(tpid)
 }
 
-/// `process_start`'s target is Created and not ending, and the thread backstop has room.
+/// `process_start`'s target is Created and not ending, its handle table never held a handle (the bootstrap channel must become handle 1, and a table that
+/// `process_clone_handles` filled, or that has been through a slot, is not that table: BAD_STATE, T315), and the thread backstop has room.
 #[inline(never)]
 fn start_ready(us: &UserState, tpid: u64) -> Result<(), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
     if target.state != crate::ProcState::Created
         || target.exit_code.is_some()
         || target.killed.is_some()
+        || target.handles.slot_count() != 0
     {
         return Err(Status::BadState);
     }

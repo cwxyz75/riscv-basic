@@ -27,6 +27,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
+        | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_INFO
         | nr::THREAD_INFO => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
@@ -711,6 +712,7 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
             | nr::JOB_ROOT
             | nr::RESOURCE_ROOT
             | nr::DEBUG_ROOT
+            | nr::PROCESS_CLONE_HANDLES
             | nr::PROCESS_INFO
             | nr::THREAD_INFO
     ) {

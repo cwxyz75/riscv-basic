@@ -242,12 +242,15 @@ pub mod vmo_flags {
     pub const RESERVE: u64 = 2;
 }
 
-/// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one.
+/// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
 pub mod child_flags {
     /// The source and the child each see the source's contents as they were; later writes are private to the writer. The child is charged to the source's job.
     pub const SNAPSHOT: u64 = 1;
     /// The child sees the source's pages, including later changes to those it has not written; its writes are private to it.
     pub const PRIVATE: u64 = 2;
+    /// Only with PRIVATE: the child is writable whatever the source handle's WRITE, charged its whole size when it is made, its writes private to it
+    /// (NT's `FILE_MAP_COPY`, OD235 (2)). Without it a child made from a handle without WRITE is read-only (OD213 (9)).
+    pub const WRITABLE: u64 = 4;
 }
 
 /// Flags of `process_map` beyond the permissions (R 1, W 2, X 4): MM7.
@@ -501,6 +504,8 @@ pub mod syscall {
         VMO_CREATE_CHILD = 68,
         /// Map a region of one process into another, shared or as a SNAPSHOT child (MM8): the primitive a `fork` shim loops over.
         PROCESS_CLONE_REGION = 69,
+        /// `process_clone_handles(source, target)`: copy the source's handles that have DUPLICATE into the same slots of the target's empty table (OD235 (5)).
+        PROCESS_CLONE_HANDLES = 99,
         /// Raise a thread's suspend count: it stops at its next return to user mode (EX1).
         THREAD_SUSPEND = 74,
         /// Lower it; at 0 the thread runs again.

@@ -370,7 +370,8 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
 /// V1 (INVARIANTS): a process of another job than the VMO's holds its mapping on the promise that touching it never ends it; taking pages from
 /// under such a mapping would break that when a touch past a new end, or of a page of a RESERVE or pager's VMO that goes, is a fault. An ordinary
 /// VMO that is only decommitted is paid for whole and keeps its charge (its pages read as zeros and fault in again), so the promise holds without
-/// the check (OD192). The holder's own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
+/// the check (OD192), and a pager's VMO that is only decommitted makes the next touch a request to the pager, charged to nobody (OD234). The holder's
+/// own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
 #[inline(never)]
 fn range_strangers(
     procs: &ProcTable,
@@ -380,7 +381,8 @@ fn range_strangers(
     resizing: bool,
 ) -> Result<(), Status> {
     let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
-    if (resizing || vmos.is_tracked(id))
+    // (OD234: a pager's VMO may be decommitted under a stranger's mapping, whose next touch is a request to the pager; its shrink is still refused)
+    if (resizing || (vmos.is_tracked(id) && !vmos.is_pager(id)))
         && vmos.maps_other_job(id, first, count, vmo_job, &|o| procs.get(&o).map(|p| p.job))
     {
         return Err(Status::BadState);
@@ -1578,6 +1580,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
+        nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         // `process_info(process, which)`: 0 the exit code of an ended process (BAD_STATE while it runs), 1 the CPU nanoseconds its threads have
         // run, ended and live (needs INSPECT, works while it runs; AB6)
@@ -1789,9 +1792,10 @@ fn map_admit<M: PhysMem>(
     // into a child stays lazy.
     let f = mem.fam(vid);
     let vmo_job = f.vmos.job_of(vid);
+    // (OD234: a pager's VMO is admitted whatever is committed, and a read-only child counts as committed: neither charges the stranger's touch to anyone)
     if vmo_job != Some(caller_job)
         && vmo_job != Some(target_job)
-        && !f.vmos.is_committed(vid, offset / 4096, length / 4096)
+        && !f.vmos.stranger_may_map(vid, offset / 4096, length / 4096)
     {
         return Err(Status::BadState);
     }
@@ -1802,33 +1806,34 @@ fn map_admit<M: PhysMem>(
     Ok(())
 }
 
-/// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
+/// The `flags` of `vmo_create_child`: exactly one of SNAPSHOT and PRIVATE, and only PRIVATE may carry WRITABLE (OD235 (2)); the mode, and whether the child
+/// is writable whatever the source handle's rights.
 #[inline(never)]
-fn vmo_create_child<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    use kcore::aspace::{ChildMode, VmoError};
-    let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
-    let mode = match flags {
-        abi::child_flags::SNAPSHOT => ChildMode::Snapshot,
-        abi::child_flags::PRIVATE => ChildMode::Private,
-        _ => return Err(Status::InvalidArgs),
-    };
-    if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
-        return Err(Status::InvalidArgs);
+fn child_mode_of(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status> {
+    use kcore::aspace::ChildMode;
+    match flags {
+        abi::child_flags::SNAPSHOT => Ok((ChildMode::Snapshot, false)),
+        abi::child_flags::PRIVATE => Ok((ChildMode::Private, false)),
+        f if f == abi::child_flags::PRIVATE | abi::child_flags::WRITABLE => {
+            Ok((ChildMode::Private, true))
+        }
+        _ => Err(Status::InvalidArgs),
     }
-    let (id, job, caller_job, writable) =
-        child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
-    // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
+}
+
+/// The prepare step of `vmo_create_child`: the child's record and its charge, the source untouched (a frame of its own: KT13).
+#[inline(never)]
+fn child_prepare<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    id: u64,
+    (first, pages): (u64, u64),
+    job: JobId,
+    (mode, writable): (kcore::aspace::ChildMode, bool),
+) -> Result<u64, Status> {
+    use kcore::aspace::VmoError;
     let f = c.mem.fam(id);
-    f.vmos.reserve_n(2)?;
-    // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size)
-    let child = f
-        .vmos
-        .child_prepare_as(f.jobs, id, offset / 4096, bytes / 4096, job, mode, writable)
+    f.vmos
+        .child_prepare_as(f.jobs, id, first, pages, job, mode, writable)
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
             VmoError::JobMismatch => Status::AccessDenied,
@@ -1838,7 +1843,32 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
             VmoError::Quota => Status::Quota,
             VmoError::Busy => Status::ShouldWait,
             _ => Status::InvalidArgs,
-        })?;
+        })
+}
+
+/// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
+#[inline(never)]
+fn vmo_create_child<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
+    let (mode, force_writable) = child_mode_of(flags)?;
+    if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let (id, job, caller_job, writable) =
+        child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
+    // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
+    // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
+    let writable = writable || force_writable;
+    // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
+    c.mem.fam(id).vmos.reserve_n(2)?;
+    // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size, unless PRIVATE | WRITABLE asked for
+    // a writable one: OD235 Q2 (a), T315)
+    let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
     let handle = child_publish(
         c,
         caller_job,
@@ -1955,6 +1985,81 @@ fn process_clone_region<M: PhysMem, X: Machine>(
     let cl = clone_check(c.objs, c.procs, &mut *c.mem, c.me, a, snapshot)?;
     clone_do(c, &cl, prebuilt)?;
     Ok((None, None))
+}
+
+/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
+/// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
+/// same object in the target as in the source (as NT's inherited handles do). MANAGE on both processes (resolved in the caller's table), both running,
+/// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
+/// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
+/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs the object lock (the
+/// two tables and the registry) and the job ledger, like `handle_duplicate` and a transfer; no address space.
+#[inline(never)]
+fn process_clone_handles<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let PCtx {
+        objs,
+        procs,
+        mem,
+        me,
+        ..
+    } = c;
+    let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
+    // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
+    let plan = procs
+        .get(&spid)
+        .ok_or(Status::BadState)?
+        .handles
+        .clone_plan()?;
+    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
+    let jobs = mem.jobs();
+    target
+        .handles
+        .install_clone(objs, plan, |n| {
+            jobs.charge(job, kcore::job::Resource::KernelBytes, n)
+                .map_err(crate::job_status)
+        })
+        .map(|_| (None, None))
+}
+
+/// The process id a handle of `me` names, with MANAGE (a frame of its own: KT13).
+#[inline(never)]
+fn manage_pid(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Result<u64, Status> {
+    let caller = procs.get(&me).ok_or(Status::BadState)?;
+    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    Ok(pid)
+}
+
+/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then the processes' state, their job and the
+/// target's table. Returns the two process ids and the target's job.
+#[inline(never)]
+fn clone_handles_check(
+    a: &[u64; 6],
+    objs: &Kobjs,
+    procs: &ProcTable,
+    me: u64,
+) -> Result<(u64, u64, JobId), Status> {
+    let spid = manage_pid(objs, procs, me, a[0])?;
+    let tpid = manage_pid(objs, procs, me, a[1])?;
+    let source = procs.get(&spid).ok_or(Status::BadState)?;
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if source.exit_code.is_some()
+        || source.killed.is_some()
+        || target.exit_code.is_some()
+        || target.killed.is_some()
+    {
+        return Err(Status::BadState);
+    }
+    if source.job != target.job {
+        return Err(Status::AccessDenied);
+    }
+    let job = target.job;
+    if !target.handles.is_empty() {
+        return Err(Status::BadState);
+    }
+    Ok((spid, tpid, job))
 }
 
 /// A `process_clone_region` call, checked (`clone_check`).
@@ -2142,9 +2247,9 @@ fn clone_v1(
         }
     } else if vmo_job != caller_job
         && vmo_job != target_job
-        && !vmos.is_committed(vid, region.vmo_page, region.pages)
+        && !vmos.stranger_may_map(vid, region.vmo_page, region.pages)
     {
-        // (V1, as `process_map`: a stranger's VMO must already be paid for)
+        // (V1, as `process_map`: a stranger's VMO must already be paid for, unless it is a pager's, and a read-only child is untracked: OD234)
         return Err(Status::BadState);
     }
     if vmo_job != target_job && vmos.is_busy(vid) {

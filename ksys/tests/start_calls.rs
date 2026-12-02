@@ -245,6 +245,33 @@ fn the_error_rows_in_order() {
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
 }
 
+/// T315: a process whose handle table holds a handle (`process_clone_handles` fills it) cannot be started: the bootstrap channel must become handle 1, so
+/// the call is BAD_STATE, as for a started process, and changes nothing (it never reaches the assertion that the first handle is value 1).
+#[test]
+fn a_process_whose_table_holds_handles_is_not_started() {
+    let mut w = world();
+    let bh = w.channel();
+    let held = {
+        let t = w.us.procs.get_mut(&2).unwrap();
+        ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap()
+    };
+    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert!(
+        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        "the caller keeps the channel end"
+    );
+    assert_eq!(w.threads(JobId::ROOT), 0);
+    // closing the handle again does not help: the slot has been used, and the next handle in it would not be value 1 (a kernel assertion once)
+    w.us.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.us.objs, held)
+        .unwrap();
+    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+}
+
 #[test]
 fn every_refusal_changes_nothing() {
     let mut w = world();

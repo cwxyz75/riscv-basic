@@ -3954,6 +3954,28 @@ impl Vmos {
         // (leaves, not pages: a 2 GiB VMO costs what it holds)
     }
 
+    /// May a process of a job that is neither the VMO's nor the mapper's own map pages `first .. first + pages` of VMO `id` (V1, OD234)? When they are
+    /// all committed (a stranger's touch then never charges the VMO's job or fails on its quota), and whatever is committed for a **pager's** VMO: its
+    /// pages are charged one by one as `pager_supply` delivers them to the pager's own job, and a touch of a missing page is a request to the pager,
+    /// never a charge to the mapper (a page that does not come is the pager's failure, a PAGER exception). A **read-only child** needs no case of its
+    /// own: it is not tracked (its charge is its record), so it counts as committed whatever its parent holds, and a touch of it maps its parent's page
+    /// or the shared zero frame. False for an unknown VMO or a range past its end.
+    pub fn stranger_may_map(&self, id: u64, first: u64, pages: u64) -> bool {
+        let Some(vmo) = self.vmo(id) else {
+            return false;
+        };
+        let in_range = first.checked_add(pages).is_some_and(|end| end <= vmo.pages);
+        if in_range && vmo.pager.is_some() {
+            return true;
+        }
+        self.is_committed(id, first, pages)
+    }
+
+    /// Is the VMO one whose pages a pager supplies (made by `create_pager_in`)?
+    pub fn is_pager(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.pager.is_some())
+    }
+
     /// Is the VMO a RESERVE one (made with the flag: its pages are committed by `vmo_commit`)?
     pub fn is_reserve(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.reserve)
