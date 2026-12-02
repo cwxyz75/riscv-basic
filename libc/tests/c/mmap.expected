@@ -30,7 +30,7 @@ error: a shared writable mapping of a read-only descriptor is EACCES: ok
 error: a mapping of a write-only descriptor is EACCES: ok
 error: a bad descriptor is EBADF: ok
 error: an unaligned offset is EINVAL: ok
-error: a negative offset is EINVAL: ok
+error: a negative offset is EOVERFLOW: ok
 error: a zero length is EINVAL: ok
 error: neither is EINVAL: ok
 fixed: an anonymous range: ok

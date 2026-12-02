@@ -735,8 +735,13 @@ pub extern "C" fn mmap(
         return failed;
     }
     let anon = flags & 0x20 != 0;
-    if !anon && (off < 0 || off % PAGE as i64 != 0) {
+    if !anon && off % PAGE as i64 != 0 {
         crate::errno::set(22);
+        return failed;
+    }
+    if !anon && off < 0 {
+        // (as Linux answers, which is the oracle: an aligned negative offset is past what the file system can hold, EOVERFLOW, which POSIX allows)
+        crate::errno::set(75);
         return failed;
     }
     let Some(me) = my_process() else {
