@@ -1,0 +1,407 @@
+//! T321 (PG3, TLB2, J6, COW1, K5) review 4: the reclaim passes of `ksys::reclaim` on the host, over a store per family (`kcore::vmofam::Families`) and real
+//! processes with address spaces, as the kernel runs them: several families (a round of the sweep visits each), pages mapped in two processes and in a
+//! PRIVATE child (the aging walks every space that maps a node below the VMO and asks one shootdown for each that changed), pages that are used (kept), the
+//! drop giving the pager VMO's job its pages back, and the frames and the families going back with the VMOs.
+use abi::rights::Rights;
+use abi::syscall as nr;
+use kcore::aspace::AddressSpace;
+use kcore::frame::FrameDb;
+use kcore::handle::HandleTable;
+use kcore::ipc::{self, Quota};
+use kcore::job::{JobId, Jobs, Resource};
+use kcore::pagetable::PageTable;
+use kcore::vmofam::{Families, MemAccess};
+use kcore::Mm;
+use ksys::reclaim::{reclaim_all, reclaim_pick, Picked};
+use ksys::{proc_call, Machine, PCtx, ProcState, Process, UserState};
+
+mod common;
+use common::FakeMem;
+
+#[derive(Default)]
+struct Tlb {
+    /// The shootdowns asked for, in order (one for each space that changed).
+    asked: u32,
+}
+impl Machine for Tlb {
+    fn shootdown_batch(
+        &mut self,
+        cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        _remote: bool,
+    ) -> u64 {
+        self.asked += 1;
+        cell.ran_on().targets_after_change()
+    }
+}
+
+struct W {
+    mm: Mm<FakeMem>,
+    fams: Families,
+    jobs: Jobs,
+    us: UserState,
+    pager: u64,
+    tlb: Tlb,
+    /// The anonymous VMOs the pages were supplied from (emptied by the supply).
+    srcs: Vec<u64>,
+}
+
+fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
+    let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
+    space.set_owner_fresh(pid);
+    space.set_meter(JobId::ROOT);
+    Process {
+        live_tids: Default::default(),
+        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
+        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+            .ok()
+            .expect("a handle table"),
+        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
+        vmos: Vec::new(),
+        entry: 0,
+        arg: 0,
+        exit_code: None,
+        kernel_end: None,
+        exc_channel: None,
+        start_sp: 0,
+        obj: None,
+        state: ProcState::Running,
+        detached: false,
+        killed: None,
+        stopped: false,
+        threads_alive: 0,
+        job: JobId::ROOT,
+        stacks: Default::default(),
+        stack_hint: 0,
+        privileged: false,
+        libsys: Default::default(),
+    }
+}
+
+/// Process 1 is the caller and the pager's; process 2 maps too.
+fn world() -> W {
+    let mut mm = Mm {
+        db: FrameDb::new(3000, 1200),
+        mem: FakeMem::default(),
+    };
+    let kernel = PageTable::new(&mut mm).unwrap();
+    let mut us = UserState::new();
+    ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, 1));
+    ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, 2));
+    let mut jobs = Jobs::new();
+    let mut fams = Families::new();
+    fams.ensure_zero(&mut mm);
+    us.pagers.reserve_room(2048).unwrap();
+    let (pager, _chan) = ksys::pager::pager_create(&mut us, &mut jobs, 1).unwrap();
+    W {
+        mm,
+        fams,
+        jobs,
+        us,
+        pager,
+        tlb: Tlb::default(),
+        srcs: Vec::new(),
+    }
+}
+
+const VA: u64 = 0x40_0000;
+const R: u64 = 1;
+
+impl W {
+    fn handle(&mut self, id: u64, rights: Rights) -> u64 {
+        let p = self.us.procs.get_mut(&1).unwrap();
+        ipc::vmo_object_create_with(
+            &mut self.us.objs,
+            &mut p.handles,
+            id,
+            rights,
+            &mut Quota {
+                jobs: &mut self.jobs,
+                job: Some(JobId::ROOT),
+            },
+        )
+        .unwrap()
+        .0
+    }
+    fn process_handle(&mut self, pid: u64) -> u64 {
+        let p = self.us.procs.get_mut(&1).unwrap();
+        ipc::process_object_create_in(
+            &mut self.us.objs,
+            &mut p.handles,
+            pid,
+            false,
+            &mut Quota {
+                jobs: &mut self.jobs,
+                job: Some(JobId::ROOT),
+            },
+        )
+        .unwrap()
+        .0
+         .0
+    }
+    /// A pager's VMO of `pages` pages (a family of its own), with every page supplied from an anonymous VMO (clean). Returns (id, handle).
+    fn pager_vmo(&mut self, key: u64, pages: u64) -> (u64, u64) {
+        let (id, src) = {
+            let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+            let f = acc.fresh().unwrap();
+            let id = f.vmos.create_pager_in(f.jobs, pages, JobId::ROOT, 1, key);
+            let f = acc.fresh().unwrap();
+            let src = f.vmos.create(f.jobs, pages);
+            f.vmos
+                .write(
+                    f.mm,
+                    f.jobs,
+                    src,
+                    0,
+                    &vec![key as u8; pages as usize * 4096],
+                )
+                .unwrap();
+            (id, src)
+        };
+        self.srcs.push(src);
+        let (vh, sh) = (
+            self.handle(id, Rights::PAGER_VMO),
+            self.handle(src, Rights::VMO),
+        );
+        let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+        ksys::pager::pager_supply(
+            &mut self.us,
+            &mut acc,
+            &mut self.tlb,
+            1,
+            [self.pager, vh, 0, pages * 4096, sh, 0],
+        )
+        .unwrap();
+        (id, vh)
+    }
+    fn map(&mut self, pid: u64, vh: u64, va: u64, pages: u64) {
+        let ph = self.process_handle(pid);
+        let mut c = PCtx {
+            objs: &mut self.us.objs,
+            procs: &mut self.us.procs,
+            me: 1,
+            mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
+            machine: &mut self.tlb,
+        };
+        proc_call(nr::PROCESS_MAP, [ph, vh, va, 0, pages * 4096, R], &mut c)
+            .expect("handled")
+            .expect("maps");
+    }
+    /// A pass with no limit but `steps`.
+    fn reclaim(&mut self, want: u64, steps: u64) -> u64 {
+        let mut c = PCtx {
+            objs: &mut self.us.objs,
+            procs: &mut self.us.procs,
+            me: 1,
+            mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
+            machine: &mut self.tlb,
+        };
+        reclaim_all(&mut c, want, steps)
+    }
+    /// A load at `va` in process `pid` as the hardware makes it: the page fault of a page that is not mapped, or (Svade) of one whose flag is clear.
+    fn load(&mut self, pid: u64, va: u64) {
+        let p = &self.us.procs[&pid];
+        let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+        p.aspace
+            .held_mut()
+            .handle_fault_mapped_in(&mut acc, va, kcore::aspace::Access::Read)
+            .expect("a load of a page the pager supplied");
+    }
+    fn pages_charged(&self) -> u64 {
+        self.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages)
+    }
+    fn frames_held(&mut self) -> u64 {
+        self.fams.totals().0.frames
+    }
+    fn mapped(&self, pid: u64, va: u64) -> Option<kcore::pagetable::Translation> {
+        self.us.procs[&pid]
+            .aspace
+            .held_ref()
+            .table()
+            .translate(&self.mm, va)
+    }
+    fn state(&mut self, id: u64, page: u64) -> Option<kcore::pagemap::PageState> {
+        let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
+        acc.fam(id).vmos.page_state(id, page)
+    }
+}
+
+/// `ksys::reclaim::reclaim_all` over three families (a pager's VMO each, with sources that gave their frames away): the sweep visits the families in turn (each
+/// step of the first round is a different family), the first round only ages (the pages were just supplied), the second drops everything, and what the VMOs
+/// held goes back: the frames, the job's pages (J6), the families' records once the VMOs are closed. A pass over nothing is due drops nothing.
+#[test]
+fn a_pass_goes_round_the_families_and_gives_everything_back() {
+    let mut w = world();
+    let (frames0, pages0) = (w.frames_held(), w.pages_charged());
+    let vmos: Vec<(u64, u64)> = (1..=3).map(|k| w.pager_vmo(k, 128)).collect();
+    assert_eq!(w.frames_held(), frames0 + 3 * 128, "the pages are held");
+    let held = w.pages_charged();
+    assert!(held >= pages0 + 3 * 128, "the job pays for them: {held}");
+    // three steps, three families: a pick of each (the sweep goes round)
+    let mut seen = vec![];
+    {
+        let mut c = PCtx {
+            objs: &mut w.us.objs,
+            procs: &mut w.us.procs,
+            me: 1,
+            mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        for _ in 0..3 {
+            match reclaim_pick(&mut c) {
+                Picked::Step(s) => {
+                    assert_eq!(
+                        s.pick.aged,
+                        u64::MAX,
+                        "the leaf's pages were just supplied: used"
+                    );
+                    assert_eq!(s.pick.run, None, "so nothing is a victim yet");
+                    seen.push(s.pick.vmo);
+                }
+                other => panic!("a step was due: {other:?}"),
+            }
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        3,
+        "each step was a different family: no family is revisited while another waits"
+    );
+    // the rest of it: round two drops what is left, in as many steps as it takes
+    let mut dropped = 0;
+    for _ in 0..8 {
+        dropped += w.reclaim(u64::MAX, 64);
+    }
+    assert_eq!(dropped, 3 * 128, "every page was dropped, none twice");
+    assert_eq!(
+        w.frames_held(),
+        frames0,
+        "the frames are the machine's again"
+    );
+    assert!(
+        w.pages_charged() <= held - 3 * 128,
+        "the pager VMOs' job was credited (J6)"
+    );
+    assert_eq!(
+        w.reclaim(u64::MAX, 64),
+        0,
+        "nothing is due once everything is gone"
+    );
+    // closing the VMOs retires the families, with no reclaim pass needed to let them go (an emptied family leaves the reclaim list)
+    let mut ids: Vec<u64> = vmos.iter().map(|&(id, _)| id).collect();
+    ids.extend(w.srcs.clone());
+    for id in ids {
+        let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
+        let f = acc.fam(id);
+        f.vmos.release(f.mm, f.jobs, id).unwrap();
+    }
+    {
+        let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
+        let _ = acc.fresh().map(|_| ());
+    }
+    assert!(
+        w.fams.count() <= 8,
+        "the pager VMOs' families are gone with them: {}",
+        w.fams.count()
+    );
+}
+
+/// A clean page mapped in two processes and in a PRIVATE child of the pager's VMO (COW1: the child reads the pager's page): the first pass takes the
+/// accessed flag from the pages in every one of the three mappings, one shootdown for each of the two spaces that changed (TLB2: a downgrade); a page
+/// whose mapping has the flag set again (Svadu hardware) is a use, and keeps its run; the next pass drops, and every mapping goes with the page.
+#[test]
+fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs() {
+    let mut w = world();
+    let (v, vh) = w.pager_vmo(7, 64);
+    let ch = {
+        let mut c = PCtx {
+            objs: &mut w.us.objs,
+            procs: &mut w.us.procs,
+            me: 1,
+            mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        proc_call(
+            nr::VMO_CREATE_CHILD,
+            [vh, 0, 64 * 4096, 0, abi::child_flags::PRIVATE, 0],
+            &mut c,
+        )
+        .expect("handled")
+        .expect("a private child")
+        .0
+        .unwrap()
+    };
+    w.map(1, vh, VA, 64);
+    w.map(2, vh, VA, 64);
+    // process 1 also reads the child (the pager's pages through a node below)
+    w.map(1, ch, VA + 0x100_0000, 64);
+    // (a mapping is filled by the faults of the loads)
+    for (pid, va) in [(1, VA), (2, VA), (1, VA + 0x100_0000)] {
+        for p in 0..64 {
+            w.load(pid, va + p * 4096);
+        }
+    }
+    for va in [VA, VA + 0x100_0000] {
+        let t = w
+            .mapped(1, va)
+            .expect("a clean page of the pager is mapped");
+        assert!(
+            t.accessed && !t.perms.write,
+            "read-only, flag set (PG2, Svade)"
+        );
+    }
+    assert!(w.mapped(2, VA).is_some());
+    let frames = w.frames_held();
+    let asked = w.tlb.asked;
+    // round one: aged, nothing dropped, each space that had a flag set shot down once
+    assert_eq!(
+        w.reclaim(u64::MAX, 1),
+        0,
+        "a page just supplied is aged, not dropped"
+    );
+    assert_eq!(
+        w.tlb.asked - asked,
+        2,
+        "one shootdown for each space that changed (process 1 maps the VMO and its child: one walk, one shootdown)"
+    );
+    for (pid, va) in [(1, VA), (2, VA), (1, VA + 0x100_0000)] {
+        let t = w.mapped(pid, va).expect("the page is still mapped");
+        assert!(
+            !t.accessed,
+            "the flag of process {pid}'s mapping at {va:#x} was taken (aged)"
+        );
+    }
+    assert_eq!(w.frames_held(), frames, "nothing was dropped");
+    // process 2 uses a page after the aging: its load takes the fault the cleared flag makes (Svade), which sets the flag and touches the page
+    w.load(2, VA + 5 * 4096);
+    assert!(
+        w.mapped(2, VA + 5 * 4096).expect("still mapped").accessed,
+        "the fault set the flag again"
+    );
+    let before = w.frames_held();
+    // (two steps: the first finds the end of the family's pages and goes round, the second takes the run)
+    let d = w.reclaim(u64::MAX, 2);
+    assert_eq!(
+        d, 5,
+        "the pages before the used one went; the used page was aged again, not dropped"
+    );
+    assert_eq!(w.frames_held(), before - 5);
+    assert!(w.state(v, 5).is_some(), "the used page is still there");
+    assert!(w.state(v, 4).is_none(), "and its neighbours are gone");
+    // the next rounds go on: the flag was seen and the page is recent again, so it takes the sweep two more rounds, and then everything goes
+    let mut dropped = 0;
+    for _ in 0..6 {
+        dropped += w.reclaim(u64::MAX, 8);
+    }
+    assert_eq!(dropped, 64 - 5, "the rest of the leaf went in the end");
+    for (pid, va) in [(1, VA), (2, VA), (1, VA + 0x100_0000)] {
+        assert!(
+            w.mapped(pid, va).is_none(),
+            "process {pid}'s mapping at {va:#x} went with the page, before the frame was freed"
+        );
+    }
+    assert_eq!(w.frames_held(), frames - 64);
+    assert!(w.state(v, 5).is_none());
+}

@@ -497,3 +497,40 @@ fn a_page_used_after_the_aging_pass_survives_the_next_sweep() {
     assert_eq!(w.st[3], St::Clean);
     w.check("end");
 }
+
+/// T321 review 8: the idle loops' backoff. A batch that dropped nothing doubles the wait (from the least to the most), a batch that dropped something clears
+/// it, and nothing is due before the wait is over.
+#[test]
+fn a_fruitless_idle_batch_backs_the_idle_harts_off_and_a_fruitful_one_clears_it() {
+    use kcore::reclaim::{IdleBackoff, IDLE_BACKOFF_MAX_NS, IDLE_BACKOFF_MIN_NS};
+    let b = IdleBackoff::new();
+    assert!(b.due(0), "the first batch is due at once");
+    let mut now = 1_000;
+    b.done(now, 0);
+    assert!(!b.due(now), "a fruitless batch makes the next wait");
+    assert!(!b.due(now + IDLE_BACKOFF_MIN_NS - 1));
+    assert!(b.due(now + IDLE_BACKOFF_MIN_NS));
+    now += IDLE_BACKOFF_MIN_NS;
+    b.done(now, 0);
+    assert!(
+        !b.due(now + 2 * IDLE_BACKOFF_MIN_NS - 1),
+        "the wait doubled"
+    );
+    assert!(b.due(now + 2 * IDLE_BACKOFF_MIN_NS));
+    for _ in 0..40 {
+        now += IDLE_BACKOFF_MAX_NS;
+        b.done(now, 0);
+    }
+    assert!(!b.due(now + IDLE_BACKOFF_MAX_NS - 1));
+    assert!(
+        b.due(now + IDLE_BACKOFF_MAX_NS),
+        "the wait stops at the most"
+    );
+    b.done(now, 3);
+    assert!(b.due(now), "a batch that dropped pages clears the backoff");
+    b.done(now, 0);
+    assert!(
+        !b.due(now + IDLE_BACKOFF_MIN_NS - 1) && b.due(now + IDLE_BACKOFF_MIN_NS),
+        "and the next wait starts from the least again"
+    );
+}

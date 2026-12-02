@@ -478,11 +478,6 @@ impl PageMap {
         })
     }
 
-    /// How many frames are clean (not dirty, not in transit): what the reclaim sweep may take. Never allocates.
-    pub fn clean_count(&self) -> u64 {
-        (self.len as u64).saturating_sub(self.unclean_count())
-    }
-
     /// One step of the reclaim sweep (T321): from page `from`, the first leaf (at or after it) that has a clean frame at or after `from`. Every clean
     /// page of it up to the end of the first run of victims is looked at: a page that was used since the sweep last passed (`recent`) is **aged** (the
     /// bit cleared, the page left in place, in the mask), and the first run of pages that were not used is returned as the victims; a page that is

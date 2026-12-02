@@ -7530,11 +7530,17 @@ fn a_dirty_mapped_page_is_never_dropped() -> Outcome {
         reclaim_supply(r, 0, RC_PAGES)?;
         for p in half..RC_PAGES {
             let b = [p as u8 ^ 0x5a];
-            ensure_eq!(
-                st(sys::vmo_write(r.v, p * 4096 + 1, b.as_ptr(), 1)),
-                Some(S::Ok),
-                "write page {p}"
-            );
+            if p % 2 == 0 {
+                // (a store through the mapping: the write-protection fault makes the page dirty, PG2; the store the ticket names, made before the drop)
+                // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, `RC_PAGES` pages, all supplied.
+                unsafe { core::ptr::write_volatile((PG_MAP + p * 4096 + 1) as *mut u8, b[0]) };
+            } else {
+                ensure_eq!(
+                    st(sys::vmo_write(r.v, p * 4096 + 1, b.as_ptr(), 1)),
+                    Some(S::Ok),
+                    "write page {p}"
+                );
+            }
         }
         let dirty = (1, half * 4096, half * 4096);
         ensure_eq!(
@@ -7654,6 +7660,48 @@ fn aging_refaults_a_used_page() -> Outcome {
         );
         Ok(())
     })
+}
+
+/// T321 review: a pager's VMO that held clean pages leaves nothing behind when it is closed, with no memory pressure and no reclaim pass to let it go (the
+/// family of the VMO is on the reclaim list while it has clean pages, and must leave the list when the VMO goes, or its cell and its tag stay for good:
+/// `debug_stat` 250 counts the family cells). Thirty-two such VMOs are made and closed; the count of cells is what it was.
+fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let settle = |want: u64| {
+        let until = sys::clock_get() + 500;
+        while sys::debug_stat(250) > want && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+        sys::debug_stat(250)
+    };
+    let base = settle(0);
+    let mut bad = false;
+    for k in 0..32u64 {
+        let v = ok(
+            sys::pager_create_vmo(pager, k, 64 * 4096, 0),
+            "pager_create_vmo",
+        )?
+        .a1 as u64;
+        let src = vmo(64)?;
+        let b = [k as u8 + 1];
+        for i in 0..64 {
+            // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
+            bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
+        }
+        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
+        sys::handle_close(src);
+        sys::handle_close(v);
+    }
+    let after = settle(base);
+    sys::handle_close(pager);
+    sys::handle_close(ch);
+    ensure!(!bad, "a VMO was made, filled and supplied");
+    ensure!(
+        after <= base,
+        "family cells are left behind by 32 closed pager VMOs (from {base} to {after})"
+    );
+    Ok(())
 }
 
 /// MM9: the argument rows of the pager calls, the reserved dirty-tracking names, and PRIVATE children of a pager's VMO.
@@ -32432,6 +32480,10 @@ pub fn app_main() -> i32 {
         (
             "aging_refaults_a_used_page",
             aging_refaults_a_used_page,
+        ),
+        (
+            "a_closed_pager_vmo_leaves_no_family_behind",
+            a_closed_pager_vmo_leaves_no_family_behind,
         ),
         (
             "suspend_and_state_calls_check_their_arguments_and_rights",

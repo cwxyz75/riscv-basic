@@ -27,8 +27,9 @@ use kcore::pagetable::PhysMem;
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
     pub pick: ReclaimPick,
-    /// The greatest process id that maps the VMO or a node below it when the step began: a mapping made later holds no page this step names (it is
-    /// made under the family's lock, which the pick held, and a later fault finds the sweep's decision made).
+    /// The greatest process id that maps the VMO or a node below it when the step began: where the walk of the aging stops. A mapping made later is not
+    /// walked, and need not be (it is made after the pick, so its leaves are made with the flag set and the page stays for this step); the take recomputes
+    /// its own bound.
     bound: u64,
     /// The last process whose space was walked (the walk goes up from it).
     cursor: u64,
