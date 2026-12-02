@@ -12852,6 +12852,8 @@ impl Mapper {
 
     fn end(self) {
         sys::process_kill(self.proc, 1);
+        // (its mappings are gone when it has ended: a test that goes on to cut the file needs that)
+        let _ = wait_ended(self.proc, 2000);
         sys::handle_close(self.proc);
         sys::handle_close(self.ch);
     }
@@ -12935,11 +12937,13 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
         Some(0),
         "the page's tail was cleared"
     );
+    // a store through the mapping past the file's end, inside its page, is gone when the file grows over it
+    ensure_eq!(m.cmd(b'W', 4000, 0x77)?, Some(1), "a store past the end");
     f.set_size(4096).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         m.cmd(b'R', 4000, 0)?,
         Some(0),
-        "a file that grows again has no old bytes"
+        "a file that grows again has no old bytes, and none a mapping left"
     );
     f.set_size(100).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -13091,7 +13095,8 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
     let m = start_mapper(v)?;
     tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
     f.close();
-    // (memfsd has the unlink and the close; it lets go of the node and its handle)
+    // (a round trip on another connection: memfsd has seen the close by now and let go of the node and its handle)
+    let _ = tmp.stat(b"");
     let mut back = alloc::vec![0u8; 3 * 4096];
     ensure_eq!(
         st(sys::vmo_read(v, 0, back.as_mut_ptr(), back.len())),

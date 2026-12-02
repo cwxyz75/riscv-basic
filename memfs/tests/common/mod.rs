@@ -64,6 +64,17 @@ impl Vmos for Fake {
         self.vmos[*v].as_ref().expect("a closed VMO").size
     }
 
+    fn decommit(&mut self, v: &usize, offset: usize, len: usize) -> Result<(), StoreError> {
+        if self.stranger_maps {
+            return Err(StoreError::Busy);
+        }
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        for p in &mut vmo.pages[offset / PAGE..(offset + len) / PAGE] {
+            *p = None;
+        }
+        Ok(())
+    }
+
     fn set_size(&mut self, v: &usize, bytes: usize) -> Result<(), StoreError> {
         assert!(bytes > 0 && bytes.is_multiple_of(PAGE), "set_size({bytes})");
         let stranger = self.stranger_maps;
@@ -156,7 +167,7 @@ fn round_up(n: usize) -> usize {
 }
 
 /// The store's own invariants (`PagedFile`): the VMO exists exactly for a file that has length or was shared; its size is the file's
-/// pages, at least one; the committed pages are exactly `[0, round_up(len))` (one page at least once shared); every byte of them at or
+/// pages, at least one; the committed pages are exactly `[0, round_up(len))` (an empty file holds none, shared or not); every byte of them at or
 /// past the length is zero; and no VMO is left that no file owns.
 pub fn check_paged_invariants(fs: &PagedFs, ctx: &str) {
     let mut owned = 0;
@@ -175,11 +186,7 @@ pub fn check_paged_invariants(fs: &PagedFs, ctx: &str) {
                     "{ctx}: empty unshared file {id} keeps a VMO"
                 );
                 assert_eq!(v.size, round_up(len).max(PAGE), "{ctx}: size of {id}");
-                let commit = if shared {
-                    round_up(len).max(PAGE)
-                } else {
-                    round_up(len)
-                };
+                let commit = round_up(len);
                 for (i, p) in v.pages.iter().enumerate() {
                     assert_eq!(
                         p.is_some(),

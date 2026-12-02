@@ -87,12 +87,19 @@ fn an_unlinked_file_keeps_its_vmo_while_a_connection_holds_it() {
 fn a_shared_file_keeps_its_vmo_through_truncation_and_has_a_page_to_map() {
     let mut fs = paged_fs();
     let f = file(&mut fs, b"f");
-    // an empty file's VMO is one committed page (a stranger maps only committed pages, V1)
+    // an empty file's VMO holds no page, but the file is charged a chunk once a handle is out (a client cannot hold an object per empty file for free)
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 0);
     let h = fs
-        .with_file(f, |st, file, len| *st.share(file, len).unwrap())
+        .share_file(f, |st, file, len| st.share(file, len).copied())
         .unwrap();
-    assert_eq!(fs.store().vmos.committed_pages(), 1);
+    assert_eq!(fs.store().vmos.committed_pages(), 0);
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, CHUNK);
     fs.write(f, 0, &vec![9u8; 3 * 4096 + 5]).unwrap();
+    assert_eq!(
+        fs.owner_usage(ROOT_OWNER).unwrap().0,
+        CHUNK,
+        "the chunk it held anyway"
+    );
     // the VMO the client holds is the file
     let mut seen = [0u8; 8];
     use memfs::Vmos;
@@ -107,6 +114,16 @@ fn a_shared_file_keeps_its_vmo_through_truncation_and_has_a_page_to_map() {
     // truncated to nothing, it is still that VMO (the client's mapping stays the file)
     fs.set_size(f, 0).unwrap();
     assert_eq!(fs.store().vmos.live(), 1);
+    assert_eq!(
+        fs.store().vmos.committed_pages(),
+        0,
+        "an empty shared file holds no page"
+    );
+    assert_eq!(
+        fs.owner_usage(ROOT_OWNER).unwrap().0,
+        CHUNK,
+        "and is still charged a chunk"
+    );
     check_paged_invariants(&fs, "shared and empty");
     fs.write(f, 0, b"again").unwrap();
     let mut back = [0u8; 8];
@@ -114,7 +131,7 @@ fn a_shared_file_keeps_its_vmo_through_truncation_and_has_a_page_to_map() {
     assert_eq!(&back, b"again\0\0\0", "the old bytes did not come back");
     // a second share answers with the same VMO
     let again = fs
-        .with_file(f, |st, file, len| *st.share(file, len).unwrap())
+        .share_file(f, |st, file, len| st.share(file, len).copied())
         .unwrap();
     assert_eq!(again, h);
     assert_eq!(fs.store().vmos.live(), 1);
@@ -122,6 +139,53 @@ fn a_shared_file_keeps_its_vmo_through_truncation_and_has_a_page_to_map() {
     // the file goes, the VMO with it
     fs.unlink(ROOT, b"f").unwrap();
     assert_eq!(fs.store().vmos.live(), 0);
+    assert_eq!(
+        fs.owner_usage(ROOT_OWNER).unwrap().0,
+        0,
+        "the charge goes with the file"
+    );
+}
+
+#[test]
+fn sharing_empty_files_is_charged_so_it_cannot_be_free() {
+    let mut fs = paged_fs();
+    fs.set_held_limit(2 * CHUNK);
+    let (a, b, c) = (
+        file(&mut fs, b"a"),
+        file(&mut fs, b"b"),
+        file(&mut fs, b"c"),
+    );
+    for f in [a, b] {
+        fs.share_file(f, |st, file, len| st.share(file, len).copied())
+            .unwrap();
+    }
+    assert_eq!(
+        fs.share_file(c, |st, file, len| st.share(file, len).copied()),
+        Err(Error::Quota)
+    );
+    assert_eq!(fs.store().vmos.live(), 2, "a refused share made nothing");
+    // a second share of the same file costs nothing more
+    fs.share_file(a, |st, file, len| st.share(file, len).copied())
+        .unwrap();
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 2 * CHUNK);
+}
+
+#[test]
+fn growing_a_file_clears_what_a_mapping_stored_past_its_end() {
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    fs.write(f, 0, b"abc").unwrap();
+    let h = fs
+        .share_file(f, |st, file, len| st.share(file, len).copied())
+        .unwrap();
+    use memfs::Vmos;
+    // a store through a mapping, past the end of the file but inside its page
+    fs.store_mut().vmos.write(&h, 100, b"stale").unwrap();
+    fs.set_size(f, 200).unwrap();
+    assert!(fs.read(f, 3, 200).unwrap().iter().all(|&b| b == 0));
+    fs.store_mut().vmos.write(&h, 300, b"stale").unwrap();
+    fs.write(f, 400, b"x").unwrap();
+    assert!(fs.read(f, 200, 200).unwrap().iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -129,7 +193,7 @@ fn a_directory_has_no_vmo() {
     let mut fs = paged_fs();
     let d = fs.mkdir(ROOT, b"d").unwrap();
     assert!(matches!(
-        fs.with_file(d, |_, _, _| ()),
+        fs.share_file(d, |_, _, _| Ok(())),
         Err(Error::IsDirectory)
     ));
 }
@@ -224,7 +288,7 @@ fn a_client_that_decommits_or_resizes_the_vmo_does_not_break_the_file() {
     let f = file(&mut fs, b"f");
     fs.write(f, 0, &vec![4u8; pages(3)]).unwrap();
     let h = fs
-        .with_file(f, |st, file, len| *st.share(file, len).unwrap())
+        .share_file(f, |st, file, len| st.share(file, len).copied())
         .unwrap();
     // a page taken: the next write puts it back (the client's loss reads as zeros)
     fs.store_mut().vmos.decommit(h, 1);

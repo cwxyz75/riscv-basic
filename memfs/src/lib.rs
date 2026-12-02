@@ -215,6 +215,15 @@ fn held(len: usize) -> usize {
     len.div_ceil(CHUNK).saturating_mul(CHUNK)
 }
 
+/// `held`, for a file a store object of which has been handed out: at least one chunk.
+fn held_of(len: usize, pinned: bool) -> usize {
+    if pinned {
+        held(len).max(CHUNK)
+    } else {
+        held(len)
+    }
+}
+
 enum Data<F> {
     /// A regular file: its length, and what its store keeps of it.
     File {
@@ -248,6 +257,9 @@ struct Node<F> {
     attr_cost: usize,
     /// Who pays for this file's bytes (the acting owner when it was made).
     owner: OwnerId,
+    /// A handle to the file's store object has been handed out (`share_file`): the file then holds, and is charged, at least one chunk, so a
+    /// client cannot hold a store object per empty file for nothing (the object costs the server memory whatever the file's length).
+    pinned: bool,
 }
 
 pub struct Fs<S: Store = ChunkStore> {
@@ -307,6 +319,7 @@ impl<S: Store> Fs<S> {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: ROOT_OWNER,
+            pinned: false,
         };
         let owners = alloc::vec![(
             ROOT_OWNER,
@@ -643,6 +656,7 @@ impl<S: Store> Fs<S> {
             attrs: BTreeMap::new(),
             attr_cost: 0,
             owner: self.actor,
+            pinned: false,
         };
         let id = if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Some(node);
@@ -854,7 +868,7 @@ impl<S: Store> Fs<S> {
                 self.meta -= n.cost + n.attr_cost;
                 match n.data {
                     Data::File { len, file } => {
-                        self.owner_credit(n.owner, held(len));
+                        self.owner_credit(n.owner, held_of(len, n.pinned));
                         self.bytes -= len;
                         self.store.discard(file, len);
                     }
@@ -924,7 +938,7 @@ impl<S: Store> Fs<S> {
             _ => Ok(()),
         };
         if let Err(e) = written {
-            // (a store that has the room it was just given cannot fail here; if it does, the file is as it was)
+            // (a store that has the room it was just given does not fail here; if it does, the file goes back to its old length when it can)
             let _ = self.shrink_to(id, old_len);
             return Err(store_error(e));
         }
@@ -967,7 +981,7 @@ impl<S: Store> Fs<S> {
         let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
             return Err(Error::NotFound);
         };
-        let owner = node.owner;
+        let (owner, pinned) = (node.owner, node.pinned);
         let Data::File { len, file } = &mut node.data else {
             return Err(Error::IsDirectory);
         };
@@ -978,7 +992,7 @@ impl<S: Store> Fs<S> {
         self.store.resize(file, cur, size).map_err(store_error)?;
         *len = size;
         self.bytes -= cur - size;
-        self.owner_credit(owner, held(cur) - held(size));
+        self.owner_credit(owner, held_of(cur, pinned) - held_of(size, pinned));
         Ok(())
     }
 
@@ -998,7 +1012,8 @@ impl<S: Store> Fs<S> {
             return Err(Error::Quota);
         }
         // the owner of the file pays, and so does every owner above it: for the whole chunks the file holds (T294), not its length
-        let grow = held(new_len) - held(cur);
+        let pinned = self.node(id)?.pinned;
+        let grow = held_of(new_len, pinned) - held_of(cur, pinned);
         let owner = self.node(id)?.owner;
         if !self.owner_room(owner, grow) {
             return Err(Error::Quota);
@@ -1014,22 +1029,41 @@ impl<S: Store> Fs<S> {
         Ok(())
     }
 
-    /// The store of the file bytes, and the store's record of file `id`, for a server that hands the store's own object out (`GetVmo`,
-    /// T16): `f` gets the file's current length. `Err(IsDirectory)` for anything that is not a regular file (an image file's extent is
-    /// `image_extent`).
-    pub fn with_file<R>(
+    /// Hand out the store's own object for file `id` (`GetVmo`, T16): `f` gets the store and the file's record and length and makes or finds the
+    /// object. From the first call on the file is **pinned**: it holds, and its owner is charged, at least one chunk (`Quota` and nothing
+    /// done when the owner has no room), credited when the node goes. `Err(IsDirectory)` for anything that is not a regular file (an image
+    /// file's extent is `image_extent`).
+    pub fn share_file<R>(
         &mut self,
         id: NodeId,
-        f: impl FnOnce(&mut S, &mut S::File, usize) -> R,
+        f: impl FnOnce(&mut S, &mut S::File, usize) -> Result<R, StoreError>,
     ) -> Result<R, Error> {
-        let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
+        let node = self.node(id)?;
+        let (owner, pinned) = (node.owner, node.pinned);
+        let len = match &node.data {
+            Data::File { len, .. } => *len,
+            Data::Dir(_) => return Err(Error::IsDirectory),
+            _ => return Err(Error::Invalid),
+        };
+        let grow = held_of(len, true) - held_of(len, pinned);
+        if grow > 0 && !self.owner_room(owner, grow) {
+            return Err(Error::Quota);
+        }
+        let Some(Some(Node {
+            data: Data::File { file, .. },
+            ..
+        })) = self.nodes.get_mut(id as usize)
+        else {
             return Err(Error::NotFound);
         };
-        match &mut node.data {
-            Data::File { len, file } => Ok(f(&mut self.store, file, *len)),
-            Data::Dir(_) => Err(Error::IsDirectory),
-            Data::Image { .. } | Data::Symlink(_) => Err(Error::Invalid),
+        let r = f(&mut self.store, file, len).map_err(store_error)?;
+        if grow > 0 {
+            self.owner_charge(owner, grow);
         }
+        if let Some(Some(node)) = self.nodes.get_mut(id as usize) {
+            node.pinned = true;
+        }
+        Ok(r)
     }
 
     /// The store itself (a server's own view of what it holds).

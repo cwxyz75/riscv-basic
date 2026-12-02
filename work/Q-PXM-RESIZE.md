@@ -18,6 +18,12 @@ zeros. The client harms only the file it may write (it could write zeros), and V
 a file while no other job maps it makes reads of the lost part fail until the next write or truncate (`QUOTA` is the status memfsd answers for a store that
 failed).
 
+**Second case, found by T16's review: a child.** `vmo_create_child` needs only READ on its source, a PRIVATE child may be made across jobs, and the kernel
+refuses `vmo_set_size` (growth too) of a VMO that has children (BAD_STATE). So a client with a **read-only** connection can `GetVmo`, make a child and keep
+it, and from then on no `SetSize` that changes the page count and no write that extends the file into a new page can succeed (the writers get `EBUSY`). S11-MMAP's
+`MAP_PRIVATE` makes exactly such a child. The owner may want the kernel to let a VMO with children grow (a child's window does not change), a right that gates
+`vmo_create_child`, or a file VMO made at its largest size and cut by `vmo_decommit`.
+
 **Options.**
 
 1. Leave it: the spec's sentence means what the rights allow (a writer may resize its own file's VMO), and memfsd's repair is the end state. Change the sentence

@@ -182,6 +182,9 @@ pub trait Vmos {
     fn create(&mut self, bytes: usize) -> Result<Self::Vmo, StoreError>;
     /// Its size in bytes now (a client with a writable handle may have changed it).
     fn size(&self, v: &Self::Vmo) -> usize;
+    /// Give back the committed pages of `[offset, offset + len)` (whole pages): they read as zeros, a RESERVE VMO's charge goes with them.
+    /// Refused (`Busy`) while a process of another job has any of the range mapped.
+    fn decommit(&mut self, v: &Self::Vmo, offset: usize, len: usize) -> Result<(), StoreError>;
     /// Resize it (whole pages, not 0). Growing charges nothing and commits nothing; a shrink drops the pages past the end (and may be
     /// `Busy`: a stranger has part of the tail mapped).
     fn set_size(&mut self, v: &Self::Vmo, bytes: usize) -> Result<(), StoreError>;
@@ -194,9 +197,9 @@ pub trait Vmos {
 }
 
 /// A file in a VMO. **The invariant:** the VMO exists exactly when the file has ever held a byte or been asked for (`share`) and still does
-/// (`len > 0`, or `shared`); its size is `max(PAGE, round_up(len))`; the pages `[0, commit_end)` are committed, where `commit_end` is
-/// `round_up(len)` (and at least one page once shared, so a stranger may map any shared file, V1: a RESERVE VMO is mapped only over
-/// committed pages); every byte of the committed pages at or past `len` is zero.
+/// (`len > 0`, or `shared`); its size is `max(PAGE, round_up(len))` (a file with a child of its VMO may leave it larger); the pages
+/// `[0, round_up(len))` are committed and no others (so an empty file holds no page, whatever has been handed out, and a stranger maps only
+/// what is there, V1: a RESERVE VMO is mapped only over committed pages); every byte of the committed pages at or past `len` is zero.
 pub struct PagedFile<H> {
     vmo: Option<H>,
     /// A handle to the VMO has been handed out (`share`): it is kept (a client's mapping must stay the file) while the file lives.
@@ -219,44 +222,28 @@ impl<V: Vmos> PagedStore<V> {
         PagedStore { vmos }
     }
 
-    fn commit_end(len: usize, shared: bool) -> usize {
-        let e = round_up(len);
-        if shared {
-            e.max(PAGE)
-        } else {
-            e
-        }
-    }
-
-    /// The file's VMO, made if it has none yet, and kept for as long as the file lives. `len` is the file's length. Returns the VMO and
-    /// whether the call made it. The caller hands out handles to it.
+    /// The file's VMO, made if it has none yet, and kept for as long as the file lives. `len` is the file's length. The caller hands out
+    /// handles to it. A VMO that a client changed behind the server's back is put right first.
     pub fn share<'a>(
         &mut self,
         f: &'a mut PagedFile<V::Vmo>,
         len: usize,
     ) -> Result<&'a V::Vmo, StoreError> {
-        if f.vmo.is_none() {
-            let size = round_up(len).max(PAGE);
-            f.vmo = Some(self.vmos.create(size)?);
+        match f.vmo.as_ref() {
+            None => f.vmo = Some(self.vmos.create(round_up(len).max(PAGE))?),
+            Some(v) => self.repair(v, len)?,
         }
-        if !f.shared {
-            let (from, to) = (Self::commit_end(len, false), Self::commit_end(len, true));
-            if to > from {
-                let v = f.vmo.as_ref().expect("made above");
-                self.vmos.commit(v, from, to - from)?;
-            }
-            f.shared = true;
-        }
+        f.shared = true;
         Ok(f.vmo.as_ref().expect("made above"))
     }
 
     /// Make the VMO what the invariant says again after a client changed it: its size, and every page the file has committed.
-    fn repair(&mut self, v: &V::Vmo, len: usize, shared: bool) -> Result<(), StoreError> {
+    fn repair(&mut self, v: &V::Vmo, len: usize) -> Result<(), StoreError> {
         let size = round_up(len).max(PAGE);
         if self.vmos.size(v) != size {
             self.vmos.set_size(v, size)?;
         }
-        let end = Self::commit_end(len, shared);
+        let end = round_up(len);
         if end > 0 {
             self.vmos.commit(v, 0, end)?;
         }
@@ -307,7 +294,7 @@ impl<V: Vmos> Store for PagedStore<V> {
         }
         // A client that holds a writable handle to the VMO can `vmo_decommit` or resize it (the rights have no finer cut than WRITE): the
         // pages are the file's, so put them back as the invariant says (what the client took reads as zeros) and write again.
-        self.repair(v, len, f.shared)?;
+        self.repair(v, len)?;
         self.vmos.write(v, offset, data)
     }
 
@@ -321,13 +308,14 @@ impl<V: Vmos> Store for PagedStore<V> {
             return Ok(());
         }
         let size = round_up(new_len).max(PAGE);
+        let pages_change = round_up(new_len) != round_up(len);
         if new_len > len {
             // Grow: the VMO first (so the pages have a place), then their commit; either failing leaves the file as it was.
             let made = f.vmo.is_none();
             let mut old_size = None;
             if made {
                 f.vmo = Some(self.vmos.create(size)?);
-            } else {
+            } else if pages_change {
                 let v = f.vmo.as_ref().expect("checked");
                 let have = self.vmos.size(v);
                 if have != size {
@@ -335,12 +323,9 @@ impl<V: Vmos> Store for PagedStore<V> {
                     old_size = Some(have);
                 }
             }
-            let (from, to) = (
-                Self::commit_end(len, f.shared),
-                Self::commit_end(new_len, f.shared),
-            );
-            if to > from {
-                let v = f.vmo.as_ref().expect("made above");
+            let v = f.vmo.as_ref().expect("made above");
+            if pages_change {
+                let (from, to) = (round_up(len), round_up(new_len));
                 if let Err(e) = self.vmos.commit(v, from, to - from) {
                     // Put it back. (The pages past the old size were never committed, so no stranger maps them: the shrink cannot be
                     // refused for that; a failure here leaves a VMO larger than it needs to be, which the invariant allows.)
@@ -354,6 +339,13 @@ impl<V: Vmos> Store for PagedStore<V> {
                     return Err(e);
                 }
             }
+            // What lies in the last page past the old end is zero as the invariant says, unless a client stored there through a mapping
+            // (it may write the whole page): the file grows over it, so clear it now, as a POSIX file system does.
+            let tail = round_up(len);
+            if len > 0 && tail > len {
+                let zeros = [0u8; PAGE];
+                let _ = self.vmos.write(v, len, &zeros[..tail - len]);
+            }
             return Ok(());
         }
         // Shrink. A file nobody was handed a handle to goes when it is emptied; the pages are the file's alone.
@@ -364,13 +356,22 @@ impl<V: Vmos> Store for PagedStore<V> {
             return Ok(());
         }
         let v = f.vmo.as_ref().ok_or(StoreError::NoMemory)?;
-        if size != self.vmos.size(v) {
+        if new_len == 0 {
+            // A shared file keeps its VMO but no page: the decommit comes first, and the kernel refuses it whole (`Busy`) while a stranger
+            // has any of it mapped (V4); once it is done the file is empty whatever the resize says (a VMO that is larger than a page,
+            // because it has children, holds nothing).
+            let have = self.vmos.size(v);
+            self.vmos.decommit(v, 0, have)?;
+            let _ = self.vmos.set_size(v, PAGE);
+            return Ok(());
+        }
+        if pages_change {
             // (the kernel drops the pages past the new end, and refuses with `Busy` if a stranger maps part of them)
             self.vmos.set_size(v, size)?;
         }
         // The pages that stay but are now partly or wholly past the end must read as zeros when the file grows again. (These pages are
         // committed and the handle has WRITE, so the write has nowhere to fail unless a client took them: then they read as zeros anyway.)
-        let zero_to = Self::commit_end(len, f.shared).min(size);
+        let zero_to = round_up(len).min(size);
         if zero_to > new_len {
             let zeros = [0u8; PAGE];
             let mut at = new_len;
@@ -380,7 +381,6 @@ impl<V: Vmos> Store for PagedStore<V> {
                 at += n;
             }
         }
-        // (a shared file keeps the page it must have to be mapped)
         Ok(())
     }
 

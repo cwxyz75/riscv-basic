@@ -79,20 +79,25 @@ impl Vmos for SysVmos {
     }
 
     fn commit(&mut self, v: &u64, offset: usize, len: usize) -> Result<(), StoreError> {
-        // (the call takes at most 1024 pages at a time; a call that fails has committed nothing, but an earlier slice of this range stays
-        // committed: the store's growth goes back to the old size, and the pages past it are decommitted with it)
+        // (the call takes at most 1024 pages at a time and skips pages already committed; a slice that fails commits nothing, and the earlier
+        // slices stay: what the caller does about that is its own, `PagedStore`'s growth puts the size back and the pages go with it)
         let mut at = offset;
         let end = offset + len;
         while at < end {
             let n = (end - at).min(1024 * 4096);
             let r = sys::vmo_commit(*v, at as u64, n as u64);
             if r.status != 0 {
-                if at > offset {
-                    sys::vmo_decommit(*v, offset as u64, (at - offset) as u64);
-                }
                 return Err(StoreError::NoMemory);
             }
             at += n;
+        }
+        Ok(())
+    }
+
+    fn decommit(&mut self, v: &u64, offset: usize, len: usize) -> Result<(), StoreError> {
+        let r = sys::vmo_decommit(*v, offset as u64, len as u64);
+        if r.status != 0 {
+            return Err(store_status(r.status));
         }
         Ok(())
     }
@@ -722,12 +727,11 @@ impl Server {
                     Ok(Kind::File) => {
                         // A file in memory is its own VMO (T16): made at the first request (or the first byte), kept while the file lives, so
                         // what a mapping shows, `read` and `write` are one thing. The server's handle is the only one with COMMIT.
-                        let made = self.fs.with_file(node, |st, file, len| {
+                        let made = self.fs.share_file(node, |st, file, len| {
                             st.share(file, len).map(|v| (*v, len as u64))
                         });
                         let (v, len) = match made {
-                            Ok(Ok(x)) => x,
-                            Ok(Err(_)) => return self.send(key, txid, status::QUOTA, 0, &[], None),
+                            Ok(x) => x,
                             Err(e) => return self.send(key, txid, err_status(e, 0), 0, &[], None),
                         };
                         let d = sys::handle_duplicate(v, rights);
