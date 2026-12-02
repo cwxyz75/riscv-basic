@@ -3347,3 +3347,177 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
         Status::BadState
     );
 }
+
+// ---- T318: LARGE VMOs --------------------------------------------------------------------------------------------------------------------
+
+/// A LARGE VMO of `blocks` 2 MiB blocks in process 1's handle table: the handle and the VMO's id.
+fn large_vmo(w: &mut W, blocks: u64, job: JobId) -> (u64, u64) {
+    let id = w
+        .vmos
+        .create_large_in(&mut w.mm, &mut w.jobs, blocks * 512, job)
+        .unwrap();
+    let p = w.procs.get_mut(&1).unwrap();
+    let h = ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, id, &mut W::q(&mut w.jobs))
+        .unwrap()
+        .0;
+    (h, id)
+}
+
+const BLOCK: u64 = 2 << 20;
+
+#[test]
+fn a_large_mapping_is_leaves_a_touch_reaches_and_its_tables_are_level_one_only() {
+    let (mut w, ph) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, id) = large_vmo(&mut w, 3, JobId::ROOT);
+    let kb = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    // an aligned mapping of all three blocks: the one level-1 table (a plain one would have needed a level-0 table per block more)
+    w.ok(nr::PROCESS_MAP, [ph1, v, 2 * BLOCK, 0, 3 * BLOCK, W | R]);
+    assert_eq!(w.procs[&1].aspace.held_ref().table_pages(), 1);
+    // (the region's record is charged too: the tables are the rest)
+    let kb_after = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    assert_eq!(
+        kb_after - kb,
+        4096 + kcore::job::REGION_RECORD_BYTES,
+        "one table frame and the region's record"
+    );
+    // a store and a load through the leaf
+    put(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5, 42);
+    assert_eq!(byte(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5), 42);
+    let t = w.procs[&1]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, 2 * BLOCK)
+        .unwrap();
+    assert_eq!(t.pfn, w.vmos.frame(id, 0).unwrap());
+    assert_eq!(
+        w.procs[&1]
+            .aspace
+            .held_ref()
+            .table()
+            .leaf_level(&w.mm, 2 * BLOCK),
+        Some(1)
+    );
+    // a part of a block: refused, nothing changes (INVALID_ARGS)
+    for (at, len) in [
+        (2 * BLOCK + 4096, 4096),
+        (2 * BLOCK, BLOCK / 2),
+        (3 * BLOCK - 4096, 2 * 4096),
+    ] {
+        assert_eq!(
+            w.err(nr::PROCESS_UNMAP, [ph1, at, len, 0, 0, 0]),
+            Status::InvalidArgs
+        );
+        assert_eq!(
+            w.err(nr::PROCESS_PROTECT, [ph1, at, len, R, 0, 0]),
+            Status::InvalidArgs
+        );
+    }
+    assert_eq!(
+        byte(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5),
+        42,
+        "nothing changed"
+    );
+    // whole blocks: protect in place and unmap the first
+    w.ok(nr::PROCESS_PROTECT, [ph1, 3 * BLOCK, BLOCK, R, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph1, 2 * BLOCK, BLOCK, 0, 0, 0]);
+    assert!(w.procs[&1]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, 2 * BLOCK)
+        .is_none());
+    // a clone SHARE of a whole region keeps the leaves; a SNAPSHOT is not supported
+    w.ok(nr::PROCESS_UNMAP, [ph1, 3 * BLOCK, 2 * BLOCK, 0, 0, 0]);
+    w.ok(nr::PROCESS_MAP, [ph1, v, 2 * BLOCK, 0, 3 * BLOCK, W | R]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, 2 * BLOCK, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert_eq!(
+        byte(&mut w, 2, 2 * BLOCK + 4096 * 3 + 5),
+        42,
+        "the sibling sees the same blocks"
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), 1);
+    w.ok(nr::PROCESS_UNMAP, [ph, 2 * BLOCK, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, 2 * BLOCK, abi::clone_mode::SNAPSHOT, 0, 0]
+        ),
+        Status::NotSupported
+    );
+    // no children, no decommit, no resize
+    assert_eq!(
+        w.err(
+            nr::VMO_CREATE_CHILD,
+            [v, 0, BLOCK, 0, abi::child_flags::SNAPSHOT, 0]
+        ),
+        Status::NotSupported
+    );
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]),
+        Status::NotSupported
+    );
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [v, 2 * BLOCK, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "it is not resizable"
+    );
+}
+
+#[test]
+fn an_anywhere_mapping_of_a_large_vmo_is_placed_where_its_blocks_are_leaves() {
+    let (mut w, _) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, _) = large_vmo(&mut w, 3, JobId::ROOT);
+    // from the VMO's page 3 on (two blocks' worth): the place must agree with page 3 modulo a block, or no block of the mapping is a leaf
+    let at = w
+        .ok(
+            nr::PROCESS_MAP,
+            [
+                ph1,
+                v,
+                0,
+                3 * 4096,
+                2 * BLOCK,
+                W | R | abi::map_flags::ANYWHERE,
+            ],
+        )
+        .0
+        .unwrap();
+    assert_eq!(at % BLOCK, 3 * 4096, "congruent to the VMO's offset");
+    assert!(at >= abi::user::MAP_ARENA_BASE);
+    // the one whole block inside the mapping is a leaf: a level-1 table and the level-0 tables of the two part blocks
+    assert_eq!(w.procs[&1].aspace.held_ref().table_pages(), 3);
+    put(&mut w, 1, at + (BLOCK - 3 * 4096) + 9, 7);
+    assert_eq!(byte(&mut w, 1, at + (BLOCK - 3 * 4096) + 9), 7);
+    assert_eq!(
+        w.procs[&1]
+            .aspace
+            .held_ref()
+            .table()
+            .leaf_level(&w.mm, at + (BLOCK - 3 * 4096)),
+        Some(1)
+    );
+    // an ordinary VMO is placed anywhere that is free, at any alignment
+    let (plain, _) = w.vmo_and_id(4, JobId::ROOT);
+    let p = w
+        .ok(
+            nr::PROCESS_MAP,
+            [ph1, plain, 0, 0, 4 * 4096, W | R | abi::map_flags::ANYWHERE],
+        )
+        .0
+        .unwrap();
+    assert!(p + 4 * 4096 <= at || p >= at + 2 * BLOCK);
+}

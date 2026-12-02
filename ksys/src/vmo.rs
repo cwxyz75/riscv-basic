@@ -48,6 +48,9 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights) -> Reply
 /// MANAGE), or 0 for the caller's own.
 #[inline(never)]
 fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    if a[2] & abi::vmo_flags::LARGE != 0 {
+        return vmo_create_large(a, c);
+    }
     if a[0] == 0
         || a[0] > abi::user::TOP
         || a[2] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::RESERVE) != 0
@@ -91,6 +94,156 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             fail(e)
         }
     }
+}
+
+/// The pages of a LARGE `vmo_create` (T318): `bytes` is a whole number of blocks, nothing is user-visible beyond the user limit, and LARGE comes alone.
+fn large_pages_of(a: &[u64; 6]) -> Result<u64, Status> {
+    if a[0] == 0
+        || a[0] > abi::user::TOP
+        || !a[0].is_multiple_of(abi::vmo_flags::LARGE_BLOCK_BYTES)
+        || a[2] != abi::vmo_flags::LARGE
+    {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(a[0] / 4096)
+}
+
+/// What a store's refusal of a LARGE VMO is to a program.
+fn large_status(e: kcore::aspace::VmoError) -> Status {
+    match e {
+        kcore::aspace::VmoError::Quota => Status::Quota,
+        kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,
+        _ => Status::NoMemory,
+    }
+}
+
+/// The rights of a LARGE VMO's handle: a VMO's, never RESIZE (it is never resized, decommitted or copied).
+fn large_rights() -> Rights {
+    Rights(Rights::VMO.0 & !Rights::RESIZE.0)
+}
+
+/// `vmo_create` with LARGE (T318): a VMO of whole 2 MiB blocks, every block committed at once in contiguous frames. This runs the whole in one section (the
+/// host tests and callers that have no switch point to take); the kernel commits a block at a time with the locks let go between (`vmo_create_large_step`).
+/// QUOTA when the job's large-page limit or its pages are spent, NO_MEMORY when the allocator has no block; nothing is left charged.
+#[inline(never)]
+fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let pages = match large_pages_of(a) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let job = if a[1] == 0 {
+        c.job
+    } else {
+        match ipc::job_of(c.objs, c.handles, Handle(a[1]), Rights::MANAGE) {
+            Ok(j) => j,
+            Err(e) => return fail(e),
+        }
+    };
+    let f = match c.mem.fresh() {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let id = match f.vmos.create_large_in(f.mm, f.jobs, pages, job) {
+        Ok(id) => id,
+        Err(e) => return fail(large_status(e)),
+    };
+    let mut quota = ipc::Quota {
+        jobs: c.mem.jobs(),
+        job: Some(job),
+    };
+    match ipc::vmo_object_create_with(c.objs, c.handles, id, large_rights(), &mut quota) {
+        Ok(h) => Ok((Some(h.0), None)),
+        Err(e) => {
+            let f = c.mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id);
+            fail(e)
+        }
+    }
+}
+
+/// A LARGE VMO the kernel is making a block at a time (T318): charged and empty (`vmo_create_large_begin`), then every block (`vmo_create_large_step`),
+/// then its handle (`vmo_create_large_finish`), or given back (`vmo_create_large_abort`).
+#[derive(Clone, Copy, Debug)]
+pub struct LargeMake {
+    pub id: u64,
+    pub blocks: u64,
+    pub job: kcore::job::JobId,
+}
+
+/// The first section of a chunked LARGE `vmo_create`: the arguments and the job checked, the VMO made and its charge taken (QUOTA, NO_MEMORY).
+#[inline(never)]
+pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
+    c: &mut crate::PCtx<'_, M, X>,
+    a: &[u64; 6],
+) -> Result<LargeMake, Status> {
+    let pages = large_pages_of(a)?;
+    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    let job = if a[1] == 0 {
+        caller.job
+    } else {
+        ipc::job_of(c.objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?
+    };
+    let f = c.mem.fresh()?;
+    f.vmos.reserve_one().map_err(|_| Status::NoMemory)?;
+    let id = f
+        .vmos
+        .create_large(f.jobs, pages, job)
+        .map_err(large_status)?;
+    Ok(LargeMake {
+        id,
+        blocks: pages / (abi::vmo_flags::LARGE_BLOCK_BYTES / 4096),
+        job,
+    })
+}
+
+/// One block of a chunked LARGE `vmo_create`, under the object lock and the memory locks (the frames are the allocator's and the VMO is not reachable by anyone yet):
+/// NO_MEMORY when the allocator has no block.
+#[inline(never)]
+pub fn vmo_create_large_step<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    make: LargeMake,
+    block: u64,
+) -> Result<(), Status> {
+    let f = mem.fam(make.id);
+    f.vmos
+        .large_commit_block(f.mm, f.jobs, make.id, block)
+        .map_err(large_status)
+}
+
+/// The last section of a chunked LARGE `vmo_create`: the VMO's object and the caller's handle to it (without them the VMO goes again).
+#[inline(never)]
+pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
+    c: &mut crate::PCtx<'_, M, X>,
+    make: LargeMake,
+) -> Reply {
+    let Some(caller) = c.procs.get_mut(&c.me) else {
+        vmo_create_large_abort(c.mem, make);
+        return fail(Status::BadState);
+    };
+    let mut quota = ipc::Quota {
+        jobs: c.mem.jobs(),
+        job: Some(make.job),
+    };
+    match ipc::vmo_object_create_with(
+        c.objs,
+        &mut caller.handles,
+        make.id,
+        large_rights(),
+        &mut quota,
+    ) {
+        Ok(h) => Ok((Some(h.0), None)),
+        Err(e) => {
+            vmo_create_large_abort(c.mem, make);
+            fail(e)
+        }
+    }
+}
+
+/// A chunked LARGE `vmo_create` given back: the frames taken and every charge go back with the VMO.
+#[inline(never)]
+pub fn vmo_create_large_abort<M: PhysMem>(mem: &mut dyn MemAccess<M>, make: LargeMake) {
+    let f = mem.fam(make.id);
+    let _ = f.vmos.release(f.mm, f.jobs, make.id);
 }
 
 /// `vmo_create`'s VMO, in a family of its own (T305 B): `(pages, job)`, `(RESERVE, RESIZABLE)`. A frame of its own (KT13).

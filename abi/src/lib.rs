@@ -245,6 +245,13 @@ pub mod vmo_flags {
     /// Charge nothing at creation (OD192 point 3): the VMO's pages are committed, and charged, by `vmo_commit`, and a touch of a page that is not
     /// committed ends the process. An ordinary VMO is charged its whole size when it is made.
     pub const RESERVE: u64 = 2;
+    /// Large pages (T318, OD235 (6), NT's `MEM_LARGE_PAGES`): the size is a multiple of `LARGE_BLOCK_BYTES`, every block is committed at once in physically
+    /// contiguous memory (NO_MEMORY, nothing changed, when the allocator has no block; QUOTA when the job's large-page limit is spent), the VMO is charged
+    /// whole and never reclaimed or swapped, a mapping of it at a block-aligned address and offset uses 2 MiB leaves, a protect or unmap of it covers whole
+    /// blocks, and it has no children, no SNAPSHOT clone, no decommit and no resize. Alone: not with RESIZABLE or RESERVE.
+    pub const LARGE: u64 = 4;
+    /// The bytes of one large page (a level-1 leaf of Sv39) and the size a LARGE VMO is a multiple of.
+    pub const LARGE_BLOCK_BYTES: u64 = 2 << 20;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
@@ -367,9 +374,11 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
-/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes and
-/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none.
-pub const JOB_LIMITS_WORDS: usize = 7;
+/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes,
+/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI
+/// version 8) the pages of LARGE VMOs the job may hold, where 0 means none and `u64::MAX` no limit of the job's own (NT's large pages need a privilege:
+/// here the grant is this limit, and a job below one that has 0 can make none).
+pub const JOB_LIMITS_WORDS: usize = 8;
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {

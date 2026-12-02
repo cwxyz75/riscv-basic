@@ -310,7 +310,8 @@ fn range_window(
 ) -> Result<(u64, u64, Option<u64>), Status> {
     let size = vmos.pages(id).ok_or(Status::BadHandle)?;
     if n == nr::VMO_DECOMMIT {
-        if vmos.kind(id) != Some(kcore::aspace::VmoKind::Plain) {
+        // (a LARGE VMO's blocks are fixed for its life, T318)
+        if vmos.kind(id) != Some(kcore::aspace::VmoKind::Plain) || vmos.is_large(id) {
             return Err(Status::NotSupported);
         }
         let (offset, len) = (a[1], a[2]);
@@ -792,6 +793,8 @@ pub struct TablePlan {
     /// The target space's `prune_gen` when the slices were last known to be whole: a table freed since (by an unmap or the undo of another plan, while
     /// the lock was let go) may have been one of this plan's.
     pub gen: u32,
+    /// For a mapping of a LARGE VMO (T318): where block leaves go, so that the slices build no level-0 table under them.
+    pub geo: Option<kcore::aspace::LargeGeo>,
 }
 
 /// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
@@ -810,6 +813,13 @@ fn clone_plan<M: PhysMem, X: Machine>(
             done: 0,
             placed: None,
             gen: 0,
+            geo: fam_large_geo(
+                &mut *c.mem,
+                cl.region.vmo,
+                cl.vaddr,
+                cl.region.pages,
+                cl.region.vmo_page,
+            ),
         }),
         _ => None,
     }
@@ -845,7 +855,7 @@ fn map_plan<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
-    let Some((tpid, anywhere)) = map_plan_check(c, a) else {
+    let Some((tpid, anywhere, large)) = map_plan_check(c, a) else {
         return Ok(None);
     };
     let pages = a[4] / 4096;
@@ -855,7 +865,7 @@ fn map_plan<M: PhysMem, X: Machine>(
     let PCtx { procs, machine, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let start = if anywhere {
-        map_place(target, &mut **machine, a[4])?
+        map_place(target, &mut **machine, a[4], large.then_some(a[3] / 4096))?
     } else {
         a[2]
     };
@@ -871,6 +881,7 @@ fn map_plan<M: PhysMem, X: Machine>(
         done: 0,
         placed: anywhere.then_some(start),
         gen: 0,
+        geo: large.then_some(kcore::aspace::LargeGeo::new(start, pages, a[3] / 4096)),
     }))
 }
 
@@ -880,11 +891,12 @@ fn map_plan<M: PhysMem, X: Machine>(
 fn map_plan_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
-) -> Option<(u64, bool)> {
+) -> Option<(u64, bool, bool)> {
     let (tpid, vid, _, _) = map_handles(c.objs, c.procs, c.me, a).ok()?;
     ready_target(c.procs, c.mem.jobs(), tpid).ok()?;
-    let (anywhere, _) = map_flags(c.mem.fam(vid).vmos, vid, a).ok()?;
-    Some((tpid, anywhere))
+    let vmos = c.mem.fam(vid).vmos;
+    let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
+    Some((tpid, anywhere, vmos.is_large(vid)))
 }
 
 /// Build the next slice of `plan`'s page tables (charged to its job as they are built): whether all are built. `Err`: the job's limit (QUOTA), the machine's
@@ -908,7 +920,14 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     target
         .aspace
         .held_mut()
-        .reserve_tables(mm, jobs, plan.job, plan.start + plan.done * 4096, take)
+        .reserve_tables_geo(
+            mm,
+            jobs,
+            plan.job,
+            plan.start + plan.done * 4096,
+            take,
+            plan.geo,
+        )
         .map_err(region_status)?;
     plan.done += take;
     Ok(plan.done >= plan.pages)
@@ -933,7 +952,11 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
         if let Ok(cl) = clone_check(c.objs, c.procs, &mut *c.mem, c.me, a, snapshot) {
-            return cl.region.pages == plan.pages && cl.vaddr == plan.start;
+            // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
+            let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
+            return cl.region.pages == plan.pages
+                && cl.vaddr == plan.start
+                && fam_large_geo(&mut *c.mem, vmo, cl.vaddr, cl.region.pages, page) == plan.geo;
         }
     }
     true
@@ -1184,7 +1207,6 @@ fn replace_swap<M: PhysMem, X: Machine>(
     if space.refaults() != call.seen || call.cursor < call.end {
         return None;
     }
-    let pages = (call.end - call.start) / 4096;
     let fam = match space.replace_prepare_in(
         &mut **mem,
         (call.start, call.end - call.start, call.token),
@@ -1196,8 +1218,7 @@ fn replace_swap<M: PhysMem, X: Machine>(
     };
     // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
     // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
-    let (jobs, mm) = mem.jobs_mm();
-    if let Err(x) = space.reserve_tables(mm, jobs, job, call.start, pages) {
+    if let Err(x) = replace_tables(space, &mut **mem, job, call, (vid, vmo_page)) {
         space.replace_unprepare_in(&mut **mem, vid, fam);
         return Some(Err(region_status(x)));
     }
@@ -1209,6 +1230,37 @@ fn replace_swap<M: PhysMem, X: Machine>(
         (perms, max_perms),
     );
     Some(Ok(()))
+}
+
+/// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
+#[inline(never)]
+fn replace_tables<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    job: JobId,
+    call: &ReplaceCall,
+    (vid, vmo_page): (u64, u64),
+) -> Result<(), kcore::aspace::RegionError> {
+    let pages = (call.end - call.start) / 4096;
+    let geo = mem
+        .fam(vid)
+        .vmos
+        .large_geo(vid, call.start, pages, vmo_page);
+    let (jobs, mm) = mem.jobs_mm();
+    space.reserve_tables_geo(mm, jobs, job, call.start, pages, geo)
+}
+
+/// Where block leaves go in a mapping of VMO `vid` (T318); a frame of its own (KT13).
+#[inline(never)]
+fn fam_large_geo<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vid: u64,
+    start: u64,
+    pages: u64,
+    vmo_page: u64,
+) -> Option<kcore::aspace::LargeGeo> {
+    mem.fam(vid).vmos.large_geo(vid, start, pages, vmo_page)
 }
 
 /// A replacement refused or given up: the old regions as they were (`AddressSpace::replace_abort_in`). A target that is gone has nothing to put back.
@@ -1447,24 +1499,38 @@ pub fn place_anywhere(
     random_below: &mut dyn FnMut(u64) -> u64,
     aspace: &AddressSpace,
     bytes: u64,
+    phase: Option<u64>,
 ) -> Option<u64> {
     const LO: u64 = abi::user::MAP_ARENA_BASE;
+    const BLOCK: u64 = kcore::aspace::BLOCK_BYTES;
     let hi = abi::user::STACK_ARENA_BASE;
-    if bytes > hi - LO {
+    // (T318: for a LARGE VMO mapped from page `phase` of it, a place whose page number is congruent to `phase` modulo a block, so that the mapping's whole
+    // blocks are 2 MiB leaves; the gap searched is a block longer, and the place is the first such address inside it)
+    let slack = if phase.is_some() { BLOCK } else { 0 };
+    if bytes.saturating_add(slack) > hi - LO {
         return None;
     }
-    let slots = (hi - LO - bytes) / 4096 + 1;
+    let fit = |at: u64| match phase {
+        // (the first address at or above `at` with the page number's residue `p` modulo a block)
+        Some(p) => {
+            let want = (p % kcore::aspace::BLOCK_PAGES) * 4096;
+            at + (want + BLOCK - at % BLOCK) % BLOCK
+        }
+        None => at,
+    };
+    let slots = (hi - LO - bytes - slack) / 4096 + 1;
     // eight random positions first; then the first gap that fits from a random start, wrapping once
     for _ in 0..8 {
-        let at = LO + random_below(slots) * 4096;
+        let at = fit(LO + random_below(slots) * 4096);
         if !aspace.has_region_in(at, at + bytes) {
             return Some(at);
         }
     }
     let from = LO + random_below(slots) * 4096;
     aspace
-        .find_gap(LO, hi, bytes, from)
-        .or_else(|| aspace.find_gap(LO, hi, bytes, LO))
+        .find_gap(LO, hi, bytes + slack, from)
+        .or_else(|| aspace.find_gap(LO, hi, bytes + slack, LO))
+        .map(fit)
 }
 
 fn resolve_map_args(
@@ -1641,19 +1707,10 @@ fn process_map<M: PhysMem, X: Machine>(
     let (tpid, vid, max_perms, caller_job) = map_handles(c.objs, c.procs, c.me, a)?;
     ready_target(c.procs, c.mem.jobs(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        ..
-    } = c;
+    let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
+    let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let length = a[4];
-    let vaddr = if anywhere {
-        map_place(target, &mut **machine, length)?
-    } else {
-        a[2]
-    };
     map_commit(
         target,
         mem,
@@ -1677,14 +1734,45 @@ fn map_handles(
     Ok((tpid, vid, max_perms, caller.job))
 }
 
+/// For an ANYWHERE mapping of a LARGE VMO `vid` from byte `offset`: the first page it maps, so that it is placed where its address and its offset
+/// agree modulo a block (T318). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by a constant
+#[inline(never)]
+fn large_phase<M: PhysMem>(mem: &mut dyn MemAccess<M>, vid: u64, offset: u64) -> Option<u64> {
+    mem.fam(vid).vmos.is_large(vid).then_some(offset / 4096)
+}
+
+/// Where `process_map`'s mapping goes: the address asked for, or for ANYWHERE the place chosen (`map_place`, with the phase of a LARGE VMO). A frame
+/// of its own (KT13).
+#[inline(never)]
+fn map_vaddr<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    tpid: u64,
+    (anywhere, vid): (bool, u64),
+    a: &[u64; 6],
+) -> Result<u64, Status> {
+    if !anywhere {
+        return Ok(a[2]);
+    }
+    let phase = large_phase(&mut *c.mem, vid, a[3]);
+    let target = c.procs.get(&tpid).ok_or(Status::BadState)?;
+    map_place(target, &mut *c.machine, a[4], phase)
+}
+
 /// Where an ANYWHERE mapping of `length` bytes goes in `target` (at random among the places that fit in the mapping arena: MM7). NO_MEMORY:
 /// none fits.
 #[inline(never)]
-fn map_place<X: Machine>(target: &Process, machine: &mut X, length: u64) -> Result<u64, Status> {
+fn map_place<X: Machine>(
+    target: &Process,
+    machine: &mut X,
+    length: u64,
+    phase: Option<u64>,
+) -> Result<u64, Status> {
     place_anywhere(
         &mut |n| machine.random_below(n),
         target.aspace.held_ref(),
         length,
+        phase,
     )
     .ok_or(Status::NoMemory)
 }
@@ -1754,7 +1842,6 @@ fn map_commit<M: PhysMem>(
     // charged, exactly (T297, OD192: a touch needs no frame for one). The order matters: nothing can fail after a table is built, so a table that was
     // never reachable is never freed, and no hart can have cached a walk through it (TLB2). A large mapping's tables were built in slices before this
     // call, and are undone (with a shootdown) in slices if it fails: `tables_step`.
-    let job = target.job;
     target
         .aspace
         .held_mut()
@@ -1777,25 +1864,41 @@ fn map_commit<M: PhysMem>(
         });
     }
     if !prebuilt {
-        if let Err(x) =
-            target
-                .aspace
-                .held_mut()
-                .reserve_tables(f.mm, f.jobs, job, vaddr, length / 4096)
-        {
-            // (the region was just made: no page of it is mapped, and unmapping it gives back its record)
-            let _ = target
-                .aspace
-                .held_mut()
-                .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
-            return Err(region_status(x));
-        }
+        map_tables(target, mem, (vid, vaddr, offset, length))?;
     }
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     target
         .aspace
         .held_mut()
         .merge_near_in(mem, vaddr, vaddr + length);
+    Ok(())
+}
+
+/// The page tables of a mapping `map_commit` just made, charged exactly; a refusal takes the mapping away again. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: vaddr + length and offset + length were checked against the user limit and the VMO's size
+#[inline(never)]
+fn map_tables<M: PhysMem>(
+    target: &mut Process,
+    mem: &mut dyn MemAccess<M>,
+    (vid, vaddr, offset, length): (u64, u64, u64, u64),
+) -> Result<(), Status> {
+    let job = target.job;
+    let f = mem.fam(vid);
+    let geo = f.vmos.large_geo(vid, vaddr, length / 4096, offset / 4096);
+    if let Err(x) =
+        target
+            .aspace
+            .held_mut()
+            .reserve_tables_geo(f.mm, f.jobs, job, vaddr, length / 4096, geo)
+    {
+        // (the region was just made: no page of it is mapped, and unmapping it gives back its record)
+        let _ = target
+            .aspace
+            .held_mut()
+            .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+        return Err(region_status(x));
+    }
     Ok(())
 }
 
@@ -2387,7 +2490,8 @@ fn clone_place<M: PhysMem>(
         });
     }
     if !prebuilt {
-        if let Err(x) = aspace.reserve_tables(f.mm, f.jobs, job, vaddr, region.pages) {
+        let geo = f.vmos.large_geo(map_vmo, vaddr, region.pages, map_page);
+        if let Err(x) = aspace.reserve_tables_geo(f.mm, f.jobs, job, vaddr, region.pages, geo) {
             let _ = aspace.unmap_region(f.mm, f.vmos, f.jobs, vaddr);
             return Err(region_status(x));
         }

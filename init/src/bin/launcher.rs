@@ -169,6 +169,7 @@ impl Launcher {
                 PROGRAM_OBJECTS,
                 PROGRAM_IPC_BYTES,
                 0,
+                u64::MAX,
             ],
         );
         if j.status != 0 {

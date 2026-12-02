@@ -145,10 +145,14 @@ fn refusals<F: PageTableFormat>() {
         pt.map_large(&mut mm, 1 << 62, 0x1000, 1, Perms::RW),
         Err(MapError::NonCanonical)
     );
-    // large pages are the kernel's: a user page is refused
+    // a user mapping's large page is 2 MiB (a LARGE VMO's block, T318): a gigabyte is the kernel's alone
+    assert_eq!(
+        pt.map_large(&mut mm, D + (1 << 30), 0x40000, 2, Perms::RW.user()),
+        Err(MapError::BadPerms)
+    );
     assert_eq!(
         pt.map_large(&mut mm, D + (1 << 30), 0x40000, 1, Perms::RW.user()),
-        Err(MapError::BadPerms)
+        Ok(())
     );
     // one frame short for the tables: nothing changes (no half-built chain is left behind)
     let tables = (F::LEVELS - 2) as usize; // a level-1 page needs the levels between the root and 1
