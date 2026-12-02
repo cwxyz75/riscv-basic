@@ -3086,3 +3086,54 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
     assert_eq!(pages(&w), used);
     assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
 }
+
+#[test]
+fn a_clone_gets_no_handle_to_its_own_process_object() {
+    // (the creator's handle to a process is the kill-on-close one: a copy in the process's own table would keep it alive after every outside handle
+    // is closed, so it is left out, and its value is spent in the clone)
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    let own = w.procs[&1].handles.get(abi::Handle(ph)).unwrap().obj;
+    w.procs.get_mut(&2).unwrap().obj = Some(own);
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    let t = table_of(&w, 2);
+    assert!(
+        t.iter().all(|&(_, o, _)| o != own),
+        "no handle to its own process object"
+    );
+    assert!(t.iter().any(|&(h, _, _)| h == e.0), "the others are copied");
+    assert!(
+        !t.iter().any(|&(h, _, _)| h == ph),
+        "and the value of the one left out is not valid there"
+    );
+}
+
+#[test]
+fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
+    // the source's slot 0 is at generation 1 (closed and made again), as far as the target's: the history rule alone would let the clone in
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, abi::Handle(ph))
+        .unwrap();
+    let ph = w.handle_to(2);
+    let held = {
+        let t = w.procs.get_mut(&2).unwrap();
+        ipc::event_create(&mut w.objs, &mut t.handles).unwrap()
+    };
+    w.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, held)
+        .unwrap();
+    assert!(w.procs[&2].handles.is_empty());
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+}

@@ -2008,11 +2008,13 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
     } = c;
     let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
     // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
+    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
+    let own = procs.get(&tpid).and_then(|t| t.obj);
     let plan = procs
         .get(&spid)
         .ok_or(Status::BadState)?
         .handles
-        .clone_plan()?;
+        .clone_plan(own)?;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let jobs = mem.jobs();
     target
@@ -2056,7 +2058,8 @@ fn clone_handles_check(
         return Err(Status::AccessDenied);
     }
     let job = target.job;
-    if !target.handles.is_empty() {
+    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
+    if target.handles.slot_count() != 0 {
         return Err(Status::BadState);
     }
     Ok((spid, tpid, job))

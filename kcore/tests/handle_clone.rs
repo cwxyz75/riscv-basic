@@ -28,7 +28,7 @@ fn a_clone_has_the_same_values_and_rights_and_only_the_handles_with_duplicate() 
     let mut reg = Kobjs::new();
     let (src, hs) = source(&mut reg);
     let mut dst = HandleTable::new(64);
-    let plan = src.clone_plan().unwrap();
+    let plan = src.clone_plan(None).unwrap();
     assert_eq!(plan.copied(), 3, "slots 0, 1 and 4 have DUPLICATE");
     let before = reg.refs(src.get(hs[0]).unwrap().obj).unwrap();
     let mut asked = vec![];
@@ -79,7 +79,7 @@ fn a_clone_is_refused_when_the_target_holds_a_handle_and_changes_nothing() {
     let mut dst = HandleTable::new(64);
     let mine = event_create(&mut reg, &mut dst).unwrap();
     let live = reg.live();
-    let plan = src.clone_plan().unwrap();
+    let plan = src.clone_plan(None).unwrap();
     assert_eq!(
         dst.install_clone(&mut reg, plan, |_| panic!("charged")),
         Err(Status::BadState)
@@ -101,7 +101,7 @@ fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_valu
     }
     let live = reg.live();
     assert_eq!(
-        dst.install_clone(&mut reg, src.clone_plan().unwrap(), |_| Ok(())),
+        dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Ok(())),
         Err(Status::BadState),
         "the source's slot 0 is at generation 0, a value this table already issued"
     );
@@ -113,7 +113,7 @@ fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_valu
     let h = event_create(&mut reg, &mut low).unwrap();
     low.close(&mut reg, h).unwrap(); // slot 0 at generation 1 ... and the source's slot 0 is at 0
     assert_eq!(
-        low.install_clone(&mut reg, src.clone_plan().unwrap(), |_| Ok(())),
+        low.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Ok(())),
         Err(Status::BadState)
     );
     // ... but a source slot at generation 1 or more is fine over a history of 1
@@ -122,7 +122,7 @@ fn a_target_with_a_history_goes_on_from_its_generations_and_never_revives_a_valu
     s2.close(&mut reg, a).unwrap();
     let b = event_create(&mut reg, &mut s2).unwrap(); // slot 0, generation 1
     assert_eq!(
-        low.install_clone(&mut reg, s2.clone_plan().unwrap(), pay_all),
+        low.install_clone(&mut reg, s2.clone_plan(None).unwrap(), pay_all),
         Ok(1)
     );
     assert_eq!(low.get(b).unwrap(), s2.get(b).unwrap());
@@ -147,7 +147,7 @@ fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouch
     for st in [Status::Quota, Status::NoMemory] {
         let mut dst = HandleTable::new(64);
         assert_eq!(
-            dst.install_clone(&mut reg, src.clone_plan().unwrap(), |_| Err(st)),
+            dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| Err(st)),
             Err(st)
         );
         assert_eq!((dst.len(), dst.charged()), (0, 0));
@@ -155,7 +155,9 @@ fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouch
     // a table that may hold fewer handles than are copied
     let mut small = HandleTable::new(2);
     assert_eq!(
-        small.install_clone(&mut reg, src.clone_plan().unwrap(), |_| panic!("charged")),
+        small.install_clone(&mut reg, src.clone_plan(None).unwrap(), |_| panic!(
+            "charged"
+        )),
         Err(Status::Quota)
     );
     assert!(small.is_empty());
@@ -172,7 +174,9 @@ fn a_refused_charge_a_full_table_and_no_handles_to_copy_leave_the_target_untouch
         .unwrap();
     let mut dst = HandleTable::new(8);
     assert_eq!(
-        dst.install_clone(&mut reg, none.clone_plan().unwrap(), |_| panic!("charged")),
+        dst.install_clone(&mut reg, none.clone_plan(None).unwrap(), |_| panic!(
+            "charged"
+        )),
         Ok(0)
     );
     assert!(dst.is_empty());
@@ -184,7 +188,7 @@ fn what_a_clone_holds_is_charged_and_credited_like_any_growth() {
     let (src, _) = source(&mut reg);
     let mut dst = HandleTable::new(64);
     let mut paid = 0u64;
-    dst.install_clone(&mut reg, src.clone_plan().unwrap(), |n| {
+    dst.install_clone(&mut reg, src.clone_plan(None).unwrap(), |n| {
         paid += n;
         Ok(())
     })

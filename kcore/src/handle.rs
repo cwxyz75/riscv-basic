@@ -359,15 +359,17 @@ impl HandleTable {
     /// table alone (nothing of it changes), so that a caller that cannot hold both tables at once reads the source, then installs into the target
     /// (`install_clone`). Every handle that has DUPLICATE keeps its slot, its generation and its rights; every other slot is empty in the plan, and a slot
     /// whose handle is not copied starts at the generation after it, so the value of a handle that was not copied can never become valid in the clone
-    /// by a later insert. Fallible allocation only (`NoMemory`); the plan's memory is the clone's slot vector, installed as it is.
-    pub fn clone_plan(&self) -> Result<ClonePlan, Status> {
+    /// by a later insert. A handle to `skip` is not copied either (the clone's own kill-on-close process handle: a copy in its own table would keep it alive after every outside handle is closed). Fallible allocation only (`NoMemory`); the plan's memory is the clone's slot vector, installed as it is.
+    pub fn clone_plan(&self, skip: Option<crate::object::ObjId>) -> Result<ClonePlan, Status> {
         let mut slots: ChunkVec<Slot> = ChunkVec::new();
         slots
             .try_reserve(self.slots.len())
             .map_err(|_| Status::NoMemory)?;
         let mut copied = 0usize;
         for s in self.slots.iter() {
-            let keep = s.entry.filter(|e| e.rights.contains(Rights::DUPLICATE));
+            let keep = s
+                .entry
+                .filter(|e| e.rights.contains(Rights::DUPLICATE) && Some(e.obj) != skip);
             copied = copied.saturating_add(usize::from(keep.is_some()));
             slots.push(Slot {
                 // (a handle that stays behind: its value is spent in the clone, as if it had been closed there)
@@ -441,13 +443,13 @@ impl HandleTable {
         Ok(taken)
     }
 
-    /// The second half: make this table, which must be empty, the clone `plan` describes. All or nothing: on `Err` nothing of the table changed, no
-    /// reference was taken and nothing stays charged. `BadState`: the table holds a handle, or one of its slots has been through more generations than the
+    /// The second half: make this table, which must be empty, the clone `plan` describes. All or nothing: on `Err` nothing of the table changed and no
+    /// reference was taken (the one failure after the charge, a handle whose object is gone, cannot happen and leaves the charge on the table, credited with it at teardown). `BadState`: the table holds a handle, or one of its slots has been through more generations than the
     /// plan's handle in it (the value would be one an earlier handle of this table had: H2). `Quota`: more handles than the table may hold, or more
     /// slots than it may have, or `charge` refused. `NoMemory`: the free list. `charge(n)` asks for the `n` bytes of kernel memory the new slot and free
     /// vectors need beyond what this table is already charged for (the caller's job ledger, kernel bytes), and is called once, after everything else that
     /// can fail, before the references are taken. Returns the number of handles copied. Each copied handle takes a new reference of its object from `reg`.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < plan.slots.len() and i < self.slots.len() where indexed; counts are at most MAX_SLOTS
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts are at most MAX_SLOTS
     pub fn install_clone<T: Object>(
         &mut self,
         reg: &mut Registry<T>,
