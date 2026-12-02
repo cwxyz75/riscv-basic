@@ -26,6 +26,7 @@ MODULES = {
     "console": ("proto/src/console.rs", None),
     "clock": ("proto/src/clock.rs", None),
     "random": ("proto/src/random.rs", None),
+    "memd": ("proto/src/memd.rs", None),
 }
 # Modules of `proto` that define no request: the startup message, the boot image layout, the line discipline, the retry helpers.
 NON_REQUEST = {"lib", "startup", "bootimg", "tty", "retry"}

@@ -177,6 +177,17 @@ cookie; a client that does must.
 | `clock::OP_NOW` | read-only | Reads the time. |
 | `random::OP_READ` | read-only | Reads bytes; a repeat returns other bytes, and any bytes are as good as these. |
 
+## The memory policy protocol (T322, OD252): memd
+
+| Request | Class | Why |
+|---|---|---|
+| `memd::OP_MARK` | id | Marks a job `oom: kill` and carries its handle, which a retry does not: the outcome is remembered. Only on `init`'s control connection. |
+| `memd::OP_POLICY` | idempotent | Sets the manifest's flags; the same flags again leave the same state. Control connection only. |
+| `memd::OP_SCOPE` | id | Opens a session's scope and carries two or three handles; a repeat would open a second scope. Attach connection only. |
+| `memd::OP_PAGER` | idempotent | Registers the connection as a pager with its resident pages; again is the same registration. |
+| `memd::OP_REPORT` | idempotent | Sets what the pager holds; a late repeat is overwritten by the next report (the value only this connection writes). |
+| `memd::OP_STAT` | read-only | Reads the scope's memory figures. |
+
 ## Parts of `proto` that are not request protocols
 
 `startup` (the one message a program is started with), `bootimg` (the layout of the boot image) and `tty` (the line discipline, a
