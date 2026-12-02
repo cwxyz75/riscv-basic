@@ -11,3 +11,4 @@ coreutils    https://ftp.gnu.org/gnu/coreutils/coreutils-9.5.tar.xz             
 gnutar       https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz                                       tar-1.35.tar.xz                   4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16
 gzip         https://ftp.gnu.org/gnu/gzip/gzip-1.13.tar.xz                                     gzip-1.13.tar.xz                  7454eb6935db17c6655576c2e1b0fabefd38b4d0936e0f87f48cd062ce91a057
 sqlite       https://www.sqlite.org/2024/sqlite-amalgamation-3450100.zip                       sqlite-amalgamation-3450100.zip   5592243caf28b2cdef41e6ab58d25d653dfc53deded8450eb66072c929f030c4
+posixtest    https://github.com/linux-test-project/ltp/archive/refs/tags/20240524.tar.gz         ltp-20240524.tar.gz               3438e9c616f03c8fa36e13ec1f5c12ddc2c45aa8449a5cf6966c6e41d8e09c97

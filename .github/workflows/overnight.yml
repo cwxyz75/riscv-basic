@@ -72,7 +72,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - run: make overnight-repeat-smp
       - name: Summary
         if: always()
@@ -110,7 +110,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - run: make os-boot-test-checked
       - name: Summary
         if: always()
@@ -296,7 +296,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - name: Install cargo-mutants (os-mutants only; a tool, not a dependency of any crate; pinned)
         if: inputs.target == 'os-mutants'
         run: cargo install cargo-mutants --locked --version 25.3.1

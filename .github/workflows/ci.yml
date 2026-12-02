@@ -84,7 +84,7 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p iommucore -p pcicore -p virtio -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+      - run: cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
       # (kcore's host tests here, about 2 minutes; every other crate's in `host-rest`, side by side: the one job outgrew its 7 minutes, 2026-12-01)
       - run: cargo test -p kcore
 
@@ -98,7 +98,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
       - name: The kernel against the AArch64 stub (AR1)
         run: make os-aarch64-check
       - name: Check the demo pictures against the independent renderer
@@ -368,7 +368,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - name: Build the interactive image and run the shell test
         run: |
           make os-interactive

@@ -1,0 +1,57 @@
+Test PASSED
+mmap/1-1: exit 0
+Got EINVAL when 'off' is not multiple of page size
+Test PASSED
+mmap/11-1: exit 0
+Test PASSED
+mmap/12-1: exit 0
+Test PASSED
+mmap/19-1: exit 0
+Test PASSED
+mmap/21-1: exit 0
+Test PASSED
+mmap/23-1: exit 0
+MAP_PRIVATE succeeded
+MAP_FIXED succeeded
+Test PASSED
+mmap/27-1: exit 0
+Test PASSED
+mmap/3-1: exit 0
+UNSUPPORTED: Cannot be tested on 64 bit architecture
+mmap/31-1: exit 4
+Got EINVAL
+Test PASSED
+mmap/32-1: exit 0
+Test PASSED
+mmap/5-1: exit 0
+EACCES on attempt to map readonly file as PROT_WRITE, MAP_SHARED
+Test PASSED
+mmap/6-4: exit 0
+Successfully mapped readonly file with PROT_WRITE, MAP_PRIVATE
+Test PASSED
+mmap/6-5: exit 0
+EACCES on attempt to map writeonly file as PROT_READ
+Test PASSED
+mmap/6-6: exit 0
+Memory write with MAP_SHARED has changed the underlying file
+Test PASSED
+mmap/7-1: exit 0
+Memory write with MAP_PRIVATE has not changed the underlying file
+Test PASSED
+mmap/7-2: exit 0
+pa is a multiple of page_size
+Test PASSED
+mmap/9-1: exit 0
+Got EINVAL
+Test PASSED
+munmap/3-1: exit 0
+Write referece is discarded when setting MAP_RPIVATE
+Test PASSED
+munmap/4-1: exit 0
+Got EINVAL
+Test PASSED
+munmap/8-1: exit 0
+Get EINVAL when len=0
+Test PASSED
+munmap/9-1: exit 0
+pts: 20 of 21 passed

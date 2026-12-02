@@ -75,7 +75,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256; the serial tests run its applets)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise), and the clang version
         run: |
           .github/actions/install-qemu/check-qemu.sh
@@ -139,7 +139,7 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256; the serial tests run its applets)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise), and the clang version
         run: |
           .github/actions/install-qemu/check-qemu.sh

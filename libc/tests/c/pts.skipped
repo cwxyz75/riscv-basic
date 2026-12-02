@@ -1,0 +1,29 @@
+# The Open POSIX Test Suite's `mmap` and `munmap` conformance tests that `pts.list` does not run (S11-MMAP), and why. The suite (LTP 20240524,
+# `testcases/open_posix_testsuite/conformance/interfaces`) has no `mprotect` or `msync` directory: those two are covered by `mmap.c`.
+#
+# test        why
+mmap/1-2      needs shm_open (no shared memory objects: a file in /tmp is the system's way)
+mmap/10-1     100000 rounds of map and unmap of a file: minutes under emulation, past the shell test's step timeout (mmap.c runs 1500 rounds of the same calls and checks that no handle leaks)
+mmap/11-2     needs a SIGSEGV handler to run on a fault (asynchronous signals are SIG3's)
+mmap/11-3     shm_open and a SIGSEGV handler
+mmap/11-4     fork (S11-FORK)
+mmap/11-5     fork and shm_open
+mmap/11-6     fork (S11-FORK)
+mmap/13-1     prints the clock, so no transcript; asks that mmap update st_atime (memfsd keeps no access times: FS-SPEC)
+mmap/14-1     prints the clock; asks that a store through a shared mapping update st_mtime and st_ctime after msync (memfsd does not know of the store)
+mmap/16-1     a shell script
+mmap/17-1     a shell script
+mmap/18-1     needs setpwent and getpwent (no password database in the C library)
+mmap/20-1     a shell script
+mmap/24-1     shm_open
+mmap/24-2     shm_open
+mmap/6-1      fork (S11-FORK)
+mmap/6-2      fork (S11-FORK)
+mmap/6-3      fork (S11-FORK)
+mmap/7-3      fork and shm_open
+mmap/7-4      fork and shm_open
+munmap/1-1    needs a SIGSEGV handler to run on a fault (SIG3)
+munmap/1-2    the same
+munmap/10-1   a shell script
+munmap/2-1    maps /dev/zero (MAP_PRIVATE): a device server's file has no VMO, so ENODEV; MAP_ANONYMOUS is how memory is asked for here
+munmap/7-1    a shell script

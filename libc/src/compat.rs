@@ -3,6 +3,7 @@
 //! `vasprintf`, `getopt`, `dirname`, a few string functions and `dup2` for the standard streams.
 
 use core::ffi::{c_char, c_int, c_void};
+use mapcore::{Gone, Kind, Piece, Release, Table};
 
 extern "C" {
     fn getc(f: *mut c_void) -> c_int;
@@ -450,6 +451,20 @@ pub extern "C" fn getpagesize() -> c_int {
     4096
 }
 
+/// `sysconf` for the limits the system has fixed (declared in `unistd.h` since the start, defined with S11-MMAP, whose conformance tests ask
+/// for `_SC_PAGE_SIZE`): the page size and the descriptor table's size. Any other name is `EINVAL`: a limit this system has not fixed is not guessed.
+#[no_mangle]
+pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
+    match name {
+        4 => crate::fd::MAX_FDS as core::ffi::c_long, // _SC_OPEN_MAX
+        30 => 4096,                                   // _SC_PAGESIZE
+        _ => {
+            crate::errno::set(22);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
     let mut len = 0;
@@ -470,10 +485,10 @@ pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_in
     fseek(f, off, whence)
 }
 
-/// `mmap`, `munmap` and `mprotect` for anonymous memory (MM7, T306), over `process_map` (ANYWHERE, or REPLACE at the address of `MAP_FIXED`),
+/// `mmap`, `munmap`, `mprotect` and `msync` (MM7, T306, S11-MMAP), over `process_map` (ANYWHERE, or REPLACE at the address of `MAP_FIXED`),
 /// `process_unmap` and `process_protect`, and the VMOs behind them: real mappings of a fresh **RESERVE** VMO, zeroed, page aligned, unmapped or
-/// re-protected in whole pages or in part. `MAP_PRIVATE` and `MAP_SHARED` anonymous memory are the same thing here (one process); a file mapping
-/// gets `MAP_FAILED` and `ENOSYS` (S11-MMAP). Writable with executable is `EINVAL` (M2).
+/// re-protected in whole pages or in part. `MAP_PRIVATE` and `MAP_SHARED` anonymous memory are the same thing in one process (the table records
+/// which, for a `fork` child). A file descriptor is mapped over `GetVmo` (`map_file`). Writable with executable is `ENOTSUP` (M2).
 ///
 /// - **Memory is committed at once** (OD192 (7)): `mmap` commits the whole VMO before it maps it (`vmo_commit`), so a touch never fails and never
 ///   ends the program; a mapping the job or the machine cannot pay for is `MAP_FAILED` with `ENOMEM`, and nothing was mapped.
@@ -562,20 +577,9 @@ fn again(mut f: impl FnMut() -> rt::Ret) -> rt::Ret {
     }
 }
 
-/// One piece of a mapping `mmap` made: `len` bytes at `base`, which are the bytes of VMO `vmo` from `off`; `committed` when they are (a `PROT_NONE`
-/// piece is not until an `mprotect` gives it access).
-#[derive(Clone, Copy)]
-struct Piece {
-    base: usize,
-    len: usize,
-    off: u64,
-    vmo: u64,
-    committed: bool,
-}
-
-/// The pieces of the mappings `mmap` made, by address, none overlapping. A thread that changes the mappings holds the lock across its kernel
-/// calls, so the table and the address space agree whenever it is free.
-static MAPS: rt::sync::Mutex<alloc::vec::Vec<Piece>> = rt::sync::Mutex::new(alloc::vec::Vec::new());
+/// The pieces of the mappings `mmap` made (`mapcore`, which holds the logic and its host tests). A thread that changes the mappings holds the
+/// lock across its kernel calls, so the table and the address space agree whenever it is free.
+static MAPS: rt::sync::Mutex<mapcore::Table> = rt::sync::Mutex::new(mapcore::Table::new());
 
 /// Commit `[off, off + len)` of `vmo`, in chunks the kernel takes; on a refusal the chunks committed are given back. The status, 0 when done.
 fn commit(vmo: u64, off: u64, len: u64) -> i32 {
@@ -594,74 +598,75 @@ fn commit(vmo: u64, off: u64, len: u64) -> i32 {
     0
 }
 
-/// Room for `n` more pieces in the table (a cut in the middle of a piece makes two of it), or `ENOMEM`.
-fn room(maps: &mut alloc::vec::Vec<Piece>, n: usize) -> bool {
-    maps.try_reserve(n).is_ok()
+/// Do what a cut of the table says (the address range is unmapped already): decommit the range of an anonymous VMO another piece still maps, close
+/// the handles no piece holds.
+fn release(rel: &[Release]) {
+    for r in rel {
+        match *r {
+            Release::Decommit { vmo, off, len } => {
+                again(|| rt::sys::vmo_decommit(vmo, off, len));
+            }
+            Release::Close(h) => {
+                rt::sys::handle_close(h);
+            }
+        }
+    }
 }
 
-/// What a `cut` of `[lo, hi)` gives back is listed in: room for one entry a piece the range touches, made before the kernel call (`None`: no
-/// memory, `ENOMEM` with nothing changed), so that the cut after it cannot fail.
-fn gone_room(maps: &[Piece], lo: usize, hi: usize) -> Option<alloc::vec::Vec<(u64, u64, u64)>> {
-    let n = maps
-        .iter()
-        .filter(|p| p.base < hi && p.base + p.len > lo)
-        .count();
-    let mut gone = alloc::vec::Vec::new();
-    gone.try_reserve_exact(n).ok()?;
-    Some(gone)
-}
-
-/// Take `[lo, hi)` out of the table (the range is unmapped already, or replaced): the pieces in it go, those across its edges are cut, and the
-/// VMO pages behind what went are given back, by decommit while another piece of the VMO is left, by closing its handle when none is. The table
-/// has room for two more pieces (`room`) and `gone` for every piece the range touches (`gone_room`, with the table as it is now).
+/// Cut `[lo, hi)` out of the table and release what it held. The table has room for two more pieces and `gone` and `rel` for the cut
+/// (`Table::cut_room`); both are left empty for the next cut.
 fn cut(
-    maps: &mut alloc::vec::Vec<Piece>,
-    mut gone: alloc::vec::Vec<(u64, u64, u64)>,
+    maps: &mut Table,
+    gone: &mut alloc::vec::Vec<Gone>,
+    rel: &mut alloc::vec::Vec<Release>,
     lo: usize,
     hi: usize,
 ) {
-    let mut i = 0;
-    while i < maps.len() {
-        let p = maps[i];
-        let (s, e) = (p.base, p.base + p.len);
-        if e <= lo || s >= hi {
-            i += 1;
-            continue;
-        }
-        let (a, b) = (s.max(lo), e.min(hi));
-        // (the room was made by `gone_room`: this push does not allocate)
-        gone.push((p.vmo, p.off + (a - s) as u64, (b - a) as u64));
-        let head = (a > s).then_some(Piece { len: a - s, ..p });
-        let tail = (b < e).then_some(Piece {
-            base: b,
-            len: e - b,
-            off: p.off + (b - s) as u64,
-            ..p
-        });
-        maps.remove(i);
-        if let Some(t) = tail {
-            maps.insert(i, t);
-        }
-        if let Some(h) = head {
-            maps.insert(i, h);
-        }
-        i += usize::from(head.is_some()) + usize::from(tail.is_some());
+    maps.cut(lo, hi, gone, rel);
+    release(rel);
+    gone.clear();
+    rel.clear();
+}
+
+/// A handle that is closed when it goes out of scope (an `mmap` that is refused part-way gives back what it made).
+struct Own(u64);
+
+impl Own {
+    /// The handle, no longer closed here.
+    fn take(mut self) -> u64 {
+        core::mem::take(&mut self.0)
     }
-    for (k, &(vmo, off, len)) in gone.iter().enumerate() {
-        if maps.iter().any(|p| p.vmo == vmo) {
-            again(|| rt::sys::vmo_decommit(vmo, off, len));
-        } else if !gone[..k].iter().any(|g| g.0 == vmo) {
-            // (the last piece of it, closed once however many pieces of it went: the handle goes, and with the mapping gone too the VMO and
-            // every page of it)
-            rt::sys::handle_close(vmo);
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            rt::sys::handle_close(self.0);
         }
     }
 }
 
-/// Where `p` goes in the table (it is sorted by address).
-fn insert(maps: &mut alloc::vec::Vec<Piece>, p: Piece) {
-    let at = maps.partition_point(|q| q.base < p.base);
-    maps.insert(at, p);
+/// `h` with no more rights than `rights` (a new handle; `h` is closed): a child of a VMO comes with the full rights of a VMO, EXECUTE among
+/// them, and a file's mapping must not be raised to executable by `mprotect` (M2; ENOTSUP/EACCES until DL1).
+fn narrow(h: Own, rights: u32) -> Result<Own, c_int> {
+    let d = rt::sys::handle_duplicate(h.0, rights);
+    if d.status != 0 {
+        return Err(mem_errno(d.status));
+    }
+    Ok(Own(d.a1 as u64))
+}
+
+/// The room a cut of `[lo, hi)` and the pieces a mapping adds need, made before any kernel call (`None`: no memory, `ENOMEM` with nothing
+/// changed): three pieces for each of the cuts and inserts of one `mmap`, and lists for what its cuts give back.
+fn cut_room(
+    maps: &mut Table,
+    lo: usize,
+    hi: usize,
+) -> Option<(alloc::vec::Vec<Gone>, alloc::vec::Vec<Release>)> {
+    if !maps.reserve(8) {
+        return None;
+    }
+    maps.cut_room(lo, hi)
 }
 
 #[no_mangle]
@@ -670,17 +675,13 @@ pub extern "C" fn mmap(
     len: usize,
     prot: c_int,
     flags: c_int,
-    _fd: c_int,
-    _off: i64,
+    fd: c_int,
+    off: i64,
 ) -> *mut c_void {
     let failed = usize::MAX as *mut c_void;
-    // (anonymous, and exactly one of private and shared)
+    // (exactly one of private and shared)
     if flags & 0x3 == 0x3 || flags & 0x3 == 0 {
         crate::errno::set(22);
-        return failed;
-    }
-    if flags & 0x20 == 0 {
-        crate::errno::set(38);
         return failed;
     }
     if len == 0 {
@@ -692,7 +693,7 @@ pub extern "C" fn mmap(
         return failed;
     };
     if pf & 6 == 6 {
-        crate::errno::set(22); // (writable and executable: M2; found before anything changes)
+        crate::errno::set(95); // (writable and executable: M2, ENOTSUP: POSIX's answer to a combination of accesses the system does not support; found before anything changes)
         return failed;
     }
     let Some(size) = len.checked_add(PAGE - 1).map(|n| n / PAGE * PAGE) else {
@@ -704,96 +705,354 @@ pub extern "C" fn mmap(
         crate::errno::set(22);
         return failed;
     }
+    let anon = flags & 0x20 != 0;
+    if !anon && (off < 0 || off % PAGE as i64 != 0) {
+        crate::errno::set(22);
+        return failed;
+    }
     let Some(me) = my_process() else {
         crate::errno::set(12);
         return failed;
     };
+    let shared = flags & 1 != 0;
+    let r = if anon {
+        map_anon(me, addr as usize, size, pf, shared, fixed)
+    } else if off.checked_add(size as i64).is_none() {
+        Err(75) // EOVERFLOW (the last byte's offset is not an `off_t`)
+    } else {
+        map_file(me, addr as usize, size, pf, shared, fixed, fd, off as u64)
+    };
+    match r {
+        Ok(base) => base as *mut c_void,
+        Err(e) => {
+            crate::errno::set(e);
+            failed
+        }
+    }
+}
+
+/// Anonymous memory: a fresh RESERVE VMO, committed whole unless it is a guard, mapped (`MAP_FIXED`: over what is there, atomically). The mapping
+/// is shared (`MAP_SHARED`) or private as far as a `fork` child is concerned (S11-FORK); in one process they are the same.
+fn map_anon(
+    me: u64,
+    addr: usize,
+    size: usize,
+    pf: u64,
+    shared: bool,
+    fixed: bool,
+) -> Result<usize, c_int> {
     let v = rt::sys::vmo_create_bytes(size as u64, 0, rt::abi::vmo_flags::RESERVE);
     if v.status != 0 {
         // (including a size over the cap: what callers expect is ENOMEM)
-        crate::errno::set(12);
-        return failed;
+        return Err(12);
     }
-    let vmo = v.a1 as u64;
+    let vmo = Own(v.a1 as u64);
     // committed whole before it is mapped (a guard mapping is not: it is never touched)
     if pf != 0 {
-        let st = commit(vmo, 0, size as u64);
+        let st = commit(vmo.0, 0, size as u64);
         if st != 0 {
-            rt::sys::handle_close(vmo);
-            crate::errno::set(mem_errno(st));
-            return failed;
+            return Err(mem_errno(st));
         }
     }
     let mut maps = MAPS.lock();
     // (a replacement may cut a piece in two, and adds one: room first, so nothing fails once the mapping is made)
-    let gone = if fixed {
-        gone_room(&maps, addr as usize, (addr as usize).saturating_add(size))
+    let (lo, hi) = if fixed {
+        (addr, addr.saturating_add(size))
     } else {
-        Some(alloc::vec::Vec::new())
+        (0, 0)
     };
-    let (true, Some(gone)) = (room(&mut maps, 3), gone) else {
-        drop(maps);
-        rt::sys::handle_close(vmo);
-        crate::errno::set(12);
-        return failed;
+    let Some((mut gone, mut rel)) = cut_room(&mut maps, lo, hi) else {
+        return Err(12);
+    };
+    let piece = |base, len| Piece {
+        base,
+        len,
+        off: 0,
+        vmo: vmo.0,
+        src: 0,
+        kind: Kind::Anon { shared },
+        committed: pf != 0,
     };
     if fixed {
         // (atomic: what is there stays until the new mapping takes its place, and stays as it was if the new one is refused)
-        let (done, st) = replace(me, vmo, addr as usize, 0, size, pf);
+        let (done, st) = replace(me, vmo.0, addr, 0, size, pf);
         if done > 0 {
             // (a part of a range too big to replace at once: what was replaced is the new mapping's, the rest of its VMO goes)
             if done < size {
-                again(|| rt::sys::vmo_decommit(vmo, done as u64, (size - done) as u64));
+                again(|| rt::sys::vmo_decommit(vmo.0, done as u64, (size - done) as u64));
             }
-            let base = addr as usize;
-            cut(&mut maps, gone, base, base + done);
-            insert(
-                &mut maps,
-                Piece {
-                    base,
-                    len: done,
-                    off: 0,
-                    vmo,
-                    committed: pf != 0,
-                },
-            );
+            cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
+            maps.insert(piece(addr, done));
+            vmo.take();
         }
-        if st != 0 {
-            drop(maps);
-            if done == 0 {
-                rt::sys::handle_close(vmo);
-            }
-            crate::errno::set(mem_errno(st));
-            return failed;
-        }
-        return addr;
+        return if st != 0 {
+            Err(mem_errno(st))
+        } else {
+            Ok(addr)
+        };
     }
     let r = rt::sys::process_map(
         me,
-        vmo,
+        vmo.0,
         0,
         0,
         size as u64,
         pf | rt::abi::map_flags::ANYWHERE,
     );
     if r.status != 0 {
-        drop(maps);
-        rt::sys::handle_close(vmo);
-        crate::errno::set(mem_errno(r.status));
-        return failed;
+        return Err(mem_errno(r.status));
     }
     let base = r.a1 as usize;
-    insert(
-        &mut maps,
-        Piece {
-            base,
-            len: size,
-            off: 0,
-            vmo,
-            committed: pf != 0,
-        },
-    );
-    base as *mut c_void
+    maps.insert(piece(base, size));
+    vmo.take();
+    Ok(base)
+}
+
+/// What a file mapping asks of the kernel went wrong with `st`: the `errno`. A shared writable mapping the connection may make but the VMO's
+/// handle cannot (a file server that does not back one: a disk file until T317) is `ENODEV`.
+fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
+    if rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::AccessDenied) {
+        return if shared && pf & 2 != 0 && writable {
+            19
+        } else {
+            13
+        };
+    }
+    mem_errno(st)
+}
+
+/// A file (S11-MMAP): `GetVmo` on the descriptor's connection, then `MAP_SHARED` maps the file's VMO itself and `MAP_PRIVATE` a PRIVATE child of
+/// it (`PRIVATE | WRITABLE` when `PROT_WRITE` is asked, charged whole to the caller's job at the call; without it a read-only child of a read-only
+/// handle, which costs nothing, and the library keeps a read-only handle to the file's VMO (`src`) so an `mprotect` that adds write access can
+/// map a writable child in its place). The VMO handles are closed once the range is mapped: the mapping keeps them alive.
+///
+/// The part of the range past the end of the file's VMO (whole pages past the file's length) is mapped as a placeholder nothing can touch, so that
+/// the addresses stay the mapping's; a touch ends the process, which is SIGBUS's place until SIG3 delivers it. A file that grows later does not
+/// grow into it.
+#[allow(clippy::too_many_arguments)]
+fn map_file(
+    me: u64,
+    addr: usize,
+    size: usize,
+    pf: u64,
+    shared: bool,
+    fixed: bool,
+    fd: c_int,
+    off: u64,
+) -> Result<usize, c_int> {
+    let src = crate::fd::map_source(fd)?;
+    let h = Own(src.vmo);
+    // (a file server's VMO has no EXECUTE right, S4-SPEC 7: a file is mapped to be read or written, and executable is a combination of accesses
+    // that is not supported, ENOTSUP, until DL1 maps program text)
+    if pf & 4 != 0 {
+        return Err(95);
+    }
+    if shared && pf & 2 != 0 && !src.writable {
+        return Err(13);
+    }
+    if !src.off.is_multiple_of(PAGE as u64) {
+        return Err(19);
+    }
+    let vsz = rt::sys::vmo_get_size(h.0);
+    if vsz.status != 0 {
+        return Err(19);
+    }
+    // the pages of the file the mapping reaches: inside the VMO and inside the file's last page
+    let page_len = src.len.div_ceil(PAGE as u64) * PAGE as u64;
+    let window = (vsz.a1 as u64).saturating_sub(src.off).min(page_len);
+    let avail = window.saturating_sub(off).min(size as u64) as usize;
+    let Some(at_file) = src.off.checked_add(off) else {
+        return Err(75);
+    };
+    // the VMO the file part maps and where in it, and the read-only handle a private read-only mapping keeps
+    let mut fv = Own(0);
+    let mut fvoff = 0;
+    let mut keep = Own(0);
+    if avail > 0 {
+        if shared {
+            if src.writable {
+                fv = h;
+            } else {
+                // (a descriptor that may not write, or is append-only, maps a handle that cannot be raised to write access by `mprotect`)
+                use rt::abi::rights::Rights;
+                let d = rt::sys::handle_duplicate(
+                    h.0,
+                    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+                );
+                if d.status != 0 {
+                    return Err(mem_errno(d.status));
+                }
+                fv = Own(d.a1 as u64);
+            }
+            fvoff = at_file;
+        } else if pf & 2 != 0 {
+            let c = rt::sys::vmo_create_child(
+                h.0,
+                at_file,
+                avail as u64,
+                0,
+                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            );
+            if c.status != 0 {
+                return Err(mem_errno(c.status));
+            }
+            use rt::abi::rights::Rights;
+            fv = narrow(
+                Own(c.a1 as u64),
+                Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+            )?;
+        } else {
+            use rt::abi::rights::Rights;
+            let d = rt::sys::handle_duplicate(
+                h.0,
+                Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+            );
+            if d.status != 0 {
+                return Err(mem_errno(d.status));
+            }
+            keep = Own(d.a1 as u64);
+            let c = rt::sys::vmo_create_child(
+                keep.0,
+                at_file,
+                avail as u64,
+                0,
+                rt::abi::child_flags::PRIVATE,
+            );
+            if c.status != 0 {
+                return Err(mem_errno(c.status));
+            }
+            fv = narrow(
+                Own(c.a1 as u64),
+                Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+            )?;
+        }
+    }
+    let mut maps = MAPS.lock();
+    let (lo, hi) = if fixed {
+        (addr, addr.saturating_add(size))
+    } else {
+        (0, 0)
+    };
+    let Some((mut gone, mut rel)) = cut_room(&mut maps, lo, hi) else {
+        return Err(12);
+    };
+    let keepv = keep.0;
+    let file_piece = |base, len| Piece {
+        base,
+        len,
+        off: at_file,
+        vmo: 0,
+        src: keepv,
+        kind: Kind::File { shared },
+        committed: true,
+    };
+    let hole_piece = |base, len| Piece {
+        base,
+        len,
+        off: 0,
+        vmo: 0,
+        src: 0,
+        kind: Kind::Hole,
+        committed: true,
+    };
+    let errno = |st| file_errno(st, pf, shared, src.writable);
+    // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
+    // no stretch of what was there is ever left as the placeholder while the file's part is refused
+    if fixed && avail > 0 && avail < size {
+        let tail = size - avail;
+        let v = rt::sys::vmo_create_bytes(tail as u64, 0, rt::abi::vmo_flags::RESERVE);
+        if v.status != 0 {
+            return Err(12); // (before anything is replaced)
+        }
+        let hv = Own(v.a1 as u64);
+        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf);
+        if done > 0 {
+            cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
+            maps.insert(file_piece(addr, done));
+            keep.take();
+        }
+        if st != 0 {
+            return Err(errno(st));
+        }
+        let (d2, st2) = replace(me, hv.0, addr + avail, 0, tail, 0);
+        if d2 > 0 {
+            cut(
+                &mut maps,
+                &mut gone,
+                &mut rel,
+                addr + avail,
+                addr + avail + d2,
+            );
+            maps.insert(hole_piece(addr + avail, d2));
+        }
+        return if st2 != 0 {
+            Err(mem_errno(st2))
+        } else {
+            Ok(addr)
+        };
+    }
+    // the whole range, or the part past the file when there is one, is a placeholder nothing can touch
+    let mut base = addr;
+    if avail < size {
+        let v = rt::sys::vmo_create_bytes(size as u64, 0, rt::abi::vmo_flags::RESERVE);
+        if v.status != 0 {
+            return Err(12);
+        }
+        let hv = Own(v.a1 as u64);
+        if fixed {
+            let (done, st) = replace(me, hv.0, addr, 0, size, 0);
+            if done > 0 {
+                cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
+                maps.insert(hole_piece(addr, done));
+            }
+            if st != 0 {
+                return Err(mem_errno(st));
+            }
+        } else {
+            let r = rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE);
+            if r.status != 0 {
+                return Err(mem_errno(r.status));
+            }
+            base = r.a1 as usize;
+            maps.insert(hole_piece(base, size));
+        }
+        if avail == 0 {
+            return Ok(base);
+        }
+    }
+    // the file's part
+    if avail == size && !fixed {
+        let r = rt::sys::process_map(
+            me,
+            fv.0,
+            0,
+            fvoff,
+            size as u64,
+            pf | rt::abi::map_flags::ANYWHERE,
+        );
+        if r.status != 0 {
+            return Err(errno(r.status));
+        }
+        base = r.a1 as usize;
+        maps.insert(file_piece(base, avail));
+        keep.take();
+        return Ok(base);
+    }
+    let (done, st) = replace(me, fv.0, base, fvoff as usize, avail, pf);
+    if done > 0 {
+        cut(&mut maps, &mut gone, &mut rel, base, base + done);
+        maps.insert(file_piece(base, done));
+        keep.take();
+    }
+    if st != 0 {
+        if !fixed {
+            // (the placeholder was ours alone: it goes)
+            again(|| rt::sys::process_unmap_range(me, base as u64, size as u64));
+            cut(&mut maps, &mut gone, &mut rel, base, base + size);
+        }
+        return Err(errno(st));
+    }
+    Ok(base)
 }
 
 /// `MAP_FIXED`: `[at, at + len)` replaced by VMO `vmo` from `off` (`process_map` with REPLACE). A range the kernel will not replace at once
@@ -841,8 +1100,8 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
     let mut maps = MAPS.lock();
     // (the cut below may split a piece in two, and lists what it gives back)
     let lo = addr as usize;
-    let gone = gone_room(&maps, lo, lo.saturating_add(size));
-    let (true, Some(gone)) = (room(&mut maps, 2), gone) else {
+    let hi = lo.saturating_add(size);
+    let Some((mut gone, mut rel)) = cut_room(&mut maps, lo, hi) else {
         crate::errno::set(12);
         return -1;
     };
@@ -851,9 +1110,76 @@ pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
         crate::errno::set(mem_errno(r.status));
         return -1;
     }
-    // the pages unmapped are given back (a partial munmap frees what it took, not only the last one)
-    cut(&mut maps, gone, lo, lo.saturating_add(size));
+    // the pages of anonymous memory unmapped are given back (a partial munmap frees what it took, not only the last one); a file's are not ours
+    cut(&mut maps, &mut gone, &mut rel, lo, hi);
     0
+}
+
+/// `PROT_WRITE` for a private mapping of a file that was mapped without it (S11-MMAP): each such piece of `[lo, hi)` becomes a writable PRIVATE
+/// child of the file's VMO (from the read-only handle the piece keeps), mapped over it with read access (`mprotect` then raises the whole range);
+/// nothing of the old child was written, so nothing is lost. The charge is the whole piece, at the call: `ENOMEM` when it cannot be paid, with
+/// the earlier pieces done.
+fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), c_int> {
+    // (a range that is not all mapped is refused before any child is charged: ENOMEM, as for the rest of `mprotect`)
+    let has = |p: &Piece| {
+        p.end() > lo && p.base < hi && p.src != 0 && p.kind == (Kind::File { shared: false })
+    };
+    if maps.pieces.iter().any(has) && !maps.covered(lo, hi) {
+        return Err(12);
+    }
+    let mut at = lo;
+    loop {
+        // (the table changes under the loop: look again from where we are)
+        let Some(p) = maps
+            .pieces
+            .iter()
+            .find(|p| {
+                p.end() > at
+                    && p.base < hi
+                    && p.src != 0
+                    && p.kind == (Kind::File { shared: false })
+            })
+            .copied()
+        else {
+            return Ok(());
+        };
+        let (a, b) = (p.base.max(lo), p.end().min(hi));
+        let Some((mut gone, mut rel)) = cut_room(maps, a, b) else {
+            return Err(12);
+        };
+        let c = rt::sys::vmo_create_child(
+            p.src,
+            p.off + (a - p.base) as u64,
+            (b - a) as u64,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        );
+        if c.status != 0 {
+            return Err(mem_errno(c.status));
+        }
+        use rt::abi::rights::Rights;
+        let child = narrow(
+            Own(c.a1 as u64),
+            Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0,
+        )?;
+        let (done, st) = replace(me, child.0, a, 0, b - a, 1);
+        if done > 0 {
+            cut(maps, &mut gone, &mut rel, a, a + done);
+            maps.insert(Piece {
+                base: a,
+                len: done,
+                off: p.off + (a - p.base) as u64,
+                vmo: 0,
+                src: 0,
+                kind: Kind::File { shared: false },
+                committed: true,
+            });
+        }
+        if st != 0 {
+            return Err(mem_errno(st));
+        }
+        at = b;
+    }
 }
 
 #[no_mangle]
@@ -871,7 +1197,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
         return -1;
     };
     if pf & 6 == 6 {
-        crate::errno::set(22); // (writable and executable: M2)
+        crate::errno::set(95); // (writable and executable: M2, ENOTSUP as for `mmap`)
         return -1;
     }
     let Some(me) = my_process() else {
@@ -880,53 +1206,49 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
     };
     let (lo, hi) = (addr as usize, (addr as usize).saturating_add(size));
     let mut maps = MAPS.lock();
+    // write access to a private mapping of a file that has none: a writable private child takes its place
+    if pf & 2 != 0 {
+        if let Err(e) = make_writable(&mut maps, me, lo, hi) {
+            crate::errno::set(e);
+            return -1;
+        }
+    }
     // access to a guard range: its pages are committed first (a touch of a page that is not ends the program), the pieces split where the
     // range cuts them so that each knows whether it is committed
     let mut fresh: alloc::vec::Vec<Piece> = alloc::vec::Vec::new();
     if pf != 0 {
         let mut i = 0;
-        while i < maps.len() {
-            let p = maps[i];
-            let (s, e) = (p.base, p.base + p.len);
+        while i < maps.pieces.len() {
+            let p = maps.pieces[i];
+            let (s, e) = (p.base, p.end());
             if p.committed || e <= lo || s >= hi {
                 i += 1;
                 continue;
             }
             let (a, b) = (s.max(lo), e.min(hi));
-            if !room(&mut maps, 2) || fresh.try_reserve(1).is_err() {
-                undo_commits(&mut maps, &fresh);
+            if !maps.reserve(2) || fresh.try_reserve(1).is_err() {
+                undo_commits(&mut maps.pieces, &fresh);
                 crate::errno::set(12);
                 return -1;
             }
             let mid = Piece {
-                base: a,
-                len: b - a,
-                off: p.off + (a - s) as u64,
                 committed: true,
-                ..p
+                ..p.slice(a, b)
             };
             let st = commit(p.vmo, mid.off, mid.len as u64);
             if st != 0 {
-                undo_commits(&mut maps, &fresh);
+                undo_commits(&mut maps.pieces, &fresh);
                 crate::errno::set(mem_errno(st));
                 return -1;
             }
             fresh.push(mid);
-            maps.remove(i);
+            maps.pieces.remove(i);
             if b < e {
-                maps.insert(
-                    i,
-                    Piece {
-                        base: b,
-                        len: e - b,
-                        off: p.off + (b - s) as u64,
-                        ..p
-                    },
-                );
+                maps.pieces.insert(i, p.slice(b, e));
             }
-            maps.insert(i, mid);
+            maps.pieces.insert(i, mid);
             if a > s {
-                maps.insert(i, Piece { len: a - s, ..p });
+                maps.pieces.insert(i, p.slice(s, a));
                 i += 1;
             }
             i += 1;
@@ -934,7 +1256,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
     }
     let r = again(|| rt::sys::process_protect(me, addr as u64, size as u64, pf));
     if r.status != 0 {
-        undo_commits(&mut maps, &fresh);
+        undo_commits(&mut maps.pieces, &fresh);
         // (the range is not all mapped: POSIX says ENOMEM; the other refusals are the kernel's own codes)
         crate::errno::set(if r.status == -4 {
             12
@@ -956,6 +1278,40 @@ fn undo_commits(maps: &mut [Piece], fresh: &[Piece]) {
         }
     }
 }
+
+/// `msync` (S11-MMAP): `MS_ASYNC`, `MS_SYNC` and `MS_INVALIDATE`. The mappings of files in memory (`memfsd`) need nothing written back: a shared
+/// mapping is the file's own pages, so every `read` and every other mapping sees a store at once, and a private mapping has nothing to give
+/// the file. A file server that keeps a file on a disk will be asked to write the pages back (T317); this is where the call goes. The range
+/// must be mapped by `mmap` (`ENOMEM`: the library's table holds the ranges), `addr` page aligned and the flags the three bits with not both of
+/// `MS_ASYNC` and `MS_SYNC` (`EINVAL`, as Linux and the BSDs have it; neither means `MS_ASYNC`). `MS_INVALIDATE` is accepted and does
+/// nothing: a mapping here is never a stale copy of the file.
+#[no_mangle]
+pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
+    const MS_ASYNC: c_int = 1;
+    const MS_INVALIDATE: c_int = 2;
+    const MS_SYNC: c_int = 4;
+    if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || (flags & MS_ASYNC != 0 && flags & MS_SYNC != 0)
+        || !(addr as usize).is_multiple_of(PAGE)
+    {
+        crate::errno::set(22);
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let Some(size) = len.checked_add(PAGE - 1).map(|n| n / PAGE * PAGE) else {
+        crate::errno::set(12);
+        return -1;
+    };
+    let lo = addr as usize;
+    if !MAPS.lock().covered(lo, lo.saturating_add(size)) {
+        crate::errno::set(12);
+        return -1;
+    }
+    0
+}
+
 /// No call that sets file times (the file protocol has none yet: work item T134).
 #[no_mangle]
 pub extern "C" fn utimensat(
