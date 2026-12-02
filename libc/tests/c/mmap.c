@@ -228,8 +228,8 @@ static void two_processes(const char *self, const char *path) {
 
 /* What a mapping does to the file that is mapped (`ctest mmap resize`; not part of the host transcript, the host has no such limit): a shared mapping
  * does not stop the file from growing, a PRIVATE one does for as long as it lives (the kernel refuses to resize a VMO that has children; the
- * file server's `write` that needs a new page is `EBUSY`: Q-PXM-RESIZE, which the owner has not answered), and the file grows again once it is
- * unmapped. The shell test pins what is printed, so the answer to Q-PXM-RESIZE changes it. */
+ * file server's `write` that needs a new page is `EBUSY`: Q-PXM-RESIZE's second case, T326's to settle), and the file grows again once it is
+ * unmapped. The shell test pins what is printed, so T326's rule changes it. */
 static int resize_test(void) {
     PG = sysconf(_SC_PAGESIZE);
     const char *path = "/tmp/s11mmap_r";

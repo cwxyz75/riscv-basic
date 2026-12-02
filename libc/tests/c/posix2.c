@@ -270,7 +270,7 @@ int posix2_test(void) {
         f[0] = 9;
         CHECK(mmap(f, 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == ENOTSUP && f[0] == 9, "a refused MAP_FIXED leaves the old mapping alone");
         munmap(f, 4096);
-        CHECK(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 3, 0) == MAP_FAILED && errno == ENOSYS, "a file mapping is not supported");
+        CHECK(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 3, 0) == MAP_FAILED && errno == EBADF, "a mapping of a descriptor that is not open is EBADF");
         /* T306: PROT_NONE is a guard range (NT's PAGE_NOACCESS): a touch faults, which ends the program with SIGSEGV (`ctest guard`, a
            child: the fault would end this one), and mprotect gives it access, zeroed, and takes it away again without losing the contents */
         unsigned char *gp = mmap(NULL, 2 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
