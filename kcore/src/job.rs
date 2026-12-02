@@ -316,6 +316,11 @@ struct Rec {
     usage: Usage,
     /// Holders of this id (see the module comment).
     uses: u32,
+    /// The job's own NONPAGED flag (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01): none of the pages of the VMOs charged to this job is ever chosen for
+    /// reclaim or swap. Set by a holder of the swap resource (`job_set_nonpaged`) and **never cleared** (a job's memory does not become pageable while it
+    /// lives: a family the sweep found to have nothing it may take has left the reclaim list, and nothing would put it back); a job is NONPAGED when it or
+    /// any ancestor is (`Jobs::is_nonpaged`), so a child made later, or earlier, is covered.
+    nonpaged: bool,
 }
 
 pub struct Jobs {
@@ -413,6 +418,7 @@ impl Jobs {
             io_used: [0; IO_RESOURCES],
             usage: Usage::default(),
             uses: 1,
+            nonpaged: false,
         }));
         Jobs {
             recs,
@@ -658,6 +664,7 @@ impl Jobs {
             io_used: [0; IO_RESOURCES],
             usage: Usage::default(),
             uses: 1,
+            nonpaged: false,
         });
         let id = JobId(slot as u32);
         self.live += 1;
@@ -752,6 +759,33 @@ impl Jobs {
             cur = self.parent(c);
         }
         lim
+    }
+
+    /// Is the job NONPAGED (T323): is the flag set on it or on any ancestor? The pages of the VMOs charged to such a job are never chosen for reclaim or swap.
+    /// A walk of the ancestors (at most the depth of the job tree), no allocation; a job that is gone is not NONPAGED.
+    pub fn is_nonpaged(&self, id: JobId) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            match self.rec(c) {
+                Some(r) if r.nonpaged => return true,
+                Some(_) => {}
+                None => return false,
+            }
+            cur = self.parent(c);
+        }
+        false
+    }
+
+    /// Is the job's own NONPAGED flag set (T323; `is_nonpaged` also counts the ancestors')?
+    pub fn is_nonpaged_own(&self, id: JobId) -> bool {
+        self.rec(id).is_some_and(|r| r.nonpaged)
+    }
+
+    /// Set the job's own NONPAGED flag (T323; the caller has checked the swap resource). It is never cleared: the flag only ever adds pages to what reclaim
+    /// and swap must leave alone. `NoSuchJob` for a job that is gone.
+    pub fn set_nonpaged(&mut self, id: JobId) -> Result<(), JobError> {
+        self.rec_mut(id).ok_or(JobError::NoSuchJob)?.nonpaged = true;
+        Ok(())
     }
 
     /// Set the job's own limit on regions per address space (see `region_limit`).

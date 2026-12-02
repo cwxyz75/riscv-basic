@@ -5463,6 +5463,107 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
     Ok(())
 }
 
+/// T323 (OD253, S6-SPEC's swap resource): the NONPAGED flag of a job is set with the swap resource and nothing else. `resource_swap` is the root resource's
+/// (no handle, the wrong kind, no MANAGE: refused, nothing made); `job_set_nonpaged` refuses no handle, the wrong kind (the root resource is not the swap
+/// resource: the grant is its own and narrower), a swap resource without MANAGE, a handle that is not a job and a job handle without SET_LIMITS, and changes
+/// nothing when it refuses; with the right handles the flag is set for good and `job_info` 15 shows it on the job and on every job below it, those made before
+/// and those made after.
+fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let root = root_job()?;
+    let ev = event()?;
+    // the swap resource is the root resource's to derive
+    ensure_eq!(st(sys::resource_swap(BAD)), Some(S::BadHandle), "no handle");
+    ensure_eq!(
+        st(sys::resource_swap(ev)),
+        Some(S::WrongType),
+        "an event is no resource"
+    );
+    let weak_root = ok(sys::handle_duplicate(res, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::resource_swap(weak_root)),
+        Some(S::AccessDenied),
+        "a root resource handle without MANAGE"
+    );
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    ensure_eq!(
+        st(sys::resource_swap(swap)),
+        Some(S::WrongType),
+        "the swap resource derives nothing"
+    );
+    // the jobs: a parent, a child made before the flag, then (below) one made after
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let early = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+    let flag = |j: u64| -> Result<(u64, u64), Detail> {
+        let r = ok(sys::job_info(j, 15), "job_info 15")?;
+        Ok((r.a1 as u64, r.a2 as u64))
+    };
+    ensure_eq!(flag(parent)?, (0, 0), "no job starts NONPAGED");
+    // refused: the resource argument first
+    ensure_eq!(
+        st(sys::job_set_nonpaged(BAD, parent)),
+        Some(S::BadHandle),
+        "no swap resource handle"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(res, parent)),
+        Some(S::WrongType),
+        "the root resource is not the swap resource"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(parent, parent)),
+        Some(S::WrongType),
+        "a job is not a resource"
+    );
+    let weak_swap = ok(sys::handle_duplicate(swap, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::job_set_nonpaged(weak_swap, parent)),
+        Some(S::AccessDenied),
+        "a swap resource handle without MANAGE"
+    );
+    // then the job argument
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, BAD)),
+        Some(S::BadHandle),
+        "no job handle"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, ev)),
+        Some(S::WrongType),
+        "an event is no job"
+    );
+    let inspect = ok(sys::handle_duplicate(parent, Rights::INSPECT.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, inspect)),
+        Some(S::AccessDenied),
+        "a job handle without SET_LIMITS"
+    );
+    ensure_eq!(
+        flag(parent)?,
+        (0, 0),
+        "a refusal changed nothing (the parent)"
+    );
+    ensure_eq!(flag(early)?, (0, 0), "(and nothing below it)");
+    // set: the parent has it of its own; the child made before it, one made after and a grandchild have it by the parent
+    ok(sys::job_set_nonpaged(swap, parent), "job_set_nonpaged")?;
+    let late = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+    let grand = job(late, u64::MAX, u64::MAX, u64::MAX)?;
+    ensure_eq!(flag(parent)?, (1, 1), "the parent's own flag");
+    ensure_eq!(flag(early)?, (1, 0), "a child made before the flag");
+    ensure_eq!(flag(late)?, (1, 0), "a child made after");
+    ensure_eq!(flag(grand)?, (1, 0), "a grandchild");
+    ensure_eq!(flag(root)?, (0, 0), "the flag does not go up");
+    // for good: setting it again is harmless and there is no call that clears it
+    ok(sys::job_set_nonpaged(swap, parent), "again")?;
+    ensure_eq!(flag(parent)?, (1, 1), "still set");
+    for h in [
+        grand, late, early, parent, inspect, weak_swap, swap, weak_root, ev, root,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T320 (OD236 (4)): no handle to the root resource, no pressure object; the object's handle carries WAIT, DUPLICATE and TRANSFER and nothing else
 /// (it is not a resource, and cannot be narrowed up).
 fn pressure_needs_the_resource() -> Outcome {
@@ -28045,7 +28146,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_create on a closed handle"
     );
     ensure_eq!(
-        st(sys::job_info(root, 15)),
+        st(sys::job_info(root, 16)),
         Some(S::InvalidArgs),
         "an unknown resource"
     );
@@ -28064,7 +28165,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     );
     sys::handle_close(child);
     ensure_eq!(
-        st(sys::job_info(root, 15)),
+        st(sys::job_info(root, 16)),
         Some(S::InvalidArgs),
         "the resource after the last"
     );
@@ -33127,6 +33228,10 @@ pub fn app_main() -> i32 {
         (
             "pressure_needs_the_resource",
             pressure_needs_the_resource,
+        ),
+        (
+            "a_nonpaged_job_needs_the_swap_resource",
+            a_nonpaged_job_needs_the_swap_resource,
         ),
         (
             "memd_ends_only_a_marked_hog",

@@ -141,10 +141,14 @@ impl W {
     }
     /// A pager's VMO of `pages` pages (a family of its own), with every page supplied from an anonymous VMO (clean). Returns (id, handle).
     fn pager_vmo(&mut self, key: u64, pages: u64) -> (u64, u64) {
+        self.pager_vmo_in(JobId::ROOT, key, pages)
+    }
+    /// `pager_vmo`, charged to `job`.
+    fn pager_vmo_in(&mut self, job: JobId, key: u64, pages: u64) -> (u64, u64) {
         let (id, src) = {
             let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
             let f = acc.fresh().unwrap();
-            let id = f.vmos.create_pager_in(f.jobs, pages, JobId::ROOT, 1, key);
+            let id = f.vmos.create_pager_in(f.jobs, pages, job, 1, key);
             let f = acc.fresh().unwrap();
             let src = f.vmos.create(f.jobs, pages);
             f.vmos
@@ -404,4 +408,87 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
     }
     assert_eq!(w.frames_held(), frames - 64);
     assert!(w.state(v, 5).is_none());
+}
+
+/// T323: no page of a VMO charged to a NONPAGED job is chosen. Two pager VMOs, one charged to a job with the flag (an ancestor's) and one to a job without:
+/// the passes drop every page of the second and none of the first, however many rounds go by. (Mutation: `Vmos::reclaim_scan` without the `nonpaged` test drops the first one's pages.)
+#[test]
+fn a_nonpaged_jobs_pages_are_never_dropped() {
+    let mut w = world();
+    let frames0 = w.frames_held();
+    let parent = w
+        .jobs
+        .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+        .unwrap();
+    let held_job = w
+        .jobs
+        .create(parent, kcore::job::Limits::UNLIMITED)
+        .unwrap();
+    let plain_job = w
+        .jobs
+        .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+        .unwrap();
+    // (the flag is on the parent: the child that holds the pages is NONPAGED by it)
+    w.jobs.set_nonpaged(parent).unwrap();
+    assert!(w.jobs.is_nonpaged(held_job) && !w.jobs.is_nonpaged(plain_job));
+    let (kept, _) = w.pager_vmo_in(held_job, 1, 128);
+    let (taken, _) = w.pager_vmo_in(plain_job, 2, 128);
+    assert_eq!(w.frames_held(), frames0 + 256);
+    let mut dropped = 0;
+    for _ in 0..12 {
+        dropped += w.reclaim(u64::MAX, 64);
+    }
+    assert_eq!(
+        dropped, 128,
+        "the plain job's pages went, the NONPAGED job's did not"
+    );
+    assert_eq!(w.frames_held(), frames0 + 128);
+    assert!(w.state(kept, 0).is_some() && w.state(kept, 127).is_some());
+    assert!(w.state(taken, 0).is_none() && w.state(taken, 127).is_none());
+    // the flag set on the job whose pages went covers what it holds next
+    w.jobs.set_nonpaged(plain_job).unwrap();
+    let (late, _) = w.pager_vmo_in(plain_job, 3, 64);
+    for _ in 0..12 {
+        dropped += w.reclaim(u64::MAX, 64);
+    }
+    assert_eq!(dropped, 128, "nothing more went");
+    assert!(w.state(late, 0).is_some() && w.state(late, 63).is_some());
+    assert_eq!(w.frames_held(), frames0 + 128 + 64);
+}
+
+/// T323: a page whose frame is pinned is never dropped, whatever it is: a pass drops the others and leaves it where it is, clean and in the index, with its
+/// mappings as they were; the pass that follows the unpin takes it. (Mutation: `clear_step` without the pinned test drops the page, and the frame stays
+/// allocated under the pin: this test's frame counts find it.)
+#[test]
+fn a_pinned_page_is_never_dropped() {
+    let mut w = world();
+    let frames0 = w.frames_held();
+    let (v, vh) = w.pager_vmo(5, 64);
+    w.map(1, vh, VA, 64);
+    // the pinned page: pinned by its holder under the family's lock, as the write-out path does
+    let pfn = {
+        let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
+        let f = acc.fam(v);
+        let pfn = f.vmos.own_frame(v, 20).expect("the page is supplied");
+        f.mm.db.pin(pfn).unwrap();
+        pfn
+    };
+    let mut dropped = 0;
+    for _ in 0..12 {
+        dropped += w.reclaim(u64::MAX, 64);
+    }
+    assert_eq!(dropped, 63, "every page but the pinned one");
+    assert!(w.state(v, 20).is_some(), "it is in the index, clean");
+    assert!(w.state(v, 19).is_none() && w.state(v, 21).is_none());
+    assert!(w.mm.db.is_pinned(pfn) && w.mm.db.refs(pfn) == Some(2));
+    assert_eq!(w.frames_held(), frames0 + 1);
+    w.mm.db.audit().unwrap();
+    // unpinned, the page is an ordinary victim
+    assert_eq!(w.mm.db.unpin(pfn), Ok(false));
+    for _ in 0..12 {
+        dropped += w.reclaim(u64::MAX, 64);
+    }
+    assert_eq!(dropped, 64);
+    assert_eq!(w.frames_held(), frames0);
+    w.mm.db.audit().unwrap();
 }

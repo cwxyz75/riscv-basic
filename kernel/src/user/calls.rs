@@ -25,6 +25,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
         | nr::MEMORY_PRESSURE_CREATE
+        | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD

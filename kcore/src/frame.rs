@@ -10,8 +10,16 @@
 //! the audit holds the two layers to "free in the allocator exactly when no reference". Misuse (freeing a free frame, touching a frame
 //! outside the ranges) is an error value, never a panic, because the callers are driven by user-controlled state.
 //!
-//! **The record** is a type of its own whose size ([`RECORD_BYTES`]) the boot carve-out reads, reached only through its methods: a pin
-//! count or an owner word (reclaim, M5) is a change to the record and its methods, not to the allocator or the callers.
+//! **The record** is a type of its own whose size ([`RECORD_BYTES`]) the boot carve-out reads, reached only through its methods: an owner word
+//! (reclaim, M5) is a change to the record and its methods, not to the allocator or the callers.
+//!
+//! **Pins** (T323, KERNEL-V1-SPEC 4.1 as amended 2026-12-01). The record has a pin count beside its reference count. A pin says "do not take this
+//! frame from its holders now": reclaim skips a pinned frame (`FrameDb::is_pinned`), the write-out path pins the page it is writing, and a device
+//! mapping pins the frames it names. **A pin holds a reference** (`FrameDb::pin` adds one and the pin; `FrameDb::unpin` drops the pin and that
+//! reference, and frees the frame if it was the last), as NT's probe-and-lock and Linux's `get_page` do: whatever else happens to the frame's other
+//! holders (the VMO that had it is shrunk or destroyed, a mapping goes), the frame stays allocated until the pin is dropped, so a device or a
+//! write still reaching it never reaches a free frame. So `pins <= refs` always, and a `dec` that would take a reference a pin holds (the holder
+//! drops one more than it had) is refused with nothing changed ([`FrameError::Pinned`]). The audit holds `pins <= refs`.
 
 use crate::buddy::{AuditError, Link};
 use crate::palloc::{Class, Palloc};
@@ -33,6 +41,11 @@ pub enum FrameError {
     NotAllocated,
     /// The reference count would overflow.
     Overflow,
+    /// A drop of a reference that a pin holds (T323): the references the frame has left are its pins', so a holder's `dec` is one too many.
+    /// Nothing changed.
+    Pinned,
+    /// An unpin of a frame that has no pin (the pins must balance). Nothing changed.
+    NotPinned,
 }
 
 /// One frame's record in the database. All-zero is a valid value (a frame with no reference), so boot memory needs no initialisation but
@@ -51,6 +64,10 @@ pub struct Record {
     /// whole block of frames): its order plus one, 0 for any other frame. Written under `PALLOC` as the run leaves and enters the free
     /// lists (`crate::palloc::RunLeaf`), so the heap's free of a run is checked against what was handed out.
     run: AtomicU32,
+    /// Pins on the frame (T323): holders that need it to stay where it is, for reclaim and the write-out path (see the module's text). Each pin holds
+    /// one of the references, so `pins <= refs` at every moment (a pin takes its reference first and drops its pin first). Written under `FRAME` (the
+    /// kernel's frame operation, `FrameSource::op_begin`); atomic because the lock-free fall of a shared count (`dec_shared`) and the leaf allocator read it.
+    pins: AtomicU32,
 }
 
 /// Bytes of a record per frame (the boot carve-out reads it).
@@ -69,6 +86,7 @@ impl Record {
             refs: AtomicU32::new(0),
             io: AtomicU32::new(0),
             run: AtomicU32::new(0),
+            pins: AtomicU32::new(0),
         }
     }
 
@@ -102,6 +120,38 @@ impl Record {
         self.refs.load(Ordering::Acquire)
     }
 
+    /// The pin count (T323).
+    pub fn pins(&self) -> u32 {
+        self.pins.load(Ordering::Acquire)
+    }
+
+    /// Add a pin to an allocated frame: a reference first (`inc`: `NotAllocated`, `Overflow`), then the pin, so `pins <= refs` holds throughout.
+    fn pin(&self) -> Result<(), FrameError> {
+        self.inc()?;
+        self.pins.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Drop a pin, not yet its reference (`FrameDb::unpin` drops that, and frees the frame if it was the last): the pin goes first, so `pins <= refs`
+    /// holds throughout. `NotPinned` (nothing changed) when there is none. A compare-and-swap, as [`Record::inc`].
+    fn unpin_count(&self) -> Result<(), FrameError> {
+        let mut n = self.pins();
+        loop {
+            if n == 0 {
+                return Err(FrameError::NotPinned);
+            }
+            match self.pins.compare_exchange(
+                n,
+                n.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(now) => n = now,
+            }
+        }
+    }
+
     /// The frame leaves the free lists for its first holder: 0 becomes 1. `false` (nothing changed) if it had references: the two layers
     /// disagree.
     pub fn hold_sole(&self) -> bool {
@@ -111,8 +161,11 @@ impl Record {
     }
 
     /// The frame's one holder lets it go and it returns to the free lists: 1 becomes 0, and the IOMMU mark (debug builds) is checked and
-    /// cleared. `false` (nothing changed) if it did not have exactly one reference.
+    /// cleared. `false` (nothing changed) if it did not have exactly one reference, or is pinned (a frame in a cache has no pin: nobody can name it).
     pub fn release_sole(&self) -> bool {
+        if self.pins() != 0 {
+            return false;
+        }
         if self
             .refs
             .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -164,6 +217,10 @@ impl Record {
             if n == 0 {
                 return Err(FrameError::NotAllocated);
             }
+            // (T323: a reference a pin holds is the pin's to drop: a holder that drops one more than it had would free the frame under it)
+            if self.pins() >= n {
+                return Err(FrameError::Pinned);
+            }
             match self.refs.compare_exchange(
                 n,
                 n.saturating_sub(1),
@@ -191,6 +248,10 @@ impl Record {
                 0 => return Err(FrameError::NotAllocated),
                 1 => return Ok(false),
                 _ => {}
+            }
+            // (T323: as `dec`; `Ok(false)` sends the caller to `dec`, which reports it)
+            if self.pins() >= n {
+                return Ok(false);
             }
             match self.refs.compare_exchange(
                 n,
@@ -564,6 +625,41 @@ impl FrameDb {
         }
     }
 
+    /// Pin an allocated frame (T323): it takes a reference and a pin, and the frame stays where it is, allocated, until the matching [`FrameDb::unpin`],
+    /// whatever its other holders do. Under the frame operation (`FRAME` in the kernel). `NotAllocated` for a free frame, `NotManaged` outside the ranges,
+    /// `Overflow` at 2^32 - 1 references.
+    pub fn pin(&mut self, pfn: Pfn) -> Result<(), FrameError> {
+        let FrameDb {
+            spans,
+            records,
+            source,
+        } = self;
+        let r = record_in(spans, records, pfn)?;
+        let src = source.get_mut();
+        let took = src.op_begin();
+        let result = r.pin();
+        src.op_end(took, 0);
+        result
+    }
+
+    /// Drop a pin and its reference (T323); `Ok(true)` if that freed the frame (it was the last reference: the pin was all that kept it). `NotPinned` when
+    /// the frame has no pin (the pins must balance), `NotManaged` outside the ranges.
+    pub fn unpin(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
+        self.record(pfn)?.unpin_count()?;
+        self.dec(pfn)
+    }
+
+    /// The pin count of an allocated frame (`None` if free or unmanaged); each pin is one of the references `refs` counts.
+    pub fn pins(&self, pfn: Pfn) -> Option<u32> {
+        let r = self.record(pfn).ok()?;
+        (r.refs() != 0).then(|| r.pins())
+    }
+
+    /// Is the frame pinned (T323)? False for a free or unmanaged frame. What reclaim asks before it takes a page.
+    pub fn is_pinned(&self, pfn: Pfn) -> bool {
+        self.record(pfn).is_ok_and(|r| r.pins() != 0)
+    }
+
     /// The reference count of an allocated frame (`None` if free or unmanaged).
     pub fn refs(&self, pfn: Pfn) -> Option<u32> {
         let n = self.record(pfn).ok()?.refs();
@@ -577,6 +673,17 @@ impl FrameDb {
         self.source
             .get()
             .audit(&held)
-            .map_err(|e| alloc::format!("{e}"))
+            .map_err(|e| alloc::format!("{e}"))?;
+        // (T323) every pin holds a reference, so a frame with more pins than references was freed, or had a reference dropped, under a pin
+        for (i, r) in self.records.get().iter().enumerate() {
+            if r.pins() > r.refs() {
+                return Err(alloc::format!(
+                    "record {i}: {} pins on a frame with {} references",
+                    r.pins(),
+                    r.refs()
+                ));
+            }
+        }
+        Ok(())
     }
 }

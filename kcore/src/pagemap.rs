@@ -11,6 +11,22 @@ pub const CHUNK: u64 = 64;
 const NONE: u64 = u64::MAX;
 /// A page that is explicitly empty: it reads as zeros whatever an ancestor holds, and has no frame (MM8: a decommit in a VMO that inherits).
 const HOLE: u64 = u64::MAX - 1;
+/// The tag of a page that is **out on swap** (T323, KERNEL-V1-SPEC 4.3 as amended 2026-12-01): a slot with bit 62 set and bit 63 clear holds the swap
+/// slot number in its low 62 bits. The two reserved encodings `NONE` and `HOLE` have bit 63 set and a frame number is below 2^52, so the three kinds of
+/// value cannot meet. No page-table entry ever holds a swap location: it is this index that says where the page went (a page goes out only after
+/// every mapping of it is removed), and a fault on it asks the family.
+const SWAP_TAG: u64 = 1 << 62;
+/// The swap slot numbers the tag can hold: `0 .. SWAP_SLOT_MAX`.
+pub const SWAP_SLOT_MAX: u64 = 1 << 62;
+
+/// Is `v` a frame number (not `NONE`, `HOLE` or a swap tag)?
+const fn is_frame(v: u64) -> bool {
+    v & (SWAP_TAG | (1 << 63)) == 0
+}
+/// Is `v` a swap slot (the tag)?
+const fn is_swap(v: u64) -> bool {
+    v >> 62 == 1
+}
 /// What one leaf costs the kernel heap, as the allocator charges it (T254, OD153 Q3): the block of its 64 slots at its size class, and its entry
 /// (the key, the box and the count) at its share of the map's chunks (`fmap::entry_bytes`). The map's own first chunk is the VMO record's
 /// (`job::VMO_RECORD_BYTES`).
@@ -103,6 +119,8 @@ pub enum Entry {
     /// Explicitly zero, no frame, shadows the ancestors.
     Hole,
     Frame(Pfn),
+    /// The page is out on swap at this slot (T323): it has a place in the VMO's index and no frame.
+    Swap(u64),
 }
 
 impl Entry {
@@ -110,6 +128,14 @@ impl Entry {
     pub fn frame(self) -> Option<Pfn> {
         match self {
             Entry::Frame(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The swap slot, if the entry is one.
+    pub fn swap_slot(self) -> Option<u64> {
+        match self {
+            Entry::Swap(n) => Some(n),
             _ => None,
         }
     }
@@ -204,7 +230,7 @@ impl Leaf {
     fn frames(&self) -> u64 {
         let mut m = 0u64;
         for (i, &v) in self.slots.iter().enumerate().take(CHUNK as usize) {
-            if v != NONE && v != HOLE {
+            if is_frame(v) {
                 m |= 1u64 << i;
             }
         }
@@ -232,8 +258,11 @@ pub struct Scan {
 #[derive(Debug, Default)]
 pub struct PageMap {
     leaves: FMap<u64, Leaf>,
-    /// Frames (not holes).
-    len: usize,
+    /// Frames (not holes, not slots). A `u32` (a VMO has at most `USER_TOP / PAGE_SIZE` pages, far below 2^32): the two counts share the 8 bytes one `usize` had,
+    /// so a VMO slot does not grow (the slot table builds one in a frame of its own, KT13).
+    len: u32,
+    /// Pages out on swap (T323), likewise.
+    swapped: u32,
 }
 
 /// The runs of dirty pages `PageMap::dirty_runs` is building: those written to the caller's buffer, those counted, and the one still open (its first
@@ -282,6 +311,7 @@ impl PageMap {
         PageMap {
             leaves: FMap::new(),
             len: 0,
+            swapped: 0,
         }
     }
 
@@ -301,7 +331,7 @@ impl PageMap {
 
     /// Frames in the map.
     pub fn len(&self) -> usize {
-        self.len
+        usize::try_from(self.len).unwrap_or(usize::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -321,9 +351,20 @@ impl PageMap {
         }
     }
 
+    /// Pages out on swap (T323).
+    pub fn swapped(&self) -> usize {
+        usize::try_from(self.swapped).unwrap_or(usize::MAX)
+    }
+
     pub fn get(&self, page: u64) -> Option<Pfn> {
         let v = self.raw(page);
-        (v != NONE && v != HOLE).then_some(v)
+        is_frame(v).then_some(v)
+    }
+
+    /// The swap slot of `page`, if it is out on swap (T323).
+    pub fn swap_slot(&self, page: u64) -> Option<u64> {
+        let v = self.raw(page);
+        is_swap(v).then_some(v & !SWAP_TAG)
     }
 
     /// What the map says about `page`.
@@ -335,6 +376,7 @@ impl PageMap {
         match v {
             NONE => Entry::None,
             HOLE => Entry::Hole,
+            s if is_swap(s) => Entry::Swap(s & !SWAP_TAG),
             pfn => Entry::Frame(pfn),
         }
     }
@@ -353,7 +395,57 @@ impl PageMap {
         self.put(page, HOLE)
     }
 
-    /// Turn a page that has a slot already (a frame or a hole) into a hole. Cannot fail; returns the frame it had.
+    /// Record that `page` is out on swap at `slot` (T323; a frame it had is the caller's to free: `swap_out` it instead when the frame is the page's own,
+    /// and take a slot it held first: `swap_slot`). `InvalidArgs` for a slot number the tag cannot hold (`SWAP_SLOT_MAX`), `NoMemory` as `insert`; nothing
+    /// changed on an error.
+    pub fn insert_swap(&mut self, page: u64, slot: u64) -> Result<(), abi::status::Status> {
+        if slot >= SWAP_SLOT_MAX {
+            return Err(abi::status::Status::InvalidArgs);
+        }
+        self.put(page, SWAP_TAG | slot)
+    }
+
+    /// The page's frame goes out to swap slot `slot` (T323): its entry becomes the slot, and the frame is returned (the caller frees it once the write is
+    /// acknowledged and every translation of it was shot down). What the page's bits said (dirty, in transit, used) is gone with the frame. `None`, and
+    /// nothing changed, when the page has no frame or the slot number is not one the tag can hold. Never allocates: the page has its place already.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is replaced
+    pub fn swap_out(&mut self, page: u64, slot: u64) -> Option<Pfn> {
+        if slot >= SWAP_SLOT_MAX {
+            return None;
+        }
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        if !is_frame(v) {
+            return None;
+        }
+        leaf.slots[at] = SWAP_TAG | slot;
+        leaf.forget(at);
+        self.len -= 1;
+        self.swapped += 1;
+        Some(v)
+    }
+
+    /// The page's slot is read back into frame `pfn` (T323): its entry becomes the frame, and the slot is returned (the caller frees it). The page counts as
+    /// used (it was just faulted on). `None`, and nothing changed, when the page is not out on swap. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; swapped is at least 1 when a slot is replaced
+    pub fn swap_in(&mut self, page: u64, pfn: Pfn) -> Option<u64> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        if !is_swap(v) || !is_frame(pfn) {
+            return None;
+        }
+        leaf.slots[at] = pfn;
+        leaf.forget(at);
+        leaf.recent |= 1u64 << at;
+        self.swapped -= 1;
+        self.len += 1;
+        Some(v & !SWAP_TAG)
+    }
+
+    /// Turn a page that has a slot already (a frame, a hole or a swap slot) into a hole. Cannot fail; returns the frame it had (a swap slot it had is
+    /// gone with the entry: read `swap_slot` first and free it).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is replaced
     pub fn make_hole(&mut self, page: u64) -> Option<Pfn> {
         let leaf = self.leaves.get_mut(&(page / CHUNK))?;
@@ -367,6 +459,10 @@ impl PageMap {
             Entry::Frame(pfn) => {
                 self.len -= 1;
                 Some(pfn)
+            }
+            Entry::Swap(_) => {
+                self.swapped -= 1;
+                None
             }
             _ => None,
         }
@@ -393,21 +489,28 @@ impl PageMap {
         }
         if let Some(leaf) = self.leaves.get_mut(&key) {
             let slot = &mut leaf.slots[(page % CHUNK) as usize];
-            let was_frame = matches!(Self::decode(*slot), Entry::Frame(_));
+            let was_frame = is_frame(*slot);
+            let was_swap = is_swap(*slot);
             let was_none = *slot == NONE;
-            let is_frame = matches!(Self::decode(raw), Entry::Frame(_));
+            let now_frame = is_frame(raw);
+            let now_swap = is_swap(raw);
             *slot = raw;
             leaf.forget((page % CHUNK) as usize);
-            if is_frame {
+            if now_frame {
                 leaf.recent |= 1u64 << (page % CHUNK);
             }
             if was_none {
                 leaf.used += 1;
             }
-            if is_frame && !was_frame {
+            if now_frame && !was_frame {
                 self.len += 1;
-            } else if was_frame && !is_frame {
+            } else if was_frame && !now_frame {
                 self.len -= 1;
+            }
+            if now_swap && !was_swap {
+                self.swapped += 1;
+            } else if was_swap && !now_swap {
+                self.swapped -= 1;
             }
         }
         Ok(())
@@ -419,7 +522,7 @@ impl PageMap {
         let leaf = self.leaves.get(&(page / CHUNK))?;
         let slot = (page % CHUNK) as usize;
         let v = leaf.slots[slot];
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return None;
         }
         let bit = 1u64 << slot;
@@ -441,7 +544,7 @@ impl PageMap {
         };
         let slot = (page % CHUNK) as usize;
         let v = leaf.slots[slot];
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return false;
         }
         let bit = 1u64 << slot;
@@ -461,7 +564,7 @@ impl PageMap {
         };
         let slot = (page % CHUNK) as usize;
         let v = leaf.slots[slot];
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return false;
         }
         let bit = 1u64 << slot;
@@ -676,7 +779,7 @@ impl PageMap {
             let hi = end.min(key * CHUNK + CHUNK) - key * CHUNK;
             n += leaf.slots[lo as usize..hi as usize]
                 .iter()
-                .filter(|&&v| v != NONE && v != HOLE)
+                .filter(|&&v| is_frame(v))
                 .count() as u64;
         }
         n
@@ -738,8 +841,10 @@ impl PageMap {
         leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
-        if v != HOLE {
+        if is_frame(v) {
             self.len -= 1;
+        } else if is_swap(v) {
+            self.swapped -= 1;
         }
         if gone {
             self.leaves.remove(&key);
@@ -759,7 +864,7 @@ impl PageMap {
         let leaf = self.leaves.get_mut(&key)?;
         let slot = &mut leaf.slots[(page % CHUNK) as usize];
         let v = *slot;
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return None;
         }
         *slot = NONE;
@@ -808,17 +913,26 @@ impl PageMap {
         self.leaves.trim();
     }
 
-    /// Call `f` with every frame, and empty the map.
-    pub fn drain_pfns(&mut self, mut f: impl FnMut(Pfn)) {
+    /// Call `f` with every frame, and empty the map. **Swap slots in the map are dropped with it, unreported**: a map that may hold some (a VMO's, once
+    /// its pages can go out) is drained with `drain_entries`, which hands them over.
+    pub fn drain_pfns(&mut self, f: impl FnMut(Pfn)) {
+        self.drain_entries(f, |_| {});
+    }
+
+    /// Call `frame` with every frame and `slot` with every swap slot (T323), and empty the map.
+    pub fn drain_entries(&mut self, mut frame: impl FnMut(Pfn), mut slot: impl FnMut(u64)) {
         for leaf in self.leaves.values() {
             for &v in leaf.slots.iter() {
-                if v != NONE && v != HOLE {
-                    f(v);
+                if is_frame(v) {
+                    frame(v);
+                } else if is_swap(v) {
+                    slot(v & !SWAP_TAG);
                 }
             }
         }
         self.leaves.clear();
         self.len = 0;
+        self.swapped = 0;
     }
 }
 

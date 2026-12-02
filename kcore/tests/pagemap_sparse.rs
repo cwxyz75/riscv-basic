@@ -231,7 +231,16 @@ fn a_failing_allocator_means_no_memory_and_nothing_changed() {
     // a new chunk does
     let new_chunk = m.insert(64 * 1000, 70);
     let new_hole = m.insert_hole(64 * 2000);
+    // (T323) a swap slot is an entry like the others: no allocation in a leaf that exists, NO_MEMORY for one that does not, and a slot number the tag
+    // cannot hold is refused before anything is tried
+    let same_chunk_swap = m.insert_swap(7, 3);
+    let new_swap = m.insert_swap(64 * 3000, 3);
     FAILING.with(|c| c.set(false));
+    assert_eq!(same_chunk_swap, Ok(()));
+    assert_eq!(new_swap, Err(Status::NoMemory));
+    assert_eq!(m.entry(7), Entry::Swap(3));
+    assert_eq!(m.entry(64 * 3000), Entry::None);
+    assert_eq!(m.clear(7), Entry::Swap(3));
     assert_eq!(same_chunk, Ok(()));
     assert_eq!(new_chunk, Err(Status::NoMemory));
     assert_eq!(new_hole, Err(Status::NoMemory));

@@ -60,7 +60,9 @@ pub fn reclaim_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     let Some(f) = c.mem.reclaimable() else {
         return Picked::Nothing;
     };
-    let Some(pick) = f.vmos.reclaim_scan() else {
+    // (T323: no page of a NONPAGED job is chosen; the family's lock, then `JOBS` for the question, in the order of the credit that follows a drop)
+    let jobs = f.jobs;
+    let Some(pick) = f.vmos.reclaim_scan(&mut |j| jobs.ledger().is_nonpaged(j)) else {
         return Picked::Drained;
     };
     Picked::Step(Step {

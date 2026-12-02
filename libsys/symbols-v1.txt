@@ -104,3 +104,5 @@ sys_vmo_create_dma_in
 sys_iodomain_grant_vector
 sys_interrupt_deliver_here
 sys_memory_pressure_create
+sys_resource_swap
+sys_job_set_nonpaged

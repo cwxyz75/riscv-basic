@@ -1575,6 +1575,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
         | nr::MEMORY_PRESSURE_CREATE
+        | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
