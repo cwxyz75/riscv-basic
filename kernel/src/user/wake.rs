@@ -32,7 +32,7 @@ pub fn commit_if_dirty() {
     if !super::USER_READY.load(Ordering::Acquire) {
         return;
     }
-    if with_state(|s| s.objs.has_pending()) {
+    if with_state(|s| s.objs.has_pending()) || pressure_moved() {
         commit_wake_with(false);
     }
 }
@@ -42,11 +42,24 @@ fn commit_wake_with(sync: bool) {
     crate::bkl::ensure(|| commit_wake_held(sync));
 }
 
+/// Has the machine's memory-pressure level moved since the objects were last brought up to date (two loads, no lock)? (T320)
+fn pressure_moved() -> bool {
+    crate::ledger::PRESSURE.moved()
+}
+
 fn commit_wake_held(sync: bool) {
     // (the wakes are made in the same critical section as the commit, and as one batch: every woken thread
     // is runnable before any of them runs, T62)
     with_state(|s| {
         let UserState { objs, waits, .. } = s;
+        // (T320) the pressure objects follow the level the ledger and the leaf noted: the update logs the objects whose level changed as touched, so the
+        // commit below wakes their waiters, once per change. No lock of the ledger or the frames is taken: the level is one atomic word.
+        let cell = &crate::ledger::PRESSURE;
+        let level = cell.level();
+        if level != cell.shown() {
+            ipc::sync_pressure_signals(objs, level);
+            cell.set_shown(level);
+        }
         // bindings made through a handle that was just removed end (L21c); the ports they leave are touched, so the commit below looks at them
         let gone = objs.take_gone();
         if !gone.is_empty() {

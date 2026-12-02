@@ -1,0 +1,326 @@
+//! T320 (OD236 (4)): the memory-pressure level as a pure function, and the cell the ledger and the frame allocator write.
+//!
+//! * the level is **monotone in the available memory** (for a given previous level, more memory is never a worse level);
+//! * **hysteresis**: a charge and a credit of one page at a mark, however often, change the level at most once;
+//! * the marks come from the RAM (64 MiB to 128 GiB) and are in order, with a band above each;
+//! * the ledger drives the cell: a job's charge towards the commit limit raises LOW then CRITICAL, a credit lowers it again, and every change of
+//!   what is committed (a page, a kernel frame, the kernel's own charge) is noted;
+//! * **the negative control**: thresholds with no hysteresis (`without_hysteresis`) flap under the same one-page alternation.
+mod common;
+use common::{Rng, SEEDS};
+use kcore::job::{JobId, Jobs, Own, Resource};
+use kcore::pressure::{available, next_level, Level, PressureCell, Thresholds};
+
+const PAGE: u64 = 4096;
+
+fn ram_sizes() -> Vec<u64> {
+    // 64 MiB to 128 GiB, in pages, and sizes between that are not powers of two
+    let mut v = Vec::new();
+    let mut bytes = 64u64 << 20;
+    while bytes <= 128 << 30 {
+        v.push(bytes / PAGE);
+        v.push(bytes / PAGE * 3 / 2 + 7);
+        bytes <<= 1;
+    }
+    v
+}
+
+#[test]
+fn the_marks_come_from_the_ram_and_are_in_order_with_a_band() {
+    let mut last = Thresholds::for_ram(0);
+    let mut sizes = ram_sizes();
+    sizes.sort_unstable();
+    for ram in sizes {
+        let t = Thresholds::for_ram(ram);
+        assert!(t.is_ordered(), "marks in order for {ram} pages: {t:?}");
+        assert!(
+            t.critical_enter < t.critical_exit,
+            "a band above CRITICAL: {t:?}"
+        );
+        assert!(t.low_enter < t.low_exit, "a band above LOW: {t:?}");
+        assert!(t.low_exit < ram, "the marks are inside the RAM: {t:?}");
+        assert_eq!(t.low_enter, ram / 16, "LOW below a sixteenth of the RAM");
+        assert_eq!(t.critical_enter, ram / 64, "CRITICAL below a sixty-fourth");
+        assert!(t.low_enter >= last.low_enter, "bigger RAM, no smaller mark");
+        last = t;
+    }
+    // no marks: no input is below them
+    for avail in [0, 1, u64::MAX] {
+        assert_eq!(
+            next_level(&Thresholds::NONE, Level::Normal, avail),
+            Level::Normal
+        );
+    }
+}
+
+#[test]
+fn the_level_is_monotone_in_the_available_memory() {
+    for ram in ram_sizes() {
+        let t = Thresholds::for_ram(ram);
+        for prev in [Level::Normal, Level::Low, Level::Critical] {
+            let mut marks: Vec<u64> = vec![
+                0,
+                1,
+                t.critical_enter.saturating_sub(1),
+                t.critical_enter,
+                t.critical_exit.saturating_sub(1),
+                t.critical_exit,
+                t.low_enter.saturating_sub(1),
+                t.low_enter,
+                t.low_exit.saturating_sub(1),
+                t.low_exit,
+                ram,
+                u64::MAX,
+            ];
+            marks.sort_unstable();
+            // from nothing up: the level never gets worse as the memory grows
+            let mut before = Level::Critical;
+            for &m in &marks {
+                let l = next_level(&t, prev, m);
+                assert!(
+                    l <= before,
+                    "more memory ({m}) is not a worse level: {l:?} after {before:?} (prev {prev:?}, {t:?})"
+                );
+                before = l;
+            }
+            assert_eq!(next_level(&t, prev, 0), Level::Critical, "nothing left");
+            assert_eq!(next_level(&t, prev, u64::MAX), Level::Normal, "plenty");
+        }
+    }
+}
+
+/// A walk of the level through a sequence of available-memory readings: where it ended and how many times it changed.
+fn walk(t: &Thresholds, start: Level, readings: impl Iterator<Item = u64>) -> (Level, u64) {
+    let mut level = start;
+    let mut changes = 0;
+    for avail in readings {
+        let l = next_level(t, level, avail);
+        if l != level {
+            changes += 1;
+        }
+        level = l;
+    }
+    (level, changes)
+}
+
+#[test]
+fn one_page_back_and_forth_at_a_mark_does_not_flap() {
+    for ram in ram_sizes() {
+        let t = Thresholds::for_ram(ram);
+        for mark in [t.low_enter, t.critical_enter, t.low_exit, t.critical_exit] {
+            for start in [Level::Normal, Level::Low, Level::Critical] {
+                // a charge of one page (mark - 1), a credit of one page (mark), a thousand times: the level may settle in the first
+                // readings (from a level the mark is far from), and then it never changes again
+                let reading = |i: u64| if i.is_multiple_of(2) { mark - 1 } else { mark };
+                let (settled, _) = walk(&t, start, (0..4).map(reading));
+                let (_, changes) = walk(&t, settled, (4..2000).map(reading));
+                assert_eq!(
+                    changes, 0,
+                    "ram {ram}, mark {mark}, from {start:?}: the level flaps with {t:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The negative control: with no hysteresis the same alternation flaps, so the test above would catch a kernel that dropped the band.
+#[test]
+fn without_the_band_the_level_flaps() {
+    let t = Thresholds::for_ram(262_144).without_hysteresis();
+    let mark = t.low_enter;
+    let readings = (0..2000u64).map(|i| if i.is_multiple_of(2) { mark - 1 } else { mark });
+    let (_, changes) = walk(&t, Level::Normal, readings);
+    assert!(
+        changes >= 1000,
+        "no band: the level changes on every reading ({changes})"
+    );
+}
+
+#[test]
+fn a_level_is_left_only_at_its_exit_mark() {
+    let t = Thresholds::for_ram(262_144);
+    assert_eq!(next_level(&t, Level::Normal, t.low_enter), Level::Normal);
+    assert_eq!(next_level(&t, Level::Normal, t.low_enter - 1), Level::Low);
+    assert_eq!(next_level(&t, Level::Low, t.low_exit - 1), Level::Low);
+    assert_eq!(next_level(&t, Level::Low, t.low_exit), Level::Normal);
+    assert_eq!(
+        next_level(&t, Level::Low, t.critical_enter - 1),
+        Level::Critical
+    );
+    assert_eq!(
+        next_level(&t, Level::Critical, t.critical_exit - 1),
+        Level::Critical
+    );
+    // out of CRITICAL: to LOW, or past it to NORMAL when the memory is plentiful at once
+    assert_eq!(next_level(&t, Level::Critical, t.critical_exit), Level::Low);
+    assert_eq!(next_level(&t, Level::Critical, t.low_exit), Level::Normal);
+    // straight to CRITICAL from NORMAL when the memory is gone at once
+    assert_eq!(next_level(&t, Level::Normal, 0), Level::Critical);
+}
+
+#[test]
+fn the_available_memory_is_the_smaller_input() {
+    assert_eq!(available(10, 20), 10);
+    assert_eq!(available(20, 10), 10);
+    assert_eq!(available(u64::MAX, 7), 7);
+}
+
+/// Random charges and credits: the cell's level is always what the pure function says of the previous level and the reading.
+#[test]
+fn random_readings_follow_the_function() {
+    let sizes = ram_sizes();
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed + 1);
+        let ram = sizes[rng.below(sizes.len() as u64) as usize];
+        let t = Thresholds::for_ram(ram);
+        let cell = PressureCell::new();
+        cell.set_thresholds(t);
+        let mut avail = ram;
+        let mut prev = Level::Normal;
+        for _ in 0..500 {
+            // a charge or credit of a few pages, or a big jump
+            let step = if rng.chance(10) {
+                rng.below(ram)
+            } else {
+                rng.below(64)
+            };
+            avail = if rng.chance(50) {
+                avail.saturating_sub(step)
+            } else {
+                (avail + step).min(ram)
+            };
+            cell.note_room(avail);
+            let want = next_level(&t, prev, avail);
+            assert_eq!(
+                cell.level(),
+                want,
+                "seed {seed}: cell and function agree at {avail} (was {prev:?})"
+            );
+            if avail < t.critical_enter {
+                assert_eq!(cell.level(), Level::Critical);
+            }
+            if avail >= t.low_exit {
+                assert_eq!(cell.level(), Level::Normal);
+            }
+            prev = cell.level();
+        }
+    }
+}
+
+#[test]
+fn the_cell_takes_the_smaller_of_the_commit_and_the_frames() {
+    let t = Thresholds::for_ram(65_536);
+    let cell = PressureCell::new();
+    assert_eq!(cell.level(), Level::Normal, "no marks, no inputs: normal");
+    cell.set_thresholds(t);
+    assert_eq!(cell.level(), Level::Normal, "inputs unknown: plenty");
+    cell.note_room(1_000_000);
+    cell.note_frames(1_000_000);
+    assert_eq!(cell.level(), Level::Normal);
+    cell.note_frames(t.low_enter - 1);
+    assert_eq!(cell.level(), Level::Low, "the frames alone are short");
+    cell.note_frames(1_000_000);
+    cell.note_room(t.critical_enter - 1);
+    assert_eq!(cell.level(), Level::Critical, "the commit alone is short");
+    let changes = cell.changes();
+    cell.note_room(t.critical_enter - 2);
+    assert_eq!(cell.changes(), changes, "no change, no count");
+    cell.note_room(1_000_000);
+    assert_eq!(cell.level(), Level::Normal);
+}
+
+/// The ledger drives the cell: charges towards the commit limit raise LOW then CRITICAL, credits lower them, and each way commit changes is noted
+/// (a job's pages, kernel frames, the kernel's own charge, a new limit).
+#[test]
+fn the_ledger_notes_every_change_of_the_commit() {
+    let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+    let ram = 65_536u64;
+    let t = Thresholds::for_ram(ram);
+    cell.set_thresholds(t);
+    let mut jobs = Jobs::new();
+    jobs.set_pressure(cell);
+    jobs.set_commit_limit(ram);
+    assert_eq!(jobs.pressure_level(), Level::Normal);
+    assert_eq!(cell.available(), ram);
+    let job = JobId::ROOT;
+    // committed pages at which the room equals the LOW mark: still NORMAL; one page more is LOW
+    let lowest_normal = ram - t.low_enter;
+    jobs.charge(job, Resource::Pages, lowest_normal).unwrap();
+    assert_eq!(
+        jobs.pressure_level(),
+        Level::Normal,
+        "room == the mark is not below it"
+    );
+    jobs.charge(job, Resource::Pages, 1).unwrap();
+    assert_eq!(jobs.pressure_level(), Level::Low, "one page under the mark");
+    // a credit of that page: still LOW (the band)
+    jobs.credit(job, Resource::Pages, 1);
+    assert_eq!(
+        jobs.pressure_level(),
+        Level::Low,
+        "hysteresis: still LOW at the mark"
+    );
+    jobs.charge(job, Resource::Pages, 1).unwrap();
+    // the kernel's own charge counts too
+    let to_critical = (ram - jobs.committed()) - (t.critical_enter - 1);
+    jobs.charge_own(Own::Heap, to_critical).unwrap();
+    assert_eq!(
+        jobs.pressure_level(),
+        Level::Critical,
+        "the kernel's own charge is committed memory"
+    );
+    jobs.credit_own(Own::Heap, to_critical);
+    assert_eq!(
+        jobs.pressure_level(),
+        Level::Low,
+        "back above CRITICAL's exit: LOW"
+    );
+    jobs.charge_frames(job, 8).unwrap();
+    jobs.credit_frames(job, 8);
+    assert_eq!(jobs.pressure_level(), Level::Low);
+    // everything given back: NORMAL
+    jobs.credit(job, Resource::Pages, lowest_normal + 1);
+    assert_eq!(jobs.pressure_level(), Level::Normal);
+    // a new limit is noted
+    jobs.set_commit_limit(t.critical_enter - 1);
+    assert_eq!(
+        jobs.pressure_level(),
+        Level::Critical,
+        "a limit with no room left"
+    );
+    jobs.set_commit_limit(ram);
+    assert_eq!(jobs.pressure_level(), Level::Normal);
+    // a ledger with no cell is always NORMAL
+    assert_eq!(Jobs::new().pressure_level(), Level::Normal);
+}
+
+/// Two writers (the ledger under `JOBS`, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
+/// (the review's interleaving: a settle that read old inputs must not leave a stale level behind).
+#[test]
+fn two_writers_leave_the_level_the_function_says() {
+    for round in 0..200u64 {
+        let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+        let t = Thresholds::for_ram(65_536);
+        cell.set_thresholds(t);
+        let (a, b) = (
+            std::thread::spawn(move || {
+                let mut r = Rng::new(round + 1);
+                for _ in 0..2000 {
+                    cell.note_room(if r.chance(50) { 100 } else { 60_000 });
+                }
+                cell.note_room(if round % 2 == 0 { 100 } else { 60_000 });
+            }),
+            std::thread::spawn(move || {
+                let mut r = Rng::new(round + 77);
+                for _ in 0..2000 {
+                    cell.note_frames(if r.chance(50) { 200 } else { 60_000 });
+                }
+                cell.note_frames(if round % 3 == 0 { 200 } else { 60_000 });
+            }),
+        );
+        a.join().unwrap();
+        b.join().unwrap();
+        let want = next_level(&t, cell.level(), cell.available());
+        assert_eq!(cell.level(), want, "round {round}: a stale level");
+    }
+}

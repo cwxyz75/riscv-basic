@@ -1686,6 +1686,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::THREAD_INFO => thread_info(a, c),
         nr::RESOURCE_ROOT => resource_root(c),
         nr::DEBUG_ROOT => debug_root(c),
+        nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
         nr::JOB_ROOT => job_root(c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
@@ -1709,6 +1710,7 @@ pub fn call_holds_no_space(n: usize) -> bool {
             | nr::JOB_ROOT
             | nr::RESOURCE_ROOT
             | nr::DEBUG_ROOT
+            | nr::MEMORY_PRESSURE_CREATE
             | nr::PROCESS_CLONE_HANDLES
             | nr::PROCESS_INFO
             | nr::THREAD_INFO
@@ -2791,6 +2793,38 @@ fn debug_root<M: PhysMem, X: Machine>(
         Ok(h) => Ok((Some(h.0), None)),
         Err(x) => Err(x),
     }
+}
+
+/// `proc_call`'s `nr::MEMORY_PRESSURE_CREATE` (T320, OD236 (4); a frame of its own: KT13): a memory-pressure object at the level the machine is at now, for a
+/// holder of the root resource (MANAGE). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED from the handle; QUOTA or NO_MEMORY as any object's creation; nothing changes
+/// on an error.
+#[inline(never)]
+fn memory_pressure_create<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let PCtx {
+        objs,
+        procs,
+        me,
+        mem,
+        ..
+    } = c;
+    let jobs = mem.jobs();
+    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
+    ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
+    let level = jobs.pressure_shown();
+    let job = caller.job;
+    ipc::pressure_object_create_in(
+        objs,
+        &mut caller.handles,
+        level,
+        &mut ipc::Quota {
+            jobs,
+            job: Some(job),
+        },
+    )
+    .map(|h| (Some(h.0), None))
 }
 
 /// `proc_call`'s `nr::JOB_ROOT` (a frame of its own: KT13).

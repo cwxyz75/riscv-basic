@@ -119,7 +119,10 @@ fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
     let mut g = PALLOC.lock();
     let leaf = g.as_mut()?;
     let r = f(leaf);
-    note_tight(leaf.palloc.free_count());
+    let free = leaf.palloc.free_count();
+    note_tight(free);
+    // (T320) the memory-pressure level's second input: the leaf's free frames above the kernel's reserve, a store of one word under `PALLOC`
+    crate::ledger::PRESSURE.note_frames((free as u64).saturating_sub(crate::ledger::reserve()));
     Some(r)
 }
 

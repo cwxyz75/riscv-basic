@@ -526,7 +526,7 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     Ok((Some(stat_value(s, me, a)), None))
 }
 
-/// `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
+/// `debug_stat` 280 to 286 (T320): the memory-pressure level, below. `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
 /// tight (`kmem::FRAMES_TIGHT`); 234: the heap's charges the commit refused at an allocation (an allocation that lacked headroom and charged
 /// what it lacked itself, OD227); 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
 /// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's ordinary charged headroom, in frames; 239: the
@@ -571,6 +571,16 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         267 => kmem::lock_waits().1,
         268 => kmem::lock_waits().2,
         269 => kmem::lock_waits().3,
+        // 280 to 286 (T320, OD236 (4)): the memory-pressure level (0 NORMAL, 1 LOW, 2 CRITICAL), its marks (pages of available memory: LOW is entered
+        // below 281 and left at 282, CRITICAL entered below 283 and left at 284), the available memory it is computed from (the smaller of the free commit and
+        // the leaf's free frames above the reserve; all ones before the ledger has set them), and the times the level has changed. One load each, no lock.
+        280 => crate::ledger::PRESSURE.level() as u64,
+        281 => crate::ledger::PRESSURE.thresholds().low_enter,
+        282 => crate::ledger::PRESSURE.thresholds().low_exit,
+        283 => crate::ledger::PRESSURE.thresholds().critical_enter,
+        284 => crate::ledger::PRESSURE.thresholds().critical_exit,
+        285 => crate::ledger::PRESSURE.available(),
+        286 => crate::ledger::PRESSURE.changes(),
         _ => return None,
     })
 }
@@ -1485,6 +1495,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::JOB_ROOT
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
+        | nr::MEMORY_PRESSURE_CREATE
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP

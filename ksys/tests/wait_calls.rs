@@ -163,7 +163,7 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
         ksys::object_wait_check(&w.us, 1, [no_wait.0, 1 << 24, 5, 0, 0, 0]),
         Err(Status::AccessDenied)
     );
-    for mask in [0u64, 1 << 32, 1 << 9] {
+    for mask in [0u64, 1 << 32, 1 << 12] {
         assert_eq!(
             ksys::object_wait_check(&w.us, 1, [e, mask, 5, 0, 0, 0]),
             Err(Status::InvalidArgs),
