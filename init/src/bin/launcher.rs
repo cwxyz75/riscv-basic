@@ -157,8 +157,8 @@ impl Launcher {
             return self.reply(key, txid, st, None);
         }
         let forwarded = &fwd[..];
-        // Every program gets a job of its own under the launcher's (S4.5): it can make no other
-        // process, only a few threads, and a bounded amount of memory, whatever it does.
+        // Every program gets a job of its own under the launcher's (S4.5): it can make no more
+        // processes than its allowance (OD247), only a few threads, and a bounded amount of memory, whatever it does.
         let j = sys::job_create(
             self.jobs,
             &[

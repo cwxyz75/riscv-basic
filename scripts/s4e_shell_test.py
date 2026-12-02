@@ -208,8 +208,8 @@ def main():
          "a pipeline with a volume path")
     # a program that is not named in /etc/trusted gets no volume, and nothing named by the table leaks to it
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
-         "probe has no volume, and its profile entry lowers its processes to 1 (OD247)")
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
+         "probe has no volume (and its job has room for a process, OD247)")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
     step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
          "ns lists the shell's table")
@@ -308,7 +308,7 @@ def main():
     # confinement: `probe` has only a read-only working directory
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108",
                       b"write ./f: -3", b"clone: ok", b"clone all: -3", b"root: absent",
-                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe: nothing outside the working directory")
 
     # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
@@ -343,7 +343,7 @@ def main():
     if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
         fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
-    # limits (S4.5): a program is the only process of its job, runs at most four threads, and
+    # limits (S4.5): a program's job allows 256 processes, it runs at most 31 threads, and
     # has a bounded amount of memory, whatever it tries
     step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
          "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
@@ -846,7 +846,7 @@ def main():
     step(b"busybox env /bin/ls /\n", [b"$ busybox env /bin/ls /", b"/bin/ls: /: not found", b"[exit 1]"], "a trusted program started by an untrusted one gets no root")
     step(b"busybox env /bin/ls /mnt/store\n", [b"$ busybox env /bin/ls /mnt/store", b"/bin/ls: /mnt/store: not found", b"[exit 1]"], "... and no volume")
     step(b"busybox env /bin/probe\n", [b"$ busybox env /bin/probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "a child started by a program sees what a program started by the shell sees")
     # Ctrl-C ends the whole chain, not only the program the shell started
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")

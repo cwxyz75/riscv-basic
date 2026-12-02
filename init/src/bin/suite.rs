@@ -26747,6 +26747,13 @@ fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
     let (code, out) = ctest_fork_via_launcher(b"bomb", 3)?;
     ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 3");
     ensure_eq!(bomb_line(&out)?, (2, 11), "two children, then EAGAIN");
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 40)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 40");
+    ensure_eq!(
+        bomb_line(&out)?,
+        (39, 11),
+        "the request's count, not a constant"
+    );
     let (code, out) = ctest_fork_via_launcher(b"bomb", 0)?;
     ensure_eq!(code, 0, "ctest fork bomb exits 0 at the default");
     let (n, e) = bomb_line(&out)?;

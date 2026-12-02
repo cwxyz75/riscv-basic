@@ -1914,7 +1914,8 @@ impl Os {
             }
         }
         // the program's own spawn grant (OD118): a channel to this shell, kept with what the program holds so that what it
-        // starts holds no more; absent below the depth limit or when the session turned the grant off
+        // starts holds no more; absent below the depth limit, when the session turned the grant off, and for a program whose allowance is 1 (a spawn is a process
+        // it would start: OD247, "1 keeps a program from ever starting another")
         self.pending_broker = None;
         let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
         // the program's own allowance (the profile's entry for it, else the default) and no more than the program that asks for it has (OD118)
@@ -1922,7 +1923,7 @@ impl Os {
             trust.and_then(|t| self.trusted[t].processes),
             parent.as_ref().map(|p| p.processes),
         );
-        if self.spawn_grant && depth <= SPAWN_DEPTH {
+        if self.spawn_grant && depth <= SPAWN_DEPTH && processes > 1 {
             let c = sys::channel_create();
             if c.status == 0 {
                 let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
