@@ -1569,7 +1569,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 9, 0)),
+        st(sys::object_wait(e, 1 << 12, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -4606,6 +4606,8 @@ fn pressure_start(p: u64) -> Result<u64, Detail> {
     while sys::debug_stat(280) != 0 && sys::clock_get() < until {
         rt::io::nap(2);
     }
+    // (and what the test before gave back, or is still giving back at idle, has come back: the memory that steps the level up and down is this test's)
+    reclaim_settle();
     ensure_eq!(
         (
             sys::debug_stat(280),
@@ -4678,7 +4680,14 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
         Ok(())
     };
     let r = (|| -> Outcome {
-        climb(&mut vmos, 1, marks.0, 0)?;
+        // (LOW is entered with the available memory in the middle of the band between CRITICAL's exit and LOW's mark, not just under the mark: the way back
+        // from CRITICAL then ends in LOW whatever the machine gives back or takes by itself meanwhile, within a third of LOW's mark either way)
+        let low_at = (marks.3 + marks.0) / 2;
+        ensure!(
+            marks.3 < low_at && low_at < marks.0,
+            "room between the marks: {marks:?}"
+        );
+        climb(&mut vmos, 1, low_at, 0)?;
         ensure_eq!(
             (sys::debug_stat(280), level_of(p)),
             (1, sig::PRESSURE_LOW),
@@ -7307,6 +7316,8 @@ const RC_PAGES: u64 = 4096;
 /// A pager with a VMO of `RC_PAGES` pages, a thread of this process to serve what is asked of it, a job to hold the machine's memory in, and the most pages
 /// a VMO of that job can have while nothing is cached (`reclaim_ceiling`).
 struct RcRig {
+    /// The pages of the pager's VMO (`RC_PAGES`, or more: `aging_refaults_a_used_page`).
+    pages: u64,
     pager: u64,
     v: u64,
     hog: u64,
@@ -7354,13 +7365,18 @@ fn reclaim_settle() {
 /// Run `body` with a pager's VMO of `RC_PAGES` pages (nothing supplied yet), served by a thread of this process that answers a request with the page's
 /// number plus one in every byte, and mapped read-write at `PG_MAP`.
 fn reclaim_rig(body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
+    reclaim_rig_of(RC_PAGES, body)
+}
+
+/// `reclaim_rig` with a VMO of `pages` pages (`PG_MAP` has room for `4 * RC_PAGES`: the next mappings of the suite are above it).
+fn reclaim_rig_of(pages: u64, body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
     let me = me()?;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, PG_KEY, RC_PAGES * 4096, 0),
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
         "pager_create_vmo",
     )?
     .a1 as u64;
@@ -7373,17 +7389,18 @@ fn reclaim_rig(body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
     PG_BAD.store(0, Ordering::SeqCst);
     PG_NOTICES.store(0, Ordering::SeqCst);
     let server = new_thread(pg_server, 0);
-    let mapped = sys::process_map(me, v, PG_MAP, 0, RC_PAGES * 4096, PF_R | PF_W);
+    let mapped = sys::process_map(me, v, PG_MAP, 0, pages * 4096, PF_R | PF_W);
     let r = match (&server, st(mapped)) {
         (Ok(_), Some(S::Ok)) => (|| -> Outcome {
             reclaim_settle();
             let ceiling = reclaim_ceiling(hog)?;
             reclaim_settle();
             ensure!(
-                ceiling > 3 * RC_PAGES,
+                ceiling > 3 * pages,
                 "the machine has room to probe: {ceiling}"
             );
             body(&RcRig {
+                pages,
                 pager,
                 v,
                 hog,
@@ -7483,7 +7500,7 @@ fn reclaim_served(n: u32) -> Outcome {
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
     let mut out = [0u64; 4];
     let q = ok(
-        sys::pager_query_dirty(r.pager, r.v, 0, RC_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
     Ok((q.a2 as u64, out[0], out[1]))
@@ -7597,10 +7614,13 @@ fn a_dirty_mapped_page_is_never_dropped() -> Outcome {
 /// reach the last. A load of a page there faults once (`debug_stat` 288 counts it), finds the page, and a second load of it faults no more. (A machine that
 /// updates the flag itself, Svadu, would show no fault here: the QEMU CPU of this test does not.)
 fn aging_refaults_a_used_page() -> Outcome {
-    reclaim_rig(|r| {
-        let last = RC_PAGES - 64;
-        reclaim_supply(r, 0, RC_PAGES)?;
-        for p in last..RC_PAGES {
+    // (the pass a refusal runs takes at most `PASS_MAX_PAGES`, 4096, and on a machine of over 512 MiB it takes that many whatever the request, for its margin is a
+    // hundred and twenty-eighth of the pages asked for: a cache of 4096 pages would go whole, so there it is four times that and the last leaf is still not reached)
+    let big_machine = sys::debug_stat(281) * 16 > 131_072;
+    reclaim_rig_of(if big_machine { 4 * RC_PAGES } else { RC_PAGES }, |r| {
+        let (pages, last) = (r.pages, r.pages - 64);
+        reclaim_supply(r, 0, pages)?;
+        for p in last..pages {
             ensure_eq!(
                 reclaim_load(p),
                 (p + 1) as u8,
@@ -7614,7 +7634,8 @@ fn aging_refaults_a_used_page() -> Outcome {
             sys::debug_stat(289),
             sys::debug_stat(291),
         );
-        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        // (about two thousand pages more than the machine has with the cache in it)
+        let big = sys::vmo_create_in(r.ceiling - pages + 2048, r.hog);
         let (dropped, aged, kept) = (
             sys::debug_stat(287) - d0,
             sys::debug_stat(289) - a0,
@@ -7627,10 +7648,10 @@ fn aging_refaults_a_used_page() -> Outcome {
             st(big)
         );
         ensure!(
-            (1024..=RC_PAGES - 64).contains(&dropped),
+            (1024..=pages - 64).contains(&dropped),
             "leaves went, not the last: {dropped}"
         );
-        ensure!(aged >= RC_PAGES, "every page was aged first: {aged}");
+        ensure!(aged >= pages, "every page was aged first: {aged}");
         ensure_eq!(
             sys::debug_stat(288) - f0,
             0,
@@ -10047,7 +10068,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 10, 1)),
+        st(sys::port_bind(p, e, 1 << 12, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
