@@ -4549,6 +4549,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     const STEP: u64 = 2 << 20;
     let me = me()?;
     let root = root_job()?;
+    // (the root job counts the whole system: the teardowns of the processes the tests before this one ended (the fork tests', since S11-FORK) are
+    // still crediting their pages back, and a baseline read in the middle of them would make the credit look like a missing charge)
+    usage_quiet(root, 2, 20_000)?;
     let before = job_use(root, 2)?.0;
     let v = ok(
         sys::vmo_create_flags(
@@ -13268,8 +13271,8 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     sys::handle_close(mv);
     ensure_eq!(
         code(tmp.get_vmo()),
-        Some(pst::BAD_REQUEST),
-        "a directory has none"
+        Some(pst::IS_DIRECTORY),
+        "a directory has none (a file operation on a directory connection is IS_DIRECTORY, before the operation runs)"
     );
     Ok(())
 }
@@ -25502,6 +25505,29 @@ fn job_settled_within(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
 /// root job, which counts the whole system (this program's own heap and stacks, the servers, the teardowns of earlier tests' processes), so no event
 /// says the rest of it has stopped moving; and a charge a server gives back in its own time (a device manager dropping a claim). Each caller has
 /// waited for the event its own credit follows first, where there is one.
+/// Wait (up to `ticks`) until a job's usage of `which` has not moved over five readings: the root job's count after the teardowns of earlier tests'
+/// processes, which have no event to wait for (`usage_settles`).
+fn usage_quiet(j: u64, which: u64, ticks: u64) -> Outcome {
+    let until = sys::clock_get() + ticks;
+    let mut last = job_use(j, which)?.0;
+    let mut same = 0;
+    while same < 5 {
+        rt::io::nap(2);
+        let now = job_use(j, which)?.0;
+        if now == last {
+            same += 1;
+        } else {
+            same = 0;
+            last = now;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "job usage {which} did not stop moving (at {now})"
+        );
+    }
+    Ok(())
+}
+
 fn usage_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
     let until = sys::clock_get() + ticks;
     loop {
