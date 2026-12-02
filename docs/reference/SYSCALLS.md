@@ -224,7 +224,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | process_protect | `a0` process, `a1` vaddr, `a2` length, `a3` flags |  |
 | process_resume | `a0` process |  |
 | process_self |  | `a1` handle |
-| process_start | `a0` process, `a1` entry, `a2` sp, `a3` bootstrap channel, `a4` arg |  |
+| process_start | `a0` process, `a1` entry, `a2` sp, `a3` bootstrap channel (0 with NO_BOOTSTRAP), `a4` arg, `a5` features |  |
 | process_suspend | `a0` process |  |
 | process_unmap | `a0` process, `a1` vaddr, `a2` length |  |
 | resource_dtb | `a0` resource | `a1` handle, `a2` length |
@@ -262,7 +262,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (6), read from the data page |
+| abi_version | | `a1` the ABI version (7), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -550,7 +550,7 @@ Map the region of `source` that **starts at** `vaddr` into `target` at the same 
 
 ### process_clone_handles(source, target) -> status
 
-Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. MANAGE on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: MANAGE on both processes. The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (MANAGE; another job); BAD_STATE (either process has ended; the target's table has held a handle); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: `process_start` of it is BAD_STATE until a start without one exists (work item Q-PXM-START). Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
+Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. MANAGE on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: MANAGE on both processes. The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (MANAGE; another job); BAD_STATE (either process has ended; the target's table has held a handle); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: it is started with `process_start`'s NO_BOOTSTRAP bit (OD238), and `process_start` without the bit is BAD_STATE for it. Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
 
 ### vmo_commit(vmo, offset, length) -> status
 
@@ -900,11 +900,17 @@ channel endpoint `bootstrap` leaves the caller's table and becomes the new proce
 (the bootstrap channel). Rights: MANAGE on `process`; TRANSFER on `bootstrap`. The process must
 not have been started or ended, `entry` must lie in a mapping that is executable, `sp` must be
 16-byte aligned and in the user half (what is mapped below it is the caller's business).
-Errors, in order: BAD_HANDLE (process, then bootstrap); WRONG_TYPE (not a process / not a
-channel); ACCESS_DENIED; NOT_SUPPORTED (`features`, HD5, the sixth argument, a 64-bit word that must be 0: bit 0 landing pads, bit 1 a shadow stack, bit 2 pointer masking are named for mechanisms this kernel does not have; any other bit is INVALID_ARGS); BAD_STATE (already started, or ended, or its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
+**`features` (HD5, the sixth argument, a 64-bit word) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
+with the bit set, `bootstrap` must be 0, no bootstrap channel is made, no handle is inserted into the new process's table and nothing leaves the caller's; the
+process starts with the handles its table holds (the clone's, after `process_clone_handles`: the same values as in the parent, and no handle 1 unless the parent
+had one) or none (an empty table is accepted too). Without the bit, the call is as above, and a process whose table has ever held a handle is BAD_STATE
+(handle 1 must be the bootstrap channel). The rights are MANAGE on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
+bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. The ABI version is 7 since the bit.
+Errors, in order: BAD_HANDLE (process, then bootstrap unless NO_BOOTSTRAP); WRONG_TYPE (not a process / not a
+channel); ACCESS_DENIED; INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
 is at its thread, page, kernel-byte, object or region limit: a process covered by an exception channel pays its first thread's exception room here, see the exception calls); NO_MEMORY (the system already has `MAX_USER_THREADS` threads, or no memory for that room; the refusal comes before anything changes).
 On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`,
-`a_refused_process_start_changes_nothing_and_can_be_retried`, `reserved_abi_space_is_refused`.
+`a_refused_process_start_changes_nothing_and_can_be_retried`, `reserved_abi_space_is_refused`; NO_BOOTSTRAP: `no_bootstrap_*` and `a_refused_no_bootstrap_start_changes_nothing` in `ksys/tests/start_calls.rs`, the `process_start_no_bootstrap` scenario of `ksys/tests/allocfail.rs`, and in QEMU `a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values`.
 
 ### process_kill(process, code) -> status
 
@@ -1522,7 +1528,7 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 6 (6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version, now 7 (7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213

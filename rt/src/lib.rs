@@ -851,6 +851,28 @@ pub mod sys {
             ],
         )
     }
+    /// `process_start` with the `features` word (HD5): `start_features::NO_BOOTSTRAP` starts a process whose handles `process_clone_handles` copied, with
+    /// no bootstrap channel (`bootstrap` must be 0; OD238).
+    pub fn process_start_features(
+        process: u64,
+        entry: u64,
+        sp: u64,
+        bootstrap: u64,
+        arg: u64,
+        features: u64,
+    ) -> Ret {
+        syscall(
+            PROCESS_START,
+            [
+                process as usize,
+                entry as usize,
+                sp as usize,
+                bootstrap as usize,
+                arg as usize,
+                features as usize,
+            ],
+        )
+    }
     pub fn socket_create() -> Ret {
         syscall(SOCKET_CREATE, [0; 6])
     }

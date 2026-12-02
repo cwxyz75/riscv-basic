@@ -789,6 +789,9 @@ pub fn app_main() -> i32 {
         145 => return ran_on_fences_only_the_harts_the_space_ran_on(),
         // T16: a client that maps a file's VMO (memfsd's `GetVmo`) and loads and stores through the mapping on command
         146 => return file_mapper(),
+        // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
+        // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
+        147 => return cloned_signaller(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -2820,6 +2823,15 @@ fn replace_while_siblings_read() -> i32 {
 /// little-endian), value]`: `b'R'` loads the byte at `offset` of the mapping and answers it, `b'W'` stores `value` there and answers `[1]`. A touch the kernel
 /// refuses (a page past a shrunk file's end) ends this process with a fault, which is what the test looks for. Exits 1 without a VMO, 2 when the
 /// map is refused, 3 on a bad command.
+fn cloned_signaller() -> i32 {
+    // SAFETY: the parent mapped one readable page there before it started this process (the test says so, and a missing page ends the process).
+    let h = unsafe { core::ptr::read_volatile(rt::abi::user::STACK_ARENA_END as *const u64) };
+    match rt::sys::event_signal(h, 0, 1 << 24).status {
+        0 => 0,
+        s => 10 - s,
+    }
+}
+
 fn file_mapper() -> i32 {
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
         return 1;

@@ -272,8 +272,8 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
-/// The `features` word of `process_start` (its sixth argument, HD5): it must be zero. The named bits are mechanisms this kernel does not have, and
-/// are refused with NOT_SUPPORTED; any other bit is INVALID_ARGS.
+/// The `features` word of `process_start` (its sixth argument, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
+/// NOT_SUPPORTED; `NO_BOOTSTRAP` (bit 3, OD238) is the one bit that does something; any other bit is INVALID_ARGS.
 pub mod start_features {
     /// Forward-edge control-flow integrity (landing pads).
     pub const LANDING_PADS: u64 = 1;
@@ -281,8 +281,14 @@ pub mod start_features {
     pub const SHADOW_STACK: u64 = 2;
     /// Pointer masking.
     pub const POINTER_MASKING: u64 = 4;
-    /// The named bits.
+    /// Start the process with no bootstrap channel (OD238, KERNEL-V1-SPEC's amendment of 2026-12-01 "starting a process whose handles were cloned"): the
+    /// `bootstrap` argument must be 0, no channel is made and no handle is inserted. A process whose handle table has held a handle (a clone made by
+    /// `process_clone_handles`) is started only with it, and its handles are the clone's.
+    pub const NO_BOOTSTRAP: u64 = 8;
+    /// The bits of mechanisms this kernel does not have (refused with NOT_SUPPORTED).
     pub const ALL: u64 = LANDING_PADS | SHADOW_STACK | POINTER_MASKING;
+    /// Every bit the call knows; any other bit is INVALID_ARGS.
+    pub const KNOWN: u64 = ALL | NO_BOOTSTRAP;
 }
 
 /// Modes of `process_clone_region` (its fourth argument, MM8).
