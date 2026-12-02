@@ -242,6 +242,10 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
     let rights_of = |w: &World, h: u64| w.handles.get(abi::Handle(h)).unwrap().rights;
     let plain = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
     assert_eq!(rights_of(&w, plain), Rights::VMO);
+    assert!(
+        rights_of(&w, plain).contains(Rights::RESIZE),
+        "T326: the creator's handle can resize and decommit"
+    );
     assert!(!rights_of(&w, plain).contains(Rights::COMMIT));
     let reserve = w
         .ok(

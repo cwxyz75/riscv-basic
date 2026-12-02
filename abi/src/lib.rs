@@ -115,7 +115,7 @@ pub mod rights {
         /// given the power to make things inside a job without the power to lift the job's limits.
         pub const SET_LIMITS: Rights = Rights(1 << 11);
         /// Every assigned right bit.
-        pub const ALL: Rights = Rights(0x3_ffff);
+        pub const ALL: Rights = Rights(0x7_ffff);
         /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
         /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
         pub const DMA: Rights = Rights(1 << 12);
@@ -132,6 +132,10 @@ pub mod rights {
         pub const IO_GRANT: Rights = Rights(1 << 16);
         /// Destroy a device domain (`iodomain_destroy`).
         pub const IO_DESTROY: Rights = Rights(1 << 17);
+        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
+        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
+        /// file behind its back. A duplicate has it only if its source had it.
+        pub const RESIZE: Rights = Rights(1 << 18);
         /// Not a right: "the same rights as the source", for duplicate and replace.
         pub const SAME: Rights = Rights(1 << 31);
 
@@ -149,7 +153,8 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::EXECUTE.0
-                | Self::MAP.0,
+                | Self::MAP.0
+                | Self::RESIZE.0,
         );
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0

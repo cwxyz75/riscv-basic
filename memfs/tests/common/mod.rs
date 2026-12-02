@@ -20,22 +20,9 @@ pub struct Fake {
     /// A stranger has the file's tail mapped: a shrink is refused.
     pub stranger_maps: bool,
     pub commits: usize,
-    /// A client with a writable handle has decommitted or resized a file's VMO: a write to a page nobody committed is an error, not a bug.
-    pub tampered: bool,
 }
 
 impl Fake {
-    /// What a client with a writable handle can do to a file's VMO: take a page, or change its size.
-    pub fn decommit(&mut self, v: usize, page: usize) {
-        self.tampered = true;
-        self.vmos[v].as_mut().unwrap().pages[page] = None;
-    }
-    pub fn resize(&mut self, v: usize, bytes: usize) {
-        self.tampered = true;
-        let vmo = self.vmos[v].as_mut().unwrap();
-        vmo.pages.resize_with(bytes / PAGE, || None);
-        vmo.size = bytes;
-    }
     pub fn live(&self) -> usize {
         self.vmos.iter().flatten().count()
     }
@@ -125,15 +112,11 @@ impl Vmos for Fake {
 
     fn write(&mut self, v: &usize, offset: usize, data: &[u8]) -> Result<(), StoreError> {
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
-        assert!(
-            self.tampered || offset + data.len() <= vmo.size,
-            "write past the end"
-        );
+        assert!(offset + data.len() <= vmo.size, "write past the end");
         for (i, b) in data.iter().enumerate() {
             let at = offset + i;
             let Some(page) = vmo.pages.get_mut(at / PAGE).and_then(|p| p.as_mut()) else {
-                assert!(self.tampered, "a write to a page nobody committed");
-                return Err(StoreError::NoMemory);
+                panic!("a write to a page nobody committed");
             };
             page[at % PAGE] = *b;
         }

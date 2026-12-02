@@ -4118,7 +4118,9 @@ impl Vmos {
             if !vmo.resizable {
                 return Err(VmoError::NotResizable);
             }
-            if !vmo.children.is_empty() {
+            // (T326: a VMO with children may grow, a child's window being fixed when it was made; it may not shrink, a child may read the pages that
+            // would go)
+            if !vmo.children.is_empty() && shrink_to.is_some_and(|new| new < vmo.pages) {
                 return Err(VmoError::HasChildren);
             }
         } else if end > vmo.pages || first > end {
@@ -4452,7 +4454,7 @@ impl Vmos {
     /// Change the size of a resizable VMO to `pages` (MM6). Growing changes the size only (nothing is committed; what a grown child can
     /// see of its parent stays what it saw). Shrinking gives back the committed pages past the new end (the caller has unmapped that
     /// range, as for `decommit`); a mapping that reaches past the new end keeps its length, and a touch beyond it is refused at the
-    /// fault. Refused for a VMO with children (`HasChildren`), as the spec says.
+    /// fault. A shrink is refused for a VMO with children (`HasChildren`); a growth is not (T326): a child's window is fixed when it is made.
     pub fn set_size<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,

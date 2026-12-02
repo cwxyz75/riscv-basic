@@ -280,30 +280,3 @@ fn the_vmo_store_and_the_heap_store_count_alike() {
         assert_eq!(a.read(fa, 0, 100_000), b.read(fb, 0, 100_000));
     }
 }
-
-#[test]
-fn a_client_that_decommits_or_resizes_the_vmo_does_not_break_the_file() {
-    // (a writable handle has no finer cut than WRITE: it can take pages and change the size; the file's pages are the server's)
-    let mut fs = paged_fs();
-    let f = file(&mut fs, b"f");
-    fs.write(f, 0, &vec![4u8; pages(3)]).unwrap();
-    let h = fs
-        .share_file(f, |st, file, len| st.share(file, len).copied())
-        .unwrap();
-    // a page taken: the next write puts it back (the client's loss reads as zeros)
-    fs.store_mut().vmos.decommit(h, 1);
-    fs.write(f, pages(1) as u64 + 10, b"new").unwrap();
-    let all = fs.read(f, 0, pages(3)).unwrap();
-    assert!(all[..4096].iter().all(|&b| b == 4));
-    assert_eq!(&all[4096 + 10..4096 + 13], b"new");
-    assert!(all[4096 + 13..2 * 4096].iter().all(|&b| b == 0));
-    assert!(all[2 * 4096..].iter().all(|&b| b == 4));
-    // the size changed under it: a write repairs it, a truncate and a growth put it right
-    fs.store_mut().vmos.resize(h, 4096);
-    fs.write(f, pages(2) as u64, b"tail").unwrap();
-    assert_eq!(fs.read(f, pages(2) as u64, 4), Ok(b"tail".to_vec()));
-    fs.store_mut().vmos.resize(h, pages(9));
-    fs.set_size(f, pages(2) as u64 + 1).unwrap();
-    fs.set_size(f, pages(4) as u64).unwrap();
-    check_paged_invariants(&fs, "after a client's changes");
-}

@@ -1094,7 +1094,7 @@ fn dma_publish<M: PhysMem>(
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
 fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64) -> Reply {
-    let rights = Rights((Rights::VMO.0 & !Rights::EXECUTE.0) | Rights::DMA.0);
+    let rights = Rights((Rights::VMO.0 & !(Rights::EXECUTE.0 | Rights::RESIZE.0)) | Rights::DMA.0);
     match ipc::vmo_object_create_with(
         o.objs,
         o.handles,

@@ -35,8 +35,8 @@ const POOL: Limits2 = Limits2 {
 const FILE_VMO_RIGHTS: u32 =
     Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
 /// The rights of the handle a client gets to a file's VMO from a connection that may write it (Q-PXM Q3): the read-only rights and WRITE, so a
-/// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages). WRITE also lets the holder decommit or resize
-/// the VMO (the rights have no finer cut); the store puts the file's pages back (`PagedStore::repair`).
+/// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages) and never RESIZE (T326, OD241: the client cannot take the
+/// file's pages with `vmo_decommit` or change its size with `vmo_set_size`; memfsd does that with its own handle, on `SetSize`).
 const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
 
 /// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`.

@@ -4724,6 +4724,32 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         Some(S::AccessDenied),
         "set_size needs WRITE"
     );
+    // T326 (OD241): WRITE is not enough, the handle needs RESIZE too, and a duplicate cannot gain it
+    ensure!(
+        Rights::VMO.contains(Rights::RESIZE),
+        "vmo_create's handle has RESIZE"
+    );
+    let no_resize = ok(
+        sys::handle_duplicate(v, Rights::VMO.0 & !Rights::RESIZE.0),
+        "a duplicate without RESIZE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_decommit(no_resize, 0, 4096)),
+        Some(S::AccessDenied),
+        "decommit needs RESIZE"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(no_resize, 4096)),
+        Some(S::AccessDenied),
+        "set_size needs RESIZE"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(no_resize, Rights::VMO.0)),
+        Some(S::AccessDenied),
+        "a duplicate of it cannot have RESIZE back"
+    );
+    sys::handle_close(no_resize);
     let fixed = vmo(2)?;
     ensure_eq!(
         st(sys::vmo_set_size(fixed, 4 * 4096)),
@@ -13029,6 +13055,28 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         Some(S::AccessDenied),
         "never COMMIT"
     );
+    // T326 (OD241): and never RESIZE: a client with a writable handle can change neither the size nor the pages of the file
+    ensure_eq!(
+        st(sys::vmo_decommit(wv, 0, 4096)),
+        Some(S::AccessDenied),
+        "never RESIZE: no decommit"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(wv, 4096)),
+        Some(S::AccessDenied),
+        "never RESIZE: no resize"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(wv, 1024 * 1024)),
+        Some(S::AccessDenied),
+        "never RESIZE: no growth"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
+        b"hi"[..],
+        "the file is as it was"
+    );
+    ensure_eq!(sys::vmo_get_size(ev).a1 as u64, 512 * 1024, "and its VMO");
     // the handle can be passed on but not made bigger than the connection's rights (a duplicate only narrows)
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -13075,6 +13123,80 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     root.close();
     sys::handle_close(mj);
     sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T326 (OD241, the child rule): a read-only client's PRIVATE child of a file's VMO does not stop the file from growing (a child's window is fixed when it
+/// is made, so a growth gives it nothing new; NT extends a file with views open), sees the file's later changes to the pages it has not written, and
+/// does stop it from shrinking (the child may still read the pages that would go) until the child is gone.
+fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut rw = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut ro = rw.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    rw.write(0, &alloc::vec![0x31u8; 2 * 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let child = ok(
+        sys::vmo_create_child(rv, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a read-only private child of the file's VMO",
+    )?
+    .a1 as u64;
+    // the file grows by four pages under it: no EBUSY any more
+    rw.write(5 * 4096, &alloc::vec![0x32u8; 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        sys::vmo_get_size(rv).a1 as u64,
+        6 * 4096,
+        "the file's VMO grew"
+    );
+    ensure_eq!(
+        sys::vmo_get_size(child).a1 as u64,
+        2 * 4096,
+        "the child's window is as it was"
+    );
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the child"
+    );
+    ensure_eq!(b[0], 0x31, "it holds the file's bytes");
+    // a change the file makes to a page the child has not written shows in the child (it is a view, not a snapshot)
+    rw.write(4096, b"\x33").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the child again"
+    );
+    ensure_eq!(b[0], 0x33, "and sees the file's later write");
+    // a shrink is refused while the child lives, and the file is as it was
+    ensure!(
+        rw.set_size(4096).is_err(),
+        "a truncate under a private child is refused"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
+        6 * 4096,
+        "the file is as it was"
+    );
+    sys::handle_close(child);
+    rw.set_size(4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
+        4096,
+        "and shrinks once the child is gone"
+    );
+    sys::handle_close(rv);
+    ro.close();
+    rw.close();
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    tmp.close();
+    root.close();
     Ok(())
 }
 
@@ -29599,6 +29721,10 @@ pub fn app_main() -> i32 {
         (
             "memfsd_get_vmo_answers_for_every_regular_file",
             memfsd_get_vmo_answers_for_every_regular_file,
+        ),
+        (
+            "memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking",
+            memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking,
         ),
         (
             "a_file_reads_the_same_through_read_write_and_a_shared_mapping",

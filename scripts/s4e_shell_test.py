@@ -818,10 +818,10 @@ def main():
     import posix_tests
     mm = [l.encode() for l in posix_tests.mmap_expected()]
     step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
-    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: EBUSY",
+    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: ok", b"shrink under a private mapping: EBUSY",
           b"errors: a directory EISDIR, an offset that overflows EOVERFLOW",
-          b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok"],
-         "mmap: a shared mapping lets its file grow; a private one does not until it is unmapped (Q-PXM-RESIZE's child case, T326's)")
+          b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok", b"shrink after it is unmapped: ok"],
+         "mmap: neither kind of mapping stops its file from growing; a private one stops it shrinking until it is unmapped (Q-PXM-RESIZE's child case, T326)")
     if posix_tests.fetched():
         pts = [l.encode() for l in posix_tests.pts_expected()]
         step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")

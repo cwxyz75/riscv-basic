@@ -3028,7 +3028,8 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         before + 4,
         "the whole size, charged at the call (OD192)"
     );
-    assert_eq!(rights_of(&w, c), Rights::VMO);
+    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
+    assert_eq!(rights_of(&w, c), Rights(Rights::VMO.0 & !Rights::RESIZE.0));
     w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
     put(&mut w, 2, VA, 9);
@@ -3136,4 +3137,158 @@ fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
     );
+}
+
+/// T326 (OD241): `vmo_set_size` and `vmo_decommit` need the RESIZE right as well as WRITE, whatever the VMO's kind. WRITE alone, as a file server's
+/// writable handle has, changes neither the size nor the pages; the full handle does.
+#[test]
+fn set_size_and_decommit_need_the_resize_right() {
+    let (mut w, _) = world();
+    assert!(Rights::VMO.contains(Rights::RESIZE) && Rights::ALL.contains(Rights::RESIZE));
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    for reserve in [false, true] {
+        let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, reserve);
+        w.vmos.set_resizable(id);
+        w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+        assert!(
+            rights_of(&w, v).contains(Rights::RESIZE),
+            "the creator's handle"
+        );
+        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::RESIZE.0)).0;
+        let resize_only = narrow(&mut w, v, Rights(Rights::RESIZE.0 | Rights::MAP.0)).0;
+        for h in [write_only, resize_only] {
+            assert_eq!(
+                w.err(nr::VMO_SET_SIZE, [h, 8 * 4096, 0, 0, 0, 0]),
+                Status::AccessDenied,
+                "reserve={reserve}: a resize needs WRITE and RESIZE"
+            );
+            assert_eq!(
+                w.err(nr::VMO_DECOMMIT, [h, 0, 4096, 0, 0, 0]),
+                Status::AccessDenied,
+                "reserve={reserve}: so does a decommit"
+            );
+        }
+        assert_eq!(w.vmos.pages(id), Some(4), "nothing changed");
+        assert_eq!(w.vmos.committed_pages(id), Some(4), "nothing was taken");
+        w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+        assert_eq!(w.vmos.committed_pages(id), Some(3));
+        w.ok(nr::VMO_SET_SIZE, [v, 8 * 4096, 0, 0, 0, 0]);
+        assert_eq!(w.vmos.pages(id), Some(8));
+    }
+}
+
+/// T326 (OD241): a child's handle has RESIZE only if the handle it was made from had it (a file server's handle has not, so a client's private
+/// copy of a file cannot be resized or decommitted by a handle that was never given the right); a read-only child's handle has no WRITE and no RESIZE.
+#[test]
+fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
+    let (mut w, _) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    let no_resize = Rights(Rights::VMO.0 & !Rights::RESIZE.0);
+    let src = narrow(&mut w, v, no_resize).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [src, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(rights_of(&w, c.unwrap()), no_resize);
+    // PRIVATE | WRITABLE from a handle with READ only: writable, and still no RESIZE
+    let read = narrow(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0)).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [
+            read,
+            0,
+            4 * 4096,
+            0,
+            abi::child_flags::PRIVATE | abi::child_flags::WRITABLE,
+            0,
+        ],
+    );
+    let r = rights_of(&w, c.unwrap());
+    assert!(
+        r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        "{r:?}"
+    );
+    // a read-only child of a handle that has everything: no WRITE, no RESIZE
+    let ro = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::WRITE.0)).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let r = rights_of(&w, c.unwrap());
+    assert!(
+        !r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        "{r:?}"
+    );
+    // and from the full handle: every VMO right, RESIZE among them
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(rights_of(&w, c.unwrap()), Rights::VMO);
+}
+
+/// T326 (the child rule, NT's: a view or a section extended while it is mapped is fine, a file cannot be truncated under a mapping): a VMO that has
+/// children may grow, since a child's window is fixed when it is made and growth gives it nothing new to see; it may not shrink, since the child
+/// may still read the pages that would go (`BAD_STATE`, nothing changed).
+#[test]
+fn a_vmo_with_children_may_grow_and_may_not_shrink() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.set_resizable(id);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    put(&mut w, 1, VA + 3 * 4096, 8);
+    let (child, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let child = child.unwrap();
+    let cid = {
+        let e = w.procs[&1].handles.get(abi::Handle(child)).unwrap();
+        match w.objs.get(e.obj) {
+            Some(ipc::KObj::Vmo(i)) => *i,
+            _ => panic!("a VMO"),
+        }
+    };
+    w.ok(nr::PROCESS_MAP, [ph, child, VA, 0, 4 * 4096, W | R]);
+    assert_eq!(byte(&mut w, 2, VA), 7);
+    // growing: the source is larger, the child is as it was, and sees the source's pages as before
+    w.ok(nr::VMO_SET_SIZE, [v, 8 * 4096, 0, 0, 0, 0]);
+    assert_eq!((w.vmos.pages(id), w.vmos.pages(cid)), (Some(8), Some(4)));
+    put(&mut w, 1, VA, 9);
+    assert_eq!(
+        byte(&mut w, 2, VA),
+        9,
+        "the child still sees the source's later writes"
+    );
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
+    // the new pages are the source's alone: mapped past the old end, they are zeros and the child has none of them
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v, VA + 0x10_0000, 0, 8 * 4096, W | R],
+    );
+    put(&mut w, 1, VA + 0x10_0000 + 5 * 4096, 5);
+    assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 5 * 4096), 5);
+    assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 4 * 4096), 0);
+    assert_eq!(w.vmos.pages(cid), Some(4), "the child's window is fixed");
+    // a write by the child is its own and the source does not see it
+    put(&mut w, 2, VA + 4096, 3);
+    assert_eq!(byte(&mut w, 1, VA + 4096), 0);
+    // shrinking is refused while a child exists, whatever the new size, and changes nothing
+    for bytes in [7 * 4096, 4 * 4096, 4096] {
+        assert_eq!(
+            w.err(nr::VMO_SET_SIZE, [v, bytes, 0, 0, 0, 0]),
+            Status::BadState,
+            "{bytes}"
+        );
+    }
+    assert_eq!(w.vmos.pages(id), Some(8));
+    // growing again, and a no-change call, are still fine
+    w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
+    assert_eq!(w.vmos.pages(id), Some(16));
+    assert_eq!(w.vmos.pages(cid), Some(4));
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
 }
