@@ -42,12 +42,9 @@ fn commit_wake_with(sync: bool) {
     crate::bkl::ensure(|| commit_wake_held(sync));
 }
 
-/// The level the pressure objects show (T320): the level the ledger and the leaf noted, as of the last commit that brought the objects up to date.
-static PRESSURE_SHOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
-/// Has the machine's memory-pressure level moved since the objects were last brought up to date (two loads of one word each, no lock)?
+/// Has the machine's memory-pressure level moved since the objects were last brought up to date (two loads, no lock)? (T320)
 fn pressure_moved() -> bool {
-    crate::ledger::PRESSURE.level() as u8 != PRESSURE_SHOWN.load(Ordering::Acquire)
+    crate::ledger::PRESSURE.moved()
 }
 
 fn commit_wake_held(sync: bool) {
@@ -57,10 +54,11 @@ fn commit_wake_held(sync: bool) {
         let UserState { objs, waits, .. } = s;
         // (T320) the pressure objects follow the level the ledger and the leaf noted: the update logs the objects whose level changed as touched, so the
         // commit below wakes their waiters, once per change. No lock of the ledger or the frames is taken: the level is one atomic word.
-        let level = crate::ledger::PRESSURE.level();
-        if level as u8 != PRESSURE_SHOWN.load(Ordering::Acquire) {
+        let cell = &crate::ledger::PRESSURE;
+        let level = cell.level();
+        if level != cell.shown() {
             ipc::sync_pressure_signals(objs, level);
-            PRESSURE_SHOWN.store(level as u8, Ordering::Release);
+            cell.set_shown(level);
         }
         // bindings made through a handle that was just removed end (L21c); the ports they leave are touched, so the commit below looks at them
         let gone = objs.take_gone();

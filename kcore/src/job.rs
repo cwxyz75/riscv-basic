@@ -444,6 +444,12 @@ impl Jobs {
         self.note_pressure();
     }
 
+    /// The level the pressure objects show (a new object starts at it: `kcore::pressure::PressureCell::shown`).
+    pub fn pressure_shown(&self) -> crate::pressure::Level {
+        self.pressure
+            .map_or(crate::pressure::Level::Normal, |c| c.shown())
+    }
+
     /// The level of memory pressure now (`Normal` where no cell is set).
     pub fn pressure_level(&self) -> crate::pressure::Level {
         self.pressure
@@ -807,7 +813,7 @@ impl Jobs {
         }
         self.apply(id, r, n);
         self.charges = self.charges.wrapping_add(1);
-        if r == Resource::Pages {
+        if matches!(r, Resource::Pages | Resource::Threads) {
             self.note_pressure();
         }
         Ok(())
@@ -1001,7 +1007,7 @@ impl Jobs {
             *slot = slot.saturating_sub(n);
             cur = rec.parent;
         }
-        if r == Resource::Pages {
+        if matches!(r, Resource::Pages | Resource::Threads) {
             self.note_pressure();
         }
     }

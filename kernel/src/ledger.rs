@@ -349,13 +349,13 @@ fn set_commit_limit(t: &Terms) {
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);
     // (T320) the pressure level's marks come from the RAM, and the ledger notes its free commit in the cell from now on; the leaf notes its free
     // frames in it at every change of its count (`kmem::with_leaf`), above the reserve set just below
+    RESERVE.store(reserve, Ordering::Relaxed);
     PRESSURE.set_thresholds(kcore::pressure::Thresholds::for_ram(total));
     {
         let mut j = kmem::jobs();
         j.jobs().set_pressure(&PRESSURE);
         j.jobs().set_commit_limit(t.committed + room);
     }
-    RESERVE.store(reserve, Ordering::Relaxed);
     kmem::set_tight_marks(reserve, harts);
     kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }

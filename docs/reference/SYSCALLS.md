@@ -433,7 +433,7 @@ reaches the mark and a quarter of it more, CRITICAL likewise (at least one page 
 credit and change of the limit (`Jobs`, under the lock the change holds) and the leaf allocator at every change of its free count: one store, and no lock beyond the
 ones those paths already hold (INVARIANTS LN1). The object's signals follow at the **next wake commit** (`commit_wake`, after every call and wherever a signal can
 change), which takes only the object lock and reads the cell: a change moves every object once, and a level that came and went between two commits is not seen. A
-new object starts at the level the ledger is at. `debug_stat` 280 to 286 read the level, its four marks, the available memory and the number of changes.
+new object starts at the level the other objects show (the cell's `shown` word, set by the commit), so the next commit's comparison is exact. `debug_stat` 280 to 286 read the level, its four marks, the available memory and the number of changes.
 The kernel only reports: there is no killer, and what is done about LOW and CRITICAL is a user service's (`memd`, T322).
 
 Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource); ACCESS_DENIED (no MANAGE); QUOTA (the job's objects or the handle table); NO_MEMORY (the registry

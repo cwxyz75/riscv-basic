@@ -293,3 +293,34 @@ fn the_ledger_notes_every_change_of_the_commit() {
     // a ledger with no cell is always NORMAL
     assert_eq!(Jobs::new().pressure_level(), Level::Normal);
 }
+
+/// Two writers (the ledger under `JOBS`, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
+/// (the review's interleaving: a settle that read old inputs must not leave a stale level behind).
+#[test]
+fn two_writers_leave_the_level_the_function_says() {
+    for round in 0..200u64 {
+        let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+        let t = Thresholds::for_ram(65_536);
+        cell.set_thresholds(t);
+        let (a, b) = (
+            std::thread::spawn(move || {
+                let mut r = Rng::new(round + 1);
+                for _ in 0..2000 {
+                    cell.note_room(if r.chance(50) { 100 } else { 60_000 });
+                }
+                cell.note_room(if round % 2 == 0 { 100 } else { 60_000 });
+            }),
+            std::thread::spawn(move || {
+                let mut r = Rng::new(round + 77);
+                for _ in 0..2000 {
+                    cell.note_frames(if r.chance(50) { 200 } else { 60_000 });
+                }
+                cell.note_frames(if round % 3 == 0 { 200 } else { 60_000 });
+            }),
+        );
+        a.join().unwrap();
+        b.join().unwrap();
+        let want = next_level(&t, cell.level(), cell.available());
+        assert_eq!(cell.level(), want, "round {round}: a stale level");
+    }
+}

@@ -169,6 +169,12 @@ pub struct PressureCell {
     level: AtomicU8,
     /// How many times the level has changed since the cell was made.
     changes: AtomicU64,
+    /// Bumped by every change of an input, after its store: a settle that finds it moved while it worked starts again (so a settle that read old inputs
+    /// can never leave a stale level behind).
+    seq: AtomicU64,
+    /// The level the pressure objects show (the kernel's wake commit, under the object lock, brings them to the level and sets this): an object made
+    /// between two commits starts at this level, so the next commit's comparison with `level` is exact.
+    shown: AtomicU8,
 }
 
 impl Default for PressureCell {
@@ -185,6 +191,8 @@ impl PressureCell {
             frames: AtomicU64::new(UNKNOWN),
             level: AtomicU8::new(Level::Normal as u8),
             changes: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            shown: AtomicU8::new(Level::Normal as u8),
         }
     }
 
@@ -210,14 +218,35 @@ impl PressureCell {
 
     /// The ledger's free commit changed: a store of one word, then the level is settled.
     pub fn note_room(&self, free_commit: u64) {
-        self.room.store(free_commit, Ordering::Relaxed);
-        self.settle();
+        if self.room.load(Ordering::Relaxed) != free_commit {
+            self.room.store(free_commit, Ordering::Relaxed);
+            self.seq.fetch_add(1, Ordering::AcqRel);
+            self.settle();
+        }
     }
 
     /// The allocator's free frames above the reserve changed.
     pub fn note_frames(&self, free_frames: u64) {
-        self.frames.store(free_frames, Ordering::Relaxed);
-        self.settle();
+        if self.frames.load(Ordering::Relaxed) != free_frames {
+            self.frames.store(free_frames, Ordering::Relaxed);
+            self.seq.fetch_add(1, Ordering::AcqRel);
+            self.settle();
+        }
+    }
+
+    /// The level the objects show now.
+    pub fn shown(&self) -> Level {
+        Level::from_u8(self.shown.load(Ordering::Acquire))
+    }
+
+    /// The objects were brought to `l`.
+    pub fn set_shown(&self, l: Level) {
+        self.shown.store(l as u8, Ordering::Release);
+    }
+
+    /// Has the level moved since the objects were brought up to date?
+    pub fn moved(&self) -> bool {
+        self.level.load(Ordering::Acquire) != self.shown.load(Ordering::Acquire)
     }
 
     /// The level now (a load of one word).
@@ -238,22 +267,26 @@ impl PressureCell {
         self.changes.load(Ordering::Relaxed)
     }
 
-    /// Recompute the level from the inputs now stored. Lock-free: a writer's store comes before its own settle, so the last writer's settle sees every
-    /// store made before it, and the compare-and-swap keeps two settles from undoing one another's step with a stale reading of the previous level.
+    /// Recompute the level from the inputs now stored. Lock-free: every input store is followed by a bump of `seq` and then a settle; a settle that sees
+    /// `seq` move while it worked (another writer stored an input it may have missed, or moved the level under its compare-and-swap) goes round again,
+    /// so at quiescence the level is what the function says of the inputs.
     fn settle(&self) {
         loop {
+            let s = self.seq.load(Ordering::Acquire);
             let t = self.thresholds();
             let prev = self.level.load(Ordering::Acquire);
             let now = next_level(&t, Level::from_u8(prev), self.available()) as u8;
-            if now == prev {
-                return;
-            }
-            if self
-                .level
-                .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+            if now != prev {
+                if self
+                    .level
+                    .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
                 self.changes.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.seq.load(Ordering::Acquire) == s {
                 return;
             }
         }

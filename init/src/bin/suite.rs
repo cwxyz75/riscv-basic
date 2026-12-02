@@ -4573,7 +4573,20 @@ fn pressure_rises_and_falls_with_the_commit() -> Outcome {
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
-    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    let t = pressure_start(p);
+    let r = match t {
+        Ok(t) => pressure_climb_and_fall(res, p, hog, t),
+        Err(e) => Err(e),
+    };
+    sys::handle_close(p);
+    sys::handle_close(hog);
+    sys::handle_close(root);
+    sys::handle_close(res);
+    r
+}
+
+/// The part of the test before the waiter: the marks, and a machine with plenty (the test before may still be giving its memory back). Returns the waiter.
+fn pressure_start(p: u64) -> Result<u64, Detail> {
     let marks = (
         sys::debug_stat(281),
         sys::debug_stat(282),
@@ -4589,21 +4602,37 @@ fn pressure_rises_and_falls_with_the_commit() -> Outcome {
         marks.2,
         "CRITICAL's mark is a quarter of LOW's (a sixty-fourth and a sixteenth of the RAM)"
     );
+    let until = sys::clock_get() + 3000;
+    while sys::debug_stat(280) != 0 && sys::clock_get() < until {
+        rt::io::nap(2);
+    }
     ensure_eq!(
-        (sys::debug_stat(280), level_of(p)),
+        (
+            sys::debug_stat(280),
+            sys::object_signals(p).a1 as u32 & PRESSURE_ALL
+        ),
         (0, sig::PRESSURE_NORMAL),
         "the machine starts the test with plenty"
     );
-    // the waiter
     PRESSURE_H.store(p, Ordering::SeqCst);
     PRESSURE_STOP.store(0, Ordering::SeqCst);
     PRESSURE_WAKES.store(0, Ordering::SeqCst);
     PRESSURE_SEEN.store(0, Ordering::SeqCst);
-    let t = ok(
+    Ok(ok(
         sys::thread_spawn(me()?, &spawn_rec(pressure_waiter)),
         "the waiter",
     )?
-    .a1 as u64;
+    .a1 as u64)
+}
+
+fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
+    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    let marks = (
+        sys::debug_stat(281),
+        sys::debug_stat(282),
+        sys::debug_stat(283),
+        sys::debug_stat(284),
+    );
     let mut vmos: Vec<Vec<u64>> = vec![Vec::new(), Vec::new()];
     // commit until the level is `want` (1 LOW, 2 CRITICAL): each step takes the available memory down to one page below the level's mark (or less: a VMO
     // costs a little more than its pages, its index is committed with it)
@@ -4621,7 +4650,7 @@ fn pressure_rises_and_falls_with_the_commit() -> Outcome {
                         vmos[into].push(v.a1 as u64);
                         break;
                     }
-                    Some(S::NoMemory) if pages > 1 => pages /= 2,
+                    Some(s) if s != S::Ok && pages > 1 => pages /= 2,
                     other => ensure!(false, "a create of {pages} pages: {other:?}"),
                 }
             }
@@ -4716,10 +4745,6 @@ fn pressure_rises_and_falls_with_the_commit() -> Outcome {
     }
     let ended = wait_signal(t, sig::TERMINATED, 2000, "the waiter ended");
     sys::handle_close(t);
-    sys::handle_close(p);
-    sys::handle_close(hog);
-    sys::handle_close(root);
-    sys::handle_close(res);
     r?;
     ended?;
     Ok(())

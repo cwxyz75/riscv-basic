@@ -2813,7 +2813,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
-    let level = jobs.pressure_level();
+    let level = jobs.pressure_shown();
     let job = caller.job;
     ipc::pressure_object_create_in(
         objs,

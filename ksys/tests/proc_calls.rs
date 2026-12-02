@@ -744,6 +744,10 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         "WAIT, DUPLICATE and TRANSFER only"
     );
     assert!(!entry.rights.contains(Rights::MANAGE) && !entry.rights.contains(Rights::INSPECT));
+    fn sync(w: &mut W, cell: &PressureCell) {
+        ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+        cell.set_shown(w.jobs.pressure_level());
+    }
     let sig = |w: &W, h: u64| {
         let e = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
         ipc::signals_of_object(&w.objs, e.obj).unwrap()
@@ -758,14 +762,14 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         "the object follows at the commit, not before"
     );
     let _ = w.objs.take_dirty();
-    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    sync(&mut w, cell);
     assert_eq!(sig(&w, h), abi::signals::PRESSURE_LOW);
     assert!(
         w.objs.has_pending(),
         "the change is logged: the wait table looks at the object"
     );
     let _ = w.objs.take_dirty();
-    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    sync(&mut w, cell);
     assert!(
         !w.objs.has_pending(),
         "no change, no touch: a waiter wakes once per change"
@@ -797,7 +801,7 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     assert_eq!(sig(&w, h2), abi::signals::PRESSURE_LOW);
     // CRITICAL, then everything given back
     w.jobs.charge(JobId::ROOT, Resource::Pages, 47).unwrap();
-    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    sync(&mut w, cell);
     assert_eq!(
         (sig(&w, h), sig(&w, h2)),
         (
@@ -806,7 +810,7 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         )
     );
     w.jobs.credit(JobId::ROOT, Resource::Pages, 939 + 47);
-    ipc::sync_pressure_signals(&mut w.objs, w.jobs.pressure_level());
+    sync(&mut w, cell);
     assert_eq!(
         (sig(&w, h), sig(&w, h2)),
         (abi::signals::PRESSURE_NORMAL, abi::signals::PRESSURE_NORMAL)
