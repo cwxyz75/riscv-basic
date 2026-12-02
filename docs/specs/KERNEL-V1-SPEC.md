@@ -707,3 +707,9 @@ Q6 (COMMIT is opt-in through RESERVE: the handle `vmo_create` returns carries CO
 
 1. **Section 4.4, `pager_create_vmo`.** The call takes a **flags** argument, `pager_create_vmo(pager, key, bytes, flags)`; flag **RESIZABLE** makes the VMO resizable, as `vmo_create`'s RESIZABLE does (the handle carries the RESIZE right). Flags other than RESIZABLE are refused (INVALID_ARGS). Without the flag the VMO cannot change size, as before.
 2. **Section 3.5, the `vmo_set_size` row.** A resizable pager VMO may be resized by a holder of RESIZE. A shrink drops the pages past the new end, supplied or not, and unmaps them from every mapping; this is the pager's own act (the exemption of V4 for a pager's decommit extends to it). A pager request outstanding for a dropped page is cancelled. A growth adds absent pages.
+
+## Amendment 2026-12-02: a pager's dirty tracking is by write protection (Q-PXM-DIRTYBIT; OD249) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-02, answering Q-PXM-DIRTYBIT with "I am fine with the engineer's rec"); an agent may not amend a spec without it.**
+
+The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's reserved dirty-tracking extension say a page becomes dirty through the fault the hardware's Svade rule raises for a leaf with D clear. That parenthesis is replaced by: **the store page fault on a leaf with W clear.** A clean page of a pager's VMO is mapped read-only; the first store faults, and the kernel marks the page dirty and maps it writable; a `vmo_write` and the kernel's own copies mark it dirty too. A writeback begin write-protects the mappings again. The hardware D bit is not read. The observable states (clean at supply, dirty after a store or `vmo_write`, in transit during writeback) are unchanged.
