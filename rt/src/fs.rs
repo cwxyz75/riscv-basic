@@ -77,21 +77,57 @@ impl Stopped {
     }
 }
 
+/// The top 16 bits of every transaction id this process uses, once it has taken part in a `fork` (0 before): a process that shares a connection with
+/// another numbers its requests in a range of its own, so the two never wait for the same id. Views of a connection then take 256 ids each (`view_step`).
+pub static TXID_PREFIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// How far apart the first ids of two views of one connection are.
+pub fn view_step() -> u32 {
+    if TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        1 << 8
+    } else {
+        1 << 12
+    }
+}
+
 pub struct Fs {
     pub ch: u64,
     txid: u32,
+    /// The last request left (a `channel_call` refused before that moved nothing).
+    sent: bool,
 }
 
 impl Fs {
     /// Wrap a connection (the channel end the server bound to a node).
     pub fn new(ch: u64) -> Fs {
-        Fs { ch, txid: 0 }
+        Fs {
+            ch,
+            txid: 0,
+            sent: false,
+        }
     }
 
     /// Wrap a connection, numbering requests from `txid`: several short-lived views of one shared
     /// connection must not reuse numbers, or a late reply to one would pass for the answer to the next.
     pub fn new_at(ch: u64, txid: u32) -> Fs {
-        Fs { ch, txid }
+        Fs {
+            ch,
+            txid,
+            sent: false,
+        }
+    }
+
+    /// After a `fork` the child holds this connection too: its requests are numbered from a range of its own (`prefix` in the top 16 bits, the low
+    /// 16 bits as they were), so that the two processes never wait for the same transaction id.
+    pub fn rebase_txid(&mut self, prefix: u32) {
+        self.txid = (prefix << 16) | (self.txid & 0xffff);
+    }
+
+    fn next_txid(&mut self) -> u32 {
+        let n = self.txid.wrapping_add(1);
+        let p = TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed);
+        self.txid = if p != 0 { (p << 16) | (n & 0xffff) } else { n };
+        self.txid
     }
 
     /// Send one raw request (with an optional handle) and read its reply.
@@ -106,9 +142,9 @@ impl Fs {
         payload: &[u8],
         send: Option<u64>,
     ) -> Result<Answer, i32> {
-        self.txid = self.txid.wrapping_add(1);
+        let txid = self.next_txid();
         let req = Request {
-            txid: self.txid,
+            txid,
             op,
             flags,
             rights,
@@ -118,36 +154,70 @@ impl Fs {
         }
         .encode()
         .map_err(|_| abi::status::Status::TooBig.code())?;
+        // One `channel_call` (the kernel picks the reply with this request's transaction id out of the channel and leaves any other for its
+        // reader): a connection may be held by two processes after a `fork` (S11-FORK), and each must get its own reply.
         let hs = [send.unwrap_or(0)];
         let n = usize::from(send.is_some());
-        let w = sys::channel_write(self.ch, req.as_ptr(), req.len(), hs.as_ptr(), n);
-        if w.status != 0 {
-            // a failed write moves nothing: the endpoint we meant to send is still ours
-            if let Some(h) = send {
-                sys::handle_close(h);
+        let r = self.exchange(&req, &hs[..n], REPLY_TIMEOUT / 2);
+        // A failed call before anything was sent moves nothing: the endpoint we meant to send is still ours (and is closed here, as a refused
+        // write always did). A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no
+        // reply in half the time is sent again, once, with the same id and the retry mark and without its handle (which went with the first and
+        // cannot go twice): the server answers a request it already did with the first outcome and does nothing twice (OD189).
+        match r {
+            Err(e) if !self.sent => {
+                if let Some(h) = send {
+                    sys::handle_close(h);
+                }
+                Err(e)
             }
-            return Err(w.status);
-        }
-        // A request that needs an id (and only one: repeating any other would only make the server do it twice) that gets no reply in
-        // half the time is sent again, once, with the same id and the retry mark and without its
-        // handle (which went with the first and cannot go twice): the server answers a request it already did with the first
-        // outcome and does nothing twice (OD189). A reply to the first that was only late is read as the answer; the second one,
-        // if the server sends it, is discarded as stale by the next call.
-        match self.read_reply_within(REPLY_TIMEOUT / 2) {
             Err(e)
                 if e == abi::status::Status::TimedOut.code()
                     && proto::file::request_key(&req).is_some_and(|k| k.track) =>
             {
                 let again = proto::retry::marked(&req);
-                let w =
-                    sys::channel_write(self.ch, again.as_ptr(), again.len(), core::ptr::null(), 0);
-                if w.status != 0 {
-                    return Err(w.status);
-                }
-                self.read_reply_within(REPLY_TIMEOUT / 2)
+                self.exchange(&again, &[], REPLY_TIMEOUT / 2)
             }
             r => r,
         }
+    }
+
+    /// Send `req` (with `hs` handles) and wait up to `ticks` for the reply with its transaction id: `channel_call`. `self.sent` says whether the
+    /// request left (a refusal before that moves nothing).
+    fn exchange(&mut self, req: &[u8], hs: &[u64], ticks: u64) -> Result<Answer, i32> {
+        let mut buf = alloc::vec![0u8; file::MAX_MESSAGE];
+        let mut got = [0u64; 1];
+        let args = crate::CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: hs.as_ptr() as u64,
+            req_nbytes: req.len() as u32,
+            req_nhandles: hs.len() as u32,
+            rep_bytes: buf.as_mut_ptr() as u64,
+            rep_handles: got.as_mut_ptr() as u64,
+            rep_max_bytes: buf.len() as u32,
+            rep_max_handles: 1,
+            deadline: sys::clock_get() + ticks,
+        };
+        let r = sys::channel_call(self.ch, &args);
+        // (TIMED_OUT, PEER_CLOSED and a killed wait come after the request was queued; the others, before)
+        self.sent = r.status == 0
+            || r.status == abi::status::Status::TimedOut.code()
+            || r.status == abi::status::Status::PeerClosed.code();
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        let reply = file::decode_reply(&buf[..r.a1]).map_err(|_| -4)?;
+        let Reply {
+            txid: _,
+            status,
+            a,
+            payload,
+        } = reply;
+        Ok(Answer {
+            status,
+            a,
+            payload: payload.to_vec(),
+            handle: (r.a2 == 1).then_some(got[0]),
+        })
     }
 
     /// Read the reply to the last request. A reply to an *earlier* request (one that arrived after

@@ -26036,6 +26036,181 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
     Ok(())
 }
 
+/// S11-FORK: `ctest fork <case>` (`libc/tests/c/fork.c`) in a job of its own, with a scratch filesystem for its files. `extra_pages` is the room the job has
+/// beyond the program's own (`u64::MAX`: no limit). The program's exit code is returned; the job must be empty and every page it was charged given back
+/// once the program and every process it forked are gone (a child left behind ends with its parent).
+fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let pages = if extra_pages == u64::MAX {
+        u64::MAX
+    } else {
+        image_footprint(&image)? + extra_pages
+    };
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[slash.ch, dot.ch], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
+    job_settled(j, 0, 0)?;
+    job_is(j, 1, 0)?;
+    job_is(j, 2, 0)?;
+    job_is(j, 8, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    Ok(code)
+}
+
+/// S11-FORK: a child sees the parent's memory as it was at the call (data, heap, stack, a private mapping), writes it privately, and neither sees the
+/// other's writes after; `pthread_atfork` handlers run once each in their process; a child can fork again and its allocator works.
+fn fork_children_see_a_snapshot_and_write_privately() -> Outcome {
+    let code = ctest_fork_case(b"snapshot", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork snapshot exits 0 (1-4: setup, 5: the handlers, 6: a child write reached the parent, 7/8/9: a second or nested fork, 100 plus a code: the child's check; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: a `MAP_SHARED|MAP_ANONYMOUS` mapping is one memory for the parent and the child, in both directions.
+fn a_shared_anonymous_mapping_is_shared_after_fork() -> Outcome {
+    let code = ctest_fork_case(b"shared", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork shared exits 0");
+    Ok(())
+}
+
+/// S11-FORK: parent and child share a descriptor's offset (a read or a seek by one moves the other's), and a close in the child is not the parent's.
+fn fork_shares_file_offsets() -> Outcome {
+    let code = ctest_fork_case(b"offsets", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork offsets exits 0 (4/7/9: a child's check failed, 5: the child's read did not move our offset, 8: its seek did not, 10: its close closed ours)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: children killed while blocked and while running, and one left behind when its parent ends, leave nothing: the job is empty and has every
+/// page, thread and kernel byte back.
+fn killing_a_fork_child_leaks_nothing() -> Outcome {
+    let code = ctest_fork_case(b"killed", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork killed exits 0");
+    Ok(())
+}
+
+/// S11-FORK (SCHED-SMP-SPEC 5.9): a process with a second thread is refused `fork` with `ENOSYS`, and forks again once the thread is gone.
+fn fork_in_a_threaded_process_is_refused() -> Outcome {
+    let code = ctest_fork_case(b"threaded", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork threaded exits 0");
+    Ok(())
+}
+
+/// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
+/// memory is given back the fork works.
+fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
+    let code = ctest_fork_case(b"limit", 2048)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork limit exits 0 (1: no mapping, 2: a fork the job cannot pay for was not ENOMEM, 3: the parent lost its pages, 4: munmap, 5: no fork once the memory was back, 6: that child)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
+/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
+/// here and not in the shell test because a program the launcher starts has a job of one process (S4-SPEC 4.5b), which a `fork` has no room in; the
+/// job here has no limits. The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
+fn open_posix_fork_cases_match_the_host() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (out_mine, out_theirs) = socket()?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"pts".to_vec(), b"fork".to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p =
+        rt::spawn::spawn_in(&image, &bytes, &[out_theirs, slash.ch, dot.ch], j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(p, 120_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    job_settled(j, 0, 0)?;
+    job_is(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
+    ensure_eq!(
+        code,
+        0,
+        "ctest pts fork exits 0 (99: the stub or the sources are not fetched)"
+    );
+    let want = include_str!("../../../libc/tests/c/pts.fork.expected");
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        if g != w {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("line {}: got {g:?}, the host printed {w:?}", n + 1),
+            );
+            return Err(d);
+        }
+    }
+    ensure_eq!(
+        got.lines().count(),
+        want.lines().count(),
+        "the transcript has the host's number of lines"
+    );
+    Ok(())
+}
+
 /// Where `split_stack_probe` found its stack: (base, bytes), and 1 when it split it.
 static SPLIT_STACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -29939,6 +30114,34 @@ pub fn app_main() -> i32 {
             partial_munmap_gives_the_pages_back,
         ),
         ("a_split_thread_stack_is_freed", a_split_thread_stack_is_freed),
+        (
+            "open_posix_fork_cases_match_the_host",
+            open_posix_fork_cases_match_the_host,
+        ),
+        (
+            "fork_children_see_a_snapshot_and_write_privately",
+            fork_children_see_a_snapshot_and_write_privately,
+        ),
+        (
+            "a_shared_anonymous_mapping_is_shared_after_fork",
+            a_shared_anonymous_mapping_is_shared_after_fork,
+        ),
+        (
+            "fork_shares_file_offsets",
+            fork_shares_file_offsets,
+        ),
+        (
+            "killing_a_fork_child_leaks_nothing",
+            killing_a_fork_child_leaks_nothing,
+        ),
+        (
+            "fork_in_a_threaded_process_is_refused",
+            fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",
+            a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing,
+        ),
         (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
             a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,

@@ -27,6 +27,14 @@ const STACK_BYTES: u64 = 256 * 1024;
 /// program's image or the system library, which are placed at random, T272).
 const MAIN_STACK_BYTES: u64 = 1024 * 1024;
 
+/// Threads this library made that have not ended (the main thread is not counted): a `fork` is refused while there is one.
+static OTHER_THREADS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the process has only its main thread (the `fork` shim's test).
+pub fn single_threaded() -> bool {
+    OTHER_THREADS.load(Ordering::SeqCst) == 0
+}
+
 const EXITED: u32 = 1;
 const DETACHED: u32 = 2;
 
@@ -182,6 +190,9 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     if old & DETACHED != 0 {
         drop(Box::from_raw(t));
     }
+    // (counted until the last thing this thread does with the heap: `fork` is refused while it counts; the kernel's end of the thread, which frees its
+    // stack, is the next instruction, and `fork` tries again if it lands in between)
+    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
     rt::sys::thread_exit(0)
 }
 
@@ -234,9 +245,11 @@ pub unsafe extern "C" fn pthread_create(
         ..Default::default()
     };
     let me = rt::sys::process_self().a1 as u64;
+    OTHER_THREADS.fetch_add(1, Ordering::SeqCst);
     let r = rt::sys::thread_spawn(me, &rec);
     rt::sys::handle_close(me);
     if r.status != 0 {
+        OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
         drop(Box::from_raw(t));
         *out = 0;
         return EAGAIN;
@@ -562,6 +575,36 @@ pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut Cond) -> c_int {
 }
 
 // ---- once and keys ----
+
+/// Cancellation is not supported (`pthread_cancel` does not exist): a thread's cancelability is only kept and handed back, as POSIX's calls
+/// ask, so that code which disables cancellation around a critical section (the Open POSIX tests' trace function) runs. Per thread would need
+/// the TCB; with nothing that cancels, the process's one value says the same.
+static CANCEL_STATE: AtomicU32 = AtomicU32::new(0);
+static CANCEL_TYPE: AtomicU32 = AtomicU32::new(0);
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcancelstate(state: c_int, old: *mut c_int) -> c_int {
+    if !(0..=1).contains(&state) {
+        return 22;
+    }
+    let was = CANCEL_STATE.swap(state as u32, Ordering::Relaxed);
+    if !old.is_null() {
+        *old = was as c_int;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcanceltype(ty: c_int, old: *mut c_int) -> c_int {
+    if !(0..=1).contains(&ty) {
+        return 22;
+    }
+    let was = CANCEL_TYPE.swap(ty as u32, Ordering::Relaxed);
+    if !old.is_null() {
+        *old = was as c_int;
+    }
+    0
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_once(once: *mut AtomicU32, f: extern "C" fn()) -> c_int {

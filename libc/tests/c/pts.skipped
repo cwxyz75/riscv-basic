@@ -6,9 +6,9 @@ mmap/1-2      needs shm_open (no shared memory objects: a file in /tmp is the sy
 mmap/10-1     100000 rounds of map and unmap of a file: minutes under emulation, past the shell test's step timeout (mmap.c runs 1500 rounds of the same calls and checks that no handle leaks)
 mmap/11-2     needs a SIGSEGV handler to run on a fault (asynchronous signals are SIG3's)
 mmap/11-3     shm_open and a SIGSEGV handler
-mmap/11-4     fork (S11-FORK)
+mmap/11-6     fork: the suite runs the fork cases in a job that has room for a child (`ctest pts fork`), and this one maps a file, which that run has no filesystem for
+mmap/11-4     checks the page tail past the end of a file after a fork: the transcript is the host's (Apple's differs from Linux's, not checkable here), and a store past the end of a memfsd file is not written out (memfsd keeps no file bytes past the length: OD242 (2))
 mmap/11-5     fork and shm_open
-mmap/11-6     fork (S11-FORK)
 mmap/13-1     prints the clock, so no transcript; asks that mmap update st_atime (memfsd keeps no access times: FS-SPEC)
 mmap/14-1     prints the clock; asks that a store through a shared mapping update st_mtime and st_ctime after msync (memfsd does not know of the store)
 mmap/16-1     a shell script
@@ -17,9 +17,9 @@ mmap/18-1     needs setpwent and getpwent (no password database in the C library
 mmap/20-1     a shell script
 mmap/24-1     shm_open
 mmap/24-2     shm_open
-mmap/6-1      fork (S11-FORK)
-mmap/6-2      fork (S11-FORK)
-mmap/6-3      fork (S11-FORK)
+mmap/6-1      its child ends by a signal from a touch of a mapping with no access (SIGBUS on Linux): the child's death by SIGSEGV is the C library's, and the verdict reads the signal number, which differs between hosts (SIGBUS is 7 on Linux, 10 on Apple; the oracle is the Linux transcript)
+mmap/6-2      its child ends by a signal from a touch of a mapping with no access (SIGBUS on Linux): the child's death by SIGSEGV is the C library's, and the verdict reads the signal number, which differs between hosts (SIGBUS is 7 on Linux, 10 on Apple; the oracle is the Linux transcript)
+mmap/6-3      its child ends by a signal from a touch of a mapping with no access (SIGBUS on Linux): the child's death by SIGSEGV is the C library's, and the verdict reads the signal number, which differs between hosts (SIGBUS is 7 on Linux, 10 on Apple; the oracle is the Linux transcript)
 mmap/7-3      fork and shm_open
 mmap/7-4      fork and shm_open
 munmap/1-1    needs a SIGSEGV handler to run on a fault (SIG3)
@@ -27,3 +27,24 @@ munmap/1-2    the same
 munmap/10-1   a shell script
 munmap/2-1    maps /dev/zero (MAP_PRIVATE): a device server's file has no VMO, so ENODEV; MAP_ANONYMOUS is how memory is asked for here
 munmap/7-1    a shell script
+fork/1-1      needs sem_open (named semaphores: not supported)
+fork/11-1     needs record locks held across a fork: every lock is granted and none is held (advisory, `fcntl`), so the child finds none
+fork/13-1     needs setitimer for ITIMER_VIRTUAL and ITIMER_PROF (only ITIMER_REAL)
+fork/14-1     needs sem_open
+fork/16-1     needs shm_open
+fork/17-1     needs sched_setscheduler (the C library has no scheduling policies)
+fork/17-2     the same
+fork/18-1     needs timer_create (POSIX timers are not in the C library)
+fork/19-1     needs mq_open (POSIX message queues are not in the C library)
+fork/2-1      needs SA_ONSTACK and SA_NOCLDWAIT (no alternate signal stacks; a child's waited-for exit is always kept); the inheritance of handlers is checked by `ctest fork snapshot`
+fork/21-1     needs sem_open
+fork/22-1     needs CPU-time clocks (clock_getcpuclockid, sysconf(_SC_CPUTIME)); a skipped call is UNTESTED there
+fork/7-1      needs message catalogs (catopen, gencat)
+fork/8-1      times: the child's CPU time must start from 0 and the parent's tms_cutime must count the waited child; `times` here has no children's time
+pthread_atfork/3-1  a shell script (it says it tests assertions 1 and 2 implicitly)
+pthread_atfork/1-2  forks from a second thread: a process with two threads cannot fork (SCHED-SMP-SPEC 5.9: ENOSYS)
+pthread_atfork/2-2  the same
+pthread_atfork/4-1  the same
+pthread_atfork/3-2  the same (and prints how many iterations ran before an ENOMEM, which varies between runs)
+pthread_atfork/3-3  needs process-shared unnamed semaphores (sem_init with pshared), and forks from a thread
+fork/6-1      prints how many entries the current directory has, which is each host's own

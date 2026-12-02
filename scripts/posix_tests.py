@@ -6,6 +6,7 @@ The sources are fetched by `make fetch-third-party` (name `posixtest`, pinned by
 every case with `main` renamed, runs it, and prints the transcript the OS's `ctest pts` must print line for line.
 
     posix_tests.py            print the host's transcript
+    posix_tests.py --fork     print the host's transcript of the `fork` and `pthread_atfork` cases (the suite's `ctest pts fork`)
     posix_tests.py --list     print the cases (one per line)
     posix_tests.py --self-test
 """
@@ -37,7 +38,8 @@ def write_sources(d, names):
         path = os.path.join(SRC, "conformance", "interfaces", n + ".c")
         w = os.path.join(d, f"pts_case_{i}.c")
         with open(w, "w") as f:
-            f.write(f'#define main pts_main_{i}\n#include "{path}"\n#undef main\n')
+            # (the framework's `output` stamps each line with the time: with no `localtime` it prints `[??:??:??]`, the same on every run)
+            f.write(f'#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define main pts_main_{i}\n#include "{path}"\n#undef main\n')
         files.append(w)
         rows.append((n, f"pts_main_{i}"))
     t = os.path.join(d, "pts_table.c")
@@ -54,7 +56,7 @@ def write_sources(d, names):
     return files
 
 
-def host_transcript():
+def host_transcript(forks=False):
     names = cases()
     with tempfile.TemporaryDirectory() as d:
         files = write_sources(d, names)
@@ -63,7 +65,7 @@ def host_transcript():
         cc = subprocess.run(cmd, capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host oracle: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "pts"], capture_output=True, text=True, timeout=300, cwd=d)
+        run = subprocess.run([exe, "pts"] + (["fork"] if forks else []), capture_output=True, text=True, timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host oracle exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -102,14 +104,16 @@ def mmap_expected():
     return want
 
 
-def pts_expected():
-    """The Open POSIX Test Suite transcript `ctest pts` must print: live from the host on Linux (and then equal to the committed `pts.expected`, which
-    other hosts use: an Apple host fails `mmap/5-1` and `mmap/23-1`, whose expectations are Linux's)."""
-    want = committed("pts.expected")
+def pts_expected(forks=False):
+    """The Open POSIX Test Suite transcript `ctest pts` (`ctest pts fork` for the cases of `fork` and `pthread_atfork`, which the suite runs, S11-FORK)
+    must print: live from the host on Linux (and then equal to the committed `pts.expected`, or `pts.fork.expected`, which other hosts use: an Apple
+    host fails `mmap/5-1` and `mmap/23-1`, whose expectations are Linux's)."""
+    name = "pts.fork.expected" if forks else "pts.expected"
+    want = committed(name)
     if linux():
-        live = host_transcript()
+        live = host_transcript(forks)
         if live != want:
-            raise SystemExit("pts.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
+            raise SystemExit(name + " is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
     return want
 
 
@@ -118,7 +122,7 @@ def self_test():
     assert len(set(cases())) == len(cases()), "a case twice"
     for n in cases():
         k, _, t = n.partition("/")
-        assert k in ("mmap", "munmap") and t, n
+        assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
     if not fetched():
         print("posix_tests: sources not fetched; list only")
         return
@@ -126,6 +130,7 @@ def self_test():
         assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
     if linux():
         pts_expected()
+        pts_expected(True)
         mmap_expected()
     t = host_transcript()
     assert t and t[-1].startswith("pts: "), t[-3:]
@@ -143,4 +148,4 @@ if __name__ == "__main__":
     else:
         if not fetched():
             raise SystemExit("the Open POSIX Test Suite is not fetched (make fetch-third-party)")
-        print("\n".join(host_transcript()))
+        print("\n".join(host_transcript("--fork" in sys.argv)))

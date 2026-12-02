@@ -781,6 +781,8 @@ int guard_test(int mapped);
 #define RUN_GUARD(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "guard") == 0 || strcmp((argv)[1], "guard2") == 0))
 int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
+int fork_test(const char *which);
+#define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -800,6 +802,8 @@ static int guard_test(int mapped) { (void)mapped; return 0; }
 #define RUN_GUARD(argc, argv) 0
 static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
+static int fork_test(const char *which) { (void)which; return 0; }
+#define RUN_FORK(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -858,6 +862,7 @@ int main(int argc, char **argv) {
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
+    if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
     atexit(tail);
     printf("argc %d\n", argc);
     formats();

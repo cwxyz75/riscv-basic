@@ -346,11 +346,13 @@ pub fn run_atexit() {
 pub extern "C" fn exit(code: c_int) -> ! {
     run_atexit();
     crate::file::flush_all();
+    crate::fd::release_all();
     rt::sys::exit(code)
 }
 
 #[no_mangle]
 pub extern "C" fn _Exit(code: c_int) -> ! {
+    crate::fd::release_all();
     rt::sys::exit(code)
 }
 

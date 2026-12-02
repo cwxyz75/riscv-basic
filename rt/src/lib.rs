@@ -242,6 +242,11 @@ pub mod library {
         BASE.load(Ordering::Relaxed)
     }
 
+    /// The address of the data page (0 before `init`).
+    pub fn data_addr() -> usize {
+        DATA.load(Ordering::Relaxed)
+    }
+
     /// The data page the kernel fills, as the library's `libsys_data` symbol places it.
     pub fn page() -> Option<libsys::page::Page> {
         let at = DATA.load(Ordering::Relaxed);

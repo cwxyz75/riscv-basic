@@ -86,6 +86,18 @@ impl UserHeap {
         r
     }
 
+    /// In a `fork` child (S11-FORK): the process handle the heap cached names the parent, and is closed in this table; the next growth fetches the
+    /// child's own.
+    pub fn after_fork(&self) {
+        self.lock.store(false, Ordering::Release);
+        self.with(|s| {
+            if s.me != 0 {
+                sys::handle_close(s.me);
+                s.me = 0;
+            }
+        });
+    }
+
     /// Bytes the heap has mapped (for tests).
     pub fn mapped(&self) -> usize {
         self.with(|s| s.mapped)

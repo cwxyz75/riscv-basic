@@ -208,3 +208,131 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
 pub unsafe extern "C" fn strerror(e: c_int) -> *const c_char {
     crate::errno::message(e).as_ptr() as *const c_char
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn stpncpy(d: *mut c_char, s: *const c_char, n: usize) -> *mut c_char {
+    let mut i = 0;
+    while i < n && *s.add(i) != 0 {
+        *d.add(i) = *s.add(i);
+        i += 1;
+    }
+    let end = d.add(i);
+    while i < n {
+        *d.add(i) = 0;
+        i += 1;
+    }
+    end
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn strtok_r(
+    s: *mut c_char,
+    delim: *const c_char,
+    save: *mut *mut c_char,
+) -> *mut c_char {
+    let in_delim = |c: c_char| {
+        let mut p = delim;
+        while *p != 0 {
+            if *p == c {
+                return true;
+            }
+            p = p.add(1);
+        }
+        false
+    };
+    let mut p = if s.is_null() { *save } else { s };
+    if p.is_null() {
+        return core::ptr::null_mut();
+    }
+    while *p != 0 && in_delim(*p) {
+        p = p.add(1);
+    }
+    if *p == 0 {
+        *save = core::ptr::null_mut();
+        return core::ptr::null_mut();
+    }
+    let start = p;
+    while *p != 0 && !in_delim(*p) {
+        p = p.add(1);
+    }
+    if *p == 0 {
+        *save = core::ptr::null_mut();
+    } else {
+        *p = 0;
+        *save = p.add(1);
+    }
+    start
+}
+
+static mut STRTOK_SAVE: *mut c_char = core::ptr::null_mut();
+
+/// `strtok` keeps its place in one static, as the standard says (not for two threads at once: `strtok_r` is for that).
+#[no_mangle]
+pub unsafe extern "C" fn strtok(s: *mut c_char, delim: *const c_char) -> *mut c_char {
+    strtok_r(s, delim, core::ptr::addr_of_mut!(STRTOK_SAVE))
+}
+
+/// `strsignal`: Linux's names for the signals the library has; any other is "Unknown signal N".
+#[no_mangle]
+pub unsafe extern "C" fn strsignal(sig: c_int) -> *mut c_char {
+    static mut UNKNOWN: [u8; 32] = [0; 32];
+    let name: &[u8] = match sig {
+        1 => b"Hangup\0",
+        2 => b"Interrupt\0",
+        3 => b"Quit\0",
+        4 => b"Illegal instruction\0",
+        5 => b"Trace/breakpoint trap\0",
+        6 => b"Aborted\0",
+        7 => b"Bus error\0",
+        8 => b"Floating point exception\0",
+        9 => b"Killed\0",
+        10 => b"User defined signal 1\0",
+        11 => b"Segmentation fault\0",
+        12 => b"User defined signal 2\0",
+        13 => b"Broken pipe\0",
+        14 => b"Alarm clock\0",
+        15 => b"Terminated\0",
+        17 => b"Child exited\0",
+        18 => b"Continued\0",
+        19 => b"Stopped (signal)\0",
+        20 => b"Stopped\0",
+        21 => b"Stopped (tty input)\0",
+        22 => b"Stopped (tty output)\0",
+        23 => b"Urgent I/O condition\0",
+        24 => b"CPU time limit exceeded\0",
+        25 => b"File size limit exceeded\0",
+        26 => b"Virtual timer expired\0",
+        27 => b"Profiling timer expired\0",
+        28 => b"Window changed\0",
+        29 => b"I/O possible\0",
+        31 => b"Bad system call\0",
+        _ => {
+            let buf = &mut *core::ptr::addr_of_mut!(UNKNOWN);
+            let text = b"Unknown signal ";
+            buf[..text.len()].copy_from_slice(text);
+            let mut digits = [0u8; 10];
+            let (mut n, mut i) = (sig.unsigned_abs(), 0);
+            loop {
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i += 1;
+                if n == 0 {
+                    break;
+                }
+            }
+            let mut at = text.len();
+            if sig < 0 {
+                buf[at] = b'-';
+                at += 1;
+            }
+            while i > 0 {
+                i -= 1;
+                buf[at] = digits[i];
+                at += 1;
+            }
+            buf[at] = 0;
+            return buf.as_mut_ptr() as *mut c_char;
+        }
+    };
+    name.as_ptr() as *mut c_char
+}
