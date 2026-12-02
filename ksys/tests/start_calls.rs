@@ -307,7 +307,13 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
     let bh = w.channel();
     let (before_len, caller_len) = (w.us.procs[&2].handles.len(), w.us.procs[&1].handles.len());
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+    let bytes_before = w.us.procs[&2].handles.slot_bytes();
     let (token, prio) = w.start_with(w.ph, CODE, SP, 0, 77, NB).unwrap();
+    assert_eq!(
+        w.us.procs[&2].handles.slot_bytes(),
+        bytes_before,
+        "no room was reserved for a bootstrap handle"
+    );
     assert_eq!(prio, 10);
     let t = &w.us.procs[&2];
     assert_eq!(
@@ -334,6 +340,34 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
     );
 }
 
+/// OD238: a NO_BOOTSTRAP start leaves the table's generations alone: the test hook that sets the first generation (a test kernel's AB3) is not applied
+/// to a table that was cloned, so a handle made there afterwards has the generation the table's own history gives it.
+#[test]
+fn no_bootstrap_does_not_reset_the_first_generation() {
+    let mut w = world();
+    let held = w.target_handle();
+    let want = w.target_handle(); // the next value the table hands out, learned by making and closing one
+    w.us.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.us.objs, want)
+        .unwrap();
+    w.us.first_handle_gen = 12345;
+    w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
+    let t = w.us.procs.get_mut(&2).unwrap();
+    assert!(t.handles.get(held).is_ok());
+    let next = ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+    assert_ne!(next, want, "a closed slot's old value is never reused (H2)");
+    // (the closed slot is reused first; the next handle needs a slot never used, which is where the hook's generation would show)
+    let fresh = ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+    assert!(
+        (fresh.0 >> 24) < 12345,
+        "the hook's generation was not applied: {:#x}",
+        fresh.0
+    );
+}
+
 /// OD238: the bit is accepted for a process with an empty table too: it then has no handles at all (not even a bootstrap channel).
 #[test]
 fn no_bootstrap_for_an_empty_table_leaves_it_empty() {
@@ -341,6 +375,7 @@ fn no_bootstrap_for_an_empty_table_leaves_it_empty() {
     w.start_with(w.ph, CODE, SP, 0, 5, NB).unwrap();
     let t = &w.us.procs[&2];
     assert_eq!((t.state, t.handles.len()), (ProcState::Running, 0));
+    assert_eq!(t.handles.slot_bytes(), 0, "and no room was made for one");
     assert!(t.handles.get(abi::BOOTSTRAP_HANDLE).is_err());
 }
 
@@ -380,6 +415,22 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
     assert_eq!(
         w.start_with(weak_p.0, CODE, SP, 0, 0, NB),
         Err(Status::AccessDenied)
+    );
+    // (a bootstrap argument that is not 0 comes after the feature rows: NOT_SUPPORTED and an unknown bit win over it)
+    assert_eq!(
+        w.start_with(
+            w.ph,
+            CODE,
+            SP,
+            bh,
+            0,
+            NB | abi::start_features::LANDING_PADS
+        ),
+        Err(Status::NotSupported)
+    );
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, bh, 0, NB | 16),
+        Err(Status::InvalidArgs)
     );
     // the other feature bits: the named ones NOT_SUPPORTED, the rest INVALID_ARGS, with or without NO_BOOTSTRAP
     for (f, want) in [

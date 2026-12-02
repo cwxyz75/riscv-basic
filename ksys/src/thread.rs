@@ -733,8 +733,8 @@ fn spawn_start(
     token
 }
 
-/// `process_start(process, entry, sp, channel, arg)` (SYSCALLS.md): move the bootstrap channel end into a Created process as its handle 1 and register
-/// its first thread. The caller spawns the kernel thread `token` names at `prio`. On any error nothing has changed. Each step is a frame of its own
+/// `process_start(process, entry, sp, channel, arg, features)` (SYSCALLS.md): move the bootstrap channel end into a Created process as its handle 1 and register
+/// its first thread (with NO_BOOTSTRAP, OD238: no channel moves and nothing is inserted). The caller spawns the kernel thread `token` names at `prio`. On any error nothing has changed. Each step is a frame of its own
 /// (KT13).
 #[inline(never)]
 pub fn process_start<M: PhysMem>(
@@ -815,7 +815,7 @@ fn start_lib_and_commit<M: PhysMem>(
     Ok(lib)
 }
 
-/// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER), the reserved `features`
+/// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
 /// word (HD5: the named mechanisms are not there, NOT_SUPPORTED; anything else is not a feature, INVALID_ARGS), the target's state (Created),
 /// and the thread backstop. The target. A frame of its own (KT13).
 #[inline(never)]
@@ -925,10 +925,10 @@ fn start_lib<M: PhysMem>(
     }
 }
 
-/// `process_start`'s commit: the channel end moves into the new process as its handle 1 (a failure to take it from the caller undoes the
+/// `process_start`'s commit (with NO_BOOTSTRAP only the start record: nothing moves, nothing is inserted): the channel end moves into the new process as its handle 1 (a failure to take it from the caller undoes the
 /// library, its charge and the thread's), and the process gets its entry, argument, stack pointer and library, and is Running with one thread.
 #[allow(clippy::expect_used, clippy::panic)]
-// INVARIANT: the caller and the target were looked up under the same lock; a Created process's table is empty and its room was reserved, so the moved handle is handle 1
+// INVARIANT: the caller and the target were looked up under the same lock; without NO_BOOTSTRAP a Created process's table never held a handle and its room was reserved, so the moved handle is handle 1
 #[inline(never)]
 fn start_commit<M: PhysMem>(
     us: &mut UserState,
@@ -938,8 +938,6 @@ fn start_commit<M: PhysMem>(
     a: &[u64; 6],
     (lib, span): (crate::LibRange, u64),
 ) -> Result<(), Status> {
-    let bh = Handle(a[3]);
-    let first_gen = us.first_handle_gen;
     let UserState { procs, objs, .. } = us;
     if a[5] & abi::start_features::NO_BOOTSTRAP != 0 {
         // (OD238: no channel moves and no handle is inserted; the table is the clone's, or empty)
@@ -947,6 +945,8 @@ fn start_commit<M: PhysMem>(
         started(target, a, lib);
         return Ok(());
     }
+    let bh = Handle(a[3]);
+    let first_gen = us.first_handle_gen;
     let caller = procs.get_mut(&me).expect("caller exists");
     let moved = match caller.handles.remove_for_transfer(objs, bh) {
         Ok(m) => m,
