@@ -6,6 +6,11 @@
 # machine it ran on. T311 carried them on the same way (its count over e319854f's, both booted on one host): page_fault_fresh_page x0.9955
 # (17109 over 17187), channel_write_read_64 x1.0104 (39290 over 38884), channel_call_round_trip x1.0053 (203343 over 202262); the others moved
 # under 0.1 % locally and are kept.
+# T317 (dirty tracking for pagers' VMOs, #727, and fsd's writeback) changes two measured paths: the three trap tails read one more atomic word
+# (`NOTICE_PENDING`, beside `COPY_PENDING`) and the fresh-page fault of an ordinary VMO is unchanged but for that. The counts below are NOT re-recorded
+# for it: the local count run needs every Kernel test to pass and the host lacks the fetched C test sources (`open_posix_fork_cases_match_the_host`
+# is the one failure), so no delta was measured here. Re-record from the epic gate's `kernel (counts)` log (`make os-count-record` does it) and state
+# the delta in that commit; the expected one is a few instructions on the handle, channel and fault paths, far inside the 25 % slack.
 #@ machine: Linux x86_64 AMD EPYC 9V45 96-Core Processor
 #@ qemu: 11.1.3
 smp1	count_handle_dup_close	22997	instr

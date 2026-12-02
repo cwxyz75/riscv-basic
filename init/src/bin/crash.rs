@@ -2875,6 +2875,40 @@ fn file_mapper() -> i32 {
                 unsafe { core::ptr::write_volatile(at, c[9]) };
                 1
             }
+            // T317: store an increasing counter to the 8-byte word at `at` until a message comes (a store to a page whose write permission a
+            // writeback has taken away is a fault that makes it dirty again), then answer with the last one
+            b'H' => {
+                let word = at.cast::<u64>();
+                let mut i = 0u64;
+                loop {
+                    // SAFETY: as above (the test passes an 8-byte aligned offset inside the mapping).
+                    unsafe { core::ptr::write_volatile(word, i) };
+                    if i.is_multiple_of(64)
+                        && rt::sys::object_signals(rt::BOOTSTRAP).a1 as u32
+                            & rt::abi::signals::READABLE
+                            != 0
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                let mut stop = [0u8; 10];
+                rt::sys::channel_read(
+                    rt::BOOTSTRAP,
+                    stop.as_mut_ptr(),
+                    10,
+                    core::ptr::null_mut(),
+                    0,
+                );
+                rt::sys::channel_write(
+                    rt::BOOTSTRAP,
+                    i.to_le_bytes().as_ptr(),
+                    8,
+                    core::ptr::null(),
+                    0,
+                );
+                continue;
+            }
             _ => return 3,
         };
         rt::sys::channel_write(rt::BOOTSTRAP, [reply].as_ptr(), 1, core::ptr::null(), 0);

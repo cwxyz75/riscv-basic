@@ -57,6 +57,10 @@ struct Kernel {
     /// The race that happened, for the model.
     fired: Option<(NodeId, u64, usize, u8)>,
     begins: u64,
+    /// A child of the VMO exists (a private mapping): the kernel refuses to shrink it.
+    has_child: bool,
+    /// A child has existed at some time (the VMO may be longer than the file until a change finds it free to shrink).
+    ever_child: bool,
 }
 
 #[derive(Default)]
@@ -124,6 +128,9 @@ impl Pages for Kernel {
     fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
         assert!(pages >= 1, "a VMO has a page at least");
         let v = self.vmos.get_mut(&node).unwrap();
+        if self.has_child && pages < v.pages {
+            return Err(PagerError(doofs::cache::BAD_STATE));
+        }
         v.pages = pages;
         v.data.retain(|&p, _| p < pages);
         v.state.retain(|&p, _| p < pages);
@@ -509,6 +516,57 @@ fn the_vmo_follows_the_files_size_whatever_the_file_does() {
     f.set_size(big, 1000 * PAGE).unwrap();
     assert_eq!(c.open(&mut k, big, 1000 * PAGE, QUOTA), Ok(()));
     assert_eq!(k.vmos[&big].pages, 1000);
+}
+
+#[test]
+fn a_truncate_under_a_child_keeps_the_vmo_and_a_later_change_shrinks_it() {
+    let (mut f, id, mut data) = setup(5 * 4096 + 100);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(100, 10);
+    c.open(&mut k, id, data.len() as u64, QUOTA).unwrap();
+    for page in 0..6 {
+        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
+    }
+    k.has_child = true; // a private mapping of the file
+    assert_eq!(
+        c.set_size(&mut k, &mut f, id, 4096 + 100),
+        Ok(()),
+        "not an error"
+    );
+    data.truncate(4096 + 100);
+    assert_eq!(k.vmos[&id].pages, 6, "the kernel kept the VMO's length");
+    assert_eq!(c.vmo_pages(id), Some(6));
+    assert_eq!(c.pages(id), Some(2));
+    assert_eq!(
+        c.held(id),
+        vec![0],
+        "the pages the cut touched are gone: the tail page and every one past it"
+    );
+    assert_eq!(
+        k.vmos[&id].data.keys().copied().collect::<Vec<_>>(),
+        vec![0],
+        "in the kernel too"
+    );
+    // a touch past the file's end, inside the VMO, is a request that is failed (a mapper's PAGER fault)
+    assert_eq!(read_page(&mut c, &mut k, &mut f, id, 3), None);
+    assert_eq!(k.failed, vec![(id, 3, OUT_OF_RANGE)]);
+    k.failed.clear();
+    // the file grows again inside the VMO: no resize, and the new bytes are zeros
+    assert_eq!(c.set_size(&mut k, &mut f, id, 3 * 4096), Ok(()));
+    data.resize(3 * 4096, 0);
+    assert_eq!(k.vmos[&id].pages, 6);
+    for page in 0..3 {
+        assert_eq!(
+            read_page(&mut c, &mut k, &mut f, id, page),
+            Some(expect(&data, page)),
+            "page {page}"
+        );
+    }
+    // the child is gone: the next change that cuts the file shrinks the VMO
+    k.has_child = false;
+    assert_eq!(c.set_size(&mut k, &mut f, id, 4096), Ok(()));
+    assert_eq!(k.vmos[&id].pages, 1);
+    assert_eq!(c.vmo_pages(id), Some(1));
 }
 
 #[test]
@@ -976,19 +1034,32 @@ fn check(
                 "{ctx}: a page left in transit by a call that returned"
             );
         }
-        assert_eq!(
-            v.pages,
-            pages_for(len).max(1),
-            "{ctx}: the VMO is the file's size"
+        assert!(
+            v.pages >= pages_for(len).max(1),
+            "{ctx}: the VMO is shorter than the file"
         );
+        assert_eq!(
+            c.vmo_pages(node),
+            Some(v.pages),
+            "{ctx}: the table knows the VMO's size"
+        );
+        if !k.ever_child {
+            assert_eq!(
+                v.pages,
+                pages_for(len).max(1),
+                "{ctx}: with no child the VMO is the file's size"
+            );
+        }
         assert_eq!(
             c.pages(node),
             Some(pages_for(len)),
             "{ctx}: the table's pages are the file's"
         );
         assert!(
-            v.data.keys().all(|&p| p < pages_for(len)),
-            "{ctx}: a page past the end of the file is in the kernel"
+            v.data
+                .keys()
+                .all(|&p| p < pages_for(len) || v.state[&p] != St::Clean),
+            "{ctx}: a clean page past the end of the file is in the kernel"
         );
         // a page the kernel does not hold, or holds clean, is the view's on the disk too
         for p in 0..pages_for(len) {
@@ -1039,7 +1110,7 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
             let node = nodes[rng.below(3) as usize];
             let len = view[&node].len() as u64;
             let ctx = format!("seed {seed} step {step}");
-            match rng.below(14) {
+            match rng.below(15) {
                 0 | 1 => {
                     // a write, in or past the file, sometimes with a store landing before the invalidation
                     let off = rng.below(len + 6000);
@@ -1165,6 +1236,11 @@ fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
                             assert_eq!(&all(&mut f, n), v, "{ctx}: the file is the view");
                         }
                     }
+                }
+                13 => {
+                    // a private mapping of a file comes and goes (the kernel will not shrink a VMO that has a child)
+                    k.has_child = !k.has_child;
+                    k.ever_child |= k.has_child;
                 }
                 12 if !c.has(node) => {
                     c.open(&mut k, node, len, QUOTA).unwrap();

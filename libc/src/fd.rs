@@ -194,7 +194,7 @@ pub fn socket_of(fd: c_int) -> Result<Option<crate::socket::SockRef>, ()> {
     }
 }
 
-fn errno_of(status: i32) -> c_int {
+pub(crate) fn errno_of(status: i32) -> c_int {
     match status {
         ps::NOT_FOUND => 2,       // ENOENT
         ps::EXISTS => 17,         // EEXIST
@@ -363,7 +363,7 @@ pub fn fork_child(prefix: u32) {
 /// A txid range per view of a shared directory connection (see `Fs::new_at`).
 static TXIDS: AtomicU32 = AtomicU32::new(1);
 
-fn dir_view(h: u64) -> Fs {
+pub(crate) fn dir_view(h: u64) -> Fs {
     Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
 }
 
@@ -1341,11 +1341,15 @@ pub struct MapSource {
     pub len: u64,
     /// The descriptor may write, and is not append-only (a shared writable mapping needs it).
     pub writable: bool,
+    /// For a shared writable mapping: a connection of its own to the file (a clone of the descriptor's, so that it outlives the descriptor), which
+    /// the mapping keeps and `msync(MS_SYNC)` asks the server through to write the pages stored through the mapping back (T317); 0 otherwise. The
+    /// handle is the caller's.
+    pub sync: u64,
 }
 
 /// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
 /// not a regular file or whose server has no VMO to give (every file server has one since T316).
-pub fn map_source(fd: c_int) -> Result<MapSource, c_int> {
+pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
     let mut t = FDS.lock();
     let Some(e) = usize::try_from(fd)
         .ok()
@@ -1362,12 +1366,25 @@ pub fn map_source(fd: c_int) -> Result<MapSource, c_int> {
     }
     let writable = f.writable && !f.append;
     match f.fs.get_vmo() {
-        Ok((vmo, off, len)) => Ok(MapSource {
-            vmo,
-            off,
-            len,
-            writable,
-        }),
+        Ok((vmo, off, len)) => {
+            let mut sync = 0;
+            if shared && writable {
+                match f.fs.clone_conn(rights::READ) {
+                    Ok(c) => sync = c.ch,
+                    Err(s) => {
+                        rt::sys::handle_close(vmo);
+                        return Err(errno_of(s));
+                    }
+                }
+            }
+            Ok(MapSource {
+                vmo,
+                off,
+                len,
+                writable,
+                sync,
+            })
+        }
         Err(ps::BAD_REQUEST) => Err(19),
         Err(s) => Err(errno_of(s)),
     }

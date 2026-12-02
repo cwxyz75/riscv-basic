@@ -13110,6 +13110,45 @@ impl Mapper {
         }
     }
 
+    /// Start the storer (`b'H'`): the mapper stores an increasing counter to the 8-byte word at `offset` until `hammer_stop`.
+    fn hammer_start(&self, offset: u64) -> Result<(), Detail> {
+        let mut c = [0u8; 10];
+        c[0] = b'H';
+        c[1..9].copy_from_slice(&offset.to_le_bytes());
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the mapper a command"
+        );
+        Ok(())
+    }
+
+    /// Stop the storer: the last counter it stored.
+    fn hammer_stop(&self) -> Result<u64, Detail> {
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                [0u8; 10].as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "tell the storer to stop"
+        );
+        wait_signal(self.ch, sig::READABLE, 3000, "the storer's answer")?;
+        let mut b = [0u8; 8];
+        let r = sys::channel_read(self.ch, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        ensure_eq!(st(r), Some(S::Ok), "the storer's answer");
+        Ok(u64::from_le_bytes(b))
+    }
+
     /// The exit code of the mapper once it has ended.
     fn exit_code(&self) -> Result<i64, Detail> {
         wait_ended(self.proc, 2000)?;
@@ -18852,11 +18891,11 @@ fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
 }
 
 /// T316: a disk file's bytes are the same through `read` and through a mapping. `fsd` pages the file's VMO (`GetVmo`): a process of another job maps it
-/// read-only and a kernel copy reads it; a write and a growth show in it at once; a truncate under a stranger's mapping or a child is allowed and a touch
-/// past the new end is a PAGER fault (a pager's VMO cannot be resized, so it is as big as a file can be, and the file's length says which pages are
-/// there: `Q-PXM-PAGERSIZE`); the page that held the old tail reads as zeros after, whatever grows the file again; a PRIVATE child sees the file's later
-/// writes to the pages it has not written and keeps its own; the handle has no WRITE (a store through it would need T317's writeback), no COMMIT and
-/// no RESIZE, even from a writable connection.
+/// read-only and a kernel copy reads it; a write and a growth show in it at once (the VMO is RESIZABLE and follows the file: OD248); a truncate under a
+/// stranger's mapping or a child is allowed and a touch past the new end is a PAGER fault (the VMO of a file with a child cannot shrink, so it keeps its
+/// pages and the file's length says which of them are there; the VMO of one without does shrink); the page that held the old tail reads as zeros after,
+/// whatever grows the file again; a PRIVATE child sees the file's later writes to the pages it has not written and keeps its own; the handle of a
+/// read-only connection has no WRITE, and none has COMMIT or RESIZE.
 fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdmap")? else {
         return Ok(());
@@ -18875,17 +18914,14 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         "the file at offset 0, its length"
     );
     let size = sys::vmo_get_size(v).a1 as u64;
-    ensure!(
-        size >= 6 * 4096 && size.is_multiple_of(4096),
-        "the VMO is as big as a file on the volume can be, not as big as this one ({size})"
-    );
-    // the handle's rights, from a writable connection too
-    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(size, 6 * 4096, "the VMO is the file's pages");
     ensure_eq!(
-        st(sys::vmo_write(wv, 0, b"x".as_ptr(), 1)),
+        st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
         Some(S::AccessDenied),
-        "no WRITE until T317 writes mapped pages back"
+        "a read-only connection's handle has no WRITE"
     );
+    // the handle's rights, from a writable connection
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     for (what, r) in [
         ("COMMIT", sys::vmo_commit(wv, 0, 4096)),
         ("RESIZE: no decommit", sys::vmo_decommit(wv, 0, 4096)),
@@ -18981,26 +19017,28 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         "and the page it wrote keeps its copy"
     );
     ensure_eq!(vmo_bytes(v, 10, 4)?, data[10..14], "the file never saw it");
-    // the file grows by three pages: the VMO is as it was (it is as big as a file can be), and the new pages are the file's
+    // the file grows by three pages: the VMO grows with it (a VMO with children may grow), and the new pages are the file's
     f.write(8 * 4096, &[7u8; 10])
         .map_err(|e| msg_e(e, line!()))?;
     data.resize(8 * 4096, 0);
     data.extend_from_slice(&[7u8; 10]);
     ensure_eq!(
         sys::vmo_get_size(v).a1 as u64,
-        size,
-        "the VMO does not change size"
+        9 * 4096,
+        "the VMO follows the file"
     );
     ensure_eq!(
         vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
         data[6 * 4096..],
         "the new pages: the gap is zeros, then the bytes"
     );
+    let m2 = start_mapper(v)?;
     ensure_eq!(
-        m.cmd(b'R', 8 * 4096 + 3, 0)?,
+        m2.cmd(b'R', 8 * 4096 + 3, 0)?,
         Some(7),
-        "and a mapping that is already there sees them"
+        "and a mapping made now sees them (the old one is as long as the VMO was)"
     );
+    m2.end();
     // a truncate under a stranger's mapping and under children is allowed (a pager's decommit is not stopped by V4): the pages it cuts are gone
     ensure_eq!(
         f.set_size(4096 + 100),
@@ -19009,7 +19047,11 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     );
     data.truncate(4096 + 100);
     ensure_eq!(f.size(), Ok(data.len() as u64), "the file is shorter");
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, size, "its VMO is not");
+    ensure_eq!(
+        sys::vmo_get_size(v).a1 as u64,
+        9 * 4096,
+        "its VMO is not: it has children, and a VMO with children does not shrink"
+    );
     ensure_eq!(
         m.cmd(b'R', 4096 + 50, 0)?,
         Some(data[4096 + 50]),
@@ -19099,6 +19141,189 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     for c in [f, ro, dir, wo] {
         c.close();
     }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// A disk file written through a mapping and then killed server: the volume as a new `fsd` finds it, `(root, process, job)`.
+fn fsd_after_a_kill(
+    rig: &mut DiskRig,
+    p: u64,
+    fj: u64,
+    conns: Vec<Fs>,
+) -> Result<(u64, Fs, u64), Detail> {
+    ensure_eq!(
+        st(sys::process_kill(p, -9)),
+        Some(S::Ok),
+        "kill the server (it commits nothing more)"
+    );
+    wait_ended(p, 3000)?;
+    rig.servers.done(p);
+    sys::handle_close(p);
+    sys::handle_close(fj);
+    for c in conns {
+        c.close();
+    }
+    rig.fsd(&[])
+}
+
+/// T317: a store through a shared writable mapping of a disk file reaches the disk. A connection that may write gets a handle that may write (a
+/// read-only connection's does not); a process of another job maps the file shared and stores; the kernel makes the page dirty and tells `fsd`, which
+/// writes it to the file on `Sync` (and on its commit interval, and before it answers a `Read` of the file, so `read` sees a store at once); a protocol
+/// write to the same page keeps what the mapping stored elsewhere in it; what a mapper stores past the end of the file is not the file's. The server is
+/// then killed (it commits nothing more) and a new one finds the stores on the volume: the ones that were synced, and a later one that only the commit
+/// interval wrote.
+fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdstore")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(3 * 4096 + 500);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (wv, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
+    ensure_eq!(sys::vmo_get_size(wv).a1 as u64, 4 * 4096, "its pages");
+    // a read-only connection's handle maps read-only; a writable one's maps writable
+    let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let mro = start_mapper(rv)?;
+    ensure!(
+        !mro.writable,
+        "a read-only connection's handle maps read-only"
+    );
+    mro.end();
+    sys::handle_close(rv);
+    let m = start_mapper(wv)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    // a load, then a store: the page is dirty, and `read` shows the store at once
+    ensure_eq!(m.cmd(b'R', 100, 0)?, Some(data[100]), "a load");
+    ensure_eq!(m.cmd(b'W', 100, 0xa5)?, Some(1), "a store");
+    data[100] = 0xa5;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "`read` sees the store (fsd writes the dirty pages back before it reads)"
+    );
+    // a store into a page nobody has loaded (the load and the store are both faults), one past the end of the file, and one in a page that a
+    // protocol write then changes elsewhere
+    ensure_eq!(m.cmd(b'W', 2 * 4096 + 7, 0x5c)?, Some(1), "a store");
+    data[2 * 4096 + 7] = 0x5c;
+    ensure_eq!(
+        m.cmd(b'W', 3 * 4096 + 700, 0x77)?,
+        Some(1),
+        "a store past the end of the file, in its last page"
+    );
+    ensure_eq!(m.cmd(b'W', 4096 + 10, 0x3e)?, Some(1), "a store");
+    data[4096 + 10] = 0x3e;
+    f.write(4096 + 2000, b"WXYZ")
+        .map_err(|e| msg_e(e, line!()))?;
+    data[4096 + 2000..4096 + 2004].copy_from_slice(b"WXYZ");
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "a write to the page keeps what the mapping stored in it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 2001, 0)?,
+        Some(b'X'),
+        "and the mapping sees the write"
+    );
+    ensure_eq!(m.cmd(b'R', 4096 + 10, 0)?, Some(0x3e), "and its own store");
+    // another store, then Sync: the volume is committed with it
+    ensure_eq!(m.cmd(b'W', 11, 0xd1)?, Some(1), "a store");
+    data[11] = 0xd1;
+    ensure_eq!(f.sync(), Ok(()), "sync writes the page back and commits");
+    ensure_eq!(
+        f.size(),
+        Ok(data.len() as u64),
+        "the file is as long as it was"
+    );
+    // the server dies (commits nothing more): a new one finds the stores
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, ro, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "after a kill and a restart the file holds every store that was synced"
+    );
+    // a store that nobody syncs: the commit interval writes it back and commits (the kernel's notice starts the interval)
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(wv)?;
+    ensure_eq!(m.cmd(b'W', 3 * 4096 + 1, 0x9a)?, Some(1), "a store");
+    data[3 * 4096 + 1] = 0x9a;
+    let until = sys::clock_get() + 2600;
+    while sys::clock_get() < until {
+        rt::io::nap(10);
+    }
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "the commit interval wrote the store: it is on the volume after a kill with no sync"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T317: a store that lands while the page is being written back is written again. A process of another job stores an increasing counter to one
+/// word of a mapped disk file as fast as it can while this test makes `fsd` write back again and again (`Sync`): each writeback takes write away from
+/// the mapping and reads the page, and a store after that faults and makes the page dirty again, so that when the storer stops and a last `Sync` is
+/// made, the file holds the last counter it stored (never an earlier one), through `read` and on the volume after a kill.
+fn a_store_during_writeback_is_written_again() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdrace")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(2 * 4096 + 10);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(wv)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    let at = 4096 + 64;
+    m.hammer_start(at)?;
+    for round in 0..40 {
+        ensure_eq!(f.sync(), Ok(()), "sync {round} while the stores go on");
+        rt::io::nap(2);
+    }
+    let last = m.hammer_stop()?;
+    ensure!(last > 100, "the storer made progress ({last} stores)");
+    ensure_eq!(f.sync(), Ok(()), "the last sync");
+    let word = f.read(at, 8).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        word,
+        last.to_le_bytes().to_vec(),
+        "the file holds the last counter the storer stored"
+    );
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read(at, 8).map_err(|e| msg_e(e, line!()))?,
+        last.to_le_bytes().to_vec(),
+        "and so does the volume after a kill"
+    );
+    f.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -31411,6 +31636,14 @@ pub fn app_main() -> i32 {
         (
             "a_disk_file_reads_the_same_through_read_and_a_mapping",
             a_disk_file_reads_the_same_through_read_and_a_mapping,
+        ),
+        (
+            "a_store_through_a_shared_mapping_reaches_the_disk",
+            a_store_through_a_shared_mapping_reaches_the_disk,
+        ),
+        (
+            "a_store_during_writeback_is_written_again",
+            a_store_during_writeback_is_written_again,
         ),
         (
             "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",

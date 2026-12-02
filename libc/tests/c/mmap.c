@@ -347,8 +347,9 @@ static int resize_test(void) {
     return 0;
 }
 
-/* a file on a disk volume (T316): what a read-only or private mapping of it shows, kept coherent with `read` and `write` (the file server's cache is
- * written through and the pages the write touched are dropped); a shared writable mapping is not asked (it is ENODEV here until T317, a mapping on a host) */
+/* a file on a disk volume (T316, T317): what a read-only, private or shared writable mapping of it shows, kept coherent with `read` and `write` (the
+ * file server's cache writes a store through a shared mapping to the file on `msync(MS_SYNC)`, on `fsync`, before it answers a `read` and on its
+ * commit interval, and drops the pages a write touched) */
 static int disk_test(const char *dir) {
     char path[256];
     snprintf(path, sizeof path, "%s/s316mmap", dir);
@@ -391,6 +392,24 @@ static int disk_test(const char *dir) {
     chk("disk: the grown part reads as zeros", g != MAP_FAILED && matches(g, 0, PG + 10) && g[PG + 10] == 0 && g[2 * PG + 5] == 0);
     if (g != MAP_FAILED) munmap(g, 3 * PG);
     if (t != MAP_FAILED) munmap(t, 2 * PG);
+    /* a shared writable mapping (T317): the server keeps the stores as dirty pages; `read` sees them at once, `msync(MS_SYNC)` has the server write
+     * them to the file and commit, and a store after the sync is seen too; what is stored past the end of the file is not the file's */
+    unsigned char *sw = mmap(NULL, 3 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    chk("disk: a shared writable mapping", sw != MAP_FAILED);
+    if (sw != MAP_FAILED) {
+        sw[300] = 0xc4;
+        sw[PG + 30] = 0xd5;
+        chk("disk: a store is in the map", sw[300] == 0xc4 && sw[PG + 30] == 0xd5);
+        chk("disk: pread sees a store at once", pread(fd, &b, 1, 300) == 1 && b == 0xc4);
+        chk("disk: msync(MS_SYNC)", msync(sw, 3 * PG, MS_SYNC) == 0);
+        chk("disk: pread sees both stores", pread(fd, &b, 1, 300) == 1 && b == 0xc4 && pread(fd, &b, 1, PG + 30) == 1 && b == 0xd5);
+        sw[301] = 0xe6;
+        chk("disk: a store after the sync is seen too", pread(fd, &b, 1, 301) == 1 && b == 0xe6);
+        chk("disk: msync(MS_SYNC) of a part of it", msync(sw + PG, PG, MS_SYNC) == 0);
+        chk("disk: msync(MS_ASYNC)", msync(sw, 3 * PG, MS_ASYNC) == 0);
+        chk("disk: the file is as long as it was", lseek(fd, 0, SEEK_END) == 3 * PG);
+        munmap(sw, 3 * PG);
+    }
     /* a mapping outlives its descriptor and the file's name */
     unsigned char *k = mmap(NULL, PG, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);

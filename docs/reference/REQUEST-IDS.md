@@ -75,7 +75,7 @@ sectors, on a channel with one client) is idempotent.
 | `file::GETSIZE` | read-only | Reads the size. |
 | `file::SETSIZE` | id | Sets the size; a late repeat would cut or extend what another connection wrote since. |
 | `file::FSTAT` | read-only | Reads attributes. |
-| `file::GETVMO` | read-only | Hands out a handle to the file's own VMO: a boot-image file's pages (read-only), a file of `fsd`'s disk (T316: a pager VMO of fsd's, the file's page cache, made at the first request; its handle has READ and MAP but neither WRITE, COMMIT nor RESIZE, so a writable shared mapping of a disk file is refused (`ENODEV`) until T317; a directory is `IS_DIRECTORY`, a file larger than the cache's capacity `TOO_BIG`, the cache's file limit `QUOTA`), or a file of `/tmp`, which **is** its VMO (T16: memfsd makes it at the first request or the first byte, and keeps it for as long as the file lives); changes nothing else a client can see (the handle travels once; a repeat hands out another handle to the same VMO, WRITE on it only for a connection that may write). |
+| `file::GETVMO` | read-only | Hands out a handle to the file's own VMO: a boot-image file's pages (read-only), a file of `fsd`'s disk (T316, T317: a RESIZABLE pager VMO of fsd's that follows the file's length, the file's page cache, made at the first request; its handle has READ and MAP, and WRITE for a connection that may write (a store through a shared writable mapping makes a page dirty and `fsd` writes it back, `msync(MS_SYNC)`, `fsync` and its commit interval), never COMMIT or RESIZE; a directory is `IS_DIRECTORY`, the cache's file limit `QUOTA`), or a file of `/tmp`, which **is** its VMO (T16: memfsd makes it at the first request or the first byte, and keeps it for as long as the file lives); changes nothing else a client can see (the handle travels once; a repeat hands out another handle to the same VMO, WRITE on it only for a connection that may write). |
 | `file::ATTR_SET` | id | Replaces an attribute; a late repeat would undo a newer value. |
 | `file::ATTR_GET` | read-only | Reads an attribute. |
 | `file::ATTR_REMOVE` | id | The second one is `NO_ATTR`, and a late repeat would remove a newer value. |
@@ -84,7 +84,7 @@ sectors, on a channel with one client) is idempotent.
 | `file::QUERY` | read-only | Evaluates a query. |
 | `file::SYMLINK` | id | The second one is `EXISTS`. |
 | `file::READLINK` | read-only | Reads a target. |
-| `file::SYNC` | idempotent | Makes what is written durable; doing it again makes the same (or more) durable, and nothing visible changes. |
+| `file::SYNC` | idempotent | Makes what is written durable; doing it again makes the same (or more) durable, and nothing visible changes. At `fsd` it first writes the dirty pages of every file's mapped VMO back to the file (T317: the stores of shared writable mappings; the C library's `msync(MS_SYNC)` sends it on a connection the mapping keeps), then commits; writing a page back twice writes the same bytes. |
 
 ## The network protocol (S8, NET-SPEC section 7): netd
 

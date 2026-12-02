@@ -23,7 +23,8 @@
 //!   of the file. A request for a page this table thinks is resident means the kernel dropped it: it is supplied again.
 //! * **The VMO follows the file's length** (OD248: a pager's VMO may be RESIZABLE): it is the file's pages rounded up, at least one (a VMO cannot
 //!   be empty), grown by a write or a truncate that lengthens the file and shrunk by one that cuts it (the pages past the end go, whatever their
-//!   state: the bytes past the end of a file are not the file's). A request for a page wholly past the end of the file is failed (a mapper's
+//!   state: the bytes past the end of a file are not the file's). A VMO with a child (a private mapping of the file) cannot shrink, the kernel
+//!   says BAD_STATE: it keeps its pages until a later change finds it free to, and the pages the cut touches are dropped as for any change. A request for a page wholly past the end of the file is failed (a mapper's
 //!   PAGER fault, as Linux's SIGBUS past the end of a truncated file); a page that holds the end of the file is zero past it, which a growth
 //!   keeps true by invalidating the page that held the old tail.
 //! * **The cache is within its cap** in pages after every request, but for the pages that cannot be dropped: the oldest supplied pages are
@@ -44,8 +45,11 @@ pub const PAGE: u64 = 4096;
 /// The status a request for a page past the end of the file is failed with (the kernel's `INVALID_ARGS`).
 pub const OUT_OF_RANGE: i32 = -4;
 
-/// The status of a decommit that kept a page (the kernel's `BAD_STATE`): a dirty page, or one in transit, stays.
-pub const KEPT: i32 = -10;
+/// The kernel's `BAD_STATE`: from a decommit, "a dirty page or one in transit was kept"; from a shrink, "a child may still read the pages that would
+/// go".
+pub const BAD_STATE: i32 = -10;
+/// The status of a decommit that kept a page.
+pub const KEPT: i32 = BAD_STATE;
 
 /// A refused kernel call: the kernel's status code, which `fsd` passes on as the reply's status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,10 +300,29 @@ impl Cache {
         if want > e.vmo_pages {
             p.resize(node, want)?;
             e.vmo_pages = want;
+        } else if want < e.vmo_pages {
+            match p.resize(node, want) {
+                Ok(()) => {
+                    // (the pages past the new end went, whatever their state)
+                    e.vmo_pages = want;
+                    let cut: Vec<u64> = e.held.range(want..).map(|(&pg, _)| pg).collect();
+                    for q in cut {
+                        if let Some(stamp) = e.held.remove(&q) {
+                            self.lru.remove(&stamp);
+                            self.resident -= 1;
+                            self.stats.invalidations += 1;
+                        }
+                    }
+                }
+                // a child (a private mapping of the file) may still read the pages that would go: the VMO keeps its length, the file's length says
+                // which pages are there (a request past it is failed: a mapper's PAGER fault), and the pages the cut touches are dropped below
+                Err(PagerError(BAD_STATE)) => {}
+                Err(err) => result = Err(err),
+            }
         }
         debug_assert!(to > from, "a range of bytes that changed");
         let first = from / PAGE;
-        let last = to.div_ceil(PAGE).min(want); // (exclusive; a page past the new end goes with the resize)
+        let last = to.div_ceil(PAGE).min(e.vmo_pages); // (exclusive)
         let hit: Vec<u64> = e.held.range(first..last).map(|(&pg, _)| pg).collect();
         let mut at = 0;
         while at < hit.len() {
@@ -334,18 +357,6 @@ impl Cache {
                 }
             }
             at = end;
-        }
-        if want < e.vmo_pages {
-            p.resize(node, want)?;
-            e.vmo_pages = want;
-            let cut: Vec<u64> = e.held.range(want..).map(|(&pg, _)| pg).collect();
-            for q in cut {
-                if let Some(stamp) = e.held.remove(&q) {
-                    self.lru.remove(&stamp);
-                    self.resident -= 1;
-                    self.stats.invalidations += 1;
-                }
-            }
         }
         result
     }
@@ -512,6 +523,17 @@ impl Cache {
                     }
                 }
                 at = end;
+            }
+            // a page wholly past the end of the file (a VMO that a child kept long, and a store after the cut) holds nothing of the file: now
+            // clean, it goes
+            for &pg in written.iter().filter(|&&pg| pg * PAGE >= len) {
+                if p.decommit(node, pg, 1).is_ok() {
+                    if let Some(stamp) = self.files.get_mut(&node).and_then(|e| e.held.remove(&pg))
+                    {
+                        self.lru.remove(&stamp);
+                        self.resident -= 1;
+                    }
+                }
             }
         }
         self.stats.writebacks += cleaned;
