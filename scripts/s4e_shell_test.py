@@ -464,8 +464,9 @@ def main():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         hostdb = os.path.join(td, "m.db")
-        want = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
-        want += sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+        want1 = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
+        want2 = sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+        want = want1 + want2
     cmd = f"busybox hush -c 'sqlite3 /tmp/m.db \"{mm1}\"; sqlite3 /tmp/m.db \"{mm2}\"'\n"
     step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file mapped into memory, across processes")
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
@@ -473,8 +474,10 @@ def main():
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
     # ... with `PRAGMA mmap_size`: SQLite maps the file when it can and reads it when it cannot (a writable shared mapping of a disk file is ENODEV
     # until T317), so the answers are the host's either way; the transcript is the same as the /tmp one above
-    cmd = f"busybox hush -c 'busybox rm -f /mnt/store/m.db; sqlite3 /mnt/store/m.db \"{mm1}\"; sqlite3 /mnt/store/m.db \"{mm2}\"'\n"
-    step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database on the disk volume with mmap_size set, across processes")
+    # (two commands of the shell, not one of hush: `busybox` holds no volume and what it starts holds no more, so a hush could not open the disk)
+    for sql, w in ((mm1, want1), (mm2, want2)):
+        cmd = f"sqlite3 /mnt/store/m.db \"{sql}\"\n"
+        step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a database on the disk volume with mmap_size set, across processes")
     step(b"sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'\n", [b"$ sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'", b"6", b"ok"], "sqlite: it is still there, and intact")
     # GNU gzip, unmodified: it reads what the host's gzip wrote, and what it writes the host's zlib reads (the oracles)
     import gzip as pygz
