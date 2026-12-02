@@ -1062,6 +1062,38 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::R,
             teardown: |_| {},
         },
+        // OD238: the start of a process whose table already holds a handle (a clone's): no bootstrap, nothing inserted
+        UScenario {
+            name: "process_start_no_bootstrap",
+            created: true,
+            setup: |w| {
+                let t = w.us.procs.get_mut(&2).unwrap();
+                kcore::ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+                (
+                    |w, _| {
+                        let a = [
+                            w.ph,
+                            CODE,
+                            CODE + 0x10_000,
+                            0,
+                            99,
+                            abi::start_features::NO_BOOTSTRAP,
+                        ];
+                        ksys::process_start(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut ksys::NoMap,
+                            1,
+                            a,
+                        )
+                        .map(|_| ())
+                    },
+                    0,
+                )
+            },
+            class: Class::R,
+            teardown: |_| {},
+        },
         // admission is the one place a wait may fail; registering, forgetting and retiring after it allocate nothing (an allocation there aborts)
         UScenario {
             name: "wait_admit_then_register_and_retire",

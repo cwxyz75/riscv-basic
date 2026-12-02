@@ -804,7 +804,13 @@ fn start_lib_and_commit<M: PhysMem>(
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
 ) -> Result<crate::LibRange, Status> {
-    let (lib, span) = start_lib(us, mem, map, (tpid, tjob))?;
+    let (lib, span) = start_lib(
+        us,
+        mem,
+        map,
+        (tpid, tjob),
+        a[5] & abi::start_features::NO_BOOTSTRAP != 0,
+    )?;
     start_commit(us, mem, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(lib)
 }
@@ -814,40 +820,56 @@ fn start_lib_and_commit<M: PhysMem>(
 /// and the thread backstop. The target. A frame of its own (KT13).
 #[inline(never)]
 fn start_target(us: &UserState, me: u64, a: &[u64; 6]) -> Result<u64, Status> {
-    let (ph, bh) = (Handle(a[0]), Handle(a[3]));
+    let ph = Handle(a[0]);
     let features = a[5];
+    // (NO_BOOTSTRAP, OD238: there is no bootstrap channel, so the argument names none and is looked at only after the process and the features)
+    let no_bootstrap = features & abi::start_features::NO_BOOTSTRAP != 0;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     let pe = caller.handles.get(ph)?;
-    let be = caller.handles.get(bh)?;
+    let bootstrap = if no_bootstrap {
+        None
+    } else {
+        Some(caller.handles.get(Handle(a[3]))?)
+    };
     let tpid = match us.objs.get(pe.obj) {
         Some(ipc::KObj::Process(p)) => p.pid,
         _ => return Err(Status::WrongType),
     };
-    if !matches!(us.objs.get(be.obj), Some(ipc::KObj::Channel(_))) {
-        return Err(Status::WrongType);
+    if let Some(be) = &bootstrap {
+        if !matches!(us.objs.get(be.obj), Some(ipc::KObj::Channel(_))) {
+            return Err(Status::WrongType);
+        }
     }
-    if !pe.rights.contains(Rights::MANAGE) || !be.rights.contains(Rights::TRANSFER) {
+    if !pe.rights.contains(Rights::MANAGE)
+        || bootstrap
+            .as_ref()
+            .is_some_and(|be| !be.rights.contains(Rights::TRANSFER))
+    {
         return Err(Status::AccessDenied);
     }
-    if features & !abi::start_features::ALL != 0 {
+    if features & !abi::start_features::KNOWN != 0 {
         return Err(Status::InvalidArgs);
     }
-    if features != 0 {
+    if features & abi::start_features::ALL != 0 {
         return Err(Status::NotSupported);
     }
-    start_ready(us, tpid)?;
+    if no_bootstrap && a[3] != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    start_ready(us, tpid, no_bootstrap)?;
     Ok(tpid)
 }
 
-/// `process_start`'s target is Created and not ending, its handle table never held a handle (the bootstrap channel must become handle 1, and a table that
-/// `process_clone_handles` filled, or that has been through a slot, is not that table: BAD_STATE, T315), and the thread backstop has room.
+/// `process_start`'s target is Created and not ending, its handle table never held a handle unless the start has no bootstrap (the bootstrap channel
+/// must become handle 1, and a table that `process_clone_handles` filled, or that has been through a slot, is not that table: BAD_STATE, T315; with
+/// NO_BOOTSTRAP, OD238, nothing is inserted and the table is whatever it is), and the thread backstop has room.
 #[inline(never)]
-fn start_ready(us: &UserState, tpid: u64) -> Result<(), Status> {
+fn start_ready(us: &UserState, tpid: u64, no_bootstrap: bool) -> Result<(), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
     if target.state != crate::ProcState::Created
         || target.exit_code.is_some()
         || target.killed.is_some()
-        || target.handles.slot_count() != 0
+        || (!no_bootstrap && target.handles.slot_count() != 0)
     {
         return Err(Status::BadState);
     }
@@ -884,11 +906,15 @@ fn start_lib<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (tpid, tjob): (u64, JobId),
+    no_bootstrap: bool,
 ) -> Result<(crate::LibRange, u64), Status> {
     let t = us.procs.get_mut(&tpid).expect("target exists");
-    if let Err(e) = t.handles.reserve(1) {
-        credit_thread(mem.jobs(), tjob);
-        return Err(e);
+    // (no room for the bootstrap handle when there is none: OD238)
+    if !no_bootstrap {
+        if let Err(e) = t.handles.reserve(1) {
+            credit_thread(mem.jobs(), tjob);
+            return Err(e);
+        }
     }
     match map.map(t.aspace.held_mut(), mem, tjob) {
         Ok(x) => Ok(x),
@@ -915,6 +941,12 @@ fn start_commit<M: PhysMem>(
     let bh = Handle(a[3]);
     let first_gen = us.first_handle_gen;
     let UserState { procs, objs, .. } = us;
+    if a[5] & abi::start_features::NO_BOOTSTRAP != 0 {
+        // (OD238: no channel moves and no handle is inserted; the table is the clone's, or empty)
+        let target = procs.get_mut(&tpid).expect("target exists");
+        started(target, a, lib);
+        return Ok(());
+    }
     let caller = procs.get_mut(&me).expect("caller exists");
     let moved = match caller.handles.remove_for_transfer(objs, bh) {
         Ok(m) => m,

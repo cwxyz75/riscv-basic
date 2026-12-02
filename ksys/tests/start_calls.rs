@@ -146,14 +146,30 @@ impl W {
         bh: u64,
         arg: u64,
     ) -> Result<(usize, u8), Status> {
+        self.start_with(ph, entry, sp, bh, arg, 0)
+    }
+    fn start_with(
+        &mut self,
+        ph: u64,
+        entry: u64,
+        sp: u64,
+        bh: u64,
+        arg: u64,
+        features: u64,
+    ) -> Result<(usize, u8), Status> {
         ksys::process_start(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
             1,
-            [ph, entry, sp, bh, arg, 0],
+            [ph, entry, sp, bh, arg, features],
         )
         .map(|s| (s.token, s.prio))
+    }
+    /// A handle in process 2 (the target), as `process_clone_handles` would leave one.
+    fn target_handle(&mut self) -> abi::Handle {
+        let t = self.us.procs.get_mut(&2).unwrap();
+        ipc::event_create(&mut self.us.objs, &mut t.handles).unwrap()
     }
     fn threads(&self, job: JobId) -> u64 {
         self.jobs.usage(job).unwrap().get(Resource::Threads)
@@ -270,6 +286,157 @@ fn a_process_whose_table_holds_handles_is_not_started() {
         .close(&mut w.us.objs, held)
         .unwrap();
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+}
+
+const NB: u64 = abi::start_features::NO_BOOTSTRAP;
+
+/// OD238: with NO_BOOTSTRAP a process whose table has held a handle is started (BAD_STATE without it, above): its handles are what they were, no channel is
+/// made or moved, and the bootstrap argument is 0.
+#[test]
+fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing() {
+    let mut w = world();
+    let held = w.target_handle();
+    // a slot that was used and is free again counts too (the table "has held a handle")
+    let used = w.target_handle();
+    w.us.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.us.objs, used)
+        .unwrap();
+    let bh = w.channel();
+    let (before_len, caller_len) = (w.us.procs[&2].handles.len(), w.us.procs[&1].handles.len());
+    assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
+    let (token, prio) = w.start_with(w.ph, CODE, SP, 0, 77, NB).unwrap();
+    assert_eq!(prio, 10);
+    let t = &w.us.procs[&2];
+    assert_eq!(
+        (t.state, t.threads_alive, t.entry, t.arg, t.start_sp),
+        (ProcState::Running, 1, CODE, 77, SP)
+    );
+    assert_eq!(t.handles.len(), before_len, "nothing was inserted");
+    assert!(
+        t.handles.get(held).is_ok(),
+        "the clone's handle keeps its value"
+    );
+    assert_eq!(
+        w.us.procs[&1].handles.len(),
+        caller_len,
+        "nothing left the caller"
+    );
+    let st = &w.us.starts[&token];
+    assert_eq!((st.pid, st.entry, st.sp, st.arg), (2, CODE, SP, 77));
+    assert_eq!(w.threads(JobId::ROOT), 1);
+    // a process is started once, with the bit or without
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, 0, 0, NB),
+        Err(Status::BadState)
+    );
+}
+
+/// OD238: the bit is accepted for a process with an empty table too: it then has no handles at all (not even a bootstrap channel).
+#[test]
+fn no_bootstrap_for_an_empty_table_leaves_it_empty() {
+    let mut w = world();
+    w.start_with(w.ph, CODE, SP, 0, 5, NB).unwrap();
+    let t = &w.us.procs[&2];
+    assert_eq!((t.state, t.handles.len()), (ProcState::Running, 0));
+    assert!(t.handles.get(abi::BOOTSTRAP_HANDLE).is_err());
+}
+
+/// OD238: with the bit the bootstrap argument must be 0 (INVALID_ARGS: a channel passed would have nowhere to go), whatever it names, and the call
+/// changes nothing; the checks that come before it keep their places.
+#[test]
+fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
+    let mut w = world();
+    let bh = w.channel();
+    let _held = w.target_handle();
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, bh, 0, NB),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, 0x999, 0, NB),
+        Err(Status::InvalidArgs),
+        "a bad handle value is not looked at: the argument is simply not 0"
+    );
+    assert!(
+        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        "the caller keeps the channel end"
+    );
+    // the process handle: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED come first
+    assert_eq!(
+        w.start_with(0x999, CODE, SP, 0, 0, NB),
+        Err(Status::BadHandle)
+    );
+    assert_eq!(w.start_with(bh, CODE, SP, 0, 0, NB), Err(Status::WrongType));
+    let weak_p =
+        w.us.procs
+            .get_mut(&1)
+            .unwrap()
+            .handles
+            .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
+            .unwrap();
+    assert_eq!(
+        w.start_with(weak_p.0, CODE, SP, 0, 0, NB),
+        Err(Status::AccessDenied)
+    );
+    // the other feature bits: the named ones NOT_SUPPORTED, the rest INVALID_ARGS, with or without NO_BOOTSTRAP
+    for (f, want) in [
+        (NB | abi::start_features::LANDING_PADS, Status::NotSupported),
+        (NB | abi::start_features::ALL, Status::NotSupported),
+        (NB | 16, Status::InvalidArgs),
+        (NB | (1 << 63), Status::InvalidArgs),
+        (
+            NB | 16 | abi::start_features::LANDING_PADS,
+            Status::InvalidArgs,
+        ),
+    ] {
+        assert_eq!(w.start_with(w.ph, CODE, SP, 0, 0, f), Err(want), "{f:#x}");
+    }
+    // the entry and the stack, the process's state
+    assert_eq!(
+        w.start_with(w.ph, CODE + 0x10_000, SP, 0, 0, NB),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP + 8, 0, 0, NB),
+        Err(Status::InvalidArgs)
+    );
+    w.us.procs.get_mut(&2).unwrap().killed = Some(1);
+    assert_eq!(
+        w.start_with(w.ph, CODE, SP, 0, 0, NB),
+        Err(Status::BadState)
+    );
+    w.us.procs.get_mut(&2).unwrap().killed = None;
+    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert_eq!(w.threads(JobId::ROOT), 0);
+    // and none of the refusals spent anything: the start still works
+    w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
+}
+
+/// OD238: a refused no-bootstrap start (a thread limit) changes nothing and can be retried.
+#[test]
+fn a_refused_no_bootstrap_start_changes_nothing() {
+    let mut w = world();
+    let held = w.target_handle();
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                threads: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.us.procs.get_mut(&2).unwrap().job = tight;
+    assert_eq!(w.start_with(w.ph, CODE, SP, 0, 0, NB), Err(Status::Quota));
+    assert_eq!(w.threads(tight), 0);
+    assert_eq!(w.us.procs[&2].state, ProcState::Created);
+    assert!(w.us.procs[&2].handles.get(held).is_ok());
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
 }
 
 #[test]

@@ -9478,9 +9478,15 @@ fn reserved_abi_space_is_refused() -> Outcome {
         (start_features::SHADOW_STACK, S::NotSupported),
         (start_features::POINTER_MASKING, S::NotSupported),
         (start_features::ALL, S::NotSupported),
-        (8, S::InvalidArgs),
+        (16, S::InvalidArgs),
         (1 << 63, S::InvalidArgs),
-        (start_features::LANDING_PADS | 8, S::InvalidArgs),
+        (start_features::LANDING_PADS | 16, S::InvalidArgs),
+        // (bit 3 is NO_BOOTSTRAP, OD238: with a bootstrap channel named it is refused, the argument must be 0)
+        (start_features::NO_BOOTSTRAP, S::InvalidArgs),
+        (
+            start_features::NO_BOOTSTRAP | start_features::LANDING_PADS,
+            S::NotSupported,
+        ),
     ] {
         ensure_eq!(
             st(rt::syscall(
@@ -26667,6 +26673,19 @@ fn cloned_handles_keep_their_values() -> Outcome {
         Some(S::BadState),
         "a process holding handles is not started with a bootstrap"
     );
+    let ft = rt::abi::start_features::NO_BOOTSTRAP;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t, 0x1_0000, 0x1_1000, theirs, 0, ft
+        )),
+        Some(S::InvalidArgs),
+        "NO_BOOTSTRAP takes no bootstrap channel"
+    );
+    ensure_eq!(
+        st(sys::object_signals(theirs)),
+        Some(S::Ok),
+        "and the refused call took nothing from us"
+    );
     // closing our end of the copied pair leaves the clone's copy: the peer stays open
     sys::handle_close(copied_far);
     ensure_eq!(
@@ -26695,6 +26714,77 @@ fn cloned_handles_keep_their_values() -> Outcome {
     sys::handle_close(ev);
     sys::handle_close(j);
     sys::handle_close(root);
+    Ok(())
+}
+
+/// OD238: a process whose handles were cloned is started with `NO_BOOTSTRAP` (no bootstrap channel is made, no handle inserted) and holds its parent's
+/// handle values: the child (`crash` mode 147) signals the parent's event through the parent's own handle value, which names the same event in the clone.
+fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values() -> Outcome {
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the clone"))?;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me()?, t)),
+        Some(S::Ok),
+        "clone our handles"
+    );
+    // the page the child reads its parent's handle value from
+    let v = ok(sys::vmo_create(1), "a page")?.a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, ev.to_le_bytes().as_ptr(), 8),
+        "write the handle value",
+    )?;
+    ok(
+        sys::process_map(t, v, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the clone",
+    )?;
+    let (mine, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::process_start(t, entry, stack_top, theirs, 147)),
+        Some(S::BadState),
+        "without the bit, a cloned process cannot be started"
+    );
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start it with NO_BOOTSTRAP"
+    );
+    let r = wait_signal(ev, 1 << 24, 2000, "the clone signalled our event")?;
+    ensure!(r.a1 as u32 & (1 << 24) != 0, "the user bit is up");
+    wait_ended(t, 2000)?;
+    ensure_eq!(
+        sys::process_info(t).a1 as i64,
+        0,
+        "the clone ended with code 0: its own handle value for the event worked"
+    );
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::BadState),
+        "a process is started once"
+    );
+    for h in [mine, theirs, v, ev, t] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -29969,6 +30059,10 @@ pub fn app_main() -> i32 {
         (
             "cloned_handles_keep_their_values",
             cloned_handles_keep_their_values,
+        ),
+        (
+            "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values",
+            a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values,
         ),
         (
             "a_private_writable_child_of_a_read_only_stranger_vmo",
