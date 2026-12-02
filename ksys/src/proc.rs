@@ -442,6 +442,11 @@ impl RangeBatch {
         cleared: 0,
     };
 
+    /// The pages the last `vmo_range_take` took out of the VMO's index.
+    pub fn pages(&self) -> u64 {
+        self.n as u64
+    }
+
     /// Make the batch empty again, in place (as `EMPTY`).
     fn clear(&mut self) {
         self.frames.fill(0);

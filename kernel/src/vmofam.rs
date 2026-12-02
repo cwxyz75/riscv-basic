@@ -56,15 +56,16 @@ pub struct FamCell {
     queued_copy: AtomicBool,
     queued_drain: AtomicBool,
     queued_notice: AtomicBool,
+    queued_reclaim: AtomicBool,
     dead: AtomicBool,
 }
 
 // A family's heap beyond its VMOs' records is no more than what a VMO's record pays for it (`kcore::vmofam::FAMILY_CELL_BYTES`,
 // `kcore/tests/record_bytes.rs`): the cell, as the heap's size class charges it, and its entries in the store's tables, each of which keeps room
-// for every family at up to twice its count (the four lists of cells, and the tag table's generation and free-list entries).
+// for every family at up to twice its count (the five lists of cells, and the tag table's generation and free-list entries).
 const _: () = assert!(
     kcore::job::charged_bytes(core::mem::size_of::<[FamCell; 1]>() as u64) as usize
-        + 2 * (4 * core::mem::size_of::<CellPtr>()
+        + 2 * (5 * core::mem::size_of::<CellPtr>()
             + core::mem::size_of::<(u32, bool)>()
             + core::mem::size_of::<u32>())
         <= kcore::vmofam::FAMILY_CELL_BYTES
@@ -85,6 +86,7 @@ impl FamCell {
             queued_copy: AtomicBool::new(false),
             queued_drain: AtomicBool::new(false),
             queued_notice: AtomicBool::new(false),
+            queued_reclaim: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
     }
@@ -129,6 +131,9 @@ struct Store {
     drains: ChunkVec<CellPtr>,
     /// The families with a dirty notice owed to a pager (T317), each at most once (`queued_notice`).
     notices: ChunkVec<CellPtr>,
+    /// The families a reclaim sweep may find a clean page of a pager's VMO in (T321, `Vmos::has_reclaim`), each at most once (`queued_reclaim`); the
+    /// sweep pops one and its section's end puts it back at the end, so the sweep goes round them.
+    reclaim: ChunkVec<CellPtr>,
     /// The page a pager must supply that a call's access found absent (`pager_after_call` reads it).
     need: Option<PagerNeed>,
     zero: Option<Pfn>,
@@ -237,6 +242,7 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
         copies: ChunkVec::new(),
         drains: ChunkVec::new(),
         notices: ChunkVec::new(),
+        reclaim: ChunkVec::new(),
         need: None,
         zero,
         kernel: CellPtr::NONE,
@@ -260,6 +266,7 @@ fn new_family() -> Result<CellPtr, Status> {
         room(&mut st.copies).map_err(|_| Status::NoMemory)?;
         room(&mut st.drains).map_err(|_| Status::NoMemory)?;
         room(&mut st.notices).map_err(|_| Status::NoMemory)?;
+        room(&mut st.reclaim).map_err(|_| Status::NoMemory)?;
         st.cells.try_reserve(1).map_err(|_| Status::NoMemory)?;
         let tag = st.tags.alloc();
         // (the tag's place in the table, made in this section with the room just reserved: at most one slot is new, and a second creator's
@@ -619,6 +626,7 @@ impl Session {
         let copies = vmos.has_copies() && !cell.queued_copy.load(Ordering::Acquire);
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
         let notice = vmos.has_notices() && !cell.queued_notice.load(Ordering::Acquire);
+        let reclaim = vmos.has_reclaim() && !cell.queued_reclaim.load(Ordering::Acquire);
         let empty = vmos.is_empty() && !cell.dead.load(Ordering::Acquire);
         let to_slot = if self.call { need } else { None };
         if !self.call && need.is_some() {
@@ -626,8 +634,8 @@ impl Session {
         }
         // (the family that went is pinned by `tell_store` as well, so its cell outlives its own lock's release: a pin for the session's own,
         // if it had one, and that one, each given back)
-        let gone = (copies || dying || notice || empty || to_slot.is_some())
-            && tell_store(open.cell, (copies, dying, notice, empty), to_slot);
+        let gone = (copies || dying || notice || reclaim || empty || to_slot.is_some())
+            && tell_store(open.cell, (copies, dying, notice, reclaim, empty), to_slot);
         drop(open.guard);
         if open.pinned {
             unpin(open.cell);
@@ -746,7 +754,7 @@ impl Session {
 #[inline(never)]
 fn tell_store(
     at: CellPtr,
-    (copies, dying, notice, empty): (bool, bool, bool, bool),
+    (copies, dying, notice, reclaim, empty): (bool, bool, bool, bool, bool),
     to_slot: Option<PagerNeed>,
 ) -> bool {
     // SAFETY: the caller's open section's cell: pinned, or kept by a live region, or the kernel's.
@@ -770,6 +778,11 @@ fn tell_store(
         cell.queued_notice.store(true, Ordering::Release);
         kcore::aspace::NOTICE_PENDING.store(true, Ordering::Release);
     }
+    if reclaim && !cell.queued_reclaim.load(Ordering::Acquire) {
+        st.reclaim.push(at);
+        cell.queued_reclaim.store(true, Ordering::Release);
+        kcore::reclaim::RECLAIM_PENDING.store(true, Ordering::Release);
+    }
     if let Some(n) = to_slot {
         st.need = Some(n);
         kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
@@ -777,9 +790,18 @@ fn tell_store(
     // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
     // section emptied it since): the list holds its address, so it stays alive until the pop that takes it off opens a section, whose end
     // retires it then. So a family on a list is never dead, and a pop never finds a cell that was freed.
+    // (a family with nothing left has nothing to sweep: it leaves the reclaim list here, or its flag would keep it from being retired with no pressure
+    // to pop it)
+    if empty && cell.queued_reclaim.load(Ordering::Acquire) {
+        if let Some(i) = st.reclaim.iter().position(|c| *c == at) {
+            st.reclaim.remove(i);
+        }
+        cell.queued_reclaim.store(false, Ordering::Release);
+    }
     let queued = cell.queued_copy.load(Ordering::Acquire)
         || cell.queued_drain.load(Ordering::Acquire)
-        || cell.queued_notice.load(Ordering::Acquire);
+        || cell.queued_notice.load(Ordering::Acquire)
+        || cell.queued_reclaim.load(Ordering::Acquire);
     if empty && at != st.kernel && !queued {
         // the family has gone: its tag is never valid again (CNT1)
         if let Some(i) = st.tags.index_of(cell.tag) {
@@ -897,6 +919,36 @@ impl MemAccess<DirectMap> for Session {
                 }
                 None => {
                     kcore::aspace::NOTICE_PENDING.store(false, Ordering::Release);
+                    None
+                }
+            }
+        };
+        let c = next?;
+        self.open_cell(c, true);
+        Some(self.sec())
+    }
+
+    fn reclaimable(&mut self) -> Option<Sec<'_, DirectMap>> {
+        self.end();
+        let next = {
+            let mut g = STORE.lock();
+            let st = store(&mut g);
+            let first = if st.reclaim.is_empty() {
+                None
+            } else {
+                st.reclaim.remove(0)
+            };
+            match first {
+                Some(c) => {
+                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
+                    // store's lock.
+                    let cell = unsafe { c.cell() };
+                    cell.queued_reclaim.store(false, Ordering::Release);
+                    cell.pins.fetch_add(1, Ordering::Relaxed);
+                    Some(c)
+                }
+                None => {
+                    kcore::reclaim::RECLAIM_PENDING.store(false, Ordering::Release);
                     None
                 }
             }

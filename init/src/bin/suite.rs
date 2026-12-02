@@ -7297,6 +7297,365 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     Ok(())
 }
 
+// ---- T321: reclaim of a pager's clean pages ----
+
+/// The pages of the pager's VMO the reclaim tests cache (16 MiB: sixty-four leaves of its page index). The machine's available memory moves by a few
+/// hundred pages by itself (the kernel heap's headroom and the stacks of ended threads are given back at idle), so the tests ask for amounts a cache this
+/// size makes a difference of, thousands of pages, not tens.
+const RC_PAGES: u64 = 4096;
+
+/// A pager with a VMO of `RC_PAGES` pages, a thread of this process to serve what is asked of it, a job to hold the machine's memory in, and the most pages
+/// a VMO of that job can have while nothing is cached (`reclaim_ceiling`).
+struct RcRig {
+    pager: u64,
+    v: u64,
+    hog: u64,
+    ceiling: u64,
+}
+
+/// The most pages a `vmo_create_in` of `hog` is given now: the machine's limit as a create meets it (the commit, the frames, the leaves of the page index),
+/// found by bisection between what is available (`debug_stat` 285) and nothing. Nothing is cached when this runs, or a refused probe would take it.
+fn reclaim_ceiling(hog: u64) -> Result<u64, Detail> {
+    let (mut lo, mut hi) = (0u64, sys::debug_stat(285).saturating_add(4000));
+    ensure!(
+        hi < u64::MAX / 8192,
+        "the machine's available memory is known"
+    );
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let r = sys::vmo_create_in(mid, hog);
+        match st(r) {
+            Some(S::Ok) => {
+                sys::handle_close(r.a1 as u64);
+                lo = mid;
+            }
+            Some(S::NoMemory) => hi = mid,
+            other => ensure!(false, "a probe of {mid} pages: {other:?}"),
+        }
+    }
+    Ok(lo)
+}
+
+/// Wait until the machine's available memory (`debug_stat` 285) stops changing: what a probe gave back comes back to it a little later (the pages of a
+/// dying VMO and the kernel heap's headroom are given back in batches at the tails of calls and by the idle harts).
+fn reclaim_settle() {
+    let (mut last, mut same) = (u64::MAX, 0);
+    for _ in 0..400 {
+        let now = sys::debug_stat(285);
+        same = if now == last { same + 1 } else { 0 };
+        if same >= 8 {
+            return;
+        }
+        last = now;
+        rt::io::nap(2);
+    }
+}
+
+/// Run `body` with a pager's VMO of `RC_PAGES` pages (nothing supplied yet), served by a thread of this process that answers a request with the page's
+/// number plus one in every byte, and mapped read-write at `PG_MAP`.
+fn reclaim_rig(body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
+    let me = me()?;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, RC_PAGES * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    PG_NOTICES.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0);
+    let mapped = sys::process_map(me, v, PG_MAP, 0, RC_PAGES * 4096, PF_R | PF_W);
+    let r = match (&server, st(mapped)) {
+        (Ok(_), Some(S::Ok)) => (|| -> Outcome {
+            reclaim_settle();
+            let ceiling = reclaim_ceiling(hog)?;
+            reclaim_settle();
+            ensure!(
+                ceiling > 3 * RC_PAGES,
+                "the machine has room to probe: {ceiling}"
+            );
+            body(&RcRig {
+                pager,
+                v,
+                hog,
+                ceiling,
+            })
+        })(),
+        _ => {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("the rig: the server thread, the mapping: {:?}", st(mapped)),
+            );
+            Err(d)
+        }
+    };
+    if st(mapped) == Some(S::Ok) {
+        sys::process_unmap(me, PG_MAP);
+    }
+    PG_STOP.store(1, Ordering::SeqCst);
+    if let Ok(t) = server {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
+    }
+    for h in [v, mine, pager, ch, hog, root] {
+        sys::handle_close(h);
+    }
+    r?;
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    Ok(())
+}
+
+/// Supply the pages `first .. first + count` of the rig's VMO as the test itself, `pager_supply` at a time of at most 64 pages (page `p` holds `p + 1` in
+/// every byte it is checked at): clean cache, mapped nowhere.
+fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
+    let mut at = first;
+    while at < first + count {
+        let n = (first + count - at).min(64);
+        let src = vmo(n)?;
+        for i in 0..n {
+            let b = [(at + i + 1) as u8];
+            ensure_eq!(
+                st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)),
+                Some(S::Ok),
+                "fill a page"
+            );
+        }
+        ensure_eq!(
+            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
+            Some(S::Ok),
+            "supply {n} pages at {at}"
+        );
+        sys::handle_close(src);
+        at += n;
+    }
+    Ok(())
+}
+
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (SHOULD_WAIT, then the retry).
+fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
+    let mut b = [0u8];
+    for _ in 0..20 {
+        let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
+        match st(q) {
+            Some(S::Ok) => return Ok(b[0]),
+            Some(S::ShouldWait) => {}
+            other => ensure!(false, "a read of page {p}: {other:?}"),
+        }
+    }
+    ensure!(false, "the pager never served page {p}");
+    Ok(0)
+}
+
+/// A load of page `p` of the mapping (a page the pager has not served is asked for).
+fn reclaim_load(p: u64) -> u8 {
+    // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, `RC_PAGES` pages; the load waits for the pager.
+    unsafe { core::ptr::read_volatile((PG_MAP + p * 4096) as *const u8) }
+}
+
+/// Wait until the server has served `n` pages in all (it counts after the supply the reader's retry rides on).
+fn reclaim_served(n: u32) -> Outcome {
+    let until = sys::clock_get() + 500;
+    while PG_SERVED.load(Ordering::SeqCst) < n && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    ensure!(
+        PG_SERVED.load(Ordering::SeqCst) >= n,
+        "the pager served {} pages, not {n}",
+        PG_SERVED.load(Ordering::SeqCst)
+    );
+    Ok(())
+}
+
+/// The dirty pages of the rig's VMO: (runs, offset of the first, length of it); the tests' dirty pages are one run.
+fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
+    let mut out = [0u64; 4];
+    let q = ok(
+        sys::pager_query_dirty(r.pager, r.v, 0, RC_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        "pager_query_dirty",
+    )?;
+    Ok((q.a2 as u64, out[0], out[1]))
+}
+
+/// T321 (OD153, OD251, NT's standby list given back before an allocation fails): a machine whose memory is held by a pager's clean pages does not refuse a
+/// commit. A pager's VMO of 4096 pages is supplied whole (clean cache); a `vmo_create` that asks for 2048 pages less than the ceiling a machine without the
+/// cache had is NO_MEMORY at first, by about two thousand pages; the kernel runs one reclaim pass (the pages are aged, then dropped: every mapping removed
+/// and shot down before the frames go back, the pager's job credited) and tries again, and the create succeeds. The pages are not lost: the next touch asks
+/// the pager. (`debug_stat` 287 to 291 count the pages dropped, the refaults, the pages aged, the passes and the victims kept.)
+fn a_full_machine_drops_cache_before_refusing() -> Outcome {
+    reclaim_rig(|r| {
+        reclaim_supply(r, 0, RC_PAGES)?;
+        ensure_eq!(
+            reclaim_dirty(r)?.0,
+            0,
+            "nothing is dirty: every page is clean cache"
+        );
+        let (d0, p0) = (sys::debug_stat(287), sys::debug_stat(290));
+        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after one pass: {:?}, {dropped} pages dropped",
+            st(big)
+        );
+        ensure!(dropped >= 1024, "the pass dropped {dropped} pages");
+        ensure!(sys::debug_stat(290) > p0, "a reclaim pass ran");
+        // the first pages went (the sweep takes the oldest): the next touch asks the pager, and the page is as it was
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        ensure_eq!(reclaim_read(r, 5)?, 6, "a dropped page is served again");
+        reclaim_served(served + 1)?;
+        Ok(())
+    })
+}
+
+/// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
+/// pager's only copy); a commit that needs the memory of about a thousand pages drops clean ones and leaves every dirty page with its bytes, and the pager
+/// is asked for none of them; a commit that needs more than the clean pages can give is NO_MEMORY, as nothing more can go.
+fn a_dirty_mapped_page_is_never_dropped() -> Outcome {
+    reclaim_rig(|r| {
+        let half = RC_PAGES / 2;
+        reclaim_supply(r, 0, RC_PAGES)?;
+        for p in half..RC_PAGES {
+            let b = [p as u8 ^ 0x5a];
+            ensure_eq!(
+                st(sys::vmo_write(r.v, p * 4096 + 1, b.as_ptr(), 1)),
+                Some(S::Ok),
+                "write page {p}"
+            );
+        }
+        let dirty = (1, half * 4096, half * 4096);
+        ensure_eq!(
+            reclaim_dirty(r)?,
+            dirty,
+            "the upper half is dirty, as one run"
+        );
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        let d0 = sys::debug_stat(287);
+        let big = sys::vmo_create_in(r.ceiling - 3000, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds with the clean pages' memory: {:?}, {dropped} pages dropped",
+            st(big)
+        );
+        ensure!(dropped >= 512, "clean pages were dropped: {dropped}");
+        ensure!(
+            dropped <= half,
+            "no more than the clean pages went: {dropped}"
+        );
+        ensure_eq!(reclaim_dirty(r)?, dirty, "the dirty pages are still dirty");
+        // everything is more than the clean pages left can give: the commit is refused
+        ensure_eq!(
+            st(sys::vmo_create_in(r.ceiling, r.hog)),
+            Some(S::NoMemory),
+            "the machine is full of what cannot go"
+        );
+        // the dirty pages hold what was written to them, there for a read with no request to the pager
+        ensure_eq!(reclaim_dirty(r)?, dirty, "still dirty");
+        for p in half..RC_PAGES {
+            let mut b = [0u8];
+            ensure_eq!(
+                st(sys::vmo_read(r.v, p * 4096 + 1, b.as_mut_ptr(), 1)),
+                Some(S::Ok),
+                "read page {p}: it is there"
+            );
+            ensure_eq!(b[0], p as u8 ^ 0x5a, "the write to page {p} survived");
+        }
+        ensure_eq!(
+            PG_SERVED.load(Ordering::SeqCst),
+            served,
+            "no dirty page was asked of the pager"
+        );
+        Ok(())
+    })
+}
+
+/// T321 (Svade): the aging pass takes the accessed flag from a mapped clean page, and the next access to it takes the fault that sets it again, which is a
+/// use: the page stays and the pager is not asked. The pager's 4096 pages are supplied, and those of the last leaf of its page index are loaded through the
+/// mapping (mapped, flag set); a commit that needs about two thousand pages ages every leaf, takes the flag from the mapped pages (they were used since the
+/// last pass: they stay), and drops leaves from the first one on (the sweep takes the oldest, and what is unmapped first) until it has enough, which does not
+/// reach the last. A load of a page there faults once (`debug_stat` 288 counts it), finds the page, and a second load of it faults no more. (A machine that
+/// updates the flag itself, Svadu, would show no fault here: the QEMU CPU of this test does not.)
+fn aging_refaults_a_used_page() -> Outcome {
+    reclaim_rig(|r| {
+        let last = RC_PAGES - 64;
+        reclaim_supply(r, 0, RC_PAGES)?;
+        for p in last..RC_PAGES {
+            ensure_eq!(
+                reclaim_load(p),
+                (p + 1) as u8,
+                "page {p} through the mapping"
+            );
+        }
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        let (d0, f0, a0, k0) = (
+            sys::debug_stat(287),
+            sys::debug_stat(288),
+            sys::debug_stat(289),
+            sys::debug_stat(291),
+        );
+        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        let (dropped, aged, kept) = (
+            sys::debug_stat(287) - d0,
+            sys::debug_stat(289) - a0,
+            sys::debug_stat(291) - k0,
+        );
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after one pass: {:?}; dropped {dropped} aged {aged} kept {kept}",
+            st(big)
+        );
+        ensure!(
+            (1024..=RC_PAGES - 64).contains(&dropped),
+            "leaves went, not the last: {dropped}"
+        );
+        ensure!(aged >= RC_PAGES, "every page was aged first: {aged}");
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            0,
+            "nothing has used an aged page yet"
+        );
+        // a page of the last leaf stayed, with its flag taken: the first load faults and is counted, the second does not
+        ensure_eq!(
+            reclaim_load(last),
+            (last + 1) as u8,
+            "the page is still there"
+        );
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            1,
+            "the first load took the fault the cleared flag makes"
+        );
+        ensure_eq!(reclaim_load(last), (last + 1) as u8, "and again");
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            1,
+            "the flag is set: no second fault"
+        );
+        ensure_eq!(
+            PG_SERVED.load(Ordering::SeqCst),
+            served,
+            "the pager was not asked for the used page"
+        );
+        Ok(())
+    })
+}
+
 /// MM9: the argument rows of the pager calls, the reserved dirty-tracking names, and PRIVATE children of a pager's VMO.
 fn pager_calls_check_their_arguments() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
@@ -32061,6 +32420,18 @@ pub fn app_main() -> i32 {
         (
             "pager_calls_check_their_arguments",
             pager_calls_check_their_arguments,
+        ),
+        (
+            "a_full_machine_drops_cache_before_refusing",
+            a_full_machine_drops_cache_before_refusing,
+        ),
+        (
+            "a_dirty_mapped_page_is_never_dropped",
+            a_dirty_mapped_page_is_never_dropped,
+        ),
+        (
+            "aging_refaults_a_used_page",
+            aging_refaults_a_used_page,
         ),
         (
             "suspend_and_state_calls_check_their_arguments_and_rights",

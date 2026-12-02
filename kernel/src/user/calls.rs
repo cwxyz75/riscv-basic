@@ -273,6 +273,126 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     kept
 }
 
+/// One section of the reclaim sweep (T321) under the locks it needs: the object lock, the memory locks, and the address space of process `own` if there is
+/// one. The sweep has no caller (the idle loop runs it; a call that was refused memory runs it with nothing held), so none of its parts needs `me`.
+#[inline(never)]
+fn reclaim_section<R>(
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    locked_state(|s| reclaim_in(s, own, f))
+}
+
+/// `reclaim_section` inside a hold of the object lock the caller has (the drop of a run is one hold: see `reclaim_drop`).
+#[inline(never)]
+fn reclaim_in<R>(
+    s: &mut UserState,
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    let mut machine = KernelMachine::default();
+    let _as = match own {
+        Some(pid) => AsLocks::one(s, pid),
+        None => AsLocks::none(),
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me: 0,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    f(&mut ctx)
+}
+
+/// One step of the reclaim sweep (T321, `ksys::reclaim`): pick a leaf of a pager's VMO, take the accessed flag from the mappings of the pages it ages and
+/// names, and drop the run of victims that no mapping showed used. Each part is a section of its own with nothing held between them (K5). Returns the pages
+/// dropped, `None` when no family is due. A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_step() -> Option<u64> {
+    let mut step = match reclaim_section(None, ksys::reclaim::reclaim_pick) {
+        ksys::reclaim::Picked::Nothing => return None,
+        ksys::reclaim::Picked::Drained => return Some(0),
+        ksys::reclaim::Picked::Step(st) => st,
+    };
+    while let Some(owner) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &step)) {
+        reclaim_section(Some(owner), |c| {
+            ksys::reclaim::reclaim_age_owner(c, &mut step, owner)
+        });
+    }
+    if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
+        return Some(0);
+    }
+    // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
+    // supply and a mapping of the VMO would answer SHOULD_WAIT until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    Some(locked_state(|s| reclaim_drop(s, &step)))
+}
+
+/// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
+/// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
+#[inline(never)]
+fn reclaim_drop(s: &mut UserState, step: &ksys::reclaim::Step) -> u64 {
+    let Some(call) = reclaim_in(s, None, |c| ksys::reclaim::reclaim_begin(c, step)) else {
+        return 0;
+    };
+    let mut dropped = 0u64;
+    let mut ok = true;
+    let mut batch = ksys::RangeBatch::EMPTY;
+    loop {
+        if reclaim_in(s, None, |c| ksys::vmo_range_take(c, call, &mut batch)).is_err() {
+            ok = false;
+            break;
+        }
+        reclaim_unmap_all(s, call, &mut batch);
+        dropped = dropped.saturating_add(batch.pages());
+        let done = reclaim_in(s, None, |c| {
+            ksys::vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch)
+        });
+        match done {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    reclaim_in(s, None, |c| {
+        ksys::reclaim::reclaim_end(c, call, dropped, ok)
+    });
+    dropped
+}
+
+/// Part B of the drop (`reclaim_drop`): every process that maps the pages taken has them cleared, one address space at a time, and the harts that ran it are
+/// shot down. A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
+    while let Some(owner) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
+        reclaim_in(s, Some(owner), |c| {
+            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, call, batch, owner)
+        });
+    }
+}
+
+/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
+/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
+pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+    let (mut dropped, mut steps) = (0u64, 0u64);
+    kcore::reclaim::note_pass();
+    while dropped < want && steps < max_steps {
+        steps = steps.saturating_add(1);
+        match reclaim_step() {
+            None => break,
+            Some(n) => dropped = dropped.saturating_add(n),
+        }
+        if switch && dropped < want && steps < max_steps {
+            irq::without(|| {});
+        }
+    }
+    dropped
+}
+
 /// One section of a chunked `vmo_create` of a LARGE VMO (T318) under the locks it needs (the object lock and the memory locks): `must` is false for the
 /// sections that give frames back or take a block of a VMO nobody can reach yet, which run whatever became of the caller.
 #[inline(never)]

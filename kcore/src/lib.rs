@@ -70,6 +70,7 @@ pub mod pifutex;
 pub mod powerseq;
 pub mod pressure;
 pub mod ranon;
+pub mod reclaim;
 pub mod sched;
 pub mod sched2;
 pub mod sched_smp;
