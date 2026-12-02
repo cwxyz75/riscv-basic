@@ -565,7 +565,8 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         w.sync();
                     }
                     let r = w.vmos.set_size(&mut w.mm, &mut w.jobs, id, new);
-                    if has_children {
+                    // (T326: a VMO with children may grow, a child's window being fixed when it was made; it may not shrink)
+                    if has_children && new < size {
                         assert_eq!(r, Err(VmoError::HasChildren), "{ctx}");
                     } else {
                         r.unwrap();

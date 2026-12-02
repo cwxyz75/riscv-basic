@@ -347,11 +347,15 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<Option<RangeCall>, Status> {
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), Rights::WRITE)?;
+    // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
+    // and never the second)
+    let need = Rights(Rights::WRITE.0 | Rights::RESIZE.0);
+    let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
-    // (a VMO with children cannot change size: refused before anything is unmapped)
-    if new_size.is_some() && f.vmos.has_children(id) {
+    // (a VMO with children may grow, since a child's window was fixed when it was made and a growth adds nothing to it, but not shrink, since a child
+    // may still read the pages that would go: refused before anything is unmapped)
+    if new_size.is_some() && count > 0 && f.vmos.has_children(id) {
         return Err(Status::BadState);
     }
     if count > 0 {
@@ -1869,14 +1873,29 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size, unless PRIVATE | WRITABLE asked for
     // a writable one: OD235 Q2 (a), T315)
     let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
-    let handle = child_publish(
+    child_publish(
         c,
         caller_job,
         child,
         (id, offset / 4096, bytes / 4096),
-        (mode, writable),
-    )?;
-    Ok((Some(handle), None))
+        (mode, writable, a[0]),
+    )
+    .map(|handle| (Some(handle), None))
+}
+
+/// The rights of the handle `vmo_create_child` returns, from the source handle's `src` and whether the child is writable (OD213 (9): the child of a source
+/// handle without WRITE gets the VMO rights without WRITE and COMMIT, and rights only shrink, so no handle to it can ever write or commit it; T326, OD241:
+/// and RESIZE only if the source handle had it, as a duplicate would, and never on a read-only child). A frame of its own (KT13).
+#[inline(never)]
+fn child_rights(src: Rights, writable: bool) -> Rights {
+    let mut rights = Rights::VMO.0;
+    if !writable {
+        rights &= !(Rights::WRITE.0 | Rights::COMMIT.0 | Rights::RESIZE.0);
+    }
+    if !src.contains(Rights::RESIZE) {
+        rights &= !Rights::RESIZE.0;
+    }
+    Rights(rights)
 }
 
 /// The end of `vmo_create_child`: the child's object and the caller's handle to it (without them the child goes again), then the child attached
@@ -1887,7 +1906,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     caller_job: JobId,
     child: u64,
     (id, first, pages): (u64, u64, u64),
-    (mode, writable): (kcore::aspace::ChildMode, bool),
+    (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
 ) -> Result<u64, Status> {
     let PCtx {
         objs,
@@ -1898,13 +1917,13 @@ fn child_publish<M: PhysMem, X: Machine>(
     } = c;
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     let f = mem.fam(id);
-    // (OD213 (9): the child of a source handle without WRITE gets the VMO rights without WRITE and COMMIT; rights only shrink, so no handle to it
-    // can ever write or commit it)
-    let rights = if writable {
-        Rights::VMO
-    } else {
-        Rights(Rights::VMO.0 & !(Rights::WRITE.0 | Rights::COMMIT.0))
-    };
+    let rights = child_rights(
+        caller
+            .handles
+            .get(Handle(source))
+            .map_or(Rights::NONE, |e| e.rights),
+        writable,
+    );
     let handle = match ipc::vmo_object_create_with(
         objs,
         &mut caller.handles,
@@ -1928,8 +1947,8 @@ fn child_publish<M: PhysMem, X: Machine>(
     Ok(handle.0)
 }
 
-/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and whether
-/// the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
+/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
+/// whether the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
 /// SNAPSHOT's pages never change payer (COW2), and are refused while a process of another job maps the source (V1: that mapping was made on the
 /// promise that a write never fails on the VMO's job; a SNAPSHOT would make its next write a copy charged to that job). A frame of its own (KT13).
 #[inline(never)]

@@ -282,28 +282,19 @@ fn the_vmo_store_and_the_heap_store_count_alike() {
 }
 
 #[test]
-fn a_client_that_decommits_or_resizes_the_vmo_does_not_break_the_file() {
-    // (a writable handle has no finer cut than WRITE: it can take pages and change the size; the file's pages are the server's)
+fn a_file_whose_vmo_has_a_child_still_grows_when_the_vmo_is_larger_than_it_needs() {
+    // T326: a shrink of the VMO is refused while a child of it exists, so an emptied shared file keeps a VMO of its old size; a later small growth
+    // must not try to shrink it
     let mut fs = paged_fs();
     let f = file(&mut fs, b"f");
     fs.write(f, 0, &vec![4u8; pages(3)]).unwrap();
-    let h = fs
-        .share_file(f, |st, file, len| st.share(file, len).copied())
+    fs.share_file(f, |st, file, len| st.share(file, len).copied())
         .unwrap();
-    // a page taken: the next write puts it back (the client's loss reads as zeros)
-    fs.store_mut().vmos.decommit(h, 1);
-    fs.write(f, pages(1) as u64 + 10, b"new").unwrap();
-    let all = fs.read(f, 0, pages(3)).unwrap();
-    assert!(all[..4096].iter().all(|&b| b == 4));
-    assert_eq!(&all[4096 + 10..4096 + 13], b"new");
-    assert!(all[4096 + 13..2 * 4096].iter().all(|&b| b == 0));
-    assert!(all[2 * 4096..].iter().all(|&b| b == 4));
-    // the size changed under it: a write repairs it, a truncate and a growth put it right
-    fs.store_mut().vmos.resize(h, 4096);
-    fs.write(f, pages(2) as u64, b"tail").unwrap();
-    assert_eq!(fs.read(f, pages(2) as u64, 4), Ok(b"tail".to_vec()));
-    fs.store_mut().vmos.resize(h, pages(9));
-    fs.set_size(f, pages(2) as u64 + 1).unwrap();
-    fs.set_size(f, pages(4) as u64).unwrap();
-    check_paged_invariants(&fs, "after a client's changes");
+    fs.store_mut().vmos.has_child = true;
+    fs.set_size(f, 0).unwrap();
+    fs.write(f, 0, &vec![6u8; pages(1)]).unwrap();
+    assert_eq!(fs.read(f, 0, pages(1)), Ok(vec![6u8; pages(1)]));
+    fs.write(f, pages(1) as u64, b"x").unwrap();
+    fs.set_size(f, pages(5) as u64).unwrap();
+    check_paged_invariants(&fs, "grown under a child");
 }

@@ -302,10 +302,10 @@ static void more(const char *self, const char *path) {
     close(fd);
 }
 
-/* What a mapping does to the file that is mapped (`ctest mmap resize`; not part of the host transcript, the host has no such limit): a shared mapping
- * does not stop the file from growing, a PRIVATE one does for as long as it lives (the kernel refuses to resize a VMO that has children; the
- * file server's `write` that needs a new page is `EBUSY`: Q-PXM-RESIZE's second case, T326's to settle), and the file grows again once it is
- * unmapped. The shell test pins what is printed, so T326's rule changes it. */
+/* What a mapping does to the file that is mapped (`ctest mmap resize`; not part of the host transcript, the host has no such limit): neither a shared
+ * nor a PRIVATE mapping stops the file from growing (the kernel lets a VMO with children grow: a child's window is fixed when it is made; T326), a
+ * PRIVATE one stops it from shrinking for as long as it lives (`EBUSY`, as a stranger's mapping does: the child may still read the pages that would
+ * go), and the file shrinks once it is unmapped. The shell test pins what is printed. */
 static int resize_test(void) {
     PG = sysconf(_SC_PAGESIZE);
     const char *path = "/tmp/s11mmap_r";
@@ -322,6 +322,8 @@ static int resize_test(void) {
     if (p == MAP_FAILED) { printf("private mapping failed\n"); return 1; }
     r = pwrite(fd, &b, 1, 6 * PG);
     printf("grow under a private mapping: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    r = ftruncate(fd, 4 * PG);
+    printf("shrink under a private mapping: %s\n", r == 0 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
     /* a file is never executable (OS only: Linux allows it), by mmap or by mprotect */
     /* a directory has no pages (the file server says EISDIR; Linux says ENODEV); an offset that cannot be added to the length is EOVERFLOW (the host's errors differ: Apple's) */
     int dd = open("/tmp", O_RDONLY);
@@ -336,8 +338,10 @@ static int resize_test(void) {
     printf("of a read-only private one %s\n", q != MAP_FAILED && mprotect(q, PG, PROT_READ | PROT_EXEC) == -1 && errno == EACCES ? "EACCES" : (printf("[%d] ", errno), "other"));
     if (q != MAP_FAILED) munmap(q, PG);
     munmap(p, 2 * PG);
-    r = pwrite(fd, &b, 1, 6 * PG);
+    r = pwrite(fd, &b, 1, 8 * PG);
     printf("grow after it is unmapped: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    r = ftruncate(fd, 4 * PG);
+    printf("shrink after it is unmapped: %s\n", r == 0 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
     close(fd);
     unlink(path);
     return 0;
