@@ -16,7 +16,9 @@ const ANSWER_TIMEOUT: u64 = 30_000;
 /// Start the ELF at `offset`..`offset + len` of `image_vmo` with `startup`, forwarding `forward`
 /// (the handles `startup` refers to, which move to the launcher). `txid` identifies the request.
 /// Returns the process handle (rights: WAIT, INSPECT, KILL, DUPLICATE, TRANSFER), or the
-/// launcher's status (negative; a kernel status or a `proto::file::status` value).
+/// launcher's status (negative; a kernel status or a `proto::file::status` value). `processes` is how many processes the program's job may
+/// hold (OD247; 0 is the default, `launch::MAX_PROCESSES`, and the launcher clamps a larger count to it).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_via(
     ch: u64,
     image_vmo: u64,
@@ -25,12 +27,14 @@ pub fn spawn_via(
     startup: &Startup,
     forward: &[u64],
     txid: u32,
+    processes: u16,
 ) -> Result<u64, i32> {
     let startup_bytes = startup.encode().map_err(|_| -4)?;
     let req = launch::Spawn {
         txid,
         image_offset: offset,
         image_len: len,
+        processes,
         startup: &startup_bytes,
     }
     .encode()

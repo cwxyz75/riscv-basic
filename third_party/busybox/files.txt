@@ -219,6 +219,8 @@ libbb/xregcomp.c
 libpwdgrp/uidgid_get.c
 miscutils/time.c
 procps/kill.c
+shell/ash.c
+shell/ash_ptr_hack.c
 shell/hush.c
 shell/match.c
 shell/math.c

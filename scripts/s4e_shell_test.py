@@ -209,7 +209,7 @@ def main():
     # a program that is not named in /etc/trusted gets no volume, and nothing named by the table leaks to it
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
                       b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
-         "probe has no volume")
+         "probe has no volume, and its profile entry lowers its processes to 1 (OD247)")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
     step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
          "ns lists the shell's table")
@@ -345,8 +345,8 @@ def main():
 
     # limits (S4.5): a program is the only process of its job, runs at most four threads, and
     # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -15", b"bomb: threads: 31 then -15"],
-         "a process and thread bomb is refused")
+    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
+         "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
     # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
     s.prompt()
     s.p.stdin.write(b"free\n")
@@ -785,10 +785,12 @@ def main():
         "echo x > /tmp/h; { read l; echo got $l; } < /tmp/h",
     ]
     import subprocess as sp
-    for script in hush_scripts:
+    # (twice: the NOMMU-free build has two shells, hush and ash as `busybox sh`, which fork: OD247 gives a program 256 processes)
+    for shname in ("hush", "sh"):
+      for script in hush_scripts:
         want = sp.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = "busybox hush -c '" + script.replace("'", "") + "'\n"
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: " + script)
+        send = f"busybox {shname} -c '" + script.replace("'", "") + "'\n"
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: " + script)
     # here-documents (T139): scripts with newlines, typed as ish strings (`\n` and `\t` are JSON escapes there)
     heredocs = [
         "cat <<EOF\\nhello $((1+2))\\nEOF\\n",
@@ -799,11 +801,12 @@ def main():
         "f() {\\n  if [ $1 = a ]; then\\n    echo is-a\\n  else\\n    echo not-a\\n  fi\\n}\\nf a\\nf b\\n",
         "for w in x y; do\\n  cat <<EOF\\nword $w\\nEOF\\ndone\\n",
     ]
-    for script in heredocs:
+    for shname in ("hush", "sh"):
+      for script in heredocs:
         real = script.replace("\\n", "\n").replace("\\t", "\t")
         want = sp.run(["/bin/sh", "-c", real], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = 'busybox hush -c "' + script + '"\n'
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: here-document script " + script[:30])
+        send = f'busybox {shname} -c "' + script + '"\n'
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: here-document script " + script[:30])
     # a program a subshell starts inherits the subshell's redirected output (an open file in the vfork child's table)
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)

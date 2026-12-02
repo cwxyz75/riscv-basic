@@ -238,3 +238,70 @@ fn spawn_defaults_to_granted_and_can_be_turned_off() {
     assert!(p(r#","spawn":"no""#).is_err(), "a string is not a boolean");
     assert!(p(r#","spawn":0"#).is_err(), "nor is a number");
 }
+
+/// OD247: a program's process allowance is 256 unless the profile lowers it; it is never raised, and 0 is refused.
+#[test]
+fn a_programs_processes_default_to_the_ceiling_and_can_only_be_lowered() {
+    let p = |progs: &str| {
+        Profile::parse(&format!(
+            r#"{{"name":"a","uid":1,"home":"homes/a","programs":{progs}}}"#
+        ))
+    };
+    let g =
+        p(r#"{"ls":{"root":true},"sandboxed":{"processes":1},"some":{"processes":16}}"#).unwrap();
+    assert_eq!(
+        g.grant("ls").unwrap().processes,
+        None,
+        "no count: the default"
+    );
+    assert_eq!(g.grant("sandboxed").unwrap().processes, Some(1));
+    assert_eq!(g.grant("some").unwrap().processes, Some(16));
+    assert_eq!(g.grant("absent"), None);
+    assert_eq!(
+        p(r#"{"top":{"processes":256}}"#)
+            .unwrap()
+            .grant("top")
+            .unwrap()
+            .processes,
+        Some(256),
+        "the ceiling itself is allowed"
+    );
+    for bad in ["0", "257", "100000", "-1", "1.5", "\"8\"", "true"] {
+        let e = p(&format!(r#"{{"x":{{"processes":{bad}}}}}"#)).unwrap_err();
+        assert!(e.to_string().contains("`processes`"), "{bad}: {e}");
+    }
+}
+
+/// OD247, OD118: what a program a program starts may run is the lower of its own allowance and the asker's; the launcher clamps a request.
+#[test]
+fn a_childs_allowance_is_the_lower_of_its_own_and_the_askers() {
+    use proto::launch::{allowance, clamp_processes, MAX_PROCESSES};
+    assert_eq!(MAX_PROCESSES, 256);
+    assert_eq!(
+        allowance(None, None),
+        256,
+        "nothing says otherwise: the default"
+    );
+    assert_eq!(allowance(Some(8), None), 8, "its own entry lowers it");
+    assert_eq!(
+        allowance(None, Some(8)),
+        8,
+        "a child of a limited asker is as limited"
+    );
+    assert_eq!(allowance(Some(4), Some(8)), 4);
+    assert_eq!(
+        allowance(Some(100), Some(8)),
+        8,
+        "naming a freer entry gains nothing"
+    );
+    assert_eq!(allowance(Some(1), Some(256)), 1);
+    assert_eq!(
+        clamp_processes(0),
+        256,
+        "a request without a count is the default"
+    );
+    assert_eq!(clamp_processes(7), 7);
+    assert_eq!(clamp_processes(256), 256);
+    assert_eq!(clamp_processes(257), 256, "the launcher holds the ceiling");
+    assert_eq!(clamp_processes(u16::MAX), 256);
+}

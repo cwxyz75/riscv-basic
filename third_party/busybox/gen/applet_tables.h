@@ -1,17 +1,18 @@
 /* This is a generated file, don't edit */
 
-#define NUM_APPLETS 90
+#define NUM_APPLETS 92
 #define KNOWN_APPNAME_OFFSETS 4
 
 const uint16_t applet_nameofs[] ALIGN2 = {
-106,
-235,
-364,
+110,
+239,
+371,
 };
 
 const char applet_names[] ALIGN1 = ""
 "[" "\0"
 "[[" "\0"
+"ash" "\0"
 "awk" "\0"
 "base64" "\0"
 "basename" "\0"
@@ -69,6 +70,7 @@ const char applet_names[] ALIGN1 = ""
 "rmdir" "\0"
 "sed" "\0"
 "seq" "\0"
+"sh" "\0"
 "sha1sum" "\0"
 "sha256sum" "\0"
 "sha512sum" "\0"
@@ -102,99 +104,102 @@ const char applet_names[] ALIGN1 = ""
 "yes" "\0"
 ;
 
-#define APPLET_NO_awk 2
-#define APPLET_NO_base64 3
-#define APPLET_NO_basename 4
-#define APPLET_NO_cat 5
-#define APPLET_NO_chmod 6
-#define APPLET_NO_cksum 7
-#define APPLET_NO_cmp 8
-#define APPLET_NO_comm 9
-#define APPLET_NO_cp 10
-#define APPLET_NO_cut 11
-#define APPLET_NO_date 12
-#define APPLET_NO_dd 13
-#define APPLET_NO_df 14
-#define APPLET_NO_diff 15
-#define APPLET_NO_dirname 16
-#define APPLET_NO_du 17
-#define APPLET_NO_echo 18
-#define APPLET_NO_egrep 19
-#define APPLET_NO_env 20
-#define APPLET_NO_expand 21
-#define APPLET_NO_expr 22
-#define APPLET_NO_factor 23
-#define APPLET_NO_false 24
-#define APPLET_NO_fgrep 25
-#define APPLET_NO_find 26
-#define APPLET_NO_fold 27
-#define APPLET_NO_grep 28
-#define APPLET_NO_groups 29
-#define APPLET_NO_head 30
-#define APPLET_NO_hexdump 31
-#define APPLET_NO_hush 32
-#define APPLET_NO_id 33
-#define APPLET_NO_install 34
-#define APPLET_NO_kill 35
-#define APPLET_NO_link 36
-#define APPLET_NO_ln 37
-#define APPLET_NO_logname 38
-#define APPLET_NO_ls 39
-#define APPLET_NO_md5sum 40
-#define APPLET_NO_mkdir 41
-#define APPLET_NO_mkfifo 42
-#define APPLET_NO_mktemp 43
-#define APPLET_NO_mv 44
-#define APPLET_NO_nl 45
-#define APPLET_NO_nohup 46
-#define APPLET_NO_nproc 47
-#define APPLET_NO_od 48
-#define APPLET_NO_paste 49
-#define APPLET_NO_printf 50
-#define APPLET_NO_pwd 51
-#define APPLET_NO_readlink 52
-#define APPLET_NO_realpath 53
-#define APPLET_NO_rev 54
-#define APPLET_NO_rm 55
-#define APPLET_NO_rmdir 56
-#define APPLET_NO_sed 57
-#define APPLET_NO_seq 58
-#define APPLET_NO_sha1sum 59
-#define APPLET_NO_sha256sum 60
-#define APPLET_NO_sha512sum 61
-#define APPLET_NO_shuf 62
-#define APPLET_NO_sleep 63
-#define APPLET_NO_sort 64
-#define APPLET_NO_split 65
-#define APPLET_NO_stat 66
-#define APPLET_NO_sum 67
-#define APPLET_NO_tac 68
-#define APPLET_NO_tail 69
-#define APPLET_NO_tar 70
-#define APPLET_NO_tee 71
-#define APPLET_NO_test 72
-#define APPLET_NO_time 73
-#define APPLET_NO_timeout 74
-#define APPLET_NO_touch 75
-#define APPLET_NO_tr 76
-#define APPLET_NO_true 77
-#define APPLET_NO_truncate 78
-#define APPLET_NO_tsort 79
-#define APPLET_NO_uname 80
-#define APPLET_NO_unexpand 81
-#define APPLET_NO_uniq 82
-#define APPLET_NO_unlink 83
-#define APPLET_NO_wc 84
-#define APPLET_NO_which 85
-#define APPLET_NO_whoami 86
-#define APPLET_NO_xargs 87
-#define APPLET_NO_xxd 88
-#define APPLET_NO_yes 89
+#define APPLET_NO_ash 2
+#define APPLET_NO_awk 3
+#define APPLET_NO_base64 4
+#define APPLET_NO_basename 5
+#define APPLET_NO_cat 6
+#define APPLET_NO_chmod 7
+#define APPLET_NO_cksum 8
+#define APPLET_NO_cmp 9
+#define APPLET_NO_comm 10
+#define APPLET_NO_cp 11
+#define APPLET_NO_cut 12
+#define APPLET_NO_date 13
+#define APPLET_NO_dd 14
+#define APPLET_NO_df 15
+#define APPLET_NO_diff 16
+#define APPLET_NO_dirname 17
+#define APPLET_NO_du 18
+#define APPLET_NO_echo 19
+#define APPLET_NO_egrep 20
+#define APPLET_NO_env 21
+#define APPLET_NO_expand 22
+#define APPLET_NO_expr 23
+#define APPLET_NO_factor 24
+#define APPLET_NO_false 25
+#define APPLET_NO_fgrep 26
+#define APPLET_NO_find 27
+#define APPLET_NO_fold 28
+#define APPLET_NO_grep 29
+#define APPLET_NO_groups 30
+#define APPLET_NO_head 31
+#define APPLET_NO_hexdump 32
+#define APPLET_NO_hush 33
+#define APPLET_NO_id 34
+#define APPLET_NO_install 35
+#define APPLET_NO_kill 36
+#define APPLET_NO_link 37
+#define APPLET_NO_ln 38
+#define APPLET_NO_logname 39
+#define APPLET_NO_ls 40
+#define APPLET_NO_md5sum 41
+#define APPLET_NO_mkdir 42
+#define APPLET_NO_mkfifo 43
+#define APPLET_NO_mktemp 44
+#define APPLET_NO_mv 45
+#define APPLET_NO_nl 46
+#define APPLET_NO_nohup 47
+#define APPLET_NO_nproc 48
+#define APPLET_NO_od 49
+#define APPLET_NO_paste 50
+#define APPLET_NO_printf 51
+#define APPLET_NO_pwd 52
+#define APPLET_NO_readlink 53
+#define APPLET_NO_realpath 54
+#define APPLET_NO_rev 55
+#define APPLET_NO_rm 56
+#define APPLET_NO_rmdir 57
+#define APPLET_NO_sed 58
+#define APPLET_NO_seq 59
+#define APPLET_NO_sh 60
+#define APPLET_NO_sha1sum 61
+#define APPLET_NO_sha256sum 62
+#define APPLET_NO_sha512sum 63
+#define APPLET_NO_shuf 64
+#define APPLET_NO_sleep 65
+#define APPLET_NO_sort 66
+#define APPLET_NO_split 67
+#define APPLET_NO_stat 68
+#define APPLET_NO_sum 69
+#define APPLET_NO_tac 70
+#define APPLET_NO_tail 71
+#define APPLET_NO_tar 72
+#define APPLET_NO_tee 73
+#define APPLET_NO_test 74
+#define APPLET_NO_time 75
+#define APPLET_NO_timeout 76
+#define APPLET_NO_touch 77
+#define APPLET_NO_tr 78
+#define APPLET_NO_true 79
+#define APPLET_NO_truncate 80
+#define APPLET_NO_tsort 81
+#define APPLET_NO_uname 82
+#define APPLET_NO_unexpand 83
+#define APPLET_NO_uniq 84
+#define APPLET_NO_unlink 85
+#define APPLET_NO_wc 86
+#define APPLET_NO_which 87
+#define APPLET_NO_whoami 88
+#define APPLET_NO_xargs 89
+#define APPLET_NO_xxd 90
+#define APPLET_NO_yes 91
 
 #ifndef SKIP_applet_main
 int (*const applet_main[])(int argc, char **argv) = {
 test_main,
 test_main,
+ash_main,
 awk_main,
 baseNUM_main,
 basename_main,
@@ -252,6 +257,7 @@ rm_main,
 rmdir_main,
 sed_main,
 seq_main,
+ash_main,
 md5_sha1_sum_main,
 md5_sha1_sum_main,
 md5_sha1_sum_main,
@@ -287,28 +293,28 @@ yes_main,
 #endif
 
 const uint8_t applet_flags[] ALIGN1 = {
-0x2f,
-0xa3,
-0xa0,
-0x2a,
-0x33,
-0x22,
-0xa3,
-0xa8,
-0xc8,
-0xbb,
-0xae,
-0xe2,
-0xf8,
 0x8f,
-0xa3,
-0x2a,
+0x8c,
+0x82,
+0xaa,
+0xcc,
+0x88,
+0x8c,
+0xa2,
 0x22,
-0x02,
-0xc3,
-0x3c,
-0xc3,
-0xbc,
-0x0a,
+0xef,
+0xba,
+0x8a,
+0xe3,
+0x3f,
+0x8e,
+0xa8,
+0x22,
+0x22,
+0x30,
+0xcc,
+0x33,
+0xcc,
+0xab,
 };
 

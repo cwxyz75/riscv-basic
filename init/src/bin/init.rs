@@ -328,6 +328,7 @@ fn run_program(
         &startup,
         &[in_r, out_w],
         txid,
+        0,
     );
     sys::handle_close(in_w); // an empty stdin: end of stream at once
     let proc = match proc {

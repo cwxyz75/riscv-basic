@@ -18,9 +18,9 @@ use rt::spawn::{self, SpawnError};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
-/// What a program started by the launcher may use (the job made for it, S4-SPEC section 6): it
-/// is the only process, it may run up to 128 threads (a looper per connection, SCHED-SMP-SPEC Q5), and its memory (image, stack, heap) is capped.
-const PROGRAM_PROCESSES: u64 = 1;
+/// What a program started by the launcher may use (the job made for it, S4-SPEC section 6): its processes (`launch::MAX_PROCESSES`, 256, unless the
+/// request names fewer: OD247; a program may `fork`, and a fork child is in its parent's job), up to 128 threads (a looper per connection,
+/// SCHED-SMP-SPEC Q5), and its memory (image, stack, heap) is capped.
 const PROGRAM_THREADS: u64 = 128;
 // 136 MiB: the runtime heap cap (128 MiB) plus the image and user stacks (kernel stacks and page tables are kernel bytes, T254), so the heap
 // refuses first and exhaustion is a failed allocation, not a fault
@@ -162,7 +162,7 @@ impl Launcher {
         let j = sys::job_create(
             self.jobs,
             &[
-                PROGRAM_PROCESSES,
+                u64::from(launch::clamp_processes(req.processes)),
                 PROGRAM_THREADS,
                 PROGRAM_PAGES,
                 0,

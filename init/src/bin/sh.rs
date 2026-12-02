@@ -155,6 +155,8 @@ struct Trust {
     grants: Vec<Grant>,
     /// The program gets a read-only root (`/etc/trusted` always gives one; a profile may not).
     root: bool,
+    /// How many processes the program's job may hold: a profile entry's count, which only lowers the default (OD247); `/etc/trusted` has none.
+    processes: Option<u16>,
 }
 
 /// How a program's standard streams are given: shell streams (a command line), or handles a program passed in a spawn request
@@ -266,6 +268,8 @@ struct Broker {
     root: u32,
     ch: u64,
     depth: u8,
+    /// How many processes the program's job may hold (OD247): the profile's count for it, no more than its asker's. What it starts gets no more.
+    processes: u16,
     cwd_path: Vec<u8>,
     /// What the program holds in the file servers' accounts; its children's accounts are made under these.
     accts: Accts,
@@ -358,6 +362,7 @@ fn parse_trust(line: &[u8]) -> Option<Trust> {
         name,
         grants,
         root: true,
+        processes: None,
     })
 }
 
@@ -755,6 +760,7 @@ impl Os {
             .map(|(name, g)| Trust {
                 name: name.as_bytes().to_vec(),
                 root: g.root,
+                processes: g.processes,
                 grants: g
                     .mounts
                     .iter()
@@ -1911,6 +1917,11 @@ impl Os {
         // starts holds no more; absent below the depth limit or when the session turned the grant off
         self.pending_broker = None;
         let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
+        // the program's own allowance (the profile's entry for it, else the default) and no more than the program that asks for it has (OD118)
+        let processes = proto::launch::allowance(
+            trust.and_then(|t| self.trusted[t].processes),
+            parent.as_ref().map(|p| p.processes),
+        );
         if self.spawn_grant && depth <= SPAWN_DEPTH {
             let c = sys::channel_create();
             if c.status == 0 {
@@ -1932,6 +1943,7 @@ impl Os {
                             root: 0,
                             ch: mine,
                             depth,
+                            processes,
                             accts: Accts::none(),
                             cwd_path: cwd_path.clone(),
                             mounts: mounts.clone(),
@@ -1946,7 +1958,16 @@ impl Os {
             }
         }
         self.txid = self.txid.wrapping_add(1);
-        let r = rt::launch::spawn_via(self.launch, vmo, offset, len, &startup, &forward, self.txid);
+        let r = rt::launch::spawn_via(
+            self.launch,
+            vmo,
+            offset,
+            len,
+            &startup,
+            &forward,
+            self.txid,
+            processes,
+        );
         sys::handle_close(vmo);
         match r {
             Ok(p) => Ok(p),
