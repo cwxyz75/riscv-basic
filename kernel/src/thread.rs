@@ -491,16 +491,19 @@ fn idle_main(_: usize) {
         // a page index at a time, each batch under the locks it needs with a shootdown for each address space it changed, then a fresh look)
         if kcore::reclaim::RECLAIM_PENDING.load(Ordering::Acquire)
             && crate::ledger::PRESSURE.level() >= kcore::pressure::Level::Low
+            && kcore::reclaim::IDLE.due(now_ns())
             && crate::percpu::this().hart_state.load(Ordering::Acquire)
                 == crate::percpu::HART_ONLINE
         {
             irq::restore(was);
-            if crate::user::reclaim_pass(
+            let dropped = crate::user::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::IDLE_STEPS,
                 false,
-            ) > 0
-            {
+            );
+            // (a batch that dropped nothing backs the idle harts off: the pages were aged or are in use, and doing it again at once is work for nothing)
+            kcore::reclaim::IDLE.done(now_ns(), dropped);
+            if dropped > 0 {
                 continue;
             }
             // (nothing dropped: the pages were aged, or are in use. Interrupts go off again and this look at the idle state goes on to the halt; the next

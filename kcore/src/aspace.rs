@@ -2461,7 +2461,8 @@ impl Vmos {
             && !v.large
             && !v.hidden
             && v.busy.is_none()
-            && v.committed.clean_count() > 0
+        // (no count of the clean pages here: that walks every leaf for each step of the sweep, and `PageMap::reclaim_scan` finds the next clean leaf from
+        // the cursor on its own, so a pass over a family costs its leaves once, not once a step, T321 review 9)
     }
 
     /// The pages of the pager's VMO `id` that `mask` names (bit `i` is page `base + i`) are used again after a victim test found their mappings
