@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: M
 epic: posix-memory
-blocked_by: [T315]
+blocked_by: [T315, Q-PXM-START]
 refs: [PXM0, Q-PXM, OD118, OD119, OD157, OD220, OD232, KERNEL-V1-SPEC, SCHED-SMP-SPEC, USER-VIEW-SPEC, S9-SPEC]
 ---
 

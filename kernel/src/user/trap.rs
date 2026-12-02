@@ -1481,6 +1481,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_REGION
+        | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_START
         | nr::PROCESS_KILL
         | nr::PROCESS_SUSPEND

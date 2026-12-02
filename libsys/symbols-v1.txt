@@ -47,6 +47,7 @@ sys_port_rearm
 sys_port_unbind
 sys_port_wait
 sys_port_wait_many
+sys_process_clone_handles
 sys_process_clone_region
 sys_process_create
 sys_process_exception_channel

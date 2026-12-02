@@ -831,6 +831,13 @@ pub mod sys {
             ],
         )
     }
+    /// Copy every handle of `source` that has DUPLICATE into the same slot, generation and rights of `target`'s empty handle table (OD235 (5)).
+    pub fn process_clone_handles(source: u64, target: u64) -> Ret {
+        syscall(
+            PROCESS_CLONE_HANDLES,
+            [source as usize, target as usize, 0, 0, 0, 0],
+        )
+    }
     pub fn process_start(process: u64, entry: u64, sp: u64, bootstrap: u64, arg: u64) -> Ret {
         syscall(
             PROCESS_START,

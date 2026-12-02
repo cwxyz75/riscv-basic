@@ -26048,6 +26048,180 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     Ok(())
 }
 
+/// T315, Q5 (b): `process_clone_handles` copies the handles that have DUPLICATE into a never-started process of the same job, once, all or nothing.
+/// The values it keeps are checked on the host (`ksys/tests/proc_calls.rs`); here, the effects a copy has on the objects: a copied end holds its
+/// object open until the clone ends, an end without DUPLICATE is not copied.
+fn cloned_handles_keep_their_values() -> Outcome {
+    let me = me()?;
+    let t = proc_create()?;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::process_clone_handles(BAD, t)),
+        Some(S::BadHandle),
+        "a bad source"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, BAD)),
+        Some(S::BadHandle),
+        "a bad target"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(ev, t)),
+        Some(S::WrongType),
+        "an event is not a process"
+    );
+    let weak = weaker(t, Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, weak)),
+        Some(S::AccessDenied),
+        "the target needs MANAGE"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(weak, t)),
+        Some(S::AccessDenied),
+        "the source needs MANAGE"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, me)),
+        Some(S::BadState),
+        "a process whose table is not empty takes no clone"
+    );
+    // a process of another job is refused
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let other = proc_create_in(j)?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, other)),
+        Some(S::AccessDenied),
+        "the two processes must be in one job"
+    );
+    sys::process_kill(other, 0);
+    // two channels: the far end of one has DUPLICATE, the far end of the other does not
+    let (copied_mine, copied_far) = channel()?;
+    let (kept_mine, kept_far) = channel()?;
+    let kept_far = ok(
+        sys::handle_replace(kept_far, Rights::CHANNEL.0 & !Rights::DUPLICATE.0),
+        "drop DUPLICATE from an end",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, t)),
+        Some(S::Ok),
+        "the clone"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, t)),
+        Some(S::BadState),
+        "once"
+    );
+    let (_bootstrap, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::process_start(t, 0x1_0000, 0x1_1000, theirs, 0)),
+        Some(S::BadState),
+        "a process holding handles is not started with a bootstrap"
+    );
+    // closing our end of the copied pair leaves the clone's copy: the peer stays open
+    sys::handle_close(copied_far);
+    ensure_eq!(
+        sys::object_signals(copied_mine).a1 as u32 & sig::PEER_CLOSED,
+        0,
+        "the clone holds a copy of an end with DUPLICATE"
+    );
+    // closing the end that was not copied closes the channel
+    sys::handle_close(kept_far);
+    ensure_eq!(
+        sys::object_signals(kept_mine).a1 as u32 & sig::PEER_CLOSED,
+        sig::PEER_CLOSED,
+        "an end without DUPLICATE was not copied"
+    );
+    // the clone ending lets the copy go
+    ensure_eq!(st(sys::process_kill(t, 1)), Some(S::Ok), "end the clone");
+    let r = sys::object_wait(copied_mine, sig::PEER_CLOSED, sys::clock_get() + 1000);
+    ensure_eq!(
+        (r.status, r.a1 as u32 & sig::PEER_CLOSED),
+        (0, sig::PEER_CLOSED),
+        "the copy goes when the clone ends"
+    );
+    sys::handle_close(copied_mine);
+    sys::handle_close(kept_mine);
+    sys::handle_close(weak);
+    sys::handle_close(ev);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// T315, Q2 (a): a PRIVATE child with WRITABLE is writable from a source handle with READ only, charged to the caller, and never reaches its
+/// parent. A stranger job's VMO can be mapped (OD234).
+fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, 8, 64 * 1024)?;
+    let v = ok(sys::vmo_create_in(2, j), "a VMO in the stranger job")?.a1 as u64;
+    let data = [0x5au8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, data.as_ptr(), data.len())),
+        Some(S::Ok),
+        "fill it"
+    );
+    let ro = weaker(v, Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0)?;
+    let used = job_use(j, 2)?.0;
+    ensure_eq!(used, 2, "the stranger job paid for its VMO");
+    let flags = rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE;
+    let child = ok(
+        sys::vmo_create_child(ro, 0, 2 * 4096, 0, flags),
+        "a private writable child of a read-only handle",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, 2)?.0,
+        used,
+        "the child is charged to the caller, not to the source's job"
+    );
+    let me = me()?;
+    let base = next_fixed(0x10_0000)?;
+    ensure_eq!(
+        st(sys::process_map(me, child, base, 0, 2 * 4096, PF_R | PF_W)),
+        Some(S::Ok),
+        "map the child read-write"
+    );
+    // SAFETY: the two pages were just mapped read-write at `base` and are ours alone.
+    let seen = unsafe { core::ptr::read_volatile(base as *const u8) };
+    ensure_eq!(seen, 0x5a, "the child starts as the source");
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(base as *mut u8, 0x11) };
+    // SAFETY: as above.
+    let after = unsafe { core::ptr::read_volatile(base as *const u8) };
+    ensure_eq!(after, 0x11, "the child takes the write");
+    let mut back = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(ro, 0, back.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the source"
+    );
+    ensure_eq!(
+        back[0],
+        0x5a,
+        "a write to the child never reaches its parent"
+    );
+    ensure_eq!(job_use(j, 2)?.0, used, "and costs the stranger job nothing");
+    // a stranger may map the read-only VMO itself (OD234)
+    let at = next_fixed(0x10_0000)?;
+    ensure_eq!(
+        st(sys::process_map(me, ro, at, 0, 2 * 4096, PF_R)),
+        Some(S::Ok),
+        "map a stranger's read-only VMO"
+    );
+    sys::process_unmap(me, at);
+    sys::process_unmap(me, base);
+    sys::handle_close(child);
+    sys::handle_close(ro);
+    sys::handle_close(v);
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let root = root_job()?;
     // (pages are what is measured: the kernel bytes the VMOs' records and leaves take have a limit of their own, T254)
@@ -29224,6 +29398,14 @@ pub fn app_main() -> i32 {
         (
             "the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back",
             the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back,
+        ),
+        (
+            "cloned_handles_keep_their_values",
+            cloned_handles_keep_their_values,
+        ),
+        (
+            "a_private_writable_child_of_a_read_only_stranger_vmo",
+            a_private_writable_child_of_a_read_only_stranger_vmo,
         ),
         (
             "vmo_commit_charges_up_front_and_foreign_maps_need_it",
