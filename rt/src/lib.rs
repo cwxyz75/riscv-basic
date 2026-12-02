@@ -993,11 +993,18 @@ pub mod sys {
         syscall(PAGER_CREATE, [0; 6])
     }
     /// A VMO of `bytes` bytes whose pages `pager` supplies (needs MANAGE on the pager). Its handle has every VMO right but COMMIT; touching a page
-    /// nobody supplied asks the pager for it (the key goes in the request) and waits.
-    pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64) -> Ret {
+    /// nobody supplied asks the pager for it (the key goes in the request) and waits. `flags` is `abi::vmo_flags::RESIZABLE` or 0 (OD248).
+    pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             PAGER_CREATE_VMO,
-            [pager as usize, key as usize, bytes as usize, 0, 0, 0],
+            [
+                pager as usize,
+                key as usize,
+                bytes as usize,
+                flags as usize,
+                0,
+                0,
+            ],
         )
     }
     /// Move `length` bytes of `source` (committed pages of an anonymous VMO, WRITE) from `source_offset` to `vmo` at `offset`; the threads
@@ -1036,13 +1043,57 @@ pub mod sys {
             ],
         )
     }
-    /// Reserved for dirty tracking (MM9 names it): NOT_SUPPORTED.
-    pub fn pager_query_dirty() -> Ret {
-        syscall(PAGER_QUERY_DIRTY, [0; 6])
+    /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
+    /// (byte offset, byte length) at most (T317): returns how many were written (a1) and how many there are (a2). A page in transit is not listed.
+    pub fn pager_query_dirty(
+        pager: u64,
+        vmo: u64,
+        offset: u64,
+        length: u64,
+        buffer: *mut u8,
+        entries: u64,
+    ) -> Ret {
+        syscall(
+            PAGER_QUERY_DIRTY,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                buffer as usize,
+                entries as usize,
+            ],
+        )
     }
-    /// Reserved for dirty tracking (MM9 names it): NOT_SUPPORTED.
-    pub fn pager_writeback_done() -> Ret {
-        syscall(PAGER_WRITEBACK_DONE, [0; 6])
+    /// Begin writing back the dirty pages of `vmo` inside `offset .. offset + length`: they are in transit, and no mapping can store to them until the
+    /// call is over and a store faults and makes the page dirty again (T317). Returns the number of pages that went in transit (a1).
+    pub fn pager_writeback_begin(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_BEGIN,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// The pages of `vmo` inside the range that are still in transit are clean; a page stored to since the begin stays dirty (T317). Returns the
+    /// number that became clean (a1).
+    pub fn pager_writeback_done(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_DONE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
     }
     /// Say what becomes of the thread that took `exception`: `abi::exception::RETRY`, `NEXT` or `KILL`.
     pub fn exception_resume(exception: u64, how: u64) -> Ret {

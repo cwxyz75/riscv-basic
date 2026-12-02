@@ -253,7 +253,13 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                     let len = 1 + rng.below(pages - first);
                     match w.vmos.decommit(&mut w.mm, &mut w.jobs, m.id, first, len) {
                         Ok(_) => {}
-                        Err(VmoError::Quota | VmoError::NoMemory | VmoError::Busy) => {}
+                        // (T317: a pager VMO kept its dirty pages; the rest went, and what is kept stays charged: `check` holds the ledger)
+                        Err(
+                            VmoError::Quota
+                            | VmoError::NoMemory
+                            | VmoError::Busy
+                            | VmoError::Unclean,
+                        ) => {}
                         Err(e) => panic!("{ctx}: decommit: {e:?}"),
                     }
                 }

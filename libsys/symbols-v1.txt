@@ -40,6 +40,7 @@ sys_pager_create_vmo
 sys_pager_fail
 sys_pager_query_dirty
 sys_pager_supply
+sys_pager_writeback_begin
 sys_pager_writeback_done
 sys_port_bind
 sys_port_create

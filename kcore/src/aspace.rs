@@ -13,6 +13,7 @@
 
 use crate::frame::{Pfn, PAGE_SIZE};
 use crate::job::{JobId, JobsAt, Resource};
+pub use crate::pagemap::PageState;
 use crate::pagemap::{Entry, PageMap};
 use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
 use crate::vmofam::Sec;
@@ -313,6 +314,8 @@ pub enum VmoError {
     NotCommitted,
     /// The VMO is a read-only child (made from a handle without WRITE, OD213 (9)): nothing may write or commit it, or take its pages away.
     ReadOnly,
+    /// A decommit of a pager's VMO kept pages that are dirty or in transit (T317); the clean ones went: BAD_STATE.
+    Unclean,
 }
 
 /// A chain of children is at most this deep (KERNEL-V1-SPEC 4.3).
@@ -495,6 +498,14 @@ struct Vmo {
     /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
     /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
     read_only: bool,
+    /// A pager's VMO that has had a page go dirty and has not been asked about since (T317): the pager was told (a request of kind WRITEBACK is due
+    /// or sent) and will query; a page that goes dirty later is not announced again until it has (`Vmos::dirty_query`).
+    told: bool,
+    /// The notice for `told` is owed to the pager's channel (`Vmos::take_notice`).
+    notice_due: bool,
+    /// A decommit of a pager's VMO left pages in place because they were dirty or in transit (T317): the call ends `BAD_STATE`, the pages that were
+    /// clean having gone (NT's `CcPurgeCacheSection` does the same: a purge does not drop what has not been written, and says so).
+    kept: bool,
 }
 
 impl Vmo {
@@ -698,6 +709,7 @@ impl Vmo {
         mut at: u64,
         end: u64,
         out: &mut [Pfn],
+        keep_unclean: bool,
     ) -> (u64, usize) {
         let mut n = 0usize;
         let mut entries = 0usize;
@@ -709,6 +721,17 @@ impl Vmo {
             };
             if pg >= limit {
                 return (limit, n);
+            }
+            // (T317: a decommit does not drop a page nobody has written back; it stays, its mappings go and come back at the next touch)
+            if keep_unclean
+                && matches!(
+                    self.committed.state(pg),
+                    Some(PageState::Dirty | PageState::Transit)
+                )
+            {
+                self.kept = true;
+                at = pg.saturating_add(1);
+                continue;
             }
             if let Entry::Frame(pfn) = self.clear_page(jobs, pg) {
                 if let Some(slot) = out.get_mut(n) {
@@ -1118,6 +1141,9 @@ pub struct Vmos {
     zero_pinned: bool,
     /// The last page a pager must supply that an access found absent (set by `page_for`; the kernel takes it after a call that failed with it).
     need: Option<PagerNeed>,
+    /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
+    /// (`NOTICE_PENDING`, then `take_notice`).
+    notices_due: u32,
     /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
     /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
     /// each), and leaves the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
@@ -1138,6 +1164,21 @@ pub static COPY_PENDING: core::sync::atomic::AtomicBool =
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Set when a family's store has a dirty notice owed (T317, `Vmos::notices_due`): one load after every call and fault when nothing is.
+pub static NOTICE_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// What a pager is told when a page of one of its VMOs goes dirty and it has not been told since it last asked (`Vmos::take_notice`): the request
+/// message of kind `abi::pager::WRITEBACK`, with the VMO's key and the first run of dirty pages (the pager queries for the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyNotice {
+    pub pager: u64,
+    pub vmo: u64,
+    pub key: u64,
+    pub page: u64,
+    pub pages: u64,
+}
 
 impl Vmos {
     pub fn new() -> Vmos {
@@ -1703,6 +1744,9 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
         })
     }
 
@@ -1734,6 +1778,9 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
         })
     }
 
@@ -1968,7 +2015,9 @@ impl Vmos {
 
     /// `frame`, and whether the VMO owns the page (committed in it, so it may be mapped writable) or only inherits it.
     pub fn frame_info(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
-        self.lookup(id, page)
+        let (pfn, own) = self.lookup(id, page)?;
+        // (a page of a pager's VMO that is not dirty is not mapped writable, T317)
+        Some((pfn, own && self.writable_page(id, page)))
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -2049,6 +2098,137 @@ impl Vmos {
     pub fn take_need(&mut self) -> Option<PagerNeed> {
         self.flag(&PAGER_NEED_PENDING, false);
         self.need.take()
+    }
+
+    /// The state of `page` of the pager's VMO `id` (T317): `None` when the VMO is not a pager's, or the page has no frame.
+    pub fn page_state(&self, id: u64, page: u64) -> Option<PageState> {
+        let v = self.vmo(id).filter(|v| v.pager.is_some())?;
+        v.committed.state(page)
+    }
+
+    /// How many pages of VMO `id` are dirty or in transit (what a decommit keeps and reclaim must skip).
+    pub fn unclean_pages(&self, id: u64) -> u64 {
+        self.vmo(id).map_or(0, |v| v.committed.unclean_count())
+    }
+
+    /// May a mapping of `page` of VMO `id` be writable (T317)? Always, but for a page of a pager's VMO that is not dirty: it is mapped read-only
+    /// until a store makes it so (`page_for`), and a writeback's begin takes the write permission away again. **A writable translation of a page
+    /// of a pager's VMO exists only while the page is dirty** (INVARIANTS PG2).
+    fn writable_page(&self, id: u64, page: u64) -> bool {
+        match self.vmo(id) {
+            Some(v) if v.pager.is_some() => v.committed.state(page) == Some(PageState::Dirty),
+            _ => true,
+        }
+    }
+
+    /// Page `page` of VMO `id` (a pager's, with a frame there) was written: dirty now (a no-op for anything else). The first page to go dirty since the
+    /// pager last asked owes it a notice (a request of kind WRITEBACK, `take_notice`), once.
+    #[inline(never)]
+    fn mark_dirty(&mut self, id: u64, page: u64) {
+        let Some(v) = Self::vmo_in(&mut self.slots, id) else {
+            return;
+        };
+        if v.pager.is_none() || !v.committed.mark_dirty(page) || v.told {
+            return;
+        }
+        v.told = true;
+        v.notice_due = true;
+        self.notices_due = self.notices_due.saturating_add(1);
+        self.flag(&NOTICE_PENDING, true);
+    }
+
+    /// The dirty notice owed to a pager, if one is (taken: it is not owed again). `None` when none is.
+    pub fn take_notice(&mut self) -> Option<DirtyNotice> {
+        if self.notices_due == 0 {
+            self.flag(&NOTICE_PENDING, false);
+            return None;
+        }
+        let mut found = None;
+        for i in 0..self.slots.len() {
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            if slot.vmo.as_ref().is_some_and(|v| v.notice_due) {
+                found = Some((i, slot.gen));
+                break;
+            }
+        }
+        let (i, gen) = found?;
+        let id = self.id_at(i, gen);
+        let v = Self::vmo_in(&mut self.slots, id)?;
+        v.notice_due = false;
+        let first = v.committed.first_dirty_run(0, v.pages);
+        let (pager, key) = v.pager.unwrap_or((0, 0));
+        if first.is_none() {
+            v.told = false; // (nothing to tell: the next page to go dirty owes the notice)
+        }
+        self.notices_due = self.notices_due.saturating_sub(1);
+        if self.notices_due == 0 {
+            self.flag(&NOTICE_PENDING, false);
+        }
+        // (nothing dirty any more: the page was written back or shrunk away before the notice went, so there is nothing to tell)
+        let (page, pages) = first?;
+        Some(DirtyNotice {
+            pager,
+            vmo: id,
+            key,
+            page,
+            pages,
+        })
+    }
+
+    /// The notice for VMO `id` could not be written (the pager's channel was full): the pager is not told, so the next page to go dirty owes one again.
+    pub fn notice_undelivered(&mut self, id: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.told = false;
+        }
+    }
+
+    /// The dirty runs of the pager's VMO `id` inside pages `first .. first + count`, as (first page, pages): up to `out.len()` of them go to
+    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query of the whole VMO is the pager looking: the next page to go
+    /// dirty is announced again (`told` cleared). Pages in transit are not listed.
+    pub fn dirty_query(
+        &mut self,
+        id: u64,
+        first: u64,
+        count: u64,
+        out: &mut [(u64, u64)],
+    ) -> Result<(usize, usize), VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        if first == 0 && end == v.pages {
+            v.told = false;
+        }
+        Ok(v.committed.dirty_runs(first, end, out))
+    }
+
+    /// Begin a writeback of pages `first .. first + count` of the pager's VMO `id`: each dirty page is in transit (T317). Returns how many changed.
+    /// **The caller then takes the write permission off every mapping of the range, in every address space, and has every hart drop its
+    /// translations, before it answers the pager** (`AddressSpace::write_protect_vmo_range`, TLB2): until then a store may still go through a
+    /// translation that was cached, and the pager reads the page only after the call returns, so such a store is in what it writes.
+    pub fn writeback_begin(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        Ok(v.committed.begin_writeback(first, end))
+    }
+
+    /// End a writeback of pages `first .. first + count` of the pager's VMO `id`: each page still in transit is clean (a page written since the
+    /// begin is dirty and stays so). Returns how many became clean.
+    pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        Ok(v.committed.end_writeback(first, end))
+    }
+
+    /// `v` is a pager's VMO and the pages `first .. first + count` lie inside it: the end of the range.
+    fn pager_window(v: &Vmo, first: u64, count: u64) -> Result<u64, VmoError> {
+        if v.pager.is_none() {
+            return Err(VmoError::NotSuppliable);
+        }
+        match first.checked_add(count) {
+            Some(end) if end <= v.pages => Ok(end),
+            _ => Err(VmoError::OutOfRange),
+        }
     }
 
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
@@ -2679,6 +2859,9 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
         })
     }
 
@@ -3101,6 +3284,11 @@ impl Vmos {
         !self.copy_log.is_empty()
     }
 
+    /// Is a dirty notice owed to some pager (`take_notice`)?
+    pub fn has_notices(&self) -> bool {
+        self.notices_due != 0
+    }
+
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
     pub fn is_empty(&self) -> bool {
         self.live == 0
@@ -3251,6 +3439,13 @@ impl Vmos {
         let frames_paid = v.hidden_frames_paid;
         let unlisted = v.maps.is_empty();
         let batched = v.committed.len() > crate::aspace::RANGE_STEP;
+        if v.notice_due {
+            // (a pager's VMO that goes owes its pager nothing: the notice is not delivered)
+            self.notices_due = self.notices_due.saturating_sub(1);
+            if self.notices_due == 0 {
+                self.flag(&NOTICE_PENDING, false);
+            }
+        }
         if self.live == 0 {
             self.free_zero(mm);
         }
@@ -3444,7 +3639,24 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         self.access(mm, jobs, id, offset, data.len(), |mm, pa, range| {
             mm.mem.write_bytes(pa, &data[range])
-        })
+        })?;
+        // (T317: the pages of a pager's VMO that were written are dirty, whether or not a mapping exists)
+        self.mark_written(id, offset, data.len() as u64);
+        Ok(())
+    }
+
+    /// The bytes `offset .. offset + len` of VMO `id` were written (a `vmo_write`): the pages of a pager's VMO they touch are dirty. A frame of its
+    /// own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: `access` checked offset + len against the VMO's size, and len is not 0 when a page is marked
+    #[inline(never)]
+    fn mark_written(&mut self, id: u64, offset: u64, len: u64) {
+        if len == 0 || !self.vmo(id).is_some_and(|v| v.pager.is_some()) {
+            return;
+        }
+        for page in offset / PAGE_SIZE..=(offset + len - 1) / PAGE_SIZE {
+            self.mark_dirty(id, page);
+        }
     }
 
     /// Read bytes out of a VMO (uncommitted pages read as zeros and stay uncommitted).
@@ -4165,6 +4377,7 @@ impl Vmos {
             v.inherit = v.inherit.min(new);
         }
         if first < end {
+            v.kept = false;
             v.busy = Some((first, end));
             // the call holds the VMO until `range_end`: the locks drop between the steps, and a close on another hart may take the last handle in
             // the gap, which would free the frames the call has taken with no VMO left to credit (J1)
@@ -4262,7 +4475,9 @@ impl Vmos {
         let (at, n, err) = if windowed {
             v.hole_step(jobs, lo, end.min(inherit), out)
         } else {
-            let (at, n) = v.clear_step(jobs, lo, end, out);
+            // (a pager's VMO that is decommitted, not shrunk, keeps the pages that are not written back, T317)
+            let keep = v.pager.is_some() && v.restore.is_none();
+            let (at, n) = v.clear_step(jobs, lo, end, out, keep);
             (at, n, None)
         };
         v.busy = Some((at, end));
@@ -4352,17 +4567,19 @@ impl Vmos {
 
     /// The call is over: the VMO is free for the next. `finished` is false when it stopped short (an error): a shrink then gives the size back
     /// (the pages it took stay gone, and read as the VMO showed them before or as zeros), so that no page past the size is left committed and mapped.
-    /// Harmless when the VMO is gone.
+    /// Harmless when the VMO is gone. Returns whether a decommit kept pages of a pager's VMO that were dirty or in transit (T317: the call is BAD_STATE).
     pub fn range_end<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         id: u64,
         finished: bool,
-    ) {
+    ) -> bool {
         let mut held = false;
+        let mut kept = false;
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             held = v.busy.take().is_some();
+            kept = core::mem::take(&mut v.kept);
             if let Some((pages, inherit)) = v.restore.take() {
                 if !finished {
                     v.pages = pages;
@@ -4400,6 +4617,7 @@ impl Vmos {
             // (the reference `range_begin` took: if it was the last, the VMO goes now, its remaining frames in batches by `drain_dying`)
             let _ = self.release(mm, jobs, id);
         }
+        kept
     }
 
     /// Give back the committed pages of `first .. first + pages` (MM6): the VMO drops its reference on each frame and its job is credited.
@@ -4429,26 +4647,36 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
     ) -> Result<u64, VmoError> {
+        let r = self.range_steps(mm, jobs, id);
+        let kept = self.range_end(mm, jobs, id, r.is_ok());
+        match r {
+            Ok(_) if kept => Err(VmoError::Unclean),
+            r => r,
+        }
+    }
+
+    /// `range_run`'s steps, to the end or the first error: how many frames went back. A frame of its own (KT13: the batch of frames).
+    #[inline(never)]
+    fn range_steps<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+    ) -> Result<u64, VmoError> {
         let mut freed = 0u64;
         let mut batch = [0 as Pfn; RANGE_STEP];
-        let r = loop {
-            match self.range_step(jobs, id, &mut batch) {
-                Ok(st) => {
-                    let got = batch.get(..st.n).unwrap_or(&[]);
-                    self.range_free(mm, got);
-                    freed = freed.saturating_add(st.n as u64);
-                    if let Some(e) = st.err {
-                        break Err(e);
-                    }
-                    if st.done {
-                        break Ok(freed);
-                    }
-                }
-                Err(e) => break Err(e),
+        loop {
+            let st = self.range_step(jobs, id, &mut batch)?;
+            let got = batch.get(..st.n).unwrap_or(&[]);
+            self.range_free(mm, got);
+            freed = freed.saturating_add(st.n as u64);
+            if let Some(e) = st.err {
+                return Err(e);
             }
-        };
-        self.range_end(mm, jobs, id, r.is_ok());
-        r
+            if st.done {
+                return Ok(freed);
+            }
+        }
     }
 
     /// Change the size of a resizable VMO to `pages` (MM6). Growing changes the size only (nothing is committed; what a grown child can
@@ -4492,6 +4720,9 @@ impl Vmos {
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
         if let Some(r) = self.read_only_page(mm, id, page, write) {
+            return r;
+        }
+        if let Some(r) = self.pager_page(id, page, write) {
             return r;
         }
         match self.page_found(mm, jobs, id, page, write, may_take, commit)? {
@@ -4556,6 +4787,29 @@ impl Vmos {
             }
         }
         Ok(PageFound::Make(hit, inherits))
+    }
+
+    /// `page_for` for a page a pager's VMO holds (T317): a page of the VMO's own that is supplied is never copied or taken over, whatever the
+    /// access. A write makes it dirty (this is where a store through a mapping, and a kernel copy into one, find out), and then it may be mapped
+    /// writable; a read finds it, owned (writable) only while it is dirty, and otherwise read-only, so the first store faults here. `None`: not a
+    /// pager's VMO, or the page is not supplied (`page_found` asks the pager). A frame of its own (KT13).
+    #[inline(never)]
+    fn pager_page(
+        &mut self,
+        id: u64,
+        page: u64,
+        write: bool,
+    ) -> Option<Result<(Pfn, bool), FaultError>> {
+        let v = self.vmo(id).filter(|v| v.pager.is_some() && !v.read_only)?;
+        if page >= v.pages {
+            return None;
+        }
+        let pfn = v.committed.get(page)?;
+        if write {
+            self.mark_dirty(id, page);
+            return Some(Ok((pfn, true)));
+        }
+        Some(Ok((pfn, self.writable_page(id, page))))
     }
 
     /// `page_for` for a read-only child (OD213 (9)): it is never written (a write is a denied access), and a read finds the frame the family shows, asks
@@ -6072,17 +6326,39 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Take the write permission off every mapped page of VMO `vmo` in this address space (a SNAPSHOT: the pages the source held are now
     /// shared with the child, so the next write must fault and copy). Returns how many translations changed. **The caller flushes the
     /// translations on every hart before anything runs.**
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; p < r.pages
     pub fn write_protect_vmo<M: PhysMem>(&mut self, mm: &mut Mm<M>, vmo: u64) -> u64 {
+        self.write_protect_vmo_range(mm, vmo, 0, u64::MAX)
+    }
+
+    /// `write_protect_vmo`, for the pages `first .. first + pages` of the VMO only (a pager's writeback begin, T317: the pages that went in transit
+    /// must fault at the next store, so that it is seen). The translations of the other pages are not touched.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; p < r.pages; the page range is clamped to the region's
+    pub fn write_protect_vmo_range<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmo: u64,
+        first: u64,
+        pages: u64,
+    ) -> u64 {
+        let end = first.saturating_add(pages);
         let mut changed = 0u64;
         for (&start, r) in self.regions.iter() {
             if r.vmo != vmo {
                 continue; // (a region protected read-only mid-way through a chunked protect may still hold writable translations: the PTE decides)
             }
+            // the region maps the VMO's pages `r.vmo_page .. r.vmo_page + r.pages`: the part inside the range
+            let lo = first.max(r.vmo_page);
+            let hi = end.min(r.vmo_page + r.pages);
+            if hi <= lo {
+                continue;
+            }
             // (by the entries that exist: the work is what is mapped, not the length of the region)
-            let end = start + r.pages * PAGE_SIZE;
-            let mut at = start;
-            while let Some(va) = self.table.next_mapped(mm, at, end) {
+            let (first_va, end_va) = (
+                start + (lo - r.vmo_page) * PAGE_SIZE,
+                start + (hi - r.vmo_page) * PAGE_SIZE,
+            );
+            let mut at = first_va;
+            while let Some(va) = self.table.next_mapped(mm, at, end_va) {
                 if let Some(t) = self.table.translate(mm, va) {
                     if t.perms.write {
                         let ro = Perms {

@@ -291,7 +291,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
-        VmoError::HasChildren => Status::BadState,
+        VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::Busy => Status::ShouldWait,
@@ -358,8 +358,20 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     if new_size.is_some() && count > 0 && f.vmos.has_children(id) {
         return Err(Status::BadState);
     }
+    range_start(c.procs, f, id, (first, count), new_size)
+}
+
+/// `vmo_range_begin`'s last part: the check of strangers' mappings and the store's `range_begin`. A frame of its own (KT13).
+#[inline(never)]
+fn range_start<M: PhysMem>(
+    procs: &ProcTable,
+    f: kcore::vmofam::Sec<'_, M>,
+    id: u64,
+    (first, count): (u64, u64),
+    new_size: Option<u64>,
+) -> Result<Option<RangeCall>, Status> {
     if count > 0 {
-        range_strangers(c.procs, f.vmos, id, (first, count), new_size.is_some())?;
+        range_strangers(procs, f.vmos, id, (first, count), new_size.is_some())?;
     }
     match f
         .vmos
@@ -385,8 +397,10 @@ fn range_strangers(
     resizing: bool,
 ) -> Result<(), Status> {
     let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
-    // (OD234: a pager's VMO may be decommitted under a stranger's mapping, whose next touch is a request to the pager; its shrink is still refused)
-    if (resizing || (vmos.is_tracked(id) && !vmos.is_pager(id)))
+    // (OD234, T317: a pager's VMO may be decommitted or shrunk under a stranger's mapping: the next touch of a page that is still inside is a request
+    // to the pager, charged to nobody, and a touch past the new end is a fault, as a file's mapping past its end is, V4's pager exemption)
+    if !vmos.is_pager(id)
+        && (resizing || vmos.is_tracked(id))
         && vmos.maps_other_job(id, first, count, vmo_job, &|o| procs.get(&o).map(|p| p.job))
     {
         return Err(Status::BadState);
@@ -557,7 +571,12 @@ fn vmo_range_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u
         }
     };
     let f = c.mem.fam(call.id);
-    f.vmos.range_end(f.mm, f.jobs, call.id, r.is_ok());
+    let kept = f.vmos.range_end(f.mm, f.jobs, call.id, r.is_ok());
+    // (T317: a pager's VMO kept its dirty pages: the rest went, and the call says BAD_STATE)
+    let r = match r {
+        Ok(()) if kept => Err(Status::BadState),
+        r => r,
+    };
     r.map(|()| (None, None)).map_err(e)
 }
 
