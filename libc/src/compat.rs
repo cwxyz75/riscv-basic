@@ -838,7 +838,7 @@ fn map_anon(
 }
 
 /// What a file mapping asks of the kernel went wrong with `st`: the `errno`. A shared writable mapping the connection may make but the VMO's
-/// handle cannot (a file server that does not back one: a disk file whose handle has no WRITE until T317) is `ENODEV`.
+/// handle cannot (a file server that does not back one: a handle without WRITE) is `ENODEV`.
 fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
     if rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::AccessDenied) {
         return if shared && pf & 2 != 0 && writable {
@@ -869,8 +869,10 @@ fn map_file(
     fd: c_int,
     off: u64,
 ) -> Result<usize, c_int> {
-    let src = crate::fd::map_source(fd)?;
+    let src = crate::fd::map_source(fd, shared)?;
     let h = Own(src.vmo);
+    // (the connection a shared writable mapping keeps to ask for its pages to be written back: given to the piece, or closed with the call)
+    let sync = Own(src.sync);
     // (a file server's VMO has no EXECUTE right, S4-SPEC 7: a file is mapped to be read or written, and executable is a combination of accesses
     // that is not supported, ENOTSUP, until DL1 maps program text)
     if pf & 4 != 0 {
@@ -901,6 +903,7 @@ fn map_file(
         if shared {
             if src.writable {
                 fv = h;
+                keep = Own(sync.take());
             } else {
                 // (a descriptor that may not write, or is append-only, maps a handle that cannot be raised to write access by `mprotect`)
                 use rt::abi::rights::Rights;
@@ -1308,12 +1311,14 @@ fn undo_commits(maps: &mut [Piece], fresh: &[Piece]) {
     }
 }
 
-/// `msync` (S11-MMAP): `MS_ASYNC`, `MS_SYNC` and `MS_INVALIDATE`. The mappings of files in memory (`memfsd`) need nothing written back: a shared
-/// mapping is the file's own pages, so every `read` and every other mapping sees a store at once, and a private mapping has nothing to give
-/// the file. A file server that keeps a file on a disk will be asked to write the pages back (T317); this is where the call goes. The range
-/// must be mapped by `mmap` (`ENOMEM`: the library's table holds the ranges), `addr` page aligned and the flags the three bits with not both of
-/// `MS_ASYNC` and `MS_SYNC` (`EINVAL`, as Linux and the BSDs have it; neither means `MS_ASYNC`). `MS_INVALIDATE` is accepted and does
-/// nothing: a mapping here is never a stale copy of the file.
+/// `msync` (S11-MMAP, T317): `MS_ASYNC`, `MS_SYNC` and `MS_INVALIDATE`. The mappings of files in memory (`memfsd`) need nothing written back: a
+/// shared mapping is the file's own pages, so every `read` and every other mapping sees a store at once, and a private mapping has nothing to
+/// give the file. A file server that keeps a file on a disk (`fsd`) holds the stores of a shared writable mapping as dirty pages and writes
+/// them to the file on its commit interval; `MS_SYNC` asks it to do so now and to commit (a `Sync` on the connection the mapping keeps, which
+/// the server answers when the pages are in the file and the file is durable; its failure is `EIO` or the server's own error). `MS_ASYNC` asks
+/// for nothing: the interval does it. The range must be mapped by `mmap` (`ENOMEM`: the library's table holds the ranges), `addr` page aligned
+/// and the flags the three bits with not both of `MS_ASYNC` and `MS_SYNC` (`EINVAL`, as Linux and the BSDs have it; neither means
+/// `MS_ASYNC`). `MS_INVALIDATE` is accepted and does nothing: a mapping here is never a stale copy of the file.
 #[no_mangle]
 pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
     const MS_ASYNC: c_int = 1;
@@ -1334,9 +1339,35 @@ pub extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
         return -1;
     };
     let lo = addr as usize;
-    if !MAPS.lock().covered(lo, lo.saturating_add(size)) {
+    let hi = lo.saturating_add(size);
+    let maps = MAPS.lock();
+    if !maps.covered(lo, hi) {
         crate::errno::set(12);
         return -1;
+    }
+    if flags & MS_SYNC != 0 {
+        // one `Sync` for each connection the shared writable file pieces of the range keep (the table is held across the calls: a `munmap` in
+        // another thread could close one meanwhile)
+        let mut done: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        for p in maps.pieces.iter() {
+            if p.end() <= lo
+                || p.base >= hi
+                || p.src == 0
+                || p.kind != (Kind::File { shared: true })
+                || done.contains(&p.src)
+            {
+                continue;
+            }
+            if done.try_reserve(1).is_err() {
+                crate::errno::set(12);
+                return -1;
+            }
+            done.push(p.src);
+            if let Err(status) = crate::fd::dir_view(p.src).sync() {
+                crate::errno::set(crate::fd::errno_of(status));
+                return -1;
+            }
+        }
     }
     0
 }

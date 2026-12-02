@@ -472,13 +472,25 @@ def main():
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
     vol = "sqlite3 /mnt/store/s.db 'create table if not exists t(a); delete from t; insert into t values (1),(2),(3); select count(*) from t'\n"
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
-    # ... with `PRAGMA mmap_size`: SQLite maps the file when it can and reads it when it cannot (a writable shared mapping of a disk file is ENODEV
-    # until T317), so the answers are the host's either way; the transcript is the same as the /tmp one above
+    # ... with `PRAGMA mmap_size`: SQLite maps the file (a shared mapping of a disk file: the pages are fsd's page cache, T316, T317), so the
+    # answers are the host's; the transcript is the same as the /tmp one above
     # (two commands of the shell, not one of hush: `busybox` holds no volume and what it starts holds no more, so a hush could not open the disk)
     for sql, w in ((mm1, want1), (mm2, want2)):
         cmd = f"sqlite3 /mnt/store/m.db \"{sql}\"\n"
         step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a database on the disk volume with mmap_size set, across processes")
     step(b"sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'\n", [b"$ sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'", b"6", b"ok"], "sqlite: it is still there, and intact")
+    # SQLite in WAL mode on the disk volume (T317, the oracle for writable shared mappings of a disk file): the write-ahead log is a file of the
+    # volume and its index (the `-shm` file) is a shared writable mapping of one, which the processes that use the database all store to and load from;
+    # a connection that is the last to close checkpoints the log into the database and removes both. Three processes, the host's sqlite3 gives the answers.
+    wal1 = "pragma journal_mode=wal; create table if not exists w(a); delete from w; insert into w values (10),(20),(30); select sum(a) from w"
+    wal2 = "pragma journal_mode; insert into w values (5); select count(*), sum(a) from w; pragma integrity_check"
+    wal3 = "select count(*), sum(a) from w; pragma wal_checkpoint(truncate); pragma integrity_check"
+    with tempfile.TemporaryDirectory() as td:
+        hostdb = os.path.join(td, "w.db")
+        wal_want = [sp.run(["sqlite3", hostdb, q], capture_output=True, text=True).stdout.splitlines() for q in (wal1, wal2, wal3)]
+    for sql, w in zip((wal1, wal2, wal3), wal_want):
+        cmd = f"sqlite3 /mnt/store/w.db \"{sql}\"\n"
+        step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a WAL-mode database on the disk volume, in a process of its own each time")
     # GNU gzip, unmodified: it reads what the host's gzip wrote, and what it writes the host's zlib reads (the oracles)
     import gzip as pygz
     import zlib
