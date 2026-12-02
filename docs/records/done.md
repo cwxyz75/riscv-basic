@@ -246,3 +246,4 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-01 | Q-PXM | Spec questions of the posix-memory epic (six), to settle before it starts | Answered by the owner 2026-12-01, all as recommended (OD235) |
 | 2026-12-01 | Q-RCL | Design questions of the reclaim epic (reclaim, then optional swap), to settle before it starts | Answered by the owner 2026-12-01; swap implementation deferred (OD236) |
 | 2026-12-01 | Q-PXM-START | How the first thread of a process whose handles were cloned is started (process_clone_handles meets process_start) | Answered: option 2, a no-bootstrap bit in process_start's features word (OD238) |
+| 2026-12-01 | Q-PXM-RESIZE | The file VMO handle GetVmo gives a writer can resize and decommit it (S4-SPEC "never COMMIT, RESIZE" has no right to stand on) | Answered: a RESIZE right (OD241); the work is T326 |
