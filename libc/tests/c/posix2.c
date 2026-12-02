@@ -255,7 +255,7 @@ int posix2_test(void) {
         CHECK(zero, "and it is zeroed");
         for (size_t i = 0; i < len; i += 4096) m[i] = (unsigned char)(i / 4096 + 1);
         CHECK(mprotect(m, len, PROT_READ) == 0 && m[4096] == 2, "mprotect to read-only keeps the contents");
-        CHECK(mprotect(m, len, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == ENOTSUP, "writable with executable is ENOTSUP (M2: a combination this system does not support)");
+        CHECK(mprotect(m, len, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == ENOTSUP, "writable with executable is ENOTSUP");
         CHECK(mprotect(m, len, PROT_READ | PROT_WRITE) == 0, "and back to read-write");
         CHECK(munmap(m + 2 * 4096, 2 * 4096) == 0, "munmap of the middle pages");
         CHECK(m[0] == 1 && m[4096] == 2 && m[4 * 4096] == 5 && m[7 * 4096] == 8, "leaves the rest as it was");
