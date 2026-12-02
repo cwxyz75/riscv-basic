@@ -665,6 +665,7 @@ pub fn app_main() -> i32 {
                     u64::MAX,
                     u64::MAX,
                     0,
+                    u64::MAX,
                 ],
             )
             .status
@@ -1896,7 +1897,7 @@ fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
         return 1700;
     }
     let root = root.a1 as u64;
-    let j = rt::sys::job_create(root, &[u64::MAX; 7]);
+    let j = rt::sys::job_create(root, &[u64::MAX; 8]);
     rt::sys::handle_close(root);
     if j.status != 0 {
         return 1701;

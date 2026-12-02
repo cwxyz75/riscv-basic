@@ -12,6 +12,8 @@
 //!    (anonymous private: the child's own VMO, mapped with `process_map`; shared, anonymous or of a file, and the description page: `SHARE`; a
 //!    hole: `SHARE`), any other region (the image, the heap's arenas, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
 //!    and `SHARE` when it cannot (a read-only region is the same memory for both for good, and costs nobody a copy);
+//!    a mapping of a LARGE VMO (large pages, T318) has no snapshot: a shared one (`MAP_SHARED`) is cloned `SHARE` as any, a private one fails the
+//!    `fork` with `ENOMEM` (the kernel's NOT_SUPPORTED for a SNAPSHOT of it; nothing is left behind, the child is torn down as for any refusal);
 //!    no allocation and no free happens between the first of these and the last: the allocator's state and the memory it manages must be copied
 //!    at one moment;
 //! 5. starts the child's only thread with `process_start` and NO_BOOTSTRAP (OD238: the child's handle 1 is its parent's bootstrap channel, shared,
@@ -173,10 +175,14 @@ unsafe fn run(hs: impl Iterator<Item = Handler>) {
     }
 }
 
-/// The `errno` of a refused memory call.
+/// The `errno` of a refused memory call. NOT_SUPPORTED is a SNAPSHOT of a LARGE VMO (T318, OD245: a large-page mapping has no child, so a private one
+/// cannot be copied: the fork has no memory for it, `ENOMEM`; a shared one is cloned `SHARE` and never gets here).
 fn mem_errno(st: i32) -> c_int {
     match Status::from_code(st) {
-        Some(Status::Quota) | Some(Status::NoMemory) | Some(Status::TooBig) => 12,
+        Some(Status::Quota)
+        | Some(Status::NoMemory)
+        | Some(Status::TooBig)
+        | Some(Status::NotSupported) => 12,
         _ => 11,
     }
 }

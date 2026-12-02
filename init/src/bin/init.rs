@@ -1097,6 +1097,7 @@ const SERVICES_LIMITS: rt::sys::Limits = [
     4000,
     1536 * 1024,
     rt::sys::KERNEL_BYTES_DERIVED,
+    u64::MAX,
 ];
 
 fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {

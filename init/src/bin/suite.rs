@@ -4623,6 +4623,328 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     Ok(())
 }
 
+/// A job with these limits and a limit of its own on the pages of LARGE VMOs (T318): 0 allows none, `u64::MAX` is none of its own.
+fn job_large(parent: u64, large_pages: u64) -> Result<u64, Detail> {
+    Ok(ok(
+        sys::job_create(
+            parent,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                large_pages,
+            ],
+        ),
+        "job_create",
+    )?
+    .a1 as u64)
+}
+
+/// T318 (OD235 (6), NT's large pages): a 64 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
+/// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with `job_info` 8, the kernel bytes). Stores and
+/// loads through the leaves are the VMO's: the walk of a 2 MiB leaf works (QEMU, not a performance claim), a mapping from an offset that does not agree
+/// with the address reaches the same frames by 4 KiB leaves, and a read of the VMO by call sees what the mappings stored.
+fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    const MIB64: u64 = 64 << 20;
+    let me = me()?;
+    let root = root_job()?;
+    // a process in a job of its own, so that its tables are the only kernel bytes the job has
+    let j = job_large(root, MIB64 / 4096)?;
+    let p = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
+    let v = ok(
+        sys::vmo_create_bytes(MIB64, j, rt::abi::vmo_flags::LARGE),
+        "a 64 MiB LARGE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, 14)?,
+        (MIB64 / 4096, MIB64 / 4096),
+        "its pages are the job's large pages"
+    );
+    ensure_eq!(job_use(j, 2)?.0, MIB64 / 4096, "and its pages");
+    let kb0 = job_use(j, 8)?.0;
+    let at = ok(
+        sys::process_map_anywhere(p, v, 0, MIB64, PF_R | PF_W),
+        "map it into the job's process",
+    )?
+    .a1 as u64;
+    ensure_eq!(at % MIB2, 0, "placed where its blocks are leaves");
+    let large_cost = job_use(j, 8)?.0 - kb0;
+    let record = kcore::job::REGION_RECORD_BYTES;
+    ensure!(
+        large_cost >= record && (large_cost - record).is_multiple_of(4096),
+        "the region's record and whole table frames"
+    );
+    let tables = (large_cost - record) / 4096;
+    // (a 64 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
+    // own entry; no level-0 table under a leaf)
+    ensure!(
+        tables <= 2,
+        "a 64 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
+    );
+    // the same mapping of an ordinary VMO needs a level-0 table for each 2 MiB (16 MiB of it here: eight)
+    const PLAIN: u64 = 16 << 20;
+    let w = ok(sys::vmo_create_bytes(PLAIN, j, 0), "an ordinary 16 MiB VMO")?.a1 as u64;
+    let kb1 = job_use(j, 8)?.0;
+    ok(
+        sys::process_map_anywhere(p, w, 0, PLAIN, PF_R | PF_W),
+        "map it too",
+    )?;
+    let plain_cost = job_use(j, 8)?.0 - kb1;
+    ensure!(
+        plain_cost >= record + (PLAIN / MIB2) * 4096,
+        "an ordinary mapping is charged a level-0 table per 2 MiB ({plain_cost} bytes)"
+    );
+    // the walk through the leaves, in this process: a store in every block and a load of each back
+    let base = map_anywhere(me, v, MIB64, PF_R | PF_W, "map it here")?;
+    let n = MIB64 / MIB2;
+    for i in 0..n {
+        // SAFETY: base..base + 64 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
+        unsafe {
+            core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
+        };
+        // (and the last page of the block, far from the first: the same leaf)
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile((base + i * MIB2 + MIB2 - 8) as *mut u64, 0xface_0000 + i)
+        };
+    }
+    for i in 0..n {
+        // SAFETY: as above.
+        let (a, b) = unsafe {
+            (
+                core::ptr::read_volatile((base + i * MIB2 + 8 * i) as *const u64),
+                core::ptr::read_volatile((base + i * MIB2 + MIB2 - 8) as *const u64),
+            )
+        };
+        ensure_eq!(a, 0x5eed_0000 + i, "block {i}, first page");
+        ensure_eq!(b, 0xface_0000 + i, "block {i}, last page");
+    }
+    // a mapping from an offset of one page: its address does not agree with the blocks, so it is 4 KiB leaves over the same frames
+    let r = sys::process_map_anywhere(me, v, 4096, MIB2 * 2, PF_R);
+    ensure_eq!(r.status, 0, "map from page 1");
+    let skew = r.a1 as u64;
+    // SAFETY: skew.. is mapped read-only in this process; its first page is page 1 of the VMO, so the last word of block 0 (VMO offset 2 MiB - 8) is at
+    // skew + 2 MiB - 4096 - 8, and the word block 1 had stored (VMO offset 2 MiB + 8) is at skew + 2 MiB - 4096 + 8.
+    let (last, first_of_one) = unsafe {
+        (
+            core::ptr::read_volatile((skew + MIB2 - 4096 - 8) as *const u64),
+            core::ptr::read_volatile((skew + MIB2 - 4096 + 8) as *const u64),
+        )
+    };
+    ensure_eq!(
+        last,
+        0xface_0000,
+        "the skewed mapping reaches the same frames (block 0)"
+    );
+    ensure_eq!(first_of_one, 0x5eed_0001, "and block 1");
+    // the call reads the same bytes
+    let mut word = [0u8; 8];
+    ensure_eq!(
+        st(sys::vmo_read(v, MIB2 + MIB2 - 8, word.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "vmo_read"
+    );
+    ensure_eq!(
+        u64::from_le_bytes(word),
+        0xface_0001,
+        "what the mapping stored"
+    );
+    // given back: the mappings go, the handles close, and the job's large pages and tables are credited
+    for a in [base, skew] {
+        ensure_eq!(st(sys::process_unmap(me, a)), Some(S::Ok), "unmap");
+    }
+    sys::handle_close(p);
+    sys::handle_close(v);
+    sys::handle_close(w);
+    usage_settles(j, 14, 0, 20_000)?;
+    Ok(())
+}
+
+/// T318: a LARGE VMO has whole blocks and nothing else: a size that is not whole blocks or LARGE with another flag is INVALID_ARGS, there is no child
+/// (SNAPSHOT or PRIVATE), no decommit and no resize; a protect or an unmap that cuts a block is INVALID_ARGS and changes nothing, one of whole blocks is
+/// made, and a region of one is cloned SHARE (the fork rule of the libc: a shared LARGE mapping is cloned SHARE, a private one fails with ENOMEM, as
+/// the SNAPSHOT here is NOT_SUPPORTED).
+fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    let me = me()?;
+    let large = rt::abi::vmo_flags::LARGE;
+    for (bytes, flags, what) in [
+        (4096, large, "a page"),
+        (MIB2 + 4096, large, "a block and a page"),
+        (0, large, "no size"),
+        (MIB2, large | rt::abi::vmo_flags::RESIZABLE, "RESIZABLE"),
+        (MIB2, large | rt::abi::vmo_flags::RESERVE, "RESERVE"),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_create_bytes(bytes, 0, flags)),
+            Some(S::InvalidArgs),
+            "LARGE with {what}"
+        );
+    }
+    let v = ok(
+        sys::vmo_create_bytes(2 * MIB2, 0, large),
+        "a 4 MiB LARGE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 2 * MIB2, "its size");
+    for (flags, what) in [
+        (rt::abi::child_flags::SNAPSHOT, "SNAPSHOT"),
+        (rt::abi::child_flags::PRIVATE, "PRIVATE"),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_create_child(v, 0, MIB2, 0, flags)),
+            Some(S::NotSupported),
+            "a {what} child"
+        );
+    }
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, 4096)),
+        Some(S::NotSupported),
+        "decommit"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4 * MIB2)),
+        Some(S::AccessDenied),
+        "resize"
+    );
+    let at = map_anywhere(me, v, 2 * MIB2, PF_R | PF_W, "map it")?;
+    // SAFETY: at.. is mapped read-write, 4 MiB, committed whole.
+    unsafe { core::ptr::write_volatile((at + 4096) as *mut u64, 77) };
+    // a cut inside a block: nothing changes
+    for (cut_at, len) in [
+        (at + 4096, 4096),
+        (at, MIB2 / 2),
+        (at + MIB2 - 4096, 8192),
+        (at + MIB2 / 2, MIB2),
+    ] {
+        ensure_eq!(
+            st(sys::process_protect(me, cut_at, len, PF_R)),
+            Some(S::InvalidArgs),
+            "protect {cut_at:#x} + {len:#x}"
+        );
+        ensure_eq!(
+            st(sys::process_unmap_range(me, cut_at, len)),
+            Some(S::InvalidArgs),
+            "unmap {cut_at:#x} + {len:#x}"
+        );
+    }
+    // SAFETY: as above: still mapped read-write, nothing was changed.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile((at + 4096) as *const u64) },
+        77,
+        "nothing changed"
+    );
+    // whole blocks: the first is read-only, and back; the second goes
+    ensure_eq!(
+        st(sys::process_protect(me, at, MIB2, PF_R)),
+        Some(S::Ok),
+        "protect the first block"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at, MIB2, PF_R | PF_W)),
+        Some(S::Ok),
+        "and back"
+    );
+    // the fork rule: SHARE clones the region (the sibling's leaves are the same frames), a SNAPSHOT is not supported
+    let p = proc_create()?;
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me,
+            p,
+            at,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "clone SHARE"
+    );
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me,
+            p,
+            at,
+            rt::abi::clone_mode::SNAPSHOT
+        )),
+        Some(S::NotSupported),
+        "clone SNAPSHOT"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at + MIB2, MIB2)),
+        Some(S::Ok),
+        "unmap the second block"
+    );
+    // SAFETY: the first block is still mapped read-write.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile((at + 4096) as *const u64) },
+        77,
+        "the first block is still there"
+    );
+    sys::handle_close(p);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at, MIB2)),
+        Some(S::Ok),
+        "unmap the rest"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T318: a job's limit on the pages of LARGE VMOs (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA, and the
+/// limit of an ancestor binds a job below it; 0 allows none; a VMO's close credits its pages back.
+fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    let root = root_job()?;
+    let large = rt::abi::vmo_flags::LARGE;
+    let j = job_large(root, 1024)?; // two blocks
+    let a = ok(sys::vmo_create_bytes(MIB2, j, large), "the first block")?.a1 as u64;
+    let b = ok(sys::vmo_create_bytes(MIB2, j, large), "the second block")?.a1 as u64;
+    ensure_eq!(job_use(j, 14)?, (1024, 1024), "two blocks held");
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, j, large)),
+        Some(S::Quota),
+        "a third is refused"
+    );
+    // an ordinary VMO is not counted
+    let plain = ok(sys::vmo_create_bytes(MIB2, j, 0), "an ordinary VMO")?.a1 as u64;
+    ensure_eq!(
+        job_use(j, 14)?.0,
+        1024,
+        "an ordinary VMO is not a large one"
+    );
+    // a child job with none of its own is held to its parent's
+    let child = job_large(j, u64::MAX)?;
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, child, large)),
+        Some(S::Quota),
+        "a job below is held to the limit above"
+    );
+    sys::handle_close(a);
+    usage_settles(j, 14, 512, 20_000)?;
+    let c = ok(
+        sys::vmo_create_bytes(MIB2, child, large),
+        "a block fits again",
+    )?
+    .a1 as u64;
+    ensure_eq!(job_use(child, 14)?.0, 512, "counted in the child");
+    ensure_eq!(job_use(j, 14)?.0, 1024, "and in the job above it");
+    // a job with 0 can make none
+    let none = job_large(root, 0)?;
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, none, large)),
+        Some(S::Quota),
+        "a limit of 0"
+    );
+    for h in [b, plain, c, child, j, none] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn abi_top_pages() -> u64 {
     rt::abi::user::TOP / 4096
 }
@@ -6100,6 +6422,7 @@ fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
             u64::MAX,
             u64::MAX,
             used,
+            u64::MAX,
         ];
         ensure_eq!(
             st(sys::job_set_limits(j, &limits)),
@@ -7674,7 +7997,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job and socket", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     sys::handle_close(j.a1 as u64);
                 }
@@ -7748,7 +8071,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job set sched", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
                     let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
@@ -7842,7 +8165,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("exception channel (job)", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     let c = sys::job_exception_channel(j.a1 as u64);
                     if c.status == 0 {
@@ -25135,6 +25458,7 @@ fn job_kb(
                 u64::MAX,
                 u64::MAX,
                 kernel_bytes,
+                u64::MAX,
             ],
         ),
         "job_create",
@@ -26240,7 +26564,8 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
                 u64::MAX,
                 u64::MAX,
                 u64::MAX,
-                0
+                0,
+                u64::MAX
             ]
         )),
         Some(S::WrongType),
@@ -26264,7 +26589,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             0,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::BadHandle),
         "job_create on handle 0"
@@ -26274,13 +26599,13 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             gone,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::BadHandle),
         "job_create on a closed handle"
     );
     ensure_eq!(
-        st(sys::job_info(root, 14)),
+        st(sys::job_info(root, 15)),
         Some(S::InvalidArgs),
         "an unknown resource"
     );
@@ -26299,7 +26624,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     );
     sys::handle_close(child);
     ensure_eq!(
-        st(sys::job_info(root, 14)),
+        st(sys::job_info(root, 15)),
         Some(S::InvalidArgs),
         "the resource after the last"
     );
@@ -26323,7 +26648,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             inspect,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "inspect may not create"
@@ -26331,7 +26656,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             kill,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "kill may not set limits"
@@ -26344,7 +26669,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             manage,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
@@ -26360,7 +26685,8 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
                 u64::MAX,
                 u64::MAX,
                 u64::MAX,
-                0
+                0,
+                u64::MAX
             ]
         )),
         Some(S::Ok),
@@ -26369,7 +26695,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             setter,
-            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "SET_LIMITS alone may not create jobs"
@@ -26436,7 +26762,19 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // set_limits works on a live job: raise it and a parent can make processes again
     ok(
-        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                2,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "raise",
     )?;
     let a = ok(sys::process_create_in(j), "first")?.a1 as u64;
@@ -26448,7 +26786,19 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // lowering the limit below usage keeps what exists and refuses more
     ok(
-        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "lower",
     )?;
     ensure_eq!(job_use(j, 0)?, (2, 1), "usage above a lowered limit stays");
@@ -26477,7 +26827,19 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     job_settled(j, 1, 0)?;
     // with one thread allowed, a second running process cannot be started
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "one thread",
     )?;
     let (q, _mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 15, j)?; // spins
@@ -28170,7 +28532,16 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ok(
         sys::job_set_limits(
             parent,
-            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, 1 << 20],
+            &[
+                u64::MAX,
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1 << 20,
+                u64::MAX,
+            ],
         ),
         "lower the parent",
     )?;
@@ -28413,7 +28784,19 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     }
     // once a thread is allowed the same start goes through (the code is one `jr` to itself)
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "allow one thread",
     )?;
     ok(
@@ -28470,6 +28853,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             u64::MAX,
             u64::MAX,
             kb,
+            u64::MAX,
         ]
     };
     // a byte short of room: the thread does not fit, and nothing changes
@@ -29813,7 +30197,16 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let top = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                3,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "top",
     )?
@@ -29823,13 +30216,16 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let c = job(top, u64::MAX, u64::MAX, u64::MAX)?;
     ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
     ensure_eq!(
-        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0])),
+        st(sys::job_create(
+            a,
+            &[1, 1, 1, 0, u64::MAX, u64::MAX, 0, u64::MAX]
+        )),
         Some(S::Quota),
         "a fourth, anywhere below top"
     );
     sys::handle_close(c);
     ok(
-        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0]),
+        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0, u64::MAX]),
         "room after one went",
     )?;
     // (the 256-job cap is no longer the only bound: a program given a job cannot use it up)
@@ -29846,7 +30242,16 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     let j = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                11,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "a job with 11 objects",
     )?
@@ -29864,7 +30269,16 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     ok(
         sys::job_set_limits(
             j,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                100,
+                40 * 1024,
+                0,
+                u64::MAX,
+            ],
         ),
         "a 40 KiB budget",
     )?;
@@ -29901,7 +30315,16 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     let top = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "top",
     )?
@@ -31260,6 +31683,18 @@ pub fn app_main() -> i32 {
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
             a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
+        ),
+        (
+            "a_large_vmo_maps_with_no_level_zero_tables",
+            a_large_vmo_maps_with_no_level_zero_tables,
+        ),
+        (
+            "a_large_vmo_refuses_children_and_partial_protect",
+            a_large_vmo_refuses_children_and_partial_protect,
+        ),
+        (
+            "a_jobs_large_page_limit_refuses_one_more",
+            a_jobs_large_page_limit_refuses_one_more,
         ),
         (
             "vmo_decommit_and_resize_from_user_mode",

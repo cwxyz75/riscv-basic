@@ -283,3 +283,113 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
         Status::AccessDenied
     );
 }
+
+/// T318: `vmo_create` with LARGE: whole 2 MiB blocks, alone, committed at once, with a handle that cannot resize.
+#[test]
+fn vmo_create_large_rows() {
+    let mut w = world_with_frames(64, 2300);
+    let block = abi::vmo_flags::LARGE_BLOCK_BYTES;
+    let large = abi::vmo_flags::LARGE;
+    // a size that is not whole blocks, no size, LARGE with another flag: INVALID_ARGS before anything is charged
+    for a in [
+        [4096, 0, large, 0, 0, 0],
+        [block + 4096, 0, large, 0, 0, 0],
+        [0, 0, large, 0, 0, 0],
+        [block, 0, large | abi::vmo_flags::RESIZABLE, 0, 0, 0],
+        [block, 0, large | abi::vmo_flags::RESERVE, 0, 0, 0],
+        [abi::user::TOP + block, 0, large, 0, 0, 0],
+        [block, 0, large | 8, 0, 0, 0],
+    ] {
+        assert_eq!(w.err(nr::VMO_CREATE, a), Status::InvalidArgs, "{a:?}");
+    }
+    assert_eq!(
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(kcore::job::Resource::LargePages),
+        0
+    );
+    // a bad job handle is refused as for any VMO
+    assert_eq!(
+        w.err(nr::VMO_CREATE, [block, 0x999, large, 0, 0, 0]),
+        Status::BadHandle
+    );
+    let free = w.mm.db.free_count();
+    let v = w
+        .ok(nr::VMO_CREATE, [2 * block, 0, large, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0,
+        Some(2 * block)
+    );
+    assert_eq!(
+        free - w.mm.db.free_count(),
+        1024,
+        "committed at once, whole"
+    );
+    assert_eq!(
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(kcore::job::Resource::LargePages),
+        1024
+    );
+    // the handle has no RESIZE (it is never resized, decommitted or copied)
+    assert!(!w
+        .handles
+        .get(abi::Handle(v))
+        .unwrap()
+        .rights
+        .contains(Rights::RESIZE));
+    // reads see zeros, writes are kept
+    w.ok(nr::VMO_WRITE, [v, block + 8, BASE, 3, 0, 0]);
+}
+
+/// T318: a job's large-page limit (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA and frees nothing, and
+/// the pages come back with the VMO.
+#[test]
+fn a_jobs_large_page_limit_is_the_eighth_word() {
+    let mut w = world_with_frames(64, 2300);
+    let block = abi::vmo_flags::LARGE_BLOCK_BYTES;
+    let large = abi::vmo_flags::LARGE;
+    let limited = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                large_pages: 512,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.job = limited;
+    let v = w.ok(nr::VMO_CREATE, [block, 0, large, 0, 0, 0]).0.unwrap();
+    let free = w.mm.db.free_count();
+    assert_eq!(
+        w.err(nr::VMO_CREATE, [block, 0, large, 0, 0, 0]),
+        Status::Quota
+    );
+    assert_eq!(w.mm.db.free_count(), free, "the refusal took no frame");
+    // an ordinary VMO of the same size is not a large one
+    w.ok(nr::VMO_CREATE, [block, 0, 0, 0, 0, 0]);
+    w.ok(nr::HANDLE_CLOSE, [v, 0, 0, 0, 0, 0]);
+    cleanup(&mut w);
+    w.ok(nr::VMO_CREATE, [block, 0, large, 0, 0, 0]);
+    // a job with none
+    let none = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                large_pages: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.job = none;
+    assert_eq!(
+        w.err(nr::VMO_CREATE, [block, 0, large, 0, 0, 0]),
+        Status::Quota
+    );
+}

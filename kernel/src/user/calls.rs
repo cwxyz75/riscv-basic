@@ -272,6 +272,66 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     kept
 }
 
+/// One section of a chunked `vmo_create` of a LARGE VMO (T318) under the locks it needs (the object lock and the memory locks): `must` is false for the
+/// sections that give frames back or take a block of a VMO nobody can reach yet, which run whatever became of the caller.
+#[inline(never)]
+fn large_section<R>(
+    must: bool,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> Result<R, Status> {
+    locked_state(|s| -> Result<R, Status> {
+        let me = if must {
+            caller_pid(s)?
+        } else {
+            caller_pid(s).unwrap_or(0)
+        };
+        let mut machine = KernelMachine::default();
+        let _as = AsLocks::none();
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        Ok(f(&mut ctx))
+    })
+}
+
+/// `vmo_create` with LARGE (T318, NT's `MEM_LARGE_PAGES`): the VMO is made and charged (its pages and its large pages, QUOTA when either limit is spent),
+/// then each 2 MiB block is taken from the allocator, zeroed and entered in the VMO's index under its own sections, with a switch point between two blocks
+/// (a 2 MiB zeroing is the unit of work the locks are held for, as `vmo_commit`'s chunk is), and the handle is made last. Nothing of the VMO is reachable
+/// until then. A failure, or a caller that was killed meanwhile, gives the VMO back with every frame and every charge.
+#[inline(never)]
+pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
+    let make = match large_section(true, |ctx| ksys::vmo_create_large_begin(ctx, &a)) {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) | Err(e) => return bad(e),
+    };
+    let give_back = |e: Status| -> Reply {
+        let _ = large_section(false, |ctx| {
+            ksys::vmo_create_large_abort(&mut *ctx.mem, make)
+        });
+        bad(e)
+    };
+    for block in 0..make.blocks {
+        match large_section(false, |ctx| {
+            ksys::vmo_create_large_step(&mut *ctx.mem, make, block)
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => return give_back(e),
+        }
+        // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
+        irq::without(|| {});
+    }
+    match large_section(true, |ctx| ksys::vmo_create_large_finish(ctx, make)) {
+        Ok(r) => r,
+        // (the caller went while the blocks were taken: the finish did not run, so the VMO is still here to give back)
+        Err(e) => give_back(e),
+    }
+}
+
 /// `process_map` and `process_clone_region` (T297, X4): a mapping of more than `ksys::TABLE_CHUNK_PAGES` pages has its page tables built (and charged) a
 /// slice at a time, each under the target's address-space lock and the memory locks with the switch point between two slices; the mapping itself is then
 /// made in one short section, and a failure of the call gives the slices back the same way. A sibling that maps into the range meanwhile adopts the tables
