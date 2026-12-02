@@ -124,6 +124,105 @@ pub fn kill_close(h: u64) {
 pub struct Powers {
     pub root_job: u64,
     pub resource: u64,
+    /// The attach channel to `memd` (T322), if `init` started one: a session opens its scope on it (`proto::memd::OP_SCOPE`). `None`: no memory policy.
+    pub memd_attach: Option<u64>,
+}
+
+/// The request ids of the session manager's calls on the attach channel (one at a time: they are made in turn).
+static ATTACH_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Open this session's scope at `memd` (T322): its listener (the registry publishes `/svc/memd` with it), its job (for the figures the session's `/proc`
+/// and `free` show) and the job it offers for marking (`init`'s manifest policy decides whether `memd` honours it). Returns the listener's other end,
+/// and a connection to `memd` for `procd`. `None` with no `memd`, or if it refuses.
+fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
+    use proto::memd as pm;
+    use rt::abi::rights::Rights;
+    use rt::sys;
+    let dup = |h: u64, r: u32| {
+        let d = sys::handle_duplicate(h, r);
+        (d.status == 0).then_some(d.a1 as u64)
+    };
+    let c = sys::channel_create();
+    if c.status != 0 {
+        return None;
+    }
+    let (l_mine, l_theirs) = (c.a1 as u64, c.a2 as u64);
+    let hs = [
+        Some(l_mine),
+        dup(
+            session,
+            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+        ),
+        dup(
+            apps,
+            Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+        ),
+    ];
+    if hs.iter().any(Option::is_none) {
+        for h in hs.into_iter().flatten() {
+            sys::handle_close(h);
+        }
+        sys::handle_close(l_theirs);
+        return None;
+    }
+    let hs = hs.map(|h| h.unwrap_or(0));
+    let txid = ATTACH_TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let req = pm::encode_request(txid, pm::OP_SCOPE, &[1]);
+    // (the handles go with the request, or are closed by the failed call)
+    if sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status != 0 {
+        sys::handle_close(l_theirs);
+        return None;
+    }
+    let until = sys::clock_get() + 2000;
+    let mut ok = false;
+    let mut buf = [0u8; 64];
+    while sys::object_wait(attach, rt::abi::signals::READABLE, until).status == 0 {
+        let r = sys::channel_read(
+            attach,
+            buf.as_mut_ptr(),
+            buf.len(),
+            core::ptr::null_mut(),
+            0,
+        );
+        if r.status != 0 {
+            break;
+        }
+        if let Some(rep) = pm::decode_reply(&buf[..r.a1]) {
+            if rep.txid == txid {
+                ok = rep.status == pm::status::OK;
+                break;
+            }
+        }
+    }
+    if !ok {
+        sys::handle_close(l_theirs);
+        return None;
+    }
+    // the connection for `procd`: an open forwarded the way the registry forwards one
+    let c = sys::channel_create();
+    if c.status != 0 {
+        sys::handle_close(l_theirs);
+        return None;
+    }
+    let (c_mine, c_theirs) = (c.a1 as u64, c.a2 as u64);
+    let open = proto::file::Request {
+        txid: 0,
+        op: proto::file::op::OPEN,
+        flags: 0,
+        rights: proto::file::rights::READ,
+        a: 0,
+        b: 0,
+        payload: &[],
+    }
+    .encode()
+    .ok()?;
+    let w = sys::channel_write(l_theirs, open.as_ptr(), open.len(), [c_theirs].as_ptr(), 1);
+    if w.status != 0 {
+        sys::handle_close(c_mine);
+        sys::handle_close(l_theirs);
+        return None;
+    }
+    Some((l_theirs, c_mine))
 }
 
 pub fn start_stack(
@@ -248,6 +347,10 @@ pub fn start_stack(
     let mut pending = Pending(alloc::vec![launch_sh]);
     // (the launcher gets the right to make jobs and processes under `apps`, nothing more)
     let apps_for_launcher = sys::handle_duplicate(apps, Rights::MANAGE.0 | Rights::TRANSFER.0);
+    // the memory policy (T322): this session's scope at `memd`; the programs' job is offered for `oom: kill`, which `init`'s manifest policy may honour
+    let scope = powers
+        .memd_attach
+        .and_then(|a| open_scope(a, session, apps));
     sys::handle_close(apps);
     if apps_for_launcher.status != 0 {
         return Err(39);
@@ -365,12 +468,13 @@ pub fn start_stack(
         if job.status != 0 {
             return None;
         }
-        start(
-            b"procd",
-            alloc::vec![(Role::ServiceFs, 0), (Role::Job, 1), (Role::ServiceProc, 2)],
-            &[root_theirs, job.a1 as u64, ctl_theirs],
-        )
-        .ok()?;
+        let mut roles = alloc::vec![(Role::ServiceFs, 0), (Role::Job, 1), (Role::ServiceProc, 2)];
+        let mut hs = alloc::vec![root_theirs, job.a1 as u64, ctl_theirs];
+        if let Some((_, conn)) = &scope {
+            roles.push((Role::ServiceMemd, 3));
+            hs.push(*conn);
+        }
+        start(b"procd", roles, &hs).ok()?;
         let mut d = rt::fs::Fs::new(root_mine);
         let c = d
             .clone_conn(proto::file::rights::READ | proto::file::rights::ENUMERATE)
@@ -463,6 +567,12 @@ pub fn start_stack(
         )
         .ok()?;
         let mut reg = rt::fs::Fs::new(reg_mine);
+        // `/svc/memd` (T322): the registry forwards the opens of it to this session's scope at `memd` (the volume servers register as pagers through it)
+        if let Some((listener, _)) = &scope {
+            if let Some(l) = dup(*listener) {
+                let _ = reg.publish(b"memd", l);
+            }
+        }
         // the clock service is a second client of the device manager
         let (cd_mine, cd_theirs) = chan().ok()?;
         let req = proto::devmgr::encode_connect(1);
@@ -500,6 +610,10 @@ pub fn start_stack(
             .ok()?;
         Some((reg, sh_reg))
     })();
+    // (the registry holds the scope's listener now, or there is no registry: this one is not needed)
+    if let Some((listener, _)) = &scope {
+        sys::handle_close(*listener);
+    }
     let (registry, sh_registry) = match volumes {
         Some((r, s)) => (Some(r), Some(s)),
         None => (None, None),

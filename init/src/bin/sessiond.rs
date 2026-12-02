@@ -5,7 +5,8 @@
 //!
 //! It ends by exiting 0 when a shell asks to `halt` (which lets the kernel power off) and with a non-zero code on a failure.
 //!
-//! Handles: `BootImage`, `Serial`, `Job` (the root job), `Resource` (the root resource). Environment: `RECOVERY=1`.
+//! Handles: `BootImage`, `Serial`, `Job` (the root job), `Resource` (the root resource), `MemdAttach` (optional: the channel on which each session opens its
+//! scope at `memd`, T322). Environment: `RECOVERY=1`.
 #![no_std]
 #![no_main]
 
@@ -54,7 +55,11 @@ pub fn app_main() -> i32 {
     let Ok(entries) = proto::bootimg::parse(&img) else {
         return 5;
     };
-    let powers = session::Powers { root_job, resource };
+    let powers = session::Powers {
+        root_job,
+        resource,
+        memd_attach: env.handle(Role::MemdAttach),
+    };
     let recovery = env.var(b"RECOVERY") == Some(b"1");
     session::supervise(&powers, serial, image_vmo, &img, &entries, recovery)
 }

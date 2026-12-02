@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rt::abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -4538,6 +4540,683 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
     r?;
     ended?;
     Ok(())
+}
+
+// ---- T322 (OD252): memd, the memory policy --------------------------------------------------------------------------------------------
+
+/// `memd` as `init` and the session manager start it, for a test: in a job of its own (ended with the rig), with the control connection `init` holds and
+/// the attach connection the session manager holds.
+struct MemdRig {
+    job: u64,
+    proc: u64,
+    ctl: u64,
+    attach: u64,
+    txid: u32,
+}
+
+/// What a scope gave: the listener's end the registry would hold (opens of `/svc/memd` are written to it), and whether `memd` marked the offered job.
+struct MemdScope {
+    listener: u64,
+    marked: u8,
+}
+
+impl Drop for MemdRig {
+    fn drop(&mut self) {
+        let _ = sys::job_kill(self.job, -1);
+    }
+}
+
+/// One request on `ch` and its reply (a notice, or the answer to an earlier request, is read past): `(status, payload)`.
+fn memd_call(
+    ch: u64,
+    txid: u32,
+    op: u16,
+    payload: &[u8],
+    hs: &[u64],
+) -> Result<(i32, Vec<u8>), Detail> {
+    let req = proto::memd::encode_request(txid, op, payload);
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            hs.as_ptr(),
+            hs.len()
+        )),
+        Some(S::Ok),
+        "the request is written"
+    );
+    let until = sys::clock_get() + 5000;
+    for _ in 0..64 {
+        let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, until);
+        ensure!(
+            w.status == 0,
+            "memd answers within 5 s (status {})",
+            w.status
+        );
+        let mut buf = [0u8; 256];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        ensure!(r.status == 0, "a reply is read (status {})", r.status);
+        if let Some(rep) = proto::memd::decode_reply(&buf[..r.a1]) {
+            if rep.txid == txid {
+                return Ok((rep.status, rep.payload.to_vec()));
+            }
+        }
+    }
+    ensure!(false, "no reply to request {txid} among 64 messages");
+    Ok((0, Vec::new()))
+}
+
+impl MemdRig {
+    /// `memd` with `init`'s policy `honor` (does it honour the jobs a session offers for marking?).
+    fn start(honor: bool) -> Result<MemdRig, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/memd")?;
+        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let root = root_job()?;
+        let job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(root);
+        let (ctl, ctl_theirs) = channel()?;
+        let (attach, attach_theirs) = channel()?;
+        let s = Startup {
+            args: vec![b"memd".to_vec()],
+            roles: vec![
+                (Role::Resource, 0),
+                (Role::MemdControl, 1),
+                (Role::MemdAttach, 2),
+            ],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let proc = rt::spawn::spawn_in(&image, &bytes, &[res, ctl_theirs, attach_theirs], job)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn memd: {e:?}"));
+                d
+            })?;
+        let mut rig = MemdRig {
+            job,
+            proc,
+            ctl,
+            attach,
+            txid: 0,
+        };
+        let flags = if honor { proto::memd::HONOR_OFFERS } else { 0 };
+        let (status, _) = memd_call(ctl, rig.next_txid(), proto::memd::OP_POLICY, &[flags], &[])?;
+        ensure_eq!(status, proto::memd::status::OK, "the policy is accepted");
+        Ok(rig)
+    }
+
+    fn next_txid(&mut self) -> u32 {
+        self.txid += 1;
+        self.txid
+    }
+
+    /// A session's scope: `session` is its job (the figures), `offered` the job it offers for marking.
+    fn scope(&mut self, session: u64, offered: Option<u64>) -> Result<MemdScope, Detail> {
+        let (l_mine, l_theirs) = channel()?;
+        let dup = |h: u64, r: u32| -> Result<u64, Detail> {
+            Ok(ok(sys::handle_duplicate(h, r), "duplicate")?.a1 as u64)
+        };
+        let mut hs = vec![
+            l_mine,
+            dup(
+                session,
+                Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            )?,
+        ];
+        if let Some(o) = offered {
+            hs.push(dup(
+                o,
+                Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            )?);
+        }
+        let txid = self.next_txid();
+        let (status, p) = memd_call(
+            self.attach,
+            txid,
+            proto::memd::OP_SCOPE,
+            &[u8::from(offered.is_some())],
+            &hs,
+        )?;
+        ensure_eq!(status, proto::memd::status::OK, "the scope is opened");
+        Ok(MemdScope {
+            listener: l_theirs,
+            marked: p.first().copied().unwrap_or(0xff),
+        })
+    }
+
+    /// A client connection of the scope, the way the registry makes one: a forwarded open with the client's endpoint.
+    fn client(listener: u64) -> Result<u64, Detail> {
+        let (mine, theirs) = channel()?;
+        let open = proto::file::Request {
+            txid: 0,
+            op: proto::file::op::OPEN,
+            flags: 0,
+            rights: proto::file::rights::READ,
+            a: 0,
+            b: 0,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            st(sys::channel_write(
+                listener,
+                open.as_ptr(),
+                open.len(),
+                [theirs].as_ptr(),
+                1
+            )),
+            Some(S::Ok),
+            "the forwarded open"
+        );
+        Ok(mine)
+    }
+
+    /// The scope's figures, over a client connection.
+    fn stat(conn: u64) -> Result<proto::memd::Stat, Detail> {
+        let (status, p) = memd_call(conn, 1, proto::memd::OP_STAT, &[], &[])?;
+        ensure_eq!(status, proto::memd::status::OK, "stat");
+        proto::memd::Stat::decode(&p).ok_or_else(|| msg_at(line!()))
+    }
+}
+
+/// `hello commit <pages>` in `job`: a process that commits that much and holds it until it is ended. Returns (its process, the pages it got).
+fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let in_r_child = weaker(in_r, Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    sys::handle_close(in_r);
+    sys::handle_close(out_w);
+    let s = Startup {
+        args: vec![
+            b"hello".to_vec(),
+            b"commit".to_vec(),
+            format!("{pages}").into_bytes(),
+        ],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[in_r_child, out_w_child], job).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn hello: {e:?}"));
+        d
+    })?;
+    // (the line it prints once it holds the pages)
+    let until = sys::clock_get() + 20_000;
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") && sys::clock_get() < until {
+        let w = sys::object_wait(out_r, sig::READABLE | sig::PEER_CLOSED, until);
+        ensure!(w.status == 0, "the committer says what it holds");
+        let mut b = [0u8; 32];
+        let r = sys::socket_read(out_r, b.as_mut_ptr(), b.len());
+        if r.status == 0 {
+            line.extend_from_slice(&b[..r.a1]);
+        }
+    }
+    let text = core::str::from_utf8(&line).unwrap_or("");
+    let got = text
+        .trim()
+        .strip_prefix("committed ")
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(out_r);
+    sys::handle_close(in_w);
+    Ok((p, got))
+}
+
+/// Commit memory in `job` (VMOs the caller holds, pushed on `held`) until the pressure level is `want` (1 LOW, 2 CRITICAL): each step takes the available
+/// memory down to one page below `mark` (a VMO costs a little more than its pages: its index is committed with it).
+fn memd_climb(job: u64, held: &mut Vec<u64>, want: u64, mark: u64) -> Outcome {
+    for _ in 0..64 {
+        if sys::debug_stat(280) >= want {
+            return Ok(());
+        }
+        let avail = sys::debug_stat(285);
+        let mut pages = avail.saturating_sub(mark) + 1;
+        loop {
+            let v = sys::vmo_create_in(pages, job);
+            match st(v) {
+                Some(S::Ok) => {
+                    held.push(v.a1 as u64);
+                    break;
+                }
+                Some(s) if s != S::Ok && pages > 1 => pages /= 2,
+                other => ensure!(false, "a create of {pages} pages: {other:?}"),
+            }
+        }
+    }
+    ensure!(false, "the level did not reach {want}");
+    Ok(())
+}
+
+/// Wait (up to `ticks`) until `done` says so, polling.
+fn memd_until(ticks: u64, mut done: impl FnMut() -> Result<bool, Detail>) -> Result<bool, Detail> {
+    let until = sys::clock_get() + ticks;
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if sys::clock_get() >= until {
+            return Ok(false);
+        }
+        rt::io::nap(5);
+    }
+}
+
+/// T322 (OD252): `memd` ends **only a marked job**. Two hogs commit the machine down to just below CRITICAL's mark: the unmarked one is the larger. With
+/// `memd` running and nothing marked (and a session's offer refused, `init`'s policy not honouring offers), neither is ended and the unmarked one's commits
+/// are refused, as in NT. `init`'s control connection then marks the smaller one: it, and only it, is ended, the other still holds its pages, the machine
+/// stays up and the level leaves CRITICAL; `memd` says so (one kill, the victim's koid, the mark gone).
+fn memd_ends_only_a_marked_hog() -> Outcome {
+    let root = root_job()?;
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts the test with plenty"
+    );
+    let crit = sys::debug_stat(283);
+    let want = sys::debug_stat(285).saturating_sub(crit);
+    let (a_pages, b_pages) = (want * 35 / 100, want * 55 / 100);
+    ensure!(
+        a_pages > crit / 4 + 64,
+        "the marked hog's pages ({a_pages}) bring the level out of CRITICAL (a band of {})",
+        crit / 4
+    );
+    let ja = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let jb = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (_guard_a, _guard_b) = (KillOnDrop(ja), KillOnDrop(jb));
+    let (pb, got_b) = start_committer(jb, b_pages)?;
+    let (pa, got_a) = start_committer(ja, a_pages)?;
+    ensure!(
+        got_a + 64 >= a_pages && got_b + 64 >= b_pages && got_b > got_a,
+        "the hogs got what they asked for: {got_a} (marked) and {got_b}"
+    );
+    // the rest of the way down to CRITICAL, from the unmarked job (the suite's own VMOs: nothing ends them but this test)
+    let mut held = Vec::new();
+    memd_climb(jb, &mut held, 2, crit)?;
+    ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
+    // NT's default: a commit that does not fit is refused
+    ensure_eq!(
+        st(sys::vmo_create_in(sys::debug_stat(285) + 64, jb)),
+        Some(S::NoMemory),
+        "the unmarked hog's commit is refused"
+    );
+    let mut memd = MemdRig::start(false)?;
+    // a session whose job is `jb`, offering `jb` for marking: the policy does not honour offers
+    let scope = memd.scope(jb, Some(jb))?;
+    ensure_eq!(
+        scope.marked,
+        0,
+        "an offer is not honoured without the manifest's policy"
+    );
+    let me = MemdRig::client(scope.listener)?;
+    rt::io::nap(700);
+    let before = MemdRig::stat(me)?;
+    ensure_eq!(
+        (before.kills, before.marks, before.level),
+        (0, 0, proto::memd::Level::Critical),
+        "memd is at CRITICAL with nothing marked: it ends nothing"
+    );
+    ensure!(
+        sys::process_info(pa).status != 0 && sys::process_info(pb).status != 0,
+        "both hogs are alive"
+    );
+    // `init`'s control connection marks the smaller hog; a client connection cannot
+    let (denied, _) = memd_call(me, 2, proto::memd::OP_MARK, &[], &[])?;
+    ensure_eq!(denied, proto::memd::status::DENIED, "a client cannot mark");
+    let h = ok(sys::handle_duplicate(ja, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let txid = memd.next_txid();
+    let (status, _) = memd_call(memd.ctl, txid, proto::memd::OP_MARK, &[], &[h])?;
+    ensure_eq!(status, proto::memd::status::OK, "the mark is accepted");
+    wait_ended(pa, 10_000)?;
+    job_settled(ja, 2, 0)?;
+    ensure!(
+        sys::process_info(pb).status != 0,
+        "the unmarked hog, the larger, was not ended"
+    );
+    ensure!(
+        job_use(jb, 2)?.0 >= got_b,
+        "and still holds its pages: {}",
+        job_use(jb, 2)?.0
+    );
+    ensure!(
+        memd_until(5000, || Ok(sys::debug_stat(280) != 2))?,
+        "the level leaves CRITICAL once the victim's pages are back"
+    );
+    let after = MemdRig::stat(me)?;
+    ensure_eq!(
+        (after.kills, after.last_victim, after.marks),
+        (1, ok(sys::object_info(ja), "object_info")?.a1 as u64, 0),
+        "memd ended one job, the marked one, and let go of the mark"
+    );
+    ensure!(
+        sys::process_info(memd.proc).status != 0,
+        "memd itself is up"
+    );
+    for v in held {
+        sys::handle_close(v);
+    }
+    let _ = sys::job_kill(jb, -1);
+    for h in [me, scope.listener, pa, pb, ja, jb, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T322 (OD252, the manifest authority rule): who may say what to `memd` is decided by the connection. The control connection (`init`'s) marks a job and
+/// sets the policy and can do no more; the attach connection (the session manager's) opens scopes and can do no more; a client connection (a pager, a reader
+/// of `free`'s figures) registers, reports and reads its own scope and can mark nothing; a handle that is not a job with KILL is refused. A job a session
+/// offers is marked only if the policy honours offers, and a scope's marks go with the scope.
+fn memd_connection_classes_are_enforced() -> Outcome {
+    use proto::memd::{status as ms, *};
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(j);
+    let mut memd = MemdRig::start(true)?;
+    let t = memd.next_txid();
+    let attach = memd.attach;
+    let ctl = memd.ctl;
+    // each connection refuses the other classes' requests
+    for (ch, op, want) in [
+        (ctl, OP_SCOPE, ms::DENIED),
+        (ctl, OP_STAT, ms::DENIED),
+        (ctl, OP_PAGER, ms::DENIED),
+        (attach, OP_MARK, ms::DENIED),
+        (attach, OP_POLICY, ms::DENIED),
+        (attach, OP_STAT, ms::DENIED),
+    ] {
+        let (status, _) = memd_call(ch, t + 100 + u32::from(op), op, &[], &[])?;
+        ensure_eq!(
+            status,
+            want,
+            "request {op} on a connection of the wrong class"
+        );
+    }
+    // a MARK with a handle that is not a job with KILL
+    let (c0, c1) = channel()?;
+    let (status, _) = memd_call(ctl, t + 200, OP_MARK, &[], &[c1])?;
+    ensure_eq!(status, ms::BAD_HANDLE, "a channel is no job");
+    let weak = weaker(
+        j,
+        Rights::INSPECT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+    )?;
+    let (status, _) = memd_call(ctl, t + 201, OP_MARK, &[], &[weak])?;
+    ensure_eq!(
+        status,
+        ms::BAD_HANDLE,
+        "a job without KILL cannot be marked"
+    );
+    sys::handle_close(c0);
+    // a scope that offers `j`, the policy honouring offers: marked, and gone with the scope
+    let scope = memd.scope(j, Some(j))?;
+    ensure_eq!(scope.marked, 1, "the policy honours the offer");
+    let me = MemdRig::client(scope.listener)?;
+    let (status, _) = memd_call(me, 7, OP_REPORT, &5u64.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::DENIED, "only a registered pager reports");
+    let (status, _) = memd_call(me, 8, OP_PAGER, &12u64.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a client registers as a pager");
+    let s = MemdRig::stat(me)?;
+    ensure_eq!(
+        (s.marks, s.pagers, s.cache_pages, s.kills),
+        (1, 1, 12, 0),
+        "one mark, one pager holding 12 pages, nothing ended"
+    );
+    ensure_eq!(
+        s.committed,
+        job_use(j, 2)?.0,
+        "the scope's committed pages are its job's (job_info 2)"
+    );
+    // the pager's cache shows in its scope, and no other
+    let scope2 = memd.scope(root, None)?;
+    let other = MemdRig::client(scope2.listener)?;
+    let s2 = MemdRig::stat(other)?;
+    ensure_eq!(
+        (s2.cache_pages, s2.committed > 0),
+        (0, true),
+        "another scope sees none of it"
+    );
+    // closing the client, then the listener's last holder, ends the scope and its mark
+    sys::handle_close(me);
+    sys::handle_close(scope.listener);
+    ensure!(
+        memd_until(5000, || Ok(MemdRig::stat(other)?.marks == 0))?,
+        "a scope's marks go with the scope"
+    );
+    for h in [other, scope2.listener, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T322 (OD252): when memory runs short (LOW) `fsd` trims its page cache. The cache holds 64 pages of a file it read; the pressure level goes to LOW; `memd`
+/// asks the pager, which gives pages back (the oldest clean ones, down to half): its job's usage falls, the scope's figures (the cache pages, the pages
+/// released) say so, and a later read of the file is served again with the same bytes.
+fn fsd_trims_its_cache_on_low() -> Outcome {
+    let Some(mut rig) = DiskRig::start("memdfsd")? else {
+        return Ok(());
+    };
+    let root = root_job()?;
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts the test with plenty"
+    );
+    let mut memd = MemdRig::start(false)?;
+    let sess = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(sess);
+    let scope = memd.scope(sess, None)?;
+    let for_fsd = MemdRig::client(scope.listener)?;
+    let me = MemdRig::client(scope.listener)?;
+    let (p, mut fs, fj) = rig.fsd_with(&[], Some(for_fsd), sess)?;
+    let mut f = fs
+        .open(b"cached", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(64 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO"
+    );
+    // the pager registered and told memd what it holds
+    ensure!(
+        memd_until(5000, || {
+            let s = MemdRig::stat(me)?;
+            Ok(s.pagers == 1 && s.cache_pages == 64)
+        })?,
+        "the scope shows the pager and its 64 cached pages: {:?}",
+        MemdRig::stat(me).ok()
+    );
+    let used_before = job_use(fj, 2)?.0;
+    // LOW: commit memory in a job of the test's own down to just below LOW's mark
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard_hog = KillOnDrop(hog);
+    let mut held = Vec::new();
+    memd_climb(hog, &mut held, 1, sys::debug_stat(281))?;
+    ensure_eq!(sys::debug_stat(280), 1, "the level is LOW");
+    ensure!(
+        memd_until(8000, || {
+            let s = MemdRig::stat(me)?;
+            Ok(s.cache_pages <= 32 && s.released >= 32)
+        })?,
+        "fsd gave back at least half of its cache: {:?}",
+        MemdRig::stat(me).ok()
+    );
+    let s = MemdRig::stat(me)?;
+    ensure!(s.trims >= 1, "memd asked: {s:?}");
+    ensure!(
+        job_use(fj, 2)?.0 + 16 <= used_before,
+        "fsd's job usage fell: {} then {}",
+        used_before,
+        job_use(fj, 2)?.0
+    );
+    // the level comes back and the file is served again
+    for v in held {
+        sys::handle_close(v);
+    }
+    ensure!(
+        memd_until(8000, || Ok(sys::debug_stat(280) == 0))?,
+        "the level returns to NORMAL"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO again, the dropped pages asked of fsd again"
+    );
+    sys::process_kill(p, -1);
+    wait_ended(p, 5000)?;
+    rig.servers.done(p);
+    for h in [p, fj, f.ch, fs.ch, v, me, scope.listener, sess, hog, root] {
+        sys::handle_close(h);
+    }
+    rig.finish()
+}
+
+/// T322 (OD252): `/proc/meminfo` and `free` show the commit limit, what is committed, the file cache and the swap, **of the session's job** (UVI3): the lines
+/// are `job_info` of the job (the page limit and the pages used), the cache is what the session's pagers hold (`memd`'s scope), and the swap is none.
+fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
+    let Some(mut rig) = DiskRig::start("memdproc")? else {
+        return Ok(());
+    };
+    let root = root_job()?;
+    let mut memd = MemdRig::start(false)?;
+    // a session job with a page limit of 64 MiB, `fsd` under it, `procd` reading it
+    let sess = job(root, u64::MAX, u64::MAX, 16384)?;
+    let _guard = KillOnDrop(sess);
+    let scope = memd.scope(sess, None)?;
+    let for_fsd = MemdRig::client(scope.listener)?;
+    let for_procd = MemdRig::client(scope.listener)?;
+    let (p, mut fs, fj) = rig.fsd_with(&[], Some(for_fsd), sess)?;
+    let mut f = fs
+        .open(b"cached", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(40 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO"
+    );
+    // procd, as the session starts it
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/procd")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (root_mine, root_theirs) = channel()?;
+    let (ctl_mine, ctl_theirs) = channel()?;
+    let jh = ok(
+        sys::handle_duplicate(
+            sess,
+            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+        ),
+        "duplicate",
+    )?
+    .a1 as u64;
+    let s = Startup {
+        args: vec![b"procd".to_vec()],
+        roles: vec![
+            (Role::ServiceFs, 0),
+            (Role::Job, 1),
+            (Role::ServiceProc, 2),
+            (Role::ServiceMemd, 3),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let pd = rt::spawn::spawn_in(
+        &image,
+        &bytes,
+        &[root_theirs, jh, ctl_theirs, for_procd],
+        sess,
+    )
+    .map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
+        d
+    })?;
+    let mut proc_root = Fs::new(root_mine);
+    let mut meminfo = proc_root
+        .open(b"meminfo", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (the cache figure follows fsd's report, a moment after the reads)
+    let field = |text: &str, name: &str| -> Option<u64> {
+        text.lines().find_map(|l| {
+            l.strip_prefix(name)?
+                .strip_prefix(':')?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+    };
+    let mut text = String::new();
+    let seen = memd_until(5000, || {
+        let bytes = meminfo.read_all().map_err(|e| msg_e(e, line!()))?;
+        text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(field(&text, "Cached") == Some(40 * 4))
+    })?;
+    ensure!(seen, "Cached is the 40 pages fsd holds, in kB: {text}");
+    // the job's own figures, `job_info` 2: the pages used and the page limit
+    let (used, limit) = job_use(sess, 2)?;
+    ensure_eq!(limit, 16384, "the session job's page limit");
+    ensure_eq!(
+        field(&text, "MemTotal"),
+        Some(limit * 4),
+        "MemTotal is the limit"
+    );
+    ensure_eq!(
+        field(&text, "CommitLimit"),
+        Some(limit * 4),
+        "CommitLimit is the job's page limit"
+    );
+    let committed = field(&text, "Committed_AS").unwrap_or(0);
+    ensure!(
+        committed >= 40 * 4 && committed / 4 <= used + 64 && used <= committed / 4 + 64,
+        "Committed_AS ({committed} kB) is the job's pages used ({used} pages, job_info 2)"
+    );
+    ensure_eq!(field(&text, "SwapTotal"), Some(0), "no swap");
+    ensure_eq!(field(&text, "SwapFree"), Some(0), "no swap");
+    ensure!(
+        field(&text, "MemFree").is_some_and(|f| f + committed >= limit * 4 - 256 && f <= limit * 4),
+        "MemFree and Committed_AS add up to the limit: {text}"
+    );
+    // the machine's figure is the machine's: the level from `debug_stat` agrees with memd's
+    let m = MemdRig::stat(MemdRig::client(scope.listener)?)?;
+    ensure_eq!(
+        m.level as u64,
+        sys::debug_stat(280),
+        "memd's level is the kernel's (debug_stat 280)"
+    );
+    for pr in [pd, p] {
+        sys::process_kill(pr, -1);
+        wait_ended(pr, 5000)?;
+    }
+    rig.servers.done(p);
+    for h in [
+        pd,
+        p,
+        fj,
+        f.ch,
+        fs.ch,
+        v,
+        meminfo.ch,
+        proc_root.ch,
+        ctl_mine,
+        scope.listener,
+        sess,
+        root,
+    ] {
+        sys::handle_close(h);
+    }
+    rig.finish()
 }
 
 /// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
@@ -11985,6 +12664,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"launcher".to_vec(),
             b"ls".to_vec(),
             b"lua".to_vec(),
+            b"memd".to_vec(),
             b"memfsd".to_vec(),
             b"netd".to_vec(),
             b"netdrv".to_vec(),
@@ -19829,6 +20509,19 @@ impl DiskRig {
 
     /// `fsd` on the volume (with `env` in its startup message, `CACHE_PAGES=8` say), in a job of its own: (its process, a root connection, its job).
     fn fsd(&mut self, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+        let rootj = root_job()?;
+        let r = self.fsd_with(env, None, rootj);
+        sys::handle_close(rootj);
+        r
+    }
+
+    /// `fsd` with a connection to `memd` (T322: it registers as a pager) and its job under `parent`.
+    fn fsd_with(
+        &mut self,
+        env: &[&str],
+        memd: Option<u64>,
+        parent: u64,
+    ) -> Result<(u64, Fs, u64), Detail> {
         let blk = if self.blk != 0 {
             core::mem::take(&mut self.blk)
         } else {
@@ -19839,17 +20532,21 @@ impl DiskRig {
         let (off, len) = image_entry(bi, b"bin/fsd")?;
         let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let (mine, theirs) = channel()?;
+        let mut roles = vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)];
+        let mut hs = vec![theirs, blk];
+        if let Some(m) = memd {
+            roles.push((Role::ServiceMemd, 2));
+            hs.push(m);
+        }
         let s = Startup {
             args: vec![b"fsd".to_vec()],
             env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
-            roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+            roles,
             ..Startup::default()
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let rootj = root_job()?;
-        let fj = job(rootj, u64::MAX, u64::MAX, u64::MAX)?;
-        sys::handle_close(rootj);
-        let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+        let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+        let p = rt::spawn::spawn_in(&image, &bytes, &hs, fj)
             .map(track)
             .map_err(|e| {
                 let mut d = Detail::new();
@@ -32405,6 +33102,22 @@ pub fn app_main() -> i32 {
         (
             "pressure_needs_the_resource",
             pressure_needs_the_resource,
+        ),
+        (
+            "memd_ends_only_a_marked_hog",
+            memd_ends_only_a_marked_hog,
+        ),
+        (
+            "memd_connection_classes_are_enforced",
+            memd_connection_classes_are_enforced,
+        ),
+        (
+            "fsd_trims_its_cache_on_low",
+            fsd_trims_its_cache_on_low,
+        ),
+        (
+            "proc_meminfo_shows_commit_cache_and_swap",
+            proc_meminfo_shows_commit_cache_and_swap,
         ),
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",

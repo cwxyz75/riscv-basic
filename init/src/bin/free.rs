@@ -1,4 +1,5 @@
-//! `free`: the session's memory, from `/proc/meminfo` (UV6): `total used free` in kB, one line after a header.
+//! `free`: the session's memory, from `/proc/meminfo` (UV6): `total used free` in kB, one line after a header; then (T322) `limit committed cache
+//! swap-total swap-free`, the commit limit, what is committed, the file cache and the swap, in kB, from the same file.
 #![no_std]
 #![no_main]
 
@@ -35,9 +36,16 @@ pub fn app_main() -> i32 {
     let (Some(total), Some(free)) = (field(text, "MemTotal"), field(text, "MemFree")) else {
         return 1;
     };
+    // (a `/proc` without the lines of T322 shows none)
+    let get = |name: &str| field(text, name).unwrap_or(0);
     let line = alloc::format!(
-        "total used free\n{total} {} {free}\n",
-        total.saturating_sub(free)
+        "total used free\n{total} {} {free}\nlimit committed cache swap-total swap-free\n{} {} {} {} {}\n",
+        total.saturating_sub(free),
+        get("CommitLimit"),
+        get("Committed_AS"),
+        get("Cached"),
+        get("SwapTotal"),
+        get("SwapFree"),
     );
     match p.out(line.as_bytes()) {
         Ok(()) => 0,

@@ -445,8 +445,20 @@ impl Cache {
     /// writeback makes it clean, and a later trim drops it. Any other refusal also skips the page. The cache can stay over its cap by the dirty pages
     /// (`over_cap`: the server writes them back).
     pub fn trim<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64)>) {
+        self.trim_down(p, keep, self.cap);
+    }
+
+    /// Decommit the oldest clean pages until at most `target` are resident (T322: `memd` asks a pager to trim when memory is short; the cap is not
+    /// changed). The pages the kernel keeps (dirty, or in transit) stay, so the cache can be above `target` by them. Returns the pages released.
+    pub fn trim_to<P: Pages>(&mut self, p: &mut P, target: usize) -> usize {
+        let before = self.resident;
+        self.trim_down(p, None, target);
+        before - self.resident
+    }
+
+    fn trim_down<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64)>, target: usize) {
         let mut tries = self.lru.len();
-        while self.resident > self.cap && tries > 0 {
+        while self.resident > target && tries > 0 {
             tries -= 1;
             let Some((&stamp, &(node, page))) = self.lru.iter().next() else {
                 break;

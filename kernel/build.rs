@@ -100,6 +100,7 @@ fn main() {
         "ps",
         "free",
         "nproc",
+        "memd",
     ] {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
