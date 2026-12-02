@@ -949,7 +949,12 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
         // one that follows finds what this fault logged. If it is set the big lock serialises with a sync that is already under way.
-        (r, kcore::aspace::COPY_PENDING.load(Ordering::Acquire))
+        // (T317: and the notice a store to a clean page of a pager's VMO owes the pager)
+        (
+            r,
+            kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+                || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire),
+        )
     };
     let Ok(m) = r else {
         return false;
@@ -1045,6 +1050,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         || SUSPEND_STATES.load(Ordering::Acquire) != 0
         || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return false;
     }
@@ -1076,6 +1082,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     reply(frame, Ok((None, None)));
     if !activate_current_quiet(seen)
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {
         crate::bkl::lock();

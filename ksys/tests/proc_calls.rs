@@ -3292,3 +3292,58 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
     assert_eq!(w.vmos.pages(cid), Some(4));
     assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
 }
+
+/// T317 (OD248, V4): a resizable pager's VMO is shrunk by its holder under a stranger's mapping (the exemption covers a shrink now); the stranger's touch
+/// past the new end is a fault, a touch of a page inside is served as before, and an ordinary resizable VMO is still held to V4.
+#[test]
+fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not() {
+    use kcore::aspace::{Access, FaultError};
+    let (mut w, ph) = world();
+    let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = reader;
+    let pv = w.vmos.create_pager_in(&mut w.jobs, 4, owner, 7, 0xabc);
+    w.vmos.set_resizable(pv);
+    let v = {
+        let p = w.procs.get_mut(&1).unwrap();
+        ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, pv, &mut W::q(&mut w.jobs))
+            .unwrap()
+            .0
+    };
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    let src = w.vmos.create_in(&mut w.jobs, 4, owner).unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x5a; 4 * 4096])
+        .unwrap();
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, pv, 0, 4, src, 0)
+        .unwrap();
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 0x5a);
+    // the shrink to two pages is not refused for the stranger's mapping, and gives the job its pages back
+    w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
+    assert_eq!(w.vmos.pages(pv), Some(2));
+    // (the source's 4 pages stay charged to it whole: OD192; the pager's VMO holds the two pages inside)
+    assert_eq!(w.jobs.usage(owner).unwrap().get(Resource::Pages), 4 + 2);
+    let t = w.procs.get_mut(&2).unwrap();
+    let r = t.aspace.held_mut().handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        VA + 3 * 4096,
+        Access::Read,
+    );
+    assert!(
+        r.is_err() && !matches!(r, Err(FaultError::NeedPager(_))),
+        "a touch past the new end is a fault, not a request: {r:?}"
+    );
+    assert_eq!(byte(&mut w, 2, VA), 0x5a, "a page inside still reads");
+    // a resizable RESERVE VMO of another job's, mapped by the stranger, is still refused
+    let (rv, rid) = w.vmo_and_id_with(4, owner, true);
+    w.vmos.set_resizable(rid);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, rid, 0, 4).unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, rv, VA + 0x10_0000, 0, 4 * 4096, R]);
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [rv, 2 * 4096, 0, 0, 0, 0]),
+        Status::BadState
+    );
+}

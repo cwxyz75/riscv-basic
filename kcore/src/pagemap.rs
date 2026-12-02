@@ -477,6 +477,39 @@ impl PageMap {
         (runs.written, runs.total)
     }
 
+    /// The first run of dirty pages (not those in transit) inside `first .. end`, as (first page, pages), stopping at the end of that run: the cost is
+    /// the leaves up to it, not the whole window (the notice to a pager). Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: first < end, so end - 1 does not wrap; a run lies inside the window
+    pub fn first_dirty_run(&self, first: u64, end: u64) -> Option<(u64, u64)> {
+        if first >= end {
+            return None;
+        }
+        let mut open: Option<(u64, u64)> = None;
+        for (&key, leaf) in self.leaves.range(first / CHUNK..=(end - 1) / CHUNK) {
+            let bits = leaf.dirty & Self::window(key, first, end);
+            if let Some((_, next)) = open {
+                // (a run continues only into the next page, in this leaf or the one after)
+                if next != key.saturating_mul(CHUNK) {
+                    break;
+                }
+            }
+            for slot in 0..CHUNK {
+                if bits >> slot & 1 == 0 {
+                    if open.is_some() {
+                        return open.map(|(a, b)| (a, b - a));
+                    }
+                    continue;
+                }
+                let page = key * CHUNK + slot;
+                open = Some(match open {
+                    Some((a, _)) => (a, page + 1),
+                    None => (page, page + 1),
+                });
+            }
+        }
+        open.map(|(a, b)| (a, b - a))
+    }
+
     /// The first page at or after `from` with an entry (a frame or a hole), and what it is (an allocation-free walk over the map).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; the key times CHUNK is a page number below 2^64 / 64 * 64
     pub fn next_entry_at_or_after(&self, from: u64) -> Option<(u64, Entry)> {

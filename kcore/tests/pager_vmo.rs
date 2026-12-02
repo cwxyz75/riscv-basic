@@ -570,3 +570,28 @@ fn a_decommit_keeps_unclean_pages_and_a_shrink_drops_what_is_past_the_end() {
     assert_eq!(vmos.pages(pv), Some(5));
     assert_eq!(vmos.page_state(pv, 3), None);
 }
+
+#[test]
+fn the_first_dirty_run_stops_at_its_end_across_leaves() {
+    use kcore::pagemap::PageMap;
+    let mut m = PageMap::from_run(200, 100);
+    assert_eq!(m.first_dirty_run(0, 200), None);
+    for p in [62, 63, 64, 65, 130] {
+        assert!(m.mark_dirty(p));
+    }
+    assert_eq!(
+        m.first_dirty_run(0, 200),
+        Some((62, 4)),
+        "across the leaf edge"
+    );
+    assert_eq!(m.first_dirty_run(64, 200), Some((64, 2)));
+    assert_eq!(m.first_dirty_run(66, 200), Some((130, 1)));
+    assert_eq!(m.first_dirty_run(0, 64), Some((62, 2)), "cut by the window");
+    m.begin_writeback(0, 200);
+    assert_eq!(m.first_dirty_run(0, 200), None, "in transit is not dirty");
+    let mut out = [(0, 0); 4];
+    for (a, b) in [(0u64, 200u64), (60, 70), (64, 131)] {
+        let (n, _) = m.dirty_runs(a, b, &mut out);
+        assert_eq!(n, 0);
+    }
+}

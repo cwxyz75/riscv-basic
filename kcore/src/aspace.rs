@@ -2157,19 +2157,23 @@ impl Vmos {
         let id = self.id_at(i, gen);
         let v = Self::vmo_in(&mut self.slots, id)?;
         v.notice_due = false;
-        let mut first = [(0u64, 0u64)];
-        v.committed.dirty_runs(0, v.pages, &mut first);
+        let first = v.committed.first_dirty_run(0, v.pages);
         let (pager, key) = v.pager.unwrap_or((0, 0));
+        if first.is_none() {
+            v.told = false; // (nothing to tell: the next page to go dirty owes the notice)
+        }
         self.notices_due = self.notices_due.saturating_sub(1);
         if self.notices_due == 0 {
             self.flag(&NOTICE_PENDING, false);
         }
+        // (nothing dirty any more: the page was written back or shrunk away before the notice went, so there is nothing to tell)
+        let (page, pages) = first?;
         Some(DirtyNotice {
             pager,
             vmo: id,
             key,
-            page: first[0].0,
-            pages: first[0].1,
+            page,
+            pages,
         })
     }
 
