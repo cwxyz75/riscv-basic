@@ -4,7 +4,7 @@ kind: slice
 title: A dynamic loader and a dynamically linked C library (follow-on, after the freeze)
 area: libc
 horizon: long
-blocked_by: [FZ1, S11-MMAP]
+blocked_by: [FZ1]
 refs: [KERNEL-V1-SPEC, OD128, USER-VIEW-SPEC, PXM0]
 ---
 
