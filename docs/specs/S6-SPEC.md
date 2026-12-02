@@ -209,3 +209,9 @@ Line numbers are those of this file as it stood on 2026-11-25.
    mechanism** (IOMMU-SPEC 5, 6 and 10). A killed driver, a killed supervisor, or both, cannot leave a device writing into freed RAM. The
    supervisor still clears bus-master enable and resets the function when a driver dies, before the domain is torn down, for function and not for
    safety (IOMMU-SPEC 10.2).
+
+## Amendment 2026-12-01: the swap resource (Q-RCL 3; OD236) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-01, answering Q-PXM and Q-RCL one question at a time: "Yes, (a)" and the like, and "that's all fine for now" to Q-RCL Q3, after the owner's statement that "we should be able to use swap, although it should not be required"); an agent may not amend a spec without it.**
+
+A new child of the root resource, the **swap resource**: the right to register a swap area (and so to raise the commit limit), to set a job's NONPAGED flag, and to hold the swap channel. Only the swap pager and the service that attaches swap areas hold it. A second child, for `memory_pressure_create`, is the same kind of grant (KERNEL-V1-SPEC 3.6, as amended 2026-12-01).
