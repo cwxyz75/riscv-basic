@@ -5,31 +5,35 @@
 //!
 //! **The rules it keeps** (each is a test in `doofs/tests/cache.rs`):
 //!
-//! * **The cache is always clean.** A page in it is a copy of what the file's blocks hold now. A protocol write goes to the file system first
+//! * **A page the disk lacks is never dropped.** A page is *clean* (a copy
+//!   of what the file's blocks hold) or *dirty* (a store through a shared writable mapping, or a `vmo_write`, made it newer than the disk: T317;
+//!   the kernel keeps it and says so, PG2). `fsd` writes the dirty pages back (`writeback`: begin, read each page, `Fs::write`, done) on its
+//!   commit interval, on `Sync` and `fsync`, before a read of the file (so `read` sees what a mapping stored), before a protocol write or a
+//!   truncate, and at the end; a page stored to meanwhile is dirty again and is written again. A protocol write goes to the file system first
 //!   (`Fs::write`: the same blocks, the same quota, `NO_SPACE` at the call, the same commit as before: the power-cut harness and `fsck.doofs`
 //!   do not know the cache exists) and then **invalidates** the pages it touched (`vmo_decommit`: the next touch is a request again, served from
-//!   the new blocks). So a page is never newer than the disk and eviction can always drop one. Stores through a shared writable mapping would make
-//!   pages newer than the disk; they need the kernel's dirty tracking (T317), and until then a disk file's handle has no WRITE.
-//! * **`fsd` never touches a page of its own VMOs.** A thread that touches an unsupplied page of a VMO it is the pager of waits for itself. `fsd`
-//!   is one thread, and the kernel may drop a clean page of a pager's VMO at any time (OD236), so it cannot know a page is there: it reads a file's
-//!   bytes from the file system (`Source`) and never through its VMO. What it does to a VMO is supply (a page moved in from an anonymous VMO),
-//!   decommit and fail, none of which touches a page.
+//!   the new blocks). A page that went dirty between the writeback and the invalidation (the kernel keeps it and answers BAD_STATE) is not
+//!   dropped: the new bytes are stored into it, so it shows the write and the store both.
+//! * **`fsd` never touches a page of its own VMOs that may be absent.** A thread that touches an unsupplied page of a VMO it is the pager of waits
+//!   for itself. `fsd` is one thread, and the kernel may drop a clean page of a pager's VMO at any time (OD236), so it cannot know a clean page
+//!   is there: it reads a file's bytes from the file system (`Source`) and never through its VMO. What it does to a VMO is supply (a page moved
+//!   in from an anonymous VMO), decommit, fail and resize, none of which touches a page; the one exception is a dirty page, which the kernel
+//!   never drops (`read_page` for the writeback, `write_bytes` to keep a page that went dirty during an invalidation).
 //! * **A page is supplied when it is asked for, once per request** (the kernel asks once however many threads wait), zero padded past the end
 //!   of the file. A request for a page this table thinks is resident means the kernel dropped it: it is supplied again.
-//! * **The VMO is as big as the file can ever be, and the file's length says which pages are there.** A pager's VMO cannot be resized (the
-//!   kernel's `vmo_set_size` needs a RESIZABLE VMO and `pager_create_vmo` has no way to ask for one: the question is `Q-PXM-PAGERSIZE`), so a
-//!   file's VMO is made at its capacity (the volume's largest file, no page of it charged until supplied) and a request for a page wholly past
-//!   the end of the file is failed (a mapper's PAGER fault, as Linux's SIGBUS past the end of a truncated file); a page that holds the end of
-//!   the file is zero past it. A shrink drops the pages it cuts and the page that held the old tail (decommit: a later touch is a request); a
-//!   growth needs nothing (the tail of the last page was zero, and a page the file has just gained is supplied when asked for).
-//! * **The cache is within its cap** in pages after every request: the oldest supplied pages are decommitted (a later touch is a request).
-//!   The cap and the number of files are `fsd`'s own limits, since the pages are charged to `fsd`'s job (OD212: the creator pays, as NT's
-//!   system cache belongs to no client).
+//! * **The VMO follows the file's length** (OD248: a pager's VMO may be RESIZABLE): it is the file's pages rounded up, at least one (a VMO cannot
+//!   be empty), grown by a write or a truncate that lengthens the file and shrunk by one that cuts it (the pages past the end go, whatever their
+//!   state: the bytes past the end of a file are not the file's). A request for a page wholly past the end of the file is failed (a mapper's
+//!   PAGER fault, as Linux's SIGBUS past the end of a truncated file); a page that holds the end of the file is zero past it, which a growth
+//!   keeps true by invalidating the page that held the old tail.
+//! * **The cache is within its cap** in pages after every request, but for the pages that cannot be dropped: the oldest supplied pages are
+//!   decommitted (a later touch is a request), a dirty page is skipped (the next writeback cleans it). The cap and the number of files are
+//!   `fsd`'s own limits, since the pages are charged to `fsd`'s job (OD212: the creator pays, as NT's system cache belongs to no client).
 //! * **What is resident is a subset of what this table says**: whatever the kernel holds, the table lists, so an invalidation reaches every
 //!   page that could be stale.
 
 use crate::{Fs, FsError, NodeId};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use fsfmt::Device;
@@ -40,20 +44,42 @@ pub const PAGE: u64 = 4096;
 /// The status a request for a page past the end of the file is failed with (the kernel's `INVALID_ARGS`).
 pub const OUT_OF_RANGE: i32 = -4;
 
+/// The status of a decommit that kept a page (the kernel's `BAD_STATE`): a dirty page, or one in transit, stays.
+pub const KEPT: i32 = -10;
+
 /// A refused kernel call: the kernel's status code, which `fsd` passes on as the reply's status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerError(pub i32);
 
-/// The kernel half, as `fsd` uses it: the calls on one file's pager VMO. Nothing here touches a page of a VMO.
+/// The kernel half, as `fsd` uses it: the calls on one file's pager VMO. Nothing here touches a page that may be absent.
 pub trait Pages {
-    /// Make the VMO of `node`, `pages` pages, none supplied (`pager_create_vmo`, the key the node id).
+    /// Make the VMO of `node`, `pages` pages (at least one), RESIZABLE, none supplied (`pager_create_vmo`, the key the node id).
     fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
+    /// Make the VMO `pages` pages (`vmo_set_size`): the pages past the new end are dropped whatever their state.
+    fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
     /// Move `data` (exactly one page) in as page `page` (`pager_supply`).
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError>;
     /// The pager cannot supply `page`: its waiters fail with `status` (`pager_fail`).
     fn fail(&mut self, node: NodeId, page: u64, status: i32);
-    /// Drop `count` pages from `page` on: the next touch asks again (`vmo_decommit`).
+    /// Drop `count` pages from `page` on: the next touch asks again (`vmo_decommit`). The clean pages go; a dirty page or one in transit stays,
+    /// and the call answers `KEPT` (the pager's only copy of its bytes).
     fn decommit(&mut self, node: NodeId, page: u64, count: u64) -> Result<(), PagerError>;
+    /// The dirty pages in `count` pages from `page`, as runs `(first page, pages)` in order (`pager_query_dirty`).
+    fn dirty_runs(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Vec<(u64, u64)>, PagerError>;
+    /// Put the dirty pages in the window in transit, and take write away from every mapping of them before returning
+    /// (`pager_writeback_begin`). Returns how many.
+    fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// The pages of the window still in transit are clean (`pager_writeback_done`); one stored to since is dirty again. Returns how many.
+    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// The bytes of a page that is dirty or in transit (`vmo_read`: the page is there, the kernel keeps it).
+    fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError>;
+    /// Store `data` at byte `offset` of a page that is dirty or in transit (`vmo_write`: the page becomes dirty).
+    fn write_bytes(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<(), PagerError>;
 }
 
 /// The file's bytes, from the file system (`Fs::read`): up to `len` at `offset`, fewer at the end of the file. The error is the status to fail a
@@ -68,12 +94,12 @@ impl<D: Device> Source for Fs<D> {
     }
 }
 
-/// Why a write or a truncate through the cache failed.
+/// Why a write, a truncate or a writeback through the cache failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpError {
-    /// The file system refused: the file and the cache are as they were.
+    /// The file system refused: the file and the cache are as they were (a failed writeback leaves its pages dirty).
     Fs(FsError),
-    /// The file changed and the kernel refused to drop a page that shows the old bytes (the page stays listed, so the next change to it drops it).
+    /// The kernel refused a call: after a change, a page that shows the old bytes stays listed, so the next change to it drops it.
     Pager(PagerError),
 }
 
@@ -88,11 +114,15 @@ pub struct Stats {
     pub evictions: u64,
     /// Pages decommitted because a write or a truncate changed them.
     pub invalidations: u64,
+    /// Pages written back to the file (dirty pages cleaned).
+    pub writebacks: u64,
 }
 
 struct Entry {
     /// The pages the file has now: its length rounded up. A request for a page at or past this fails.
     pages: u64,
+    /// The pages of the VMO (`pages`, at least one; behind it only after a resize the kernel refused).
+    vmo_pages: u64,
     /// The pages supplied (or possibly supplied), each with the stamp of its supply.
     held: BTreeMap<u64, u64>,
 }
@@ -102,29 +132,58 @@ pub fn pages_for(len: u64) -> u64 {
     len.div_ceil(PAGE)
 }
 
+/// What the bytes of a changed range now are: `data` at `offset`, zeros anywhere else (a write's gap, a growth).
+pub struct Patch<'a> {
+    pub offset: u64,
+    pub data: &'a [u8],
+}
+
+impl Patch<'_> {
+    /// Zeros (a truncate).
+    pub const ZEROS: Patch<'static> = Patch {
+        offset: 0,
+        data: &[],
+    };
+
+    /// The new bytes of `[from, to)`.
+    pub fn bytes(&self, from: u64, to: u64) -> Vec<u8> {
+        let mut v = vec![0u8; (to - from) as usize];
+        let (lo, hi) = (
+            from.max(self.offset),
+            to.min(self.offset + self.data.len() as u64),
+        );
+        if lo < hi {
+            v[(lo - from) as usize..(hi - from) as usize].copy_from_slice(
+                &self.data[(lo - self.offset) as usize..(hi - self.offset) as usize],
+            );
+        }
+        v
+    }
+}
+
 pub struct Cache {
     cap: usize,
     max_files: usize,
-    /// The size of every file's VMO, in pages: the largest a file can be.
-    capacity: u64,
     tick: u64,
     resident: usize,
     files: BTreeMap<NodeId, Entry>,
+    /// The files whose VMO has been given out with WRITE: the only ones that can have a dirty page.
+    writable: BTreeSet<NodeId>,
     /// Stamp to (file, page): the oldest first.
     lru: BTreeMap<u64, (NodeId, u64)>,
     stats: Stats,
 }
 
 impl Cache {
-    /// A cache of at most `cap` resident pages over at most `max_files` files, each file's VMO `capacity` pages (at least one).
-    pub fn new(cap: usize, max_files: usize, capacity: u64) -> Cache {
+    /// A cache of at most `cap` resident pages over at most `max_files` files.
+    pub fn new(cap: usize, max_files: usize) -> Cache {
         Cache {
             cap,
             max_files,
-            capacity: capacity.max(1),
             tick: 0,
             resident: 0,
             files: BTreeMap::new(),
+            writable: BTreeSet::new(),
             lru: BTreeMap::new(),
             stats: Stats::default(),
         }
@@ -143,12 +202,25 @@ impl Cache {
         self.cap
     }
 
-    pub fn capacity(&self) -> u64 {
-        self.capacity
+    /// Is the cache over its cap (dirty pages cannot be dropped: a writeback makes them droppable)?
+    pub fn over_cap(&self) -> bool {
+        self.resident > self.cap
     }
 
     pub fn files(&self) -> usize {
         self.files.len()
+    }
+
+    /// A handle of `node`'s VMO that may write has been (or is about to be) given out: its pages can go dirty, so a writeback looks at them.
+    pub fn set_writable(&mut self, node: NodeId) {
+        if self.files.contains_key(&node) {
+            self.writable.insert(node);
+        }
+    }
+
+    /// Can `node`'s VMO have a dirty page?
+    pub fn is_writable(&self, node: NodeId) -> bool {
+        self.writable.contains(&node)
     }
 
     /// Does `node` have a VMO?
@@ -161,6 +233,11 @@ impl Cache {
         self.files.get(&node).map(|e| e.pages)
     }
 
+    /// The pages of `node`'s VMO (None without one).
+    pub fn vmo_pages(&self, node: NodeId) -> Option<u64> {
+        self.files.get(&node).map(|e| e.vmo_pages)
+    }
+
     /// The pages of `node` the table says are resident, in order.
     pub fn held(&self, node: NodeId) -> Vec<u64> {
         self.files
@@ -169,54 +246,61 @@ impl Cache {
             .unwrap_or_default()
     }
 
-    /// Make `node`'s VMO if it has none, for a file of `len` bytes. `Err` with nothing made when the file is longer than a VMO can be
-    /// (`too_big`), the cache already holds its most files (`quota`), or the kernel refuses.
+    /// Make `node`'s VMO if it has none, for a file of `len` bytes. `Err` with nothing made when the cache already holds its most files
+    /// (`quota`), or the kernel refuses.
     pub fn open<P: Pages>(
         &mut self,
         p: &mut P,
         node: NodeId,
         len: u64,
-        (quota, too_big): (i32, i32),
+        quota: i32,
     ) -> Result<(), PagerError> {
         if self.files.contains_key(&node) {
             return Ok(());
         }
-        if pages_for(len) > self.capacity {
-            return Err(PagerError(too_big));
-        }
         if self.files.len() >= self.max_files {
             return Err(PagerError(quota));
         }
-        p.create(node, self.capacity)?;
+        let vmo_pages = pages_for(len).max(1);
+        p.create(node, vmo_pages)?;
         self.files.insert(
             node,
             Entry {
                 pages: pages_for(len),
+                vmo_pages,
                 held: BTreeMap::new(),
             },
         );
         Ok(())
     }
 
-    /// After the file system changed the bytes `[from, to)` of `node` (a write, or the length cut from `to` down to `from`) and left the file
-    /// `new_len` long: drop the pages the range touches, so the next touch asks and is served the new bytes, and note how many pages the file has.
-    /// Nothing for a file with no VMO.
+    /// After the file system changed the bytes `[from, to)` of `node` (a write, a truncate, a growth: `from` is the old end of the file when the
+    /// file grew, so that the page that held the old tail, zero past it, is supplied again) and left the file `new_len` long: size the VMO to the
+    /// file, drop the pages the range touches so the next touch asks and is served the new bytes, and note how many pages the file has. A page the
+    /// kernel keeps (it went dirty since the writeback before the change) is given `patch`'s bytes for the range instead. Nothing for a file with
+    /// no VMO.
     pub fn changed<P: Pages>(
         &mut self,
         p: &mut P,
         node: NodeId,
         (from, to): (u64, u64),
         new_len: u64,
+        patch: &Patch,
     ) -> Result<(), PagerError> {
         let Some(e) = self.files.get_mut(&node) else {
             return Ok(());
         };
         e.pages = pages_for(new_len);
+        let want = e.pages.max(1);
+        let mut result = Ok(());
+        if want > e.vmo_pages {
+            p.resize(node, want)?;
+            e.vmo_pages = want;
+        }
         debug_assert!(to > from, "a range of bytes that changed");
         let first = from / PAGE;
-        let last = to.div_ceil(PAGE); // (exclusive)
+        let last = to.div_ceil(PAGE).min(want); // (exclusive; a page past the new end goes with the resize)
         let hit: Vec<u64> = e.held.range(first..last).map(|(&pg, _)| pg).collect();
-        let mut result = Ok(());
         let mut at = 0;
         while at < hit.len() {
             // one call for a run of neighbours
@@ -225,21 +309,80 @@ impl Cache {
                 end += 1;
             }
             let (pg, count) = (hit[at], (end - at) as u64);
-            match p.decommit(node, pg, count) {
-                Ok(()) => {
-                    for &q in &hit[at..end] {
-                        if let Some(stamp) = e.held.remove(&q) {
-                            self.lru.remove(&stamp);
-                            self.resident -= 1;
-                            self.stats.invalidations += 1;
+            let dropped = match p.decommit(node, pg, count) {
+                Ok(()) => hit[at..end].to_vec(),
+                Err(PagerError(KEPT)) => {
+                    // the clean ones went; a dirty one stays and gets the new bytes
+                    match Self::keep_dirty(p, node, (pg, count), (from, to), patch) {
+                        Ok(gone) => gone,
+                        Err((gone, err)) => {
+                            result = Err(err);
+                            gone
                         }
                     }
                 }
-                Err(err) => result = Err(err),
+                Err(err) => {
+                    result = Err(err);
+                    Vec::new()
+                }
+            };
+            for q in dropped {
+                if let Some(stamp) = e.held.remove(&q) {
+                    self.lru.remove(&stamp);
+                    self.resident -= 1;
+                    self.stats.invalidations += 1;
+                }
             }
             at = end;
         }
+        if want < e.vmo_pages {
+            p.resize(node, want)?;
+            e.vmo_pages = want;
+            let cut: Vec<u64> = e.held.range(want..).map(|(&pg, _)| pg).collect();
+            for q in cut {
+                if let Some(stamp) = e.held.remove(&q) {
+                    self.lru.remove(&stamp);
+                    self.resident -= 1;
+                    self.stats.invalidations += 1;
+                }
+            }
+        }
         result
+    }
+
+    /// A decommit of `run` answered `KEPT`: the clean pages are gone and the dirty ones stay. Store the new bytes of `range` into each dirty page,
+    /// and decommit the others one by one. The pages that are gone, or the ones that are and the error of the rest.
+    #[allow(clippy::type_complexity)]
+    fn keep_dirty<P: Pages>(
+        p: &mut P,
+        node: NodeId,
+        (pg, count): (u64, u64),
+        (from, to): (u64, u64),
+        patch: &Patch,
+    ) -> Result<Vec<u64>, (Vec<u64>, PagerError)> {
+        let dirty = p.dirty_runs(node, pg, count).map_err(|e| (Vec::new(), e))?;
+        let is_dirty = |q: u64| dirty.iter().any(|&(a, n)| q >= a && q < a + n);
+        let mut gone = Vec::new();
+        let mut err = None;
+        for q in pg..pg + count {
+            if is_dirty(q) {
+                let (lo, hi) = (from.max(q * PAGE), to.min((q + 1) * PAGE));
+                if lo < hi {
+                    if let Err(e) = p.write_bytes(node, lo, &patch.bytes(lo, hi)) {
+                        err = Some(e);
+                    }
+                }
+            } else {
+                match p.decommit(node, q, 1) {
+                    Ok(()) => gone.push(q),
+                    Err(e) => err = Some(e),
+                }
+            }
+        }
+        match err {
+            None => Ok(gone),
+            Some(e) => Err((gone, e)),
+        }
     }
 
     /// A request for `page` of `node` arrived: read the file's page and supply it, then keep the cache within its cap. A page past the end of the
@@ -276,7 +419,7 @@ impl Cache {
                     self.resident += 1;
                 }
                 self.lru.insert(stamp, (node, page));
-                self.trim(p);
+                self.trim(p, Some((node, page)));
             }
             Err(err) => {
                 // (a page that did move stays moved: make sure none is left that the table does not list)
@@ -286,27 +429,148 @@ impl Cache {
         }
     }
 
-    /// Decommit the oldest pages until the cache is within its cap. Only clean pages are ever dropped (the cache has no other kind: T317 will
-    /// keep a page the disk does not have until it is written back).
-    pub fn trim<P: Pages>(&mut self, p: &mut P) {
-        while self.resident > self.cap {
+    /// Decommit the oldest pages until the cache is within its cap, never `keep` (the page just supplied: dropping it would leave its reader to ask
+    /// again for ever when the rest are dirty). A page the kernel keeps (dirty, or in transit) is skipped and counts as the newest: the next
+    /// writeback makes it clean, and a later trim drops it. Any other refusal also skips the page. The cache can stay over its cap by the dirty pages
+    /// (`over_cap`: the server writes them back).
+    pub fn trim<P: Pages>(&mut self, p: &mut P, keep: Option<(NodeId, u64)>) {
+        let mut tries = self.lru.len();
+        while self.resident > self.cap && tries > 0 {
+            tries -= 1;
             let Some((&stamp, &(node, page))) = self.lru.iter().next() else {
                 break;
             };
-            if p.decommit(node, page, 1).is_err() {
-                // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
-                break;
-            }
             self.lru.remove(&stamp);
-            if let Some(e) = self.files.get_mut(&node) {
-                e.held.remove(&page);
+            if Some((node, page)) == keep {
+                self.tick += 1;
+                self.lru.insert(self.tick, (node, page));
+                if let Some(e) = self.files.get_mut(&node) {
+                    e.held.insert(page, self.tick);
+                }
+                continue;
             }
-            self.resident -= 1;
-            self.stats.evictions += 1;
+            if p.decommit(node, page, 1).is_ok() {
+                if let Some(e) = self.files.get_mut(&node) {
+                    e.held.remove(&page);
+                }
+                self.resident -= 1;
+                self.stats.evictions += 1;
+            } else {
+                // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
+                self.tick += 1;
+                self.lru.insert(self.tick, (node, page));
+                if let Some(e) = self.files.get_mut(&node) {
+                    e.held.insert(page, self.tick);
+                }
+            }
         }
     }
 
-    /// `Fs::write` through the cache: the file system writes (blocks, quota and `NO_SPACE` as before), then the pages the write touched are
+    /// Write `node`'s dirty pages back to the file: each page in the runs the kernel lists goes in transit (a store meanwhile faults and makes
+    /// it dirty again), is read, and is written to the file system up to the file's length; the pages written are then made clean. A page the
+    /// file system would not take is stored back (so it is dirty again) and the error is returned after the rest were written. Returns the pages
+    /// cleaned. Nothing for a file with no VMO.
+    pub fn writeback<D: Device, P: Pages>(
+        &mut self,
+        p: &mut P,
+        fs: &mut Fs<D>,
+        node: NodeId,
+    ) -> Result<u64, OpError> {
+        let Some(e) = self.files.get(&node) else {
+            return Ok(0);
+        };
+        let runs = p.dirty_runs(node, 0, e.vmo_pages).map_err(OpError::Pager)?;
+        if runs.is_empty() {
+            return Ok(0);
+        }
+        let len = fs.size(node).map_err(OpError::Fs)?;
+        let mut cleaned = 0;
+        let mut failure = None;
+        for (page, count) in runs {
+            p.writeback_begin(node, page, count)
+                .map_err(OpError::Pager)?;
+            let mut written = Vec::new();
+            for pg in page..page + count {
+                match Self::write_page(p, fs, node, pg, len) {
+                    Ok(()) => written.push(pg),
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                    }
+                }
+            }
+            // one call for each run of pages that reached the file
+            let mut at = 0;
+            while at < written.len() {
+                let mut end = at + 1;
+                while end < written.len() && written[end] == written[end - 1] + 1 {
+                    end += 1;
+                }
+                match p.writeback_done(node, written[at], (end - at) as u64) {
+                    Ok(n) => cleaned += n,
+                    Err(err) => {
+                        failure.get_or_insert(OpError::Pager(err));
+                    }
+                }
+                at = end;
+            }
+        }
+        self.stats.writebacks += cleaned;
+        match failure {
+            None => Ok(cleaned),
+            Some(err) => Err(err),
+        }
+    }
+
+    /// One page of a writeback: its bytes to the file (up to `len`: what a mapper stored past the end of the file is not the file's); if the file
+    /// system refuses, the page is stored back so it is dirty again.
+    fn write_page<D: Device, P: Pages>(
+        p: &mut P,
+        fs: &mut Fs<D>,
+        node: NodeId,
+        pg: u64,
+        len: u64,
+    ) -> Result<(), OpError> {
+        let data = p.read_page(node, pg).map_err(OpError::Pager)?;
+        let n = len.saturating_sub(pg * PAGE).min(PAGE) as usize;
+        if n == 0 {
+            return Ok(());
+        }
+        let err = match fs.write(node, pg * PAGE, &data[..n.min(data.len())]) {
+            Ok(w) if w == n => return Ok(()),
+            Ok(_) => OpError::Fs(FsError::NoSpace),
+            Err(e) => OpError::Fs(e),
+        };
+        // (there is no way to say "dirty again" without bytes: the page's own are stored back)
+        p.write_bytes(node, pg * PAGE, &data)
+            .map_err(OpError::Pager)?;
+        Err(err)
+    }
+
+    /// `writeback` for every file whose VMO may have dirty pages (the commit interval, `Sync`, the end). The first error, after every file was tried.
+    pub fn writeback_all<D: Device, P: Pages>(
+        &mut self,
+        p: &mut P,
+        fs: &mut Fs<D>,
+    ) -> Result<u64, OpError> {
+        let nodes: Vec<NodeId> = self.writable.iter().copied().collect();
+        let mut cleaned = 0;
+        let mut failure = None;
+        for node in nodes {
+            match self.writeback(p, fs, node) {
+                Ok(n) => cleaned += n,
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        match failure {
+            None => Ok(cleaned),
+            Some(err) => Err(err),
+        }
+    }
+
+    /// `Fs::write` through the cache: the file's dirty pages are written back first (so the write lands on the newest bytes, and a page is not
+    /// dropped that the disk lacks), then the file system writes (blocks, quota and `NO_SPACE` as before), then the pages the write touched are
     /// invalidated. A file with no VMO costs the file system's write and nothing else.
     pub fn write<D: Device, P: Pages>(
         &mut self,
@@ -316,16 +580,27 @@ impl Cache {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, OpError> {
+        if !self.has(node) {
+            return fs.write(node, offset, data).map_err(OpError::Fs);
+        }
+        self.writeback(p, fs, node)?;
+        let old = fs.size(node).map_err(OpError::Fs)?;
         let n = fs.write(node, offset, data).map_err(OpError::Fs)?;
-        if n > 0 && self.has(node) {
+        if n > 0 {
             let len = fs.size(node).map_err(OpError::Fs)?;
-            self.changed(p, node, (offset, offset + n as u64), len)
+            let patch = Patch {
+                offset,
+                data: &data[..n],
+            };
+            // (a write past the end leaves a gap of zeros, and the page that held the old tail is zero past it no longer)
+            self.changed(p, node, (offset.min(old), offset + n as u64), len, &patch)
                 .map_err(OpError::Pager)?;
         }
         Ok(n)
     }
 
-    /// `Fs::set_size` through the cache: the file system's, then a shrink drops the pages that held the old tail.
+    /// `Fs::set_size` through the cache: the dirty pages are written back, the file system's, then the VMO is sized to the file and the pages
+    /// that held the old tail (a shrink) or the page that held it (a growth) are dropped.
     pub fn set_size<D: Device, P: Pages>(
         &mut self,
         p: &mut P,
@@ -333,15 +608,15 @@ impl Cache {
         node: NodeId,
         size: u64,
     ) -> Result<(), OpError> {
+        if !self.has(node) {
+            return fs.set_size(node, size).map_err(OpError::Fs);
+        }
+        self.writeback(p, fs, node)?;
         let old = fs.size(node).map_err(OpError::Fs)?;
         fs.set_size(node, size).map_err(OpError::Fs)?;
-        if self.has(node) {
-            if size < old {
-                self.changed(p, node, (size, old), size)
-                    .map_err(OpError::Pager)?;
-            } else if let Some(e) = self.files.get_mut(&node) {
-                e.pages = pages_for(size);
-            }
+        if size != old {
+            self.changed(p, node, (size.min(old), size.max(old)), size, &Patch::ZEROS)
+                .map_err(OpError::Pager)?;
         }
         Ok(())
     }
