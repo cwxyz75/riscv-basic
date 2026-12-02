@@ -1,0 +1,55 @@
+shared: maps: ok
+shared: holds the file: ok
+shared: a store is seen by pread: ok
+shared: pwrite: ok
+shared: a write is seen through the map: ok
+shared: msync MS_SYNC: ok
+shared: msync MS_ASYNC: ok
+shared: msync with both flags is EINVAL: ok
+shared: msync of an unaligned address is EINVAL: ok
+shared: munmap: ok
+shared: msync of what is no longer mapped is ENOMEM: ok
+shared: a new mapping sees the stores: ok
+shared: maps at an offset: ok
+shared: a mapping reads on after close and unlink: ok
+private: maps: ok
+private: holds the file: ok
+private: a store is not seen by pread: ok
+private: and is in the map: ok
+private: a page written does not: ok
+private: msync is fine: ok
+private: the file never saw the store: ok
+private: a writable mapping of a read-only descriptor: ok
+private: its stores are there: ok
+private: a read-only mapping: ok
+private: mprotect gives it write access: ok
+private: and a store lands: ok
+shared: a read-only mapping of a read-only descriptor: ok
+shared: mprotect for write is EACCES: ok
+error: a shared writable mapping of a read-only descriptor is EACCES: ok
+error: a mapping of a write-only descriptor is EACCES: ok
+error: a bad descriptor is EBADF: ok
+error: an unaligned offset is EINVAL: ok
+error: a negative offset is EINVAL: ok
+error: a zero length is EINVAL: ok
+error: neither is EINVAL: ok
+fixed: an anonymous range: ok
+fixed: a shared file over the middle: ok
+fixed: it shows the file, the edges stay anonymous: ok
+fixed: a private file over the first: ok
+fixed: anonymous over a file's page is zeros: ok
+partial: munmap of the file's second page: ok
+partial: the pages around it stay: ok
+partial: munmap of everything: ok
+partial: the file is not changed by unmapping: ok
+eof: a mapping longer than the file: ok
+eof: and can be unmapped: ok
+eof: a mapping of an empty file: ok
+two: the parent maps shared: ok
+two: a shared child's run: ok
+two: the child's store is in the parent's map: ok
+two: and is read: ok
+two: a private child's run: ok
+two: its stores are never seen: ok
+two: nor by read: ok
+mmap: done

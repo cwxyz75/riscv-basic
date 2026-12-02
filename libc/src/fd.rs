@@ -20,7 +20,7 @@ pub const O_EXCL: c_int = 0x80;
 pub const O_TRUNC: c_int = 0x200;
 pub const O_APPEND: c_int = 0x400;
 
-const MAX_FDS: usize = 256;
+pub const MAX_FDS: usize = 256;
 const CHUNK: usize = 16 * 1024;
 
 pub struct OpenFile {
@@ -513,6 +513,96 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 }
             }
             done as isize
+        }
+    }
+}
+
+/// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).
+#[no_mangle]
+pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_long) -> isize {
+    if off < 0 {
+        errno::set(22);
+        return -1;
+    }
+    let mut t = FDS.lock();
+    match usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    {
+        Some(Entry::File(f)) => {
+            if !f.readable {
+                errno::set(9);
+                return -1;
+            }
+            if n == 0 {
+                return 0;
+            }
+            match f.fs.read(off as u64, n.min(CHUNK)) {
+                Ok(data) => {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, data.len());
+                    data.len() as isize
+                }
+                Err(e) => fail(e) as isize,
+            }
+        }
+        Some(_) => {
+            errno::set(29); // ESPIPE
+            -1
+        }
+        None => {
+            errno::set(9);
+            -1
+        }
+    }
+}
+
+/// `pwrite`: write at `off` of a file without moving the descriptor's offset (and without appending: the offset is the offset).
+#[no_mangle]
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_long) -> isize {
+    if off < 0 {
+        errno::set(22);
+        return -1;
+    }
+    let data: &[u8] = if n == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(buf as *const u8, n)
+    };
+    let mut t = FDS.lock();
+    match usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    {
+        Some(Entry::File(f)) => {
+            if !f.writable {
+                errno::set(9);
+                return -1;
+            }
+            let mut done = 0;
+            while done < data.len() {
+                let end = (done + CHUNK).min(data.len());
+                match f.fs.write(off as u64 + done as u64, &data[done..end]) {
+                    Ok(0) => break,
+                    Ok(k) => done += k,
+                    Err(e) => {
+                        if done > 0 {
+                            break;
+                        }
+                        return fail(e) as isize;
+                    }
+                }
+            }
+            done as isize
+        }
+        Some(_) => {
+            errno::set(29); // ESPIPE
+            -1
+        }
+        None => {
+            errno::set(9);
+            -1
         }
     }
 }
@@ -1058,6 +1148,49 @@ pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
     stat_path(path, out, true)
+}
+
+/// What `mmap` needs of a file descriptor (S11-MMAP): the file's VMO from its server (`GetVmo` on the descriptor's own connection, Q-PXM Q3) and
+/// how the descriptor was opened. The handle is the caller's.
+pub struct MapSource {
+    /// The file's VMO (READ and MAP; WRITE when the connection may write).
+    pub vmo: u64,
+    /// Where the file starts in the VMO (0 from a file server in memory; page aligned).
+    pub off: u64,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// The descriptor may write, and is not append-only (a shared writable mapping needs it).
+    pub writable: bool,
+}
+
+/// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
+/// not a regular file or whose server has no VMO to give (a disk file until T316).
+pub fn map_source(fd: c_int) -> Result<MapSource, c_int> {
+    let mut t = FDS.lock();
+    let Some(e) = usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    else {
+        return Err(9);
+    };
+    let Entry::File(f) = e else {
+        return Err(19); // ENODEV: a stream or a socket
+    };
+    if !f.readable {
+        return Err(13);
+    }
+    let writable = f.writable && !f.append;
+    match f.fs.get_vmo() {
+        Ok((vmo, off, len)) => Ok(MapSource {
+            vmo,
+            off,
+            len,
+            writable,
+        }),
+        Err(ps::BAD_REQUEST) => Err(19),
+        Err(s) => Err(errno_of(s)),
+    }
 }
 
 #[no_mangle]

@@ -1,0 +1,277 @@
+/* mmap of files (S11-MMAP): private and shared mappings, `mprotect`, `msync`, MAP_FIXED over a mapping, the errors, and two processes that
+ * map one file. The same program is built and run on the host (`-DSTANDALONE`, as `mmap_host mmap`) and its output must equal what the OS prints
+ * (`mmap.expected`, the host's): the host is the oracle for the semantics. Every line says only whether something held, so the transcript does not
+ * depend on the machine's addresses or its page size beyond the 4096 this system has. */
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+/* the page size of the machine the program runs on: 4096 here, 16384 on an Apple host (the transcript says nothing of it) */
+static long PG;
+#define FILE_LEN (3 * PG + 100)
+
+static void chk(const char *what, int ok) {
+    printf("%s: %s\n", what, ok ? "ok" : "FAIL");
+}
+
+static unsigned char pat(long i) { return (unsigned char)((i * 7 + 3) % 251); }
+
+/* a file of FILE_LEN bytes of the pattern, at `path`, closed */
+static int make_file(const char *path) {
+    unlink(path);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    unsigned char *buf = malloc(FILE_LEN);
+    for (long i = 0; i < FILE_LEN; i++) buf[i] = pat(i);
+    long n = write(fd, buf, FILE_LEN);
+    free(buf);
+    close(fd);
+    return n == FILE_LEN ? 0 : -1;
+}
+
+static int matches(const unsigned char *p, long from, long n) {
+    for (long i = 0; i < n; i++) if (p[i] != pat(from + i)) return 0;
+    return 1;
+}
+
+static void shared_maps(const char *path) {
+    int fd = open(path, O_RDWR);
+    unsigned char *m = mmap(NULL, FILE_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    chk("shared: maps", m != MAP_FAILED);
+    if (m == MAP_FAILED) { close(fd); return; }
+    chk("shared: holds the file", matches(m, 0, FILE_LEN));
+    m[5000] = 0xa5;
+    unsigned char b = 0;
+    chk("shared: a store is seen by pread", pread(fd, &b, 1, 5000) == 1 && b == 0xa5);
+    unsigned char w = 0x5a;
+    chk("shared: pwrite", pwrite(fd, &w, 1, 9000) == 1);
+    chk("shared: a write is seen through the map", m[9000] == 0x5a);
+    chk("shared: msync MS_SYNC", msync(m, FILE_LEN, MS_SYNC) == 0);
+    chk("shared: msync MS_ASYNC", msync(m, FILE_LEN, MS_ASYNC) == 0);
+    chk("shared: msync with both flags is EINVAL", msync(m, FILE_LEN, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL);
+    chk("shared: msync of an unaligned address is EINVAL", msync(m + 1, PG, MS_SYNC) == -1 && errno == EINVAL);
+    chk("shared: munmap", munmap(m, FILE_LEN) == 0);
+    chk("shared: msync of what is no longer mapped is ENOMEM", msync(m, PG, MS_SYNC) == -1 && errno == ENOMEM);
+    /* the file keeps the stores */
+    unsigned char *r = mmap(NULL, FILE_LEN, PROT_READ, MAP_SHARED, fd, 0);
+    chk("shared: a new mapping sees the stores", r != MAP_FAILED && r[5000] == 0xa5 && r[9000] == 0x5a);
+    if (r != MAP_FAILED) munmap(r, FILE_LEN);
+    /* an offset */
+    unsigned char *o = mmap(NULL, 2 * PG, PROT_READ, MAP_SHARED, fd, PG);
+    chk("shared: maps at an offset", o != MAP_FAILED && matches(o, PG, 100));
+    if (o != MAP_FAILED) munmap(o, 2 * PG);
+    /* a mapping outlives its descriptor, and the file's name */
+    unsigned char *k = mmap(NULL, PG, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    unlink(path);
+    chk("shared: a mapping reads on after close and unlink", k != MAP_FAILED && matches(k, 0, 100));
+    if (k != MAP_FAILED) munmap(k, PG);
+}
+
+static void private_maps(const char *path) {
+    make_file(path);
+    int fd = open(path, O_RDWR);
+    unsigned char *m = mmap(NULL, FILE_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    chk("private: maps", m != MAP_FAILED);
+    if (m == MAP_FAILED) { close(fd); return; }
+    chk("private: holds the file", matches(m, 0, FILE_LEN));
+    m[PG + 10] = 0xee;
+    unsigned char b = 0;
+    chk("private: a store is not seen by pread", pread(fd, &b, 1, PG + 10) == 1 && b == pat(PG + 10));
+    chk("private: and is in the map", m[PG + 10] == 0xee);
+    /* the page written does not follow the file (a page not written does on Linux and here, not on Apple's host: not asked) */
+    unsigned char w = 0x77;
+    pwrite(fd, &w, 1, PG + 11);
+    chk("private: a page written does not", m[PG + 11] == pat(PG + 11));
+    chk("private: msync is fine", msync(m, FILE_LEN, MS_SYNC) == 0);
+    munmap(m, FILE_LEN);
+    unsigned char *r = mmap(NULL, FILE_LEN, PROT_READ, MAP_SHARED, fd, 0);
+    chk("private: the file never saw the store", r != MAP_FAILED && r[PG + 10] == pat(PG + 10));
+    if (r != MAP_FAILED) munmap(r, FILE_LEN);
+    close(fd);
+    /* a writable private mapping of a file opened for reading only */
+    make_file(path);
+    int ro = open(path, O_RDONLY);
+    unsigned char *p = mmap(NULL, FILE_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
+    chk("private: a writable mapping of a read-only descriptor", p != MAP_FAILED);
+    if (p != MAP_FAILED) {
+        p[0] = 0x11;
+        p[FILE_LEN - 1] = 0x22;
+        chk("private: its stores are there", p[0] == 0x11 && p[FILE_LEN - 1] == 0x22 && matches(p + 1, 1, 100));
+        munmap(p, FILE_LEN);
+    }
+    /* a private read-only mapping that is made writable later */
+    unsigned char *q = mmap(NULL, 2 * PG, PROT_READ, MAP_PRIVATE, ro, 0);
+    chk("private: a read-only mapping", q != MAP_FAILED && matches(q, 0, 2 * PG));
+    if (q != MAP_FAILED) {
+        chk("private: mprotect gives it write access", mprotect(q, 2 * PG, PROT_READ | PROT_WRITE) == 0);
+        q[PG + 1] = 0x33;
+        chk("private: and a store lands", q[PG + 1] == 0x33 && q[PG] == pat(PG) && q[2] == pat(2));
+        munmap(q, 2 * PG);
+    }
+    unsigned char *s = mmap(NULL, PG, PROT_READ, MAP_SHARED, ro, 0);
+    chk("shared: a read-only mapping of a read-only descriptor", s != MAP_FAILED);
+    if (s != MAP_FAILED) {
+        chk("shared: mprotect for write is EACCES", mprotect(s, PG, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+        munmap(s, PG);
+    }
+    close(ro);
+}
+
+static void errors(const char *path) {
+    make_file(path);
+    int ro = open(path, O_RDONLY);
+    int wo = open(path, O_WRONLY);
+    int rw = open(path, O_RDWR);
+    chk("error: a shared writable mapping of a read-only descriptor is EACCES",
+        mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES);
+    chk("error: a mapping of a write-only descriptor is EACCES", mmap(NULL, PG, PROT_READ, MAP_SHARED, wo, 0) == MAP_FAILED && errno == EACCES);
+    chk("error: a bad descriptor is EBADF", mmap(NULL, PG, PROT_READ, MAP_SHARED, 999, 0) == MAP_FAILED && errno == EBADF);
+    chk("error: an unaligned offset is EINVAL", mmap(NULL, PG, PROT_READ, MAP_SHARED, rw, 100) == MAP_FAILED && errno == EINVAL);
+    chk("error: a negative offset is EINVAL", mmap(NULL, PG, PROT_READ, MAP_SHARED, rw, -PG) == MAP_FAILED && errno == EINVAL);
+    chk("error: a zero length is EINVAL", mmap(NULL, 0, PROT_READ, MAP_SHARED, rw, 0) == MAP_FAILED && errno == EINVAL);
+    chk("error: neither is EINVAL", mmap(NULL, PG, PROT_READ, 0, rw, 0) == MAP_FAILED && errno == EINVAL);
+    close(ro);
+    close(wo);
+    close(rw);
+}
+
+static void fixed_and_partial(const char *path) {
+    make_file(path);
+    int fd = open(path, O_RDWR);
+    unsigned char *a = mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    chk("fixed: an anonymous range", a != MAP_FAILED);
+    if (a == MAP_FAILED) { close(fd); return; }
+    memset(a, 0xcc, 4 * PG);
+    /* a file mapping over its middle */
+    unsigned char *f = mmap(a + PG, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, PG);
+    chk("fixed: a shared file over the middle", f == a + PG);
+    chk("fixed: it shows the file, the edges stay anonymous", matches(a + PG, PG, 2 * PG) && a[0] == 0xcc && a[3 * PG] == 0xcc);
+    /* a private file mapping over the first page */
+    unsigned char *g = mmap(a, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    chk("fixed: a private file over the first", g == a && matches(a, 0, PG));
+    /* anonymous memory over the shared part's first page */
+    unsigned char *z = mmap(a + PG, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    chk("fixed: anonymous over a file's page is zeros", z == a + PG && a[PG] == 0 && a[PG + PG - 1] == 0 && matches(a + 2 * PG, 2 * PG, 100));
+    /* a hole in the middle of a file mapping */
+    chk("partial: munmap of the file's second page", munmap(a + 2 * PG, PG) == 0);
+    chk("partial: the pages around it stay", a[PG] == 0 && matches(a, 0, 100) && a[3 * PG] == 0xcc);
+    chk("partial: munmap of everything", munmap(a, 4 * PG) == 0);
+    /* the file is still whole */
+    struct stat st;
+    chk("partial: the file is not changed by unmapping", fstat(fd, &st) == 0 && st.st_size == FILE_LEN);
+    /* a mapping that reaches past the end of the file: the part inside is the file */
+    unsigned char *e = mmap(NULL, 8 * PG, PROT_READ, MAP_SHARED, fd, 0);
+    chk("eof: a mapping longer than the file", e != MAP_FAILED && matches(e, 0, FILE_LEN) && e[FILE_LEN] == 0 && e[4 * PG - 1] == 0);
+    if (e != MAP_FAILED) chk("eof: and can be unmapped", munmap(e, 8 * PG) == 0);
+    /* an empty file */
+    int ef = open("/tmp/s11mmap_empty", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    unsigned char *n = mmap(NULL, PG, PROT_READ, MAP_SHARED, ef, 0);
+    chk("eof: a mapping of an empty file", n != MAP_FAILED);
+    if (n != MAP_FAILED) munmap(n, PG);
+    close(ef);
+    unlink("/tmp/s11mmap_empty");
+    close(fd);
+}
+
+static int child(const char *mode, const char *path) {
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return 2;
+    int shared = strcmp(mode, "shared") == 0;
+    unsigned char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 3;
+    if (m[20] != 0x42) return 4; /* what the parent stored before it started us */
+    m[30] = 0x99;
+    m[PG + 40] = 0x98;
+    munmap(m, 2 * PG);
+    close(fd);
+    return 0;
+}
+
+static int run(const char *self, const char *mode, const char *path) {
+    char *argv[] = {(char *)self, "mmap", "child", (char *)mode, (char *)path, NULL};
+    pid_t pid;
+    if (posix_spawn(&pid, self, NULL, NULL, argv, environ) != 0) return -1;
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 100;
+}
+
+static void two_processes(const char *self, const char *path) {
+    make_file(path);
+    int fd = open(path, O_RDWR);
+    unsigned char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    chk("two: the parent maps shared", m != MAP_FAILED);
+    if (m == MAP_FAILED) { close(fd); return; }
+    m[20] = 0x42;
+    chk("two: a shared child's run", run(self, "shared", path) == 0);
+    unsigned char b = 0;
+    chk("two: the child's store is in the parent's map", m[30] == 0x99 && m[PG + 40] == 0x98);
+    chk("two: and is read", pread(fd, &b, 1, 30) == 1 && b == 0x99 && pread(fd, &b, 1, PG + 40) == 1 && b == 0x98);
+    m[30] = pat(30);
+    m[PG + 40] = pat(PG + 40);
+    chk("two: a private child's run", run(self, "private", path) == 0);
+    chk("two: its stores are never seen", m[30] == pat(30) && m[PG + 40] == pat(PG + 40));
+    chk("two: nor by read", pread(fd, &b, 1, 30) == 1 && b == pat(30));
+    munmap(m, 2 * PG);
+    close(fd);
+}
+
+/* What a mapping does to the file that is mapped (`ctest mmap resize`; not part of the host transcript, the host has no such limit): a shared mapping
+ * does not stop the file from growing, a PRIVATE one does for as long as it lives (the kernel refuses to resize a VMO that has children; the
+ * file server's `write` that needs a new page is `EBUSY`: Q-PXM-RESIZE, which the owner has not answered), and the file grows again once it is
+ * unmapped. The shell test pins what is printed, so the answer to Q-PXM-RESIZE changes it. */
+static int resize_test(void) {
+    PG = sysconf(_SC_PAGESIZE);
+    const char *path = "/tmp/s11mmap_r";
+    unlink(path);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 2 * PG) != 0) { printf("could not make the file\n"); return 1; }
+    unsigned char b = 7;
+    unsigned char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { printf("shared mapping failed\n"); return 1; }
+    long r = pwrite(fd, &b, 1, 3 * PG);
+    printf("grow under a shared mapping: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    munmap(m, 2 * PG);
+    unsigned char *p = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { printf("private mapping failed\n"); return 1; }
+    r = pwrite(fd, &b, 1, 6 * PG);
+    printf("grow under a private mapping: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    munmap(p, 2 * PG);
+    r = pwrite(fd, &b, 1, 6 * PG);
+    printf("grow after it is unmapped: %s\n", r == 1 ? "ok" : errno == EBUSY ? "EBUSY" : "other");
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+int mmap_test(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[2], "resize") == 0) return resize_test();
+    PG = sysconf(_SC_PAGESIZE);
+    if (argc > 4 && strcmp(argv[2], "child") == 0) return child(argv[3], argv[4]);
+    const char *path = "/tmp/s11mmap_a";
+    if (make_file(path) != 0) { printf("could not make the file\n"); return 1; }
+    shared_maps(path);
+    private_maps(path);
+    errors(path);
+    fixed_and_partial(path);
+    two_processes(argv[0], path);
+    unlink(path);
+    printf("mmap: done\n");
+    return 0;
+}
+
+#ifdef STANDALONE
+int main(int argc, char **argv) {
+    return mmap_test(argc, argv);
+}
+#endif

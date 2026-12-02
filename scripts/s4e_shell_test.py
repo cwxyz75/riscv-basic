@@ -457,6 +457,17 @@ def main():
     want = sp.run(["sqlite3", ":memory:", "; ".join(db_sql) + ";"], capture_output=True, text=True).stdout.splitlines()
     cmd = "busybox hush -c '" + "; ".join(f'sqlite3 /tmp/d.db "{q}"' for q in db_sql) + "'\n"
     step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file across processes")
+    # SQLite with its database mapped into memory (S11-MMAP): `PRAGMA mmap_size` on /tmp (the memory file system, whose files are VMOs), in two
+    # processes, the second reading and updating what the first wrote; the host's sqlite3 gives the answers (it prints the size it was set to)
+    mm1 = "pragma mmap_size=1048576; create table t(a integer, b text); with recursive c(x) as (select 1 union all select x+1 from c where x<3000) insert into t select x, hex(randomblob(20)) from c; select count(*), sum(a) from t"
+    mm2 = "pragma mmap_size=1048576; select count(*), sum(a) from t; update t set b = char(120) where a % 2 = 0; select count(*) from t where b = char(120); pragma integrity_check"
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        hostdb = os.path.join(td, "m.db")
+        want = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
+        want += sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+    cmd = f"busybox hush -c 'sqlite3 /tmp/m.db \"{mm1}\"; sqlite3 /tmp/m.db \"{mm2}\"'\n"
+    step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file mapped into memory, across processes")
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
     vol = "sqlite3 /mnt/store/s.db 'create table if not exists t(a); delete from t; insert into t values (1),(2),(3); select count(*) from t'\n"
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
@@ -801,6 +812,19 @@ def main():
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")
+    # mmap of files (S11-MMAP): the same C program the host runs, its transcript (the host's, `mmap.expected`) the expected lines; then the Open POSIX Test
+    # Suite's `mmap` and `munmap` conformance tests (fetched, pinned by sha256), whose host transcript is built by `posix_tests.py`
+    here_c = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c")
+    mm = open(os.path.join(here_c, "mmap.expected"), "rb").read().splitlines()
+    step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
+    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: EBUSY", b"grow after it is unmapped: ok"],
+         "mmap: a shared mapping lets its file grow; a private one does not until it is unmapped (Q-PXM-RESIZE, open)")
+    import posix_tests
+    if posix_tests.fetched():
+        pts = [l.encode() for l in posix_tests.host_transcript()]
+        step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on the host")
+    else:
+        print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")
     # a child holds no more than the program that started it: `ls` is trusted (a root and the volume) when the shell starts it,
     # but not when `busybox`, which holds neither, starts it
