@@ -13,10 +13,50 @@
 
 use crate::frame::{Pfn, PAGE_SIZE};
 use crate::job::{JobId, JobsAt, Resource};
+pub use crate::pagemap::PageState;
 use crate::pagemap::{Entry, PageMap};
 use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
 use crate::vmofam::Sec;
 use crate::Mm;
+
+/// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
+pub const BLOCK_PAGES: u64 = 512;
+/// Bytes in a large page.
+pub const BLOCK_BYTES: u64 = BLOCK_PAGES * PAGE_SIZE;
+
+/// Where a mapping of a LARGE VMO uses block leaves (T318): the 2 MiB slots that lie whole inside the mapping, when its address and its offset in the VMO
+/// agree modulo a block (so that a slot's frames are one of the VMO's blocks, aligned as a leaf needs). Any other slot, and every slot of a mapping
+/// whose address and offset do not agree, is mapped by 4 KiB leaves over the same frames. The answer depends on nothing that changes while the mapping
+/// is split, trimmed or merged at block boundaries (`va - 4096 * vmo_page` stays), so a slot is mapped the same way for as long as it is mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargeGeo {
+    /// The mapping's first address and its length in pages (a user mapping is under 2^27 pages).
+    start: u64,
+    pages: u32,
+    /// Do the mapping's address and its first page in the VMO agree modulo 2 MiB?
+    agrees: bool,
+}
+
+impl LargeGeo {
+    /// The geometry of a mapping at `start`, `pages` long, from page `vmo_page` of its VMO.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: modulo of a constant, and a division by one
+    pub fn new(start: u64, pages: u64, vmo_page: u64) -> LargeGeo {
+        LargeGeo {
+            start,
+            pages: u32::try_from(pages).unwrap_or(u32::MAX),
+            agrees: (start / PAGE_SIZE) % BLOCK_PAGES == vmo_page % BLOCK_PAGES,
+        }
+    }
+
+    /// Is the 2 MiB slot at `base` (an address aligned to a block) mapped by one leaf?
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mapping's range was checked against the user limit; base is aligned down from an address of the user half
+    pub fn slot(&self, base: u64) -> bool {
+        self.agrees
+            && base.is_multiple_of(BLOCK_BYTES)
+            && base >= self.start
+            && base + BLOCK_BYTES <= self.start + u64::from(self.pages) * PAGE_SIZE
+    }
+}
 
 /// The kind of access that faulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +203,8 @@ pub enum ProtectError {
     Quota,
     /// Part of the range is being replaced (`replace_begin_in`, T306): SHOULD_WAIT, nothing changed; try again when the replacement is done.
     Busy,
+    /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
+    Block,
 }
 
 /// A region as `process_map_info` reports it.
@@ -194,6 +236,8 @@ pub enum RegionError {
     Quota,
     /// Part of the range is being unmapped or replaced by a call under way (T306): SHOULD_WAIT, nothing changed; try again.
     Busy,
+    /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
+    Block,
     /// A replacement would take more than `REPLACE_MAX_OLD` regions away in its one swapping section (T306, X4): TOO_BIG, nothing changed.
     Wide,
 }
@@ -313,6 +357,8 @@ pub enum VmoError {
     NotCommitted,
     /// The VMO is a read-only child (made from a handle without WRITE, OD213 (9)): nothing may write or commit it, or take its pages away.
     ReadOnly,
+    /// A decommit of a pager's VMO kept pages that are dirty or in transit (T317); the clean ones went: BAD_STATE.
+    Unclean,
 }
 
 /// A chain of children is at most this deep (KERNEL-V1-SPEC 4.3).
@@ -495,6 +541,17 @@ struct Vmo {
     /// nothing for its size (only its record, as kernel bytes, with its handle's object). Its `charge` is the frames it holds (none, until a
     /// hidden node it hangs under is merged into it: those frames bring their pages with them), as a hidden node's is.
     read_only: bool,
+    /// A pager's VMO that has had a page go dirty and has not been asked about since (T317): the pager was told (a request of kind WRITEBACK is due
+    /// or sent) and will query; a page that goes dirty later is not announced again until it has (`Vmos::dirty_query`).
+    told: bool,
+    /// The notice for `told` is owed to the pager's channel (`Vmos::take_notice`).
+    notice_due: bool,
+    /// A decommit of a pager's VMO left pages in place because they were dirty or in transit (T317): the call ends `BAD_STATE`, the pages that were
+    /// clean having gone (NT's `CcPurgeCacheSection` does the same: a purge does not drop what has not been written, and says so).
+    kept: bool,
+    /// Made with LARGE (T318): committed whole in 2 MiB blocks of contiguous frames at creation, mapped by block leaves where it can be, never
+    /// resized, decommitted, copied, reclaimed or swapped (a reclaimer skips it by this flag).
+    large: bool,
 }
 
 impl Vmo {
@@ -698,6 +755,7 @@ impl Vmo {
         mut at: u64,
         end: u64,
         out: &mut [Pfn],
+        keep_unclean: bool,
     ) -> (u64, usize) {
         let mut n = 0usize;
         let mut entries = 0usize;
@@ -709,6 +767,17 @@ impl Vmo {
             };
             if pg >= limit {
                 return (limit, n);
+            }
+            // (T317: a decommit does not drop a page nobody has written back; it stays, its mappings go and come back at the next touch)
+            if keep_unclean
+                && matches!(
+                    self.committed.state(pg),
+                    Some(PageState::Dirty | PageState::Transit)
+                )
+            {
+                self.kept = true;
+                at = pg.saturating_add(1);
+                continue;
             }
             if let Entry::Frame(pfn) = self.clear_page(jobs, pg) {
                 if let Some(slot) = out.get_mut(n) {
@@ -1118,6 +1187,9 @@ pub struct Vmos {
     zero_pinned: bool,
     /// The last page a pager must supply that an access found absent (set by `page_for`; the kernel takes it after a call that failed with it).
     need: Option<PagerNeed>,
+    /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
+    /// (`NOTICE_PENDING`, then `take_notice`).
+    notices_due: u32,
     /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
     /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
     /// each), and leaves the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
@@ -1138,6 +1210,21 @@ pub static COPY_PENDING: core::sync::atomic::AtomicBool =
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Set when a family's store has a dirty notice owed (T317, `Vmos::notices_due`): one load after every call and fault when nothing is.
+pub static NOTICE_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// What a pager is told when a page of one of its VMOs goes dirty and it has not been told since it last asked (`Vmos::take_notice`): the request
+/// message of kind `abi::pager::WRITEBACK`, with the VMO's key and the first run of dirty pages (the pager queries for the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyNotice {
+    pub pager: u64,
+    pub vmo: u64,
+    pub key: u64,
+    pub page: u64,
+    pub pages: u64,
+}
 
 impl Vmos {
     pub fn new() -> Vmos {
@@ -1609,6 +1696,144 @@ impl Vmos {
         Ok(self.create_node(jobs, pages, job, (reserve, charge, floor)))
     }
 
+    /// A new LARGE VMO of `pages` pages (a multiple of [`BLOCK_PAGES`]) charged to `job` **now**, whole, as an ordinary one is, and its pages beside them as
+    /// large pages (T318: `Resource::LargePages`, the job's limit on them: `Quota` when it is spent). Nothing is committed yet: [`Vmos::large_commit_block`]
+    /// takes the blocks, one call each, and a caller that cannot finish gives the VMO back with `release`, which returns every frame taken and every
+    /// charge. Room for it in the store must have been made (`reserve_one`). `OutOfRange` for 0 pages or a size that is not whole blocks.
+    pub fn create_large(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        pages: u64,
+        job: JobId,
+    ) -> Result<u64, VmoError> {
+        if pages == 0 || !pages.is_multiple_of(BLOCK_PAGES) {
+            return Err(VmoError::OutOfRange);
+        }
+        jobs.ledger()
+            .charge(job, Resource::LargePages, pages)
+            .map_err(Self::refusal)?;
+        let floor = pages.div_ceil(crate::pagemap::CHUNK);
+        if let Err(e) = Self::charge_whole(jobs, job, pages, floor, 1) {
+            jobs.ledger().credit(job, Resource::LargePages, pages);
+            return Err(e);
+        }
+        let id = self.create_node(jobs, pages, job, (false, pages, floor));
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.large = true;
+        }
+        Ok(id)
+    }
+
+    /// Commit block `block` of the LARGE VMO `id` (T318): 512 physically contiguous frames, aligned as a 2 MiB leaf needs, taken from the allocator, zeroed
+    /// and entered in the VMO's index, one reference each (M1: the database's counts stay per 4 KiB frame). `NoMemory` when the allocator has no block
+    /// (the floor of the class-N reserve is not touched) or no room for an index leaf: nothing of the block stays. A block already committed is
+    /// `OutOfRange`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: block * 512 + 512 is checked against the VMO's size first, which is below the user limit
+    pub fn large_commit_block<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        block: u64,
+    ) -> Result<(), VmoError> {
+        let first = block.checked_mul(BLOCK_PAGES).ok_or(VmoError::OutOfRange)?;
+        {
+            let v = self.vmo(id).ok_or(VmoError::Gone)?;
+            if !v.large
+                || first
+                    .checked_add(BLOCK_PAGES)
+                    .is_none_or(|end| end > v.pages)
+                || v.committed.contains(first)
+            {
+                return Err(VmoError::OutOfRange);
+            }
+        }
+        let base = Self::block_take(mm)?;
+        let Some(v) = Self::vmo_in(&mut self.slots, id) else {
+            Self::block_give(mm, base);
+            return Err(VmoError::Gone);
+        };
+        if Self::block_enter(v, jobs, first, base).is_err() {
+            Self::block_give(mm, base);
+            return Err(VmoError::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// A block of 512 contiguous frames from the allocator, aligned to a 2 MiB leaf, zeroed (each frame has one reference). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the block's frames are base .. base + 512, all the allocator's
+    #[inline(never)]
+    fn block_take<M: PhysMem>(mm: &mut Mm<M>) -> Result<Pfn, VmoError> {
+        let base = mm
+            .db
+            .alloc_contiguous(BLOCK_PAGES as usize)
+            .ok_or(VmoError::NoMemory)?;
+        for i in 0..BLOCK_PAGES {
+            mm.mem.zero_frame(base + i);
+        }
+        Ok(base)
+    }
+
+    /// The references of a block `block_take` made, dropped (the frames go back to the allocator). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `block_take`
+    #[inline(never)]
+    fn block_give<M: PhysMem>(mm: &mut Mm<M>, base: Pfn) {
+        for i in 0..BLOCK_PAGES {
+            let dropped = mm.db.dec(base + i);
+            debug_assert!(
+                dropped.is_ok(),
+                "the block's frames hold their one reference"
+            );
+        }
+    }
+
+    /// The block's frames entered in `v`'s index from page `first`; on a refusal (no room for an index leaf) the ones entered are taken out again and the
+    /// block stays the caller's. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the block lies inside the VMO, checked by the caller
+    #[inline(never)]
+    fn block_enter(v: &mut Vmo, jobs: &mut dyn JobsAt, first: u64, base: Pfn) -> Result<(), ()> {
+        for i in 0..BLOCK_PAGES {
+            if v.put(jobs, first + i, Some(base + i)).is_err() {
+                for j in 0..i {
+                    let _ = v.take_frame(jobs, first + j);
+                }
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    /// `create_large` and every block (the host tests, and the calls that have no switch point to take; the kernel commits a block at a time with the
+    /// locks let go between). On a refusal the VMO is given back and nothing stays: `Quota`, or `NoMemory` (no block, or no room for the VMO).
+    pub fn create_large_in<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        pages: u64,
+        job: JobId,
+    ) -> Result<u64, VmoError> {
+        self.reserve_one().map_err(|_| VmoError::NoMemory)?;
+        let id = self.create_large(jobs, pages, job)?;
+        for block in 0..pages / BLOCK_PAGES {
+            if let Err(e) = self.large_commit_block(mm, jobs, id, block) {
+                let _ = self.release(mm, jobs, id);
+                return Err(e);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Is the VMO a LARGE one (T318)? A reclaimer must skip it: this is the test.
+    pub fn is_large(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.large)
+    }
+
+    /// Where a mapping of `pages` pages at `start` onto VMO `id` from its page `vmo_page` uses block leaves, `None` when the VMO is not a LARGE one.
+    pub fn large_geo(&self, id: u64, start: u64, pages: u64, vmo_page: u64) -> Option<LargeGeo> {
+        self.is_large(id)
+            .then(|| LargeGeo::new(start, pages, vmo_page))
+    }
+
     /// Charge `pages` pages and `floor` index leaves to `job`, all or nothing: `Quota` for a job's limit, `NoMemory` for the machine's.
     ///
     /// `maps` is the nodes whose index map the call promises with those leaves (a node that holds no leaf promises its map's first blocks too,
@@ -1703,6 +1928,10 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
+            large: false,
         })
     }
 
@@ -1734,6 +1963,10 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
+            large: false,
         })
     }
 
@@ -1968,7 +2201,9 @@ impl Vmos {
 
     /// `frame`, and whether the VMO owns the page (committed in it, so it may be mapped writable) or only inherits it.
     pub fn frame_info(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
-        self.lookup(id, page)
+        let (pfn, own) = self.lookup(id, page)?;
+        // (a page of a pager's VMO that is not dirty is not mapped writable, T317)
+        Some((pfn, own && self.writable_page(id, page)))
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -2051,6 +2286,137 @@ impl Vmos {
         self.need.take()
     }
 
+    /// The state of `page` of the pager's VMO `id` (T317): `None` when the VMO is not a pager's, or the page has no frame.
+    pub fn page_state(&self, id: u64, page: u64) -> Option<PageState> {
+        let v = self.vmo(id).filter(|v| v.pager.is_some())?;
+        v.committed.state(page)
+    }
+
+    /// How many pages of VMO `id` are dirty or in transit (what a decommit keeps and reclaim must skip).
+    pub fn unclean_pages(&self, id: u64) -> u64 {
+        self.vmo(id).map_or(0, |v| v.committed.unclean_count())
+    }
+
+    /// May a mapping of `page` of VMO `id` be writable (T317)? Always, but for a page of a pager's VMO that is not dirty: it is mapped read-only
+    /// until a store makes it so (`page_for`), and a writeback's begin takes the write permission away again. **A writable translation of a page
+    /// of a pager's VMO exists only while the page is dirty** (INVARIANTS PG2).
+    fn writable_page(&self, id: u64, page: u64) -> bool {
+        match self.vmo(id) {
+            Some(v) if v.pager.is_some() => v.committed.state(page) == Some(PageState::Dirty),
+            _ => true,
+        }
+    }
+
+    /// Page `page` of VMO `id` (a pager's, with a frame there) was written: dirty now (a no-op for anything else). The first page to go dirty since the
+    /// pager last asked owes it a notice (a request of kind WRITEBACK, `take_notice`), once.
+    #[inline(never)]
+    fn mark_dirty(&mut self, id: u64, page: u64) {
+        let Some(v) = Self::vmo_in(&mut self.slots, id) else {
+            return;
+        };
+        if v.pager.is_none() || !v.committed.mark_dirty(page) || v.told {
+            return;
+        }
+        v.told = true;
+        v.notice_due = true;
+        self.notices_due = self.notices_due.saturating_add(1);
+        self.flag(&NOTICE_PENDING, true);
+    }
+
+    /// The dirty notice owed to a pager, if one is (taken: it is not owed again). `None` when none is.
+    pub fn take_notice(&mut self) -> Option<DirtyNotice> {
+        if self.notices_due == 0 {
+            self.flag(&NOTICE_PENDING, false);
+            return None;
+        }
+        let mut found = None;
+        for i in 0..self.slots.len() {
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            if slot.vmo.as_ref().is_some_and(|v| v.notice_due) {
+                found = Some((i, slot.gen));
+                break;
+            }
+        }
+        let (i, gen) = found?;
+        let id = self.id_at(i, gen);
+        let v = Self::vmo_in(&mut self.slots, id)?;
+        v.notice_due = false;
+        let first = v.committed.first_dirty_run(0, v.pages);
+        let (pager, key) = v.pager.unwrap_or((0, 0));
+        if first.is_none() {
+            v.told = false; // (nothing to tell: the next page to go dirty owes the notice)
+        }
+        self.notices_due = self.notices_due.saturating_sub(1);
+        if self.notices_due == 0 {
+            self.flag(&NOTICE_PENDING, false);
+        }
+        // (nothing dirty any more: the page was written back or shrunk away before the notice went, so there is nothing to tell)
+        let (page, pages) = first?;
+        Some(DirtyNotice {
+            pager,
+            vmo: id,
+            key,
+            page,
+            pages,
+        })
+    }
+
+    /// The notice for VMO `id` could not be written (the pager's channel was full): the pager is not told, so the next page to go dirty owes one again.
+    pub fn notice_undelivered(&mut self, id: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.told = false;
+        }
+    }
+
+    /// The dirty runs of the pager's VMO `id` inside pages `first .. first + count`, as (first page, pages): up to `out.len()` of them go to
+    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query of the whole VMO is the pager looking: the next page to go
+    /// dirty is announced again (`told` cleared). Pages in transit are not listed.
+    pub fn dirty_query(
+        &mut self,
+        id: u64,
+        first: u64,
+        count: u64,
+        out: &mut [(u64, u64)],
+    ) -> Result<(usize, usize), VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        if first == 0 && end == v.pages {
+            v.told = false;
+        }
+        Ok(v.committed.dirty_runs(first, end, out))
+    }
+
+    /// Begin a writeback of pages `first .. first + count` of the pager's VMO `id`: each dirty page is in transit (T317). Returns how many changed.
+    /// **The caller then takes the write permission off every mapping of the range, in every address space, and has every hart drop its
+    /// translations, before it answers the pager** (`AddressSpace::write_protect_vmo_range`, TLB2): until then a store may still go through a
+    /// translation that was cached, and the pager reads the page only after the call returns, so such a store is in what it writes.
+    pub fn writeback_begin(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        Ok(v.committed.begin_writeback(first, end))
+    }
+
+    /// End a writeback of pages `first .. first + count` of the pager's VMO `id`: each page still in transit is clean (a page written since the
+    /// begin is dirty and stays so). Returns how many became clean.
+    pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(v, first, count)?;
+        Ok(v.committed.end_writeback(first, end))
+    }
+
+    /// `v` is a pager's VMO and the pages `first .. first + count` lie inside it: the end of the range.
+    fn pager_window(v: &Vmo, first: u64, count: u64) -> Result<u64, VmoError> {
+        if v.pager.is_none() {
+            return Err(VmoError::NotSuppliable);
+        }
+        match first.checked_add(count) {
+            Some(end) if end <= v.pages => Ok(end),
+            _ => Err(VmoError::OutOfRange),
+        }
+    }
+
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
     /// the pager's requests for it carry.
     pub fn create_pager_in(
@@ -2109,6 +2475,7 @@ impl Vmos {
             plain: v.kind == VmoKind::Plain,
             busy: v.busy.is_some(),
             own: v.kind == VmoKind::Plain
+                && !v.large
                 && v.pager.is_none()
                 && v.parent.is_none()
                 && v.children.is_empty()
@@ -2578,7 +2945,8 @@ impl Vmos {
         mode: ChildMode,
     ) -> Result<bool, VmoError> {
         let src = self.vmo(source).ok_or(VmoError::Gone)?;
-        if src.kind != VmoKind::Plain || src.hidden {
+        // (a LARGE VMO has no children: its blocks are one allocation each, and a copy-on-write page of one would break them, T318)
+        if src.kind != VmoKind::Plain || src.hidden || src.large {
             return Err(VmoError::NotCopyable);
         }
         if src.busy.is_some() {
@@ -2679,6 +3047,10 @@ impl Vmos {
             pager: None,
             inherit: 0,
             read_only: false,
+            told: false,
+            kept: false,
+            notice_due: false,
+            large: false,
         })
     }
 
@@ -3101,6 +3473,11 @@ impl Vmos {
         !self.copy_log.is_empty()
     }
 
+    /// Is a dirty notice owed to some pager (`take_notice`)?
+    pub fn has_notices(&self) -> bool {
+        self.notices_due != 0
+    }
+
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
     pub fn is_empty(&self) -> bool {
         self.live == 0
@@ -3248,21 +3625,26 @@ impl Vmos {
         };
         let (kind, job, pages, parent) = (v.kind, v.job, v.pages, v.parent);
         let (charge, floor, hidden_paid) = (v.charge, v.leaf_floor, v.hidden_floor_paid);
-        let frames_paid = v.hidden_frames_paid;
+        let (frames_paid, large_pages) = (v.hidden_frames_paid, if v.large { pages } else { 0 });
         let unlisted = v.maps.is_empty();
         let batched = v.committed.len() > crate::aspace::RANGE_STEP;
+        if v.notice_due {
+            // (a pager's VMO that goes owes its pager nothing: the notice is not delivered)
+            self.notices_due = self.notices_due.saturating_sub(1);
+            if self.notices_due == 0 {
+                self.flag(&NOTICE_PENDING, false);
+            }
+        }
         if self.live == 0 {
             self.free_zero(mm);
         }
         if kind == VmoKind::Device {
-            // device frames are not ours: nothing was charged and nothing is freed
-            jobs.ledger().release(job);
-            drop(self.take_index(slot_i));
-            self.free_slot(slot_i, retire);
+            self.release_device(jobs, job, (slot_i, retire));
             return Ok(None);
         }
         debug_assert!(unlisted, "ML1: a VMO went with a region still listed on it");
-        Self::credit_unattached(jobs, job, (hidden_paid, frames_paid));
+        // (T318: a LARGE VMO's pages are not the job's large pages any more; the frames go back with the batches below, and the pages' charge with them)
+        Self::credit_released(jobs, job, (hidden_paid, frames_paid, large_pages));
         // A DMA VMO, decided here and not by the size test (IOMMU3): its last holder has gone (a handle, a region, or a device
         // mapping whose fence has completed), so neither a hart nor a device can reach its frames. `create_dma_in` has no
         // per-object limit (IOMMU-SPEC 4.7), so a large one goes back in
@@ -3288,6 +3670,19 @@ impl Vmos {
         Ok(self.leave_parent(parent, cur))
     }
 
+    /// A device VMO goes (`release_last`): its frames are not ours, so nothing was charged and nothing is freed. A frame of its own (KT13).
+    #[inline(never)]
+    fn release_device(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (slot_i, retire): (usize, bool),
+    ) {
+        jobs.ledger().release(job);
+        drop(self.take_index(slot_i));
+        self.free_slot(slot_i, retire);
+    }
+
     /// VMO `child` is gone: its parent (if it had one) no longer lists it. The parent, which loses the reference the child held on it.
     #[inline(never)]
     fn leave_parent(&mut self, parent: Option<Link>, child: u64) -> Option<u64> {
@@ -3298,6 +3693,15 @@ impl Vmos {
             }
         }
         Some(l.id)
+    }
+
+    /// What a VMO that goes gives back besides its pages: `credit_unattached`, and the large pages of a LARGE one (T318). A frame of its own (KT13).
+    #[inline(never)]
+    fn credit_released(jobs: &mut dyn JobsAt, job: JobId, (floor, frames, large): (u64, u64, u64)) {
+        Self::credit_unattached(jobs, job, (floor, frames));
+        if large > 0 {
+            jobs.ledger().credit(job, Resource::LargePages, large);
+        }
     }
 
     /// A SNAPSHOT child that never joined its family goes: what it paid ahead for the hidden node (its leaves, and a page for each frame it would have taken
@@ -3444,7 +3848,24 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         self.access(mm, jobs, id, offset, data.len(), |mm, pa, range| {
             mm.mem.write_bytes(pa, &data[range])
-        })
+        })?;
+        // (T317: the pages of a pager's VMO that were written are dirty, whether or not a mapping exists)
+        self.mark_written(id, offset, data.len() as u64);
+        Ok(())
+    }
+
+    /// The bytes `offset .. offset + len` of VMO `id` were written (a `vmo_write`): the pages of a pager's VMO they touch are dirty. A frame of its
+    /// own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: `access` checked offset + len against the VMO's size, and len is not 0 when a page is marked
+    #[inline(never)]
+    fn mark_written(&mut self, id: u64, offset: u64, len: u64) {
+        if len == 0 || !self.vmo(id).is_some_and(|v| v.pager.is_some()) {
+            return;
+        }
+        for page in offset / PAGE_SIZE..=(offset + len - 1) / PAGE_SIZE {
+            self.mark_dirty(id, page);
+        }
     }
 
     /// Read bytes out of a VMO (uncommitted pages read as zeros and stay uncommitted).
@@ -3954,6 +4375,28 @@ impl Vmos {
         // (leaves, not pages: a 2 GiB VMO costs what it holds)
     }
 
+    /// May a process of a job that is neither the VMO's nor the mapper's own map pages `first .. first + pages` of VMO `id` (V1, OD234)? When they are
+    /// all committed (a stranger's touch then never charges the VMO's job or fails on its quota), and whatever is committed for a **pager's** VMO: its
+    /// pages are charged one by one as `pager_supply` delivers them to the pager's own job, and a touch of a missing page is a request to the pager,
+    /// never a charge to the mapper (a page that does not come is the pager's failure, a PAGER exception). A **read-only child** needs no case of its
+    /// own: it is not tracked (its charge is its record), so it counts as committed whatever its parent holds, and a touch of it maps its parent's page
+    /// or the shared zero frame. False for an unknown VMO or a range past its end.
+    pub fn stranger_may_map(&self, id: u64, first: u64, pages: u64) -> bool {
+        let Some(vmo) = self.vmo(id) else {
+            return false;
+        };
+        let in_range = first.checked_add(pages).is_some_and(|end| end <= vmo.pages);
+        if in_range && vmo.pager.is_some() {
+            return true;
+        }
+        self.is_committed(id, first, pages)
+    }
+
+    /// Is the VMO one whose pages a pager supplies (made by `create_pager_in`)?
+    pub fn is_pager(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.pager.is_some())
+    }
+
     /// Is the VMO a RESERVE one (made with the flag: its pages are committed by `vmo_commit`)?
     pub fn is_reserve(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.reserve)
@@ -4089,6 +4532,9 @@ impl Vmos {
             VmoKind::Dma => return Err(VmoError::Fixed),
             VmoKind::Plain => {}
         }
+        if vmo.large {
+            return Err(VmoError::Fixed); // (T318: its blocks are fixed for its life)
+        }
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
         }
@@ -4096,7 +4542,9 @@ impl Vmos {
             if !vmo.resizable {
                 return Err(VmoError::NotResizable);
             }
-            if !vmo.children.is_empty() {
+            // (T326: a VMO with children may grow, a child's window being fixed when it was made; it may not shrink, a child may read the pages that
+            // would go)
+            if !vmo.children.is_empty() && shrink_to.is_some_and(|new| new < vmo.pages) {
                 return Err(VmoError::HasChildren);
             }
         } else if end > vmo.pages || first > end {
@@ -4141,6 +4589,7 @@ impl Vmos {
             v.inherit = v.inherit.min(new);
         }
         if first < end {
+            v.kept = false;
             v.busy = Some((first, end));
             // the call holds the VMO until `range_end`: the locks drop between the steps, and a close on another hart may take the last handle in
             // the gap, which would free the frames the call has taken with no VMO left to credit (J1)
@@ -4238,7 +4687,9 @@ impl Vmos {
         let (at, n, err) = if windowed {
             v.hole_step(jobs, lo, end.min(inherit), out)
         } else {
-            let (at, n) = v.clear_step(jobs, lo, end, out);
+            // (a pager's VMO that is decommitted, not shrunk, keeps the pages that are not written back, T317)
+            let keep = v.pager.is_some() && v.restore.is_none();
+            let (at, n) = v.clear_step(jobs, lo, end, out, keep);
             (at, n, None)
         };
         v.busy = Some((at, end));
@@ -4328,17 +4779,19 @@ impl Vmos {
 
     /// The call is over: the VMO is free for the next. `finished` is false when it stopped short (an error): a shrink then gives the size back
     /// (the pages it took stay gone, and read as the VMO showed them before or as zeros), so that no page past the size is left committed and mapped.
-    /// Harmless when the VMO is gone.
+    /// Harmless when the VMO is gone. Returns whether a decommit kept pages of a pager's VMO that were dirty or in transit (T317: the call is BAD_STATE).
     pub fn range_end<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         id: u64,
         finished: bool,
-    ) {
+    ) -> bool {
         let mut held = false;
+        let mut kept = false;
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             held = v.busy.take().is_some();
+            kept = core::mem::take(&mut v.kept);
             if let Some((pages, inherit)) = v.restore.take() {
                 if !finished {
                     v.pages = pages;
@@ -4376,6 +4829,7 @@ impl Vmos {
             // (the reference `range_begin` took: if it was the last, the VMO goes now, its remaining frames in batches by `drain_dying`)
             let _ = self.release(mm, jobs, id);
         }
+        kept
     }
 
     /// Give back the committed pages of `first .. first + pages` (MM6): the VMO drops its reference on each frame and its job is credited.
@@ -4405,32 +4859,42 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
     ) -> Result<u64, VmoError> {
+        let r = self.range_steps(mm, jobs, id);
+        let kept = self.range_end(mm, jobs, id, r.is_ok());
+        match r {
+            Ok(_) if kept => Err(VmoError::Unclean),
+            r => r,
+        }
+    }
+
+    /// `range_run`'s steps, to the end or the first error: how many frames went back. A frame of its own (KT13: the batch of frames).
+    #[inline(never)]
+    fn range_steps<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+    ) -> Result<u64, VmoError> {
         let mut freed = 0u64;
         let mut batch = [0 as Pfn; RANGE_STEP];
-        let r = loop {
-            match self.range_step(jobs, id, &mut batch) {
-                Ok(st) => {
-                    let got = batch.get(..st.n).unwrap_or(&[]);
-                    self.range_free(mm, got);
-                    freed = freed.saturating_add(st.n as u64);
-                    if let Some(e) = st.err {
-                        break Err(e);
-                    }
-                    if st.done {
-                        break Ok(freed);
-                    }
-                }
-                Err(e) => break Err(e),
+        loop {
+            let st = self.range_step(jobs, id, &mut batch)?;
+            let got = batch.get(..st.n).unwrap_or(&[]);
+            self.range_free(mm, got);
+            freed = freed.saturating_add(st.n as u64);
+            if let Some(e) = st.err {
+                return Err(e);
             }
-        };
-        self.range_end(mm, jobs, id, r.is_ok());
-        r
+            if st.done {
+                return Ok(freed);
+            }
+        }
     }
 
     /// Change the size of a resizable VMO to `pages` (MM6). Growing changes the size only (nothing is committed; what a grown child can
     /// see of its parent stays what it saw). Shrinking gives back the committed pages past the new end (the caller has unmapped that
     /// range, as for `decommit`); a mapping that reaches past the new end keeps its length, and a touch beyond it is refused at the
-    /// fault. Refused for a VMO with children (`HasChildren`), as the spec says.
+    /// fault. A shrink is refused for a VMO with children (`HasChildren`); a growth is not (T326): a child's window is fixed when it is made.
     pub fn set_size<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
@@ -4468,6 +4932,9 @@ impl Vmos {
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
         if let Some(r) = self.read_only_page(mm, id, page, write) {
+            return r;
+        }
+        if let Some(r) = self.pager_page(id, page, write) {
             return r;
         }
         match self.page_found(mm, jobs, id, page, write, may_take, commit)? {
@@ -4532,6 +4999,29 @@ impl Vmos {
             }
         }
         Ok(PageFound::Make(hit, inherits))
+    }
+
+    /// `page_for` for a page a pager's VMO holds (T317): a page of the VMO's own that is supplied is never copied or taken over, whatever the
+    /// access. A write makes it dirty (this is where a store through a mapping, and a kernel copy into one, find out), and then it may be mapped
+    /// writable; a read finds it, owned (writable) only while it is dirty, and otherwise read-only, so the first store faults here. `None`: not a
+    /// pager's VMO, or the page is not supplied (`page_found` asks the pager). A frame of its own (KT13).
+    #[inline(never)]
+    fn pager_page(
+        &mut self,
+        id: u64,
+        page: u64,
+        write: bool,
+    ) -> Option<Result<(Pfn, bool), FaultError>> {
+        let v = self.vmo(id).filter(|v| v.pager.is_some() && !v.read_only)?;
+        if page >= v.pages {
+            return None;
+        }
+        let pfn = v.committed.get(page)?;
+        if write {
+            self.mark_dirty(id, page);
+            return Some(Ok((pfn, true)));
+        }
+        Some(Ok((pfn, self.writable_page(id, page))))
     }
 
     /// `page_for` for a read-only child (OD213 (9)): it is never written (a write is a denied access), and a read finds the frame the family shows, asks
@@ -4711,6 +5201,8 @@ struct Region {
     /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (SHOULD_WAIT).
     /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
     replacing: u32,
+    /// The region maps a LARGE VMO (T318): its protect, unmap and replace cut only at block boundaries, and it does not merge across one that is not.
+    large: bool,
 }
 
 /// How many table frames a space holds for its regions, shared between the space and the cell that holds it (see `AddressSpace::tables`). The cell's side
@@ -5015,6 +5507,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam: vmos.family_key(),
                 replacing: 0,
+                large: vmos.is_large(vmo),
             },
         );
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
@@ -5150,7 +5643,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         start: u64,
         pages: u64,
     ) -> Result<(), RegionError> {
-        let n = self.table.tables_missing(mm, start, pages);
+        self.reserve_tables_geo(mm, jobs, job, start, pages, None)
+    }
+
+    /// `reserve_tables` for a mapping of a LARGE VMO (T318): the slots `geo` says a block leaf maps get the tables down to level 1 and no level-0 table
+    /// (that is what the job is charged for: a 64 MiB LARGE mapping at an aligned address costs its 32 slots' leaves in one level-1 table, not 32 level-0
+    /// tables). `geo` describes the whole mapping, of which `[start, start + pages)` is the part (or all) built now.
+    #[allow(clippy::too_many_arguments)] // INVARIANT: the space's three stores, the job, the range and the geometry
+    pub fn reserve_tables_geo<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        start: u64,
+        pages: u64,
+        geo: Option<LargeGeo>,
+    ) -> Result<(), RegionError> {
+        let leaf = |base: u64| geo.is_some_and(|g| g.slot(base));
+        let n = self.table.tables_missing_by(mm, start, pages, &leaf);
         if n == 0 {
             return Ok(());
         }
@@ -5165,7 +5675,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (the tables built and counted in one frame operation, T311: the ledger's audit walks a space's tables and reads its count with `FRAME`
         // held, and finds them equal)
         let held = mm.db.frames_hold();
-        let r = self.table.build_tables(mm, start, pages);
+        let r = self.table.build_tables_by(mm, start, pages, &leaf);
         if let Ok(built) = r {
             self.tables.add(built);
         }
@@ -5409,6 +5919,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying,
                 fam: vmos.family_key(),
                 replacing: 0,
+                large: vmos.is_large(vmo),
             },
         );
         vmos.maps_set_pages(vmo, (self.owner, start), lower_pages);
@@ -5445,6 +5956,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
+        if !self.large_cuts_ok(start, end) {
+            return Err(RegionError::Block);
+        }
         if self.replacing_in(start, end) {
             return Err(RegionError::Busy);
         }
@@ -5501,6 +6015,20 @@ impl<F: PageTableFormat> AddressSpace<F> {
         Ok(self.mark_dying(start, end))
     }
 
+    /// Does cutting at `start` and at `end` split no block of a LARGE VMO's mapping (T318)? A cut inside a region of a LARGE VMO lies on a boundary of the
+    /// VMO's 2 MiB blocks (its offset there is a multiple of a block), so that a block leaf is never half taken away or half changed.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; the cut is inside it
+    fn large_cuts_ok(&self, start: u64, end: u64) -> bool {
+        [start, end]
+            .into_iter()
+            .all(|cut| match self.regions.range(..=cut).next_back() {
+                Some((&s, r)) if r.large && s < cut && cut < s + r.pages * PAGE_SIZE => {
+                    (r.vmo_page + (cut - s) / PAGE_SIZE).is_multiple_of(BLOCK_PAGES)
+                }
+                _ => true,
+            })
+    }
+
     /// `unmap_begin` with the VMOs of the regions split reached through their families (T305 B).
     pub fn unmap_begin_in<M: PhysMem>(
         &mut self,
@@ -5509,6 +6037,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
     ) -> Result<u64, RegionError> {
         let end = Self::range_end(start, len)?;
+        if !self.large_cuts_ok(start, end) {
+            return Err(RegionError::Block);
+        }
         if self.replacing_in(start, end) {
             return Err(RegionError::Busy);
         }
@@ -5628,14 +6159,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             }
             match self.table.next_mapped_budgeted(mm, va, end_va, scan) {
                 Ok(Some(at)) => {
-                    if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
-                        self.batch.note_page(at, crate::unmapbatch::Change::Removal);
-                        if mm.db.is_managed(pfn) {
-                            let _ = mm.db.dec(pfn);
-                        }
-                    }
-                    *ptes -= 1;
-                    va = at + PAGE_SIZE;
+                    // (a block leaf of a LARGE mapping goes whole: one entry, one address in the batch, a reference dropped on each of its frames, which
+                    // costs the step as many entries as the 4 KiB pages it replaces)
+                    let (next, spent) = Self::drop_leaf(&mut self.table, &mut self.batch, mm, at);
+                    *ptes = ptes.saturating_sub(spent);
+                    va = next;
                 }
                 Ok(None) => break end_va,
                 Err(resume) => break resume,
@@ -5647,6 +6175,33 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         self.front_cut(mem, start, stop);
         false
+    }
+
+    /// Take off the leaf that covers `at` (a page or a block), drop the references it held and note it in `batch`: where the next leaf may start and how
+    /// many pages the leaf covered (1 when none was there).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a leaf lies inside the user half and its frames are the span after its first
+    fn drop_leaf<M: PhysMem>(
+        table: &mut PageTable<F>,
+        batch: &mut crate::unmapbatch::UnmapBatch,
+        mm: &mut Mm<M>,
+        at: u64,
+    ) -> (u64, u64) {
+        let Some((pfn, _, level)) = table.unmap_keep_leaf(mm, at) else {
+            return (at + PAGE_SIZE, 1);
+        };
+        let span = 1u64 << (9 * level);
+        let base = PageTable::<F>::leaf_base(at, level);
+        batch.note_page(base, crate::unmapbatch::Change::Removal);
+        if mm.db.is_managed(pfn) {
+            for k in 0..span {
+                let dropped = mm.db.dec(pfn + k);
+                debug_assert!(
+                    dropped.is_ok(),
+                    "a mapped frame holds the mapping's reference"
+                );
+            }
+        }
+        (base + span * PAGE_SIZE, span)
     }
 
     /// `clear_front`'s end of a region it cleared whole: the region goes, and its VMO's list entry; its reference is put in `gone`, for the
@@ -5742,6 +6297,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), ProtectError> {
         let end = Self::range_end(start, len).map_err(|_| ProtectError::BadRange)?;
         self.protect_check(start, end, perms)?;
+        if !self.large_cuts_ok(start, end) {
+            return Err(ProtectError::Block);
+        }
         if self.replacing_in(start, end) {
             return Err(ProtectError::Busy);
         }
@@ -5861,7 +6419,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 .next_mapped_budgeted(mem.mm(), *cursor, end, &mut scan);
             match next {
                 Ok(Some(at)) => {
-                    *cursor = at + PAGE_SIZE;
+                    // (a block leaf is one entry: the cursor moves past all of it)
+                    let level = self.table.leaf_level(mem.mm(), at).unwrap_or(0);
+                    *cursor = PageTable::<F>::leaf_base(at, level) + (PAGE_SIZE << (9 * level));
                     ptes -= 1;
                     let Some((&s, r)) = self.regions.range(..=at).next_back() else {
                         continue;
@@ -5876,13 +6436,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                         // no access (T306): the page keeps no valid entry at all (an entry with R, W and X clear is a pointer to the next level);
                         // the mapping's reference on the frame goes, the VMO keeps its own (the frame is not freed: its contents stay for a later
                         // protect up), and every hart drops what it cached before the call returns
-                        if let Some((pfn, _)) = self.table.unmap_keep(sec.mm, at) {
-                            self.batch.note_page(at, crate::unmapbatch::Change::Removal);
-                            if sec.mm.db.is_managed(pfn) {
-                                let _ = sec.mm.db.dec(pfn);
-                            }
-                            stats.downgraded = true;
-                        }
+                        Self::drop_leaf(&mut self.table, &mut self.batch, sec.mm, at);
+                        stats.downgraded = true;
                         continue;
                     }
                     let own = sec
@@ -5893,12 +6448,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
                         write: r.perms.write && own,
                         ..r.perms
                     };
-                    if let Some(old) = self.table.protect(sec.mm, at, new) {
+                    if let Some((old, level)) = self.table.protect_leaf(sec.mm, at, new) {
                         if old.read && !new.read || old.write && !new.write || old.exec && !new.exec
                         {
                             stats.downgraded = true;
-                            self.batch
-                                .note_page(at, crate::unmapbatch::Change::Downgrade);
+                            self.batch.note_page(
+                                PageTable::<F>::leaf_base(at, level),
+                                crate::unmapbatch::Change::Downgrade,
+                            );
                         }
                         if !old.exec && new.exec {
                             stats.exec_pages += 1;
@@ -6004,6 +6561,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     && y.replacing == 0
                     && x.vmo == y.vmo
                     && x.vmo_page + x.pages == y.vmo_page
+                    // (T318: a block that lay across the boundary would be mapped by a leaf where its two halves were mapped by pages)
+                    && (!x.large || y.vmo_page.is_multiple_of(BLOCK_PAGES))
                     && x.perms == y.perms
                     && x.max_perms == y.max_perms
             }
@@ -6048,31 +6607,57 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// Take the write permission off every mapped page of VMO `vmo` in this address space (a SNAPSHOT: the pages the source held are now
     /// shared with the child, so the next write must fault and copy). Returns how many translations changed. **The caller flushes the
     /// translations on every hart before anything runs.**
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; p < r.pages
     pub fn write_protect_vmo<M: PhysMem>(&mut self, mm: &mut Mm<M>, vmo: u64) -> u64 {
+        self.write_protect_vmo_range(mm, vmo, 0, u64::MAX)
+    }
+
+    /// `write_protect_vmo`, for the pages `first .. first + pages` of the VMO only (a pager's writeback begin, T317: the pages that went in transit
+    /// must fault at the next store, so that it is seen). The translations of the other pages are not touched.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; p < r.pages; the page range is clamped to the region's
+    pub fn write_protect_vmo_range<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmo: u64,
+        first: u64,
+        pages: u64,
+    ) -> u64 {
+        let end = first.saturating_add(pages);
         let mut changed = 0u64;
         for (&start, r) in self.regions.iter() {
             if r.vmo != vmo {
                 continue; // (a region protected read-only mid-way through a chunked protect may still hold writable translations: the PTE decides)
             }
+            // the region maps the VMO's pages `r.vmo_page .. r.vmo_page + r.pages`: the part inside the range
+            let lo = first.max(r.vmo_page);
+            let hi = end.min(r.vmo_page + r.pages);
+            if hi <= lo {
+                continue;
+            }
             // (by the entries that exist: the work is what is mapped, not the length of the region)
-            let end = start + r.pages * PAGE_SIZE;
-            let mut at = start;
-            while let Some(va) = self.table.next_mapped(mm, at, end) {
+            let (first_va, end_va) = (
+                start + (lo - r.vmo_page) * PAGE_SIZE,
+                start + (hi - r.vmo_page) * PAGE_SIZE,
+            );
+            let mut at = first_va;
+            while let Some(va) = self.table.next_mapped(mm, at, end_va) {
+                let mut next = va + PAGE_SIZE;
                 if let Some(t) = self.table.translate(mm, va) {
                     if t.perms.write {
                         let ro = Perms {
                             write: false,
                             ..t.perms
                         };
-                        if self.table.protect(mm, va, ro).is_some() {
+                        // (a block leaf of a LARGE mapping changes whole, at its first address, T318)
+                        if let Some((_, level)) = self.table.protect_leaf(mm, va, ro) {
+                            let base = PageTable::<F>::leaf_base(va, level);
                             self.batch
-                                .note_page(va, crate::unmapbatch::Change::Downgrade);
+                                .note_page(base, crate::unmapbatch::Change::Downgrade);
+                            next = base + (PAGE_SIZE << (9 * level));
                             changed += 1;
                         }
                     }
                 }
-                at = va + PAGE_SIZE;
+                at = next;
             }
         }
         changed
@@ -6106,14 +6691,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             // (only what is mapped: the walk skips the spans whose tables are absent)
             let mut va = first_va;
             while let Some(at) = self.table.next_mapped(mm, va, end_va) {
-                if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
-                    self.batch.note_page(at, crate::unmapbatch::Change::Removal);
-                    if mm.db.is_managed(pfn) {
-                        let _ = mm.db.dec(pfn);
-                    }
-                    cleared += 1;
-                }
-                va = at + PAGE_SIZE;
+                // (a leaf covering any of the pages goes whole: a block of a LARGE mapping comes back by the next fault)
+                let (next, spent) = Self::drop_leaf(&mut self.table, &mut self.batch, mm, at);
+                let _ = spent;
+                cleared += 1; // (next_mapped found a leaf at `at`)
+                va = next;
             }
         }
         cleared
@@ -6143,19 +6725,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let region = self.regions.remove(&start).ok_or(RegionError::NoRegion)?;
         let Sec { mm, vmos, jobs } = mem.fam_keyed(region.vmo, region.fam);
         vmos.maps_remove(region.vmo, (self.owner, start));
-        for p in 0..region.pages {
-            if let Some((pfn, _)) = self.table.unmap_keep(mm, start + p * PAGE_SIZE) {
-                self.batch
-                    .note_page(start + p * PAGE_SIZE, crate::unmapbatch::Change::Removal);
-                if !mm.db.is_managed(pfn) {
-                    continue; // device memory: the mapping holds no reference
-                }
-                let dropped = mm.db.dec(pfn);
-                debug_assert!(
-                    dropped.is_ok(),
-                    "a mapped frame holds the mapping's reference"
-                );
-            }
+        let end_va = start + region.pages * PAGE_SIZE;
+        let mut va = start;
+        while va < end_va {
+            // (a leaf is taken whole, a block of a LARGE mapping with the references on its frames)
+            va = match self.table.leaf_level(mm, va) {
+                Some(_) => Self::drop_leaf(&mut self.table, &mut self.batch, mm, va).0,
+                None => va + PAGE_SIZE,
+            };
         }
         // the region's reference on its VMO goes last (the VMO may be freed by it: the frames the mapping held are already dropped)
         let _ = vmos.release(mm, jobs, region.vmo);
@@ -6240,6 +6817,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         len: u64,
     ) -> Result<u32, RegionError> {
         let end = Self::range_end(start, len)?;
+        if !self.large_cuts_ok(start, end) {
+            return Err(RegionError::Block);
+        }
         let (k, busy) = self.overlapping(start, end);
         if busy {
             return Err(RegionError::Busy);
@@ -6321,15 +6901,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         while ptes > 0 && *cursor < end {
             match self.table.next_mapped_budgeted(mm, *cursor, end, &mut scan) {
                 Ok(Some(at)) => {
-                    if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
-                        self.batch.note_page(at, crate::unmapbatch::Change::Removal);
-                        if mm.db.is_managed(pfn) {
-                            let _ = mm.db.dec(pfn);
-                        }
-                        cleared += 1;
-                    }
-                    ptes -= 1;
-                    *cursor = at + PAGE_SIZE;
+                    // (a block leaf of a LARGE mapping goes whole, as in `clear_front`: one noted address, a reference dropped on each of its frames)
+                    let (next, spent) = Self::drop_leaf(&mut self.table, &mut self.batch, mm, at);
+                    cleared += 1;
+                    ptes = ptes.saturating_sub(spent);
+                    *cursor = next;
                 }
                 Ok(None) => {
                     *cursor = end;
@@ -6465,6 +7041,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         );
         let pages = (end - start) / PAGE_SIZE;
         self.replace_drop_old_in(mem, start, end);
+        let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo);
         self.regions.insert_reserved(
             start,
             Region {
@@ -6477,6 +7054,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 dying: false,
                 fam,
                 replacing: 0,
+                large,
             },
         );
         self.next_gen = self.next_gen.saturating_add(1);
@@ -6743,6 +7321,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             write: plan.perms.write && own,
             ..plan.perms
         };
+        if self.block_slot_at(plan.start, plan.page_va) {
+            // (a LARGE mapping's block: one leaf for the 2 MiB slot, unless a level-0 table already stands in it, when the page is mapped as any other)
+            if let Some(m) = self.fault_map_block(mm, plan, pfn, perms)? {
+                return Ok(m);
+            }
+        }
         let managed = mm.db.is_managed(pfn);
         if managed {
             mm.db
@@ -6760,6 +7344,75 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed));
         mm.db.frames_release(held);
         r
+    }
+
+    /// Does a block leaf map the page at `page_va` of the region that starts at `start` (T318: the region maps a LARGE VMO and the page's 2 MiB slot lies
+    /// whole inside it at the VMO's own alignment)? A frame of its own (KT13).
+    #[inline(never)]
+    fn block_slot_at(&self, start: u64, page_va: u64) -> bool {
+        self.regions.get(&start).is_some_and(|region| {
+            region.large
+                && LargeGeo::new(start, region.pages, region.vmo_page)
+                    .slot(page_va & !(BLOCK_BYTES - 1))
+        })
+    }
+
+    /// `fault_map` of a page in a block slot of a LARGE mapping (T318): the leaf for the whole slot, the frames' references taken first (one each, M1).
+    /// `pfn` is the frame of the faulting page, so the block's first is the aligned frame below it. `Ok(None)`: a level-0 table stands in the slot (a
+    /// replacement left the old mapping's), and the caller maps the page by itself. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: the faulting page lies in its slot, so the block's first frame is `pfn` less the page's index in the slot, which is below 512
+    #[inline(never)]
+    fn fault_map_block<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        plan: &FaultPlan,
+        pfn: Pfn,
+        perms: Perms,
+    ) -> Result<Option<MappedPages>, FaultMapError> {
+        let base_va = plan.page_va & !(BLOCK_BYTES - 1);
+        let first = pfn - (plan.page_va - base_va) / PAGE_SIZE;
+        if !first.is_multiple_of(BLOCK_PAGES) || !mm.db.is_managed(first) {
+            return Ok(None); // (not a block of the allocator's: not reached for a LARGE VMO)
+        }
+        let undo = |mm: &mut Mm<M>, n: u64| {
+            for k in 0..n {
+                let dropped = mm.db.dec(first + k);
+                debug_assert!(
+                    dropped.is_ok(),
+                    "the references just taken must be droppable"
+                );
+            }
+        };
+        for k in 0..BLOCK_PAGES {
+            if mm.db.inc(first + k).is_err() {
+                undo(mm, k);
+                return Err(FaultMapError::Fault(FaultError::NoMemory));
+            }
+        }
+        // (an unmetered space's fault may build the tables above the leaf: in one frame operation, as `fault_map`'s)
+        let held = self.meter.is_none() && mm.db.frames_hold();
+        let r = self.table.map_large(mm, base_va, first, 1, perms);
+        mm.db.frames_release(held);
+        match r {
+            Ok(()) => Ok(Some(MappedPages {
+                first: base_va,
+                last: base_va,
+                replaced: 0,
+                exec: u64::from(perms.exec),
+            })),
+            Err(MapError::HugeConflict) => {
+                undo(mm, BLOCK_PAGES);
+                Ok(None)
+            }
+            Err(e) => {
+                undo(mm, BLOCK_PAGES);
+                Err(FaultMapError::Fault(match e {
+                    MapError::NoMemory => FaultError::NoMemory,
+                    other => FaultError::MapFailed(other),
+                }))
+            }
+        }
     }
 
     /// `fault_map`'s map of the page and of its neighbours (fault-around). A frame of its own (KT13).

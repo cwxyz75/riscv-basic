@@ -949,7 +949,12 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
         // one that follows finds what this fault logged. If it is set the big lock serialises with a sync that is already under way.
-        (r, kcore::aspace::COPY_PENDING.load(Ordering::Acquire))
+        // (T317: and the notice a store to a clean page of a pager's VMO owes the pager)
+        (
+            r,
+            kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+                || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire),
+        )
     };
     let Ok(m) = r else {
         return false;
@@ -1045,6 +1050,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         || SUSPEND_STATES.load(Ordering::Acquire) != 0
         || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return false;
     }
@@ -1076,6 +1082,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     reply(frame, Ok((None, None)));
     if !activate_current_quiet(seen)
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {
         crate::bkl::lock();
@@ -1447,6 +1454,12 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
             status_ret(frame, Status::Ok);
             thread::yield_now();
         }
+        // (T318) a LARGE VMO is made a 2 MiB block at a time, each under its own locks with a switch point between
+        nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE != 0 => {
+            let r = vmo_create_large_call(a);
+            notify();
+            reply(frame, r);
+        }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
         // (IOMMU6) the device-domain calls: phases under the object lock, `IOMMU` and the memory locks, and the fence waits with none
@@ -1481,6 +1494,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_REGION
+        | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_START
         | nr::PROCESS_KILL
         | nr::PROCESS_SUSPEND
@@ -1500,6 +1514,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PAGER_SUPPLY
         | nr::PAGER_FAIL
         | nr::PAGER_QUERY_DIRTY
+        | nr::PAGER_WRITEBACK_BEGIN
         | nr::PAGER_WRITEBACK_DONE => {
             // (T257: none of these runs in class N. `exception_resume`, `thread_resume` and `pager_fail` allocate nothing (`ksys/tests/allocfail.rs`
             // counts them), and what `exception_resume` refills afterwards is best effort; `pager_supply` is reportable, NO_MEMORY for a page index

@@ -545,3 +545,114 @@ fn freeing_tables_makes_the_batch_whole() {
         assert!(mm_budget < 10_000);
     }
 }
+
+/// T317: a pager's writeback begin takes write away from exactly the pages it puts in transit, one downgrade in the batch (TLB2, OD233).
+#[test]
+fn a_writeback_begin_notes_a_downgrade_of_exactly_the_dirty_pages() {
+    let (mut mm, mut vmos, mut jobs, mut a, job) = world();
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, 1, 1);
+    a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
+    for p in 0..16 {
+        let src = vmos.create(&mut jobs, 1);
+        vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
+        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, p, 1, src, 0), Ok(1));
+        // pages 2..6 and 9 are stored to, the others only read
+        let access = if (2..6).contains(&p) || p == 9 {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + p * PAGE, access)
+            .unwrap();
+    }
+    assert!(!a.batch_pending(), "faults are mappings, not changes");
+    let before = snapshot(&a, &mm);
+    assert_eq!(vmos.writeback_begin(pv, 0, 16), Ok(5));
+    assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 16), 5);
+    let after = snapshot(&a, &mm);
+    let lost = lowered(&before, &after);
+    assert_eq!(
+        lost,
+        vec![2, 3, 4, 5, 9]
+            .into_iter()
+            .map(|p| BASE + p * PAGE)
+            .collect::<Vec<_>>(),
+        "exactly the dirty pages lost write"
+    );
+    let batch = a.take_batch();
+    assert_eq!(batch.kind(), Some(Change::Downgrade));
+    assert_eq!(pages_of(&batch), lost.iter().copied().collect());
+    // a second begin has nothing dirty to move, and so nothing to shoot down
+    assert_eq!(vmos.writeback_begin(pv, 0, 16), Ok(0));
+    assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 16), 0);
+    assert!(!a.batch_pending());
+}
+
+/// T318: a 2 MiB leaf of a LARGE mapping is one entry, so it is one address in the batch (one `sfence.vma` of any of its addresses drops the leaf,
+/// TLB2), and a protect that lowers it names it once.
+#[test]
+fn a_two_mib_leaf_is_one_range() {
+    use kcore::aspace::{BLOCK_BYTES, BLOCK_PAGES};
+    let (mut mm, mut vmos, mut jobs, mut a, job) = world();
+    let id = vmos
+        .create_large_in(&mut mm, &mut jobs, 2 * BLOCK_PAGES, job)
+        .unwrap();
+    let at = 0x10_0000_0000;
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    a.map_region(&mut vmos, at, 2 * BLOCK_PAGES, id, 0, user_rw)
+        .unwrap();
+    let geo = vmos.large_geo(id, at, 2 * BLOCK_PAGES, 0);
+    a.reserve_tables_geo(&mut mm, &mut jobs, job, at, 2 * BLOCK_PAGES, geo)
+        .unwrap();
+    for b in 0..2 {
+        a.handle_fault(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            at + b * BLOCK_BYTES,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    assert!(!a.batch_pending(), "faults are mappings, not changes");
+    // a protect of both blocks to read-only: a downgrade of two leaves, two entries
+    a.protect_range(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        at,
+        2 * BLOCK_BYTES,
+        Perms {
+            write: false,
+            ..user_rw
+        },
+    )
+    .unwrap();
+    let b = a.take_batch();
+    assert_eq!(b.kind(), Some(Change::Downgrade));
+    assert_eq!(
+        b.ranges()
+            .iter()
+            .map(|r| (r.start, r.pages))
+            .collect::<Vec<_>>(),
+        vec![(at, 1), (at + BLOCK_BYTES, 1)],
+        "each leaf is one entry"
+    );
+    // the unmap of the first block takes its one entry away
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, at, BLOCK_BYTES)
+        .unwrap();
+    let b = a.take_batch();
+    assert_eq!(b.kind(), Some(Change::Removal));
+    assert_eq!(
+        b.ranges()
+            .iter()
+            .map(|r| (r.start, r.pages))
+            .collect::<Vec<_>>(),
+        vec![(at, 1)]
+    );
+    assert!(a.table().translate(&mm, at).is_none());
+    assert!(a.table().translate(&mm, at + BLOCK_BYTES).is_some());
+}

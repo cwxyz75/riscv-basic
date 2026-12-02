@@ -3,6 +3,19 @@
 //! newest superblock slot that verifies; the free map is rebuilt by the walk), serves, and commits every few seconds, on
 //! `Sync` and when its last client has gone. Single-threaded: one port, every connection bound. A copy of `memfsd`'s
 //! request handling on the other filesystem (work item T114).
+//!
+//! **The page cache (T316).** `fsd` is the pager (`pager_create`) of one VMO per file that has been given out with `GetVmo`: a client maps
+//! it and reads the file's pages, `fsd` supplies each page from the file's blocks when it is first touched, keeps at most `CACHE_PAGES`
+//! of them (the oldest clean ones are decommitted), and drops the pages a `Write` or a `SetSize` changes. The logic is `doofs::cache`; this file is the
+//! kernel half (`Kernel`) and the wiring. `fsd` never touches a page of its own VMOs that may be absent (it would wait for itself): it reads a
+//! file's bytes from `doofs` and supplies copies.
+//!
+//! **Writeback (T317).** A connection that may write gets a VMO handle that may write, so a client can map a file shared and store to it. The
+//! kernel tracks which pages were stored to (they are *dirty*: it never drops one) and tells `fsd` with a request of kind WRITEBACK, which starts
+//! the commit interval. `fsd` writes the dirty pages to the file system (`Cache::writeback`: begin, read, `Fs::write`, done) on the commit
+//! interval, on `Sync` (which is what `fsync` and `msync(MS_SYNC)` send), before a `Read` of a file that has a VMO (so a read sees what a mapping
+//! stored), before a `Write` or a `SetSize` of one, when the cache is over its cap, and before the last commit. A file's VMO is RESIZABLE and follows
+//! the file's length (OD248).
 #![no_std]
 #![no_main]
 
@@ -20,10 +33,12 @@ macro_rules! why {
 extern crate alloc;
 
 use alloc::vec::Vec;
+use doofs::cache::{Cache, OpError, PagerError, Pages, PAGE};
 use doofs::{AttrType, Fs, FsError, Limits, NodeId, Term, ROOT};
 use memfs::{Error, Kind};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
+use rt::abi::rights::Rights;
 use rt::abi::status::Status;
 use rt::blk::BlkDevice;
 use rt::service::{self, Core, Sent, Service};
@@ -42,6 +57,183 @@ const POOL: Limits2 = Limits2 {
     stream_bytes: 0,
     file_bytes: u32::MAX,
 };
+/// The most pages the page cache holds (16 MiB of file data, charged to `fsd`'s job: OD212), unless the startup environment says `CACHE_PAGES=<n>`.
+const CACHE_PAGES: usize = 4096;
+/// The most files that have a VMO at once. A file's VMO lives as long as `fsd` does: the kernel tells `fsd` nothing when the last holder of a
+/// VMO lets go, and a pager that has closed its handle cannot answer for the pages (a waiter would wait for ever).
+const CACHE_FILES: usize = 1024;
+/// The key `fsd` binds its pager's request channel on the port with (the top bit: the runtime's keys count up from 1).
+const PAGER_KEY: u64 = 1 << 63;
+/// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
+/// pager's handle has RESIZE and the server keeps its own).
+const FILE_VMO_RIGHTS: u32 =
+    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+/// The rights of the handle `GetVmo` gives a connection that may write: also WRITE, so a client may map the file shared and writable (T317: the
+/// kernel tracks the stores and `fsd` writes the pages back).
+const FILE_VMO_RIGHTS_RW: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
+
+/// The kernel half of the page cache: the pager and the VMOs of the files that have one (the server's own handles).
+struct Kernel {
+    /// The pager (0 until the first `GetVmo`) and the user end of its request channel.
+    pager: u64,
+    requests: u64,
+    vmos: alloc::collections::BTreeMap<NodeId, u64>,
+}
+
+/// A call that may answer `SHOULD_WAIT` ("a decommit or shrink of the VMO is under way, nothing changed, try again") is tried again.
+fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
+    for _ in 0..1000 {
+        let r = call();
+        if r.status == 0 {
+            return Ok(r);
+        }
+        if r.status != Status::ShouldWait.code() {
+            return Err(PagerError(r.status));
+        }
+        sys::thread_yield();
+    }
+    Err(PagerError(Status::ShouldWait.code()))
+}
+
+impl Pages for Kernel {
+    fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
+        let r = retry(|| {
+            sys::pager_create_vmo(
+                self.pager,
+                node,
+                pages * PAGE,
+                rt::abi::vmo_flags::RESIZABLE,
+            )
+        })?;
+        self.vmos.insert(node, r.a1 as u64);
+        Ok(())
+    }
+
+    fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        retry(|| sys::vmo_set_size(vmo, pages * PAGE)).map(|_| ())
+    }
+
+    fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        // the page moves from an anonymous VMO of ours (nothing maps it)
+        let src = retry(|| sys::vmo_create(1))?.a1 as u64;
+        let r = retry(|| sys::vmo_write(src, 0, data.as_ptr(), data.len()))
+            .and_then(|_| retry(|| sys::pager_supply(self.pager, vmo, page * PAGE, PAGE, src, 0)));
+        sys::handle_close(src);
+        r.map(|_| ())
+    }
+
+    fn fail(&mut self, node: NodeId, page: u64, status: i32) {
+        if let Some(&vmo) = self.vmos.get(&node) {
+            // (a status the kernel does not take for a failure is a failure of the I/O)
+            let st = if status < 0 && status != Status::ShouldWait.code() {
+                status
+            } else {
+                status::IO_ERROR
+            };
+            let _ = sys::pager_fail(self.pager, vmo, page * PAGE, PAGE, st);
+        }
+    }
+
+    fn decommit(&mut self, node: NodeId, page: u64, count: u64) -> Result<(), PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        retry(|| sys::vmo_decommit(vmo, page * PAGE, count * PAGE)).map(|_| ())
+    }
+
+    fn dirty_runs(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Vec<(u64, u64)>, PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        let mut runs = Vec::new();
+        let (mut at, end) = (page, page + count);
+        while at < end {
+            // (the kernel lists at most this many runs a call: ask again after the last one if there are more)
+            let mut words = [0u64; 2 * 256];
+            let r = retry(|| {
+                sys::pager_query_dirty(
+                    self.pager,
+                    vmo,
+                    at * PAGE,
+                    (end - at) * PAGE,
+                    words.as_mut_ptr().cast(),
+                    256,
+                )
+            })?;
+            let (got, avail) = (r.a1, r.a2);
+            for i in 0..got.min(256) {
+                runs.push((words[2 * i] / PAGE, words[2 * i + 1] / PAGE));
+            }
+            if avail <= got || got == 0 {
+                break;
+            }
+            let Some(&(a, n)) = runs.last() else { break };
+            at = a + n;
+        }
+        Ok(runs)
+    }
+
+    fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        retry(|| sys::pager_writeback_begin(self.pager, vmo, page * PAGE, count * PAGE))
+            .map(|r| r.a1 as u64)
+    }
+
+    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        retry(|| sys::pager_writeback_done(self.pager, vmo, page * PAGE, count * PAGE))
+            .map(|r| r.a1 as u64)
+    }
+
+    fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        let mut buf = alloc::vec![0u8; PAGE as usize];
+        // (a page that is dirty or in transit: the kernel keeps it, so this never waits for the pager)
+        retry(|| sys::vmo_read(vmo, page * PAGE, buf.as_mut_ptr(), buf.len()))?;
+        Ok(buf)
+    }
+
+    fn write_bytes(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<(), PagerError> {
+        let vmo = *self
+            .vmos
+            .get(&node)
+            .ok_or(PagerError(Status::BadHandle.code()))?;
+        retry(|| sys::vmo_write(vmo, offset, data.as_ptr(), data.len())).map(|_| ())
+    }
+}
+
+/// The status of a refused write or truncate: the file system's, or the kernel's own (a page it would not drop).
+fn op_status(e: OpError) -> i32 {
+    match e {
+        OpError::Fs(e) => fstat(e, 0),
+        OpError::Pager(error) => error.0,
+    }
+}
+
 /// A reply the client has no room for is kept this long (ticks) before the connection is dropped.
 const HOLD_TIMEOUT: u64 = 30_000;
 
@@ -71,6 +263,9 @@ struct Conn {
 
 struct Server {
     fs: Fs<BlkDevice>,
+    /// The page cache (T316) and the kernel calls behind it.
+    cache: Cache,
+    kernel: Kernel,
     core: Core<Conn>,
     /// The tick of the first change not yet committed (`None`: nothing to commit).
     dirty_since: Option<u64>,
@@ -110,6 +305,8 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
         Error::BadTarget => status::BAD_TARGET,
+        // (a shrink under a mapping: only memfsd's VMO store can say it)
+        Error::Busy => Status::BadState.code(),
     }
 }
 
@@ -157,6 +354,18 @@ impl Service for Server {
         self.changed();
     }
 
+    /// The pager's request channel: a page of some file's VMO that nobody has supplied.
+    fn other_event(&mut self, key: u64, _observed: u32) {
+        if key == PAGER_KEY {
+            self.page_requests();
+            // (dirty pages are not dropped: if they hold the cache over its cap, write them back so the next request can drop clean ones)
+            if self.cache.over_cap() {
+                let _ = self.flush();
+                self.cache.trim(&mut self.kernel, None);
+            }
+        }
+    }
+
     fn next_deadline(&mut self) -> Option<u64> {
         self.dirty_since.map(|t| t + COMMIT_INTERVAL)
     }
@@ -202,6 +411,93 @@ impl Server {
             sys::handle_close(hs[0]);
             let _ = self.core.accounts().close(account);
         }
+    }
+
+    /// Serve the page requests the kernel has written (a bounded batch per wake-up, so that the connections are not starved).
+    fn page_requests(&mut self) {
+        for _ in 0..16 {
+            let mut b = [0u8; rt::abi::pager::REQUEST_BYTES];
+            let r = sys::channel_read(
+                self.kernel.requests,
+                b.as_mut_ptr(),
+                b.len(),
+                core::ptr::null_mut(),
+                0,
+            );
+            if r.status != 0 || r.a1 as usize != b.len() {
+                break;
+            }
+            let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            let (node, offset, kind) = (w(0), w(1), w(3));
+            if kind == rt::abi::pager::READ {
+                self.cache
+                    .serve(&mut self.kernel, &mut self.fs, node, offset / PAGE);
+                if self.cache.is_writable(node) {
+                    // (a notice for a store may have been lost to a full channel; the page was read by a mapper that may store: look at the interval's end)
+                    self.changed();
+                }
+            } else if kind == rt::abi::pager::WRITEBACK {
+                // a store went through a mapping of this file (a hint, sent once): the commit interval starts, and its writeback finds the pages
+                self.changed();
+            }
+        }
+    }
+
+    /// The pager, made at the first `GetVmo`: its request channel is watched on the port.
+    fn ensure_pager(&mut self) -> Result<(), i32> {
+        if self.kernel.pager != 0 {
+            return Ok(());
+        }
+        let r = sys::pager_create();
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        let b = sys::port_bind(
+            self.core.port(),
+            ch,
+            rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+            PAGER_KEY,
+        );
+        if b.status != 0 {
+            sys::handle_close(ch);
+            sys::handle_close(pager);
+            return Err(b.status);
+        }
+        self.kernel.pager = pager;
+        self.kernel.requests = ch;
+        Ok(())
+    }
+
+    /// `GetVmo` of file `node` of `len` bytes: the file's own VMO (made now if this is the first), a handle to it that reads and maps. The VMO
+    /// holds a reference to the node for as long as `fsd` lives, so a file that is unlinked while somebody maps it keeps its bytes (as on
+    /// every system that has mappings).
+    fn get_vmo(&mut self, node: NodeId, len: u64, writable: bool) -> Result<u64, i32> {
+        self.ensure_pager()?;
+        if !self.cache.has(node) {
+            self.fs.retain(node).map_err(|e| fstat(e, 0))?;
+            if let Err(e) = self
+                .cache
+                .open(&mut self.kernel, node, len, Status::Quota.code())
+            {
+                let _ = self.fs.release(node);
+                return Err(e.0);
+            }
+        }
+        let vmo = *self.kernel.vmos.get(&node).ok_or(Status::BadState.code())?;
+        if writable {
+            self.cache.set_writable(node);
+        }
+        let rights = if writable {
+            FILE_VMO_RIGHTS_RW
+        } else {
+            FILE_VMO_RIGHTS
+        };
+        let d = sys::handle_duplicate(vmo, rights);
+        if d.status != 0 {
+            return Err(d.status);
+        }
+        Ok(d.a1 as u64)
     }
 
     /// Does walking `comps` from `node` meet a symlink? A link in the middle always stops the walk; the last component only if
@@ -264,12 +560,46 @@ impl Server {
         }
     }
 
-    /// Make everything so far durable.
+    /// Write the dirty pages of every file's VMO to the file system (they are not durable until the next commit). The first error's status, 0 if
+    /// none: a page the file system would not take stays dirty and is tried again.
+    fn flush(&mut self) -> i32 {
+        match self.cache.writeback_all(&mut self.kernel, &mut self.fs) {
+            Ok(0) => 0,
+            Ok(_) => {
+                self.changed();
+                0
+            }
+            Err(e) => {
+                self.changed();
+                op_status(e)
+            }
+        }
+    }
+
+    /// `flush` for one file.
+    fn flush_file(&mut self, node: NodeId) -> i32 {
+        match self.cache.writeback(&mut self.kernel, &mut self.fs, node) {
+            Ok(0) => 0,
+            Ok(_) => {
+                self.changed();
+                0
+            }
+            Err(e) => op_status(e),
+        }
+    }
+
+    /// Make everything so far durable: the pages stored through mappings first, then the commit.
     fn sync(&mut self) -> i32 {
+        let wb = self.flush();
         match self.fs.commit() {
             Ok(()) => {
-                self.dirty_since = None;
-                0
+                // (a writeback that failed leaves its pages dirty: the next interval tries again)
+                self.dirty_since = if wb == 0 {
+                    None
+                } else {
+                    Some(sys::clock_get())
+                };
+                wb
             }
             Err(e) => {
                 // try again after the interval, not in a busy loop (review finding 3)
@@ -612,9 +942,9 @@ impl Server {
                     return self.send(key, txid, denied, 0, &[], None);
                 }
                 let st = self
-                    .fs
-                    .set_size(node, req.a)
-                    .map_or_else(|e| fstat(e, 0), |_| 0);
+                    .cache
+                    .set_size(&mut self.kernel, &mut self.fs, node, req.a)
+                    .map_or_else(op_status, |_| 0);
                 self.send(key, txid, st, 0, &[], None);
             }
             op::READ => {
@@ -625,6 +955,13 @@ impl Server {
                     return self.send(key, txid, status::BAD_REQUEST, 0, &[], None);
                 }
                 let len = req.b as usize;
+                // a mapping of this file may have stored to it: `read` sees those stores (the page cache is the file's newest bytes)
+                if self.cache.is_writable(node) {
+                    let st = self.flush_file(node);
+                    if st != 0 {
+                        return self.send(key, txid, st, 0, &[], None);
+                    }
+                }
                 match self.fs.read(node, req.a, len) {
                     Ok(data) => self.send(key, txid, 0, data.len() as u64, &data, None),
                     Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
@@ -635,9 +972,12 @@ impl Server {
                 if !need(pr::WRITE) {
                     return self.send(key, txid, denied, 0, &[], None);
                 }
-                match self.fs.write(node, req.a, req.payload) {
+                match self
+                    .cache
+                    .write(&mut self.kernel, &mut self.fs, node, req.a, req.payload)
+                {
                     Ok(n) => self.send(key, txid, 0, n as u64, &[], None),
-                    Err(e) => self.send(key, txid, fstat(e, 0), 0, &[], None),
+                    Err(e) => self.send(key, txid, op_status(e), 0, &[], None),
                 }
             }
             op::ATTR_SET => {
@@ -750,8 +1090,21 @@ impl Server {
                 }
             }
             op::GETVMO => {
-                // (a disk file has no VMO to give until the cache exists, FS-SPEC Q4)
-                self.send(key, txid, status::BAD_REQUEST, 0, &[], None)
+                if !need(pr::READ) {
+                    return self.send(key, txid, denied, 0, &[], None);
+                }
+                // A regular file has a VMO (the page cache, T316); a directory or a symlink has no bytes to map.
+                let len = match (self.fs.kind(node), self.fs.size(node)) {
+                    (Ok(Kind::File), Ok(len)) => len,
+                    (Err(e), _) | (_, Err(e)) => {
+                        return self.send(key, txid, fstat(e, 0), 0, &[], None)
+                    }
+                    _ => return self.send(key, txid, status::BAD_REQUEST, 0, &[], None),
+                };
+                match self.get_vmo(node, len, conn_rights & pr::WRITE != 0) {
+                    Ok(h) => self.send(key, txid, 0, 0, &len.to_le_bytes(), Some(h)),
+                    Err(st) => self.send(key, txid, st, 0, &[], None),
+                }
             }
             op::SYNC => {
                 let st = self.sync();
@@ -931,9 +1284,12 @@ impl Server {
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
-            if let Err(e) = self.fs.set_size(target, 0) {
+            if let Err(e) = self
+                .cache
+                .set_size(&mut self.kernel, &mut self.fs, target, 0)
+            {
                 self.close_conn(key);
-                return Err(fstat(e, 0));
+                return Err(op_status(e));
             }
         }
         Ok(kind_byte(kind))
@@ -1004,8 +1360,19 @@ pub fn app_main() -> i32 {
     if p.status != 0 {
         return 7;
     }
+    let cache_pages = env
+        .var(b"CACHE_PAGES")
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(CACHE_PAGES);
     let mut server = Server {
         fs,
+        cache: Cache::new(cache_pages, CACHE_FILES),
+        kernel: Kernel {
+            pager: 0,
+            requests: 0,
+            vmos: alloc::collections::BTreeMap::new(),
+        },
         core: Core::new(p.a1 as u64, POOL, file::MAX_MESSAGE, 1, HOLD_TIMEOUT),
         dirty_since: None,
         clock,
@@ -1058,7 +1425,7 @@ pub fn app_main() -> i32 {
         let _ = sys::channel_write(r, b"r".as_ptr(), 1, core::ptr::null(), 0);
     }
     let code = service::run(&mut server);
-    // the last client has gone: leave the volume committed
-    let _ = server.fs.commit();
+    // the last client has gone: leave the volume committed (the pages stored through mappings first)
+    let _ = server.sync();
     code
 }

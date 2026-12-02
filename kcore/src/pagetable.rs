@@ -473,8 +473,9 @@ impl<F: PageTableFormat> PageTable<F> {
         Ok(())
     }
 
-    /// Map a large page: `level` 1 (2 MiB) or 2 (1 GiB) in Sv39, `va` and `pfn` aligned to its span. Kernel use only (user mappings stay 4 KiB:
-    /// `AddressSpace` never calls it). Allocates the tables above it as needed; if it cannot, nothing changes. A table or a leaf already in
+    /// Map a large page: `level` 1 (2 MiB) or 2 (1 GiB) in Sv39, `va` and `pfn` aligned to its span. The kernel's own (the direct map) and, since T318,
+    /// a user mapping of a LARGE VMO at level 1 (`AddressSpace::fault_map`: a user leaf may be a block, and `unmap_keep_leaf` and `protect_leaf` take it
+    /// off or change it whole). Allocates the tables above it as needed; if it cannot, nothing changes. A table or a leaf already in
     /// the slot is refused (`HugeConflict` for a table with smaller pages under it, `AlreadyMapped` for a leaf). Level 0 is `map`.
     #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: the slot is a table frame plus index * 8 with index < 512; level stays between the leaf level and the top level; the fresh frames were reserved by the free-count check
     pub fn map_large<M: PhysMem>(
@@ -499,8 +500,8 @@ impl<F: PageTableFormat> PageTable<F> {
             return Err(MapError::NonCanonical);
         }
         perms.validate()?;
-        if perms.user {
-            return Err(MapError::BadPerms); // large pages are the kernel's (KERNEL-V1-SPEC section 1: none for user mappings)
+        if perms.user && level != 1 {
+            return Err(MapError::BadPerms); // (a user mapping's large page is 2 MiB: a gigabyte is the kernel's, T318)
         }
         let mut table = self.root;
         let mut l = F::LEVELS - 1;
@@ -620,6 +621,106 @@ impl<F: PageTableFormat> PageTable<F> {
         None
     }
 
+    /// Take off the leaf that covers `va` at whatever level it is (a 4 KiB page, or a block a LARGE mapping made, T318): the frame the leaf names (the
+    /// block's first), its permissions and its level; the tables stay. `va` may be any address of the leaf. `None` when nothing is mapped there.
+    /// The caller drops a reference on each of the `1 << (9 * level)` frames and notes the leaf's first address in its batch (`leaf_base`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot is a table frame plus index * 8 with index < 512; level decreases only while above 0
+    pub fn unmap_keep_leaf<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+    ) -> Option<(Pfn, Perms, u32)> {
+        if !va.is_multiple_of(PAGE_SIZE) || !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (0..F::LEVELS).rev() {
+            let slot = (table << 12) + index(va, level) * 8;
+            let pte = mm.mem.read_u64(slot);
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                mm.mem.write_u64(slot, 0);
+                return Some((F::pfn_of(pte), F::perms_of(pte), level));
+            }
+            if level == 0 {
+                return None;
+            }
+            table = F::pfn_of(pte);
+        }
+        None
+    }
+
+    /// `protect` for the leaf that covers `va` at whatever level (T318): the permissions change in place, the frames stay. Returns the old
+    /// permissions and the leaf's level, or `None` if nothing is mapped there.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `unmap_keep_leaf`
+    pub fn protect_leaf<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        perms: Perms,
+    ) -> Option<(Perms, u32)> {
+        if perms.validate().is_err() {
+            debug_assert!(false, "protect to permissions no entry can hold: {perms:?}");
+            return None;
+        }
+        if !va.is_multiple_of(PAGE_SIZE) || !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (0..F::LEVELS).rev() {
+            let slot = (table << 12) + index(va, level) * 8;
+            let pte = mm.mem.read_u64(slot);
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                let entry = if level == 0 {
+                    F::leaf_entry(F::pfn_of(pte), perms)
+                } else {
+                    F::block_entry(F::pfn_of(pte), perms, level)
+                };
+                mm.mem.write_u64(slot, entry);
+                return Some((F::perms_of(pte), level));
+            }
+            if level == 0 {
+                return None;
+            }
+            table = F::pfn_of(pte);
+        }
+        None
+    }
+
+    /// The level of the leaf that covers `va`, `None` if none does (0 for a 4 KiB page, 1 for 2 MiB).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `unmap_keep_leaf`
+    pub fn leaf_level<M: PhysMem>(&self, mm: &Mm<M>, va: u64) -> Option<u32> {
+        if !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (0..F::LEVELS).rev() {
+            let pte = mm.mem.read_u64((table << 12) + index(va, level) * 8);
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                return Some(level);
+            }
+            if level == 0 {
+                return None;
+            }
+            table = F::pfn_of(pte);
+        }
+        None
+    }
+
+    /// The first address of the leaf of `level` that covers `va`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: level < 4, so the shift is at most 48
+    pub const fn leaf_base(va: u64, level: u32) -> u64 {
+        va & !((PAGE_SIZE << (9 * level)) - 1)
+    }
+
     /// The level of the first entry on `va`'s walk that is not valid: the tables below it (that many, one per level) are missing. 0 when the walk reaches
     /// the level-0 table, or a leaf is in the way (nothing to build: a map there fails by itself).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the slot is a table frame plus index * 8 with index < 512; the level decreases only while above 0
@@ -649,13 +750,28 @@ impl<F: PageTableFormat> PageTable<F> {
     /// each counted once (T297: a region's tables are charged exactly and built when it is mapped).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the range was checked against the address space; levels are below MAX_LEVELS
     pub fn tables_missing<M: PhysMem>(&self, mm: &Mm<M>, va: u64, pages: u64) -> u64 {
+        self.tables_missing_by(mm, va, pages, &|_| false)
+    }
+
+    /// `tables_missing` where the 2 MiB slots `leaf_slot` names (it is given a slot's first address) are mapped by block leaves of level 1, which need
+    /// the tables above the level-0 table and not that one (T318: a LARGE mapping's pages are reached through level-1 leaves).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `tables_missing`
+    pub fn tables_missing_by<M: PhysMem>(
+        &self,
+        mm: &Mm<M>,
+        va: u64,
+        pages: u64,
+        leaf_slot: &dyn Fn(u64) -> bool,
+    ) -> u64 {
         let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
         let mut counted = [u64::MAX; MAX_LEVELS];
         let mut n = 0u64;
         let mut block = va & !(Self::table_span(0) - 1);
         while block < end {
             let missing = self.missing_below(mm, block.max(va));
-            for level in 0..missing {
+            // (a block leaf's slot has no level-0 table: the walk stops at level 1)
+            let lowest = u32::from(leaf_slot(block));
+            for level in lowest..missing {
                 let base = block & !(Self::table_span(level) - 1);
                 if counted[level as usize] != base {
                     counted[level as usize] = base;
@@ -679,7 +795,19 @@ impl<F: PageTableFormat> PageTable<F> {
         va: u64,
         pages: u64,
     ) -> Result<u64, MapError> {
-        let want = self.tables_missing(mm, va, pages);
+        self.build_tables_by(mm, va, pages, &|_| false)
+    }
+
+    /// `build_tables` where the 2 MiB slots `leaf_slot` names are mapped by block leaves, which have no level-0 table (`tables_missing_by`).
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `build_tables`
+    pub fn build_tables_by<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        pages: u64,
+        leaf_slot: &dyn Fn(u64) -> bool,
+    ) -> Result<u64, MapError> {
+        let want = self.tables_missing_by(mm, va, pages, leaf_slot);
         if want > 0 && (mm.db.free_count() as u64) < want {
             return Err(MapError::NoMemory);
         }
@@ -690,6 +818,7 @@ impl<F: PageTableFormat> PageTable<F> {
             let at = block.max(va);
             let mut table = self.root;
             let mut level = F::LEVELS - 1;
+            let floor = u32::from(leaf_slot(block));
             loop {
                 let slot = (table << 12) + index(at, level) * 8;
                 let pte = mm.mem.read_u64(slot);
@@ -701,7 +830,8 @@ impl<F: PageTableFormat> PageTable<F> {
                     level -= 1;
                     continue;
                 }
-                if level == 0 {
+                // (a block leaf's slot stops at level 1: the entry there is the leaf's, to be written by the fault)
+                if level == floor {
                     break;
                 }
                 let fresh = mm.db.alloc().expect("free count was checked");

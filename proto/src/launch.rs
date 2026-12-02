@@ -24,12 +24,34 @@ pub const MAX_IMAGE: u64 = 4 * 1024 * 1024;
 pub const MAX_HANDLES: usize = 1 + startup::MAX_HANDLES;
 pub const HEADER: usize = 28;
 
+/// The most processes a program's job may hold, and what it holds when the request names no count (OD247). A session profile may lower a program's
+/// allowance, never raise it; the launcher clamps what it is asked for to this.
+pub const MAX_PROCESSES: u16 = 256;
+
+/// The allowance of a program: the lower of its own (a profile entry's `processes`; none is the default) and the asker's, if a program is
+/// starting it (OD118's rule: a child holds no more than the program that started it).
+pub fn allowance(own: Option<u16>, asker: Option<u16>) -> u16 {
+    let own = own.unwrap_or(MAX_PROCESSES).clamp(1, MAX_PROCESSES);
+    own.min(asker.unwrap_or(MAX_PROCESSES))
+}
+
+/// The process limit of the job the launcher makes for a request that names `n` (0: the default).
+pub fn clamp_processes(n: u16) -> u16 {
+    if n == 0 {
+        MAX_PROCESSES
+    } else {
+        n.min(MAX_PROCESSES)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spawn<'a> {
     pub txid: u32,
     /// Where the ELF file starts in the image VMO, and its length.
     pub image_offset: u64,
     pub image_len: u64,
+    /// How many processes the program's job allows (OD247); 0: the default, `MAX_PROCESSES`. The launcher clamps it to `MAX_PROCESSES`.
+    pub processes: u16,
     /// The encoded startup message for the child (`startup::Startup::encode`).
     pub startup: &'a [u8],
 }
@@ -54,7 +76,7 @@ impl Spawn<'_> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.txid.to_le_bytes());
         out.extend_from_slice(&OP_SPAWN.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.processes.to_le_bytes());
         out.extend_from_slice(&self.image_offset.to_le_bytes());
         out.extend_from_slice(&self.image_len.to_le_bytes());
         out.extend_from_slice(&(self.startup.len() as u32).to_le_bytes());
@@ -67,7 +89,7 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
     if b.len() < HEADER {
         return Err(LaunchError::TooShort);
     }
-    if rd_u16(b, 4) != Some(OP_SPAWN) || rd_u16(b, 6) != Some(0) {
+    if rd_u16(b, 4) != Some(OP_SPAWN) {
         return Err(LaunchError::BadOp);
     }
     let image_offset = rd_u64(b, 8).ok_or(LaunchError::TooShort)?;
@@ -86,6 +108,7 @@ pub fn decode_spawn(b: &[u8]) -> Result<Spawn<'_>, LaunchError> {
         txid: rd_u32(b, 0).ok_or(LaunchError::TooShort)?,
         image_offset,
         image_len,
+        processes: rd_u16(b, 6).ok_or(LaunchError::TooShort)?,
         startup: &b[HEADER..],
     })
 }

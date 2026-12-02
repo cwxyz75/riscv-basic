@@ -291,7 +291,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
-        VmoError::HasChildren => Status::BadState,
+        VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::Busy => Status::ShouldWait,
@@ -310,7 +310,8 @@ fn range_window(
 ) -> Result<(u64, u64, Option<u64>), Status> {
     let size = vmos.pages(id).ok_or(Status::BadHandle)?;
     if n == nr::VMO_DECOMMIT {
-        if vmos.kind(id) != Some(kcore::aspace::VmoKind::Plain) {
+        // (a LARGE VMO's blocks are fixed for its life, T318)
+        if vmos.kind(id) != Some(kcore::aspace::VmoKind::Plain) || vmos.is_large(id) {
             return Err(Status::NotSupported);
         }
         let (offset, len) = (a[1], a[2]);
@@ -347,15 +348,31 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<Option<RangeCall>, Status> {
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), Rights::WRITE)?;
+    // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
+    // and never the second)
+    let need = Rights(Rights::WRITE.0 | Rights::RESIZE.0);
+    let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
-    // (a VMO with children cannot change size: refused before anything is unmapped)
-    if new_size.is_some() && f.vmos.has_children(id) {
+    // (a VMO with children may grow, since a child's window was fixed when it was made and a growth adds nothing to it, but not shrink, since a child
+    // may still read the pages that would go: refused before anything is unmapped)
+    if new_size.is_some() && count > 0 && f.vmos.has_children(id) {
         return Err(Status::BadState);
     }
+    range_start(c.procs, f, id, (first, count), new_size)
+}
+
+/// `vmo_range_begin`'s last part: the check of strangers' mappings and the store's `range_begin`. A frame of its own (KT13).
+#[inline(never)]
+fn range_start<M: PhysMem>(
+    procs: &ProcTable,
+    f: kcore::vmofam::Sec<'_, M>,
+    id: u64,
+    (first, count): (u64, u64),
+    new_size: Option<u64>,
+) -> Result<Option<RangeCall>, Status> {
     if count > 0 {
-        range_strangers(c.procs, f.vmos, id, (first, count), new_size.is_some())?;
+        range_strangers(procs, f.vmos, id, (first, count), new_size.is_some())?;
     }
     match f
         .vmos
@@ -370,7 +387,8 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
 /// V1 (INVARIANTS): a process of another job than the VMO's holds its mapping on the promise that touching it never ends it; taking pages from
 /// under such a mapping would break that when a touch past a new end, or of a page of a RESERVE or pager's VMO that goes, is a fault. An ordinary
 /// VMO that is only decommitted is paid for whole and keeps its charge (its pages read as zeros and fault in again), so the promise holds without
-/// the check (OD192). The holder's own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
+/// the check (OD192), and a pager's VMO that is only decommitted makes the next touch a request to the pager, charged to nobody (OD234). The holder's
+/// own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
 #[inline(never)]
 fn range_strangers(
     procs: &ProcTable,
@@ -380,7 +398,10 @@ fn range_strangers(
     resizing: bool,
 ) -> Result<(), Status> {
     let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
-    if (resizing || vmos.is_tracked(id))
+    // (OD234, T317: a pager's VMO may be decommitted or shrunk under a stranger's mapping: the next touch of a page that is still inside is a request
+    // to the pager, charged to nobody, and a touch past the new end is a fault, as a file's mapping past its end is, V4's pager exemption)
+    if !vmos.is_pager(id)
+        && (resizing || vmos.is_tracked(id))
         && vmos.maps_other_job(id, first, count, vmo_job, &|o| procs.get(&o).map(|p| p.job))
     {
         return Err(Status::BadState);
@@ -551,7 +572,12 @@ fn vmo_range_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, n: usize, a: [u
         }
     };
     let f = c.mem.fam(call.id);
-    f.vmos.range_end(f.mm, f.jobs, call.id, r.is_ok());
+    let kept = f.vmos.range_end(f.mm, f.jobs, call.id, r.is_ok());
+    // (T317: a pager's VMO kept its dirty pages: the rest went, and the call says BAD_STATE)
+    let r = match r {
+        Ok(()) if kept => Err(Status::BadState),
+        r => r,
+    };
     r.map(|()| (None, None)).map_err(e)
 }
 
@@ -767,6 +793,8 @@ pub struct TablePlan {
     /// The target space's `prune_gen` when the slices were last known to be whole: a table freed since (by an unmap or the undo of another plan, while
     /// the lock was let go) may have been one of this plan's.
     pub gen: u32,
+    /// For a mapping of a LARGE VMO (T318): where block leaves go, so that the slices build no level-0 table under them.
+    pub geo: Option<kcore::aspace::LargeGeo>,
 }
 
 /// `tables_prepare` for `process_clone_region`: the plan if the region is large and the call will get as far as mapping it. A frame of its own (KT13).
@@ -785,6 +813,13 @@ fn clone_plan<M: PhysMem, X: Machine>(
             done: 0,
             placed: None,
             gen: 0,
+            geo: fam_large_geo(
+                &mut *c.mem,
+                cl.region.vmo,
+                cl.vaddr,
+                cl.region.pages,
+                cl.region.vmo_page,
+            ),
         }),
         _ => None,
     }
@@ -820,7 +855,7 @@ fn map_plan<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
-    let Some((tpid, anywhere)) = map_plan_check(c, a) else {
+    let Some((tpid, anywhere, large)) = map_plan_check(c, a) else {
         return Ok(None);
     };
     let pages = a[4] / 4096;
@@ -830,7 +865,7 @@ fn map_plan<M: PhysMem, X: Machine>(
     let PCtx { procs, machine, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let start = if anywhere {
-        map_place(target, &mut **machine, a[4])?
+        map_place(target, &mut **machine, a[4], large.then_some(a[3] / 4096))?
     } else {
         a[2]
     };
@@ -846,6 +881,7 @@ fn map_plan<M: PhysMem, X: Machine>(
         done: 0,
         placed: anywhere.then_some(start),
         gen: 0,
+        geo: large.then_some(kcore::aspace::LargeGeo::new(start, pages, a[3] / 4096)),
     }))
 }
 
@@ -855,11 +891,12 @@ fn map_plan<M: PhysMem, X: Machine>(
 fn map_plan_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
-) -> Option<(u64, bool)> {
+) -> Option<(u64, bool, bool)> {
     let (tpid, vid, _, _) = map_handles(c.objs, c.procs, c.me, a).ok()?;
     ready_target(c.procs, c.mem.jobs(), tpid).ok()?;
-    let (anywhere, _) = map_flags(c.mem.fam(vid).vmos, vid, a).ok()?;
-    Some((tpid, anywhere))
+    let vmos = c.mem.fam(vid).vmos;
+    let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
+    Some((tpid, anywhere, vmos.is_large(vid)))
 }
 
 /// Build the next slice of `plan`'s page tables (charged to its job as they are built): whether all are built. `Err`: the job's limit (QUOTA), the machine's
@@ -883,7 +920,14 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     target
         .aspace
         .held_mut()
-        .reserve_tables(mm, jobs, plan.job, plan.start + plan.done * 4096, take)
+        .reserve_tables_geo(
+            mm,
+            jobs,
+            plan.job,
+            plan.start + plan.done * 4096,
+            take,
+            plan.geo,
+        )
         .map_err(region_status)?;
     plan.done += take;
     Ok(plan.done >= plan.pages)
@@ -908,7 +952,11 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
         if let Ok(cl) = clone_check(c.objs, c.procs, &mut *c.mem, c.me, a, snapshot) {
-            return cl.region.pages == plan.pages && cl.vaddr == plan.start;
+            // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
+            let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
+            return cl.region.pages == plan.pages
+                && cl.vaddr == plan.start
+                && fam_large_geo(&mut *c.mem, vmo, cl.vaddr, cl.region.pages, page) == plan.geo;
         }
     }
     true
@@ -1159,7 +1207,6 @@ fn replace_swap<M: PhysMem, X: Machine>(
     if space.refaults() != call.seen || call.cursor < call.end {
         return None;
     }
-    let pages = (call.end - call.start) / 4096;
     let fam = match space.replace_prepare_in(
         &mut **mem,
         (call.start, call.end - call.start, call.token),
@@ -1171,8 +1218,7 @@ fn replace_swap<M: PhysMem, X: Machine>(
     };
     // (T297, OD201: the tables the new region is touched through, built and charged after every check and before anything of the swap, all or
     // nothing; a large mapping's were built in slices before the call began, and only a table a sibling's unmap freed since is missing)
-    let (jobs, mm) = mem.jobs_mm();
-    if let Err(x) = space.reserve_tables(mm, jobs, job, call.start, pages) {
+    if let Err(x) = replace_tables(space, &mut **mem, job, call, (vid, vmo_page)) {
         space.replace_unprepare_in(&mut **mem, vid, fam);
         return Some(Err(region_status(x)));
     }
@@ -1184,6 +1230,37 @@ fn replace_swap<M: PhysMem, X: Machine>(
         (perms, max_perms),
     );
     Some(Ok(()))
+}
+
+/// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > start, both checked by the begin
+#[inline(never)]
+fn replace_tables<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    job: JobId,
+    call: &ReplaceCall,
+    (vid, vmo_page): (u64, u64),
+) -> Result<(), kcore::aspace::RegionError> {
+    let pages = (call.end - call.start) / 4096;
+    let geo = mem
+        .fam(vid)
+        .vmos
+        .large_geo(vid, call.start, pages, vmo_page);
+    let (jobs, mm) = mem.jobs_mm();
+    space.reserve_tables_geo(mm, jobs, job, call.start, pages, geo)
+}
+
+/// Where block leaves go in a mapping of VMO `vid` (T318); a frame of its own (KT13).
+#[inline(never)]
+fn fam_large_geo<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vid: u64,
+    start: u64,
+    pages: u64,
+    vmo_page: u64,
+) -> Option<kcore::aspace::LargeGeo> {
+    mem.fam(vid).vmos.large_geo(vid, start, pages, vmo_page)
 }
 
 /// A replacement refused or given up: the old regions as they were (`AddressSpace::replace_abort_in`). A target that is gone has nothing to put back.
@@ -1422,24 +1499,38 @@ pub fn place_anywhere(
     random_below: &mut dyn FnMut(u64) -> u64,
     aspace: &AddressSpace,
     bytes: u64,
+    phase: Option<u64>,
 ) -> Option<u64> {
     const LO: u64 = abi::user::MAP_ARENA_BASE;
+    const BLOCK: u64 = kcore::aspace::BLOCK_BYTES;
     let hi = abi::user::STACK_ARENA_BASE;
-    if bytes > hi - LO {
+    // (T318: for a LARGE VMO mapped from page `phase` of it, a place whose page number is congruent to `phase` modulo a block, so that the mapping's whole
+    // blocks are 2 MiB leaves; the gap searched is a block longer, and the place is the first such address inside it)
+    let slack = if phase.is_some() { BLOCK } else { 0 };
+    if bytes.saturating_add(slack) > hi - LO {
         return None;
     }
-    let slots = (hi - LO - bytes) / 4096 + 1;
+    let fit = |at: u64| match phase {
+        // (the first address at or above `at` with the page number's residue `p` modulo a block)
+        Some(p) => {
+            let want = (p % kcore::aspace::BLOCK_PAGES) * 4096;
+            at + (want + BLOCK - at % BLOCK) % BLOCK
+        }
+        None => at,
+    };
+    let slots = (hi - LO - bytes - slack) / 4096 + 1;
     // eight random positions first; then the first gap that fits from a random start, wrapping once
     for _ in 0..8 {
-        let at = LO + random_below(slots) * 4096;
+        let at = fit(LO + random_below(slots) * 4096);
         if !aspace.has_region_in(at, at + bytes) {
             return Some(at);
         }
     }
     let from = LO + random_below(slots) * 4096;
     aspace
-        .find_gap(LO, hi, bytes, from)
-        .or_else(|| aspace.find_gap(LO, hi, bytes, LO))
+        .find_gap(LO, hi, bytes + slack, from)
+        .or_else(|| aspace.find_gap(LO, hi, bytes + slack, LO))
+        .map(fit)
 }
 
 fn resolve_map_args(
@@ -1578,6 +1669,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
+        nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         // `process_info(process, which)`: 0 the exit code of an ended process (BAD_STATE while it runs), 1 the CPU nanoseconds its threads have
         // run, ended and live (needs INSPECT, works while it runs; AB6)
@@ -1599,8 +1691,28 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         _ => return None,
     };
 
-    cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
+    // (a call that holds no address space leaves the sync to the kernel's own, which takes every space's lock first: the sync reaches all of them, and
+    // another hart's copy may have set the flag at any moment)
+    if !call_holds_no_space(n) {
+        cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
+    }
     Some(r.map_err(e))
+}
+
+/// The calls of `proc_call` that touch no address space, so the kernel runs them with none of the address-space locks held (`kernel::user::calls`):
+/// they read and change the process table and the handle tables only. They must not run `cow_sync`, which reaches every space (`held_mut` panics
+/// without the lock: a hart that took a copy-on-write fault meanwhile set the flag, and a call of these found it set).
+pub fn call_holds_no_space(n: usize) -> bool {
+    matches!(
+        n,
+        nr::PROCESS_SELF
+            | nr::JOB_ROOT
+            | nr::RESOURCE_ROOT
+            | nr::DEBUG_ROOT
+            | nr::PROCESS_CLONE_HANDLES
+            | nr::PROCESS_INFO
+            | nr::THREAD_INFO
+    )
 }
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).
@@ -1615,19 +1727,10 @@ fn process_map<M: PhysMem, X: Machine>(
     let (tpid, vid, max_perms, caller_job) = map_handles(c.objs, c.procs, c.me, a)?;
     ready_target(c.procs, c.mem.jobs(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        ..
-    } = c;
+    let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
+    let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let length = a[4];
-    let vaddr = if anywhere {
-        map_place(target, &mut **machine, length)?
-    } else {
-        a[2]
-    };
     map_commit(
         target,
         mem,
@@ -1651,14 +1754,45 @@ fn map_handles(
     Ok((tpid, vid, max_perms, caller.job))
 }
 
+/// For an ANYWHERE mapping of a LARGE VMO `vid` from byte `offset`: the first page it maps, so that it is placed where its address and its offset
+/// agree modulo a block (T318). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a division by a constant
+#[inline(never)]
+fn large_phase<M: PhysMem>(mem: &mut dyn MemAccess<M>, vid: u64, offset: u64) -> Option<u64> {
+    mem.fam(vid).vmos.is_large(vid).then_some(offset / 4096)
+}
+
+/// Where `process_map`'s mapping goes: the address asked for, or for ANYWHERE the place chosen (`map_place`, with the phase of a LARGE VMO). A frame
+/// of its own (KT13).
+#[inline(never)]
+fn map_vaddr<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    tpid: u64,
+    (anywhere, vid): (bool, u64),
+    a: &[u64; 6],
+) -> Result<u64, Status> {
+    if !anywhere {
+        return Ok(a[2]);
+    }
+    let phase = large_phase(&mut *c.mem, vid, a[3]);
+    let target = c.procs.get(&tpid).ok_or(Status::BadState)?;
+    map_place(target, &mut *c.machine, a[4], phase)
+}
+
 /// Where an ANYWHERE mapping of `length` bytes goes in `target` (at random among the places that fit in the mapping arena: MM7). NO_MEMORY:
 /// none fits.
 #[inline(never)]
-fn map_place<X: Machine>(target: &Process, machine: &mut X, length: u64) -> Result<u64, Status> {
+fn map_place<X: Machine>(
+    target: &Process,
+    machine: &mut X,
+    length: u64,
+    phase: Option<u64>,
+) -> Result<u64, Status> {
     place_anywhere(
         &mut |n| machine.random_below(n),
         target.aspace.held_ref(),
         length,
+        phase,
     )
     .ok_or(Status::NoMemory)
 }
@@ -1728,7 +1862,6 @@ fn map_commit<M: PhysMem>(
     // charged, exactly (T297, OD192: a touch needs no frame for one). The order matters: nothing can fail after a table is built, so a table that was
     // never reachable is never freed, and no hart can have cached a walk through it (TLB2). A large mapping's tables were built in slices before this
     // call, and are undone (with a shootdown) in slices if it fails: `tables_step`.
-    let job = target.job;
     target
         .aspace
         .held_mut()
@@ -1751,25 +1884,41 @@ fn map_commit<M: PhysMem>(
         });
     }
     if !prebuilt {
-        if let Err(x) =
-            target
-                .aspace
-                .held_mut()
-                .reserve_tables(f.mm, f.jobs, job, vaddr, length / 4096)
-        {
-            // (the region was just made: no page of it is mapped, and unmapping it gives back its record)
-            let _ = target
-                .aspace
-                .held_mut()
-                .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
-            return Err(region_status(x));
-        }
+        map_tables(target, mem, (vid, vaddr, offset, length))?;
     }
     // a mapping that touches one of the same VMO with the same permissions becomes part of it (fewer regions)
     target
         .aspace
         .held_mut()
         .merge_near_in(mem, vaddr, vaddr + length);
+    Ok(())
+}
+
+/// The page tables of a mapping `map_commit` just made, charged exactly; a refusal takes the mapping away again. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: vaddr + length and offset + length were checked against the user limit and the VMO's size
+#[inline(never)]
+fn map_tables<M: PhysMem>(
+    target: &mut Process,
+    mem: &mut dyn MemAccess<M>,
+    (vid, vaddr, offset, length): (u64, u64, u64, u64),
+) -> Result<(), Status> {
+    let job = target.job;
+    let f = mem.fam(vid);
+    let geo = f.vmos.large_geo(vid, vaddr, length / 4096, offset / 4096);
+    if let Err(x) =
+        target
+            .aspace
+            .held_mut()
+            .reserve_tables_geo(f.mm, f.jobs, job, vaddr, length / 4096, geo)
+    {
+        // (the region was just made: no page of it is mapped, and unmapping it gives back its record)
+        let _ = target
+            .aspace
+            .held_mut()
+            .unmap_region(f.mm, f.vmos, f.jobs, vaddr);
+        return Err(region_status(x));
+    }
     Ok(())
 }
 
@@ -1789,9 +1938,10 @@ fn map_admit<M: PhysMem>(
     // into a child stays lazy.
     let f = mem.fam(vid);
     let vmo_job = f.vmos.job_of(vid);
+    // (OD234: a pager's VMO is admitted whatever is committed, and a read-only child counts as committed: neither charges the stranger's touch to anyone)
     if vmo_job != Some(caller_job)
         && vmo_job != Some(target_job)
-        && !f.vmos.is_committed(vid, offset / 4096, length / 4096)
+        && !f.vmos.stranger_may_map(vid, offset / 4096, length / 4096)
     {
         return Err(Status::BadState);
     }
@@ -1802,33 +1952,34 @@ fn map_admit<M: PhysMem>(
     Ok(())
 }
 
-/// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
+/// The `flags` of `vmo_create_child`: exactly one of SNAPSHOT and PRIVATE, and only PRIVATE may carry WRITABLE (OD235 (2)); the mode, and whether the child
+/// is writable whatever the source handle's rights.
 #[inline(never)]
-fn vmo_create_child<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    use kcore::aspace::{ChildMode, VmoError};
-    let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
-    let mode = match flags {
-        abi::child_flags::SNAPSHOT => ChildMode::Snapshot,
-        abi::child_flags::PRIVATE => ChildMode::Private,
-        _ => return Err(Status::InvalidArgs),
-    };
-    if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
-        return Err(Status::InvalidArgs);
+fn child_mode_of(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status> {
+    use kcore::aspace::ChildMode;
+    match flags {
+        abi::child_flags::SNAPSHOT => Ok((ChildMode::Snapshot, false)),
+        abi::child_flags::PRIVATE => Ok((ChildMode::Private, false)),
+        f if f == abi::child_flags::PRIVATE | abi::child_flags::WRITABLE => {
+            Ok((ChildMode::Private, true))
+        }
+        _ => Err(Status::InvalidArgs),
     }
-    let (id, job, caller_job, writable) =
-        child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
-    // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
+}
+
+/// The prepare step of `vmo_create_child`: the child's record and its charge, the source untouched (a frame of its own: KT13).
+#[inline(never)]
+fn child_prepare<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    id: u64,
+    (first, pages): (u64, u64),
+    job: JobId,
+    (mode, writable): (kcore::aspace::ChildMode, bool),
+) -> Result<u64, Status> {
+    use kcore::aspace::VmoError;
     let f = c.mem.fam(id);
-    f.vmos.reserve_n(2)?;
-    // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size)
-    let child = f
-        .vmos
-        .child_prepare_as(f.jobs, id, offset / 4096, bytes / 4096, job, mode, writable)
+    f.vmos
+        .child_prepare_as(f.jobs, id, first, pages, job, mode, writable)
         .map_err(|x| match x {
             VmoError::Gone => Status::BadHandle,
             VmoError::JobMismatch => Status::AccessDenied,
@@ -1838,15 +1989,55 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
             VmoError::Quota => Status::Quota,
             VmoError::Busy => Status::ShouldWait,
             _ => Status::InvalidArgs,
-        })?;
-    let handle = child_publish(
+        })
+}
+
+/// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
+#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
+// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
+#[inline(never)]
+fn vmo_create_child<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
+    let (mode, force_writable) = child_mode_of(flags)?;
+    if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let (id, job, caller_job, writable) =
+        child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
+    // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
+    // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
+    let writable = writable || force_writable;
+    // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
+    c.mem.fam(id).vmos.reserve_n(2)?;
+    // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size, unless PRIVATE | WRITABLE asked for
+    // a writable one: OD235 Q2 (a), T315)
+    let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
+    child_publish(
         c,
         caller_job,
         child,
         (id, offset / 4096, bytes / 4096),
-        (mode, writable),
-    )?;
-    Ok((Some(handle), None))
+        (mode, writable, a[0]),
+    )
+    .map(|handle| (Some(handle), None))
+}
+
+/// The rights of the handle `vmo_create_child` returns, from the source handle's `src` and whether the child is writable (OD213 (9): the child of a source
+/// handle without WRITE gets the VMO rights without WRITE and COMMIT, and rights only shrink, so no handle to it can ever write or commit it; T326, OD241:
+/// and RESIZE only if the source handle had it, as a duplicate would, and never on a read-only child). A frame of its own (KT13).
+#[inline(never)]
+fn child_rights(src: Rights, writable: bool) -> Rights {
+    let mut rights = Rights::VMO.0;
+    if !writable {
+        rights &= !(Rights::WRITE.0 | Rights::COMMIT.0 | Rights::RESIZE.0);
+    }
+    if !src.contains(Rights::RESIZE) {
+        rights &= !Rights::RESIZE.0;
+    }
+    Rights(rights)
 }
 
 /// The end of `vmo_create_child`: the child's object and the caller's handle to it (without them the child goes again), then the child attached
@@ -1857,7 +2048,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     caller_job: JobId,
     child: u64,
     (id, first, pages): (u64, u64, u64),
-    (mode, writable): (kcore::aspace::ChildMode, bool),
+    (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
 ) -> Result<u64, Status> {
     let PCtx {
         objs,
@@ -1868,13 +2059,13 @@ fn child_publish<M: PhysMem, X: Machine>(
     } = c;
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     let f = mem.fam(id);
-    // (OD213 (9): the child of a source handle without WRITE gets the VMO rights without WRITE and COMMIT; rights only shrink, so no handle to it
-    // can ever write or commit it)
-    let rights = if writable {
-        Rights::VMO
-    } else {
-        Rights(Rights::VMO.0 & !(Rights::WRITE.0 | Rights::COMMIT.0))
-    };
+    let rights = child_rights(
+        caller
+            .handles
+            .get(Handle(source))
+            .map_or(Rights::NONE, |e| e.rights),
+        writable,
+    );
     let handle = match ipc::vmo_object_create_with(
         objs,
         &mut caller.handles,
@@ -1898,8 +2089,8 @@ fn child_publish<M: PhysMem, X: Machine>(
     Ok(handle.0)
 }
 
-/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and whether
-/// the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
+/// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
+/// whether the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
 /// SNAPSHOT's pages never change payer (COW2), and are refused while a process of another job maps the source (V1: that mapping was made on the
 /// promise that a write never fails on the VMO's job; a SNAPSHOT would make its next write a copy charged to that job). A frame of its own (KT13).
 #[inline(never)]
@@ -1955,6 +2146,84 @@ fn process_clone_region<M: PhysMem, X: Machine>(
     let cl = clone_check(c.objs, c.procs, &mut *c.mem, c.me, a, snapshot)?;
     clone_do(c, &cl, prebuilt)?;
     Ok((None, None))
+}
+
+/// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
+/// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
+/// same object in the target as in the source (as NT's inherited handles do). MANAGE on both processes (resolved in the caller's table), both running,
+/// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
+/// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
+/// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs the object lock (the
+/// two tables and the registry) and the job ledger, like `handle_duplicate` and a transfer; no address space.
+#[inline(never)]
+fn process_clone_handles<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let PCtx {
+        objs,
+        procs,
+        mem,
+        me,
+        ..
+    } = c;
+    let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
+    // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
+    // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
+    let own = procs.get(&tpid).and_then(|t| t.obj);
+    let plan = procs
+        .get(&spid)
+        .ok_or(Status::BadState)?
+        .handles
+        .clone_plan(own)?;
+    let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
+    let jobs = mem.jobs();
+    target
+        .handles
+        .install_clone(objs, plan, |n| {
+            jobs.charge(job, kcore::job::Resource::KernelBytes, n)
+                .map_err(crate::job_status)
+        })
+        .map(|_| (None, None))
+}
+
+/// The process id a handle of `me` names, with MANAGE (a frame of its own: KT13).
+#[inline(never)]
+fn manage_pid(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Result<u64, Status> {
+    let caller = procs.get(&me).ok_or(Status::BadState)?;
+    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    Ok(pid)
+}
+
+/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then the processes' state, their job and the
+/// target's table. Returns the two process ids and the target's job.
+#[inline(never)]
+fn clone_handles_check(
+    a: &[u64; 6],
+    objs: &Kobjs,
+    procs: &ProcTable,
+    me: u64,
+) -> Result<(u64, u64, JobId), Status> {
+    let spid = manage_pid(objs, procs, me, a[0])?;
+    let tpid = manage_pid(objs, procs, me, a[1])?;
+    let source = procs.get(&spid).ok_or(Status::BadState)?;
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if source.exit_code.is_some()
+        || source.killed.is_some()
+        || target.exit_code.is_some()
+        || target.killed.is_some()
+    {
+        return Err(Status::BadState);
+    }
+    if source.job != target.job {
+        return Err(Status::AccessDenied);
+    }
+    let job = target.job;
+    // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
+    if target.handles.slot_count() != 0 {
+        return Err(Status::BadState);
+    }
+    Ok((spid, tpid, job))
 }
 
 /// A `process_clone_region` call, checked (`clone_check`).
@@ -2142,9 +2411,9 @@ fn clone_v1(
         }
     } else if vmo_job != caller_job
         && vmo_job != target_job
-        && !vmos.is_committed(vid, region.vmo_page, region.pages)
+        && !vmos.stranger_may_map(vid, region.vmo_page, region.pages)
     {
-        // (V1, as `process_map`: a stranger's VMO must already be paid for)
+        // (V1, as `process_map`: a stranger's VMO must already be paid for, unless it is a pager's, and a read-only child is untracked: OD234)
         return Err(Status::BadState);
     }
     if vmo_job != target_job && vmos.is_busy(vid) {
@@ -2241,7 +2510,8 @@ fn clone_place<M: PhysMem>(
         });
     }
     if !prebuilt {
-        if let Err(x) = aspace.reserve_tables(f.mm, f.jobs, job, vaddr, region.pages) {
+        let geo = f.vmos.large_geo(map_vmo, vaddr, region.pages, map_page);
+        if let Err(x) = aspace.reserve_tables_geo(f.mm, f.jobs, job, vaddr, region.pages, geo) {
             let _ = aspace.unmap_region(f.mm, f.vmos, f.jobs, vaddr);
             return Err(region_status(x));
         }

@@ -15,4 +15,5 @@ rt = { path = "../rt", features = ["heap"] }
 libm = "0.2"
 sockshim = { path = "../sockshim" }
 pathres = { path = "../pathres" }
+mapcore = { path = "../mapcore" }
 pregex = { path = "../pregex" }

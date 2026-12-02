@@ -39,14 +39,15 @@ pub use lifecycle::{
     thread_set_sched_target, thread_target,
 };
 pub use proc::{
-    cow_sync, lib_map, lib_unmap, place_anywhere, proc_call, proc_call_prebuilt,
-    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
-    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
-    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
-    tables_prepare, tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish,
-    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine, NoMap,
-    PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall, ReplaceCall,
-    SpawnStack, StartMap, TablePlan, UnmapCall, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    call_holds_no_space, cow_sync, lib_map, lib_unmap, place_anywhere, proc_call,
+    proc_call_prebuilt, process_protect_begin, process_protect_end, process_protect_step,
+    process_replace_abort, process_replace_begin, process_replace_end, process_replace_step,
+    process_unmap_begin, process_unmap_end, process_unmap_end_step, process_unmap_step,
+    put_process, tables_current, tables_prepare, tables_step, tables_undo_step, vmo_range_begin,
+    vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange,
+    LibSeg, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
+    RangeCall, ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, REPLACE_RESTARTS,
+    TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
 pub use thread::{
@@ -55,7 +56,11 @@ pub use thread::{
     thread_resume, thread_spawn, thread_state_target, thread_stop_pending, thread_suspend,
     thread_suspend_forget, thread_unparked, total_threads, Spawn, KSTACK_PAGES,
 };
-pub use vmo::{commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_rw_resolved};
+pub use vmo::{
+    commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_large_abort,
+    vmo_create_large_begin, vmo_create_large_finish, vmo_create_large_step, vmo_rw_resolved,
+    LargeMake,
+};
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
     channel_call_send_staged, futex_pi_resolve, futex_pi_word_present, futex_wait_check,

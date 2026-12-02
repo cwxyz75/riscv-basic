@@ -21,13 +21,16 @@ fn root_handle(w: &mut World, rights: Rights) -> u64 {
         .0
 }
 
-/// The seven-word record (`abi::JOB_LIMITS_WORDS`) with the six counted limits and the kernel-bytes limit derived (0).
+/// The eight-word record (`abi::JOB_LIMITS_WORDS`) with the six counted limits, the kernel-bytes limit derived (0) and no limit on large pages.
 fn limits(l: [u64; 6]) -> Vec<u8> {
     limits7([l[0], l[1], l[2], l[3], l[4], l[5], 0])
 }
 
-fn limits7(l: [u64; abi::JOB_LIMITS_WORDS]) -> Vec<u8> {
-    l.iter().flat_map(|v| v.to_le_bytes()).collect()
+fn limits7(l: [u64; abi::JOB_LIMITS_WORDS - 1]) -> Vec<u8> {
+    l.iter()
+        .chain(&[u64::MAX])
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 const NONE: u64 = UNLIMITED;
@@ -204,7 +207,7 @@ fn job_info_rows() {
         Status::AccessDenied
     );
     assert_eq!(
-        w.err(nr::JOB_INFO, [root, 14, 0, 0, 0, 0]),
+        w.err(nr::JOB_INFO, [root, 15, 0, 0, 0, 0]),
         Status::InvalidArgs
     );
     // the usage counts what was made: a channel is two objects, charged to the job
@@ -312,4 +315,32 @@ fn job_set_region_limit_is_a_quota_that_children_inherit() {
         w.err(nr::JOB_SET_REGION_LIMIT, [0x999, 5, 0, 0, 0, 0]),
         Status::BadHandle
     );
+}
+
+/// T318: the eighth word is the job's limit on large pages (`u64::MAX` none of its own, 0 none allowed), and `job_info` 14 reports the pages of LARGE VMOs
+/// held in the job and below it and the limit.
+#[test]
+fn the_large_pages_limit_is_the_eighth_word() {
+    let mut w = world();
+    let root = root_handle(&mut w, Rights::JOB);
+    let words = |large: u64| -> Vec<u8> {
+        [NONE, NONE, NONE, NONE, NONE, NONE, 0, large]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    };
+    w.poke(BASE, &words(1024));
+    let child = w.ok(nr::JOB_CREATE, [root, BASE, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(
+        w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]),
+        (Some(0), Some(1024))
+    );
+    // none of its own: u64::MAX
+    w.poke(BASE, &words(NONE));
+    w.ok(nr::JOB_SET_LIMITS, [child, BASE, 0, 0, 0, 0]);
+    assert_eq!(w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]).1, Some(NONE));
+    // none allowed: 0
+    w.poke(BASE, &words(0));
+    w.ok(nr::JOB_SET_LIMITS, [child, BASE, 0, 0, 0, 0]);
+    assert_eq!(w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]).1, Some(0));
 }

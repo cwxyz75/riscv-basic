@@ -20,11 +20,14 @@ pub const O_EXCL: c_int = 0x80;
 pub const O_TRUNC: c_int = 0x200;
 pub const O_APPEND: c_int = 0x400;
 
-const MAX_FDS: usize = 256;
+pub const MAX_FDS: usize = 256;
 const CHUNK: usize = 16 * 1024;
 
 pub struct OpenFile {
     fs: Fs,
+    /// The offset when it is this descriptor's own; once the table has been through a `fork` it is the slot of the shared description (`share_offset`,
+    /// S11-FORK) in `DESCRIPTIONS`, and `shared` says so.
+    shared: u32,
     /// The absolute components of the path this was opened by: `openat` resolves relative to it, `..` included (a descriptor
     /// with no path cannot be the base of a path that climbs).
     path: Option<pathres::Comps>,
@@ -32,6 +35,36 @@ pub struct OpenFile {
     append: bool,
     readable: bool,
     writable: bool,
+}
+
+/// Not a slot of the shared descriptions.
+const OWN: u32 = u32::MAX;
+
+impl OpenFile {
+    /// The offset, from the shared description if there is one.
+    fn pos(&self) -> u64 {
+        match descriptions().filter(|_| self.shared != OWN) {
+            Some(d) => d.slot(self.shared).off.load(Ordering::SeqCst),
+            None => self.off,
+        }
+    }
+
+    fn set_pos(&mut self, v: u64) {
+        match descriptions().filter(|_| self.shared != OWN) {
+            Some(d) => d.slot(self.shared).off.store(v, Ordering::SeqCst),
+            None => self.off = v,
+        }
+    }
+
+    /// This descriptor goes: its hold on the shared description is given up (the slot is free at the last), then its connection closes.
+    fn release(self) {
+        if self.shared != OWN {
+            if let Some(d) = descriptions() {
+                d.release(self.shared);
+            }
+        }
+        self.fs.close();
+    }
 }
 
 enum Entry {
@@ -161,7 +194,7 @@ pub fn socket_of(fd: c_int) -> Result<Option<crate::socket::SockRef>, ()> {
     }
 }
 
-fn errno_of(status: i32) -> c_int {
+pub(crate) fn errno_of(status: i32) -> c_int {
     match status {
         ps::NOT_FOUND => 2,       // ENOENT
         ps::EXISTS => 17,         // EEXIST
@@ -176,8 +209,9 @@ fn errno_of(status: i32) -> c_int {
         ps::SYMLINK | LOOP => 40, // ELOOP
         ps::BAD_TARGET => 22, // EINVAL: a link target the server refuses
         -3 => 13,           // EACCES
-        -5 | -15 => 12,     // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        _ => 5,             // EIO
+        -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
+        -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
+        _ => 5,    // EIO
     }
 }
 
@@ -186,11 +220,151 @@ fn fail(status: i32) -> c_int {
     -1
 }
 
+// ---- open file descriptions shared by a `fork` (S11-FORK) ----
+
+/// Slots of the shared descriptions.
+const SLOTS: usize = 256;
+
+/// One open file description's state that a `fork` parent and child share: its offset, and how many descriptors (in any process) hold it (0: the
+/// slot is free).
+#[repr(C)]
+struct Slot {
+    refs: AtomicU32,
+    _pad: u32,
+    off: AtomicU64,
+}
+
+/// The page of slots (an anonymous mapping that `fork` maps into the child shared, not copied), or 0 before the first `fork`.
+static DESC_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+struct Descs(*mut Slot);
+
+impl Descs {
+    fn slot(&self, i: u32) -> &Slot {
+        // SAFETY: `i` is a slot `alloc` returned, below `SLOTS`, in a page this process has mapped for good (it is never unmapped).
+        unsafe { &*self.0.add(i as usize) }
+    }
+
+    fn alloc(&self, off: u64) -> Option<u32> {
+        (0..SLOTS as u32).find(|&i| {
+            let s = self.slot(i);
+            if s.refs
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                s.off.store(off, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn release(&self, i: u32) {
+        self.slot(i).refs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn descriptions() -> Option<Descs> {
+    match DESC_BASE.load(Ordering::Acquire) {
+        0 => None,
+        b => Some(Descs(b as *mut Slot)),
+    }
+}
+
+/// The address of the page of shared descriptions (0 before the first `fork`): `fork` maps it into the child as the same memory.
+pub fn descriptions_base() -> usize {
+    DESC_BASE.load(Ordering::Acquire)
+}
+
+/// Before a `fork` takes its snapshot: every open file's offset moves into a shared description (the page is made at the first), and the child's hold
+/// on each is counted. `Err(errno)` with nothing the child needs undone; `fork_abort` takes the counts back if the child is not made after this.
+pub fn fork_prepare() -> Result<(), c_int> {
+    if DESC_BASE.load(Ordering::Acquire) == 0 {
+        let me = crate::compat::my_process().ok_or(12)?;
+        let v = rt::sys::vmo_create(1);
+        if v.status != 0 {
+            return Err(12);
+        }
+        let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, 4096, 3);
+        rt::sys::handle_close(v.a1 as u64);
+        if m.status != 0 {
+            return Err(12);
+        }
+        DESC_BASE.store(m.a1, Ordering::Release);
+    }
+    let d = descriptions().ok_or(12)?;
+    let mut t = FDS.lock();
+    for e in t.fds.iter_mut().flatten() {
+        if let Entry::File(f) = e {
+            if f.shared == OWN {
+                let Some(i) = d.alloc(f.off) else {
+                    return Err(12);
+                };
+                f.shared = i;
+            }
+        }
+    }
+    for e in t.fds.iter().flatten() {
+        if let Entry::File(f) = e {
+            d.slot(f.shared).refs.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+/// The child was not made: the counts `fork_prepare` took for it go back.
+pub fn fork_abort() {
+    let (Some(d), t) = (descriptions(), FDS.lock()) else {
+        return;
+    };
+    for e in t.fds.iter().flatten() {
+        if let Entry::File(f) = e {
+            d.release(f.shared);
+        }
+    }
+}
+
+/// The process ends: its hold on every shared description is given up (the slots are free at the last holder; a process that is killed leaks its
+/// holds, which costs a slot of 256 and nothing else).
+pub fn release_all() {
+    let Some(d) = descriptions() else {
+        return;
+    };
+    for e in FDS.lock().fds.iter().flatten() {
+        if let Entry::File(f) = e {
+            if f.shared != OWN {
+                d.release(f.shared);
+            }
+        }
+    }
+}
+
+/// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go and
+/// the child's handles to them are closed (dropping an endpoint only closes the closing process's handles, so the parent's connections go on).
+pub fn forget_sockets() {
+    for e in FDS.lock().fds.iter_mut() {
+        if matches!(e, Some(Entry::Socket(_))) {
+            drop(e.take());
+        }
+    }
+}
+
+/// In the child: its requests on every connection it shares with its parent are numbered from a range of its own (`prefix`).
+pub fn fork_child(prefix: u32) {
+    TXIDS.store((prefix << 16) | 1, Ordering::Relaxed);
+    for e in FDS.lock().fds.iter_mut().flatten() {
+        if let Entry::File(f) = e {
+            f.fs.rebase_txid(prefix);
+        }
+    }
+}
+
 /// A txid range per view of a shared directory connection (see `Fs::new_at`).
 static TXIDS: AtomicU32 = AtomicU32::new(1);
 
-fn dir_view(h: u64) -> Fs {
-    Fs::new_at(h, TXIDS.fetch_add(1 << 12, Ordering::Relaxed))
+pub(crate) fn dir_view(h: u64) -> Fs {
+    Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
 }
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
@@ -273,6 +447,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
                 fs,
                 path: Some(abs),
                 off,
+                shared: OWN,
                 append: flags & O_APPEND != 0,
                 readable: access != O_WRONLY,
                 writable: access != O_RDONLY,
@@ -394,7 +569,7 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     let mut t = FDS.lock();
     match t.fds.get_mut(fd as usize).and_then(Option::take) {
         Some(Entry::File(f)) => {
-            f.fs.close();
+            f.release();
             0
         }
         Some(Entry::Stream(h, owned, _)) => {
@@ -442,11 +617,12 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
                 errno::set(9);
                 return -1;
             }
-            match f.fs.read(f.off, n.min(CHUNK)) {
+            match f.fs.read(f.pos(), n.min(CHUNK)) {
                 Ok(data) => {
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, data.len());
-                    f.off += data.len() as u64;
-                    data.len() as isize
+                    let k = data.len().min(n);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
+                    f.set_pos(f.pos() + k as u64);
+                    k as isize
                 }
                 Err(e) => fail(e) as isize,
             }
@@ -490,17 +666,17 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             }
             if f.append {
                 match f.fs.size() {
-                    Ok(s) => f.off = s,
+                    Ok(s) => f.set_pos(s),
                     Err(e) => return fail(e) as isize,
                 }
             }
             let mut done = 0;
             while done < data.len() {
                 let end = (done + CHUNK).min(data.len());
-                match f.fs.write(f.off, &data[done..end]) {
+                match f.fs.write(f.pos(), &data[done..end]) {
                     Ok(0) => break,
                     Ok(k) => {
-                        f.off += k as u64;
+                        f.set_pos(f.pos() + k as u64);
                         done += k;
                     }
                     Err(e) => {
@@ -512,6 +688,98 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 }
             }
             done as isize
+        }
+    }
+}
+
+/// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).
+#[no_mangle]
+pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, off: c_long) -> isize {
+    if off < 0 {
+        errno::set(22);
+        return -1;
+    }
+    let mut t = FDS.lock();
+    match usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    {
+        Some(Entry::File(f)) => {
+            if !f.readable {
+                errno::set(9);
+                return -1;
+            }
+            if n == 0 {
+                return 0;
+            }
+            match f.fs.read(off as u64, n.min(CHUNK)) {
+                Ok(data) => {
+                    // (never more than was asked: a server's reply is not trusted to fit the caller's buffer)
+                    let k = data.len().min(n);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, k);
+                    k as isize
+                }
+                Err(e) => fail(e) as isize,
+            }
+        }
+        Some(_) => {
+            errno::set(29); // ESPIPE
+            -1
+        }
+        None => {
+            errno::set(9);
+            -1
+        }
+    }
+}
+
+/// `pwrite`: write at `off` of a file without moving the descriptor's offset (and without appending: the offset is the offset).
+#[no_mangle]
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, off: c_long) -> isize {
+    if off < 0 {
+        errno::set(22);
+        return -1;
+    }
+    let data: &[u8] = if n == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(buf as *const u8, n)
+    };
+    let mut t = FDS.lock();
+    match usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    {
+        Some(Entry::File(f)) => {
+            if !f.writable {
+                errno::set(9);
+                return -1;
+            }
+            let mut done = 0;
+            while done < data.len() {
+                let end = (done + CHUNK).min(data.len());
+                match f.fs.write(off as u64 + done as u64, &data[done..end]) {
+                    Ok(0) => break,
+                    Ok(k) => done += k,
+                    Err(e) => {
+                        if done > 0 {
+                            break;
+                        }
+                        return fail(e) as isize;
+                    }
+                }
+            }
+            done as isize
+        }
+        Some(_) => {
+            errno::set(29); // ESPIPE
+            -1
+        }
+        None => {
+            errno::set(9);
+            -1
         }
     }
 }
@@ -529,7 +797,7 @@ pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
     };
     let base = match whence {
         SEEK_SET => 0,
-        SEEK_CUR => f.off as i64,
+        SEEK_CUR => f.pos() as i64,
         SEEK_END => match f.fs.size() {
             Ok(s) => s as i64,
             Err(e) => return fail(e) as c_long,
@@ -541,7 +809,7 @@ pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
     };
     match base.checked_add(off).filter(|p| *p >= 0) {
         Some(p) => {
-            f.off = p as u64;
+            f.set_pos(p as u64);
             p as c_long
         }
         None => {
@@ -640,7 +908,7 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)
                 f.append = true;
             }
             let h = c.ch;
-            Some((h, Some(alloc::format!("file:{mode}:{}", f.off))))
+            Some((h, Some(alloc::format!("file:{mode}:{}", f.pos()))))
         }
         _ => None,
     }
@@ -655,6 +923,7 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64) {
         fs: Fs::new(handle),
         path: None,
         off,
+        shared: OWN,
         append: mode & 8 != 0,
         readable: mode & 2 != 0,
         writable: mode & 4 != 0,
@@ -679,7 +948,8 @@ fn dup_file(from: c_int, to: c_int) -> c_int {
             OpenFile {
                 fs: c,
                 path: f.path.clone(),
-                off: f.off,
+                off: f.pos(),
+                shared: OWN,
                 append: f.append,
                 readable: f.readable,
                 writable: f.writable,
@@ -694,7 +964,7 @@ fn dup_file(from: c_int, to: c_int) -> c_int {
         Some(Entry::Stream(old, true, _)) => {
             rt::sys::handle_close(old);
         }
-        Some(Entry::File(old)) => old.fs.close(),
+        Some(Entry::File(old)) => old.release(),
         _ => {}
     }
     t.fds[to as usize] = Some(Entry::File(copy));
@@ -760,7 +1030,8 @@ pub fn vfork_enter() {
                     child.fds[i] = Some(Entry::File(OpenFile {
                         fs: c,
                         path: f.path.clone(),
-                        off: f.off,
+                        off: f.pos(),
+                        shared: OWN,
                         append: f.append || f.writable,
                         readable: f.readable,
                         writable: f.writable,
@@ -791,7 +1062,7 @@ pub fn vfork_leave() {
             if let Some(Entry::File(f)) = t.fds.get_mut(i).and_then(Option::as_mut) {
                 if let Ok(now) = f.fs.size() {
                     if now > before && !f.append {
-                        f.off = now;
+                        f.set_pos(now);
                     }
                 }
             }
@@ -803,7 +1074,7 @@ pub fn vfork_leave() {
             Entry::Stream(h, true, _) => {
                 rt::sys::handle_close(h);
             }
-            Entry::File(f) => f.fs.close(),
+            Entry::File(f) => f.release(),
             _ => {}
         }
     }
@@ -1057,6 +1328,66 @@ pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
     stat_path(path, out, true)
+}
+
+/// What `mmap` needs of a file descriptor (S11-MMAP): the file's VMO from its server (`GetVmo` on the descriptor's own connection, Q-PXM Q3) and
+/// how the descriptor was opened. The handle is the caller's.
+pub struct MapSource {
+    /// The file's VMO (READ and MAP; WRITE when the connection may write).
+    pub vmo: u64,
+    /// Where the file starts in the VMO (0 from a file server in memory; page aligned).
+    pub off: u64,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// The descriptor may write, and is not append-only (a shared writable mapping needs it).
+    pub writable: bool,
+    /// For a shared writable mapping: a connection of its own to the file (a clone of the descriptor's, so that it outlives the descriptor), which
+    /// the mapping keeps and `msync(MS_SYNC)` asks the server through to write the pages stored through the mapping back (T317); 0 otherwise. The
+    /// handle is the caller's.
+    pub sync: u64,
+}
+
+/// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
+/// not a regular file or whose server has no VMO to give (every file server has one since T316).
+pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
+    let mut t = FDS.lock();
+    let Some(e) = usize::try_from(fd)
+        .ok()
+        .and_then(|i| t.fds.get_mut(i))
+        .and_then(Option::as_mut)
+    else {
+        return Err(9);
+    };
+    let Entry::File(f) = e else {
+        return Err(19); // ENODEV: a stream or a socket
+    };
+    if !f.readable {
+        return Err(13);
+    }
+    let writable = f.writable && !f.append;
+    match f.fs.get_vmo() {
+        Ok((vmo, off, len)) => {
+            let mut sync = 0;
+            if shared && writable {
+                match f.fs.clone_conn(rights::READ) {
+                    Ok(c) => sync = c.ch,
+                    Err(s) => {
+                        rt::sys::handle_close(vmo);
+                        return Err(errno_of(s));
+                    }
+                }
+            }
+            Ok(MapSource {
+                vmo,
+                off,
+                len,
+                writable,
+                sync,
+            })
+        }
+        Err(ps::BAD_REQUEST) => Err(19),
+        Err(s) => Err(errno_of(s)),
+    }
 }
 
 #[no_mangle]

@@ -31,6 +31,7 @@ use fsfmt::{Device, Tree, BLOCK, KEY_EXTENT};
 pub use memfs::{Error, Kind, Limits};
 
 pub mod attrs;
+pub mod cache;
 pub mod fsck;
 
 pub type NodeId = u64;

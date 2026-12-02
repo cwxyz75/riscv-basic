@@ -2,7 +2,7 @@
  * Automatically generated C config: don't edit
  * Busybox version: 1.36.1
  */
-#define AUTOCONF_TIMESTAMP "2026-11-17 20:45:05 EST"
+#define AUTOCONF_TIMESTAMP "2026-12-02 07:33:14 EST"
 
 #define CONFIG_HAVE_DOT_CONFIG 1
 #define ENABLE_HAVE_DOT_CONFIG 1
@@ -160,14 +160,10 @@
 #define ENABLE_PIE 0
 #define IF_PIE(...)
 #define IF_NOT_PIE(...) __VA_ARGS__
-#define CONFIG_NOMMU 1
-#define ENABLE_NOMMU 1
-#ifdef MAKE_SUID
-# define IF_NOMMU(...) __VA_ARGS__ "CONFIG_NOMMU"
-#else
-# define IF_NOMMU(...) __VA_ARGS__
-#endif
-#define IF_NOT_NOMMU(...)
+#undef CONFIG_NOMMU
+#define ENABLE_NOMMU 0
+#define IF_NOMMU(...)
+#define IF_NOT_NOMMU(...) __VA_ARGS__
 #undef CONFIG_BUILD_LIBBUSYBOX
 #define ENABLE_BUILD_LIBBUSYBOX 0
 #define IF_BUILD_LIBBUSYBOX(...)
@@ -4828,22 +4824,22 @@
 /*
  * Shells
  */
-#undef CONFIG_SH_IS_ASH
-#define ENABLE_SH_IS_ASH 0
-#define IF_SH_IS_ASH(...)
-#define IF_NOT_SH_IS_ASH(...) __VA_ARGS__
+#define CONFIG_SH_IS_ASH 1
+#define ENABLE_SH_IS_ASH 1
+#ifdef MAKE_SUID
+# define IF_SH_IS_ASH(...) __VA_ARGS__ "CONFIG_SH_IS_ASH"
+#else
+# define IF_SH_IS_ASH(...) __VA_ARGS__
+#endif
+#define IF_NOT_SH_IS_ASH(...)
 #undef CONFIG_SH_IS_HUSH
 #define ENABLE_SH_IS_HUSH 0
 #define IF_SH_IS_HUSH(...)
 #define IF_NOT_SH_IS_HUSH(...) __VA_ARGS__
-#define CONFIG_SH_IS_NONE 1
-#define ENABLE_SH_IS_NONE 1
-#ifdef MAKE_SUID
-# define IF_SH_IS_NONE(...) __VA_ARGS__ "CONFIG_SH_IS_NONE"
-#else
-# define IF_SH_IS_NONE(...) __VA_ARGS__
-#endif
-#define IF_NOT_SH_IS_NONE(...)
+#undef CONFIG_SH_IS_NONE
+#define ENABLE_SH_IS_NONE 0
+#define IF_SH_IS_NONE(...)
+#define IF_NOT_SH_IS_NONE(...) __VA_ARGS__
 #undef CONFIG_BASH_IS_ASH
 #define ENABLE_BASH_IS_ASH 0
 #define IF_BASH_IS_ASH(...)
@@ -4860,14 +4856,22 @@
 # define IF_BASH_IS_NONE(...) __VA_ARGS__
 #endif
 #define IF_NOT_BASH_IS_NONE(...)
-#undef CONFIG_SHELL_ASH
-#define ENABLE_SHELL_ASH 0
-#define IF_SHELL_ASH(...)
-#define IF_NOT_SHELL_ASH(...) __VA_ARGS__
-#undef CONFIG_ASH
-#define ENABLE_ASH 0
-#define IF_ASH(...)
-#define IF_NOT_ASH(...) __VA_ARGS__
+#define CONFIG_SHELL_ASH 1
+#define ENABLE_SHELL_ASH 1
+#ifdef MAKE_SUID
+# define IF_SHELL_ASH(...) __VA_ARGS__ "CONFIG_SHELL_ASH"
+#else
+# define IF_SHELL_ASH(...) __VA_ARGS__
+#endif
+#define IF_NOT_SHELL_ASH(...)
+#define CONFIG_ASH 1
+#define ENABLE_ASH 1
+#ifdef MAKE_SUID
+# define IF_ASH(...) __VA_ARGS__ "CONFIG_ASH"
+#else
+# define IF_ASH(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH(...)
 #undef CONFIG_ASH_OPTIMIZE_FOR_SIZE
 #define ENABLE_ASH_OPTIMIZE_FOR_SIZE 0
 #define IF_ASH_OPTIMIZE_FOR_SIZE(...)
@@ -4892,10 +4896,14 @@
 #define ENABLE_ASH_JOB_CONTROL 0
 #define IF_ASH_JOB_CONTROL(...)
 #define IF_NOT_ASH_JOB_CONTROL(...) __VA_ARGS__
-#undef CONFIG_ASH_ALIAS
-#define ENABLE_ASH_ALIAS 0
-#define IF_ASH_ALIAS(...)
-#define IF_NOT_ASH_ALIAS(...) __VA_ARGS__
+#define CONFIG_ASH_ALIAS 1
+#define ENABLE_ASH_ALIAS 1
+#ifdef MAKE_SUID
+# define IF_ASH_ALIAS(...) __VA_ARGS__ "CONFIG_ASH_ALIAS"
+#else
+# define IF_ASH_ALIAS(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_ALIAS(...)
 #undef CONFIG_ASH_RANDOM_SUPPORT
 #define ENABLE_ASH_RANDOM_SUPPORT 0
 #define IF_ASH_RANDOM_SUPPORT(...)
@@ -4912,18 +4920,30 @@
 #define ENABLE_ASH_MAIL 0
 #define IF_ASH_MAIL(...)
 #define IF_NOT_ASH_MAIL(...) __VA_ARGS__
-#undef CONFIG_ASH_ECHO
-#define ENABLE_ASH_ECHO 0
-#define IF_ASH_ECHO(...)
-#define IF_NOT_ASH_ECHO(...) __VA_ARGS__
-#undef CONFIG_ASH_PRINTF
-#define ENABLE_ASH_PRINTF 0
-#define IF_ASH_PRINTF(...)
-#define IF_NOT_ASH_PRINTF(...) __VA_ARGS__
-#undef CONFIG_ASH_TEST
-#define ENABLE_ASH_TEST 0
-#define IF_ASH_TEST(...)
-#define IF_NOT_ASH_TEST(...) __VA_ARGS__
+#define CONFIG_ASH_ECHO 1
+#define ENABLE_ASH_ECHO 1
+#ifdef MAKE_SUID
+# define IF_ASH_ECHO(...) __VA_ARGS__ "CONFIG_ASH_ECHO"
+#else
+# define IF_ASH_ECHO(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_ECHO(...)
+#define CONFIG_ASH_PRINTF 1
+#define ENABLE_ASH_PRINTF 1
+#ifdef MAKE_SUID
+# define IF_ASH_PRINTF(...) __VA_ARGS__ "CONFIG_ASH_PRINTF"
+#else
+# define IF_ASH_PRINTF(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_PRINTF(...)
+#define CONFIG_ASH_TEST 1
+#define ENABLE_ASH_TEST 1
+#ifdef MAKE_SUID
+# define IF_ASH_TEST(...) __VA_ARGS__ "CONFIG_ASH_TEST"
+#else
+# define IF_ASH_TEST(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_TEST(...)
 #undef CONFIG_ASH_SLEEP
 #define ENABLE_ASH_SLEEP 0
 #define IF_ASH_SLEEP(...)
@@ -4932,14 +4952,22 @@
 #define ENABLE_ASH_HELP 0
 #define IF_ASH_HELP(...)
 #define IF_NOT_ASH_HELP(...) __VA_ARGS__
-#undef CONFIG_ASH_GETOPTS
-#define ENABLE_ASH_GETOPTS 0
-#define IF_ASH_GETOPTS(...)
-#define IF_NOT_ASH_GETOPTS(...) __VA_ARGS__
-#undef CONFIG_ASH_CMDCMD
-#define ENABLE_ASH_CMDCMD 0
-#define IF_ASH_CMDCMD(...)
-#define IF_NOT_ASH_CMDCMD(...) __VA_ARGS__
+#define CONFIG_ASH_GETOPTS 1
+#define ENABLE_ASH_GETOPTS 1
+#ifdef MAKE_SUID
+# define IF_ASH_GETOPTS(...) __VA_ARGS__ "CONFIG_ASH_GETOPTS"
+#else
+# define IF_ASH_GETOPTS(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_GETOPTS(...)
+#define CONFIG_ASH_CMDCMD 1
+#define ENABLE_ASH_CMDCMD 1
+#ifdef MAKE_SUID
+# define IF_ASH_CMDCMD(...) __VA_ARGS__ "CONFIG_ASH_CMDCMD"
+#else
+# define IF_ASH_CMDCMD(...) __VA_ARGS__
+#endif
+#define IF_NOT_ASH_CMDCMD(...)
 #undef CONFIG_CTTYHACK
 #define ENABLE_CTTYHACK 0
 #define IF_CTTYHACK(...)

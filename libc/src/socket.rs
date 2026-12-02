@@ -47,7 +47,10 @@ fn with_net<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_i
         if h == 0 {
             return Err(EACCES);
         }
-        let mut svc = Fs::new_at(h, NET_TXIDS.fetch_add(1 << 12, Ordering::Relaxed));
+        let mut svc = Fs::new_at(
+            h,
+            NET_TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed),
+        );
         match Net::connect(&mut svc, b"net", now() + 10_000) {
             Ok(n) => *g = Some(n),
             Err(NetError::Sys(_)) => return Err(ENETDOWN),
@@ -69,6 +72,13 @@ fn with_net<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_i
 /// `with_net` for the other modules of the library (`getaddrinfo`), with the stack's own errors as plain values.
 pub(crate) fn with_net_pub<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, c_int> {
     with_net(f)
+}
+
+/// In a `fork` child: the connection to the stack is the parent's and is forgotten (opened afresh at the first use); the sockets are gone.
+pub(crate) fn fork_child() {
+    crate::fd::forget_sockets();
+    // (dropping an endpoint closes this process's handles to it and says nothing to the stack: the parent's connections go on)
+    drop(NET.lock().take());
 }
 
 fn errno_of_net(e: NetError) -> c_int {

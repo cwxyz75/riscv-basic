@@ -157,8 +157,73 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/mount.c"),
             Path::new(dir).join("../libc/tests/c/signals.c"),
             Path::new(dir).join("../libc/tests/c/posix2.c"),
+            Path::new(dir).join("../libc/tests/c/mmap.c"),
+            Path::new(dir).join("../libc/tests/c/pts.c"),
+            Path::new(dir).join("../libc/tests/c/fork.c"),
         ],
         &["-Wall".to_string()],
+    )
+}
+
+/// The Open POSIX Test Suite's `mmap` and `munmap` cases (S11-MMAP): the fetched sources named by `libc/tests/c/pts.list`, each included by a
+/// wrapper that renames its `main`, and the table `libc/tests/c/pts.c` runs. Without the sources `ctest pts` says so and exits 99.
+fn build_pts(dir: &str) -> Option<PathBuf> {
+    let root =
+        Path::new(dir).join("../third_party/fetched/posixtest/src/testcases/open_posix_testsuite");
+    let list = Path::new(dir).join("../libc/tests/c/pts.list");
+    println!("cargo:rerun-if-changed={}", list.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("include/posixtest.h").display()
+    );
+    if !root.join("include/posixtest.h").exists() {
+        return None;
+    }
+    let names: Vec<String> = std::fs::read_to_string(&list)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
+    std::fs::create_dir_all(&out).ok()?;
+    let mut files = Vec::new();
+    let mut table = String::new();
+    let mut rows = String::new();
+    for (i, n) in names.iter().enumerate() {
+        let src = root.join("conformance/interfaces").join(format!("{n}.c"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let w = out.join(format!("pts_case_{i}.c"));
+        std::fs::write(
+            &w,
+            format!(
+                "#include <time.h>\n#define localtime(t) ((struct tm *)0)\n#define main pts_main_{i}\n#include \"{}\"\n#undef main\n",
+                src.display()
+            ),
+        )
+        .ok()?;
+        files.push(w);
+        table.push_str(&format!("int pts_main_{i}(void);\n"));
+        rows.push_str(&format!("    {{\"{n}\", pts_main_{i}}},\n"));
+    }
+    let t = out.join("pts_table.c");
+    std::fs::write(
+        &t,
+        format!(
+            "{table}struct pts_case {{ const char *name; int (*fn)(void); }};\nconst struct pts_case pts_cases[] = {{\n{rows}}};\nconst int pts_ncases = {};\n",
+            names.len()
+        ),
+    )
+    .ok()?;
+    files.push(t);
+    build_c_archive(
+        "pts",
+        &files,
+        &[
+            "-w".to_string(),
+            format!("-I{}", root.join("include").display()),
+        ],
     )
 }
 
@@ -187,8 +252,9 @@ fn build_lua(dir: &str) -> Option<PathBuf> {
     )
 }
 
-/// SQLite 3.45.1: the amalgamation and the shell, one thread, no loadable extensions, no write-ahead log (it needs shared memory),
-/// no memory mapping.
+/// SQLite 3.45.1: the amalgamation and the shell, one thread, no loadable extensions. The write-ahead log is built in since T317: its index (the
+/// `-shm` file) is a writable shared mapping of a file, which the kernel and fsd now serve.
+/// Memory mapping of the database (`PRAGMA mmap_size`, off unless asked) is built in since S11-MMAP: a shared mapping of the file's VMO.
 fn build_sqlite(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/sqlite/src/sqlite-amalgamation-3450100");
     println!("cargo:rerun-if-changed={}", src.join("sqlite3.c").display());
@@ -200,10 +266,10 @@ fn build_sqlite(dir: &str) -> Option<PathBuf> {
         "-O2",
         "-DSQLITE_THREADSAFE=0",
         "-DSQLITE_OMIT_LOAD_EXTENSION",
-        "-DSQLITE_OMIT_WAL",
         "-DSQLITE_OMIT_SHARED_CACHE",
         "-DSQLITE_DEFAULT_MEMSTATUS=0",
-        "-DSQLITE_MAX_MMAP_SIZE=0",
+        // (its own default is 0 on a system it does not know; this one maps files: S11-MMAP)
+        "-DSQLITE_MAX_MMAP_SIZE=0x7fff0000",
         "-DSQLITE_OS_UNIX=1",
         "-DHAVE_READLINE=0",
         "-DSQLITE_TEMP_STORE=3",
@@ -356,6 +422,12 @@ fn main() {
     if let Some(archive) = build_c_tests(&dir) {
         println!("cargo:rustc-cfg=have_c");
         println!("cargo:rustc-link-arg-bin=ctest={}", archive.display());
+        if let Some(p) = build_pts(&dir) {
+            // (`pts.c` names the table weakly, which pulls nothing out of an archive: take every member)
+            println!("cargo:rustc-link-arg-bin=ctest=--whole-archive");
+            println!("cargo:rustc-link-arg-bin=ctest={}", p.display());
+            println!("cargo:rustc-link-arg-bin=ctest=--no-whole-archive");
+        }
         if let Some(lua) = build_lua(&dir) {
             println!("cargo:rustc-cfg=have_lua");
             println!("cargo:rustc-link-arg-bin=lua={}", lua.display());

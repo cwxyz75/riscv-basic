@@ -665,6 +665,7 @@ pub fn app_main() -> i32 {
                     u64::MAX,
                     u64::MAX,
                     0,
+                    u64::MAX,
                 ],
             )
             .status
@@ -787,6 +788,11 @@ pub fn app_main() -> i32 {
         142 => return replace_while_siblings_read(),
         // OD158 (1): a space's shootdown reaches the harts the space ran on, and only those (`debug_stat` 271 to 274)
         145 => return ran_on_fences_only_the_harts_the_space_ran_on(),
+        // T16: a client that maps a file's VMO (memfsd's `GetVmo`) and loads and stores through the mapping on command
+        146 => return file_mapper(),
+        // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
+        // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
+        147 => return cloned_signaller(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -1891,7 +1897,7 @@ fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
         return 1700;
     }
     let root = root.a1 as u64;
-    let j = rt::sys::job_create(root, &[u64::MAX; 7]);
+    let j = rt::sys::job_create(root, &[u64::MAX; 8]);
     rt::sys::handle_close(root);
     if j.status != 0 {
         return 1701;
@@ -2811,4 +2817,101 @@ fn replace_while_siblings_read() -> i32 {
         }
     }
     R_FAIL.load(Ordering::Acquire) as i32
+}
+
+/// T16 (the suite's memfsd tests): the mapper of a file. It is sent the file's VMO on the bootstrap channel, maps all of it (read-write when
+/// the handle allows, else read-only) and answers `[1]` for read-write or `[0]` for read-only; then it obeys commands, each `[op, offset (8 bytes,
+/// little-endian), value]`: `b'R'` loads the byte at `offset` of the mapping and answers it, `b'W'` stores `value` there and answers `[1]`. A touch the kernel
+/// refuses (a page past a shrunk file's end) ends this process with a fault, which is what the test looks for. Exits 1 without a VMO, 2 when the
+/// map is refused, 3 on a bad command.
+fn cloned_signaller() -> i32 {
+    // SAFETY: the parent mapped one readable page there before it started this process (the test says so, and a missing page ends the process).
+    let h = unsafe { core::ptr::read_volatile(rt::abi::user::STACK_ARENA_END as *const u64) };
+    match rt::sys::event_signal(h, 0, 1 << 24).status {
+        0 => 0,
+        s => 10 - s,
+    }
+}
+
+fn file_mapper() -> i32 {
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let (mut b, mut got) = ([0u8; 4], [0u64; 1]);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 4, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let v = got[0];
+    let size = rt::sys::vmo_get_size(v).a1 as u64;
+    let me = rt::sys::process_self().a1 as u64;
+    let mut writable = 1u8;
+    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
+    if m.status != 0 {
+        writable = 0;
+        m = rt::sys::process_map_anywhere(me, v, 0, size, 1);
+    }
+    if m.status != 0 {
+        return 2;
+    }
+    let base = m.a1 as u64;
+    rt::sys::channel_write(rt::BOOTSTRAP, [writable].as_ptr(), 1, core::ptr::null(), 0);
+    loop {
+        if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+            return 0;
+        }
+        let mut c = [0u8; 10];
+        let r = rt::sys::channel_read(rt::BOOTSTRAP, c.as_mut_ptr(), 10, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return 0;
+        }
+        let mut off = [0u8; 8];
+        off.copy_from_slice(&c[1..9]);
+        let at = (base + u64::from_le_bytes(off)) as *mut u8;
+        let reply = match c[0] {
+            // SAFETY: inside the mapping the test asked for, or deliberately not: a refused touch ends this process, which the test checks.
+            b'R' => unsafe { core::ptr::read_volatile(at) },
+            b'W' => {
+                // SAFETY: as above.
+                unsafe { core::ptr::write_volatile(at, c[9]) };
+                1
+            }
+            // T317: store an increasing counter to the 8-byte word at `at` until a message comes (a store to a page whose write permission a
+            // writeback has taken away is a fault that makes it dirty again), then answer with the last one
+            b'H' => {
+                let word = at.cast::<u64>();
+                let mut i = 0u64;
+                loop {
+                    // SAFETY: as above (the test passes an 8-byte aligned offset inside the mapping).
+                    unsafe { core::ptr::write_volatile(word, i) };
+                    if i.is_multiple_of(64)
+                        && rt::sys::object_signals(rt::BOOTSTRAP).a1 as u32
+                            & rt::abi::signals::READABLE
+                            != 0
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                let mut stop = [0u8; 10];
+                rt::sys::channel_read(
+                    rt::BOOTSTRAP,
+                    stop.as_mut_ptr(),
+                    10,
+                    core::ptr::null_mut(),
+                    0,
+                );
+                rt::sys::channel_write(
+                    rt::BOOTSTRAP,
+                    i.to_le_bytes().as_ptr(),
+                    8,
+                    core::ptr::null(),
+                    0,
+                );
+                continue;
+            }
+            _ => return 3,
+        };
+        rt::sys::channel_write(rt::BOOTSTRAP, [reply].as_ptr(), 1, core::ptr::null(), 0);
+    }
 }

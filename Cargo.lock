@@ -438,6 +438,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mapcore"
+version = "0.1.0"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -523,6 +527,7 @@ dependencies = [
  "abi",
  "cfmt",
  "libm",
+ "mapcore",
  "pathres",
  "pregex",
  "proto",
@@ -587,6 +592,7 @@ name = "profile"
 version = "0.1.0"
 dependencies = [
  "data",
+ "proto",
  "shell-core",
 ]
 

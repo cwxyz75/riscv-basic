@@ -18,15 +18,15 @@ pub fn job_status(e: JobError) -> Status {
     e.status()
 }
 
-/// Read the seven limits (processes, threads, pages, jobs, objects, ipc bytes: `u64::MAX` means none; kernel bytes: `u64::MAX` none, 0 the default
-/// of an eighth of the page limit, OD213 (8)) from the `abi::JOB_LIMITS_WORDS` words of user memory at `ptr`.
+/// Read the eight limits (processes, threads, pages, jobs, objects, ipc bytes: `u64::MAX` means none; kernel bytes: `u64::MAX` none, 0 the default
+/// of an eighth of the page limit, OD213 (8); large pages: `u64::MAX` none of its own, 0 no large pages, T318) from the `abi::JOB_LIMITS_WORDS` words of user memory at `ptr`.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
-)] // INVARIANT: the record is seven words (56 bytes, copied in whole), read at word indices 0 to 6, so the slices are inside it and `try_into` of eight bytes cannot fail
+)] // INVARIANT: the record is eight words (64 bytes, copied in whole), read at word indices 0 to 7, so the slices are inside it and `try_into` of eight bytes cannot fail
 fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Status> {
-    const _: () = assert!(abi::JOB_LIMITS_WORDS == 7);
+    const _: () = assert!(abi::JOB_LIMITS_WORDS == 8);
     let raw = copy_from_user_in(c.aspace, &mut *c.mem, ptr, abi::JOB_LIMITS_WORDS * 8)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     Ok(Limits {
@@ -37,6 +37,7 @@ fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Statu
         objects: w(4),
         ipc_bytes: w(5),
         kernel_bytes: w(6),
+        large_pages: w(7),
     })
 }
 
@@ -63,7 +64,7 @@ pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     r.map_err(|s| (s, None, None))
 }
 
-/// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the seven limits at `limits_ptr`. The child can
+/// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the eight limits at `limits_ptr`. The child can
 /// never use more than any ancestor allows, whatever its own limits say.
 #[inline(never)]
 fn job_create<M: PhysMem>(
@@ -131,7 +132,7 @@ fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), St
 }
 
 /// `job_info(job, which) -> used, limit` for `which` 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes (everything in the job and
-/// below it), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
+/// below it), 14 the pages of LARGE VMOs (T318), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
 /// Needs INSPECT.
 #[inline(never)]
 fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64>), Status> {
@@ -148,6 +149,8 @@ fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64
         5 => Resource::IpcBytes,
         // 8: kernel memory in bytes (MM5), its limit the job's own or an eighth of the page limit (OD213 (8))
         8 => Resource::KernelBytes,
+        // 14 (T318): the pages of LARGE VMOs the job and those below it hold, and the job's own limit
+        14 => Resource::LargePages,
         _ => return job_info_other(a[1], job, c),
     };
     let (used, limit) = reading(c.jobs, job, res)?;
@@ -173,6 +176,7 @@ fn reading(
             Resource::Objects => limits.objects,
             Resource::IpcBytes => limits.ipc_bytes,
             Resource::KernelBytes => limits.effective(Resource::KernelBytes),
+            Resource::LargePages => limits.large_pages,
         },
     ))
 }

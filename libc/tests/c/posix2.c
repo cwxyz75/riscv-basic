@@ -255,7 +255,7 @@ int posix2_test(void) {
         CHECK(zero, "and it is zeroed");
         for (size_t i = 0; i < len; i += 4096) m[i] = (unsigned char)(i / 4096 + 1);
         CHECK(mprotect(m, len, PROT_READ) == 0 && m[4096] == 2, "mprotect to read-only keeps the contents");
-        CHECK(mprotect(m, len, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == EINVAL, "writable with executable is EINVAL");
+        CHECK(mprotect(m, len, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == ENOTSUP, "writable with executable is ENOTSUP");
         CHECK(mprotect(m, len, PROT_READ | PROT_WRITE) == 0, "and back to read-write");
         CHECK(munmap(m + 2 * 4096, 2 * 4096) == 0, "munmap of the middle pages");
         CHECK(m[0] == 1 && m[4096] == 2 && m[4 * 4096] == 5 && m[7 * 4096] == 8, "leaves the rest as it was");
@@ -268,9 +268,9 @@ int posix2_test(void) {
         unsigned char *g = mmap(f, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         CHECK(g == f && g[0] == 0, "and replaces what was there");
         f[0] = 9;
-        CHECK(mmap(f, 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == EINVAL && f[0] == 9, "a refused MAP_FIXED leaves the old mapping alone");
+        CHECK(mmap(f, 4096, PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == ENOTSUP && f[0] == 9, "a refused MAP_FIXED leaves the old mapping alone");
         munmap(f, 4096);
-        CHECK(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 3, 0) == MAP_FAILED && errno == ENOSYS, "a file mapping is not supported");
+        CHECK(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 3, 0) == MAP_FAILED && errno == EBADF, "a mapping of a descriptor that is not open is EBADF");
         /* T306: PROT_NONE is a guard range (NT's PAGE_NOACCESS): a touch faults, which ends the program with SIGSEGV (`ctest guard`, a
            child: the fault would end this one), and mprotect gives it access, zeroed, and takes it away again without losing the contents */
         unsigned char *gp = mmap(NULL, 2 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

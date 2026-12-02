@@ -224,3 +224,374 @@ fn a_source_being_supplied_is_refused_to_commit_and_to_a_second_supply() {
     vmos.supply_begin(&mm, src, 0, 4).unwrap();
     vmos.supply_end(src);
 }
+
+// ---- T317: dirty tracking and writeback (PG1, PG2, TLB2, COW1) ----
+
+use common::Rng;
+use kcore::pagemap::PageState;
+
+/// A pager's VMO of `pages` pages, mapped read-write at `BASE`, with nothing supplied.
+fn dirty_world(pages: u64) -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, u64) {
+    let (mm, mut vmos, mut jobs, mut a) = world();
+    let pv = vmos.create_pager_in(&mut jobs, pages, JobId::ROOT, 7, 0x77);
+    a.map_region(&mut vmos, BASE, pages, pv, 0, Perms::RW)
+        .unwrap();
+    (mm, vmos, jobs, a, pv)
+}
+
+/// Supply page `page` of `pv` from a source of one page of its own (filled with `fill`).
+fn supply_one(
+    mm: &mut Mm<FakeMem>,
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    pv: u64,
+    page: u64,
+    fill: u8,
+) {
+    let src = vmos.create(jobs, 1);
+    vmos.write(mm, jobs, src, 0, &[fill; 4096]).unwrap();
+    assert_eq!(vmos.supply(mm, jobs, pv, page, 1, src, 0), Ok(1));
+}
+
+/// The pages whose translation lets a store through.
+fn writable(a: &AddressSpace, mm: &Mm<FakeMem>, pages: u64) -> Vec<u64> {
+    (0..pages)
+        .filter(|p| {
+            a.table()
+                .translate(mm, BASE + p * 4096)
+                .is_some_and(|t| t.perms.write)
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_is_clean_when_supplied_and_a_store_or_a_write_makes_it_dirty() {
+    let (mut mm, mut vmos, mut jobs, mut a, pv) = dirty_world(4);
+    for p in 0..3 {
+        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x11);
+    }
+    assert_eq!(vmos.page_state(pv, 0), Some(PageState::Clean));
+    assert_eq!(vmos.page_state(pv, 3), None, "not supplied: no state");
+    // a read maps the page, read-only: the VMO is writable but the page is clean
+    a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Read)
+        .unwrap();
+    assert_eq!(vmos.page_state(pv, 0), Some(PageState::Clean));
+    assert!(
+        writable(&a, &mm, 4).is_empty(),
+        "PG2: a clean page has no writable translation"
+    );
+    // a store faults (the translation lacks write), and makes it dirty with a writable translation
+    a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write)
+        .unwrap();
+    assert_eq!(vmos.page_state(pv, 0), Some(PageState::Dirty));
+    assert_eq!(writable(&a, &mm, 4), vec![0]);
+    // a store to a page that was never read goes straight to dirty
+    a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 4096, Access::Write)
+        .unwrap();
+    assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
+    // a `vmo_write` (a kernel copy) makes it dirty
+    vmos.write(&mut mm, &mut jobs, pv, 2 * 4096 + 3, &[9])
+        .unwrap();
+    assert_eq!(vmos.page_state(pv, 2), Some(PageState::Dirty));
+    // a kernel read does not
+    let mut b = [0u8; 4];
+    vmos.read(&mut mm, pv, 0, &mut b).unwrap();
+    assert_eq!(vmos.unclean_pages(pv), 3);
+    // the pager is told once, with the first run, however many pages go dirty
+    let n = vmos.take_notice().expect("a notice is owed");
+    assert_eq!((n.pager, n.key, n.page, n.pages), (7, 0x77, 0, 3));
+    assert_eq!(vmos.take_notice(), None, "told once");
+    // and again after it looks at the whole VMO
+    let mut runs = [(0, 0); 4];
+    assert_eq!(vmos.dirty_query(pv, 0, 4, &mut runs), Ok((1, 1)));
+    assert_eq!(runs[0], (0, 3));
+    vmos.write(&mut mm, &mut jobs, pv, 3, &[1]).unwrap();
+    assert_eq!(vmos.take_notice(), None, "already dirty: nothing new");
+}
+
+#[test]
+fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
+    let (mut mm, mut vmos, mut jobs, mut a, pv) = dirty_world(4);
+    for p in 0..4 {
+        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x11);
+        a.handle_fault(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            BASE + p * 4096,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    assert_eq!(writable(&a, &mm, 4), vec![0, 1, 2, 3]);
+    assert_eq!(vmos.writeback_begin(pv, 0, 4), Ok(4));
+    assert_eq!(a.write_protect_vmo_range(&mut mm, pv, 0, 4), 4);
+    assert!(
+        writable(&a, &mm, 4).is_empty(),
+        "no store gets through once the begin is over"
+    );
+    let _ = a.take_batch();
+    assert_eq!(vmos.page_state(pv, 1), Some(PageState::Transit));
+    let mut runs = [(0, 0); 4];
+    assert_eq!(
+        vmos.dirty_query(pv, 0, 4, &mut runs),
+        Ok((0, 0)),
+        "a page in transit is not dirty"
+    );
+    // a store to page 1 (it faults: the translation lacks write) and a `vmo_write` to page 2 meanwhile
+    a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 4096, Access::Write)
+        .unwrap();
+    vmos.write(&mut mm, &mut jobs, pv, 2 * 4096, &[5]).unwrap();
+    assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
+    assert_eq!(vmos.page_state(pv, 2), Some(PageState::Dirty));
+    // done: the pages still in transit (0 and 3) are clean; 1 and 2 stay dirty
+    assert_eq!(vmos.writeback_done(pv, 0, 4), Ok(2));
+    assert_eq!(vmos.page_state(pv, 0), Some(PageState::Clean));
+    assert_eq!(vmos.page_state(pv, 3), Some(PageState::Clean));
+    assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
+    assert_eq!(vmos.dirty_query(pv, 0, 4, &mut runs), Ok((1, 1)));
+    assert_eq!(runs[0], (1, 2));
+    // a second done does nothing, and a begin of clean pages moves nothing
+    assert_eq!(vmos.writeback_done(pv, 0, 4), Ok(0));
+    assert_eq!(vmos.writeback_begin(pv, 0, 1), Ok(0));
+    // out of range, and not a pager's VMO
+    assert!(vmos.writeback_begin(pv, 3, 2).is_err());
+    let plain = vmos.create(&mut jobs, 1);
+    assert!(vmos.writeback_begin(plain, 0, 1).is_err());
+}
+
+#[test]
+fn the_states_follow_a_reference_model_under_random_stores_writes_begins_and_dones() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum M {
+        Absent,
+        Clean,
+        Dirty,
+        Transit,
+    }
+    const N: u64 = 12;
+    for seed in 1..=40u64 {
+        let (mut mm, mut vmos, mut jobs, mut a, pv) = dirty_world(N);
+        let mut model = [M::Absent; N as usize];
+        let mut rng = Rng::new(seed);
+        for step in 0..400 {
+            let p = rng.below(N);
+            let lo = rng.below(N);
+            let len = 1 + rng.below(N - lo);
+            let what;
+            match rng.below(8) {
+                0 => {
+                    what = "supply";
+                    if model[p as usize] == M::Absent {
+                        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, p as u8);
+                        model[p as usize] = M::Clean;
+                    }
+                }
+                1 => {
+                    what = "load";
+                    let r = a.handle_fault(
+                        &mut mm,
+                        &mut vmos,
+                        &mut jobs,
+                        BASE + p * 4096,
+                        Access::Read,
+                    );
+                    assert_eq!(
+                        r.is_ok(),
+                        model[p as usize] != M::Absent,
+                        "seed {seed} step {step}"
+                    );
+                    let _ = vmos.take_need();
+                }
+                2 | 3 => {
+                    what = "store";
+                    let va = BASE + p * 4096;
+                    // (the hardware: a translation with write lets the store through with nothing told; only a fault reaches the kernel)
+                    let through = a.table().translate(&mm, va).is_some_and(|t| t.perms.write);
+                    if through {
+                        assert_eq!(
+                            model[p as usize],
+                            M::Dirty,
+                            "seed {seed} step {step}: PG2, a writable translation of a page that is not dirty"
+                        );
+                    } else {
+                        let r = a.handle_fault(&mut mm, &mut vmos, &mut jobs, va, Access::Write);
+                        if model[p as usize] == M::Absent {
+                            assert!(r.is_err(), "seed {seed} step {step}");
+                            let _ = vmos.take_need();
+                        } else {
+                            r.unwrap();
+                            model[p as usize] = M::Dirty;
+                        }
+                    }
+                }
+                4 => {
+                    what = "vmo_write";
+                    let r = vmos.write(&mut mm, &mut jobs, pv, p * 4096 + 1, &[7]);
+                    if model[p as usize] == M::Absent {
+                        assert_eq!(r, Err(VmoError::NeedPager), "seed {seed} step {step}");
+                        let _ = vmos.take_need();
+                    } else {
+                        r.unwrap();
+                        model[p as usize] = M::Dirty;
+                    }
+                }
+                5 => {
+                    what = "begin";
+                    let mut moved = 0;
+                    for i in lo..lo + len {
+                        if model[i as usize] == M::Dirty {
+                            model[i as usize] = M::Transit;
+                            moved += 1;
+                        }
+                    }
+                    assert_eq!(
+                        vmos.writeback_begin(pv, lo, len),
+                        Ok(moved),
+                        "seed {seed} step {step}"
+                    );
+                    a.write_protect_vmo_range(&mut mm, pv, lo, len);
+                    let _ = a.take_batch();
+                    for w in writable(&a, &mm, N) {
+                        assert_ne!(
+                            model[w as usize],
+                            M::Transit,
+                            "seed {seed} step {step}: TLB2, a writable translation of a page in transit"
+                        );
+                    }
+                }
+                6 => {
+                    what = "done";
+                    let mut cleaned = 0;
+                    for i in lo..lo + len {
+                        if model[i as usize] == M::Transit {
+                            model[i as usize] = M::Clean;
+                            cleaned += 1;
+                        }
+                    }
+                    assert_eq!(
+                        vmos.writeback_done(pv, lo, len),
+                        Ok(cleaned),
+                        "seed {seed} step {step}"
+                    );
+                }
+                _ => {
+                    what = "query";
+                    let mut runs = [(0u64, 0u64); 16];
+                    let (actual, avail) = vmos.dirty_query(pv, lo, len, &mut runs).unwrap();
+                    let mut want: Vec<(u64, u64)> = Vec::new();
+                    for i in lo..lo + len {
+                        if model[i as usize] == M::Dirty {
+                            match want.last_mut() {
+                                Some(r) if r.0 + r.1 == i => r.1 += 1,
+                                _ => want.push((i, 1)),
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        (actual, avail),
+                        (want.len(), want.len()),
+                        "seed {seed} step {step}"
+                    );
+                    assert_eq!(&runs[..actual], &want[..], "seed {seed} step {step}");
+                }
+            }
+            // every step: every page's state is the model's, and a writable translation is only of a dirty page (PG2)
+            for i in 0..N {
+                let got = match vmos.page_state(pv, i) {
+                    None => M::Absent,
+                    Some(PageState::Clean) => M::Clean,
+                    Some(PageState::Dirty) => M::Dirty,
+                    Some(PageState::Transit) => M::Transit,
+                };
+                assert_eq!(
+                    got, model[i as usize],
+                    "seed {seed} step {step} ({what}) page {i}"
+                );
+            }
+            for w in writable(&a, &mm, N) {
+                assert_eq!(
+                    model[w as usize],
+                    M::Dirty,
+                    "seed {seed} step {step} ({what}): PG2, page {w}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_private_child_of_a_pager_vmo_still_copies_on_write() {
+    let (mut mm, mut vmos, mut jobs, _a, pv) = dirty_world(2);
+    supply_one(&mut mm, &mut vmos, &mut jobs, pv, 0, 0x33);
+    let c = child(&mut vmos, &mut jobs, pv, 0, 2, ChildMode::Private).unwrap();
+    let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    b.map_region(&mut vmos, BASE, 2, c, 0, Perms::RW).unwrap();
+    b.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE, Access::Write)
+        .unwrap();
+    // (COW1) the write went to the child's own copy: the parent's page is still clean and its contents unchanged
+    assert_eq!(vmos.page_state(pv, 0), Some(PageState::Clean));
+    let mut buf = [0u8; 2];
+    vmos.read(&mut mm, pv, 0, &mut buf).unwrap();
+    assert_eq!(buf, [0x33, 0x33]);
+    assert_eq!(
+        vmos.take_notice(),
+        None,
+        "a private copy owes the pager nothing"
+    );
+}
+
+#[test]
+fn a_decommit_keeps_unclean_pages_and_a_shrink_drops_what_is_past_the_end() {
+    let (mut mm, mut vmos, mut jobs, _a, pv) = dirty_world(6);
+    vmos.set_resizable(pv);
+    for p in 0..6 {
+        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x44);
+    }
+    vmos.write(&mut mm, &mut jobs, pv, 4096, &[1]).unwrap();
+    // a decommit of the whole VMO takes the clean pages and refuses (BAD_STATE in the call) to take the dirty one: it is kept, whole
+    assert_eq!(
+        vmos.decommit(&mut mm, &mut jobs, pv, 0, 6),
+        Err(VmoError::Unclean)
+    );
+    assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
+    assert_eq!(vmos.page_state(pv, 0), None, "the clean ones went");
+    assert_eq!(vmos.unclean_pages(pv), 1);
+    // a shrink drops the pages past the new end whatever their state: the size is the file's, and what is past it is gone
+    assert_eq!(vmos.set_size(&mut mm, &mut jobs, pv, 1), Ok(()));
+    assert_eq!(vmos.pages(pv), Some(1));
+    assert_eq!(
+        vmos.unclean_pages(pv),
+        0,
+        "the dirty page past the end is gone with the rest"
+    );
+    // growth adds absent pages
+    assert_eq!(vmos.set_size(&mut mm, &mut jobs, pv, 5), Ok(()));
+    assert_eq!(vmos.pages(pv), Some(5));
+    assert_eq!(vmos.page_state(pv, 3), None);
+}
+
+#[test]
+fn the_first_dirty_run_stops_at_its_end_across_leaves() {
+    use kcore::pagemap::PageMap;
+    let mut m = PageMap::from_run(200, 100);
+    assert_eq!(m.first_dirty_run(0, 200), None);
+    for p in [62, 63, 64, 65, 130] {
+        assert!(m.mark_dirty(p));
+    }
+    assert_eq!(
+        m.first_dirty_run(0, 200),
+        Some((62, 4)),
+        "across the leaf edge"
+    );
+    assert_eq!(m.first_dirty_run(64, 200), Some((64, 2)));
+    assert_eq!(m.first_dirty_run(66, 200), Some((130, 1)));
+    assert_eq!(m.first_dirty_run(0, 64), Some((62, 2)), "cut by the window");
+    m.begin_writeback(0, 200);
+    assert_eq!(m.first_dirty_run(0, 200), None, "in transit is not dirty");
+    let mut out = [(0, 0); 4];
+    for (a, b) in [(0u64, 200u64), (60, 70), (64, 131)] {
+        let (n, _) = m.dirty_runs(a, b, &mut out);
+        assert_eq!(n, 0);
+    }
+}

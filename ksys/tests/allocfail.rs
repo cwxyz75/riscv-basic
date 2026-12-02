@@ -777,6 +777,33 @@ fn pscenarios() -> Vec<PScenario> {
             },
         },
         PScenario {
+            // T315 (OD235 (5)): the table of process 1 (events with and without DUPLICATE, a process handle, a VMO) cloned into process 2's empty one:
+            // the plan, the free list and the charge are made in turn to fail, and after each NO_MEMORY the same call finds the target still empty
+            name: "process_clone_handles",
+            run: |w, go| {
+                let (ph, _v) = w.handles(2);
+                let nodup = abi::rights::Rights(
+                    abi::rights::Rights::EVENT.0 & !abi::rights::Rights::DUPLICATE.0,
+                );
+                let p = w.procs.get_mut(&1).unwrap();
+                let (h1, _) = kcore::ipc::process_object_create_in(
+                    &mut w.objs,
+                    &mut p.handles,
+                    1,
+                    false,
+                    &mut PW::quota(&mut w.jobs),
+                )
+                .unwrap();
+                for i in 0..6 {
+                    let e = kcore::ipc::event_create(&mut w.objs, &mut p.handles).unwrap();
+                    if i % 3 == 0 {
+                        let _ = p.handles.replace(&mut w.objs, e, nodup).unwrap();
+                    }
+                }
+                let _ = go(w, nr::PROCESS_CLONE_HANDLES, [h1.0, ph, 0, 0, 0, 0]);
+            },
+        },
+        PScenario {
             name: "process_map_info",
             run: |w, go| {
                 let (ph, v) = w.handles(2);
@@ -1030,6 +1057,38 @@ fn uscenarios() -> Vec<UScenario> {
                         .map(|_| ())
                     },
                     bh,
+                )
+            },
+            class: Class::R,
+            teardown: |_| {},
+        },
+        // OD238: the start of a process whose table already holds a handle (a clone's): no bootstrap, nothing inserted
+        UScenario {
+            name: "process_start_no_bootstrap",
+            created: true,
+            setup: |w| {
+                let t = w.us.procs.get_mut(&2).unwrap();
+                kcore::ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+                (
+                    |w, _| {
+                        let a = [
+                            w.ph,
+                            CODE,
+                            CODE + 0x10_000,
+                            0,
+                            99,
+                            abi::start_features::NO_BOOTSTRAP,
+                        ];
+                        ksys::process_start(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            &mut ksys::NoMap,
+                            1,
+                            a,
+                        )
+                        .map(|_| ())
+                    },
+                    0,
                 )
             },
             class: Class::R,

@@ -201,6 +201,7 @@ fn accepted_input_round_trips() {
         txid: 2,
         image_offset: 16,
         image_len: 256,
+        processes: 0,
         startup: b"abcd",
     }
     .encode()

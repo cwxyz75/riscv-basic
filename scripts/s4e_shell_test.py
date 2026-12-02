@@ -208,8 +208,8 @@ def main():
          "a pipeline with a volume path")
     # a program that is not named in /etc/trusted gets no volume, and nothing named by the table leaks to it
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
-         "probe has no volume")
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
+         "probe has no volume (and its job has room for a process, OD247)")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
     step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
          "ns lists the shell's table")
@@ -308,7 +308,7 @@ def main():
     # confinement: `probe` has only a read-only working directory
     step(b"probe\n", [b"$ probe", b"open /etc/trusted: -108", b"open ../x: -108",
                       b"write ./f: -3", b"clone: ok", b"clone all: -3", b"root: absent",
-                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe: nothing outside the working directory")
 
     # accounts (T293, OD191): each program's connections to the memory filesystem (its working directory and its /tmp) are in ONE
@@ -343,10 +343,10 @@ def main():
     if not child or not parent or not 1 <= int(child.group(1)) <= 8 or int(child.group(2)) != 0:
         fail(s, f"the child is charged to its parent's account: got {child and child.group(0)!r} / {parent and parent.group(0)!r}")
 
-    # limits (S4.5): a program is the only process of its job, runs at most four threads, and
+    # limits (S4.5): a program's job allows 256 processes, it runs at most 31 threads, and
     # has a bounded amount of memory, whatever it tries
-    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: -15", b"bomb: threads: 31 then -15"],
-         "a process and thread bomb is refused")
+    step(b"bomb\n", [b"$ bomb", b"bomb: process_create: 0", b"bomb: more processes: refused with -15", b"bomb: threads: 31 then -15"],
+         "a program may make processes (its job allows 256, OD247), a bomb of them is refused, and so is a thread bomb")
     # (the memory the machine has just before the hog: CI's machine gave the hog 26 MiB where this one gives 120 or more)
     s.prompt()
     s.p.stdin.write(b"free\n")
@@ -435,7 +435,7 @@ def main():
     s.wait_for_prompt = True
     step(b"echo after kilo\n", [b"$ echo after kilo", b"after kilo"], "the terminal is cooked again after the editor")
     # the POSIX additions of the libc gap survey (LIBC-GAPS.md): the *at family, error, execlp, strings.h, creat, ...
-    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: named semaphores are not supported", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is EINVAL", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a file mapping is not supported", b"ok: PROT_NONE maps a guard range", b"ok: mprotect gives part of it access: zeroed and writable", b"ok: taking access away and giving it back keeps the contents", b"ok: the guard range goes", b"ok: a touch of a guard page is SIGSEGV", b"ok: a touch of a written page protected to none is SIGSEGV", b"ok: a MAP_FIXED over 65 mappings is made in parts, all of it new", b"ok: a zero length is EINVAL", b"ok: a mapping refused at the job's limit is ENOMEM", b"ok: and the job has its room back once they are unmapped", b"ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT", b"ok: the files go", b"ok: and the bytes are the account's again", b"posix2: 0 failures"], "the POSIX additions")
+    step(b"ctest posix2\n", [b"$ ctest posix2", b"ok: open a directory descriptor", b"ok: openat makes a file below the descriptor", b"ok: fstatat sees it", b"ok: fstatat with AT_FDCWD and an absolute path", b"ok: fstatat of a missing name is ENOENT", b"ok: faccessat", b"ok: fchmodat", b"ok: mkdirat", b"ok: renameat", b"ok: linkat is refused", b"ok: mkfifoat is not supported", b"ok: unlinkat removes a file", b"ok: unlinkat with AT_REMOVEDIR removes a directory", b"ok: and a missing name fails", b"ok: a bad descriptor is EBADF", b"ok: bcmp", b"ok: bcopy overlaps like memmove", b"ok: index and rindex", b"ok: creat", b"ok: creat truncates", b"ok: ftello", b"ok: mkostemp", b"ok: strxfrm in the C locale is a copy", b"ok: getopt_long returns short and long options in order", b"ok: and the operands are moved behind them (`--` ends the options)", b"ok: an abbreviated long option and its index", b"ok: an unknown long option is '?'", b"ok: mbrtowc decodes a two-byte character", b"ok: mbrtowc refuses bytes that are not UTF-8 with EILSEQ", b"ok: a character split across two calls (-2, then the rest)", b"ok: wcrtomb encodes three bytes", b"ok: and refuses a surrogate", b"ok: mbstowcs and wcslen", b"ok: wcwidth: wide, narrow, combining", b"ok: the wide classes and case", b"ok: wctype and iswctype", b"ok: fscanf reads three fields", b"ok: the rest of the stream is where the format stopped", b"ok: repeated fscanf calls continue where the last one ended", b"ok: a field that is not a number fails with no conversions", b"ok: sigwait returns a blocked pending signal", b"ctest: cannot open file: No such file or directory", b"ctest:f.c:7: bad 3", b"ok: error counts its messages (the text is on standard error)", b"from execlp", b"ok: execlp runs a program found by name", b"from-script arg", b"ok: a script with a #! line runs", b"spawned-sh", b"ok: posix_spawn of /bin/sh runs the compat shell", b"ok: a missing script is ENOENT", b"ok: a file with no #! line is ENOEXEC", b"ok: the rest of POSIX's errno names have Linux's numbers and messages", b"ok: strerror texts", b"ok: MB_CUR_MAX, LC_MESSAGES, AT_EACCESS, FNM_FILE_NAME and FNM_LEADING_DIR", b"ok: the remaining termios names", b"ok: thrd_create", b"ok: thrd_join returns the result", b"ok: a mutex, a condition variable, thread-specific data and call_once", b"ok: semaphore counts", b"ok: sem_timedwait times out", b"ok: and succeeds after a post", b"ok: named semaphores are not supported", b"ok: mtx_trylock", b"ok: mmap anywhere gives page-aligned memory", b"ok: and it is zeroed", b"ok: mprotect to read-only keeps the contents", b"ok: writable with executable is ENOTSUP", b"ok: and back to read-write", b"ok: munmap of the middle pages", b"ok: leaves the rest as it was", b"ok: unmapping a hole is not an error", b"ok: a protect over the hole is ENOMEM", b"ok: the rest goes", b"ok: MAP_FIXED maps where it is told", b"ok: and replaces what was there", b"ok: a refused MAP_FIXED leaves the old mapping alone", b"ok: a mapping of a descriptor that is not open is EBADF", b"ok: PROT_NONE maps a guard range", b"ok: mprotect gives part of it access: zeroed and writable", b"ok: taking access away and giving it back keeps the contents", b"ok: the guard range goes", b"ok: a touch of a guard page is SIGSEGV", b"ok: a touch of a written page protected to none is SIGSEGV", b"ok: a MAP_FIXED over 65 mappings is made in parts, all of it new", b"ok: a zero length is EINVAL", b"ok: a mapping refused at the job's limit is ENOMEM", b"ok: and the job has its room back once they are unmapped", b"ok: a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT", b"ok: the files go", b"ok: and the bytes are the account's again", b"posix2: 0 failures"], "the POSIX additions")
     # SQLite, unmodified: the same SQL through ours and the host's sqlite3 (the oracle); then a database file that two processes use
     # (a journal, fsync, truncate, rename on the memory file system) and one on the disk volume (the file system under test)
     import subprocess as sp
@@ -457,10 +457,40 @@ def main():
     want = sp.run(["sqlite3", ":memory:", "; ".join(db_sql) + ";"], capture_output=True, text=True).stdout.splitlines()
     cmd = "busybox hush -c '" + "; ".join(f'sqlite3 /tmp/d.db "{q}"' for q in db_sql) + "'\n"
     step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file across processes")
+    # SQLite with its database mapped into memory (S11-MMAP): `PRAGMA mmap_size` on /tmp (the memory file system, whose files are VMOs), in two
+    # processes, the second reading and updating what the first wrote; the host's sqlite3 gives the answers (it prints the size it was set to)
+    mm1 = "pragma mmap_size=1048576; create table t(a integer, b text); with recursive c(x) as (select 1 union all select x+1 from c where x<3000) insert into t select x, hex(randomblob(20)) from c; select count(*), sum(a) from t"
+    mm2 = "pragma mmap_size=1048576; select count(*), sum(a) from t; update t set b = char(120) where a % 2 = 0; select count(*) from t where b = char(120); pragma integrity_check"
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        hostdb = os.path.join(td, "m.db")
+        want1 = sp.run(["sqlite3", hostdb, mm1], capture_output=True, text=True).stdout.splitlines()
+        want2 = sp.run(["sqlite3", hostdb, mm2], capture_output=True, text=True).stdout.splitlines()
+        want = want1 + want2
+    cmd = f"busybox hush -c 'sqlite3 /tmp/m.db \"{mm1}\"; sqlite3 /tmp/m.db \"{mm2}\"'\n"
+    step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [w.encode() for w in want], "sqlite: a database file mapped into memory, across processes")
     # the same on the disk volume (doofs): journal file, fsync, truncate, rename
     vol = "sqlite3 /mnt/store/s.db 'create table if not exists t(a); delete from t; insert into t values (1),(2),(3); select count(*) from t'\n"
     step(vol.encode(), [b"$ " + vol.strip().encode(), b"3"], "sqlite: a database on the disk volume")
+    # ... with `PRAGMA mmap_size`: SQLite maps the file (a shared mapping of a disk file: the pages are fsd's page cache, T316, T317), so the
+    # answers are the host's; the transcript is the same as the /tmp one above
+    # (two commands of the shell, not one of hush: `busybox` holds no volume and what it starts holds no more, so a hush could not open the disk)
+    for sql, w in ((mm1, want1), (mm2, want2)):
+        cmd = f"sqlite3 /mnt/store/m.db \"{sql}\"\n"
+        step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a database on the disk volume with mmap_size set, across processes")
     step(b"sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'\n", [b"$ sqlite3 /mnt/store/s.db 'select sum(a) from t; pragma integrity_check'", b"6", b"ok"], "sqlite: it is still there, and intact")
+    # SQLite in WAL mode on the disk volume (T317, the oracle for writable shared mappings of a disk file): the write-ahead log is a file of the
+    # volume and its index (the `-shm` file) is a shared writable mapping of one, which the processes that use the database all store to and load from;
+    # a connection that is the last to close checkpoints the log into the database and removes both. Three processes, the host's sqlite3 gives the answers.
+    wal1 = "pragma journal_mode=wal; create table if not exists w(a); delete from w; insert into w values (10),(20),(30); select sum(a) from w"
+    wal2 = "pragma journal_mode; insert into w values (5); select count(*), sum(a) from w; pragma integrity_check"
+    wal3 = "select count(*), sum(a) from w; pragma wal_checkpoint(truncate); pragma integrity_check"
+    with tempfile.TemporaryDirectory() as td:
+        hostdb = os.path.join(td, "w.db")
+        wal_want = [sp.run(["sqlite3", hostdb, q], capture_output=True, text=True).stdout.splitlines() for q in (wal1, wal2, wal3)]
+    for sql, w in zip((wal1, wal2, wal3), wal_want):
+        cmd = f"sqlite3 /mnt/store/w.db \"{sql}\"\n"
+        step(cmd.encode(), [b"$ " + cmd.strip().encode()] + [x.encode() for x in w], "sqlite: a WAL-mode database on the disk volume, in a process of its own each time")
     # GNU gzip, unmodified: it reads what the host's gzip wrote, and what it writes the host's zlib reads (the oracles)
     import gzip as pygz
     import zlib
@@ -770,10 +800,12 @@ def main():
         "echo x > /tmp/h; { read l; echo got $l; } < /tmp/h",
     ]
     import subprocess as sp
-    for script in hush_scripts:
+    # (twice: the NOMMU-free build has two shells, hush and ash as `busybox sh`, which fork: OD247 gives a program 256 processes)
+    for shname in ("hush", "sh"):
+      for script in hush_scripts:
         want = sp.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = "busybox hush -c '" + script.replace("'", "") + "'\n"
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: " + script)
+        send = f"busybox {shname} -c '" + script.replace("'", "") + "'\n"
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: " + script)
     # here-documents (T139): scripts with newlines, typed as ish strings (`\n` and `\t` are JSON escapes there)
     heredocs = [
         "cat <<EOF\\nhello $((1+2))\\nEOF\\n",
@@ -784,11 +816,12 @@ def main():
         "f() {\\n  if [ $1 = a ]; then\\n    echo is-a\\n  else\\n    echo not-a\\n  fi\\n}\\nf a\\nf b\\n",
         "for w in x y; do\\n  cat <<EOF\\nword $w\\nEOF\\ndone\\n",
     ]
-    for script in heredocs:
+    for shname in ("hush", "sh"):
+      for script in heredocs:
         real = script.replace("\\n", "\n").replace("\\t", "\t")
         want = sp.run(["/bin/sh", "-c", real], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/home"}).stdout.splitlines()
-        send = 'busybox hush -c "' + script + '"\n'
-        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], "hush: here-document script " + script[:30])
+        send = f'busybox {shname} -c "' + script + '"\n'
+        step_re(send.encode(), [b"$ " + send.strip().encode()] + [re.compile(re.escape(w.encode())) for w in want], f"{shname}: here-document script " + script[:30])
     # a program a subshell starts inherits the subshell's redirected output (an open file in the vfork child's table)
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)
@@ -801,13 +834,31 @@ def main():
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")
+    # mmap of files (S11-MMAP): the same C program the host runs, its transcript (the host's, `mmap.expected`) the expected lines; then the Open POSIX Test
+    # Suite's `mmap` and `munmap` conformance tests (fetched, pinned by sha256), whose host transcript is built by `posix_tests.py`
+    here_c = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c")
+    import posix_tests
+    mm = [l.encode() for l in posix_tests.mmap_expected()]
+    step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
+    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: ok", b"shrink under a private mapping: EBUSY",
+          b"errors: a directory EISDIR, an offset that overflows EOVERFLOW",
+          b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok", b"shrink after it is unmapped: ok"],
+         "mmap: neither kind of mapping stops its file from growing; a private one stops it shrinking until it is unmapped (Q-PXM-RESIZE's child case, T326)")
+    # a file on the disk volume (T316): fsd's page cache is a pager VMO per file; read-only and private mappings, coherent with read and write
+    disk_exp = open(os.path.join(here_c, "mmap_disk.expected"), "rb").read().splitlines()
+    step(b"ctest mmap disk /mnt/store\n", [b"$ ctest mmap disk /mnt/store"] + disk_exp, "mmap of a disk file: read-only and private mappings follow read, write and truncate (fsd's page cache, T316)")
+    if posix_tests.fetched():
+        pts = [l.encode() for l in posix_tests.pts_expected()]
+        step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
+    else:
+        print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")
     # a child holds no more than the program that started it: `ls` is trusted (a root and the volume) when the shell starts it,
     # but not when `busybox`, which holds neither, starts it
     step(b"busybox env /bin/ls /\n", [b"$ busybox env /bin/ls /", b"/bin/ls: /: not found", b"[exit 1]"], "a trusted program started by an untrusted one gets no root")
     step(b"busybox env /bin/ls /mnt/store\n", [b"$ busybox env /bin/ls /mnt/store", b"/bin/ls: /mnt/store: not found", b"[exit 1]"], "... and no volume")
     step(b"busybox env /bin/probe\n", [b"$ busybox env /bin/probe", b"open /etc/trusted: -108", b"open ../x: -108", b"write ./f: -3",
-                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: -15"],
+                      b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "a child started by a program sees what a program started by the shell sees")
     # Ctrl-C ends the whole chain, not only the program the shell started
     step(b"busybox env busybox sleep 100\n", [b"$ busybox env busybox sleep 100"], "a program that has started a program")

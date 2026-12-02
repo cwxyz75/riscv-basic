@@ -304,7 +304,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                     alive[rng.below(alive.len() as u64) as usize]
                 }
             };
-            let op = rng.below(16);
+            let op = rng.below(18);
             if std::env::var("FAMTRACE").is_ok() {
                 eprintln!("{ctx}: op {op} alive {alive:?}");
             }
@@ -565,7 +565,8 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         w.sync();
                     }
                     let r = w.vmos.set_size(&mut w.mm, &mut w.jobs, id, new);
-                    if has_children {
+                    // (T326: a VMO with children may grow, a child's window being fixed when it was made; it may not shrink)
+                    if has_children && new < size {
                         assert_eq!(r, Err(VmoError::HasChildren), "{ctx}");
                     } else {
                         r.unwrap();
@@ -670,6 +671,87 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
                         w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
                         w.m.nodes[i].open = false;
                     }
+                }
+                16 | 17 => {
+                    // T315 (OD235 (2)): a PRIVATE | WRITABLE child of a read-only source: a read-only child `r` of a member (charged nothing, and
+                    // closed at once: a pure link in the chain, which is what an `O_RDONLY` file's VMO is), and a writable child `x` of `r`
+                    // (charged its whole size). Its writes copy into it and never reach `r` or the member (COW1, COW2); the reference sees `x`
+                    // as a PRIVATE child of the member
+                    let i = pick(&mut rng);
+                    if w.m.depth(i) + 2 > MAX_FAMILY_DEPTH {
+                        continue;
+                    }
+                    let id = w.m.nodes[i].id.unwrap();
+                    let pages = w.m.nodes[i].own.len() as u64;
+                    let off = rng.below(pages);
+                    let len = 1 + rng.below(pages - off);
+                    let job = rng.below(2) as usize;
+                    let before = [w.usage(0), w.usage(1)];
+                    w.vmos.reserve_n(2).unwrap();
+                    let r = w
+                        .vmos
+                        .child_prepare_as(
+                            &mut w.jobs,
+                            id,
+                            off,
+                            len,
+                            w.job_ids[job],
+                            ChildMode::Private,
+                            false,
+                        )
+                        .unwrap();
+                    w.vmos
+                        .child_attach(&mut w.jobs, r, id, off, len, ChildMode::Private);
+                    assert_eq!(
+                        [w.usage(0), w.usage(1)],
+                        before,
+                        "{ctx}: a read-only child is charged nothing for its size"
+                    );
+                    w.vmos.reserve_n(2).unwrap();
+                    let x = w
+                        .vmos
+                        .child_prepare_as(
+                            &mut w.jobs,
+                            r,
+                            0,
+                            len,
+                            w.job_ids[job],
+                            ChildMode::Private,
+                            true,
+                        )
+                        .unwrap();
+                    w.vmos
+                        .child_attach(&mut w.jobs, x, r, 0, len, ChildMode::Private);
+                    let mut gone = before;
+                    gone[job] += len;
+                    assert_eq!(
+                        [w.usage(0), w.usage(1)],
+                        gone,
+                        "{ctx}: the writable child is charged its whole size"
+                    );
+                    // (the read-only child lives on through its child, as an image file's VMO does once its handle is closed)
+                    w.vmos.release(&mut w.mm, &mut w.jobs, r).unwrap();
+                    let rn = w.m.nodes.len();
+                    w.m.nodes.push(Node {
+                        own: vec![None; len as usize],
+                        parent: Some((i, off)),
+                        inherit: len,
+                        job,
+                        id: Some(r),
+                        alive: false,
+                        open: false,
+                        resizable: false,
+                    });
+                    w.add_member(Node {
+                        own: vec![None; len as usize],
+                        parent: Some((rn, 0)),
+                        inherit: len,
+                        job,
+                        id: Some(x),
+                        alive: true,
+                        open: true,
+                        resizable: false,
+                    });
                 }
                 _ => {
                     // a member goes away: its regions, then its handle

@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: reclaim
-blocked_by: [PXM0]
+blocked_by: []
 refs: [KERNEL-V1-SPEC, SCHED-SMP-SPEC, OS-ARCHITECTURE, S6-SPEC, FS-SPEC, OD135, OD153, OD187, OD192, OD209, OD216, OD223, OD233, PXM0, TESTING, docs/prompts/reclaim.md]
 ---
 

@@ -242,6 +242,11 @@ pub mod library {
         BASE.load(Ordering::Relaxed)
     }
 
+    /// The address of the data page (0 before `init`).
+    pub fn data_addr() -> usize {
+        DATA.load(Ordering::Relaxed)
+    }
+
     /// The data page the kernel fills, as the library's `libsys_data` symbol places it.
     pub fn page() -> Option<libsys::page::Page> {
         let at = DATA.load(Ordering::Relaxed);
@@ -681,8 +686,8 @@ pub mod sys {
     pub fn process_create_in(job: u64) -> Ret {
         syscall(PROCESS_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes (`u64::MAX` means
-    /// no limit), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
+    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages (`u64::MAX` means
+    /// no limit; 0 large pages allows none), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
     /// limit, in bytes (OD213 (8)).
     pub type Limits = [u64; crate::abi::JOB_LIMITS_WORDS];
     /// The kernel-bytes word of a [`Limits`] that asks for the default (an eighth of the page limit, in bytes).
@@ -831,6 +836,13 @@ pub mod sys {
             ],
         )
     }
+    /// Copy every handle of `source` that has DUPLICATE into the same slot, generation and rights of `target`'s empty handle table (OD235 (5)).
+    pub fn process_clone_handles(source: u64, target: u64) -> Ret {
+        syscall(
+            PROCESS_CLONE_HANDLES,
+            [source as usize, target as usize, 0, 0, 0, 0],
+        )
+    }
     pub fn process_start(process: u64, entry: u64, sp: u64, bootstrap: u64, arg: u64) -> Ret {
         syscall(
             PROCESS_START,
@@ -841,6 +853,28 @@ pub mod sys {
                 bootstrap as usize,
                 arg as usize,
                 0,
+            ],
+        )
+    }
+    /// `process_start` with the `features` word (HD5): `start_features::NO_BOOTSTRAP` starts a process whose handles `process_clone_handles` copied, with
+    /// no bootstrap channel (`bootstrap` must be 0; OD238).
+    pub fn process_start_features(
+        process: u64,
+        entry: u64,
+        sp: u64,
+        bootstrap: u64,
+        arg: u64,
+        features: u64,
+    ) -> Ret {
+        syscall(
+            PROCESS_START,
+            [
+                process as usize,
+                entry as usize,
+                sp as usize,
+                bootstrap as usize,
+                arg as usize,
+                features as usize,
             ],
         )
     }
@@ -959,11 +993,18 @@ pub mod sys {
         syscall(PAGER_CREATE, [0; 6])
     }
     /// A VMO of `bytes` bytes whose pages `pager` supplies (needs MANAGE on the pager). Its handle has every VMO right but COMMIT; touching a page
-    /// nobody supplied asks the pager for it (the key goes in the request) and waits.
-    pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64) -> Ret {
+    /// nobody supplied asks the pager for it (the key goes in the request) and waits. `flags` is `abi::vmo_flags::RESIZABLE` or 0 (OD248).
+    pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             PAGER_CREATE_VMO,
-            [pager as usize, key as usize, bytes as usize, 0, 0, 0],
+            [
+                pager as usize,
+                key as usize,
+                bytes as usize,
+                flags as usize,
+                0,
+                0,
+            ],
         )
     }
     /// Move `length` bytes of `source` (committed pages of an anonymous VMO, WRITE) from `source_offset` to `vmo` at `offset`; the threads
@@ -1002,13 +1043,57 @@ pub mod sys {
             ],
         )
     }
-    /// Reserved for dirty tracking (MM9 names it): NOT_SUPPORTED.
-    pub fn pager_query_dirty() -> Ret {
-        syscall(PAGER_QUERY_DIRTY, [0; 6])
+    /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
+    /// (byte offset, byte length) at most (T317): returns how many were written (a1) and how many there are (a2). A page in transit is not listed.
+    pub fn pager_query_dirty(
+        pager: u64,
+        vmo: u64,
+        offset: u64,
+        length: u64,
+        buffer: *mut u8,
+        entries: u64,
+    ) -> Ret {
+        syscall(
+            PAGER_QUERY_DIRTY,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                buffer as usize,
+                entries as usize,
+            ],
+        )
     }
-    /// Reserved for dirty tracking (MM9 names it): NOT_SUPPORTED.
-    pub fn pager_writeback_done() -> Ret {
-        syscall(PAGER_WRITEBACK_DONE, [0; 6])
+    /// Begin writing back the dirty pages of `vmo` inside `offset .. offset + length`: they are in transit, and no mapping can store to them until the
+    /// call is over and a store faults and makes the page dirty again (T317). Returns the number of pages that went in transit (a1).
+    pub fn pager_writeback_begin(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_BEGIN,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// The pages of `vmo` inside the range that are still in transit are clean; a page stored to since the begin stays dirty (T317). Returns the
+    /// number that became clean (a1).
+    pub fn pager_writeback_done(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_DONE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
     }
     /// Say what becomes of the thread that took `exception`: `abi::exception::RETRY`, `NEXT` or `KILL`.
     pub fn exception_resume(exception: u64, how: u64) -> Ret {

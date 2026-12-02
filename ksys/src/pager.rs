@@ -354,3 +354,185 @@ pub fn pager_wait_end(us: &mut UserState, tid: Tid) -> Option<Outcome> {
 pub fn pager_wait_done(us: &UserState, tid: Tid) -> bool {
     us.pagers.result(tid).is_some()
 }
+
+/// The most dirty runs one `pager_query_dirty` reports: a larger buffer is used up to this (`avail` says how many there were, and a narrower window
+/// asks for the rest).
+pub const MAX_DIRTY_RANGES: u64 = 256;
+
+/// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317; Zircon's `zx_pager_query_dirty_ranges`): the runs of
+/// dirty pages of the pager's VMO inside the window, as pairs of little-endian words (byte offset, byte length) in `buffer`, at most `entries` of
+/// them (and `MAX_DIRTY_RANGES`); `actual` of them were written, `avail` is how many there are. A page in transit is not dirty. Asking about the whole
+/// VMO is the pager looking: the next page to go dirty is announced to it again (the request of kind WRITEBACK).
+pub fn pager_query_dirty<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(u64, u64), Status> {
+    let (vmo, first, count, entries) = query_args(us, mem, me, &a)?;
+    let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
+    if actual > 0 {
+        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
+        kcore::usercopy::copy_to_user_verified(space, mem.mm(), a[4], &bytes)?;
+    }
+    Ok((actual as u64, avail as u64))
+}
+
+/// `pager_query_dirty`'s arguments, checked: the VMO and the window, and how many entries (at most `MAX_DIRTY_RANGES`) the buffer is verified writable
+/// for (first: a refusal changes nothing, and the copy after the query cannot fault). A frame of its own (KT13).
+#[inline(never)]
+fn query_args<M: PhysMem>(
+    us: &UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: &[u64; 6],
+) -> Result<(u64, u64, u64, usize), Status> {
+    let (_, vmo, first, count) = range(us, mem, me, a)?;
+    let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
+    if entries > 0 {
+        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
+        kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
+    }
+    Ok((vmo, first, count, entries))
+}
+
+/// The dirty runs of a window as the bytes `pager_query_dirty` writes (little-endian byte offset and byte length for each), with how many were
+/// written and how many there are. A frame of its own (KT13).
+#[inline(never)]
+fn dirty_runs_bytes<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (vmo, first, count): (u64, u64, u64),
+    entries: usize,
+) -> Result<(Vec<u8>, usize, usize), Status> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    runs.try_reserve_exact(entries)
+        .map_err(|_| Status::NoMemory)?;
+    runs.resize(entries, (0, 0));
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(entries.saturating_mul(16))
+        .map_err(|_| Status::NoMemory)?;
+    let (actual, avail) = mem
+        .fam(vmo)
+        .vmos
+        .dirty_query(vmo, first, count, &mut runs)
+        .map_err(map_vmo_error)?;
+    for &(page, pages) in runs.iter().take(actual) {
+        bytes.extend_from_slice(&page.saturating_mul(4096).to_le_bytes());
+        bytes.extend_from_slice(&pages.saturating_mul(4096).to_le_bytes());
+    }
+    Ok((bytes, actual, avail))
+}
+
+/// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`): every dirty page of the window is in
+/// transit, and the pager may read the VMO and write it out. Every mapping of those pages loses its write permission in every address space, and
+/// every hart that ran such a space drops its translations, **before the call returns** (TLB2: a store that would not be seen is not possible once the
+/// pager reads); the next store faults, and makes the page dirty again, which `pager_writeback_done` leaves so. Returns how many pages went in
+/// transit.
+pub fn pager_writeback_begin<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut impl Machine,
+    me: u64,
+    a: [u64; 6],
+) -> Result<u64, Status> {
+    let (_, vmo, first, count) = range(us, mem, me, &a)?;
+    let moved = mem
+        .fam(vmo)
+        .vmos
+        .writeback_begin(vmo, first, count)
+        .map_err(map_vmo_error)?;
+    if moved > 0 {
+        protect_everywhere(us, mem.mm(), machine, (vmo, first, count));
+    }
+    Ok(moved)
+}
+
+/// The write permission of pages `first .. first + count` of VMO `vmo` is taken away in every address space that maps them, and the harts that ran
+/// them drop their translations.
+#[inline(never)]
+fn protect_everywhere<M: PhysMem>(
+    us: &mut UserState,
+    mm: &mut Mm<M>,
+    machine: &mut impl Machine,
+    (vmo, first, count): (u64, u64, u64),
+) {
+    for p in us.procs.values_mut() {
+        let here = p
+            .aspace
+            .held_mut()
+            .write_protect_vmo_range(mm, vmo, first, count);
+        if here > 0 {
+            // (this space's harts and ASIDs, read after its entries were changed, and the pages that lost write: OD158 (1), T312)
+            machine.shootdown_of(&p.aspace);
+        }
+    }
+}
+
+/// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_END`): every page of the window still in
+/// transit is clean. A page written since the begin is dirty and stays so. Returns how many became clean.
+pub fn pager_writeback_done<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<u64, Status> {
+    let (_, vmo, first, count) = range(us, mem, me, &a)?;
+    mem.fam(vmo)
+        .vmos
+        .writeback_done(vmo, first, count)
+        .map_err(map_vmo_error)
+}
+
+/// Tell the pagers whose VMOs went dirty (T317): for each VMO that owes a notice, a request of kind WRITEBACK on its pager's channel: the VMO's key,
+/// the byte offset and length of its first dirty run, the kind, 0. A notice is a hint, written once and never queued: a pager that does not hear
+/// (its channel is full, it is gone) finds the dirty pages by asking on its own interval, and the next page to go dirty is announced again.
+pub fn pager_send_notices<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
+    loop {
+        let n = match mem.notices() {
+            Some(f) => f.vmos.take_notice(),
+            None => return,
+        };
+        let Some(n) = n else { continue };
+        let UserState {
+            objs,
+            ktable,
+            pager_ends,
+            ..
+        } = us;
+        let sent = pager_ends.get(&n.pager).is_some_and(|&end| {
+            if ipc::channel_peer_closed(objs, ktable, end) {
+                return false;
+            }
+            let mut msg = Vec::new();
+            if msg.try_reserve_exact(abi::pager::REQUEST_BYTES).is_err() {
+                return false;
+            }
+            for w in [
+                n.key,
+                n.page.saturating_mul(4096),
+                n.pages.saturating_mul(4096),
+                abi::pager::WRITEBACK,
+                0,
+            ] {
+                msg.extend_from_slice(&w.to_le_bytes());
+            }
+            ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.jobs()).is_ok()
+        });
+        if !sent {
+            mem.fam(n.vmo).vmos.notice_undelivered(n.vmo);
+        }
+    }
+}
+
+/// A range call (a decommit or a shrink) on VMO `vmo` ran to its end (T317): if it is a pager's, the threads still waiting for a page at or past its size
+/// (a shrink took it: it is not there to be supplied) end with a status (they take the PAGER exception, a kernel copy returns it) and the requests for
+/// those pages not written yet are dropped. A decommit has nothing to end (no wait is ever registered past the end), so this is a lookup for it. The
+/// kernel wakes the threads (`wake_pager_waiters`).
+pub fn pager_shrunk<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, vmo: u64) {
+    let vmos = &mem.fam(vmo).vmos;
+    if let (Some((pager, _)), Some(size)) = (vmos.pager_of(vmo), vmos.pages(vmo)) {
+        us.pagers
+            .fail(pager, vmo, size, u64::MAX, Status::InvalidArgs);
+    }
+}

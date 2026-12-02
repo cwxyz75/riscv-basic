@@ -1,0 +1,15 @@
+name: Fetch the Open POSIX Test Suite sources
+description: >
+  The LTP archive named in third_party/fetch-manifest.txt (pinned by sha256), cached. init/build.rs builds the suite's mmap, munmap, fork and
+  pthread_atfork cases from it into the boot image (`ctest pts`); without it `ctest pts` exits 99 and the suite's
+  open_posix_fork_cases_match_the_host fails. Every job that builds the boot image or boots the suite uses this.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: third_party/fetched/posixtest
+        key: fetched-posixtest-${{ hashFiles('third_party/fetch-manifest.txt') }}
+    - name: Fetch (a cache hit makes this a check of the sha256)
+      shell: bash
+      run: FETCH_ONLY="posixtest" make fetch-third-party

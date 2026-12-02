@@ -1,5 +1,7 @@
 //! `bomb`: tries to make more processes and threads than its job allows (S4.5) and says what
-//! happened. Its job lets it be the only process and run 128 threads in all (its handle table gives out first: 31 thread handles).
+//! happened. Its job allows 256 processes (OD247), so the first is made and the rest are made until one is refused (in a session, by the limit
+//! of all the session's programs together, 16 processes, which is reached before the program's own 256 objects); it may run 128 threads in
+//! all (its handle table gives out first: 31 thread handles).
 #![no_std]
 #![no_main]
 
@@ -26,6 +28,31 @@ pub fn app_main() -> i32 {
     };
     let r = sys::process_create();
     if let Err(c) = p.out(format!("bomb: process_create: {}\n", r.status).as_bytes()) {
+        return c;
+    }
+    // more of them, until one is refused (an unstarted process holds nothing but its slot; the handles are closed before the thread test)
+    let mut made: Vec<u64> = Vec::new();
+    if r.status == 0 {
+        made.push(r.a1 as u64);
+    }
+    let mut refused = 0;
+    for _ in 0..300 {
+        let c = sys::process_create();
+        if c.status != 0 {
+            refused = c.status;
+            break;
+        }
+        made.push(c.a1 as u64);
+    }
+    for h in made {
+        sys::handle_close(h);
+    }
+    let line = if refused != 0 {
+        format!("bomb: more processes: refused with {refused}\n")
+    } else {
+        "bomb: more processes: not refused\n".into()
+    };
+    if let Err(c) = p.out(line.as_bytes()) {
         return c;
     }
     // threads on stacks from the heap, until one is refused

@@ -4549,6 +4549,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     const STEP: u64 = 2 << 20;
     let me = me()?;
     let root = root_job()?;
+    // (the root job counts the whole system: the teardowns of the processes the tests before this one ended (the fork tests', since S11-FORK) are
+    // still crediting their pages back, and a baseline read in the middle of them would make the credit look like a missing charge)
+    usage_quiet(root, 2, 20_000)?;
     let before = job_use(root, 2)?.0;
     let v = ok(
         sys::vmo_create_flags(
@@ -4620,6 +4623,331 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         "above the user half"
     );
     sys::handle_close(v);
+    Ok(())
+}
+
+/// A job with these limits and a limit of its own on the pages of LARGE VMOs (T318): 0 allows none, `u64::MAX` is none of its own.
+fn job_large(parent: u64, large_pages: u64) -> Result<u64, Detail> {
+    Ok(ok(
+        sys::job_create(
+            parent,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                large_pages,
+            ],
+        ),
+        "job_create",
+    )?
+    .a1 as u64)
+}
+
+/// T318 (OD235 (6), NT's large pages): a 64 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
+/// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with `job_info` 8, the kernel bytes). Stores and
+/// loads through the leaves are the VMO's: the walk of a 2 MiB leaf works (QEMU, not a performance claim), a mapping from an offset that does not agree
+/// with the address reaches the same frames by 4 KiB leaves, and a read of the VMO by call sees what the mappings stored.
+fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    const MIB64: u64 = 64 << 20;
+    let me = me()?;
+    let root = root_job()?;
+    // a process in a job of its own, so that its tables are the only kernel bytes the job has
+    let j = job_large(root, MIB64 / 4096)?;
+    let p = ok(sys::process_create_in(j), "a process in the job")?.a1 as u64;
+    let v = ok(
+        sys::vmo_create_bytes(MIB64, j, rt::abi::vmo_flags::LARGE),
+        "a 64 MiB LARGE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, 14)?,
+        (MIB64 / 4096, MIB64 / 4096),
+        "its pages are the job's large pages"
+    );
+    ensure_eq!(job_use(j, 2)?.0, MIB64 / 4096, "and its pages");
+    let kb0 = job_use(j, 8)?.0;
+    let at = ok(
+        sys::process_map_anywhere(p, v, 0, MIB64, PF_R | PF_W),
+        "map it into the job's process",
+    )?
+    .a1 as u64;
+    ensure_eq!(at % MIB2, 0, "placed where its blocks are leaves");
+    let large_cost = job_use(j, 8)?.0 - kb0;
+    let record = kcore::job::REGION_RECORD_BYTES;
+    ensure!(
+        large_cost >= record && (large_cost - record).is_multiple_of(4096),
+        "the region's record and whole table frames"
+    );
+    let tables = (large_cost - record) / 4096;
+    // (a 64 MiB mapping at a 2 MiB boundary spans one gigabyte of address space, or two where it crosses a boundary: the level-1 tables, and the root's
+    // own entry; no level-0 table under a leaf)
+    ensure!(
+        tables <= 2,
+        "a 64 MiB LARGE mapping is charged {tables} table frames: level-1 tables only"
+    );
+    // the same mapping of an ordinary VMO needs a level-0 table for each 2 MiB (16 MiB of it here: eight)
+    const PLAIN: u64 = 16 << 20;
+    let w = ok(sys::vmo_create_bytes(PLAIN, j, 0), "an ordinary 16 MiB VMO")?.a1 as u64;
+    let kb1 = job_use(j, 8)?.0;
+    ok(
+        sys::process_map_anywhere(p, w, 0, PLAIN, PF_R | PF_W),
+        "map it too",
+    )?;
+    let plain_cost = job_use(j, 8)?.0 - kb1;
+    ensure!(
+        plain_cost >= record + (PLAIN / MIB2) * 4096,
+        "an ordinary mapping is charged a level-0 table per 2 MiB ({plain_cost} bytes)"
+    );
+    // the walk through the leaves, in this process: a store in every block and a load of each back
+    let base = map_anywhere(me, v, MIB64, PF_R | PF_W, "map it here")?;
+    let n = MIB64 / MIB2;
+    for i in 0..n {
+        // SAFETY: base..base + 64 MiB is mapped read-write in this process, and a LARGE VMO is committed whole.
+        unsafe {
+            core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
+        };
+        // (and the last page of the block, far from the first: the same leaf)
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile((base + i * MIB2 + MIB2 - 8) as *mut u64, 0xface_0000 + i)
+        };
+    }
+    for i in 0..n {
+        // SAFETY: as above.
+        let (a, b) = unsafe {
+            (
+                core::ptr::read_volatile((base + i * MIB2 + 8 * i) as *const u64),
+                core::ptr::read_volatile((base + i * MIB2 + MIB2 - 8) as *const u64),
+            )
+        };
+        ensure_eq!(a, 0x5eed_0000 + i, "block {i}, first page");
+        ensure_eq!(b, 0xface_0000 + i, "block {i}, last page");
+    }
+    // a mapping from an offset of one page: its address does not agree with the blocks, so it is 4 KiB leaves over the same frames
+    let r = sys::process_map_anywhere(me, v, 4096, MIB2 * 2, PF_R);
+    ensure_eq!(r.status, 0, "map from page 1");
+    let skew = r.a1 as u64;
+    // SAFETY: skew.. is mapped read-only in this process; its first page is page 1 of the VMO, so the last word of block 0 (VMO offset 2 MiB - 8) is at
+    // skew + 2 MiB - 4096 - 8, and the word block 1 had stored (VMO offset 2 MiB + 8) is at skew + 2 MiB - 4096 + 8.
+    let (last, first_of_one) = unsafe {
+        (
+            core::ptr::read_volatile((skew + MIB2 - 4096 - 8) as *const u64),
+            core::ptr::read_volatile((skew + MIB2 - 4096 + 8) as *const u64),
+        )
+    };
+    ensure_eq!(
+        last,
+        0xface_0000,
+        "the skewed mapping reaches the same frames (block 0)"
+    );
+    ensure_eq!(first_of_one, 0x5eed_0001, "and block 1");
+    // the call reads the same bytes
+    let mut word = [0u8; 8];
+    ensure_eq!(
+        st(sys::vmo_read(v, MIB2 + MIB2 - 8, word.as_mut_ptr(), 8)),
+        Some(S::Ok),
+        "vmo_read"
+    );
+    ensure_eq!(
+        u64::from_le_bytes(word),
+        0xface_0001,
+        "what the mapping stored"
+    );
+    // given back: the mappings go, the handles close, and the job's large pages and tables are credited
+    for a in [base, skew] {
+        ensure_eq!(st(sys::process_unmap(me, a)), Some(S::Ok), "unmap");
+    }
+    sys::handle_close(p);
+    sys::handle_close(v);
+    sys::handle_close(w);
+    usage_settles(j, 14, 0, 20_000)?;
+    Ok(())
+}
+
+/// T318: a LARGE VMO has whole blocks and nothing else: a size that is not whole blocks or LARGE with another flag is INVALID_ARGS, there is no child
+/// (SNAPSHOT or PRIVATE), no decommit and no resize; a protect or an unmap that cuts a block is INVALID_ARGS and changes nothing, one of whole blocks is
+/// made, and a region of one is cloned SHARE (the fork rule of the libc: a shared LARGE mapping is cloned SHARE, a private one fails with ENOMEM, as
+/// the SNAPSHOT here is NOT_SUPPORTED).
+fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    let me = me()?;
+    let large = rt::abi::vmo_flags::LARGE;
+    for (bytes, flags, what) in [
+        (4096, large, "a page"),
+        (MIB2 + 4096, large, "a block and a page"),
+        (0, large, "no size"),
+        (MIB2, large | rt::abi::vmo_flags::RESIZABLE, "RESIZABLE"),
+        (MIB2, large | rt::abi::vmo_flags::RESERVE, "RESERVE"),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_create_bytes(bytes, 0, flags)),
+            Some(S::InvalidArgs),
+            "LARGE with {what}"
+        );
+    }
+    let v = ok(
+        sys::vmo_create_bytes(2 * MIB2, 0, large),
+        "a 4 MiB LARGE VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 2 * MIB2, "its size");
+    for (flags, what) in [
+        (rt::abi::child_flags::SNAPSHOT, "SNAPSHOT"),
+        (rt::abi::child_flags::PRIVATE, "PRIVATE"),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_create_child(v, 0, MIB2, 0, flags)),
+            Some(S::NotSupported),
+            "a {what} child"
+        );
+    }
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, 4096)),
+        Some(S::AccessDenied),
+        "decommit (the handle has no RESIZE)"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4 * MIB2)),
+        Some(S::AccessDenied),
+        "resize"
+    );
+    let at = map_anywhere(me, v, 2 * MIB2, PF_R | PF_W, "map it")?;
+    // SAFETY: at.. is mapped read-write, 4 MiB, committed whole.
+    unsafe { core::ptr::write_volatile((at + 4096) as *mut u64, 77) };
+    // a cut inside a block: nothing changes
+    for (cut_at, len) in [
+        (at + 4096, 4096),
+        (at, MIB2 / 2),
+        (at + MIB2 - 4096, 8192),
+        (at + MIB2 / 2, MIB2),
+    ] {
+        ensure_eq!(
+            st(sys::process_protect(me, cut_at, len, PF_R)),
+            Some(S::InvalidArgs),
+            "protect {cut_at:#x} + {len:#x}"
+        );
+        ensure_eq!(
+            st(sys::process_unmap_range(me, cut_at, len)),
+            Some(S::InvalidArgs),
+            "unmap {cut_at:#x} + {len:#x}"
+        );
+    }
+    // SAFETY: as above: still mapped read-write, nothing was changed.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile((at + 4096) as *const u64) },
+        77,
+        "nothing changed"
+    );
+    // whole blocks: the first is read-only, and back; the second goes
+    ensure_eq!(
+        st(sys::process_protect(me, at, MIB2, PF_R)),
+        Some(S::Ok),
+        "protect the first block"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at, MIB2, PF_R | PF_W)),
+        Some(S::Ok),
+        "and back"
+    );
+    // the fork rule: SHARE clones the region (the sibling's leaves are the same frames), a SNAPSHOT is not supported
+    let p = proc_create()?;
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me,
+            p,
+            at,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "clone SHARE"
+    );
+    // (into a process of its own: the first clone left a region at `at` in `p`)
+    let q = proc_create()?;
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me,
+            q,
+            at,
+            rt::abi::clone_mode::SNAPSHOT
+        )),
+        Some(S::NotSupported),
+        "clone SNAPSHOT"
+    );
+    sys::handle_close(q);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at + MIB2, MIB2)),
+        Some(S::Ok),
+        "unmap the second block"
+    );
+    // SAFETY: the first block is still mapped read-write.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile((at + 4096) as *const u64) },
+        77,
+        "the first block is still there"
+    );
+    sys::handle_close(p);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, at, MIB2)),
+        Some(S::Ok),
+        "unmap the rest"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T318: a job's limit on the pages of LARGE VMOs (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA, and the
+/// limit of an ancestor binds a job below it; 0 allows none; a VMO's close credits its pages back.
+fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
+    const MIB2: u64 = 2 << 20;
+    let root = root_job()?;
+    let large = rt::abi::vmo_flags::LARGE;
+    let j = job_large(root, 1024)?; // two blocks
+    let a = ok(sys::vmo_create_bytes(MIB2, j, large), "the first block")?.a1 as u64;
+    let b = ok(sys::vmo_create_bytes(MIB2, j, large), "the second block")?.a1 as u64;
+    ensure_eq!(job_use(j, 14)?, (1024, 1024), "two blocks held");
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, j, large)),
+        Some(S::Quota),
+        "a third is refused"
+    );
+    // an ordinary VMO is not counted
+    let plain = ok(sys::vmo_create_bytes(MIB2, j, 0), "an ordinary VMO")?.a1 as u64;
+    ensure_eq!(
+        job_use(j, 14)?.0,
+        1024,
+        "an ordinary VMO is not a large one"
+    );
+    // a child job with none of its own is held to its parent's
+    let child = job_large(j, u64::MAX)?;
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, child, large)),
+        Some(S::Quota),
+        "a job below is held to the limit above"
+    );
+    sys::handle_close(a);
+    usage_settles(j, 14, 512, 20_000)?;
+    let c = ok(
+        sys::vmo_create_bytes(MIB2, child, large),
+        "a block fits again",
+    )?
+    .a1 as u64;
+    ensure_eq!(job_use(child, 14)?.0, 512, "counted in the child");
+    ensure_eq!(job_use(j, 14)?.0, 1024, "and in the job above it");
+    // a job with 0 can make none
+    let none = job_large(root, 0)?;
+    ensure_eq!(
+        st(sys::vmo_create_bytes(MIB2, none, large)),
+        Some(S::Quota),
+        "a limit of 0"
+    );
+    for h in [b, plain, c, child, j, none] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -4724,6 +5052,32 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         Some(S::AccessDenied),
         "set_size needs WRITE"
     );
+    // T326 (OD241): WRITE is not enough, the handle needs RESIZE too, and a duplicate cannot gain it
+    ensure!(
+        Rights::VMO.contains(Rights::RESIZE),
+        "vmo_create's handle has RESIZE"
+    );
+    let no_resize = ok(
+        sys::handle_duplicate(v, Rights::VMO.0 & !Rights::RESIZE.0),
+        "a duplicate without RESIZE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_decommit(no_resize, 0, 4096)),
+        Some(S::AccessDenied),
+        "decommit needs RESIZE"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(no_resize, 4096)),
+        Some(S::AccessDenied),
+        "set_size needs RESIZE"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(no_resize, Rights::VMO.0)),
+        Some(S::AccessDenied),
+        "a duplicate of it cannot have RESIZE back"
+    );
+    sys::handle_close(no_resize);
     let fixed = vmo(2)?;
     ensure_eq!(
         st(sys::vmo_set_size(fixed, 4 * 4096)),
@@ -6074,6 +6428,7 @@ fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
             u64::MAX,
             u64::MAX,
             used,
+            u64::MAX,
         ];
         ensure_eq!(
             st(sys::job_set_limits(j, &limits)),
@@ -6193,6 +6548,9 @@ static PG_STOP: AtomicU32 = AtomicU32::new(0);
 static PG_SERVED: AtomicU32 = AtomicU32::new(0);
 static PG_BAD: AtomicU32 = AtomicU32::new(0);
 static PG_SEEN: AtomicU32 = AtomicU32::new(0);
+static PG_NOTICES: AtomicU32 = AtomicU32::new(0);
+static PG_NOTICE_OFF: AtomicU64 = AtomicU64::new(0);
+static PG_NOTICE_LEN: AtomicU64 = AtomicU64::new(0);
 const PG_KEY: u64 = 0x5eed;
 const PG_PAGES: u64 = 16;
 const PG_MAP: u64 = 0x5c0_0000;
@@ -6211,6 +6569,13 @@ extern "C" fn pg_server(_arg: usize) -> ! {
         }
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         let (key, off, len, kind) = (w(0), w(1), w(2), w(3));
+        // (T317: a request of kind WRITEBACK says the VMO has dirty pages; the server notes it and serves nothing)
+        if key == PG_KEY && kind == rt::abi::pager::WRITEBACK {
+            PG_NOTICE_OFF.store(off, Ordering::SeqCst);
+            PG_NOTICE_LEN.store(len, Ordering::SeqCst);
+            PG_NOTICES.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
         if key != PG_KEY || kind != rt::abi::pager::READ || len != 4096 || off % 4096 != 0 {
             PG_BAD.fetch_add(1, Ordering::SeqCst);
             continue;
@@ -6241,7 +6606,7 @@ fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096),
+        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
         "pager_create_vmo",
     )?
     .a1 as u64;
@@ -6477,32 +6842,226 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
     Ok(())
 }
 
+/// The runs `pager_query_dirty` lists for the whole of `v`: (actual, avail, first run's byte offset and length).
+fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let mut out = [0u64; 4];
+    let r = ok(
+        sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
+        "pager_query_dirty",
+    )?;
+    Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
+}
+
+/// T317: a store through a mapping of a pager's VMO makes the page dirty (the page is mapped read-only until then: the store takes a fault, which the
+/// kernel serves), and the pager is told; a writeback's begin puts it in transit and takes write away, so a store meanwhile makes it dirty again, which
+/// `pager_writeback_done` leaves so; a decommit keeps dirty pages; a RESIZABLE pager VMO is resized and the others are not.
+fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = pager_vmo()?;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    PG_NOTICES.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            PG_PAGES * 4096,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the pager's VMO read-write"
+    );
+    let page2 = (PG_MAP + 2 * 4096) as *mut u8;
+    // a load: the page is asked for and served (it holds 2 + 1), and it is clean
+    // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, 16 pages; the access waits for the pager.
+    let first = unsafe { core::ptr::read_volatile(page2) };
+    ensure_eq!(first, 3, "page 2 holds 2 + 1");
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (0, 0, 0, 0),
+        "a page that was only read is clean"
+    );
+    ensure_eq!(PG_NOTICES.load(Ordering::SeqCst), 0, "and nobody was told");
+    // a store: the page is mapped read-only, so the store faults; the kernel makes the page dirty and the store goes through
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(page2, 0x41) };
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (1, 1, 2 * 4096, 4096),
+        "the stored page is dirty, as a run of one"
+    );
+    let deadline = sys::clock_get() + 500;
+    while PG_NOTICES.load(Ordering::SeqCst) == 0 {
+        ensure!(sys::clock_get() < deadline, "the pager was never told");
+        sys::thread_yield();
+    }
+    ensure_eq!(
+        (
+            PG_NOTICE_OFF.load(Ordering::SeqCst),
+            PG_NOTICE_LEN.load(Ordering::SeqCst)
+        ),
+        (2 * 4096, 4096),
+        "the notice names the dirty run"
+    );
+    // a decommit of a VMO with a dirty page keeps it (the pager's only copy) and answers BAD_STATE
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        Some(S::BadState),
+        "a decommit keeps a dirty page"
+    );
+    // SAFETY: as above.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(page2) },
+        0x41,
+        "its bytes are still there"
+    );
+    // begin: the dirty page is in transit, and write is taken away from the mapping
+    let r = ok(
+        sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+        "begin",
+    )?;
+    ensure_eq!(r.a1, 1, "one page went in transit");
+    ensure_eq!(
+        dirty_runs_of(pager, v)?.1,
+        0,
+        "a page in transit is not dirty"
+    );
+    // a store meanwhile: it faults again, and the page is dirty again
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(page2, 0x42) };
+    ensure_eq!(
+        dirty_runs_of(pager, v)?,
+        (1, 1, 2 * 4096, 4096),
+        "a store during a writeback makes the page dirty again"
+    );
+    let r = ok(
+        sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+        "done",
+    )?;
+    ensure_eq!(
+        r.a1,
+        0,
+        "done cleaned nothing: the page was stored to meanwhile"
+    );
+    ensure_eq!(dirty_runs_of(pager, v)?.1, 1, "and it is still dirty");
+    // begin and done with no store between: clean, and a decommit now takes it (the pager serves the page again)
+    ensure_eq!(
+        ok(
+            sys::pager_writeback_begin(pager, v, 0, PG_PAGES * 4096),
+            "begin"
+        )?
+        .a1,
+        1,
+        "in transit again"
+    );
+    ensure_eq!(
+        ok(
+            sys::pager_writeback_done(pager, v, 0, PG_PAGES * 4096),
+            "done"
+        )?
+        .a1,
+        1,
+        "and clean"
+    );
+    ensure_eq!(dirty_runs_of(pager, v)?.1, 0, "no dirty page");
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, PG_PAGES * 4096)),
+        Some(S::Ok),
+        "a clean page may be decommitted"
+    );
+    // SAFETY: as above.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(page2) },
+        3,
+        "the pager served it again"
+    );
+    // the calls refuse what they should
+    ensure_eq!(
+        st(sys::pager_writeback_begin(
+            pager,
+            v,
+            0,
+            (PG_PAGES + 1) * 4096
+        )),
+        Some(S::InvalidArgs),
+        "past the end"
+    );
+    // a RESIZABLE pager VMO is resized (the one without the flag is not); a shrink drops the pages past the end
+    let r = ok(
+        sys::pager_create_vmo(pager, PG_KEY + 1, 8 * 4096, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable pager VMO",
+    )?;
+    let rv = r.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_set_size(rv, 2 * 4096)),
+        Some(S::Ok),
+        "shrink it"
+    );
+    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 2 * 4096, "its size");
+    ensure_eq!(st(sys::vmo_set_size(rv, 5 * 4096)), Some(S::Ok), "grow it");
+    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 5 * 4096, "its size");
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4096)),
+        Some(S::AccessDenied),
+        "one made without RESIZABLE keeps its size"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pager, PG_KEY, 4096, 2)),
+        Some(S::InvalidArgs),
+        "an unknown flag"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    ensure_eq!(
+        sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 500).status,
+        0,
+        "the pager thread ends"
+    );
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    for h in [v, mine, rv, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// MM9: the argument rows of the pager calls, the reserved dirty-tracking names, and PRIVATE children of a pager's VMO.
 fn pager_calls_check_their_arguments() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
     ensure_eq!(
-        st(sys::pager_create_vmo(BAD, 1, 4096)),
+        st(sys::pager_create_vmo(BAD, 1, 4096, 0)),
         Some(S::BadHandle),
         "bad pager handle"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(v, 1, 4096)),
+        st(sys::pager_create_vmo(v, 1, 4096, 0)),
         Some(S::WrongType),
         "a VMO is not a pager"
     );
     let weak = weaker(pager, Rights::DUPLICATE.0)?;
     ensure_eq!(
-        st(sys::pager_create_vmo(weak, 1, 4096)),
+        st(sys::pager_create_vmo(weak, 1, 4096, 0)),
         Some(S::AccessDenied),
         "no MANAGE"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 0)),
+        st(sys::pager_create_vmo(pager, 1, 0, 0)),
         Some(S::InvalidArgs),
         "zero bytes"
     );
     ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 100)),
+        st(sys::pager_create_vmo(pager, 1, 100, 0)),
         Some(S::InvalidArgs),
         "not a whole page"
     );
@@ -6535,14 +7094,31 @@ fn pager_calls_check_their_arguments() -> Outcome {
         "OK is not a failure"
     );
     ensure_eq!(
-        st(sys::pager_query_dirty()),
-        Some(S::NotSupported),
-        "dirty tracking is reserved"
+        st(sys::pager_query_dirty(
+            BAD,
+            v,
+            0,
+            4096,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::BadHandle),
+        "pager_query_dirty needs a pager"
     );
     ensure_eq!(
-        st(sys::pager_writeback_done()),
-        Some(S::NotSupported),
-        "writeback is reserved"
+        st(sys::pager_writeback_begin(pager, v, 1, 4096)),
+        Some(S::InvalidArgs),
+        "pager_writeback_begin: offset not aligned"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, v, 0, 0)),
+        Some(S::InvalidArgs),
+        "pager_writeback_done: an empty range"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, 0, 0, 4096)),
+        Some(S::BadHandle),
+        "pager_writeback_done needs a VMO"
     );
     // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
@@ -7427,7 +8003,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job and socket", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     sys::handle_close(j.a1 as u64);
                 }
@@ -7501,7 +8077,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("job set sched", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     // (a valid weight: with 0 the call is INVALID_ARGS before it reaches anything that allocates, T150)
                     let _ = sys::job_set_sched(j.a1 as u64, 10, 0, 1024);
@@ -7563,7 +8139,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             let p = sys::pager_create();
             if p.status == 0 {
                 let (pager, chan) = (p.a1 as u64, p.a2 as u64);
-                let v = sys::pager_create_vmo(pager, 7, 4096);
+                let v = sys::pager_create_vmo(pager, 7, 4096, 0);
                 let src = sys::vmo_create(1);
                 if v.status == 0 && src.status == 0 {
                     let data = [5u8; 8];
@@ -7595,7 +8171,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("exception channel (job)", || {
             let root = sys::job_root();
             if root.status == 0 {
-                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 7]);
+                let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
                     let c = sys::job_exception_channel(j.a1 as u64);
                     if c.status == 0 {
@@ -9452,9 +10028,15 @@ fn reserved_abi_space_is_refused() -> Outcome {
         (start_features::SHADOW_STACK, S::NotSupported),
         (start_features::POINTER_MASKING, S::NotSupported),
         (start_features::ALL, S::NotSupported),
-        (8, S::InvalidArgs),
+        (16, S::InvalidArgs),
         (1 << 63, S::InvalidArgs),
-        (start_features::LANDING_PADS | 8, S::InvalidArgs),
+        (start_features::LANDING_PADS | 16, S::InvalidArgs),
+        // (bit 3 is NO_BOOTSTRAP, OD238: with a bootstrap channel named it is refused, the argument must be 0)
+        (start_features::NO_BOOTSTRAP, S::InvalidArgs),
+        (
+            start_features::NO_BOOTSTRAP | start_features::LANDING_PADS,
+            S::NotSupported,
+        ),
     ] {
         ensure_eq!(
             st(rt::syscall(
@@ -10245,12 +10827,27 @@ fn ask_launcher(
     startup: &[u8],
     forward: &[u64],
 ) -> Result<(i32, Option<u64>), Detail> {
+    ask_launcher_for(ch, bi, txid, off, len, startup, forward, 0)
+}
+
+/// `ask_launcher` for a program whose job may hold `processes` processes (OD247; 0: the default).
+#[allow(clippy::too_many_arguments)]
+fn ask_launcher_for(
+    ch: u64,
+    bi: u64,
+    txid: u32,
+    off: u64,
+    len: u64,
+    startup: &[u8],
+    forward: &[u64],
+    processes: u16,
+) -> Result<(i32, Option<u64>), Detail> {
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup the image")?.a1 as u64;
     // Built by hand: the encoder refuses the invalid extents some tests need to send.
     let mut req = Vec::new();
     req.extend_from_slice(&txid.to_le_bytes());
     req.extend_from_slice(&1u16.to_le_bytes());
-    req.extend_from_slice(&0u16.to_le_bytes());
+    req.extend_from_slice(&processes.to_le_bytes());
     req.extend_from_slice(&off.to_le_bytes());
     req.extend_from_slice(&len.to_le_bytes());
     req.extend_from_slice(&(startup.len() as u32).to_le_bytes());
@@ -12649,7 +13246,7 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         "and it runs"
     );
     wait_ended(proc.ok_or_else(|| msg_at(line!()))?, 2000)?;
-    // only image files have a VMO
+    // (the boot-image files' VMOs are read-only children of the image)
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
@@ -12668,10 +13265,14 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
     let mut mine = tmp
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
+    // (a file of /tmp has a VMO of its own too since T16: its tests are below)
+    let (mv, _, mlen) = mine.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(mlen, 0, "an empty file has an empty VMO");
+    sys::handle_close(mv);
     ensure_eq!(
-        code(mine.get_vmo()),
-        Some(pst::BAD_REQUEST),
-        "nor is a writable file"
+        code(tmp.get_vmo()),
+        Some(pst::IS_DIRECTORY),
+        "a directory has none (a file operation on a directory connection is IS_DIRECTORY, before the operation runs)"
     );
     Ok(())
 }
@@ -12766,6 +13367,562 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     }
     prog.close();
     text.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T16: a client of memfsd that maps a file's VMO (`crash` mode 146, started in our own job). It is sent a duplicate of `vmo` and answers whether it
+/// could map it read-write.
+struct Mapper {
+    proc: u64,
+    ch: u64,
+    writable: bool,
+}
+
+fn start_mapper(vmo: u64) -> Result<Mapper, Detail> {
+    let (proc, ch) = launch(146)?;
+    let d = ok(
+        sys::handle_duplicate(vmo, Rights::SAME.0),
+        "duplicate the file's VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::channel_write(ch, b"vmo!".as_ptr(), 4, &d, 1)),
+        Some(S::Ok),
+        "send the mapper the file's VMO"
+    );
+    wait_signal(ch, sig::READABLE, 2000, "the mapper maps the file")?;
+    let mut b = [0u8; 1];
+    let r = sys::channel_read(ch, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    ensure_eq!(st(r), Some(S::Ok), "the mapper's answer");
+    Ok(Mapper {
+        proc,
+        ch,
+        writable: b[0] == 1,
+    })
+}
+
+impl Mapper {
+    /// One command (`b'R'` load, `b'W'` store): the answer, or `None` when the mapper was ended by the touch (a fault).
+    fn cmd(&self, op: u8, offset: u64, value: u8) -> Result<Option<u8>, Detail> {
+        let mut c = [0u8; 10];
+        c[0] = op;
+        c[1..9].copy_from_slice(&offset.to_le_bytes());
+        c[9] = value;
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the mapper a command"
+        );
+        let until = sys::clock_get() + 3000;
+        loop {
+            let sigs = sys::object_signals(self.ch).a1 as u32;
+            if sigs & sig::READABLE != 0 {
+                let mut b = [0u8; 1];
+                let r = sys::channel_read(self.ch, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+                ensure_eq!(st(r), Some(S::Ok), "the mapper's answer");
+                return Ok(Some(b[0]));
+            }
+            if sys::object_signals(self.proc).a1 as u32 & sig::TERMINATED != 0 {
+                return Ok(None);
+            }
+            ensure!(sys::clock_get() < until, "the mapper did not answer");
+            rt::io::nap(1);
+        }
+    }
+
+    /// Start the storer (`b'H'`): the mapper stores an increasing counter to the 8-byte word at `offset` until `hammer_stop`.
+    fn hammer_start(&self, offset: u64) -> Result<(), Detail> {
+        let mut c = [0u8; 10];
+        c[0] = b'H';
+        c[1..9].copy_from_slice(&offset.to_le_bytes());
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the mapper a command"
+        );
+        Ok(())
+    }
+
+    /// Stop the storer: the last counter it stored.
+    fn hammer_stop(&self) -> Result<u64, Detail> {
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                [0u8; 10].as_ptr(),
+                10,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "tell the storer to stop"
+        );
+        wait_signal(self.ch, sig::READABLE, 3000, "the storer's answer")?;
+        let mut b = [0u8; 8];
+        let r = sys::channel_read(self.ch, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        ensure_eq!(st(r), Some(S::Ok), "the storer's answer");
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// The exit code of the mapper once it has ended.
+    fn exit_code(&self) -> Result<i64, Detail> {
+        wait_ended(self.proc, 2000)?;
+        let r = sys::process_info(self.proc);
+        ensure_eq!(r.status, 0, "process_info of the mapper");
+        Ok(r.a1 as i64)
+    }
+
+    fn end(self) {
+        sys::process_kill(self.proc, 1);
+        // (its mappings are gone when it has ended: a test that goes on to cut the file needs that)
+        let _ = wait_ended(self.proc, 2000);
+        sys::handle_close(self.proc);
+        sys::handle_close(self.ch);
+    }
+}
+
+/// T16: a file in memory is its own VMO, so a process that maps it shared, `read` and `write` see one thing. Another process maps the file
+/// (`GetVmo` on a writable connection: read-write handle) and stores through the mapping; `read` shows the store; a `write` shows in the mapping; a
+/// file that grows is still the same VMO (bigger); a truncate below the mapping leaves the part inside the VMO's last page zero and makes a touch past the
+/// VMO's end a fault that ends the toucher (SYSCALLS `vmo_set_size`; here the mapper and memfsd share a job, so the shrink is not refused for V4, which
+/// `a_truncate_under_another_jobs_mapping_is_refused` shows).
+fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let first: Vec<u8> = (0..3 * 4096 + 100).map(|i| (i % 251) as u8).collect();
+    for (i, c) in first.chunks(16 * 1024).enumerate() {
+        f.write((i * 16 * 1024) as u64, c)
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    let (v, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, first.len() as u64), "the file at offset 0");
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4 * 4096, "its pages");
+    let m = start_mapper(v)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    // a store through the mapping is a `read`
+    ensure_eq!(
+        m.cmd(b'R', 5000, 0)?,
+        Some((5000 % 251) as u8),
+        "the mapping holds the file"
+    );
+    ensure_eq!(
+        m.cmd(b'W', 5000, 0x5a)?,
+        Some(1),
+        "a store through the mapping"
+    );
+    let got = f.read(4990, 20).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(got[10], 0x5a, "read sees the mapped store");
+    ensure_eq!(&got[..10], &first[4990..5000], "and the bytes around it");
+    // a `write` is seen through the mapping
+    f.write(8200, b"WXYZ").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(m.cmd(b'R', 8202, 0)?, Some(b'Y'), "the mapping sees write");
+    // the tail of the last page is zeros, then the file grows into it: still zeros, and the mapping sees the new bytes
+    ensure_eq!(
+        m.cmd(b'R', first.len() as u64 + 1, 0)?,
+        Some(0),
+        "zeros past the end"
+    );
+    f.write(first.len() as u64, b"more")
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', first.len() as u64 + 2, 0)?,
+        Some(b'r'),
+        "the file grew in place"
+    );
+    // the size is the file's, not the pages'
+    ensure_eq!(
+        f.size(),
+        Ok(first.len() as u64 + 4),
+        "the length is the file's"
+    );
+    ensure_eq!(
+        f.fstat().map_err(|e| msg_e(e, line!()))?.size,
+        first.len() as u64 + 4,
+        "fstat"
+    );
+    // a truncate below the mapping: what stays in the last page is zero, the pages past it are gone
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4096, "one page");
+    ensure_eq!(m.cmd(b'R', 99, 0)?, Some(99), "what stays");
+    ensure_eq!(
+        m.cmd(b'R', 100, 0)?,
+        Some(0),
+        "zero past the new end, inside the page"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4000, 0)?,
+        Some(0),
+        "the page's tail was cleared"
+    );
+    // a store through the mapping past the file's end, inside its page, is gone when the file grows over it
+    ensure_eq!(m.cmd(b'W', 4000, 0x77)?, Some(1), "a store past the end");
+    f.set_size(4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 4000, 0)?,
+        Some(0),
+        "a file that grows again has no old bytes, and none a mapping left"
+    );
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096, 0)?,
+        None,
+        "a touch past the VMO's end ends the toucher"
+    );
+    ensure_eq!(m.exit_code()?, -1001, "with a page fault");
+    m.end();
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T16: what `GetVmo` hands out. A read-only connection gets a handle that cannot write; a writable connection one that can; never COMMIT or a
+/// way to take the file's pages; a file of the boot image is read-only whatever the connection says; an empty file has a page that can be
+/// mapped; a directory has none. And the file's pages are memfsd's job's, given back when the file goes.
+fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut rw = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut ro = rw.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    // an empty file: a page, zeros, mappable
+    let (ev, eoff, elen) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (eoff, elen, sys::vmo_get_size(ev).a1),
+        (0, 0, 4096),
+        "an empty file's VMO"
+    );
+    // (the first request settles what memfsd allocates on its first reply)
+    let base = job_use(mj, 2)?.0;
+    for i in 0..16u64 {
+        rw.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
+            .map_err(|e| msg_e(e, line!()))?;
+    }
+    let used = job_use(mj, 2)?.0;
+    ensure!(
+        used >= base + 127,
+        "the file's pages are memfsd's job's ({base} to {used})"
+    );
+    // the same VMO, grown: the handle taken when the file was empty is the file
+    ensure_eq!(
+        sys::vmo_get_size(ev).a1 as u64,
+        512 * 1024,
+        "the handle follows the file"
+    );
+    let mut one = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(ev, 100_000, one.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure_eq!(one[0], 0x42, "it holds the file's bytes");
+    // a read-only connection's handle cannot write, resize or commit; a writable one's can write but not commit
+    ensure_eq!(
+        st(sys::vmo_write(ev, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "read-only handle"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(ev, 4096)),
+        Some(S::AccessDenied),
+        "read-only handle: no resize"
+    );
+    let (wv, _, _) = rw.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_write(wv, 0, b"hi".as_ptr(), 2)),
+        Some(S::Ok),
+        "a writable connection's handle writes"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
+        b"hi"[..],
+        "and `read` sees it"
+    );
+    ensure_eq!(
+        st(sys::vmo_commit(wv, 0, 4096)),
+        Some(S::AccessDenied),
+        "never COMMIT"
+    );
+    // T326 (OD241): and never RESIZE: a client with a writable handle can change neither the size nor the pages of the file
+    ensure_eq!(
+        st(sys::vmo_decommit(wv, 0, 4096)),
+        Some(S::AccessDenied),
+        "never RESIZE: no decommit"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(wv, 4096)),
+        Some(S::AccessDenied),
+        "never RESIZE: no resize"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_size(wv, 1024 * 1024)),
+        Some(S::AccessDenied),
+        "never RESIZE: no growth"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
+        b"hi"[..],
+        "the file is as it was"
+    );
+    ensure_eq!(sys::vmo_get_size(ev).a1 as u64, 512 * 1024, "and its VMO");
+    // the handle can be passed on but not made bigger than the connection's rights (a duplicate only narrows)
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::handle_duplicate(rv, Rights::SAME.0)),
+        Some(S::Ok),
+        "duplicable"
+    );
+    ensure!(
+        st(sys::handle_duplicate(rv, Rights::VMO.0)) != Some(S::Ok),
+        "rights only shrink"
+    );
+    // a boot-image file is read-only (no connection to it may write)
+    let mut text = root
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (tv, _, _) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_write(tv, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "an image file is read-only"
+    );
+    // the pages go with the file: emptied by a truncate, then by an unlink (nothing but memory holds the VMO then)
+    for h in [ev, wv, rv, tv] {
+        sys::handle_close(h);
+    }
+    rw.set_size(0).map_err(|e| msg_e(e, line!()))?;
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    rw.close();
+    ro.close();
+    let until = sys::clock_get() + 2000;
+    loop {
+        let now = job_use(mj, 2)?.0;
+        if now < base + 16 {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the file's pages came back ({base}, now {now})"
+        );
+        rt::io::nap(2);
+    }
+    text.close();
+    tmp.close();
+    root.close();
+    sys::handle_close(mj);
+    sys::handle_close(rootj);
+    Ok(())
+}
+
+/// T326 (OD241, the child rule): a read-only client's PRIVATE child of a file's VMO does not stop the file from growing (a child's window is fixed when it
+/// is made, so a growth gives it nothing new; NT extends a file with views open), sees the file's later changes to the pages it has not written, and
+/// does stop it from shrinking (the child may still read the pages that would go) until the child is gone.
+fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut rw = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut ro = rw.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    rw.write(0, &alloc::vec![0x31u8; 2 * 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let child = ok(
+        sys::vmo_create_child(rv, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a read-only private child of the file's VMO",
+    )?
+    .a1 as u64;
+    // the file grows by four pages under it: no EBUSY any more
+    rw.write(5 * 4096, &alloc::vec![0x32u8; 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        sys::vmo_get_size(rv).a1 as u64,
+        6 * 4096,
+        "the file's VMO grew"
+    );
+    ensure_eq!(
+        sys::vmo_get_size(child).a1 as u64,
+        2 * 4096,
+        "the child's window is as it was"
+    );
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the child"
+    );
+    ensure_eq!(b[0], 0x31, "it holds the file's bytes");
+    // a change the file makes to a page the child has not written shows in the child (it is a view, not a snapshot)
+    rw.write(4096, b"\x33").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the child again"
+    );
+    ensure_eq!(b[0], 0x33, "and sees the file's later write");
+    // a shrink is refused while the child lives, and the file is as it was
+    ensure!(
+        rw.set_size(4096).is_err(),
+        "a truncate under a private child is refused"
+    );
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
+        6 * 4096,
+        "the file is as it was"
+    );
+    sys::handle_close(child);
+    rw.set_size(4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
+        4096,
+        "and shrinks once the child is gone"
+    );
+    sys::handle_close(rv);
+    ro.close();
+    rw.close();
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    tmp.close();
+    root.close();
+    Ok(())
+}
+
+/// T16: an unlinked file whose VMO a client holds and maps keeps its data (POSIX: a mapping keeps the file's contents), after the name and the
+/// connection are gone and memfsd has let go of the node; the name then means a new empty file.
+fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data: Vec<u8> = (0..2 * 4096 + 7).map(|i| (i % 13) as u8 + 1).collect();
+    f.write(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, data.len() as u64, "the length");
+    let m = start_mapper(v)?;
+    tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    // (a round trip on another connection: memfsd has seen the close by now and let go of the node and its handle)
+    let _ = tmp.stat(b"");
+    let mut back = alloc::vec![0u8; 3 * 4096];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, back.as_mut_ptr(), back.len())),
+        Some(S::Ok),
+        "read the VMO"
+    );
+    ensure!(
+        back[..data.len()] == data[..],
+        "the VMO still holds the file"
+    );
+    ensure!(
+        back[data.len()..].iter().all(|&b| b == 0),
+        "and zeros after it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 3, 0)?,
+        Some(data[4096 + 3]),
+        "so does the mapping"
+    );
+    ensure_eq!(
+        m.cmd(b'W', 4096 + 3, 99)?,
+        Some(1),
+        "which can still be written"
+    );
+    let mut one = [0u8; 1];
+    sys::vmo_read(v, 4096 + 3, one.as_mut_ptr(), 1);
+    ensure_eq!(one[0], 99, "and shows in the VMO");
+    ensure_eq!(
+        code(tmp.open(b"f", 0, prt::READ)),
+        Some(pst::NOT_FOUND),
+        "the name is gone"
+    );
+    let mut g = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.read_all(),
+        Ok(vec![]),
+        "the name now means a new, empty file"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 3, 0)?,
+        Some(99),
+        "the old file is untouched by it"
+    );
+    m.end();
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T16 (V4, NT's `STATUS_USER_MAPPED_FILE`): when the mapper is in another job than memfsd, a truncate that would take pages it has mapped is
+/// refused, and changes nothing: the file keeps its length and bytes, and the mapper is not ended. Growing is allowed; a truncate of what nobody maps is.
+fn a_truncate_under_another_jobs_mapping_is_refused() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write(0, &alloc::vec![7u8; 3 * 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(v)?; // (a child of ours: in our job, not memfsd's)
+    ensure_eq!(m.cmd(b'R', 2 * 4096, 0)?, Some(7), "the mapping works");
+    let busy = S::BadState.code();
+    ensure_eq!(
+        code(f.set_size(100)),
+        Some(busy),
+        "a truncate under the mapping is refused"
+    );
+    ensure_eq!(f.size(), Ok(3 * 4096), "the length is as it was");
+    ensure_eq!(
+        f.read(2 * 4096, 4).map_err(|e| msg_e(e, line!()))?,
+        vec![7u8; 4],
+        "and the bytes"
+    );
+    ensure_eq!(code(f.write(0, b"ok")), None, "writing is fine");
+    ensure_eq!(m.cmd(b'R', 1, 0)?, Some(b'k'), "and shows in the mapping");
+    f.set_size(5 * 4096).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096, 0)?,
+        Some(7),
+        "growing takes nothing away"
+    );
+    m.end();
+    sys::handle_close(v);
+    // (the mapper is gone: the file can be cut)
+    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.size(), Ok(100), "a truncate nobody maps is done");
+    f.close();
+    tmp.close();
     root.close();
     sys::handle_close(mj);
     sys::handle_close(rootj);
@@ -17940,6 +19097,711 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
 
 fn fsd_pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 13 + i / 251) as u8).collect()
+}
+
+/// What the page-cache tests of `fsd` (T316) share: `devmgr` and the small second disk made into an empty doofs volume, `fsd` started in a job
+/// of its own (so that the test, and the `Mapper` it starts, are strangers to it: V1, V4), and the teardown.
+struct DiskRig {
+    res: u64,
+    mgr_ch: u64,
+    mgr: u64,
+    mj: u64,
+    guard: KillOnDrop,
+    servers: KillProcsOnDrop,
+    blk: u64,
+    txid: u32,
+}
+
+impl DiskRig {
+    /// `None` without the PCI disks (`OS_DISK=0`).
+    fn start(label: &str) -> Result<Option<DiskRig>, Detail> {
+        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        if !pci_disks_present()? {
+            return Ok(None);
+        }
+        let (mgr_ch, mgr, mj) = start_devmgr_in_job(res)?;
+        let guard = KillOnDrop(mj);
+        let blk = open_disk(mgr_ch, 1, 1)?;
+        {
+            let mut dev = rt::blk::BlkDevice::open(blk).ok_or_else(|| msg_at(line!()))?;
+            fsfmt::mkfs(&mut dev, FSD_UUID, label).map_err(|_| msg_at(line!()))?;
+        }
+        Ok(Some(DiskRig {
+            res,
+            mgr_ch,
+            mgr,
+            mj,
+            guard,
+            servers: KillProcsOnDrop(Vec::new()),
+            blk,
+            txid: 2,
+        }))
+    }
+
+    /// `fsd` on the volume (with `env` in its startup message, `CACHE_PAGES=8` say), in a job of its own: (its process, a root connection, its job).
+    fn fsd(&mut self, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+        let blk = if self.blk != 0 {
+            core::mem::take(&mut self.blk)
+        } else {
+            self.txid += 1;
+            open_disk(self.mgr_ch, self.txid, 1)?
+        };
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/fsd")?;
+        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let (mine, theirs) = channel()?;
+        let s = Startup {
+            args: vec![b"fsd".to_vec()],
+            env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+            roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let rootj = root_job()?;
+        let fj = job(rootj, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(rootj);
+        let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+            .map(track)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn fsd: {e:?}"));
+                d
+            })?;
+        self.servers.0.push(p);
+        Ok((p, Fs::new(mine), fj))
+    }
+
+    /// `fsd` has gone (it ends once its last connection is closed): let go of it and of its job.
+    fn fsd_gone(&mut self, p: u64, fj: u64) -> Outcome {
+        wait_ended(p, 5000)?;
+        self.servers.done(p);
+        sys::handle_close(p);
+        sys::handle_close(fj);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Outcome {
+        sys::handle_close(self.mgr_ch);
+        wait_ended(self.mgr, 3000)?;
+        sys::handle_close(self.mgr);
+        job_settled(self.mj, 0, 0)?;
+        job_settled(self.mj, 1, 0)?;
+        job_settled(self.mj, 2, 0)?;
+        self.guard.0 = 0;
+        sys::handle_close(self.mj);
+        sys::handle_close(self.res);
+        Ok(())
+    }
+}
+
+/// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, waits and answers "try again").
+fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
+    let mut out = alloc::vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(16 * 1024);
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_read(v, off + done as u64, out[done..].as_mut_ptr(), n);
+            if r.status == 0 {
+                break;
+            }
+            ensure_eq!(
+                st(r),
+                Some(S::ShouldWait),
+                "a pager's page is 'try again' at worst"
+            );
+            tries += 1;
+            ensure!(tries < 50, "the pager never supplied the page");
+        }
+        done += n;
+    }
+    Ok(out)
+}
+
+/// T316: a disk file's bytes are the same through `read` and through a mapping. `fsd` pages the file's VMO (`GetVmo`): a process of another job maps it
+/// read-only and a kernel copy reads it; a write and a growth show in it at once (the VMO is RESIZABLE and follows the file: OD248); a truncate under a
+/// stranger's mapping or a child is allowed and a touch past the new end is a PAGER fault (the VMO of a file with a child cannot shrink, so it keeps its
+/// pages and the file's length says which of them are there; the VMO of one without does shrink); the page that held the old tail reads as zeros after,
+/// whatever grows the file again; a PRIVATE child sees the file's later writes to the pages it has not written and keeps its own; the handle of a
+/// read-only connection has no WRITE, and none has COMMIT or RESIZE.
+fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdmap")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(5 * 4096 + 1234);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (v, off, len) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (off, len),
+        (0, data.len() as u64),
+        "the file at offset 0, its length"
+    );
+    let size = sys::vmo_get_size(v).a1 as u64;
+    ensure_eq!(size, 6 * 4096, "the VMO is the file's pages");
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "a read-only connection's handle has no WRITE"
+    );
+    // the handle's rights, from a writable connection
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    for (what, r) in [
+        ("COMMIT", sys::vmo_commit(wv, 0, 4096)),
+        ("RESIZE: no decommit", sys::vmo_decommit(wv, 0, 4096)),
+        ("RESIZE: no resize", sys::vmo_set_size(wv, 4096)),
+    ] {
+        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+    }
+    ensure_eq!(
+        st(sys::handle_duplicate(wv, Rights::VMO.0)),
+        Some(S::AccessDenied),
+        "a duplicate only narrows"
+    );
+    // a stranger maps it read-only; every byte it loads is what `read` says
+    let m = start_mapper(v)?;
+    ensure!(!m.writable, "a disk file's handle maps read-only");
+    for at in (0..data.len()).step_by(997) {
+        ensure_eq!(
+            m.cmd(b'R', at as u64, 0)?,
+            Some(data[at]),
+            "a load through the mapping"
+        );
+    }
+    ensure_eq!(
+        m.cmd(b'R', data.len() as u64 + 5, 0)?,
+        Some(0),
+        "zeros past the end of the file"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "a kernel copy of the whole file"
+    );
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "`read` says the same"
+    );
+    // a write is seen at once, the pages it touches asked for again (a fault in the mapping, served from the new blocks)
+    f.write(5000, &[0xab; 9000])
+        .map_err(|e| msg_e(e, line!()))?;
+    data[5000..14000].fill(0xab);
+    for at in [4999u64, 5000, 8191, 8192, 13_999, 14_000] {
+        ensure_eq!(
+            m.cmd(b'R', at, 0)?,
+            Some(data[at as usize]),
+            "a load after a write"
+        );
+    }
+    ensure_eq!(vmo_bytes(v, 0, data.len())?, data, "and a kernel copy");
+    // a PRIVATE child: a view of the file for the pages it has not written
+    let c = ok(
+        sys::vmo_create_child(v, 0, 3 * 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a read-only private child",
+    )?
+    .a1 as u64;
+    let cw = ok(
+        sys::vmo_create_child(
+            v,
+            0,
+            3 * 4096,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        ),
+        "a writable private child of a read-only handle",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        vmo_bytes(c, 0, 3 * 4096)?,
+        data[..3 * 4096],
+        "the child holds the file"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(cw, 10, b"mine".as_ptr(), 4)),
+        Some(S::Ok),
+        "the copy is the child's own"
+    );
+    f.write(2 * 4096 + 7, b"LATE")
+        .map_err(|e| msg_e(e, line!()))?;
+    data[2 * 4096 + 7..2 * 4096 + 11].copy_from_slice(b"LATE");
+    ensure_eq!(
+        vmo_bytes(c, 2 * 4096, 4096)?,
+        data[2 * 4096..3 * 4096],
+        "a page the child never wrote shows the later write"
+    );
+    ensure_eq!(
+        vmo_bytes(cw, 2 * 4096, 4096)?,
+        data[2 * 4096..3 * 4096],
+        "so does the writable child's page it never wrote"
+    );
+    ensure_eq!(
+        vmo_bytes(cw, 10, 4)?,
+        b"mine".to_vec(),
+        "and the page it wrote keeps its copy"
+    );
+    ensure_eq!(vmo_bytes(v, 10, 4)?, data[10..14], "the file never saw it");
+    // the file grows by three pages: the VMO grows with it (a VMO with children may grow), and the new pages are the file's
+    f.write(8 * 4096, &[7u8; 10])
+        .map_err(|e| msg_e(e, line!()))?;
+    data.resize(8 * 4096, 0);
+    data.extend_from_slice(&[7u8; 10]);
+    ensure_eq!(
+        sys::vmo_get_size(v).a1 as u64,
+        9 * 4096,
+        "the VMO follows the file"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
+        data[6 * 4096..],
+        "the new pages: the gap is zeros, then the bytes"
+    );
+    let m2 = start_mapper(v)?;
+    ensure_eq!(
+        m2.cmd(b'R', 8 * 4096 + 3, 0)?,
+        Some(7),
+        "and a mapping made now sees them (the old one is as long as the VMO was)"
+    );
+    m2.end();
+    // a truncate under a stranger's mapping and under children is allowed (a pager's decommit is not stopped by V4): the pages it cuts are gone
+    ensure_eq!(
+        f.set_size(4096 + 100),
+        Ok(()),
+        "a truncate under another job's mapping"
+    );
+    data.truncate(4096 + 100);
+    ensure_eq!(f.size(), Ok(data.len() as u64), "the file is shorter");
+    ensure_eq!(
+        sys::vmo_get_size(v).a1 as u64,
+        9 * 4096,
+        "its VMO is not: it has children, and a VMO with children does not shrink"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 50, 0)?,
+        Some(data[4096 + 50]),
+        "the page that holds the new end is the file's"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "and so is every byte before it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 3 * 4096, 0)?,
+        None,
+        "a touch of a page past the new end ends the toucher"
+    );
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with a PAGER fault"
+    );
+    m.end();
+    // a kernel copy of such a page, and a child's of a page it inherits, say what the pager said
+    for (what, vmo, at) in [
+        ("the file's VMO", v, 3 * 4096),
+        ("a child of it", c, 2 * 4096),
+    ] {
+        let mut b = [0u8; 1];
+        let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
+        ensure!(
+            r.status != 0 && st(r) != Some(S::ShouldWait),
+            "a kernel copy of a page past the end of the file fails ({what})"
+        );
+    }
+    ensure_eq!(
+        vmo_bytes(cw, 10, 4)?,
+        b"mine".to_vec(),
+        "a child keeps the page it wrote"
+    );
+    sys::handle_close(c);
+    sys::handle_close(cw);
+    // the page that held the tail was dropped: the bytes that were cut read as zeros when the file grows again, in the middle of a page too
+    ensure_eq!(f.set_size(8000), Ok(()), "a growth");
+    data.resize(8000, 0);
+    ensure_eq!(vmo_bytes(v, 0, 8000)?, data, "what was cut reads as zeros");
+    ensure_eq!(f.set_size(5000), Ok(()), "a shrink to the middle of a page");
+    data.truncate(5000);
+    ensure_eq!(f.set_size(8000), Ok(()), "and a growth");
+    data.resize(8000, 0);
+    ensure_eq!(
+        vmo_bytes(v, 0, 8000)?,
+        data,
+        "the bytes that were cut read as zeros again"
+    );
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "through `read` too"
+    );
+    // to nothing: no page is the file's
+    ensure_eq!(f.set_size(0), Ok(()), "an empty file");
+    let mut b = [0u8; 1];
+    let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
+    ensure!(
+        r.status != 0 && st(r) != Some(S::ShouldWait),
+        "an empty file has no page to read"
+    );
+    // a directory has no bytes to map; a connection that cannot read is refused
+    let (nv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    sys::handle_close(nv);
+    let mut dir = root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(dir.get_vmo()),
+        Some(pst::IS_DIRECTORY),
+        "a directory has no bytes to map (the library says EISDIR, as for memfsd)"
+    );
+    let mut wo = f.clone_conn(prt::WRITE).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(wo.get_vmo()),
+        Some(S::AccessDenied.code()),
+        "a write-only connection may not"
+    );
+    for h in [v, wv] {
+        sys::handle_close(h);
+    }
+    for c in [f, ro, dir, wo] {
+        c.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// A disk file written through a mapping and then killed server: the volume as a new `fsd` finds it, `(root, process, job)`.
+fn fsd_after_a_kill(
+    rig: &mut DiskRig,
+    p: u64,
+    fj: u64,
+    conns: Vec<Fs>,
+) -> Result<(u64, Fs, u64), Detail> {
+    ensure_eq!(
+        st(sys::process_kill(p, -9)),
+        Some(S::Ok),
+        "kill the server (it commits nothing more)"
+    );
+    wait_ended(p, 3000)?;
+    rig.servers.done(p);
+    sys::handle_close(p);
+    sys::handle_close(fj);
+    for c in conns {
+        c.close();
+    }
+    rig.fsd(&[])
+}
+
+/// T317: a store through a shared writable mapping of a disk file reaches the disk. A connection that may write gets a handle that may write (a
+/// read-only connection's does not); a process of another job maps the file shared and stores; the kernel makes the page dirty and tells `fsd`, which
+/// writes it to the file on `Sync` (and on its commit interval, and before it answers a `Read` of the file, so `read` sees a store at once); a protocol
+/// write to the same page keeps what the mapping stored elsewhere in it; what a mapper stores past the end of the file is not the file's. The server is
+/// then killed (it commits nothing more) and a new one finds the stores on the volume: the ones that were synced, and a later one that only the commit
+/// interval wrote.
+fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdstore")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut data = fsd_pattern(3 * 4096 + 500);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (wv, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
+    ensure_eq!(sys::vmo_get_size(wv).a1 as u64, 4 * 4096, "its pages");
+    // a read-only connection's handle maps read-only; a writable one's maps writable
+    let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let mro = start_mapper(rv)?;
+    ensure!(
+        !mro.writable,
+        "a read-only connection's handle maps read-only"
+    );
+    mro.end();
+    sys::handle_close(rv);
+    let m = start_mapper(wv)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    // a load, then a store: the page is dirty, and `read` shows the store at once
+    ensure_eq!(m.cmd(b'R', 100, 0)?, Some(data[100]), "a load");
+    ensure_eq!(m.cmd(b'W', 100, 0xa5)?, Some(1), "a store");
+    data[100] = 0xa5;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "`read` sees the store (fsd writes the dirty pages back before it reads)"
+    );
+    // a store into a page nobody has loaded (the load and the store are both faults), one past the end of the file, and one in a page that a
+    // protocol write then changes elsewhere
+    ensure_eq!(m.cmd(b'W', 2 * 4096 + 7, 0x5c)?, Some(1), "a store");
+    data[2 * 4096 + 7] = 0x5c;
+    ensure_eq!(
+        m.cmd(b'W', 3 * 4096 + 700, 0x77)?,
+        Some(1),
+        "a store past the end of the file, in its last page"
+    );
+    ensure_eq!(m.cmd(b'W', 4096 + 10, 0x3e)?, Some(1), "a store");
+    data[4096 + 10] = 0x3e;
+    f.write(4096 + 2000, b"WXYZ")
+        .map_err(|e| msg_e(e, line!()))?;
+    data[4096 + 2000..4096 + 2004].copy_from_slice(b"WXYZ");
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "a write to the page keeps what the mapping stored in it"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 4096 + 2001, 0)?,
+        Some(b'X'),
+        "and the mapping sees the write"
+    );
+    ensure_eq!(m.cmd(b'R', 4096 + 10, 0)?, Some(0x3e), "and its own store");
+    // another store, then Sync: the volume is committed with it
+    ensure_eq!(m.cmd(b'W', 11, 0xd1)?, Some(1), "a store");
+    data[11] = 0xd1;
+    ensure_eq!(f.sync(), Ok(()), "sync writes the page back and commits");
+    ensure_eq!(
+        f.size(),
+        Ok(data.len() as u64),
+        "the file is as long as it was"
+    );
+    // the server dies (commits nothing more): a new one finds the stores
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, ro, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "after a kill and a restart the file holds every store that was synced"
+    );
+    // a store that nobody syncs: the commit interval writes it back and commits (the kernel's notice starts the interval)
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(wv)?;
+    ensure_eq!(m.cmd(b'W', 3 * 4096 + 1, 0x9a)?, Some(1), "a store");
+    data[3 * 4096 + 1] = 0x9a;
+    let until = sys::clock_get() + 2600;
+    while sys::clock_get() < until {
+        rt::io::nap(10);
+    }
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read_all().map_err(|e| msg_e(e, line!()))?,
+        data,
+        "the commit interval wrote the store: it is on the volume after a kill with no sync"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T317: a store that lands while the page is being written back is written again. A process of another job stores an increasing counter to one
+/// word of a mapped disk file as fast as it can while this test makes `fsd` write back again and again (`Sync`): each writeback takes write away from
+/// the mapping and reads the page, and a store after that faults and makes the page dirty again, so that when the storer stops and a last `Sync` is
+/// made, the file holds the last counter it stored (never an earlier one), through `read` and on the volume after a kill.
+fn a_store_during_writeback_is_written_again() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdrace")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(2 * 4096 + 10);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(wv)?;
+    ensure!(m.writable, "a writable connection's handle maps read-write");
+    let at = 4096 + 64;
+    m.hammer_start(at)?;
+    for round in 0..40 {
+        ensure_eq!(f.sync(), Ok(()), "sync {round} while the stores go on");
+        rt::io::nap(2);
+    }
+    let last = m.hammer_stop()?;
+    ensure!(last > 100, "the storer made progress ({last} stores)");
+    ensure_eq!(f.sync(), Ok(()), "the last sync");
+    let word = f.read(at, 8).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        word,
+        last.to_le_bytes().to_vec(),
+        "the file holds the last counter the storer stored"
+    );
+    m.end();
+    sys::handle_close(wv);
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        f.read(at, 8).map_err(|e| msg_e(e, line!()))?,
+        last.to_le_bytes().to_vec(),
+        "and so does the volume after a kill"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T316: a file that is unlinked while somebody holds its VMO keeps its bytes for that holder (a mapping keeps the file, as on every system that has
+/// mappings): the page cache holds the node, so pages nobody has read yet can still be asked for after the name and the connection are gone.
+fn an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdgone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"doomed", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, 100)?,
+        data[..100],
+        "one page is in the cache, the rest are not"
+    );
+    ensure_eq!(root.unlink(b"doomed"), Ok(()), "unlinked");
+    f.close();
+    let _ = root.stat(b""); // (a round trip: fsd has seen the close)
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "every page is still the file's"
+    );
+    // the name means a new, empty file
+    let mut again = root
+        .open(b"doomed", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(again.size(), Ok(0), "a new file under the name");
+    again.close();
+    sys::handle_close(v);
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// T316: the cache stays within its limit. `fsd` runs with `CACHE_PAGES=8`; a file of 48 pages is read through its VMO twice over, a page at a
+/// time, and `fsd`'s job never holds more than the cap plus what the server itself needs (its heap, the page in flight): without the trimming the
+/// pass would leave all 48 pages in its job. The bytes are the file's every time (a page evicted is asked for again).
+fn fsd_cache_stays_within_its_limit() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdcap")? else {
+        return Ok(());
+    };
+    const CAP: u64 = 8;
+    const PAGES: usize = 48;
+    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let base = job_use(fj, 2)?.0;
+    let mut high = 0;
+    for pass in 0..2 {
+        for page in 0..PAGES {
+            let got = vmo_bytes(v, (page * 4096) as u64, 4096)?;
+            ensure_eq!(
+                got,
+                data[page * 4096..(page + 1) * 4096],
+                "pass {pass} page {page}"
+            );
+            high = high.max(job_use(fj, 2)?.0);
+        }
+    }
+    ensure!(
+        high <= base + CAP + 4,
+        "fsd's job held {high} pages ({base} before the passes) with a cap of {CAP} and a file of {PAGES}"
+    );
+    // (the trimming that follows the last request has run by now)
+    let until = sys::clock_get() + 1000;
+    loop {
+        let now = job_use(fj, 2)?.0;
+        if now <= base + CAP {
+            break;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "the cache settled at {now} pages ({base} before, cap {CAP})"
+        );
+        rt::io::nap(2);
+    }
+    // a write drops the pages it touched even when they are resident, and the cap still holds
+    f.write(40 * 4096, &[0x5a; 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 40 * 4096, 4096)?,
+        alloc::vec![0x5a; 4096],
+        "the write is seen"
+    );
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// PG1, T316: the pager is `fsd`; when it dies a reader of the file's mapping that touches a page nobody supplied fails with a PAGER fault (and does
+/// not wait for ever), while the pages already in the cache are still read.
+fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsddie")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(v)?;
+    ensure_eq!(
+        m.cmd(b'R', 100, 0)?,
+        Some(data[100]),
+        "page 0 is read while fsd is alive"
+    );
+    ensure_eq!(sys::process_kill(p, -1).status, 0, "fsd is killed");
+    wait_ended(p, 3000)?;
+    // the reader of a page that is not in the cache: ended by the fault
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096 + 5, 0)?,
+        None,
+        "a touch of a page nobody supplied ends the reader"
+    );
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with a PAGER fault"
+    );
+    // a kernel copy fails with the pager's status instead of waiting
+    let mut b = [0u8; 1];
+    let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
+    ensure!(
+        r.status != 0 && st(r) != Some(S::ShouldWait),
+        "a kernel copy of a page nobody supplied fails"
+    );
+    m.end();
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
 }
 
 fn fsd_keeps_files_across_a_restart() -> Outcome {
@@ -23602,6 +25464,7 @@ fn job_kb(
                 u64::MAX,
                 u64::MAX,
                 kernel_bytes,
+                u64::MAX,
             ],
         ),
         "job_create",
@@ -23642,6 +25505,29 @@ fn job_settled_within(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
 /// root job, which counts the whole system (this program's own heap and stacks, the servers, the teardowns of earlier tests' processes), so no event
 /// says the rest of it has stopped moving; and a charge a server gives back in its own time (a device manager dropping a claim). Each caller has
 /// waited for the event its own credit follows first, where there is one.
+/// Wait (up to `ticks`) until a job's usage of `which` has not moved over five readings: the root job's count after the teardowns of earlier tests'
+/// processes, which have no event to wait for (`usage_settles`).
+fn usage_quiet(j: u64, which: u64, ticks: u64) -> Outcome {
+    let until = sys::clock_get() + ticks;
+    let mut last = job_use(j, which)?.0;
+    let mut same = 0;
+    while same < 5 {
+        rt::io::nap(2);
+        let now = job_use(j, which)?.0;
+        if now == last {
+            same += 1;
+        } else {
+            same = 0;
+            last = now;
+        }
+        ensure!(
+            sys::clock_get() < until,
+            "job usage {which} did not stop moving (at {now})"
+        );
+    }
+    Ok(())
+}
+
 fn usage_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
     let until = sys::clock_get() + ticks;
     loop {
@@ -24707,7 +26593,8 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
                 u64::MAX,
                 u64::MAX,
                 u64::MAX,
-                0
+                0,
+                u64::MAX
             ]
         )),
         Some(S::WrongType),
@@ -24731,7 +26618,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             0,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::BadHandle),
         "job_create on handle 0"
@@ -24741,13 +26628,13 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             gone,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::BadHandle),
         "job_create on a closed handle"
     );
     ensure_eq!(
-        st(sys::job_info(root, 14)),
+        st(sys::job_info(root, 15)),
         Some(S::InvalidArgs),
         "an unknown resource"
     );
@@ -24766,7 +26653,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     );
     sys::handle_close(child);
     ensure_eq!(
-        st(sys::job_info(root, 14)),
+        st(sys::job_info(root, 15)),
         Some(S::InvalidArgs),
         "the resource after the last"
     );
@@ -24790,7 +26677,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             inspect,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "inspect may not create"
@@ -24798,7 +26685,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             kill,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "kill may not set limits"
@@ -24811,7 +26698,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_set_limits(
             manage,
-            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
@@ -24827,7 +26714,8 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
                 u64::MAX,
                 u64::MAX,
                 u64::MAX,
-                0
+                0,
+                u64::MAX
             ]
         )),
         Some(S::Ok),
@@ -24836,7 +26724,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     ensure_eq!(
         st(sys::job_create(
             setter,
-            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0]
+            &[1, 1, 1, 1, u64::MAX, u64::MAX, 0, u64::MAX]
         )),
         Some(S::AccessDenied),
         "SET_LIMITS alone may not create jobs"
@@ -24903,7 +26791,19 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // set_limits works on a live job: raise it and a parent can make processes again
     ok(
-        sys::job_set_limits(j, &[2, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                2,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "raise",
     )?;
     let a = ok(sys::process_create_in(j), "first")?.a1 as u64;
@@ -24915,7 +26815,19 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     );
     // lowering the limit below usage keeps what exists and refuses more
     ok(
-        sys::job_set_limits(j, &[1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "lower",
     )?;
     ensure_eq!(job_use(j, 0)?, (2, 1), "usage above a lowered limit stays");
@@ -24944,7 +26856,19 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     job_settled(j, 1, 0)?;
     // with one thread allowed, a second running process cannot be started
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "one thread",
     )?;
     let (q, _mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 15, j)?; // spins
@@ -25479,6 +27403,296 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         "ctest trim exits 0 (1: no first mapping, 2: a second fit at once, 3: a MAP_FIXED the job cannot pay for was not ENOMEM, 4: it lost the old \
          pages, 5: munmap failed, 6: the trim lost the pages it kept, 7: the trimmed pages were not given back, 8: a MAP_FIXED that fits, 9: the \
          last munmaps; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: `ctest fork <case>` (`libc/tests/c/fork.c`) in a job of its own, with a scratch filesystem for its files. `extra_pages` is the room the job has
+/// beyond the program's own (`u64::MAX`: no limit). The program's exit code is returned; the job must be empty and every page it was charged given back
+/// once the program and every process it forked are gone (a child left behind ends with its parent).
+fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let pages = if extra_pages == u64::MAX {
+        u64::MAX
+    } else {
+        image_footprint(&image)? + extra_pages
+    };
+    let j = job(root, u64::MAX, u64::MAX, pages)?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        namespace: vec![(b"/".to_vec(), 0), (b".".to_vec(), 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[slash.ch, dot.ch], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 60_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
+    job_settled(j, 0, 0)?;
+    job_is(j, 1, 0)?;
+    job_is(j, 2, 0)?;
+    job_is(j, 8, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    Ok(code)
+}
+
+/// S11-FORK: a child sees the parent's memory as it was at the call (data, heap, stack, a private mapping), writes it privately, and neither sees the
+/// other's writes after; `pthread_atfork` handlers run once each in their process; a child can fork again and its allocator works.
+fn fork_children_see_a_snapshot_and_write_privately() -> Outcome {
+    let code = ctest_fork_case(b"snapshot", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork snapshot exits 0 (1-4: setup, 5: the handlers, 6: a child write reached the parent, 7/8/9: a second or nested fork, 100 plus a code: the child's check; -1001: a fault)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: a `MAP_SHARED|MAP_ANONYMOUS` mapping is one memory for the parent and the child, in both directions.
+fn a_shared_anonymous_mapping_is_shared_after_fork() -> Outcome {
+    let code = ctest_fork_case(b"shared", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork shared exits 0");
+    Ok(())
+}
+
+/// S11-FORK: parent and child share a descriptor's offset (a read or a seek by one moves the other's), and a close in the child is not the parent's.
+fn fork_shares_file_offsets() -> Outcome {
+    let code = ctest_fork_case(b"offsets", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork offsets exits 0 (4/7/9: a child's check failed, 5: the child's read did not move our offset, 8: its seek did not, 10: its close closed ours)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: children killed while blocked and while running, and one left behind when its parent ends, leave nothing: the job is empty and has every
+/// page, thread and kernel byte back.
+fn killing_a_fork_child_leaks_nothing() -> Outcome {
+    let code = ctest_fork_case(b"killed", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork killed exits 0");
+    Ok(())
+}
+
+/// OD247: `ctest fork <case>` as a program the launcher starts (a job of its own made by the launcher, with `processes` as its process count; 0 is the
+/// default). Returns the exit code and what it printed; the job the launcher made it in must be empty afterwards (a child left behind ends with its parent).
+fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>), Detail> {
+    let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let out_child = weaker(
+        out_theirs,
+        Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
+    sys::handle_close(out_theirs);
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher_for(
+        ch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_child, slash.ch, dot.ch],
+        processes,
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let got = read_to_end(out_mine)?;
+    wait_ended(proc, 60_000)?;
+    let code = sys::process_info(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    job_settled(programs, 0, 0)?;
+    job_is(programs, 2, 0)?;
+    sys::handle_close(programs);
+    Ok((code, got))
+}
+
+/// "forks N errno E" as `ctest fork bomb` prints it.
+fn bomb_line(out: &[u8]) -> Result<(u64, u64), Detail> {
+    let text = core::str::from_utf8(out).map_err(|_| msg_at(line!()))?;
+    let mut w = text.split_whitespace();
+    let (a, n, b, e) = (w.next(), w.next(), w.next(), w.next());
+    ensure!(
+        a == Some("forks") && b == Some("errno"),
+        "ctest fork bomb printed {text:?}"
+    );
+    let n = n
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    let e = e
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    Ok((n, e))
+}
+
+/// OD247: a program the launcher starts has 256 processes by default, so it can `fork`, and what it forked ends with it (the job the launcher made
+/// for it is empty, with every page back).
+fn a_launcher_started_program_may_fork_and_its_children_end_with_it() -> Outcome {
+    let (code, _) = ctest_fork_via_launcher(b"killed", 0)?;
+    ensure_eq!(code, 0, "ctest fork killed exits 0 as a launcher program");
+    let (code, _) = ctest_fork_via_launcher(b"snapshot", 0)?;
+    ensure_eq!(code, 0, "ctest fork snapshot exits 0 as a launcher program");
+    Ok(())
+}
+
+/// OD247: a program whose request names one process (what a profile entry with `processes: 1` makes the shell send) gets `EAGAIN` from `fork`.
+fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
+    let (code, _) = ctest_fork_via_launcher(b"refused", 1)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork refused exits 0 (1: a fork was not EAGAIN, 2: the parent lost its memory)"
+    );
+    Ok(())
+}
+
+/// OD247: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`); a request above the
+/// ceiling is clamped to the default; and at the default the bomb stops at whichever limit of the job comes first: the job's 256 objects (each fork
+/// child costs the parent's job several, with its process, thread and the snapshots), which is reached before 256 processes (T328 revisits the numbers).
+fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 3)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 3");
+    ensure_eq!(bomb_line(&out)?, (2, 11), "two children, then EAGAIN");
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 40)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 with an allowance of 40");
+    ensure_eq!(
+        bomb_line(&out)?,
+        (39, 11),
+        "the request's count, not a constant"
+    );
+    let (code, out) = ctest_fork_via_launcher(b"bomb", 0)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 at the default");
+    let (n, e) = bomb_line(&out)?;
+    ensure!(e == 11 || e == 12, "refused with EAGAIN or ENOMEM, not {e}");
+    ensure!((16..255).contains(&n), "the bomb stopped after {n} forks: more than a few, and by the object quota before 256 processes");
+    let (code, out) = ctest_fork_via_launcher(b"bomb", u16::MAX)?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 above the ceiling");
+    // (where the object quota stops it varies by a few forks with when each child's objects are given back)
+    let (n2, e2) = bomb_line(&out)?;
+    ensure!(
+        e2 == e && (16..255).contains(&n2),
+        "a count above 256 is the default: {n2} forks and errno {e2}, as {n} and {e}"
+    );
+    Ok(())
+}
+
+/// S11-FORK (SCHED-SMP-SPEC 5.9): a process with a second thread is refused `fork` with `ENOSYS`, and forks again once the thread is gone.
+fn fork_in_a_threaded_process_is_refused() -> Outcome {
+    let code = ctest_fork_case(b"threaded", u64::MAX)?;
+    ensure_eq!(code, 0, "ctest fork threaded exits 0");
+    Ok(())
+}
+
+/// S11-FORK, COW2: a fork the job cannot pay for is `ENOMEM`, three times in a row, with the parent's memory intact and nothing left behind; once the
+/// memory is given back the fork works.
+fn a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing() -> Outcome {
+    let code = ctest_fork_case(b"limit", 2048)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork limit exits 0 (1: no mapping, 2: a fork the job cannot pay for was not ENOMEM, 3: the parent lost its pages, 4: munmap, 5: no fork once the memory was back, 6: that child)"
+    );
+    Ok(())
+}
+
+/// S11-FORK: the Open POSIX Test Suite's `fork` and `pthread_atfork` conformance tests (`ctest pts fork`, `libc/tests/c/pts.c`: each case is run in a
+/// forked child of the runner) print the transcript the same program prints on a Linux host (`pts.fork.expected`: the independent oracle). They run
+/// here and not in the shell test: each case is a forked child of the runner, in a job with no limits (a launcher program has 256 processes, OD247, and
+/// its own object quota, which the many children of this run would reach). The cases that are not run, and why, are in `libc/tests/c/pts.skipped`.
+fn open_posix_fork_cases_match_the_host() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (out_mine, out_theirs) = socket()?;
+    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fsroot
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"pts".to_vec(), b"fork".to_vec()],
+        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
+        roles: vec![(Role::Stdout, 0)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p =
+        rt::spawn::spawn_in(&image, &bytes, &[out_theirs, slash.ch, dot.ch], j).map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(p, 120_000)?;
+    let code = sys::process_info(p).a1 as i64;
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    job_settled(j, 0, 0)?;
+    job_is(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
+    ensure_eq!(
+        code,
+        0,
+        "ctest pts fork exits 0 (99: the stub or the sources are not fetched)"
+    );
+    let want = include_str!("../../../libc/tests/c/pts.fork.expected");
+    let got = core::str::from_utf8(&got).map_err(|_| msg_at(line!()))?;
+    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        if g != w {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("line {}: got {g:?}, the host printed {w:?}", n + 1),
+            );
+            return Err(d);
+        }
+    }
+    ensure_eq!(
+        got.lines().count(),
+        want.lines().count(),
+        "the transcript has the host's number of lines"
     );
     Ok(())
 }
@@ -26048,6 +28262,264 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     Ok(())
 }
 
+/// T315, Q5 (b): `process_clone_handles` copies the handles that have DUPLICATE into a never-started process of the same job, once, all or nothing.
+/// The values it keeps are checked on the host (`ksys/tests/proc_calls.rs`); here, the effects a copy has on the objects: a copied end holds its
+/// object open until the clone ends, an end without DUPLICATE is not copied.
+fn cloned_handles_keep_their_values() -> Outcome {
+    let me = me()?;
+    let t = proc_create()?;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::process_clone_handles(BAD, t)),
+        Some(S::BadHandle),
+        "a bad source"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, BAD)),
+        Some(S::BadHandle),
+        "a bad target"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(ev, t)),
+        Some(S::WrongType),
+        "an event is not a process"
+    );
+    let weak = weaker(t, Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, weak)),
+        Some(S::AccessDenied),
+        "the target needs MANAGE"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(weak, t)),
+        Some(S::AccessDenied),
+        "the source needs MANAGE"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, me)),
+        Some(S::BadState),
+        "a process whose table is not empty takes no clone"
+    );
+    // a process of another job is refused
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let other = proc_create_in(j)?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, other)),
+        Some(S::AccessDenied),
+        "the two processes must be in one job"
+    );
+    sys::process_kill(other, 0);
+    // two channels: the far end of one has DUPLICATE, the far end of the other does not
+    let (copied_mine, copied_far) = channel()?;
+    let (kept_mine, kept_far) = channel()?;
+    let kept_far = ok(
+        sys::handle_replace(kept_far, Rights::CHANNEL.0 & !Rights::DUPLICATE.0),
+        "drop DUPLICATE from an end",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_clone_handles(me, t)),
+        Some(S::Ok),
+        "the clone"
+    );
+    ensure_eq!(
+        st(sys::process_clone_handles(me, t)),
+        Some(S::BadState),
+        "once"
+    );
+    let (_bootstrap, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::process_start(t, 0x1_0000, 0x1_1000, theirs, 0)),
+        Some(S::BadState),
+        "a process holding handles is not started with a bootstrap"
+    );
+    let ft = rt::abi::start_features::NO_BOOTSTRAP;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t, 0x1_0000, 0x1_1000, theirs, 0, ft
+        )),
+        Some(S::InvalidArgs),
+        "NO_BOOTSTRAP takes no bootstrap channel"
+    );
+    ensure_eq!(
+        st(sys::object_signals(theirs)),
+        Some(S::Ok),
+        "and the refused call took nothing from us"
+    );
+    // closing our end of the copied pair leaves the clone's copy: the peer stays open
+    sys::handle_close(copied_far);
+    ensure_eq!(
+        sys::object_signals(copied_mine).a1 as u32 & sig::PEER_CLOSED,
+        0,
+        "the clone holds a copy of an end with DUPLICATE"
+    );
+    // closing the end that was not copied closes the channel
+    sys::handle_close(kept_far);
+    ensure_eq!(
+        sys::object_signals(kept_mine).a1 as u32 & sig::PEER_CLOSED,
+        sig::PEER_CLOSED,
+        "an end without DUPLICATE was not copied"
+    );
+    // the clone ending lets the copy go
+    ensure_eq!(st(sys::process_kill(t, 1)), Some(S::Ok), "end the clone");
+    let r = sys::object_wait(copied_mine, sig::PEER_CLOSED, sys::clock_get() + 1000);
+    ensure_eq!(
+        (r.status, r.a1 as u32 & sig::PEER_CLOSED),
+        (0, sig::PEER_CLOSED),
+        "the copy goes when the clone ends"
+    );
+    sys::handle_close(copied_mine);
+    sys::handle_close(kept_mine);
+    sys::handle_close(weak);
+    sys::handle_close(ev);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// OD238: a process whose handles were cloned is started with `NO_BOOTSTRAP` (no bootstrap channel is made, no handle inserted) and holds its parent's
+/// handle values: the child (`crash` mode 147) signals the parent's event through the parent's own handle value, which names the same event in the clone.
+fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values() -> Outcome {
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the clone"))?;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::process_clone_handles(me()?, t)),
+        Some(S::Ok),
+        "clone our handles"
+    );
+    // the page the child reads its parent's handle value from
+    let v = ok(sys::vmo_create(1), "a page")?.a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, ev.to_le_bytes().as_ptr(), 8),
+        "write the handle value",
+    )?;
+    ok(
+        sys::process_map(t, v, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the clone",
+    )?;
+    let (mine, theirs) = channel()?;
+    ensure_eq!(
+        st(sys::process_start(t, entry, stack_top, theirs, 147)),
+        Some(S::BadState),
+        "without the bit, a cloned process cannot be started"
+    );
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start it with NO_BOOTSTRAP"
+    );
+    let r = wait_signal(ev, 1 << 24, 2000, "the clone signalled our event")?;
+    ensure!(r.a1 as u32 & (1 << 24) != 0, "the user bit is up");
+    wait_ended(t, 2000)?;
+    ensure_eq!(
+        sys::process_info(t).a1 as i64,
+        0,
+        "the clone ended with code 0: its own handle value for the event worked"
+    );
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            147,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::BadState),
+        "a process is started once"
+    );
+    for h in [mine, theirs, v, ev, t] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T315, Q2 (a): a PRIVATE child with WRITABLE is writable from a source handle with READ only, charged to the caller, and never reaches its
+/// parent. A stranger job's VMO can be mapped (OD234).
+fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, 8, 64 * 1024)?;
+    let v = ok(sys::vmo_create_in(2, j), "a VMO in the stranger job")?.a1 as u64;
+    let data = [0x5au8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, data.as_ptr(), data.len())),
+        Some(S::Ok),
+        "fill it"
+    );
+    let ro = weaker(v, Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0)?;
+    let used = job_use(j, 2)?.0;
+    ensure_eq!(used, 2, "the stranger job paid for its VMO");
+    let flags = rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE;
+    let child = ok(
+        sys::vmo_create_child(ro, 0, 2 * 4096, 0, flags),
+        "a private writable child of a read-only handle",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        job_use(j, 2)?.0,
+        used,
+        "the child is charged to the caller, not to the source's job"
+    );
+    let me = me()?;
+    let base = next_fixed(0x10_0000)?;
+    ensure_eq!(
+        st(sys::process_map(me, child, base, 0, 2 * 4096, PF_R | PF_W)),
+        Some(S::Ok),
+        "map the child read-write"
+    );
+    // SAFETY: the two pages were just mapped read-write at `base` and are ours alone.
+    let seen = unsafe { core::ptr::read_volatile(base as *const u8) };
+    ensure_eq!(seen, 0x5a, "the child starts as the source");
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(base as *mut u8, 0x11) };
+    // SAFETY: as above.
+    let after = unsafe { core::ptr::read_volatile(base as *const u8) };
+    ensure_eq!(after, 0x11, "the child takes the write");
+    let mut back = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(ro, 0, back.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "read the source"
+    );
+    ensure_eq!(
+        back[0],
+        0x5a,
+        "a write to the child never reaches its parent"
+    );
+    ensure_eq!(job_use(j, 2)?.0, used, "and costs the stranger job nothing");
+    // a stranger may map the read-only VMO itself (OD234)
+    let at = next_fixed(0x10_0000)?;
+    ensure_eq!(
+        st(sys::process_map(me, ro, at, 0, 2 * 4096, PF_R)),
+        Some(S::Ok),
+        "map a stranger's read-only VMO"
+    );
+    sys::process_unmap(me, at);
+    sys::process_unmap(me, base);
+    sys::handle_close(child);
+    sys::handle_close(ro);
+    sys::handle_close(v);
+    job_settled(j, 2, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     let root = root_job()?;
     // (pages are what is measured: the kernel bytes the VMOs' records and leaves take have a limit of their own, T254)
@@ -26089,7 +28561,16 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
     ok(
         sys::job_set_limits(
             parent,
-            &[u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, 1 << 20],
+            &[
+                u64::MAX,
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1 << 20,
+                u64::MAX,
+            ],
         ),
         "lower the parent",
     )?;
@@ -26332,7 +28813,19 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
     }
     // once a thread is allowed the same start goes through (the code is one `jr` to itself)
     ok(
-        sys::job_set_limits(j, &[u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]),
+        sys::job_set_limits(
+            j,
+            &[
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
+        ),
         "allow one thread",
     )?;
     ok(
@@ -26389,6 +28882,7 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             u64::MAX,
             u64::MAX,
             kb,
+            u64::MAX,
         ]
     };
     // a byte short of room: the thread does not fit, and nothing changes
@@ -27732,7 +30226,16 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let top = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, 3, u64::MAX, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                3,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "top",
     )?
@@ -27742,13 +30245,16 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let c = job(top, u64::MAX, u64::MAX, u64::MAX)?;
     ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
     ensure_eq!(
-        st(sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0])),
+        st(sys::job_create(
+            a,
+            &[1, 1, 1, 0, u64::MAX, u64::MAX, 0, u64::MAX]
+        )),
         Some(S::Quota),
         "a fourth, anywhere below top"
     );
     sys::handle_close(c);
     ok(
-        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0]),
+        sys::job_create(a, &[1, 1, 1, 0, u64::MAX, u64::MAX, 0, u64::MAX]),
         "room after one went",
     )?;
     // (the 256-job cap is no longer the only bound: a program given a job cannot use it up)
@@ -27765,7 +30271,16 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     let j = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 11, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                11,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "a job with 11 objects",
     )?
@@ -27783,7 +30298,16 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     ok(
         sys::job_set_limits(
             j,
-            &[u64::MAX, u64::MAX, u64::MAX, u64::MAX, 100, 40 * 1024, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                100,
+                40 * 1024,
+                0,
+                u64::MAX,
+            ],
         ),
         "a 40 KiB budget",
     )?;
@@ -27820,7 +30344,16 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
     let top = ok(
         sys::job_create(
             root,
-            &[u64::MAX, u64::MAX, u64::MAX, 1, u64::MAX, u64::MAX, 0],
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX,
+                0,
+                u64::MAX,
+            ],
         ),
         "top",
     )?
@@ -28998,6 +31531,26 @@ pub fn app_main() -> i32 {
             memfsd_gives_each_file_its_own_vmo,
         ),
         (
+            "memfsd_get_vmo_answers_for_every_regular_file",
+            memfsd_get_vmo_answers_for_every_regular_file,
+        ),
+        (
+            "memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking",
+            memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking,
+        ),
+        (
+            "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
+            a_file_reads_the_same_through_read_write_and_a_shared_mapping,
+        ),
+        (
+            "an_unlinked_mapped_file_keeps_its_data",
+            an_unlinked_mapped_file_keeps_its_data,
+        ),
+        (
+            "a_truncate_under_another_jobs_mapping_is_refused",
+            a_truncate_under_another_jobs_mapping_is_refused,
+        ),
+        (
             "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",
             memfsd_listing_pages_and_a_slow_client_stalls_only_itself,
         ),
@@ -29066,6 +31619,18 @@ pub fn app_main() -> i32 {
             a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not,
         ),
         (
+            "a_launcher_started_program_may_fork_and_its_children_end_with_it",
+            a_launcher_started_program_may_fork_and_its_children_end_with_it,
+        ),
+        (
+            "a_program_lowered_to_one_process_gets_eagain_from_fork",
+            a_program_lowered_to_one_process_gets_eagain_from_fork,
+        ),
+        (
+            "a_fork_bomb_stops_at_the_allowance",
+            a_fork_bomb_stops_at_the_allowance,
+        ),
+        (
             "job_limits_stop_a_process_bomb_and_usage_comes_back",
             job_limits_stop_a_process_bomb_and_usage_comes_back,
         ),
@@ -29109,6 +31674,34 @@ pub fn app_main() -> i32 {
         ),
         ("a_split_thread_stack_is_freed", a_split_thread_stack_is_freed),
         (
+            "open_posix_fork_cases_match_the_host",
+            open_posix_fork_cases_match_the_host,
+        ),
+        (
+            "fork_children_see_a_snapshot_and_write_privately",
+            fork_children_see_a_snapshot_and_write_privately,
+        ),
+        (
+            "a_shared_anonymous_mapping_is_shared_after_fork",
+            a_shared_anonymous_mapping_is_shared_after_fork,
+        ),
+        (
+            "fork_shares_file_offsets",
+            fork_shares_file_offsets,
+        ),
+        (
+            "killing_a_fork_child_leaks_nothing",
+            killing_a_fork_child_leaks_nothing,
+        ),
+        (
+            "fork_in_a_threaded_process_is_refused",
+            fork_in_a_threaded_process_is_refused,
+        ),
+        (
+            "a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing",
+            a_fork_at_the_jobs_page_limit_is_enomem_and_leaves_nothing,
+        ),
+        (
             "a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails",
             a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails,
         ),
@@ -29119,6 +31712,18 @@ pub fn app_main() -> i32 {
         (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
             a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
+        ),
+        (
+            "a_large_vmo_maps_with_no_level_zero_tables",
+            a_large_vmo_maps_with_no_level_zero_tables,
+        ),
+        (
+            "a_large_vmo_refuses_children_and_partial_protect",
+            a_large_vmo_refuses_children_and_partial_protect,
+        ),
+        (
+            "a_jobs_large_page_limit_refuses_one_more",
+            a_jobs_large_page_limit_refuses_one_more,
         ),
         (
             "vmo_decommit_and_resize_from_user_mode",
@@ -29167,6 +31772,10 @@ pub fn app_main() -> i32 {
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",
             a_pager_serves_a_vmo_to_a_reader_in_another_process,
+        ),
+        (
+            "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it",
+            a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it,
         ),
         (
             "killing_a_reader_waiting_for_a_pager_leaks_nothing",
@@ -29224,6 +31833,18 @@ pub fn app_main() -> i32 {
         (
             "the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back",
             the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back,
+        ),
+        (
+            "cloned_handles_keep_their_values",
+            cloned_handles_keep_their_values,
+        ),
+        (
+            "a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values",
+            a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values,
+        ),
+        (
+            "a_private_writable_child_of_a_read_only_stranger_vmo",
+            a_private_writable_child_of_a_read_only_stranger_vmo,
         ),
         (
             "vmo_commit_charges_up_front_and_foreign_maps_need_it",
@@ -29475,6 +32096,30 @@ pub fn app_main() -> i32 {
         (
             "fsd_keeps_files_across_a_restart",
             fsd_keeps_files_across_a_restart,
+        ),
+        (
+            "a_disk_file_reads_the_same_through_read_and_a_mapping",
+            a_disk_file_reads_the_same_through_read_and_a_mapping,
+        ),
+        (
+            "a_store_through_a_shared_mapping_reaches_the_disk",
+            a_store_through_a_shared_mapping_reaches_the_disk,
+        ),
+        (
+            "a_store_during_writeback_is_written_again",
+            a_store_during_writeback_is_written_again,
+        ),
+        (
+            "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",
+            an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo,
+        ),
+        (
+            "fsd_cache_stays_within_its_limit",
+            fsd_cache_stays_within_its_limit,
+        ),
+        (
+            "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",
+            killing_fsd_fails_the_mapped_reader_with_a_pager_fault,
         ),
         (
             "fsd_a_full_volume_is_no_space_and_the_space_comes_back",

@@ -1431,6 +1431,52 @@ fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     );
 }
 
+/// The calls the kernel runs with no address-space lock (`ksys::call_holds_no_space`) must not run the copy sync, which reaches every address space
+/// (the lock of each is asserted by `held_mut`): the sync is the kernel's own, after the call, under every lock. A copy another hart took sets the flag
+/// at any moment, so a lock-free call that synced would panic (the CI failure of the posix-memory smoke: `process_clone_handles` in the shuffled boot).
+#[test]
+fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() {
+    let (mut w, _) = world();
+    let ph1 = w.handle_to(1);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    // a store to the snapshotted page copies it: the log has an entry nobody synced
+    let t = w.procs.get_mut(&1).unwrap();
+    kcore::usercopy::copy_to_user_in(
+        t.aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        VA,
+        &[9],
+    )
+    .unwrap();
+    assert!(w.vmos.has_copies(), "a copy is owed a sync");
+    let calls = [
+        (nr::PROCESS_SELF, [0; 6]),
+        (nr::JOB_ROOT, [0; 6]),
+        (nr::RESOURCE_ROOT, [0; 6]),
+        (nr::DEBUG_ROOT, [0; 6]),
+        (nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
+        (nr::PROCESS_INFO, [ph1, 0, 0, 0, 0, 0]),
+        (nr::PROCESS_INFO, [ph1, 1, 0, 0, 0, 0]),
+        (nr::THREAD_INFO, [0, 1, 0, 0, 0, 0]),
+    ];
+    for (n, a) in calls {
+        assert!(ksys::call_holds_no_space(n), "call {n} holds no space");
+        let _ = w.call(n, a);
+        assert!(
+            w.vmos.has_copies(),
+            "call {n} left the log to the kernel's sync"
+        );
+    }
+    // (the log is applied by the kernel's own sync after the call, under every lock; not asserted here: COPY_PENDING is a process-wide flag that
+    // tests running in parallel clear)
+}
+
 #[test]
 fn a_snapshot_child_keeps_the_contents_as_they_were_and_the_source_write_protects_and_copies() {
     let (mut w, ph) = world();
@@ -2608,4 +2654,916 @@ fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_
         "the child keeps what the snapshot showed"
     );
     assert_eq!(byte(&mut w, 2, VA + 4096), 8);
+}
+
+// ---- T315: process_clone_handles, a writable PRIVATE child of a read-only source, strangers' mappings of a pager's VMO ----
+
+/// An event in process 1's table (all its rights).
+fn event(w: &mut W) -> abi::Handle {
+    let p = w.procs.get_mut(&1).unwrap();
+    ipc::event_create(&mut w.objs, &mut p.handles).unwrap()
+}
+
+/// What a handle table holds, as (value, object, rights) in slot order.
+fn table_of(w: &W, pid: u64) -> Vec<(u64, kcore::object::ObjId, Rights)> {
+    let t = &w.procs[&pid].handles;
+    t.handle_values()
+        .map(|h| {
+            let e = t.get(h).unwrap();
+            (h.0, e.obj, e.rights)
+        })
+        .collect()
+}
+
+#[test]
+fn process_clone_handles_copies_every_handle_with_duplicate_into_the_same_slot_with_the_same_rights(
+) {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    // some churn first, so that the generations are not all alike: a handle closed and made again, a closed one left empty, one that cannot be copied
+    let e0 = event(&mut w);
+    let gone = event(&mut w);
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, gone)
+        .unwrap();
+    let e1 = event(&mut w); // the slot of `gone`, one generation on
+    assert_ne!(e1, gone);
+    let e2 = event(&mut w);
+    let nodup = Rights(Rights::EVENT.0 & !Rights::DUPLICATE.0);
+    let narrow_e2 = narrow(&mut w, e2.0, nodup); // a handle without DUPLICATE
+    let (v, _) = w.vmo_and_id(2, JobId::ROOT);
+    let before = table_of(&w, 1);
+    let refs_before: Vec<u32> = before
+        .iter()
+        .map(|&(_, o, _)| w.objs.refs(o).unwrap())
+        .collect();
+    // (several handles may name one object: each copy adds one reference)
+    let copies_of = |o: kcore::object::ObjId| {
+        before
+            .iter()
+            .filter(|&&(_, p, r)| p == o && r.contains(Rights::DUPLICATE))
+            .count() as u32
+    };
+    assert!(w.procs[&2].handles.is_empty());
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    let after = table_of(&w, 2);
+    let want: Vec<_> = before
+        .iter()
+        .filter(|&&(_, _, r)| r.contains(Rights::DUPLICATE))
+        .cloned()
+        .collect();
+    assert_eq!(
+        after, want,
+        "the same values, objects and rights, and nothing else"
+    );
+    assert!(want.len() >= 5 && want.len() < before.len());
+    for (h, ..) in &want {
+        assert!(w.procs[&2].handles.get(abi::Handle(*h)).is_ok());
+    }
+    assert_eq!(
+        w.procs[&2].handles.get(narrow_e2),
+        Err(Status::BadHandle),
+        "a handle without DUPLICATE is not copied"
+    );
+    assert!(w.procs[&2].handles.get(e0).is_ok() && w.procs[&2].handles.get(e1).is_ok());
+    assert_eq!(w.procs[&2].handles.get(gone), Err(Status::BadHandle));
+    assert!(w.procs[&2].handles.get(abi::Handle(v)).is_ok());
+    // each copy owns a reference of its own, and the source's table is as it was
+    assert_eq!(table_of(&w, 1), before);
+    for (i, &(h, o, _)) in before.iter().enumerate() {
+        assert_eq!(
+            w.objs.refs(o).unwrap(),
+            refs_before[i] + copies_of(o),
+            "{h:#x}"
+        );
+    }
+    // the copies work in the target as the originals do in the source: closing them gives the references back
+    w.procs.get_mut(&2).unwrap().handles.drain(&mut w.objs);
+    for (i, &(_, o, _)) in before.iter().enumerate() {
+        assert_eq!(w.objs.refs(o).unwrap(), refs_before[i]);
+    }
+}
+
+#[test]
+fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target_empty() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    let no_manage = Rights(Rights::PROCESS.0 & !Rights::MANAGE.0);
+    let weak_src = narrow(&mut w, ph1, no_manage).0;
+    let weak_dst = narrow(&mut w, ph, no_manage).0;
+    let nothing_yet =
+        |w: &W| assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
+    // BAD_HANDLE for either, WRONG_TYPE for another kind, ACCESS_DENIED without MANAGE: the source is looked at first
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [0xdead, ph, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, 0xdead, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [e.0, ph, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, e.0, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [weak_src, ph, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, weak_dst, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [weak_src, 0xdead, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "the source first"
+    );
+    nothing_yet(&w);
+    // another job: the clone would move authority across a job
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = other;
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph, ph1, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    w.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    nothing_yet(&w);
+    // a process that has ended or been killed, on either side
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    w.procs.get_mut(&2).unwrap().exit_code = None;
+    w.procs.get_mut(&2).unwrap().killed = Some(9);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    w.procs.get_mut(&2).unwrap().killed = None;
+    w.procs.get_mut(&1).unwrap().killed = Some(9);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    w.procs.get_mut(&1).unwrap().killed = None;
+    nothing_yet(&w);
+    // a target that has a handle (one is enough), also one it closed again: its generation says the value was issued
+    let held = {
+        let t = w.procs.get_mut(&2).unwrap();
+        ipc::event_create(&mut w.objs, &mut t.handles).unwrap()
+    };
+    let refs = w.objs.live();
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(table_of(&w, 2).len(), 1);
+    assert_eq!(w.objs.live(), refs);
+    // (the same process on both sides: its table is not empty)
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    // a target that closed it again is empty, but its slot has been through a generation the source's handle in it has not: the clone would give
+    // the value an earlier handle of this table had (H2), so it is refused too
+    w.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, held)
+        .unwrap();
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    nothing_yet(&w);
+}
+
+#[test]
+fn a_cloned_table_is_charged_to_the_targets_job_all_or_nothing() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    for _ in 0..20 {
+        event(&mut w);
+    }
+    let kernel_bytes = |w: &W, j: JobId| w.jobs.usage(j).unwrap().get(Resource::KernelBytes);
+    // a job that cannot pay for the table of the clone: QUOTA, and the target is as it was
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: 64,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.procs.get_mut(&1).unwrap().job = tight;
+    w.procs.get_mut(&2).unwrap().job = tight;
+    let live = w.objs.live();
+    let refs: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::Quota
+    );
+    assert_eq!(kernel_bytes(&w, tight), 0, "nothing stays charged");
+    assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
+    assert_eq!(w.objs.live(), live);
+    let after: Vec<u32> = w
+        .objs
+        .live_ids()
+        .iter()
+        .map(|&o| w.objs.refs(o).unwrap())
+        .collect();
+    assert_eq!(refs, after, "no reference was taken");
+    // a job that can: what the target's table holds is what the job was charged, and the teardown credits exactly that (`charged`)
+    w.jobs
+        .set_limits(
+            tight,
+            Limits {
+                kernel_bytes: 1 << 20,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    let t = &w.procs[&2].handles;
+    assert!(t.charged() > 0 && t.charged() >= t.slot_bytes());
+    assert_eq!(kernel_bytes(&w, tight), t.charged());
+}
+
+#[test]
+fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
+    use kcore::aspace::{Access, FaultError};
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    // process 2 is in a job that is neither the caller's nor the VMO's; the VMO is the pager's job's
+    let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = reader;
+    let pv = w.vmos.create_pager_in(&mut w.jobs, 4, owner, 7, 0xabc);
+    let v = {
+        let p = w.procs.get_mut(&1).unwrap();
+        ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, pv, &mut W::q(&mut w.jobs))
+            .unwrap()
+            .0
+    };
+    // nothing is supplied yet: V1 does not stop the map (OD234), as it does for a RESERVE VMO with nothing committed
+    let (rv, _) = w.vmo_and_id_with(4, owner, true);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, rv, VA, 0, 4 * 4096, R]),
+        Status::BadState,
+        "a RESERVE VMO is still held to V1"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    // the pager supplies two pages; the stranger reads one
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let src = w.vmos.create_in(&mut w.jobs, 2, other).unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x5a; 4096])
+        .unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 4096, &[0xa5; 4096])
+        .unwrap();
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, pv, 0, 2, src, 0)
+        .unwrap();
+    assert_eq!(byte(&mut w, 2, VA), 0x5a);
+    let used = |w: &W, j: JobId| w.jobs.usage(j).unwrap().get(Resource::Pages);
+    let (reader_pages, owner_pages) = (used(&w, reader), used(&w, owner));
+    assert_eq!(owner_pages, 2, "the pager's job paid for the two pages it supplied, and nothing for the RESERVE VMO it never committed");
+    // V4: the pager takes its pages away from under the stranger's mapping (the stranger's job is not charged, nor refused anything)
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 2 * 4096, 0, 0, 0]);
+    assert_eq!(
+        used(&w, reader),
+        reader_pages,
+        "the stranger was never charged"
+    );
+    assert_eq!(
+        used(&w, owner),
+        owner_pages - 2,
+        "the pager's job got its pages back"
+    );
+    // the stranger's next touch is a request to the pager and no charge to anyone
+    let t = w.procs.get_mut(&2).unwrap();
+    let r = t
+        .aspace
+        .held_mut()
+        .handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, VA, Access::Read);
+    assert!(
+        matches!(r, Err(FaultError::NeedPager(n)) if n.vmo == pv && n.page == 0),
+        "{r:?}"
+    );
+    assert_eq!(used(&w, reader), reader_pages);
+    // the same through `process_clone_region` SHARE: a region of process 1 (also a stranger to the VMO's job) cloned into process 2
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    // a shrink or a RESERVE VMO's decommit under a stranger's mapping is still BAD_STATE (V4, as before)
+    let (rv2, rid) = w.vmo_and_id_with(4, owner, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, rid, 0, 4).unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, rv2, VA + 0x10_0000, 0, 4 * 4096, R]);
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [rv2, 0, 4096, 0, 0, 0]),
+        Status::BadState
+    );
+}
+
+#[test]
+fn a_stranger_maps_a_read_only_child_whose_parent_holds_nothing() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = reader;
+    // a RESERVE VMO of the owner with nothing committed, and a read-only child of it charged to the owner too
+    let (v, _) = w.vmo_and_id_with(4, owner, true);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]),
+        Status::BadState
+    );
+    let ro = narrow(
+        &mut w,
+        v,
+        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0),
+    )
+    .0;
+    let jh = job_handle(&mut w, owner);
+    let c = w
+        .ok(
+            nr::VMO_CREATE_CHILD,
+            [ro, 0, 4 * 4096, jh, abi::child_flags::PRIVATE, 0],
+        )
+        .0
+        .unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, R]);
+    assert_eq!(
+        byte(&mut w, 2, VA),
+        0,
+        "it reads zeros through the shared zero frame, charged to no one"
+    );
+    w.ok(nr::PROCESS_MAP, [ph1, c, VA, 0, 4 * 4096, R]);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert_eq!(w.jobs.usage(reader).unwrap().get(Resource::Pages), 0);
+}
+
+#[test]
+fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_reaches_its_parent() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
+        .unwrap();
+    let ro_rights =
+        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let ro = narrow(&mut w, v, ro_rights).0;
+    let pages = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    const PW: u64 = abi::child_flags::PRIVATE | abi::child_flags::WRITABLE;
+    // WRITABLE goes with PRIVATE only
+    for f in [
+        abi::child_flags::WRITABLE,
+        abi::child_flags::SNAPSHOT | abi::child_flags::WRITABLE,
+        PW | 8,
+    ] {
+        assert_eq!(
+            w.err(nr::VMO_CREATE_CHILD, [ro, 0, 4 * 4096, 0, f, 0]),
+            Status::InvalidArgs,
+            "{f}"
+        );
+    }
+    // without it OD213 (9) holds: read-only, charged nothing
+    let before = pages(&w);
+    let (plain, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(pages(&w), before);
+    assert!(!rights_of(&w, plain.unwrap()).contains(Rights::WRITE));
+    // with it: charged its whole size at the call, every VMO right, writable
+    let (c, _) = w.ok(nr::VMO_CREATE_CHILD, [ro, 0, 4 * 4096, 0, PW, 0]);
+    let c = c.unwrap();
+    assert_eq!(
+        pages(&w),
+        before + 4,
+        "the whole size, charged at the call (OD192)"
+    );
+    // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
+    assert_eq!(rights_of(&w, c), Rights(Rights::VMO.0 & !Rights::RESIZE.0));
+    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
+    assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
+    put(&mut w, 2, VA, 9);
+    put(&mut w, 2, VA + 4096, 8);
+    assert_eq!(byte(&mut w, 2, VA), 9);
+    assert_eq!(
+        pages(&w),
+        before + 4,
+        "a write takes a frame already paid for and charges nothing"
+    );
+    // the source never sees the child's writes (COW1), and the child sees the source's later writes to pages it has not written
+    let mut b = [0u8; 1];
+    w.vmos.read(&mut w.mm, id, 0, &mut b).unwrap();
+    assert_eq!(b[0], 7, "the write did not reach the parent");
+    w.vmos.read(&mut w.mm, id, 4096, &mut b).unwrap();
+    assert_eq!(b[0], 0);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 2 * 4096, &[3])
+        .unwrap();
+    ksys::cow_sync(
+        &mut w.procs,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut w.tlb,
+    );
+    assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 3);
+    // a child of a read-only child: the new child is writable and private all the same, and its writes stop at it
+    let (gc, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [plain.unwrap(), 0, 4 * 4096, 0, PW, 0],
+    );
+    assert_eq!(pages(&w), before + 8);
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
+    w.ok(nr::PROCESS_MAP, [ph, gc.unwrap(), VA, 0, 4 * 4096, W | R]);
+    assert_eq!(byte(&mut w, 2, VA), 7);
+    put(&mut w, 2, VA, 1);
+    w.vmos.read(&mut w.mm, id, 0, &mut b).unwrap();
+    assert_eq!(b[0], 7, "nor did the grandchild's");
+    // a job that cannot pay for the whole size refuses the call and changes nothing
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 2,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let jh = job_handle(&mut w, tight);
+    let used = pages(&w);
+    assert_eq!(
+        w.err(nr::VMO_CREATE_CHILD, [ro, 0, 4 * 4096, jh, PW, 0]),
+        Status::Quota
+    );
+    assert_eq!(pages(&w), used);
+    assert_eq!(w.jobs.usage(tight).unwrap().get(Resource::Pages), 0);
+}
+
+#[test]
+fn a_clone_gets_no_handle_to_its_own_process_object() {
+    // (the creator's handle to a process is the kill-on-close one: a copy in the process's own table would keep it alive after every outside handle
+    // is closed, so it is left out, and its value is spent in the clone)
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let e = event(&mut w);
+    let own = w.procs[&1].handles.get(abi::Handle(ph)).unwrap().obj;
+    w.procs.get_mut(&2).unwrap().obj = Some(own);
+    w.ok(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]);
+    let t = table_of(&w, 2);
+    assert!(
+        t.iter().all(|&(_, o, _)| o != own),
+        "no handle to its own process object"
+    );
+    assert!(t.iter().any(|&(h, _, _)| h == e.0), "the others are copied");
+    assert!(
+        !t.iter().any(|&(h, _, _)| h == ph),
+        "and the value of the one left out is not valid there"
+    );
+}
+
+#[test]
+fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
+    // the source's slot 0 is at generation 1 (closed and made again), as far as the target's: the history rule alone would let the clone in
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, abi::Handle(ph))
+        .unwrap();
+    let ph = w.handle_to(2);
+    let held = {
+        let t = w.procs.get_mut(&2).unwrap();
+        ipc::event_create(&mut w.objs, &mut t.handles).unwrap()
+    };
+    w.procs
+        .get_mut(&2)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, held)
+        .unwrap();
+    assert!(w.procs[&2].handles.is_empty());
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState
+    );
+}
+
+/// T326 (OD241): `vmo_set_size` and `vmo_decommit` need the RESIZE right as well as WRITE, whatever the VMO's kind. WRITE alone, as a file server's
+/// writable handle has, changes neither the size nor the pages; the full handle does.
+#[test]
+fn set_size_and_decommit_need_the_resize_right() {
+    let (mut w, _) = world();
+    assert!(Rights::VMO.contains(Rights::RESIZE) && Rights::ALL.contains(Rights::RESIZE));
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    for reserve in [false, true] {
+        let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, reserve);
+        w.vmos.set_resizable(id);
+        w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
+        assert!(
+            rights_of(&w, v).contains(Rights::RESIZE),
+            "the creator's handle"
+        );
+        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::RESIZE.0)).0;
+        let resize_only = narrow(&mut w, v, Rights(Rights::RESIZE.0 | Rights::MAP.0)).0;
+        for h in [write_only, resize_only] {
+            assert_eq!(
+                w.err(nr::VMO_SET_SIZE, [h, 8 * 4096, 0, 0, 0, 0]),
+                Status::AccessDenied,
+                "reserve={reserve}: a resize needs WRITE and RESIZE"
+            );
+            assert_eq!(
+                w.err(nr::VMO_DECOMMIT, [h, 0, 4096, 0, 0, 0]),
+                Status::AccessDenied,
+                "reserve={reserve}: so does a decommit"
+            );
+        }
+        assert_eq!(w.vmos.pages(id), Some(4), "nothing changed");
+        assert_eq!(w.vmos.committed_pages(id), Some(4), "nothing was taken");
+        w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+        assert_eq!(w.vmos.committed_pages(id), Some(3));
+        w.ok(nr::VMO_SET_SIZE, [v, 8 * 4096, 0, 0, 0, 0]);
+        assert_eq!(w.vmos.pages(id), Some(8));
+    }
+}
+
+/// T326 (OD241): a child's handle has RESIZE only if the handle it was made from had it (a file server's handle has not, so a client's private
+/// copy of a file cannot be resized or decommitted by a handle that was never given the right); a read-only child's handle has no WRITE and no RESIZE.
+#[test]
+fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
+    let (mut w, _) = world();
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
+    let no_resize = Rights(Rights::VMO.0 & !Rights::RESIZE.0);
+    let src = narrow(&mut w, v, no_resize).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [src, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(rights_of(&w, c.unwrap()), no_resize);
+    // PRIVATE | WRITABLE from a handle with READ only: writable, and still no RESIZE
+    let read = narrow(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0)).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [
+            read,
+            0,
+            4 * 4096,
+            0,
+            abi::child_flags::PRIVATE | abi::child_flags::WRITABLE,
+            0,
+        ],
+    );
+    let r = rights_of(&w, c.unwrap());
+    assert!(
+        r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        "{r:?}"
+    );
+    // a read-only child of a handle that has everything: no WRITE, no RESIZE
+    let ro = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::WRITE.0)).0;
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [ro, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let r = rights_of(&w, c.unwrap());
+    assert!(
+        !r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        "{r:?}"
+    );
+    // and from the full handle: every VMO right, RESIZE among them
+    let (c, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    assert_eq!(rights_of(&w, c.unwrap()), Rights::VMO);
+}
+
+/// T326 (the child rule, NT's: a view or a section extended while it is mapped is fine, a file cannot be truncated under a mapping): a VMO that has
+/// children may grow, since a child's window is fixed when it is made and growth gives it nothing new to see; it may not shrink, since the child
+/// may still read the pages that would go (`BAD_STATE`, nothing changed).
+#[test]
+fn a_vmo_with_children_may_grow_and_may_not_shrink() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.set_resizable(id);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    put(&mut w, 1, VA, 7);
+    put(&mut w, 1, VA + 3 * 4096, 8);
+    let (child, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let child = child.unwrap();
+    let cid = {
+        let e = w.procs[&1].handles.get(abi::Handle(child)).unwrap();
+        match w.objs.get(e.obj) {
+            Some(ipc::KObj::Vmo(i)) => *i,
+            _ => panic!("a VMO"),
+        }
+    };
+    w.ok(nr::PROCESS_MAP, [ph, child, VA, 0, 4 * 4096, W | R]);
+    assert_eq!(byte(&mut w, 2, VA), 7);
+    // growing: the source is larger, the child is as it was, and sees the source's pages as before
+    w.ok(nr::VMO_SET_SIZE, [v, 8 * 4096, 0, 0, 0, 0]);
+    assert_eq!((w.vmos.pages(id), w.vmos.pages(cid)), (Some(8), Some(4)));
+    put(&mut w, 1, VA, 9);
+    assert_eq!(
+        byte(&mut w, 2, VA),
+        9,
+        "the child still sees the source's later writes"
+    );
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
+    // the new pages are the source's alone: mapped past the old end, they are zeros and the child has none of them
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v, VA + 0x10_0000, 0, 8 * 4096, W | R],
+    );
+    put(&mut w, 1, VA + 0x10_0000 + 5 * 4096, 5);
+    assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 5 * 4096), 5);
+    assert_eq!(byte(&mut w, 1, VA + 0x10_0000 + 4 * 4096), 0);
+    assert_eq!(w.vmos.pages(cid), Some(4), "the child's window is fixed");
+    // a write by the child is its own and the source does not see it
+    put(&mut w, 2, VA + 4096, 3);
+    assert_eq!(byte(&mut w, 1, VA + 4096), 0);
+    // shrinking is refused while a child exists, whatever the new size, and changes nothing
+    for bytes in [7 * 4096, 4 * 4096, 4096] {
+        assert_eq!(
+            w.err(nr::VMO_SET_SIZE, [v, bytes, 0, 0, 0, 0]),
+            Status::BadState,
+            "{bytes}"
+        );
+    }
+    assert_eq!(w.vmos.pages(id), Some(8));
+    // growing again, and a no-change call, are still fine
+    w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SET_SIZE, [v, 16 * 4096, 0, 0, 0, 0]);
+    assert_eq!(w.vmos.pages(id), Some(16));
+    assert_eq!(w.vmos.pages(cid), Some(4));
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
+}
+
+/// T317 (OD248, V4): a resizable pager's VMO is shrunk by its holder under a stranger's mapping (the exemption covers a shrink now); the stranger's touch
+/// past the new end is a fault, a touch of a page inside is served as before, and an ordinary resizable VMO is still held to V4.
+#[test]
+fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not() {
+    use kcore::aspace::{Access, FaultError};
+    let (mut w, ph) = world();
+    let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.procs.get_mut(&2).unwrap().job = reader;
+    let pv = w.vmos.create_pager_in(&mut w.jobs, 4, owner, 7, 0xabc);
+    w.vmos.set_resizable(pv);
+    let v = {
+        let p = w.procs.get_mut(&1).unwrap();
+        ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, pv, &mut W::q(&mut w.jobs))
+            .unwrap()
+            .0
+    };
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    let src = w.vmos.create_in(&mut w.jobs, 4, owner).unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x5a; 4 * 4096])
+        .unwrap();
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, pv, 0, 4, src, 0)
+        .unwrap();
+    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 0x5a);
+    // the shrink to two pages is not refused for the stranger's mapping, and gives the job its pages back
+    w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
+    assert_eq!(w.vmos.pages(pv), Some(2));
+    // (the source's 4 pages stay charged to it whole: OD192; the pager's VMO holds the two pages inside)
+    assert_eq!(w.jobs.usage(owner).unwrap().get(Resource::Pages), 4 + 2);
+    let t = w.procs.get_mut(&2).unwrap();
+    let r = t.aspace.held_mut().handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        VA + 3 * 4096,
+        Access::Read,
+    );
+    assert!(
+        r.is_err() && !matches!(r, Err(FaultError::NeedPager(_))),
+        "a touch past the new end is a fault, not a request: {r:?}"
+    );
+    assert_eq!(byte(&mut w, 2, VA), 0x5a, "a page inside still reads");
+    // a resizable RESERVE VMO of another job's, mapped by the stranger, is still refused
+    let (rv, rid) = w.vmo_and_id_with(4, owner, true);
+    w.vmos.set_resizable(rid);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, rid, 0, 4).unwrap();
+    w.ok(nr::PROCESS_MAP, [ph, rv, VA + 0x10_0000, 0, 4 * 4096, R]);
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [rv, 2 * 4096, 0, 0, 0, 0]),
+        Status::BadState
+    );
+}
+
+// ---- T318: LARGE VMOs --------------------------------------------------------------------------------------------------------------------
+
+/// A LARGE VMO of `blocks` 2 MiB blocks in process 1's handle table: the handle and the VMO's id.
+fn large_vmo(w: &mut W, blocks: u64, job: JobId) -> (u64, u64) {
+    let id = w
+        .vmos
+        .create_large_in(&mut w.mm, &mut w.jobs, blocks * 512, job)
+        .unwrap();
+    let p = w.procs.get_mut(&1).unwrap();
+    let h = ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, id, &mut W::q(&mut w.jobs))
+        .unwrap()
+        .0;
+    (h, id)
+}
+
+const BLOCK: u64 = 2 << 20;
+
+#[test]
+fn a_large_mapping_is_leaves_a_touch_reaches_and_its_tables_are_level_one_only() {
+    let (mut w, ph) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, id) = large_vmo(&mut w, 3, JobId::ROOT);
+    let kb = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    // an aligned mapping of all three blocks: the one level-1 table (a plain one would have needed a level-0 table per block more)
+    w.ok(nr::PROCESS_MAP, [ph1, v, 2 * BLOCK, 0, 3 * BLOCK, W | R]);
+    assert_eq!(w.procs[&1].aspace.held_ref().table_pages(), 1);
+    // (the region's record is charged too: the tables are the rest)
+    let kb_after = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    assert_eq!(
+        kb_after - kb,
+        4096 + kcore::job::REGION_RECORD_BYTES,
+        "one table frame and the region's record"
+    );
+    // a store and a load through the leaf
+    put(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5, 42);
+    assert_eq!(byte(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5), 42);
+    let t = w.procs[&1]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, 2 * BLOCK)
+        .unwrap();
+    assert_eq!(t.pfn, w.vmos.frame(id, 0).unwrap());
+    assert_eq!(
+        w.procs[&1]
+            .aspace
+            .held_ref()
+            .table()
+            .leaf_level(&w.mm, 2 * BLOCK),
+        Some(1)
+    );
+    // a part of a block: refused, nothing changes (INVALID_ARGS)
+    for (at, len) in [
+        (2 * BLOCK + 4096, 4096),
+        (2 * BLOCK, BLOCK / 2),
+        (3 * BLOCK - 4096, 2 * 4096),
+    ] {
+        assert_eq!(
+            w.err(nr::PROCESS_UNMAP, [ph1, at, len, 0, 0, 0]),
+            Status::InvalidArgs
+        );
+        assert_eq!(
+            w.err(nr::PROCESS_PROTECT, [ph1, at, len, R, 0, 0]),
+            Status::InvalidArgs
+        );
+    }
+    assert_eq!(
+        byte(&mut w, 1, 2 * BLOCK + 4096 * 3 + 5),
+        42,
+        "nothing changed"
+    );
+    // whole blocks: protect in place and unmap the first
+    w.ok(nr::PROCESS_PROTECT, [ph1, 3 * BLOCK, BLOCK, R, 0, 0]);
+    w.ok(nr::PROCESS_UNMAP, [ph1, 2 * BLOCK, BLOCK, 0, 0, 0]);
+    assert!(w.procs[&1]
+        .aspace
+        .held_ref()
+        .table()
+        .translate(&w.mm, 2 * BLOCK)
+        .is_none());
+    // a clone SHARE of a whole region keeps the leaves; a SNAPSHOT is not supported
+    w.ok(nr::PROCESS_UNMAP, [ph1, 3 * BLOCK, 2 * BLOCK, 0, 0, 0]);
+    w.ok(nr::PROCESS_MAP, [ph1, v, 2 * BLOCK, 0, 3 * BLOCK, W | R]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, 2 * BLOCK, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert_eq!(
+        byte(&mut w, 2, 2 * BLOCK + 4096 * 3 + 5),
+        42,
+        "the sibling sees the same blocks"
+    );
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), 1);
+    w.ok(nr::PROCESS_UNMAP, [ph, 2 * BLOCK, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, 2 * BLOCK, abi::clone_mode::SNAPSHOT, 0, 0]
+        ),
+        Status::NotSupported
+    );
+    // no children, no decommit, no resize
+    assert_eq!(
+        w.err(
+            nr::VMO_CREATE_CHILD,
+            [v, 0, BLOCK, 0, abi::child_flags::SNAPSHOT, 0]
+        ),
+        Status::NotSupported
+    );
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]),
+        Status::NotSupported
+    );
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [v, 2 * BLOCK, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "it is not resizable"
+    );
+}
+
+#[test]
+fn an_anywhere_mapping_of_a_large_vmo_is_placed_where_its_blocks_are_leaves() {
+    let (mut w, _) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let (v, _) = large_vmo(&mut w, 3, JobId::ROOT);
+    // from the VMO's page 3 on (two blocks' worth): the place must agree with page 3 modulo a block, or no block of the mapping is a leaf
+    let at = w
+        .ok(
+            nr::PROCESS_MAP,
+            [
+                ph1,
+                v,
+                0,
+                3 * 4096,
+                2 * BLOCK,
+                W | R | abi::map_flags::ANYWHERE,
+            ],
+        )
+        .0
+        .unwrap();
+    assert_eq!(at % BLOCK, 3 * 4096, "congruent to the VMO's offset");
+    assert!(at >= abi::user::MAP_ARENA_BASE);
+    // the one whole block inside the mapping is a leaf: a level-1 table and the level-0 tables of the two part blocks
+    assert_eq!(w.procs[&1].aspace.held_ref().table_pages(), 3);
+    put(&mut w, 1, at + (BLOCK - 3 * 4096) + 9, 7);
+    assert_eq!(byte(&mut w, 1, at + (BLOCK - 3 * 4096) + 9), 7);
+    assert_eq!(
+        w.procs[&1]
+            .aspace
+            .held_ref()
+            .table()
+            .leaf_level(&w.mm, at + (BLOCK - 3 * 4096)),
+        Some(1)
+    );
+    // an ordinary VMO is placed anywhere that is free, at any alignment
+    let (plain, _) = w.vmo_and_id(4, JobId::ROOT);
+    let p = w
+        .ok(
+            nr::PROCESS_MAP,
+            [ph1, plain, 0, 0, 4 * 4096, W | R | abi::map_flags::ANYWHERE],
+        )
+        .0
+        .unwrap();
+    assert!(p + 4 * 4096 <= at || p >= at + 2 * BLOCK);
 }

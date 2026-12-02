@@ -469,6 +469,7 @@ fn launch_golden_and_errors() {
         txid: 1,
         image_offset: 0x10,
         image_len: 0x100,
+        processes: 0,
         startup: b"ab",
     };
     let want = hex("01 00 00 00  01 00  00 00  10 00 00 00 00 00 00 00 \
@@ -487,6 +488,15 @@ fn launch_golden_and_errors() {
     let mut bad_op = want.clone();
     bad_op[4] = 2;
     assert_eq!(launch::decode_spawn(&bad_op), Err(LaunchError::BadOp));
+    // OD247: the two bytes that were reserved carry the program's process allowance (0: the default, 256)
+    let with = Spawn {
+        processes: 16,
+        ..sp.clone()
+    };
+    let mut wp = want.clone();
+    wp[6] = 16;
+    assert_eq!(with.encode().unwrap(), wp);
+    assert_eq!(launch::decode_spawn(&wp).unwrap(), with);
     let mut zero = want.clone();
     zero[16..24].fill(0);
     assert_eq!(launch::decode_spawn(&zero), Err(LaunchError::BadImage));

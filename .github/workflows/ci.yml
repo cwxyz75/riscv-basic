@@ -6,7 +6,7 @@ name: ci
 #   the epic gate (tier 1, smoke): the feature gate plus the boots. Runs on a pull request into main (an epic branch being merged),
 #     on a push to main, and when started by hand on any branch (Actions > ci > Run workflow, or `gh workflow run ci.yml --ref
 #     epic/...`: a checkpoint on a long epic, never required).
-# Every job's timeout is its budget (7 minutes; the jobs run side by side, so the whole gate stays inside 10); a job that outgrows it
+# Every job's timeout is its budget (10 minutes, owner 2026-12-02, up from 7; the jobs run side by side, so the whole gate stays inside about 12); a job that outgrows it
 # fails loudly and the budget is raised (or the work cut) on purpose, in TESTING.md. The one exception is `qemu`, the tool-build job
 # (CI's QEMU into the cache; seconds when the cache is warm). The full matrix (tier 2) is `soak.yml`: started
 # only by the owner, by hand (OD142); never required.
@@ -72,7 +72,7 @@ jobs:
 
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -84,7 +84,7 @@ jobs:
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
-      - run: cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p iommucore -p pcicore -p virtio -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+      - run: cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
       # (kcore's host tests here, about 2 minutes; every other crate's in `host-rest`, side by side: the one job outgrew its 7 minutes, 2026-12-01)
       - run: cargo test -p kcore
 
@@ -92,13 +92,13 @@ jobs:
   host-rest:
     name: host (rest)
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
       - name: The kernel against the AArch64 stub (AR1)
         run: make os-aarch64-check
       - name: Check the demo pictures against the independent renderer
@@ -107,7 +107,7 @@ jobs:
   # The loom and shuttle model checkers, apart from the host tests so the two run side by side (about 3.5 minutes each).
   models:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -122,9 +122,11 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -143,9 +145,11 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -161,7 +165,7 @@ jobs:
   # The epic gate's boots (tier 1) from here on: each job needs `smoke`.
   # Tier 1: the suite boots twice on the default (AIA) machine at four harts, as two parallel jobs (OD121: shard `b` is the network tests and
   # the three heaviest stress tests, `a` is the rest; the harness checks each ran only its part), and the release smoke is a third.
-  # Budget: 7 minutes each (the docs check enforces it). The one job that held all of it took 9.6 minutes of its 10 on 2026-11-18;
+  # Budget: 10 minutes each (the docs check enforces it). The one job that held all of it took 9.6 minutes of its 10 on 2026-11-18;
   # a shard that nears the budget is split again by the same mechanism (TESTING.md, "Budgets").
   # (The fail-demo check, when the harness changed, is the separate job `harness (fail-demo)`.)
   kernel:
@@ -169,11 +173,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -190,7 +196,7 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -212,11 +218,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -231,11 +239,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -250,11 +260,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -269,11 +281,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -290,11 +304,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -312,11 +328,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -332,11 +350,13 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -353,7 +373,7 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
@@ -368,7 +388,9 @@ jobs:
           path: third_party/fetched
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
-        run: FETCH_ONLY="busybox kilo sqlite gzip" make fetch-third-party
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
+      - name: The committed Open POSIX transcripts are what this Linux host prints (the independent oracle of ctest pts and ctest pts fork)
+        run: python3 scripts/posix_tests.py --self-test
       - name: Build the interactive image and run the shell test
         run: |
           make os-interactive
@@ -381,7 +403,7 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -415,7 +437,7 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.home == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml

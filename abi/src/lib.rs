@@ -115,7 +115,7 @@ pub mod rights {
         /// given the power to make things inside a job without the power to lift the job's limits.
         pub const SET_LIMITS: Rights = Rights(1 << 11);
         /// Every assigned right bit.
-        pub const ALL: Rights = Rights(0x3_ffff);
+        pub const ALL: Rights = Rights(0x7_ffff);
         /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
         /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
         pub const DMA: Rights = Rights(1 << 12);
@@ -132,6 +132,10 @@ pub mod rights {
         pub const IO_GRANT: Rights = Rights(1 << 16);
         /// Destroy a device domain (`iodomain_destroy`).
         pub const IO_DESTROY: Rights = Rights(1 << 17);
+        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
+        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
+        /// file behind its back. A duplicate has it only if its source had it.
+        pub const RESIZE: Rights = Rights(1 << 18);
         /// Not a right: "the same rights as the source", for duplicate and replace.
         pub const SAME: Rights = Rights(1 << 31);
 
@@ -149,7 +153,8 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::EXECUTE.0
-                | Self::MAP.0,
+                | Self::MAP.0
+                | Self::RESIZE.0,
         );
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
@@ -240,14 +245,24 @@ pub mod vmo_flags {
     /// Charge nothing at creation (OD192 point 3): the VMO's pages are committed, and charged, by `vmo_commit`, and a touch of a page that is not
     /// committed ends the process. An ordinary VMO is charged its whole size when it is made.
     pub const RESERVE: u64 = 2;
+    /// Large pages (T318, OD235 (6), NT's `MEM_LARGE_PAGES`): the size is a multiple of `LARGE_BLOCK_BYTES`, every block is committed at once in physically
+    /// contiguous memory (NO_MEMORY, nothing changed, when the allocator has no block; QUOTA when the job's large-page limit is spent), the VMO is charged
+    /// whole and never reclaimed or swapped, a mapping of it at a block-aligned address and offset uses 2 MiB leaves, a protect or unmap of it covers whole
+    /// blocks, and it has no children, no SNAPSHOT clone, no decommit and no resize. Alone: not with RESIZABLE or RESERVE.
+    pub const LARGE: u64 = 4;
+    /// The bytes of one large page (a level-1 leaf of Sv39) and the size a LARGE VMO is a multiple of.
+    pub const LARGE_BLOCK_BYTES: u64 = 2 << 20;
 }
 
-/// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one.
+/// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
 pub mod child_flags {
     /// The source and the child each see the source's contents as they were; later writes are private to the writer. The child is charged to the source's job.
     pub const SNAPSHOT: u64 = 1;
     /// The child sees the source's pages, including later changes to those it has not written; its writes are private to it.
     pub const PRIVATE: u64 = 2;
+    /// Only with PRIVATE: the child is writable whatever the source handle's WRITE, charged its whole size when it is made, its writes private to it
+    /// (NT's `FILE_MAP_COPY`, OD235 (2)). Without it a child made from a handle without WRITE is read-only (OD213 (9)).
+    pub const WRITABLE: u64 = 4;
 }
 
 /// Flags of `process_map` beyond the permissions (R 1, W 2, X 4): MM7.
@@ -264,8 +279,8 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
-/// The `features` word of `process_start` (its sixth argument, HD5): it must be zero. The named bits are mechanisms this kernel does not have, and
-/// are refused with NOT_SUPPORTED; any other bit is INVALID_ARGS.
+/// The `features` word of `process_start` (its sixth argument, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
+/// NOT_SUPPORTED; `NO_BOOTSTRAP` (bit 3, OD238) is the one bit that does something; any other bit is INVALID_ARGS.
 pub mod start_features {
     /// Forward-edge control-flow integrity (landing pads).
     pub const LANDING_PADS: u64 = 1;
@@ -273,8 +288,14 @@ pub mod start_features {
     pub const SHADOW_STACK: u64 = 2;
     /// Pointer masking.
     pub const POINTER_MASKING: u64 = 4;
-    /// The named bits.
+    /// Start the process with no bootstrap channel (OD238, KERNEL-V1-SPEC's amendment of 2026-12-01 "starting a process whose handles were cloned"): the
+    /// `bootstrap` argument must be 0, no channel is made and no handle is inserted. A process whose handle table has held a handle (a clone made by
+    /// `process_clone_handles`) is started only with it, and its handles are the clone's.
+    pub const NO_BOOTSTRAP: u64 = 8;
+    /// The bits of mechanisms this kernel does not have (refused with NOT_SUPPORTED).
     pub const ALL: u64 = LANDING_PADS | SHADOW_STACK | POINTER_MASKING;
+    /// Every bit the call knows; any other bit is INVALID_ARGS.
+    pub const KNOWN: u64 = ALL | NO_BOOTSTRAP;
 }
 
 /// Modes of `process_clone_region` (its fourth argument, MM8).
@@ -353,9 +374,11 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
-/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes and
-/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none.
-pub const JOB_LIMITS_WORDS: usize = 7;
+/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes,
+/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI
+/// version 8) the pages of LARGE VMOs the job may hold, where 0 means none and `u64::MAX` no limit of the job's own (NT's large pages need a privilege:
+/// here the grant is this limit, and a job below one that has 0 can make none).
+pub const JOB_LIMITS_WORDS: usize = 8;
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
@@ -501,6 +524,8 @@ pub mod syscall {
         VMO_CREATE_CHILD = 68,
         /// Map a region of one process into another, shared or as a SNAPSHOT child (MM8): the primitive a `fork` shim loops over.
         PROCESS_CLONE_REGION = 69,
+        /// `process_clone_handles(source, target)`: copy the source's handles that have DUPLICATE into the same slots of the target's empty table (OD235 (5)).
+        PROCESS_CLONE_HANDLES = 99,
         /// Raise a thread's suspend count: it stops at its next return to user mode (EX1).
         THREAD_SUSPEND = 74,
         /// Lower it; at 0 the thread runs again.
@@ -517,16 +542,18 @@ pub mod syscall {
         EXCEPTION_RESUME = 97,
         /// `pager_create() -> (pager, channel)` (MM9).
         PAGER_CREATE = 103,
-        /// `pager_create_vmo(pager, key, bytes) -> vmo`.
+        /// `pager_create_vmo(pager, key, bytes, flags) -> vmo`; `flags` is `vmo_flags::RESIZABLE` or 0 (OD248).
         PAGER_CREATE_VMO = 104,
         /// `pager_supply(pager, vmo, offset, length, source, source_offset)`.
         PAGER_SUPPLY = 105,
         /// `pager_fail(pager, vmo, offset, length, status)`.
         PAGER_FAIL = 106,
-        /// Reserved for dirty tracking (MM9 names it, answers NOT_SUPPORTED).
+        /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)`: the runs of dirty pages (T317).
         PAGER_QUERY_DIRTY = 107,
-        /// Reserved for dirty tracking (MM9 names it, answers NOT_SUPPORTED).
+        /// `pager_writeback_done(pager, vmo, offset, length) -> pages`: the pages in transit are clean (T317).
         PAGER_WRITEBACK_DONE = 108,
+        /// `pager_writeback_begin(pager, vmo, offset, length) -> pages`: the dirty pages are in transit and write-protected (T317).
+        PAGER_WRITEBACK_BEGIN = 109,
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
@@ -604,7 +631,8 @@ pub mod pager {
     pub const REQUEST_BYTES: usize = 40;
     /// Read: supply these pages.
     pub const READ: u64 = 1;
-    /// Reserved for dirty tracking: write these pages back (not produced).
+    /// Write these pages back (T317): the VMO has gone dirty. Offset and length are the first run of dirty pages; a hint, sent when the first
+    /// page goes dirty since the pager last asked (`pager_query_dirty` of the whole VMO), never queued: the pager also asks on its own interval.
     pub const WRITEBACK: u64 = 2;
 }
 

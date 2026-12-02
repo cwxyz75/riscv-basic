@@ -40,6 +40,7 @@ sys_pager_create_vmo
 sys_pager_fail
 sys_pager_query_dirty
 sys_pager_supply
+sys_pager_writeback_begin
 sys_pager_writeback_done
 sys_port_bind
 sys_port_create
@@ -47,6 +48,7 @@ sys_port_rearm
 sys_port_unbind
 sys_port_wait
 sys_port_wait_many
+sys_process_clone_handles
 sys_process_clone_region
 sys_process_create
 sys_process_exception_channel

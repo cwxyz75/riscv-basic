@@ -36,6 +36,11 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 
 ## Notes
 
+- **A truncate under a mapping answers the kernel's `BAD_STATE` (-10), not a status of this list (T16).** memfsd keeps a file in a VMO, and `SetSize` below
+  a length that a process of another job has mapped is refused by the kernel (INVARIANTS V4: such a process holds its mapping on the promise that it is never ended by a VMO it was handed; and, for a shrink, a VMO that a client
+  has made a PRIVATE child of: the kernel refuses to shrink a VMO with children, T326; a growth is never refused for a child); the file keeps its length and bytes. The C library gives it `EBUSY`. (NT refuses the same way,
+  `STATUS_USER_MAPPED_FILE`.) A truncate of a file nobody maps, or a growth, is never refused for this.
+
 - **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
   never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
 - **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`

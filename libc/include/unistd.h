@@ -4,9 +4,12 @@
 #include <sys/types.h>
 ssize_t read(int fd, void *buf, size_t n);
 ssize_t write(int fd, const void *buf, size_t n);
+ssize_t pread(int fd, void *buf, size_t n, off_t offset);
+ssize_t pwrite(int fd, const void *buf, size_t n, off_t offset);
 int close(int fd);
 off_t lseek(int fd, off_t off, int whence);
 int isatty(int fd);
+unsigned alarm(unsigned seconds);
 unsigned sleep(unsigned seconds);
 int usleep(unsigned usec);
 int unlink(const char *path);
@@ -53,7 +56,7 @@ int ftruncate(int fd, off_t len);
 int fchdir(int fd);
 int chroot(const char *path);
 int lchown(const char *path, uid_t uid, gid_t gid);
-pid_t fork(void);
+pid_t fork(void) __attribute__((returns_twice));
 pid_t vfork(void) __attribute__((returns_twice));
 int execv(const char *path, char *const argv[]);
 int execve(const char *path, char *const argv[], char *const envp[]);
@@ -81,6 +84,7 @@ long sysconf(int name);
 #define _SC_NGROUPS_MAX 3
 #define _SC_OPEN_MAX 4
 #define _SC_PAGESIZE 30
+#define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_NPROCESSORS_ONLN 84
 int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
