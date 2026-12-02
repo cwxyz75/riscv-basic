@@ -340,14 +340,12 @@ pub fn release_all() {
     }
 }
 
-/// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go,
-/// and their state is forgotten, not dropped (dropping would speak to the stack for the parent's connections).
+/// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go and
+/// the child's handles to them are closed (dropping an endpoint only closes the closing process's handles, so the parent's connections go on).
 pub fn forget_sockets() {
     for e in FDS.lock().fds.iter_mut() {
         if matches!(e, Some(Entry::Socket(_))) {
-            if let Some(Entry::Socket(s)) = e.take() {
-                core::mem::forget(s);
-            }
+            drop(e.take());
         }
     }
 }
@@ -366,7 +364,7 @@ pub fn fork_child(prefix: u32) {
 static TXIDS: AtomicU32 = AtomicU32::new(1);
 
 fn dir_view(h: u64) -> Fs {
-    Fs::new_at(h, TXIDS.fetch_add(1 << 12, Ordering::Relaxed))
+    Fs::new_at(h, TXIDS.fetch_add(rt::fs::view_step(), Ordering::Relaxed))
 }
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {

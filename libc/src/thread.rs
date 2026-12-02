@@ -183,7 +183,6 @@ extern "C" fn thread_main(tcb_addr: usize) -> ! {
 /// End the calling thread. Whoever sets the second of EXITED and DETACHED owns the TCB's memory: the thread (if it was
 /// already detached) or `pthread_detach` (if the thread had already exited). The kernel frees the stack.
 unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
-    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
     (*t).retval = ret;
     let word = (*t).state.as_ptr();
     let old = (*t).state.fetch_or(EXITED, Ordering::SeqCst);
@@ -191,6 +190,9 @@ unsafe fn exit_thread(t: *mut Tcb, ret: *mut c_void) -> ! {
     if old & DETACHED != 0 {
         drop(Box::from_raw(t));
     }
+    // (counted until the last thing this thread does with the heap: `fork` is refused while it counts; the kernel's end of the thread, which frees its
+    // stack, is the next instruction, and `fork` tries again if it lands in between)
+    OTHER_THREADS.fetch_sub(1, Ordering::SeqCst);
     rt::sys::thread_exit(0)
 }
 

@@ -99,11 +99,17 @@ pub enum Release {
 #[derive(Default)]
 pub struct Table {
     pub pieces: Vec<Piece>,
+    /// Set once the table has been through a `fork`: a shared anonymous VMO is then mapped by more than one process, so a cut of it gives back nothing
+    /// (decommitting a range the other process may be using would zero its pages).
+    pub keep_shared: bool,
 }
 
 impl Table {
     pub const fn new() -> Table {
-        Table { pieces: Vec::new() }
+        Table {
+            pieces: Vec::new(),
+            keep_shared: false,
+        }
     }
 
     /// Room for `n` more pieces (a cut in the middle of a piece makes two of it).
@@ -168,7 +174,7 @@ impl Table {
         for g in gone {
             if g.vmo != 0 {
                 if self.holds(g.vmo) {
-                    if matches!(g.kind, Kind::Anon { .. }) {
+                    if matches!(g.kind, Kind::Anon { shared } if !(shared && self.keep_shared)) {
                         rel.push(Release::Decommit {
                             vmo: g.vmo,
                             off: g.off,

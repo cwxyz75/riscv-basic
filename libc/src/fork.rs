@@ -139,6 +139,8 @@ static REMAP_PTR: AtomicUsize = AtomicUsize::new(0);
 static REMAP_LEN: AtomicUsize = AtomicUsize::new(0);
 /// A `fork` is being made (a handler that forks again would deadlock on the plan: refused with `EAGAIN`).
 static IN_FORK: AtomicBool = AtomicBool::new(false);
+/// A region the list named was gone when it was cloned (the stack of a thread that was ending): `fork` looks again.
+static RETRY: AtomicBool = AtomicBool::new(false);
 
 type Handler = Option<unsafe extern "C" fn()>;
 
@@ -247,14 +249,23 @@ fn child_vmo(vmo: u64, any_committed: bool) -> Result<u64, c_int> {
 struct Ctx([u64; CTX_WORDS]);
 
 /// The pid the child gets: its process koid (OD232), the id `object_info` of the process handle gives.
-fn pid_of(h: u64) -> u32 {
-    sys::object_info(h).a1 as u32
+fn pid_of(h: u64) -> Option<u32> {
+    let r = sys::object_info(h);
+    (r.status == 0 && r.a1 != 0).then_some(r.a1 as u32)
 }
 
-/// The prefix of the numbers a child's requests start at on connections it shares with its parent: a number of 16 bits from its pid, never 0.
+/// The prefix of the numbers a child's requests start at on connections it shares with its parent: `0x8000 | (pid & 0x7fff)`, never 0.
 fn prefix_of(pid: u32) -> u32 {
-    let x = pid.wrapping_mul(0x9E37_79B1) >> 16;
-    x.max(0x100)
+    0x8000 | (pid & 0x7fff)
+}
+
+/// Number this process's requests on connections it may share from a range of its own (the top 16 bits of the transaction id): processes with
+/// neighbouring pids have different prefixes, and one with no prefix yet (a parent before its first fork) has none of the 0x8000 range.
+fn adopt_prefix(pid: u32) {
+    let prefix = prefix_of(pid);
+    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
+    crate::spawn::rebase_tx(prefix);
+    crate::fd::fork_child(prefix);
 }
 
 #[no_mangle]
@@ -267,9 +278,24 @@ unsafe extern "C" fn os_fork_parent(ctx: *mut Ctx) -> c_int {
         errno::set(11);
         return -1;
     }
+    if rt::fs::TXID_PREFIX.load(Ordering::Relaxed) == 0 {
+        adopt_prefix(crate::sig::getpid() as u32);
+    }
     let hs = handlers();
     run(hs.iter().rev().map(|h| h.0));
-    let r = fork_inner(ctx);
+    let mut r = fork_inner(ctx);
+    // (a thread that has just ended may still have its stack in the list of regions when it is taken: the call that finds it gone fails, and a
+    // second look does not)
+    let mut again = 0;
+    while r < 0
+        && RETRY.swap(false, Ordering::SeqCst)
+        && again < 20
+        && crate::thread::single_threaded()
+    {
+        again += 1;
+        sys::thread_yield();
+        r = fork_inner(ctx);
+    }
     run(hs.iter().map(|h| h.1));
     IN_FORK.store(false, Ordering::SeqCst);
     r
@@ -302,6 +328,7 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             let p = REMAP_PTR.swap(0, Ordering::SeqCst);
             REMAP_LEN.store(0, Ordering::SeqCst);
             if p != 0 {
+                // SAFETY: the pointer and length are those `build` made of one boxed slice; they are swapped out here, so it is freed once.
                 drop(alloc::boxed::Box::from_raw(
                     core::ptr::slice_from_raw_parts_mut(p as *mut (u64, u64), made.len()),
                 ));
@@ -318,6 +345,7 @@ unsafe fn fork_inner(ctx: *mut Ctx) -> c_int {
             }
             let p = REMAP_PTR.swap(0, Ordering::SeqCst);
             if p != 0 {
+                // SAFETY: the pointer and length are those `build` made of one boxed slice; they are swapped out here, so it is freed once.
                 drop(alloc::boxed::Box::from_raw(
                     core::ptr::slice_from_raw_parts_mut(
                         p as *mut (u64, u64),
@@ -338,17 +366,18 @@ unsafe fn build(
     ctx: *mut Ctx,
     made: &mut Vec<(u64, u64)>,
 ) -> Result<u32, c_int> {
-    let pid = pid_of(child);
+    let Some(pid) = pid_of(child) else {
+        return Err(11);
+    };
     let ppid = crate::sig::getpid() as u32;
 
     // ---- the plan: everything that allocates ----
+    // (the list of regions is taken last: an allocation can make the heap map a new arena, which the child would lack)
     crate::fd::fork_prepare()?;
     let aborted = |e: c_int| -> c_int {
         crate::fd::fork_abort();
         e
     };
-    let mut regs: Vec<Region> = Vec::new();
-    regions(me, &mut regs).map_err(aborted)?;
     let pieces = crate::compat::pieces_for_fork();
     // the anonymous private VMOs: the child's own, one for each of the parent's handles
     let mut seen: Vec<u64> = Vec::new();
@@ -357,6 +386,9 @@ unsafe fn build(
             && p.vmo != 0
             && !seen.contains(&p.vmo)
         {
+            if seen.try_reserve(1).is_err() {
+                return Err(aborted(12));
+            }
             seen.push(p.vmo);
             let any = pieces.iter().any(|q| q.vmo == p.vmo && q.committed);
             let new = child_vmo(p.vmo, any).map_err(aborted)?;
@@ -367,7 +399,12 @@ unsafe fn build(
             made.push((p.vmo, new));
         }
     }
-    let table: alloc::boxed::Box<[(u64, u64)]> = made.clone().into_boxed_slice();
+    let mut table: Vec<(u64, u64)> = Vec::new();
+    if table.try_reserve_exact(made.len()).is_err() {
+        return Err(aborted(12));
+    }
+    table.extend_from_slice(made);
+    let table = table.into_boxed_slice();
     REMAP_LEN.store(table.len(), Ordering::SeqCst);
     REMAP_PTR.store(
         alloc::boxed::Box::into_raw(table) as *mut (u64, u64) as usize,
@@ -375,6 +412,15 @@ unsafe fn build(
     );
     CHILD_PID.store(pid, Ordering::SeqCst);
     PARENT_PID.store(ppid, Ordering::SeqCst);
+    // the regions: counted, room made with some to spare, then listed (the listing allocates nothing)
+    let mut regs: Vec<Region> = Vec::new();
+    let mut counted = Vec::new();
+    regions(me, &mut counted).map_err(aborted)?; // (a list of its own: `regions` is the one place that knows what is left out)
+    if regs.try_reserve_exact(counted.len() + 32).is_err() {
+        return Err(aborted(12));
+    }
+    drop(counted);
+    regions(me, &mut regs).map_err(aborted)?;
     let desc = crate::fd::descriptions_base() as u64;
     let find = |at: u64| {
         pieces
@@ -409,6 +455,7 @@ unsafe fn build(
             share(by_ceiling(g))
         };
         if r.status != 0 {
+            RETRY.store(true, Ordering::SeqCst);
             return Err(aborted(mem_errno(r.status)));
         }
     }
@@ -462,6 +509,7 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
     crate::compat::fork_child_fix(remap);
     crate::sig::fork_child(pid, ppid);
     let prefix = prefix_of(pid);
+    rt::fs::TXID_PREFIX.store(prefix, Ordering::Relaxed);
     crate::spawn::fork_child(prefix);
     crate::fd::fork_child(prefix);
     crate::socket::fork_child();

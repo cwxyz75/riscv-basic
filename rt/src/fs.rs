@@ -77,6 +77,19 @@ impl Stopped {
     }
 }
 
+/// The top 16 bits of every transaction id this process uses, once it has taken part in a `fork` (0 before): a process that shares a connection with
+/// another numbers its requests in a range of its own, so the two never wait for the same id. Views of a connection then take 256 ids each (`view_step`).
+pub static TXID_PREFIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// How far apart the first ids of two views of one connection are.
+pub fn view_step() -> u32 {
+    if TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        1 << 8
+    } else {
+        1 << 12
+    }
+}
+
 pub struct Fs {
     pub ch: u64,
     txid: u32,
@@ -110,6 +123,13 @@ impl Fs {
         self.txid = (prefix << 16) | (self.txid & 0xffff);
     }
 
+    fn next_txid(&mut self) -> u32 {
+        let n = self.txid.wrapping_add(1);
+        let p = TXID_PREFIX.load(core::sync::atomic::Ordering::Relaxed);
+        self.txid = if p != 0 { (p << 16) | (n & 0xffff) } else { n };
+        self.txid
+    }
+
     /// Send one raw request (with an optional handle) and read its reply.
     #[allow(clippy::too_many_arguments)] // the wire format's fields, spelled out
     pub fn call(
@@ -122,9 +142,9 @@ impl Fs {
         payload: &[u8],
         send: Option<u64>,
     ) -> Result<Answer, i32> {
-        self.txid = self.txid.wrapping_add(1);
+        let txid = self.next_txid();
         let req = Request {
-            txid: self.txid,
+            txid,
             op,
             flags,
             rights,

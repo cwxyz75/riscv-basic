@@ -79,6 +79,11 @@ pub fn fork_child(prefix: u32) {
     }
     VFORK_ACTIVE.store(0, Ordering::Relaxed);
     FORWARD_TO.store(0, Ordering::Relaxed);
+    rebase_tx(prefix);
+}
+
+/// Number the requests to the shell from `prefix`'s range.
+pub fn rebase_tx(prefix: u32) {
     NEXT_TX.store((prefix << 16) | 1, Ordering::Relaxed);
 }
 

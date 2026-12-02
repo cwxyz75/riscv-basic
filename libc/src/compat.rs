@@ -538,7 +538,9 @@ pub(crate) fn my_process() -> Option<u64> {
 
 /// What `fork` needs of the pieces table (S11-FORK): a copy of it, taken before the child is made (it allocates).
 pub(crate) fn pieces_for_fork() -> alloc::vec::Vec<mapcore::Piece> {
-    MAPS.lock().pieces.clone()
+    let mut t = MAPS.lock();
+    t.keep_shared = true;
+    t.pieces.clone()
 }
 
 /// In a `fork` child: the handle to its parent's process this table cached is closed (it names the parent), and every anonymous private VMO the
@@ -2024,7 +2026,7 @@ pub struct Tms {
 #[no_mangle]
 pub unsafe extern "C" fn times(buf: *mut Tms) -> i64 {
     if !buf.is_null() {
-        let ns = rt::sys::process_cpu_ns(rt::sys::process_self().a1 as u64).a1 as u64;
+        let ns = my_process().map_or(0, |me| rt::sys::process_cpu_ns(me).a1 as u64);
         *buf = Tms {
             utime: (ns / (1_000_000_000 / CLK_TCK)) as i64,
             stime: 0,

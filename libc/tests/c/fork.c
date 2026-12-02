@@ -103,7 +103,15 @@ static int shared(void) {
     }
     m[2] = 9;
     write(toc[1], "x", 1);
-    return wait_code(p) == 0 ? 0 : 5;
+    if (wait_code(p) != 0) return 5;
+    /* a cut of a shared mapping in one process gives nothing back that the other may be using */
+    volatile char *two = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) return 6;
+    two[4096] = 42;
+    p = fork();
+    if (p == 0) _exit(munmap((void *)(two + 4096), 4096) == 0 ? 0 : 1);
+    if (wait_code(p) != 0) return 7;
+    return two[4096] == 42 ? 0 : 8;
 }
 
 /* A descriptor's offset is one for the parent and the child (an open file description). */

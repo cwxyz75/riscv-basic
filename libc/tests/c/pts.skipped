@@ -47,3 +47,4 @@ pthread_atfork/2-2  the same
 pthread_atfork/4-1  the same
 pthread_atfork/3-2  the same (and prints how many iterations ran before an ENOMEM, which varies between runs)
 pthread_atfork/3-3  needs process-shared unnamed semaphores (sem_init with pshared), and forks from a thread
+fork/6-1      prints how many entries the current directory has, which is each host's own
