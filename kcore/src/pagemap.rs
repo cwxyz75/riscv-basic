@@ -147,15 +147,86 @@ struct Leaf {
     dirty: u64,
     /// Bit `i` is set when the page in slot `i` is in transit: written back and not yet confirmed (T317). Never both bits of a slot.
     transit: u64,
+    /// Bit `i` is set when the page in slot `i` was used since the reclaim sweep last passed it (T321): supplied, read, faulted on, written. The sweep
+    /// clears it (a second chance, as a clock's reference bit); a clean page whose bit is clear when the sweep comes is the next to be dropped. Only a
+    /// frame has a bit.
+    recent: u64,
 }
 
 impl Leaf {
-    /// The bits of slot `slot` cleared (its frame went, or a new one came: the page is clean, whatever it was).
+    /// The bits of slot `slot` cleared (its frame went, or a new one came: the page is clean, whatever it was, and has not been used since).
     fn forget(&mut self, slot: usize) {
         let m = !(1u64 << (slot & 63));
         self.dirty &= m;
         self.transit &= m;
+        self.recent &= m;
     }
+
+    /// One step of the reclaim sweep in this leaf (`PageMap::reclaim_scan`; `base` is the page of slot 0, `start` the slot to begin at): the clean pages
+    /// from `start` that were used since the sweep last passed are aged (their `recent` bit cleared), up to the end of the first run of pages that were
+    /// not, which is returned with the slot the step ended at. `None` when the leaf has no clean frame from `start` on. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices are below CHUNK = 64; base + slot is a page number far below 2^64
+    fn sweep(&mut self, base: u64, start: u64) -> Option<SweepStep> {
+        let clean = self.frames() & !(self.dirty | self.transit);
+        if clean & (!0u64 << start) == 0 {
+            return None;
+        }
+        let (mut aged, mut run, mut stop) = (0u64, None::<(u64, u64)>, CHUNK);
+        for slot in start..CHUNK {
+            let bit = 1u64 << slot;
+            if clean & bit == 0 {
+                if run.is_some() {
+                    stop = slot;
+                    break;
+                }
+                continue;
+            }
+            if self.recent & bit != 0 {
+                if run.is_some() {
+                    stop = slot; // (not aged yet: the next step starts at it)
+                    break;
+                }
+                self.recent &= !bit;
+                aged |= bit;
+            } else {
+                run = Some(match run {
+                    Some((a, _)) => (a, base + slot + 1),
+                    None => (base + slot, base + slot + 1),
+                });
+            }
+        }
+        Some((aged, run, stop))
+    }
+
+    /// The slots that hold a frame, as a mask.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the shift is below 64
+    fn frames(&self) -> u64 {
+        let mut m = 0u64;
+        for (i, &v) in self.slots.iter().enumerate().take(CHUNK as usize) {
+            if v != NONE && v != HOLE {
+                m |= 1u64 << i;
+            }
+        }
+        m
+    }
+}
+
+/// What one step of the reclaim sweep found in a leaf (`PageMap::reclaim_scan`, T321).
+/// What one leaf's sweep found: the pages aged (a mask), the run of victims `(first page, end page)` if any, and the slot it ended at.
+type SweepStep = (u64, Option<(u64, u64)>, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// The page number of the leaf's slot 0.
+    pub base: u64,
+    /// The clean pages the step passed that had been used since the last sweep: their `recent` bit is clear now (a second chance), as a mask over the
+    /// leaf's slots from `base`. The caller takes the accessed flag from their mappings, so that a later use is seen.
+    pub aged: u64,
+    /// The first run of clean pages that had not been used: `(first page, end page)`, the victims. At most one run a step; it lies in the leaf.
+    pub run: Option<(u64, u64)>,
+    /// Where the next step begins.
+    pub next: u64,
 }
 
 #[derive(Debug, Default)]
@@ -316,6 +387,7 @@ impl PageMap {
                     used: 0,
                     dirty: 0,
                     transit: 0,
+                    recent: 0,
                 },
             );
         }
@@ -326,6 +398,9 @@ impl PageMap {
             let is_frame = matches!(Self::decode(raw), Entry::Frame(_));
             *slot = raw;
             leaf.forget((page % CHUNK) as usize);
+            if is_frame {
+                leaf.recent |= 1u64 << (page % CHUNK);
+            }
             if was_none {
                 leaf.used += 1;
             }
@@ -373,7 +448,70 @@ impl PageMap {
         let was = leaf.dirty & bit != 0;
         leaf.dirty |= bit;
         leaf.transit &= !bit;
+        leaf.recent |= bit; // (a page that was written was used)
         !was
+    }
+
+    /// The page was used (a read, a fault, a mapping made): it will not be taken by the sweep that comes next (T321). Returns whether its bit changed; a
+    /// page with no frame is left alone (false). Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn touch(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = (page % CHUNK) as usize;
+        let v = leaf.slots[slot];
+        if v == NONE || v == HOLE {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        let was = leaf.recent & bit != 0;
+        leaf.recent |= bit;
+        !was
+    }
+
+    /// Was the page used since the sweep last passed it (T321)? False for a page with no frame.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn is_recent(&self, page: u64) -> bool {
+        self.leaves.get(&(page / CHUNK)).is_some_and(|l| {
+            l.recent >> (page % CHUNK) & 1 != 0 && l.frames() >> (page % CHUNK) & 1 != 0
+        })
+    }
+
+    /// How many frames are clean (not dirty, not in transit): what the reclaim sweep may take. Never allocates.
+    pub fn clean_count(&self) -> u64 {
+        (self.len as u64).saturating_sub(self.unclean_count())
+    }
+
+    /// One step of the reclaim sweep (T321): from page `from`, the first leaf (at or after it) that has a clean frame at or after `from`. Every clean
+    /// page of it up to the end of the first run of victims is looked at: a page that was used since the sweep last passed (`recent`) is **aged** (the
+    /// bit cleared, the page left in place, in the mask), and the first run of pages that were not used is returned as the victims; a page that is
+    /// not clean (dirty, in transit) or has no frame ends a run and is never named. The step ends at the run, or at the end of the leaf when there was
+    /// none, and `next` says where to go on. `None` when no clean frame is left from `from` on. Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices are below CHUNK; the page of a slot is its leaf's base plus the index, far below 2^64
+    pub fn reclaim_scan(&mut self, from: u64) -> Option<Scan> {
+        let mut at = from;
+        loop {
+            let key = self.leaf_at_or_after(at / CHUNK)?;
+            let start = if key == at / CHUNK { at % CHUNK } else { 0 };
+            let leaf = self.leaves.get_mut(&key)?;
+            let base = key * CHUNK;
+            if let Some((aged, run, stop)) = leaf.sweep(base, start) {
+                return Some(Scan {
+                    base,
+                    aged,
+                    run,
+                    next: base + stop,
+                });
+            }
+            at = key.checked_add(1)?.checked_mul(CHUNK)?;
+        }
+    }
+
+    /// The number of the first leaf at or after `key` (a frame of its own: KT13).
+    #[inline(never)]
+    fn leaf_at_or_after(&self, key: u64) -> Option<u64> {
+        self.leaves.range(key..).next().map(|(&k, _)| k)
     }
 
     /// The bits of the pages `first .. end` that `leaf` (number `key`) holds, as a mask over its slots.
@@ -430,6 +568,7 @@ impl PageMap {
             if let Some(leaf) = self.leaves.get_mut(&key) {
                 let moved = leaf.transit & Self::window(key, first, end);
                 leaf.transit &= !moved;
+                leaf.recent |= moved; // (it was written a moment ago: it starts its life clean as a used page)
                 n += u64::from(moved.count_ones());
             }
             at = key + 1;

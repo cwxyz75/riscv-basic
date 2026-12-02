@@ -656,3 +656,53 @@ fn a_two_mib_leaf_is_one_range() {
     assert!(a.table().translate(&mm, at).is_none());
     assert!(a.table().translate(&mm, at + BLOCK_BYTES).is_some());
 }
+
+/// T321: aging clears the accessed flag of a mapped page, and clearing a flag is a downgrade (OD233): the batch names exactly the pages whose flag was
+/// set, as a downgrade; a page whose flag was clear already changes nothing and notes nothing.
+#[test]
+fn aging_a_mapped_page_notes_a_downgrade_of_exactly_the_pages_that_were_accessed() {
+    let (mut mm, mut vmos, mut jobs, mut a, job) = world();
+    let pv = vmos.create_pager_in(&mut jobs, 16, job, 1, 1);
+    a.map_region(&mut vmos, BASE, 16, pv, 0, Perms::RW).unwrap();
+    for p in 0..16 {
+        let src = vmos.create(&mut jobs, 1);
+        vmos.write(&mut mm, &mut jobs, src, 0, &[1; 4096]).unwrap();
+        assert_eq!(vmos.supply(&mut mm, &mut jobs, pv, p, 1, src, 0), Ok(1));
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + p * PAGE, Access::Read)
+            .unwrap();
+    }
+    assert!(!a.batch_pending(), "faults are mappings, not changes");
+    let all: u64 = (1 << 16) - 1;
+    // the first pass clears the flag of every page (a fault maps with it set) and notes them all
+    assert_eq!(a.age_vmo_pages(&mut mm, pv, 0, all), all);
+    let batch = a.take_batch();
+    assert_eq!(batch.kind(), Some(Change::Downgrade));
+    assert_eq!(
+        pages_of(&batch),
+        (0..16).map(|p| BASE + p * PAGE).collect::<BTreeSet<_>>()
+    );
+    // the pages are still mapped and readable, with the flag clear
+    for p in 0..16 {
+        let t = a.table().translate(&mm, BASE + p * PAGE).unwrap();
+        assert!(!t.accessed && t.perms.read, "page {p}");
+    }
+    // a second pass finds nothing to change: nothing is noted
+    assert_eq!(a.age_vmo_pages(&mut mm, pv, 0, all), 0);
+    assert!(!a.batch_pending());
+    // a use sets the flag again (the Svade fault) for pages 3 and 11 only; the next pass names exactly those
+    for p in [3u64, 11] {
+        a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + p * PAGE, Access::Read)
+            .unwrap();
+    }
+    assert!(!a.batch_pending());
+    assert_eq!(a.age_vmo_pages(&mut mm, pv, 0, all), 1 << 3 | 1 << 11);
+    let batch = a.take_batch();
+    assert_eq!(batch.kind(), Some(Change::Downgrade));
+    assert_eq!(
+        pages_of(&batch),
+        [3u64, 11]
+            .iter()
+            .map(|p| BASE + p * PAGE)
+            .collect::<BTreeSet<_>>()
+    );
+}

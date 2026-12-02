@@ -487,6 +487,26 @@ fn idle_main(_: usize) {
             irq::restore(was);
             continue;
         }
+        // (T321, OD251, the shape of OD218's batch: while the memory-pressure level is LOW or worse, an idle hart drops clean pages of pagers' VMOs, a leaf of
+        // a page index at a time, each batch under the locks it needs with a shootdown for each address space it changed, then a fresh look)
+        if kcore::reclaim::RECLAIM_PENDING.load(Ordering::Acquire)
+            && crate::ledger::PRESSURE.level() >= kcore::pressure::Level::Low
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            if crate::user::reclaim_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::IDLE_STEPS,
+                false,
+            ) > 0
+            {
+                continue;
+            }
+            // (nothing dropped: the pages were aged, or are in use. Interrupts go off again and this look at the idle state goes on to the halt; the next
+            // wake takes another batch)
+            let _ = irq::save_and_disable();
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)

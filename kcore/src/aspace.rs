@@ -132,6 +132,9 @@ pub struct FaultPlan {
     write: bool,
     /// The page is mapped read-only and the region allows writes: this fault replaces the mapping by one of the VMO's own page.
     cow: bool,
+    /// The page is mapped and allows the access, but the aging pass took its accessed flag away (T321, Svade): the access faulted so that the use is seen,
+    /// and the fault sets the flag again (`fault_aged`) with nothing to fetch or map.
+    aged: bool,
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -1190,6 +1193,13 @@ pub struct Vmos {
     /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
     /// (`NOTICE_PENDING`, then `take_notice`).
     notices_due: u32,
+    /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
+    /// time (`vmofam::MemAccess::reclaimable`).
+    rc_slot: usize,
+    rc_page: u64,
+    /// A clean page of a pager's VMO of this family may be there for the reclaim sweep (T321): set when pages are supplied or cleaned and while a sweep
+    /// still finds clean pages; the holder of the families keeps the family on a list while it is set (`vmofam`'s reclaim list, as the copy log's).
+    reclaim_due: bool,
     /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
     /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
     /// each), and leaves the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
@@ -1224,6 +1234,53 @@ pub struct DirtyNotice {
     pub key: u64,
     pub page: u64,
     pub pages: u64,
+}
+
+/// The part of a region `AddressSpace::age_span` looks at: the region's start and first VMO page, the leaf the mask is over (`first`), and the pages
+/// `lo .. hi` of the VMO inside both.
+struct AgeSpan {
+    start: u64,
+    vmo_page: u64,
+    first: u64,
+    mask: u64,
+    lo: u64,
+    hi: u64,
+}
+
+/// What a page table shows for an access (`AddressSpace::leaf_seen`): no translation, one that does not allow the access, one that does but whose accessed
+/// flag is clear (an aged page, T321), or one that does.
+enum Seen {
+    Absent,
+    Wrong,
+    Aged,
+    Fine,
+}
+
+/// What one step of the reclaim sweep found (`Vmos::reclaim_scan`, T321): the pager's VMO, the page number of its leaf's slot 0, the clean pages aged (a mask
+/// over the leaf's slots from `base`) and the first run of victims, `(first page, end page)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReclaimPick {
+    pub vmo: u64,
+    pub base: u64,
+    pub aged: u64,
+    pub run: Option<(u64, u64)>,
+}
+
+impl ReclaimPick {
+    /// The victims as a mask over the leaf's slots (0 when there is no run).
+    pub fn victims(&self) -> u64 {
+        let Some((a, b)) = self.run else {
+            return 0;
+        };
+        let (lo, hi) = (a.saturating_sub(self.base), b.saturating_sub(self.base));
+        let upto = u64::MAX
+            .checked_shr(64u32.saturating_sub(hi.min(64) as u32))
+            .unwrap_or(0);
+        let below = u64::MAX
+            .checked_shr(64u32.saturating_sub(lo.min(64) as u32))
+            .unwrap_or(0);
+        upto & !below
+    }
 }
 
 impl Vmos {
@@ -2307,6 +2364,117 @@ impl Vmos {
         }
     }
 
+    /// `page` of VMO `id` was used (a read through the kernel, a fault, a mapping's first use after the aging pass, T321): the node that holds the frame
+    /// the page shows (the VMO's own, or an ancestor's: a PRIVATE child of a pager's VMO reads the pager's page) is told, so that the reclaim sweep leaves
+    /// the page its second chance. Nothing for a page nobody holds or a node that is not a pager's. Never allocates.
+    pub fn touch(&mut self, id: u64, page: u64) {
+        let (mut cur, mut page) = (id, page);
+        for _ in 0..=MAX_FAMILY_DEPTH {
+            let Some(v) = Self::vmo_in(&mut self.slots, cur) else {
+                return;
+            };
+            if v.pager.is_some() && v.committed.touch(page) {
+                return;
+            }
+            match v.committed.entry(page) {
+                Entry::Frame(_) | Entry::Hole => return,
+                Entry::None => {}
+            }
+            let Some(link) = v.parent else {
+                return;
+            };
+            if page >= v.inherit {
+                return;
+            }
+            let Some(up) = page.checked_add(link.offset) else {
+                return;
+            };
+            (cur, page) = (link.id, up);
+        }
+    }
+
+    /// `touch` for the pages `first .. end` of VMO `id`.
+    pub fn touch_range(&mut self, id: u64, first: u64, end: u64) {
+        let mut p = first;
+        while p < end {
+            self.touch(id, p);
+            p = p.saturating_add(1);
+        }
+    }
+
+    /// Is a reclaim sweep of this family due (a clean page of a pager's VMO may be there, T321)? The holder of the families keeps the family on its
+    /// reclaim list while this is true.
+    pub fn has_reclaim(&self) -> bool {
+        self.reclaim_due
+    }
+
+    /// One step of the reclaim sweep (T321, NT's working-set aging with a standby list's oldest-first order, as a clock): in the family's pager VMOs, from the
+    /// place the last step left off, the next leaf that has a clean page. The clean pages of it that were used since the sweep last passed are aged
+    /// (their `recent` bit cleared: the caller takes the accessed flag from their mappings, `AddressSpace::age_vmo_pages`), and the first run of clean pages
+    /// that were not is named as the victims. A page that is dirty or in transit is never aged or named; neither is a page of a LARGE VMO, a read-only
+    /// child or a node that is not a pager's. `None` when the sweep has been round the family and found no clean page (nothing is due then).
+    /// **Nothing is dropped here**: the caller drops the run with the decommit's steps (`range_begin` and on), which skip a page that went dirty
+    /// meanwhile.
+    pub fn reclaim_scan(&mut self) -> Option<ReclaimPick> {
+        let n = self.slots.len();
+        let (mut i, mut page) = (self.rc_slot, self.rc_page);
+        for _ in 0..=n {
+            if i >= n {
+                i = 0;
+                page = 0;
+            }
+            let eligible = self.slots.get(i).and_then(|s| {
+                s.vmo
+                    .as_ref()
+                    .filter(|v| Self::reclaimable(v))
+                    .map(|_| s.gen)
+            });
+            if let Some(gen) = eligible {
+                let id = self.id_at(i, gen);
+                if let Some(sc) =
+                    Self::vmo_in(&mut self.slots, id).and_then(|v| v.committed.reclaim_scan(page))
+                {
+                    (self.rc_slot, self.rc_page) = (i, sc.next);
+                    self.reclaim_due = true;
+                    return Some(ReclaimPick {
+                        vmo: id,
+                        base: sc.base,
+                        aged: sc.aged,
+                        run: sc.run,
+                    });
+                }
+            }
+            i = i.saturating_add(1);
+            page = 0;
+        }
+        (self.rc_slot, self.rc_page) = (0, 0);
+        self.reclaim_due = false;
+        None
+    }
+
+    /// May the sweep take pages of this VMO: a pager's, with pages of its own, that is not a LARGE VMO or a read-only child, and that no chunked
+    /// decommit has hold of (it would be refused `Busy`)?
+    fn reclaimable(v: &Vmo) -> bool {
+        v.pager.is_some()
+            && v.kind == VmoKind::Plain
+            && !v.read_only
+            && !v.large
+            && !v.hidden
+            && v.busy.is_none()
+            && v.committed.clean_count() > 0
+    }
+
+    /// The pages of the pager's VMO `id` that `mask` names (bit `i` is page `base + i`) are used again after a victim test found their mappings
+    /// accessed: the sweep leaves them (their `recent` bit set).
+    pub fn reclaim_keep(&mut self, id: u64, base: u64, mask: u64) {
+        let mut m = mask;
+        while m != 0 {
+            let bit = u64::from(m.trailing_zeros());
+            m &= m.saturating_sub(1);
+            self.touch(id, base.saturating_add(bit));
+        }
+    }
+
     /// Page `page` of VMO `id` (a pager's, with a frame there) was written: dirty now (a no-op for anything else). The first page to go dirty since the
     /// pager last asked owes it a notice (a request of kind WRITEBACK, `take_notice`), once.
     #[inline(never)]
@@ -2403,7 +2571,11 @@ impl Vmos {
     pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(v, first, count)?;
-        Ok(v.committed.end_writeback(first, end))
+        let cleaned = v.committed.end_writeback(first, end);
+        if cleaned > 0 {
+            self.reclaim_due = true; // (the pages are clean now: the sweep may take them, T321)
+        }
+        Ok(cleaned)
     }
 
     /// `v` is a pager's VMO and the pages `first .. first + count` lie inside it: the end of the range.
@@ -2657,6 +2829,9 @@ impl Vmos {
             }
             taken |= 1 << i;
             done += 1;
+        }
+        if taken != 0 {
+            self.reclaim_due = true; // (clean pages are there for the sweep, T321)
         }
         (taken, done, None)
     }
@@ -3880,6 +4055,18 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         self.read_check(id, offset, out.len())?;
         self.read_copy(mm, id, offset, out);
+        // (T321: a page that was read is a page the reclaim sweep leaves its second chance)
+        if !out.is_empty()
+            && self
+                .vmo(id)
+                .is_some_and(|v| v.pager.is_some() || v.parent.is_some())
+        {
+            self.touch_range(
+                id,
+                offset / PAGE_SIZE,
+                (offset + out.len() as u64).div_ceil(PAGE_SIZE),
+            );
+        }
         Ok(())
     }
 
@@ -6663,6 +6850,85 @@ impl<F: PageTableFormat> AddressSpace<F> {
         changed
     }
 
+    /// Take the accessed flag from the mapped leaves of the pages `mask` names (bit `i` is page `first + i` of VMO `vmo`) in this address space (T321: NT's
+    /// working-set aging clears the accessed bit of what it ages, and what is used again sets it). Returns the pages whose leaf had the flag set: a
+    /// mapping used them since the flag was last cleared (under Svade the fault that set it noted the use already; with hardware that updates the flag, as
+    /// Svadu does, this is the only way the use is seen). **The change is a downgrade in the unmap batch (`unmapbatch::Change::Downgrade`): the caller has
+    /// every hart drop what it cached before the pass goes on**, or a cached entry with the flag set is used without a fault.
+    pub fn age_vmo_pages<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmo: u64,
+        first: u64,
+        mask: u64,
+    ) -> u64 {
+        if mask == 0 {
+            return 0;
+        }
+        let lo_page = first.saturating_add(u64::from(mask.trailing_zeros()));
+        let end_page = first.saturating_add(64u64.saturating_sub(u64::from(mask.leading_zeros())));
+        let mut used = 0u64;
+        let mut from = 0u64;
+        // (one region at a time: the next of the VMO's at or after `from`, found afresh since the table is changed between)
+        while let Some((start, r_page, r_pages)) = self.region_of_vmo(vmo, from) {
+            from = start.saturating_add(1);
+            let (lo, hi) = (
+                lo_page.max(r_page),
+                end_page.min(r_page.saturating_add(r_pages)),
+            );
+            if hi <= lo {
+                continue;
+            }
+            let span = AgeSpan {
+                start,
+                vmo_page: r_page,
+                first,
+                mask,
+                lo,
+                hi,
+            };
+            used |= self.age_span(mm, &span);
+        }
+        used
+    }
+
+    /// The first region at or after `from` that maps VMO `vmo`: its start, its first page of the VMO and its pages (a frame of its own: KT13).
+    #[inline(never)]
+    fn region_of_vmo(&self, vmo: u64, from: u64) -> Option<(u64, u64, u64)> {
+        self.regions
+            .range(from..)
+            .find(|(_, r)| r.vmo == vmo)
+            .map(|(&start, r)| (start, r.vmo_page, r.pages))
+    }
+
+    /// `age_vmo_pages` in one region (a frame of its own: KT13): by the entries that exist, so the work is what is mapped, not the length of the region.
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted; the pages are inside it
+    fn age_span<M: PhysMem>(&mut self, mm: &mut Mm<M>, sp: &AgeSpan) -> u64 {
+        let mut used = 0u64;
+        let first_va = sp.start + (sp.lo - sp.vmo_page) * PAGE_SIZE;
+        let end_va = sp.start + (sp.hi - sp.vmo_page) * PAGE_SIZE;
+        let mut at = first_va;
+        while let Some(va) = self.table.next_mapped(mm, at, end_va) {
+            let mut next = va + PAGE_SIZE;
+            let page = sp.vmo_page + (va - sp.start) / PAGE_SIZE;
+            let bit = page.saturating_sub(sp.first);
+            if page >= sp.first && bit < 64 && sp.mask >> bit & 1 != 0 {
+                if let Some((level, was)) = self.table.set_leaf_accessed(mm, va, false) {
+                    let base = PageTable::<F>::leaf_base(va, level);
+                    if was {
+                        used |= 1u64 << bit;
+                        self.batch
+                            .note_page(base, crate::unmapbatch::Change::Downgrade);
+                    }
+                    next = base + (PAGE_SIZE << (9 * level));
+                }
+            }
+            at = next;
+        }
+        used
+    }
+
     /// Unmap, in this address space, every mapped page of VMO `vmo` among its pages `first .. first + pages` (MM6: before the VMO gives the
     /// pages back). Drops each mapping's reference on its frame; regions stay. Returns how many pages were unmapped. **The caller must flush
     /// the TLBs (every hart) before the VMO's own references on those frames are dropped.**
@@ -7167,6 +7433,26 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
+    /// The use an aging pass waited for (T321): the leaf's accessed flag is set again, and the page goes to the young end (`Vmos::touch`: the sweep leaves
+    /// it its second chance). The caller flushes the page, as for any fault. A frame of its own (KT13).
+    #[inline(never)]
+    fn fault_aged<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &mut Vmos,
+        plan: &FaultPlan,
+    ) -> MappedPages {
+        let _ = self.table.set_leaf_accessed(mm, plan.page_va, true);
+        vmos.touch(plan.vmo, plan.vmo_page.saturating_add(plan.page));
+        crate::reclaim::note_refault();
+        MappedPages {
+            first: plan.page_va,
+            last: plan.page_va,
+            replaced: 0,
+            exec: 0,
+        }
+    }
+
     /// `handle_fault_mapped` under the family of the region at `va` (T305 B): its lock (by the region's key: no store lock), then the ledger and
     /// the frames. A fault where no region is runs under the section of no family, and finds no region.
     pub fn handle_fault_mapped_in<M: PhysMem>(
@@ -7190,6 +7476,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
     ) -> Result<Option<MappedPages>, FaultError> {
+        if plan.aged {
+            return Ok(Some(self.fault_aged(mm, vmos, plan)));
+        }
         let (pfn, own, replaced) = self.fault_fetch(mm, vmos, jobs, plan)?;
         match self.fault_map(mm, vmos, plan, pfn, own) {
             Ok(mut m) => {
@@ -7214,6 +7503,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(Pfn, bool, u64), FaultError> {
         let (fetch_vmo, fetch_page) = plan.vmo_page();
         let (pfn, own) = vmos.page_for(mm, jobs, fetch_vmo, fetch_page, plan.write, true, false)?;
+        // (T321: a page a fault used is a page the reclaim sweep leaves its second chance)
+        vmos.touch(fetch_vmo, fetch_page);
         // a write to a page that is mapped read-only (the VMO now owns its own copy, or the source's mappings were write-protected
         // by a SNAPSHOT): every mapping of the page in this address space goes, the fault maps the right frame afresh
         let replaced = if plan.cow {
@@ -7228,6 +7519,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
             COPY_PENDING.store(true, core::sync::atomic::Ordering::Release);
         }
         Ok((pfn, own, replaced))
+    }
+
+    /// What the page table shows at `page_va` for an `access` (a frame of its own: KT13).
+    #[inline(never)]
+    fn leaf_seen<M: PhysMem>(&self, mm: &Mm<M>, page_va: u64, access: Access) -> Seen {
+        let Some(existing) = self.table.translate(mm, page_va) else {
+            return Seen::Absent;
+        };
+        let ok = match access {
+            Access::Read => existing.perms.read,
+            Access::Write => existing.perms.write,
+            Access::Exec => existing.perms.exec,
+        };
+        match (ok, existing.accessed) {
+            (false, _) => Seen::Wrong,
+            (true, false) => Seen::Aged,
+            (true, true) => Seen::Fine,
+        }
     }
 
     /// First step of a fault: find the region and check the access. `Mapped` when the page is already mapped and allows it (a spurious
@@ -7262,24 +7571,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // retrying would fault forever: the region allows the access but the translation does not, a page shared copy-on-write under a
         // writable region (MM8), or a translation a chunked protect has not reached yet (the region's permissions changed first). The fault
         // maps the page afresh.
-        let cow = match self.table.translate(mm, page_va) {
-            Some(existing) => {
-                let ok = match access {
-                    Access::Read => existing.perms.read,
-                    Access::Write => existing.perms.write,
-                    Access::Exec => existing.perms.exec,
-                };
-                if ok {
-                    return Ok(Lookup::Mapped(MappedPages {
-                        first: page_va,
-                        last: page_va,
-                        replaced: 0,
-                        exec: 0,
-                    }));
-                }
-                true
+        let mut aged = false;
+        let cow = match self.leaf_seen(mm, page_va, access) {
+            Seen::Absent => false,
+            Seen::Wrong => true,
+            // (T321, Svade: the aging pass cleared the flag, and this access is the use it waited for)
+            Seen::Aged => {
+                aged = true;
+                false
             }
-            None => false,
+            Seen::Fine => {
+                return Ok(Lookup::Mapped(MappedPages {
+                    first: page_va,
+                    last: page_va,
+                    replaced: 0,
+                    exec: 0,
+                }))
+            }
         };
         Ok(Lookup::Plan(FaultPlan {
             start,
@@ -7292,6 +7600,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             gen: region.gen,
             write: access == Access::Write,
             cow,
+            aged,
         }))
     }
 

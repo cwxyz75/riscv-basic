@@ -155,6 +155,9 @@ pub enum MapError {
 pub struct Translation {
     pub pfn: Pfn,
     pub perms: Perms,
+    /// The leaf's accessed flag (T321): clear for a leaf the aging pass has taken it from, so that the next access takes a fault (Svade). A format
+    /// with no such flag always says true.
+    pub accessed: bool,
 }
 
 /// What [`PageTable::frames_in_range`] finds: table frames below the root, and the frames the leaves map.
@@ -193,6 +196,15 @@ pub trait PageTableFormat {
     fn block_entry(pfn: Pfn, perms: Perms, level: u32) -> u64;
     /// The permissions a leaf entry grants.
     fn perms_of(pte: u64) -> Perms;
+    /// Is the accessed flag of this leaf entry set (T321)? A format with no such flag reports true, so that nothing is ever aged in it.
+    fn is_accessed(_pte: u64) -> bool {
+        true
+    }
+    /// The leaf entry `pte` with its accessed flag set or cleared (T321: the aging pass clears it, under Svade the next access faults and the
+    /// kernel sets it). A format with no such flag returns the entry as it is.
+    fn with_accessed(pte: u64, _accessed: bool) -> u64 {
+        pte
+    }
     /// Is `va` an address this format can map (sign-extended from its top bit)?
     fn is_canonical(va: u64) -> bool;
     /// The full virtual address of a walked address whose bits above the format's range are not yet filled in.
@@ -250,6 +262,16 @@ impl PageTableFormat for Sv39 {
             write: pte & W != 0,
             exec: pte & X != 0,
             user: pte & U != 0,
+        }
+    }
+    fn is_accessed(pte: u64) -> bool {
+        pte & A != 0
+    }
+    fn with_accessed(pte: u64, accessed: bool) -> u64 {
+        if accessed {
+            pte | A
+        } else {
+            pte & !A
         }
     }
     /// Sv39 virtual addresses are 39 bits, sign-extended.
@@ -692,6 +714,43 @@ impl<F: PageTableFormat> PageTable<F> {
         None
     }
 
+    /// Set or clear the accessed flag of the leaf that covers `va` at whatever level, in place (T321: the aging pass clears it, the fault an access then takes
+    /// sets it; NT's working-set aging clears the PTE's accessed bit the same way). The frame and the permissions stay. Returns the leaf's level and whether
+    /// the flag was set before, or `None` when nothing is mapped there. **A clear is a downgrade: the caller has every hart drop what it cached
+    /// (`unmapbatch::Change::Downgrade`), or a cached entry with the flag set goes on being used.** A set needs no flush by itself: the fault that sets it
+    /// flushes the page it served (a cached entry with the flag clear faults again until it is dropped).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `unmap_keep_leaf`
+    pub fn set_leaf_accessed<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        va: u64,
+        accessed: bool,
+    ) -> Option<(u32, bool)> {
+        if !va.is_multiple_of(PAGE_SIZE) || !F::is_canonical(va) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (0..F::LEVELS).rev() {
+            let slot = (table << 12) + index(va, level) * 8;
+            let pte = mm.mem.read_u64(slot);
+            if !F::is_valid(pte) {
+                return None;
+            }
+            if F::is_leaf(pte, level) {
+                let was = F::is_accessed(pte);
+                if was != accessed {
+                    mm.mem.write_u64(slot, F::with_accessed(pte, accessed));
+                }
+                return Some((level, was));
+            }
+            if level == 0 {
+                return None;
+            }
+            table = F::pfn_of(pte);
+        }
+        None
+    }
+
     /// The level of the leaf that covers `va`, `None` if none does (0 for a 4 KiB page, 1 for 2 MiB).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `unmap_keep_leaf`
     pub fn leaf_level<M: PhysMem>(&self, mm: &Mm<M>, va: u64) -> Option<u32> {
@@ -1038,6 +1097,7 @@ impl<F: PageTableFormat> PageTable<F> {
                 return Some(Translation {
                     pfn: F::pfn_of(pte) + offset_pages,
                     perms: F::perms_of(pte),
+                    accessed: F::is_accessed(pte),
                 });
             }
             if level == 0 {
@@ -1071,6 +1131,7 @@ impl<F: PageTableFormat> PageTable<F> {
                 return Some(Translation {
                     pfn: F::pfn_of(pte) + ((va >> 12) & (span - 1)),
                     perms: F::perms_of(pte),
+                    accessed: F::is_accessed(pte),
                 });
             }
             table = F::pfn_of(pte);
@@ -1103,6 +1164,7 @@ impl<F: PageTableFormat> PageTable<F> {
                         Translation {
                             pfn: F::pfn_of(pte),
                             perms: F::perms_of(pte),
+                            accessed: F::is_accessed(pte),
                         },
                         level,
                     );

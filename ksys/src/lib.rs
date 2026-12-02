@@ -27,6 +27,7 @@ mod job;
 mod lifecycle;
 pub mod pager;
 mod proc;
+pub mod reclaim;
 mod state;
 mod thread;
 mod vmo;

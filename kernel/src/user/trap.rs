@@ -581,6 +581,14 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         284 => crate::ledger::PRESSURE.thresholds().critical_exit,
         285 => crate::ledger::PRESSURE.available(),
         286 => crate::ledger::PRESSURE.changes(),
+        // 287 to 291 (T321, OD251): the reclaim of clean pages of pagers' VMOs: the pages dropped since boot, the refaults of pages the aging took the
+        // accessed flag from (the Svade fault a later use takes), the pages the sweep aged, the reclaim passes begun (a refused commit's, the idle loop's), and
+        // the victims kept because a mapping showed them used. One load each, no lock.
+        287 => kcore::reclaim::dropped(),
+        288 => kcore::reclaim::refaults(),
+        289 => kcore::reclaim::aged(),
+        290 => kcore::reclaim::passes(),
+        291 => kcore::reclaim::kept(),
         _ => return None,
     })
 }
@@ -1276,6 +1284,28 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>) {
+    let (ok, need, no_memory) = resolve_user_fault_once(va, access);
+    // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
+    if no_memory
+        && super::calls::reclaim_pass(
+            kcore::reclaim::IDLE_BATCH,
+            kcore::reclaim::PASS_MAX_STEPS,
+            true,
+        ) > 0
+    {
+        let (ok, need, _) = resolve_user_fault_once(va, access);
+        return (ok, need);
+    }
+    (ok, need)
+}
+
+/// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and whether it failed for want of memory.
+#[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
+#[inline(never)]
+fn resolve_user_fault_once(
+    va: u64,
+    access: Access,
+) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
     let pid = with_state(|s| s.pid_of(thread::current()));
     match pid {
         Some(pid) if va < abi::user::TOP => {
@@ -1307,19 +1337,23 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
                     fault_log_failed(e, pid, va);
                 }
             }
-            (r.is_ok(), pager_need)
+            (
+                r.is_ok(),
+                pager_need,
+                matches!(&r, Err(kcore::aspace::FaultError::NoMemory)),
+            )
         }
         Some(pid) => {
             if cfg!(feature = "fault-log") {
                 fault_log_above_top(pid, va);
             }
-            (false, None)
+            (false, None, false)
         }
         None => {
             if cfg!(feature = "fault-log") {
                 fault_log_no_process();
             }
-            (false, None)
+            (false, None, false)
         }
     }
 }
@@ -1428,11 +1462,10 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let growth_at_entry = kcore::handle::growth_events();
     let n = frame.arg(17) as usize;
     let a = syscall_args(frame);
-    if !syscall_special(frame, n, a) {
-        match direct_call(n, a) {
-            Some(r) => reply(frame, r),
-            None => object_call(frame, n, a),
-        }
+    dispatch_call(frame, n, a);
+    // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held)
+    if retry_after_reclaim(frame, n, a) {
+        dispatch_call(frame, n, a);
     }
     if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
         && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
@@ -1441,6 +1474,52 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     settle_handle_table(growth_at_entry);
+}
+
+/// The call's own path: the calls that take a path of their own, the direct calls, then the object calls (a frame of its own: KT13).
+#[inline(never)]
+fn dispatch_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
+    if !syscall_special(frame, n, a) {
+        match direct_call(n, a) {
+            Some(r) => reply(frame, r),
+            None => object_call(frame, n, a),
+        }
+    }
+}
+
+/// The calls that commit memory the machine may refuse (`NO_MEMORY`, not `QUOTA`: that is the job's) and that change nothing when they are refused: the
+/// pages to make room for (T321, OD251). `vmo_create` of a LARGE VMO takes its own path (a block at a time) and is not one.
+fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
+    let bytes = match n {
+        nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
+        nr::VMO_COMMIT => a[2],
+        nr::VMO_CREATE_CHILD => a[2],
+        nr::VMO_SET_SIZE => a[1],
+        _ => return None,
+    };
+    Some(bytes.div_ceil(kcore::frame::PAGE_SIZE))
+}
+
+/// The call was refused for the machine's limit (OD153): run one reclaim pass sized from the request and say whether it dropped any page, so that the
+/// caller tries the call once more. Nothing is held here. A frame of its own (KT13).
+#[inline(never)]
+fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> bool {
+    if frame.arg(10) as i64 != i64::from(Status::NoMemory.code()) {
+        return false;
+    }
+    let Some(pages) = commit_pages(n, a) else {
+        return false;
+    };
+    // (what the machine lacks, as the pressure cell last saw it: the request less the memory available, and a little over it for the leaves of the page
+    // index the commit also pays for (a hundred and twenty-eighth of the pages) and what the cell's reading lags by; at least a batch, so that a refusal
+    // for want of something else, a heap frame or an index leaf, still makes room. There is one pass and one retry (OD153): the pass takes enough that the
+    // retry is not likely to fail on the margin)
+    let want = pages
+        .saturating_sub(crate::ledger::PRESSURE.available())
+        .saturating_add(pages / 128)
+        .saturating_add(64)
+        .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);
+    super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0
 }
 
 /// The six argument registers of a system call.

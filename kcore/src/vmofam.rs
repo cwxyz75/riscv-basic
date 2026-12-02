@@ -58,6 +58,10 @@ pub trait MemAccess<M: PhysMem> {
     /// The section of the next family that owes a pager a dirty notice (T317: `Vmos::take_notice`), `None` when no family does. A family is handed
     /// out once for each time a notice became due (the kernel: a list under `VMOSTORE`, as the copy log's).
     fn notices(&mut self) -> Option<Sec<'_, M>>;
+    /// The section of the next family a reclaim sweep may find a clean page of a pager's VMO in (T321: `Vmos::has_reclaim`), `None` when no family is
+    /// due. The kernel keeps the families due on a list under `VMOSTORE` and hands each out in turn, so the sweep goes round them; a family still due
+    /// when its section ends goes back to the end of the list.
+    fn reclaimable(&mut self) -> Option<Sec<'_, M>>;
     /// The section of the family of VMO `id`, found by its tag.
     fn fam(&mut self, id: u64) -> Sec<'_, M> {
         self.fam_keyed(id, 0)
@@ -89,6 +93,9 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         (**self).notices()
+    }
+    fn reclaimable(&mut self) -> Option<Sec<'_, M>> {
+        (**self).reclaimable()
     }
 }
 
@@ -153,11 +160,18 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
             None
         }
     }
+    fn reclaimable(&mut self) -> Option<Sec<'_, M>> {
+        if self.vmos.has_reclaim() {
+            Some(self.fam_keyed(0, 0))
+        } else {
+            None
+        }
+    }
 }
 
 /// The kernel heap one family holds beyond its VMOs' own records, at most (T305 B): the kernel's cell (the family's store, its lock, the counts it
 /// publishes and its pins), as the heap's size class charges it, and its entries in the store's tables, each with room for every family at up to
-/// twice its count (four lists of cells, the tag table's generation and free-list entries). `kernel/src/vmofam.rs` asserts its cell and those
+/// twice its count (five lists of cells, the tag table's generation and free-list entries). `kernel/src/vmofam.rs` asserts its cell and those
 /// fit. A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
 pub const FAMILY_CELL_BYTES: usize = 640;
 
@@ -297,6 +311,8 @@ pub struct Families {
     transit: i64,
     /// The DMA backstop over every family (`Vmos::set_dma_share` of each section: the backstop, and what is left of it).
     dma_cap: u64,
+    /// The family the reclaim sweep goes to next (`reclaimable`, T321).
+    rc_next: usize,
 }
 
 impl Default for Families {
@@ -314,6 +330,7 @@ impl Families {
             zero: None,
             transit: 0,
             dma_cap: abi::limits::MAX_DMA_TOTAL_PAGES,
+            rc_next: 0,
         }
     }
 
@@ -549,6 +566,32 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
             .fams
             .iter()
             .position(|f| f.as_ref().is_some_and(|f| f.has_notices()))?;
+        let room = self.dma_room(Some(i));
+        self.open = Some(i);
+        let f = self.fams.fams.get_mut(i)?.as_mut()?;
+        f.set_dma_share(self.fams.dma_cap, room);
+        Some(Sec {
+            mm: &mut *self.mm,
+            vmos: f,
+            jobs: &mut *self.jobs,
+        })
+    }
+
+    fn reclaimable(&mut self) -> Option<Sec<'_, M>> {
+        self.close();
+        // (the family after the one the last step was in, so the sweep goes round the families: the host's list of the due ones)
+        let n = self.fams.fams.len();
+        let from = self.fams.rc_next;
+        let i = (0..n)
+            .map(|k| from.wrapping_add(k).checked_rem(n).unwrap_or(0))
+            .find(|&i| {
+                self.fams
+                    .fams
+                    .get(i)
+                    .and_then(|f| f.as_ref())
+                    .is_some_and(|f| f.has_reclaim())
+            })?;
+        self.fams.rc_next = i.saturating_add(1);
         let room = self.dma_room(Some(i));
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
