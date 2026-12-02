@@ -252,7 +252,8 @@ fn build_lua(dir: &str) -> Option<PathBuf> {
     )
 }
 
-/// SQLite 3.45.1: the amalgamation and the shell, one thread, no loadable extensions, no write-ahead log (it needs shared memory).
+/// SQLite 3.45.1: the amalgamation and the shell, one thread, no loadable extensions. The write-ahead log is built in since T317: its index (the
+/// `-shm` file) is a writable shared mapping of a file, which the kernel and fsd now serve.
 /// Memory mapping of the database (`PRAGMA mmap_size`, off unless asked) is built in since S11-MMAP: a shared mapping of the file's VMO.
 fn build_sqlite(dir: &str) -> Option<PathBuf> {
     let src = Path::new(dir).join("../third_party/fetched/sqlite/src/sqlite-amalgamation-3450100");
@@ -265,7 +266,6 @@ fn build_sqlite(dir: &str) -> Option<PathBuf> {
         "-O2",
         "-DSQLITE_THREADSAFE=0",
         "-DSQLITE_OMIT_LOAD_EXTENSION",
-        "-DSQLITE_OMIT_WAL",
         "-DSQLITE_OMIT_SHARED_CACHE",
         "-DSQLITE_DEFAULT_MEMSTATUS=0",
         // (its own default is 0 on a system it does not know; this one maps files: S11-MMAP)
