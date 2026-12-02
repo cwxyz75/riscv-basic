@@ -32,6 +32,8 @@ GATE_BUDGET_MINUTES = 7  # TESTING.md: every job of ci.yml may take at most this
 # TESTING.md, "Budgets": the one exception, the tool-build job (CI's QEMU into the cache: seconds when warm, a build when cold). It runs no
 # make target, starts nothing, and only calls the install action in `mode: fill`; every job that uses CI's QEMU needs it.
 TOOL_BUILD_JOB, TOOL_BUILD_BUDGET_MINUTES = "qemu", 20
+# The jobs the owner let run longer than the gate's budget while he decides it (TESTING.md, "Budgets", 2026-12-02: a measurement).
+MEASURED_JOBS = {"kernel": 15, "kernel-only-release": 15}
 # Soak targets that CI runs split into smaller jobs: the soak workflow may name the parts instead.
 SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-test-release"]}
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
@@ -412,7 +414,7 @@ def check_tiers():
             out.append(f"ci.yml: job {name} is the tool-build job: it may only call the install action in `mode: fill` (no run step, no make, no boot)")
         if tool and not (cond and SMOKE_IF in cond.group(1)):
             out.append(f"ci.yml: the tool-build job {name} runs only for the epic gate (its `if:` needs `{SMOKE_IF}`)")
-        budget = TOOL_BUILD_BUDGET_MINUTES if tool else GATE_BUDGET_MINUTES
+        budget = TOOL_BUILD_BUDGET_MINUTES if tool else MEASURED_JOBS.get(name, GATE_BUDGET_MINUTES)
         for n in re.findall(r"timeout-minutes:\s*(\d+)", job):
             if int(n) > budget:
                 out.append(f"ci.yml: job {name}'s timeout is {n} minutes; its budget is {budget} (TESTING.md, \"Budgets\")")

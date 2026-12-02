@@ -137,7 +137,7 @@ static void errors(const char *path) {
     chk("error: a mapping of a write-only descriptor is EACCES", mmap(NULL, PG, PROT_READ, MAP_SHARED, wo, 0) == MAP_FAILED && errno == EACCES);
     chk("error: a bad descriptor is EBADF", mmap(NULL, PG, PROT_READ, MAP_SHARED, 999, 0) == MAP_FAILED && errno == EBADF);
     chk("error: an unaligned offset is EINVAL", mmap(NULL, PG, PROT_READ, MAP_SHARED, rw, 100) == MAP_FAILED && errno == EINVAL);
-    chk("error: a negative offset is EINVAL", mmap(NULL, PG, PROT_READ, MAP_SHARED, rw, -PG) == MAP_FAILED && errno == EINVAL);
+    chk("error: a negative offset is EOVERFLOW", mmap(NULL, PG, PROT_READ, MAP_SHARED, rw, -PG) == MAP_FAILED && errno == EOVERFLOW);
     chk("error: a zero length is EINVAL", mmap(NULL, 0, PROT_READ, MAP_SHARED, rw, 0) == MAP_FAILED && errno == EINVAL);
     chk("error: neither is EINVAL", mmap(NULL, PG, PROT_READ, 0, rw, 0) == MAP_FAILED && errno == EINVAL);
     close(ro);

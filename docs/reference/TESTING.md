@@ -111,6 +111,10 @@ is that of its slowest job, inside 10 minutes. A job that outgrows its budget fa
 
 Measure before choosing (`TEST-TOOLS.md`, "Measuring"); do not guess. Raising a budget is a decision recorded here.
 
+**Measurement (2026-12-02, owner):** `kernel (smoke a)` and `kernel (ktest release)` have a 15-minute `timeout-minutes` instead of 7 while the
+owner decides their budget: both ran out of 7 minutes once smoke a ran the real fork cases and the release ktest grew with the posix-memory
+epic. Nothing is split or tagged slow for them now; the point is to see where they land. Every other job keeps 7.
+
 The host tests were split the same way (2026-12-01): one `host` job outgrew its 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
 
