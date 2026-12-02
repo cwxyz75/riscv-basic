@@ -196,7 +196,7 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
     })
 }
 
-/// One block of a chunked LARGE `vmo_create`, under the memory locks alone (the frames are the allocator's and the VMO is not reachable by anyone yet):
+/// One block of a chunked LARGE `vmo_create`, under the object lock and the memory locks (the frames are the allocator's and the VMO is not reachable by anyone yet):
 /// NO_MEMORY when the allocator has no block.
 #[inline(never)]
 pub fn vmo_create_large_step<M: PhysMem>(

@@ -952,7 +952,11 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
         if let Ok(cl) = clone_check(c.objs, c.procs, &mut *c.mem, c.me, a, snapshot) {
-            return cl.region.pages == plan.pages && cl.vaddr == plan.start;
+            // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
+            let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
+            return cl.region.pages == plan.pages
+                && cl.vaddr == plan.start
+                && fam_large_geo(&mut *c.mem, vmo, cl.vaddr, cl.region.pages, page) == plan.geo;
         }
     }
     true

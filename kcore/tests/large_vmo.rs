@@ -475,3 +475,65 @@ fn no_contiguous_block_is_no_memory_and_nothing_stays() {
     assert_eq!(jobs.usage(job).unwrap().get(Resource::LargePages), 0);
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
+
+/// A REPLACE over a faulted-in block leaf takes the leaf whole (one noted address, a reference dropped on each of its 512 frames), as an unmap does:
+/// nothing of the old mapping stays reachable (review of T318).
+#[test]
+fn a_replace_over_a_touched_block_takes_the_leaf() {
+    let (mut mm, mut vmos, mut jobs, mut a, job) = world(8192, Limits::UNLIMITED);
+    let id = vmos
+        .create_large_in(&mut mm, &mut jobs, blocks(2), job)
+        .unwrap();
+    map(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        &mut a,
+        job,
+        (BASE, blocks(2), id, 0),
+    );
+    a.handle_fault(
+        &mut mm,
+        &mut vmos,
+        &mut jobs,
+        BASE + 3 * PAGE,
+        Access::Write,
+    )
+    .unwrap();
+    assert_eq!(a.table().leaf_level(&mm, BASE), Some(1));
+    let first = vmos.frame(id, 0).unwrap();
+    let held = mm.db.refs(first);
+    assert_eq!(held, Some(2), "the VMO's reference and the leaf's");
+    let token = a
+        .replace_begin_in(
+            &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
+            BASE,
+            BLOCK_BYTES,
+        )
+        .unwrap();
+    let mut cursor = BASE;
+    let mut cleared = 0;
+    while cursor < BASE + BLOCK_BYTES {
+        cleared += a.replace_clear_step(&mut mm, &mut cursor, BASE + BLOCK_BYTES, 64, 4096);
+    }
+    assert_eq!(cleared, 1, "one leaf");
+    assert!(a.table().translate(&mm, BASE).is_none(), "the leaf is gone");
+    assert_eq!(mm.db.refs(first), Some(1), "only the VMO's reference stays");
+    assert_eq!(mm.db.refs(first + 511), Some(1));
+    a.replace_abort_in(
+        &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
+        (BASE, BASE + BLOCK_BYTES),
+        token,
+    );
+}
+
+/// A pager does not take frames out of a LARGE VMO: it is not an "own" source of a supply (review of T318).
+#[test]
+fn a_large_vmo_is_not_a_source_of_a_supply() {
+    let (mut mm, mut vmos, mut jobs, _a, job) = world(8192, Limits::UNLIMITED);
+    let id = vmos
+        .create_large_in(&mut mm, &mut jobs, blocks(1), job)
+        .unwrap();
+    let side = vmos.supply_side(id, 0, 1).unwrap();
+    assert!(!side.own);
+}

@@ -302,7 +302,7 @@ fn large_section<R>(
 /// `vmo_create` with LARGE (T318, NT's `MEM_LARGE_PAGES`): the VMO is made and charged (its pages and its large pages, QUOTA when either limit is spent),
 /// then each 2 MiB block is taken from the allocator, zeroed and entered in the VMO's index under its own sections, with a switch point between two blocks
 /// (a 2 MiB zeroing is the unit of work the locks are held for, as `vmo_commit`'s chunk is), and the handle is made last. Nothing of the VMO is reachable
-/// until then. A failure, or a caller that was killed meanwhile, gives the VMO back with every frame and every charge.
+/// until then. A failure, or a caller that was killed meanwhile (seen at the next block), gives the VMO back with every frame and every charge.
 #[inline(never)]
 pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
     let make = match large_section(true, |ctx| ksys::vmo_create_large_begin(ctx, &a)) {
@@ -316,7 +316,8 @@ pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
         bad(e)
     };
     for block in 0..make.blocks {
-        match large_section(false, |ctx| {
+        // (`must`: a caller that went stops the taking here, and the VMO is given back)
+        match large_section(true, |ctx| {
             ksys::vmo_create_large_step(&mut *ctx.mem, make, block)
         }) {
             Ok(Ok(())) => {}

@@ -149,7 +149,7 @@ fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64
         5 => Resource::IpcBytes,
         // 8: kernel memory in bytes (MM5), its limit the job's own or an eighth of the page limit (OD213 (8))
         8 => Resource::KernelBytes,
-        // 14 (T318): the pages of LARGE VMOs the job and those below it hold, and its effective limit
+        // 14 (T318): the pages of LARGE VMOs the job and those below it hold, and the job's own limit
         14 => Resource::LargePages,
         _ => return job_info_other(a[1], job, c),
     };

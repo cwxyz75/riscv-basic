@@ -1823,7 +1823,7 @@ impl Vmos {
         Ok(id)
     }
 
-    /// Is the VMO a LARGE one (T318)? A reclaimer skips it by this test.
+    /// Is the VMO a LARGE one (T318)? A reclaimer must skip it: this is the test.
     pub fn is_large(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.large)
     }
@@ -2475,6 +2475,7 @@ impl Vmos {
             plain: v.kind == VmoKind::Plain,
             busy: v.busy.is_some(),
             own: v.kind == VmoKind::Plain
+                && !v.large
                 && v.pager.is_none()
                 && v.parent.is_none()
                 && v.children.is_empty()
@@ -6639,20 +6640,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
             );
             let mut at = first_va;
             while let Some(va) = self.table.next_mapped(mm, at, end_va) {
+                let mut next = va + PAGE_SIZE;
                 if let Some(t) = self.table.translate(mm, va) {
                     if t.perms.write {
                         let ro = Perms {
                             write: false,
                             ..t.perms
                         };
-                        if self.table.protect(mm, va, ro).is_some() {
+                        // (a block leaf of a LARGE mapping changes whole, at its first address, T318)
+                        if let Some((_, level)) = self.table.protect_leaf(mm, va, ro) {
+                            let base = PageTable::<F>::leaf_base(va, level);
                             self.batch
-                                .note_page(va, crate::unmapbatch::Change::Downgrade);
+                                .note_page(base, crate::unmapbatch::Change::Downgrade);
+                            next = base + (PAGE_SIZE << (9 * level));
                             changed += 1;
                         }
                     }
                 }
-                at = va + PAGE_SIZE;
+                at = next;
             }
         }
         changed
@@ -6896,15 +6901,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         while ptes > 0 && *cursor < end {
             match self.table.next_mapped_budgeted(mm, *cursor, end, &mut scan) {
                 Ok(Some(at)) => {
-                    if let Some((pfn, _)) = self.table.unmap_keep(mm, at) {
-                        self.batch.note_page(at, crate::unmapbatch::Change::Removal);
-                        if mm.db.is_managed(pfn) {
-                            let _ = mm.db.dec(pfn);
-                        }
-                        cleared += 1;
-                    }
-                    ptes -= 1;
-                    *cursor = at + PAGE_SIZE;
+                    // (a block leaf of a LARGE mapping goes whole, as in `clear_front`: one noted address, a reference dropped on each of its frames)
+                    let (next, spent) = Self::drop_leaf(&mut self.table, &mut self.batch, mm, at);
+                    cleared += 1;
+                    ptes = ptes.saturating_sub(spent);
+                    *cursor = next;
                 }
                 Ok(None) => {
                     *cursor = end;
