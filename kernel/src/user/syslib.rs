@@ -156,6 +156,7 @@ pub(super) fn map_into(
         &mut |n| crate::entropy::placement_below(n),
         aspace,
         lib.span,
+        None,
     )
     .ok_or(Status::NoMemory)?;
     // (the segments' records and page tables are charged to the process's job as they are mapped, exactly: T297)

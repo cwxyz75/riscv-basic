@@ -63,7 +63,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let built = (|| -> Result<(), LoadError> {
         let mut random = |n: u64| crate::entropy::placement_below(n);
         if parsed.pie {
-            base = ksys::place_anywhere(&mut random, &aspace, parsed.span)
+            base = ksys::place_anywhere(&mut random, &aspace, parsed.span, None)
                 .ok_or(LoadError::NoMemory)?;
             let total = (STACK_PAGES + 2) * 4096;
             let slots =

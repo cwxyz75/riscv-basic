@@ -686,8 +686,8 @@ pub mod sys {
     pub fn process_create_in(job: u64) -> Ret {
         syscall(PROCESS_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes (`u64::MAX` means
-    /// no limit), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
+    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages (`u64::MAX` means
+    /// no limit; 0 large pages allows none), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
     /// limit, in bytes (OD213 (8)).
     pub type Limits = [u64; crate::abi::JOB_LIMITS_WORDS];
     /// The kernel-bytes word of a [`Limits`] that asks for the default (an eighth of the page limit, in bytes).

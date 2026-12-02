@@ -1454,6 +1454,12 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
             status_ret(frame, Status::Ok);
             thread::yield_now();
         }
+        // (T318) a LARGE VMO is made a 2 MiB block at a time, each under its own locks with a switch point between
+        nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE != 0 => {
+            let r = vmo_create_large_call(a);
+            notify();
+            reply(frame, r);
+        }
         nr::PROCESS_EXIT => exit_process(a[0] as i32),
         nr::THREAD_EXIT => leave(a[0] as i32, false),
         // (IOMMU6) the device-domain calls: phases under the object lock, `IOMMU` and the memory locks, and the fence waits with none

@@ -61,12 +61,13 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
     let draws: [fn(u64) -> u64; 3] = [|_| 0, |n| n - 1, |n| n / 2];
     for &bytes in &sizes {
         for mut draw in draws {
-            let at = place_anywhere(&mut draw, &space, bytes).expect("an empty arena has room");
+            let at =
+                place_anywhere(&mut draw, &space, bytes, None).expect("an empty arena has room");
             assert!(inside_the_arena(at, bytes), "{bytes:#x} at {at:#x}");
         }
     }
     assert_eq!(
-        place_anywhere(&mut |_| 0, &space, arena + 4096),
+        place_anywhere(&mut |_| 0, &space, arena + 4096, None),
         None,
         "bigger than the arena"
     );
@@ -83,7 +84,7 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
     let mut rng = Rng(0x7272_7272);
     for _ in 0..200 {
         let mut draw = |n: u64| rng.below(n);
-        let got = place_anywhere(&mut draw, &space, gib2).expect("the hole fits");
+        let got = place_anywhere(&mut draw, &space, gib2, None).expect("the hole fits");
         assert!(inside_the_arena(got, gib2), "{got:#x}");
         assert!(
             !space.has_region_in(got, got + gib2),
@@ -93,7 +94,7 @@ fn anywhere_placement_stays_inside_the_mapping_arena() {
     // nothing more fits: NO room, not a place outside the arena
     space.map_region(&mut vmos, hole, 1, v, 0, PERMS).unwrap();
     assert_eq!(
-        place_anywhere(&mut |n| n - 1, &space, gib2),
+        place_anywhere(&mut |n| n - 1, &space, gib2, None),
         None,
         "no room left in the arena"
     );

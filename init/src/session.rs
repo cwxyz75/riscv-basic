@@ -153,7 +153,7 @@ pub fn start_stack(
         return Err(38);
     }
     let root = root.a1 as u64;
-    let session = sys::job_create(root, &[32, 64, 49152, 40, 4000, 1536 * 1024, 0]);
+    let session = sys::job_create(root, &[32, 64, 49152, 40, 4000, 1536 * 1024, 0, u64::MAX]);
     sys::handle_close(root);
     if session.status != 0 {
         return Err(38);
@@ -179,6 +179,7 @@ pub fn start_stack(
             1000,
             768 * 1024,
             app_procs << 20,
+            u64::MAX,
         ],
     );
     if apps.status != 0 {
@@ -190,7 +191,10 @@ pub fn start_stack(
     // names and its own heap), is charged to it and bounded, not to the session job at large.
     // (16 MiB of kernel bytes: a small file is a VMO, whose record, object and page-index leaf are about 2.8 KiB, T254; the derived 4 MiB would
     // stop it at about 1400 files, well before its pages)
-    let memfsd_job = sys::job_create(session, &[1, 8, 8192, 0, u64::MAX, u64::MAX, 16 << 20]);
+    let memfsd_job = sys::job_create(
+        session,
+        &[1, 8, 8192, 0, u64::MAX, u64::MAX, 16 << 20, u64::MAX],
+    );
     if memfsd_job.status != 0 {
         sys::handle_close(apps);
         sys::handle_close(session);

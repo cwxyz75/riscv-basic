@@ -73,6 +73,10 @@ pub enum Resource {
     /// allocator's size for it (`charged_bytes`, OD153), in bytes. Its limit is `Limits::kernel_bytes`, or by default an eighth of the page limit
     /// in bytes (OD213 (8)).
     KernelBytes,
+    /// Pages of LARGE VMOs the job's processes made (T318, OD235 (6), NT's large pages: non-pageable, so a job may hold them only within a limit of its own, the
+    /// stand-in for `SeLockMemoryPrivilege`). Counted on the job and every ancestor like the pages they are also charged as; the limit is
+    /// `Limits::large_pages`, 0 for none.
+    LargePages,
 }
 
 /// The two device resources of IOMMU-SPEC 5.3 (OD166 point 4), kept apart from `Resource` and `Limits` because they are set by a call of
@@ -109,6 +113,8 @@ pub struct Limits {
     /// The job's own limit on kernel bytes (OD213 (8), as NT's quota limits carry a pool limit apart from the page-file limit), or
     /// [`KERNEL_BYTES_DERIVED`] (0) for the default: an eighth of the page limit in bytes (none without a page limit).
     pub kernel_bytes: u64,
+    /// The pages of LARGE VMOs the job may hold (T318): 0 none, [`UNLIMITED`] no limit of its own (the smallest along the ancestors applies).
+    pub large_pages: u64,
 }
 
 /// `Limits::kernel_bytes` for "the default": an eighth of the page limit, in bytes.
@@ -124,6 +130,7 @@ impl Limits {
         objects: UNLIMITED,
         ipc_bytes: UNLIMITED,
         kernel_bytes: KERNEL_BYTES_DERIVED,
+        large_pages: UNLIMITED,
     };
 
     fn get(&self, r: Resource) -> u64 {
@@ -134,6 +141,7 @@ impl Limits {
             Resource::Jobs => self.jobs,
             Resource::Objects => self.objects,
             Resource::IpcBytes => self.ipc_bytes,
+            Resource::LargePages => self.large_pages,
             // the job's own (OD213 (8)), or an eighth of the pages the job may hold, in bytes (no limit on pages, no limit here)
             Resource::KernelBytes => match (self.kernel_bytes, self.pages) {
                 (KERNEL_BYTES_DERIVED, UNLIMITED) => UNLIMITED,
@@ -203,6 +211,7 @@ pub struct Usage {
     pub objects: u64,
     pub ipc_bytes: u64,
     pub kernel_bytes: u64,
+    pub large_pages: u64,
 }
 
 impl Usage {
@@ -215,6 +224,7 @@ impl Usage {
             Resource::Objects => &mut self.objects,
             Resource::IpcBytes => &mut self.ipc_bytes,
             Resource::KernelBytes => &mut self.kernel_bytes,
+            Resource::LargePages => &mut self.large_pages,
         }
     }
 
@@ -227,6 +237,7 @@ impl Usage {
             Resource::Objects => self.objects,
             Resource::IpcBytes => self.ipc_bytes,
             Resource::KernelBytes => self.kernel_bytes,
+            Resource::LargePages => self.large_pages,
         }
     }
 }
