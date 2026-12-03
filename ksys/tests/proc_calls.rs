@@ -2003,6 +2003,35 @@ fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
         w.err(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, 0, 0, 0]),
         Status::InvalidArgs
     );
+    // a process that has ended is BAD_STATE, before any argument check of the region (no region at the address, or one in the target's way)
+    for (dead, name) in [(2u64, "target"), (1, "source")] {
+        w.procs.get_mut(&dead).unwrap().exit_code = Some(0);
+        for va in [VA + 0x10_0000, VA] {
+            assert_eq!(
+                w.err(
+                    nr::PROCESS_CLONE_REGION,
+                    [ph1, ph, va, abi::clone_mode::SHARE, 0, 0]
+                ),
+                Status::BadState,
+                "an ended {name}, at {va:#x}"
+            );
+        }
+        w.procs.get_mut(&dead).unwrap().exit_code = None;
+    }
+    // a SNAPSHOT of a VMO that is not charged to the target's job is ACCESS_DENIED (a fork child runs in its parent's job)
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let (fv, _) = w.vmo_and_id(1, other);
+    let far = VA + 0x20_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, fv, far, 0, 4096, W | R]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, far, abi::clone_mode::SNAPSHOT, 0, 0]
+        ),
+        Status::AccessDenied,
+        "a SNAPSHOT of another job's VMO"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph1, far, 0, 0, 0, 0]);
     // everything goes back: the processes' regions, then the VMOs
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
     w.ok(nr::PROCESS_UNMAP, [ph1, VA, 0, 0, 0, 0]);
