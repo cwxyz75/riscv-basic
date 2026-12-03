@@ -40,6 +40,8 @@ pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
+            // (AC6: nothing was taken: call again now)
+            Some(Status::Retry) => {}
             Some(Status::ShouldWait) => wait(
                 h,
                 signals::READABLE | signals::PEER_CLOSED | signals::WRITE_CLOSED,
@@ -63,6 +65,8 @@ pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
                 data = &data[r.a1..];
             }
             Some(Status::PeerClosed) => return Err(IoError::PeerClosed),
+            // (AC6: nothing was written: call again now)
+            Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
                 wait(h, signals::WRITABLE | signals::PEER_CLOSED, u64::MAX)?
             }

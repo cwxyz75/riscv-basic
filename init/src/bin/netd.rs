@@ -315,7 +315,7 @@ impl Netd {
                     }
                     _ => self.violation(),
                 },
-                Some(Sys::ShouldWait) => return,
+                Some(Sys::ShouldWait) | Some(Sys::Retry) => return,
                 _ => {
                     // the control channel is closed: the driver is gone until netsup sends a new one
                     self.detach();
@@ -902,7 +902,10 @@ impl Netd {
             sys::socket_write(h, b.as_ptr(), 0),
         ] {
             match x.status() {
-                Some(Sys::Ok) | Some(Sys::ShouldWait) | Some(Sys::PeerClosed) => {}
+                Some(Sys::Ok)
+                | Some(Sys::ShouldWait)
+                | Some(Sys::Retry)
+                | Some(Sys::PeerClosed) => {}
                 _ => return false,
             }
         }
@@ -1612,7 +1615,7 @@ impl Netd {
                             break;
                         }
                     }
-                    Some(Sys::ShouldWait) => {
+                    Some(Sys::ShouldWait) | Some(Sys::Retry) => {
                         self.arm_wr(key);
                         break;
                     }
@@ -1662,7 +1665,7 @@ impl Netd {
                             break;
                         }
                     }
-                    Some(Sys::ShouldWait) | Some(Sys::Ok) => {
+                    Some(Sys::ShouldWait) | Some(Sys::Retry) | Some(Sys::Ok) => {
                         self.arm_rd(key);
                         break;
                     }

@@ -210,7 +210,7 @@ pub fn swap_done<M: PhysMem>(
     let status = i32::try_from(a[2] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::ShouldWait | Status::Interrupted))
+        .filter(|s| !matches!(s, Status::ShouldWait | Status::Retry | Status::Interrupted))
         .ok_or(Status::InvalidArgs)?;
     let io = us
         .swap

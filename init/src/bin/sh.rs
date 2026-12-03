@@ -631,7 +631,7 @@ impl Os {
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => self.inbuf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) => {}
+                Some(Status::ShouldWait) | Some(Status::Retry) => {}
                 _ => return,
             }
         }
@@ -672,7 +672,7 @@ impl Os {
                 }
                 continue;
             }
-            if r.status() != Some(Status::ShouldWait)
+            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry))
                 || sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline)
                     .status
                     != 0
@@ -728,7 +728,7 @@ impl Os {
                     }
                 }
             }
-            if r.status() != Some(Status::ShouldWait) {
+            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
                 return false;
             }
             let w = sys::object_wait(
@@ -928,7 +928,7 @@ impl Os {
                     sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
                 match r.status() {
                     Some(Status::Ok) => {}
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         // the program closed it, or sent what does not fit: no more requests from it
                         keep = false;
@@ -1394,7 +1394,7 @@ impl Os {
                     Some(Status::Ok) if r.a1 > 0 => {
                         self.pumps_out[i].buf.extend_from_slice(&buf[..r.a1])
                     }
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         ended = true;
                         break;
@@ -1417,7 +1417,7 @@ impl Os {
                 let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
                 match r.status() {
                     Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         done = true; // the program stopped reading
                         break;
@@ -2160,7 +2160,7 @@ impl Host for Os {
             let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => return Ok(r.a1),
-                Some(Status::ShouldWait) => {
+                Some(Status::ShouldWait) | Some(Status::Retry) => {
                     self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED)
                 }
                 _ => return Ok(0), // the end of the stream
@@ -2186,7 +2186,7 @@ impl Host for Os {
                 let r = sys::socket_read(*h, buf.as_mut_ptr(), buf.len());
                 match r.status() {
                     Some(Status::Ok) => return Ok((i, r.a1)),
-                    Some(Status::ShouldWait) => {}
+                    Some(Status::ShouldWait) | Some(Status::Retry) => {}
                     _ => return Ok((i, 0)), // PEER_CLOSED: the end of that stream
                 }
             }
@@ -2230,7 +2230,7 @@ impl Host for Os {
             let r = sys::socket_write(h, bytes[at..].as_ptr(), bytes.len() - at);
             match r.status() {
                 Some(Status::Ok) => at += r.a1,
-                Some(Status::ShouldWait) => {
+                Some(Status::ShouldWait) | Some(Status::Retry) => {
                     self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED)
                 }
                 Some(Status::PeerClosed) => return Err(HostError::Closed),
@@ -2407,14 +2407,14 @@ impl Host for Os {
                     Some(ctl::Event::Hangup) => return TermIn::Gone,
                     _ => {}
                 }
-            } else if c.status() != Some(Status::ShouldWait) {
+            } else if !matches!(c.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
                 return TermIn::Gone; // the console server closed the channel
             }
             let mut buf = [0u8; 256];
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return TermIn::Bytes(buf[..r.a1].to_vec()),
-                Some(Status::Ok) | Some(Status::ShouldWait) => {}
+                Some(Status::Ok) | Some(Status::ShouldWait) | Some(Status::Retry) => {}
                 _ => return TermIn::Gone,
             }
         }

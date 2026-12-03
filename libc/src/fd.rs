@@ -212,6 +212,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -3 => 13,           // EACCES
         -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
+        -16 => 11, // EAGAIN: RETRY, nothing changed (AC6)
         _ => 5,    // EIO
     }
 }

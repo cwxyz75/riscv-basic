@@ -98,6 +98,8 @@ pub fn window() {
         return; // (not a trap context: the caller's own interrupts are on and a tick is taken anyway)
     }
     WINDOWS.fetch_add(1, Ordering::Relaxed);
+    // (AC6: the windows of this thread's call, `debug_stat` 300 reads the last call's; a thread's own counter, carried across a switch)
+    me.call_windows.fetch_add(1, Ordering::Relaxed);
     me.syscall_window.store(true, Ordering::SeqCst);
     enable();
     save_and_disable();

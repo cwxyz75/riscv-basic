@@ -22,7 +22,7 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy | VmoError::NeedPager => Status::ShouldWait,
+        VmoError::Busy | VmoError::NeedPager => Status::Retry,
         _ => Status::InvalidArgs,
     }
 }
@@ -135,6 +135,11 @@ fn range<M: PhysMem>(
         return Err(Status::InvalidArgs);
     }
     let (first, count) = pager_window(mem.fam(vmo).vmos, pager, vmo, offset / 4096, length / 4096)?;
+    // (KW1, AC7: every range call works over its range in one section, so the range is capped, after it is known to be the pager's and inside the VMO and
+    // before anything else is looked at)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
     Ok((pager, vmo, first, count))
 }
 
@@ -267,7 +272,12 @@ pub fn pager_fail<M: PhysMem>(
     let status = i32::try_from(a[4] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::Ok | Status::ShouldWait | Status::Interrupted))
+        .filter(|s| {
+            !matches!(
+                s,
+                Status::Ok | Status::ShouldWait | Status::Retry | Status::Interrupted
+            )
+        })
         .ok_or(Status::InvalidArgs)?;
     us.pagers.fail(pager, vmo, first, count, status);
     Ok(())

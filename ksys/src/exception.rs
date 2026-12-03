@@ -969,7 +969,8 @@ pub fn is_exception(us: &UserState, obj: ObjId) -> bool {
 }
 
 /// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
-/// calls this when objects have been destroyed). A process's own channel goes with the process.
+/// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
+/// `release_step` loop (KW1).
 pub fn reap_closed_job_channels(us: &mut UserState) {
     if us.job_exc.is_empty() {
         return;
@@ -987,7 +988,9 @@ pub fn reap_closed_job_channels(us: &mut UserState) {
         .map(|(j, _)| *j)
     {
         if let Some(h) = job_exc.remove(&j) {
-            let _ = ktable.close(objs, h);
+            // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays with `release_step` and a window
+            // between: the call's own close loop or a teardown's)
+            let _ = ktable.close_bounded(objs, h);
         }
     }
 }

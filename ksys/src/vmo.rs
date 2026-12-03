@@ -321,7 +321,8 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 }
 
 /// `vmo_create_physical(resource, pa, bytes, job)`: a VMO over device memory inside one of the device windows (PL5). The VMO's object (it has no pages to
-/// charge) is charged to the job `a[3]` names (AC4). The handles are checked in argument order (the resource, then the job), then the range, then the policy.
+/// charge) is charged to the job `a[3]` names (AC4). The handles are checked in argument order (the resource, then the job), then the range (the window,
+/// then `MAX_PHYSICAL_PAGES`), then the policy.
 #[inline(never)]
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if let Err(e) = ipc::resource_of(c.objs, c.handles, Handle(a[0])) {
@@ -334,6 +335,10 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let (pa, bytes) = (a[1], a[2]);
     if !kcore::devwin::in_window(c.windows, pa, bytes) {
         return fail(Status::InvalidArgs);
+    }
+    // (KW1, AC7: the page index is built here a page at a time, so the range is capped, before the policy and any charge)
+    if bytes / 4096 > abi::limits::MAX_PHYSICAL_PAGES {
+        return fail(Status::TooBig);
     }
     if let Err(e) = c.mem.jobs().admit(job, abi::deny::VMO) {
         return fail(crate::job_status(e));
@@ -432,10 +437,10 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
-        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
-        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
+        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says RETRY
+        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::Retry),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
-        Err(kcore::aspace::VmoError::Busy) => fail(Status::ShouldWait),
+        Err(kcore::aspace::VmoError::Busy) => fail(Status::Retry),
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
@@ -502,7 +507,7 @@ fn vmo_write_bytes<M: PhysMem>(
     f.vmos
         .write(f.mm, f.jobs, id, offset, data)
         .map_err(|e| match e {
-            kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+            kcore::aspace::VmoError::NeedPager => Status::Retry,
             kcore::aspace::VmoError::Quota => Status::Quota,
             kcore::aspace::VmoError::NotCommitted => Status::BadState,
             // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
@@ -527,7 +532,7 @@ fn vmo_read_out<M: PhysMem>(
         f.vmos
             .read(f.mm, id, offset, &mut data)
             .map_err(|e| match e {
-                kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+                kcore::aspace::VmoError::NeedPager => Status::Retry,
                 _ => Status::InvalidArgs,
             })?;
     }

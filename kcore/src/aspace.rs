@@ -204,7 +204,7 @@ pub enum ProtectError {
     TooMany,
     /// Splitting at the edges would pass the job's limit on regions (`set_region_limit`): QUOTA.
     Quota,
-    /// Part of the range is being replaced (`replace_begin_in`, T306): SHOULD_WAIT, nothing changed; try again when the replacement is done.
+    /// Part of the range is being replaced (`replace_begin_in`, T306): RETRY, nothing changed; call again when the replacement is done.
     Busy,
     /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
     Block,
@@ -237,7 +237,7 @@ pub enum RegionError {
     TooMany,
     /// The address space already has as many regions as its job's limit allows (`set_region_limit`): QUOTA.
     Quota,
-    /// Part of the range is being unmapped or replaced by a call under way (T306): SHOULD_WAIT, nothing changed; try again.
+    /// Part of the range is being unmapped or replaced by a call under way (T306): RETRY, nothing changed; call again.
     Busy,
     /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
     Block,
@@ -2868,8 +2868,9 @@ impl Vmos {
     }
 
     /// The dirty runs of the pager's VMO `id` inside pages `first .. first + count`, as (first page, pages): up to `out.len()` of them go to
-    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query of the whole VMO is the pager looking: the next page to go
-    /// dirty is announced again (`told` cleared). Pages in transit are not listed.
+    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query whose window reaches the VMO's end (the whole VMO, or the
+    /// last piece of a look in pieces: a range call names at most `MAX_PAGER_RANGE_PAGES`, KW1) is the pager looking: the next page to go dirty is
+    /// announced again (`told` cleared). Pages in transit are not listed.
     pub fn dirty_query(
         &mut self,
         id: u64,
@@ -2879,7 +2880,7 @@ impl Vmos {
     ) -> Result<(usize, usize), VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(v, first, count)?;
-        if first == 0 && end == v.pages {
+        if end == v.pages {
             v.told = false;
         }
         Ok(v.committed.dirty_runs(first, end, out))
@@ -3044,7 +3045,7 @@ impl Vmos {
     }
 
     /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
-    /// need is posted and the call answers `NeedPager` (SHOULD_WAIT, the kernel waits and the call goes again), as a page of a pager's VMO that is not supplied is.
+    /// need is posted and the call answers `NeedPager` (RETRY: the kernel waits for the page and the caller calls again), as a page of a pager's VMO that is not supplied is.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
     fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
         let Some(s) = self.vmo(src) else {
@@ -5899,7 +5900,7 @@ struct Region {
     fam: u64,
     /// Being replaced (`process_map` with REPLACE, T306): the region is still the mapping a fault sees (a sibling reads the old contents until the
     /// replacement is made, never a hole), but its translations are being cleared in steps, so a fault that maps a page of it counts in
-    /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (SHOULD_WAIT).
+    /// `AddressSpace::refaults` and the clearing starts again; an unmap, a protect, a merge or another replacement leaves it alone (RETRY).
     /// The replacement's token (`AddressSpace::replace_begin_in`), 0 when none: a replacement swaps or puts back only the regions it marked.
     replacing: u32,
     /// The region maps a LARGE VMO (T318): its protect, unmap and replace cut only at block boundaries, and it does not merge across one that is not.

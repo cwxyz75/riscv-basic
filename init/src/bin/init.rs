@@ -887,7 +887,7 @@ fn terminal_demo(tty: u64, ctl: u64, txid: &mut u32, mode: u8, query: bool, firs
                     let _ = io::write_all(tty, alloc::format!("raw: {b:02x}\n").as_bytes());
                 }
             }
-            Some(Status::ShouldWait) => {}
+            Some(Status::ShouldWait) | Some(Status::Retry) => {}
             _ => return,
         }
         let mut rb = [0u8; 16];
@@ -936,7 +936,7 @@ fn read_until(sock: u64, needle: &[u8], ms: u64) -> Option<Vec<u8>> {
         let r = sys::socket_read(sock, buf.as_mut_ptr(), buf.len());
         match r.status() {
             Some(rt::abi::status::Status::Ok) if r.a1 > 0 => got.extend_from_slice(&buf[..r.a1]),
-            Some(rt::abi::status::Status::ShouldWait) => {
+            Some(rt::abi::status::Status::ShouldWait) | Some(rt::abi::status::Status::Retry) => {
                 if sys::clock_get() >= deadline {
                     return None;
                 }

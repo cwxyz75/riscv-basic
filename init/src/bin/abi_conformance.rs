@@ -409,6 +409,14 @@ fn channels(lib: &Lib, r: &mut Report) {
         empty.status == Status::ShouldWait.code(),
         "an empty channel is SHOULD_WAIT",
     );
+    // (AC6, KW1: "call again now" is a status of its own, -16; SHOULD_WAIT is only "would block", so the read above is never RETRY)
+    r.expect(
+        lib,
+        Status::Retry.code() == -16
+            && Status::from_code(-16) == Some(Status::Retry)
+            && empty.status != Status::Retry.code(),
+        "RETRY is -16 and would-block is not RETRY",
+    );
     lib.call("sys_handle_close", [a, 0, 0, 0, 0, 0]);
     let gone = lib.call(
         "sys_channel_read",

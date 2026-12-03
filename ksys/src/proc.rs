@@ -312,7 +312,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
         VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
-        VmoError::Busy => Status::ShouldWait,
+        VmoError::Busy => Status::Retry,
         _ => Status::InvalidArgs,
     }
 }
@@ -675,7 +675,7 @@ fn unmap_range_begin<M: PhysMem>(
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
-            kcore::aspace::RegionError::Busy => Status::ShouldWait,
+            kcore::aspace::RegionError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         });
     }
@@ -703,7 +703,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
             .held_mut()
             .unmap_region_begin(a[1])
             .map_err(|x| match x {
-                kcore::aspace::RegionError::Busy => Status::ShouldWait,
+                kcore::aspace::RegionError::Busy => Status::Retry,
                 _ => Status::InvalidArgs,
             })?;
         return Ok(UnmapCall {
@@ -1095,7 +1095,7 @@ pub struct ReplaceCall {
 }
 
 /// How many times a replacement's clearing pass starts again because a sibling faulted pages of the range back in, before the call gives up with
-/// SHOULD_WAIT (nothing changed: try again).
+/// RETRY (nothing changed: call again).
 pub const REPLACE_RESTARTS: u32 = 8;
 
 /// The status of a refusal of the regions of a replacement.
@@ -1103,7 +1103,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
     match x {
         kcore::aspace::RegionError::Quota => Status::Quota,
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
-        kcore::aspace::RegionError::Busy => Status::ShouldWait,
+        kcore::aspace::RegionError::Busy => Status::Retry,
         kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
@@ -1154,7 +1154,7 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
 
 /// One step of a replacement's clearing: a batch of the range's translations dropped, and every hart's cached ones with them before the locks go
 /// (TLB2: the frames stay with the old regions' VMOs until the end, which gives them back). `Ok(true)` when the pass reached the end of the range with no
-/// page faulted back in since it began; a fault that mapped one starts the pass again (SHOULD_WAIT after `REPLACE_RESTARTS`). A target that ended is
+/// page faulted back in since it began; a fault that mapped one starts the pass again (RETRY after `REPLACE_RESTARTS`). A target that ended is
 /// BAD_STATE (its teardown takes its regions).
 pub fn process_replace_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
@@ -1174,7 +1174,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     if space.refaults() != call.seen {
         call.restarts = call.restarts.saturating_add(1);
         if call.restarts > REPLACE_RESTARTS {
-            return Err(Status::ShouldWait);
+            return Err(Status::Retry);
         }
         call.cursor = call.start;
         call.seen = space.refaults();
@@ -1390,7 +1390,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
             kcore::aspace::ProtectError::Denied => Status::AccessDenied,
             kcore::aspace::ProtectError::TooMany => Status::NoMemory,
             kcore::aspace::ProtectError::Quota => Status::Quota,
-            kcore::aspace::ProtectError::Busy => Status::ShouldWait,
+            kcore::aspace::ProtectError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         })?;
     Ok(ProtectCall {
@@ -1965,7 +1965,7 @@ fn map_admit<M: PhysMem>(
     }
     // (a stranger's mapping of pages being taken away would outlive the promise above: wait for the call to end)
     if vmo_job != Some(target_job) && f.vmos.is_busy(vid) {
-        return Err(Status::ShouldWait);
+        return Err(Status::Retry);
     }
     Ok(())
 }
@@ -2005,7 +2005,7 @@ fn child_prepare<M: PhysMem, X: Machine>(
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
-            VmoError::Busy => Status::ShouldWait,
+            VmoError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         })
 }
@@ -2247,6 +2247,10 @@ fn clone_handles_check(
     if target.handles.slot_count() != 0 {
         return Err(Status::BadState);
     }
+    // (KW1, AC7: the copy walks every slot of the source, and of the plan, in one section: a table of more slots is TOO_BIG, before any effect)
+    if source.handles.slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
+        return Err(Status::TooBig);
+    }
     Ok((spid, tpid, job))
 }
 
@@ -2447,7 +2451,7 @@ fn clone_v1(
         return Err(Status::BadState);
     }
     if vmo_job != target_job && vmos.is_busy(vid) {
-        return Err(Status::ShouldWait);
+        return Err(Status::Retry);
     }
     Ok(vmo_job)
 }
@@ -2481,7 +2485,7 @@ fn clone_source(
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,
             VmoError::NotCopyable => Status::NotSupported,
-            VmoError::Busy => Status::ShouldWait,
+            VmoError::Busy => Status::Retry,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
             _ => Status::InvalidArgs,

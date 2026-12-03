@@ -1890,6 +1890,14 @@ fn bind_add(
     if p.bindings.iter().any(|b| b.key == key) {
         return Err(Status::InvalidArgs);
     }
+    // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
+    // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
+    if reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap() {
+        return Err(Status::NoMemory);
+    }
+    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
+        return Err(Status::BadHandle);
+    };
     p.bindings.try_reserve(1).map_err(|_| Status::NoMemory)?;
     reg.bound_reserve().map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would

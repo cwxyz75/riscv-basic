@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 const FOREVER: u64 = u64::MAX;
 
 fn wait(word: &AtomicU32, expected: u32, deadline: u64) -> Status {
-    // (OK: woken; SHOULD_WAIT: the word differed; TIMED_OUT: the deadline passed)
+    // (OK: woken; SHOULD_WAIT: the word differed; RETRY: its page was a pager's and has come, AC6; TIMED_OUT: the deadline passed)
     sys::futex_wait(word.as_ptr(), expected, deadline)
         .status()
         .unwrap_or(Status::BadSyscall)
@@ -214,7 +214,8 @@ impl kcore::usync::Futex for KernelFutex {
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> kcore::usync::Wait {
         match wait(word, expected, deadline) {
             Status::TimedOut => kcore::usync::Wait::TimedOut,
-            Status::ShouldWait => kcore::usync::Wait::Differed,
+            // (RETRY, AC6: the word's page was a pager's and has arrived; nothing was done: the caller looks at the word again, as for a word that differed)
+            Status::ShouldWait | Status::Retry => kcore::usync::Wait::Differed,
             // (OK: woken; INTERRUPTED: `thread_interrupt` ended the wait, look again)
             Status::Ok | Status::Interrupted => kcore::usync::Wait::Woken,
             // (any other status is a broken call, not a wake: give up rather than spin, after the one last look a timeout gets)

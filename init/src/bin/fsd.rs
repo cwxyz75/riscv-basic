@@ -83,19 +83,20 @@ struct Kernel {
     vmos: alloc::collections::BTreeMap<NodeId, u64>,
 }
 
-/// A call that may answer `SHOULD_WAIT` ("a decommit or shrink of the VMO is under way, nothing changed, try again") is tried again.
+/// A call that may answer `RETRY` ("a decommit or shrink of the VMO is under way, or a supply's source is in motion: nothing changed, call again", AC6) is
+/// tried again.
 fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
     for _ in 0..1000 {
         let r = call();
         if r.status == 0 {
             return Ok(r);
         }
-        if r.status != Status::ShouldWait.code() {
+        if r.status != Status::Retry.code() {
             return Err(PagerError(r.status));
         }
         sys::thread_yield();
     }
-    Err(PagerError(Status::ShouldWait.code()))
+    Err(PagerError(Status::Retry.code()))
 }
 
 impl Pages for Kernel {
@@ -136,7 +137,10 @@ impl Pages for Kernel {
     fn fail(&mut self, node: NodeId, page: u64, status: i32) {
         if let Some(&vmo) = self.vmos.get(&node) {
             // (a status the kernel does not take for a failure is a failure of the I/O)
-            let st = if status < 0 && status != Status::ShouldWait.code() {
+            let st = if status < 0
+                && status != Status::ShouldWait.code()
+                && status != Status::Retry.code()
+            {
                 status
             } else {
                 status::IO_ERROR
@@ -163,9 +167,12 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        let mut runs = Vec::new();
+        let mut runs: Vec<(u64, u64)> = Vec::new();
         let (mut at, end) = (page, page + count);
+        // (the kernel takes at most `MAX_PAGER_RANGE_PAGES` a call, KW1: the window in pieces, and a run that crosses a piece's end is joined again)
+        let most = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
         while at < end {
+            let piece_end = end.min(at + most);
             // (the kernel lists at most this many runs a call: ask again after the last one if there are more)
             let mut words = [0u64; 2 * 256];
             let r = retry(|| {
@@ -173,20 +180,26 @@ impl Pages for Kernel {
                     self.pager,
                     vmo,
                     at * PAGE,
-                    (end - at) * PAGE,
+                    (piece_end - at) * PAGE,
                     words.as_mut_ptr().cast(),
                     256,
                 )
             })?;
             let (got, avail) = (r.a1, r.a2);
             for i in 0..got.min(256) {
-                runs.push((words[2 * i] / PAGE, words[2 * i + 1] / PAGE));
+                let (first, pages) = (words[2 * i] / PAGE, words[2 * i + 1] / PAGE);
+                match runs.last_mut() {
+                    Some((f, n)) if *f + *n == first => *n += pages,
+                    _ => runs.push((first, pages)),
+                }
             }
-            if avail <= got || got == 0 {
-                break;
+            if avail > got && got > 0 {
+                // (more runs in this piece: from the end of the last one)
+                let Some(&(a, n)) = runs.last() else { break };
+                at = a + n;
+            } else {
+                at = piece_end;
             }
-            let Some(&(a, n)) = runs.last() else { break };
-            at = a + n;
         }
         Ok(runs)
     }
@@ -196,8 +209,16 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        retry(|| sys::pager_writeback_begin(self.pager, vmo, page * PAGE, count * PAGE))
-            .map(|r| r.a1 as u64)
+        // (in pieces of at most `MAX_PAGER_RANGE_PAGES`, KW1: each piece's pages are in transit and protected together)
+        let most = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
+        let (mut at, end, mut moved) = (page, page + count, 0u64);
+        while at < end {
+            let n = (end - at).min(most);
+            moved += retry(|| sys::pager_writeback_begin(self.pager, vmo, at * PAGE, n * PAGE))?.a1
+                as u64;
+            at += n;
+        }
+        Ok(moved)
     }
 
     fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
@@ -205,8 +226,15 @@ impl Pages for Kernel {
             .vmos
             .get(&node)
             .ok_or(PagerError(Status::BadHandle.code()))?;
-        retry(|| sys::pager_writeback_done(self.pager, vmo, page * PAGE, count * PAGE))
-            .map(|r| r.a1 as u64)
+        let most = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
+        let (mut at, end, mut clean) = (page, page + count, 0u64);
+        while at < end {
+            let n = (end - at).min(most);
+            clean += retry(|| sys::pager_writeback_done(self.pager, vmo, at * PAGE, n * PAGE))?.a1
+                as u64;
+            at += n;
+        }
+        Ok(clean)
     }
 
     fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError> {

@@ -4734,6 +4734,346 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     check("the kill")
 }
 
+// ---- AC6 (KW1): one test per sliced work class. Each drives a call with a large argument and reads `debug_stat` 300, the `irq::window()` passes
+// (preemption points) of the call this thread made last, and asserts at least one between each two of the slices the work class names
+// (SYSCALLS.md, the Work column: `sliced(<unit>, <N>)` takes `units / N` slices, so `units / N - 1` points between them at least). Each was
+// mutation-checked once by removing its path's window (the PR of AC6 and AC7 says how). -----------------------------------------------------------
+
+/// The preemption points of this thread's last system call (`debug_stat` 300, AC6). Read straight after the call measured: any call in between
+/// would be the one counted.
+fn windows_of_last_call() -> u64 {
+    sys::debug_stat(300)
+}
+
+/// At least one preemption point between each two of the `units / n` slices of a call.
+fn at_least_between_slices(what: &str, got: u64, units: u64, n: u64) -> Outcome {
+    let min = (units / n).saturating_sub(1);
+    println!(
+        "kw1: {what}: {got} preemption points for {units} units in slices of {n} (at least {min})"
+    );
+    ensure!(
+        got >= min,
+        "{what}: {got} preemption points for {units} units in slices of {n}: at least {min} expected"
+    );
+    Ok(())
+}
+
+/// `vmo_decommit` of 64 Ki pages, the first 4096 of them committed: a batch takes at most 64 committed pages (`RANGE_STEP`) or covers at most 2048
+/// (`RANGE_SPAN`), with a preemption point between two batches (T207, KW1). `vmo_set_size` takes the same path.
+fn vmo_decommit_takes_windows_in_slices() -> Outcome {
+    const PAGES: u64 = 65536;
+    const COMMITTED: u64 = 4096;
+    let v = ok(
+        sys::vmo_create_flags(PAGES, 0, rt::abi::vmo_flags::RESERVE),
+        "a 256 MiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let mut at = 0;
+    while at < COMMITTED {
+        ok(
+            sys::vmo_commit(v, at * 4096, 1024 * 4096),
+            "commit 1024 pages",
+        )?;
+        at += 1024;
+    }
+    let r = sys::vmo_decommit(v, 0, PAGES * 4096);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "decommit the whole VMO");
+    // (the committed part in batches of 64 pages, the rest in spans of 2048)
+    let batches = COMMITTED / 64 + (PAGES - COMMITTED) / 2048;
+    at_least_between_slices("vmo_decommit", got, batches, 1)?;
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
+/// change, and its address. A RESERVE VMO's mapping costs its page tables only.
+const KW1_MAP_BYTES: u64 = 1 << 30;
+fn kw1_mapping(p: u64) -> Result<(u64, u64), Detail> {
+    let v = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "a 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let at = map_anywhere(p, v, KW1_MAP_BYTES, PF_R | PF_W, "map 1 GiB")?;
+    Ok((v, at))
+}
+
+/// `process_map` of 1 GiB builds its page tables in slices of `TABLE_CHUNK_PAGES` (32,768 pages: 128 MiB) with a preemption point between two (T297, KW1).
+fn process_map_takes_windows_in_slices() -> Outcome {
+    const TABLE_CHUNK_PAGES: u64 = 512 * 64;
+    let v = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "a 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let p = me()?;
+    let r = sys::process_map_anywhere(p, v, 0, KW1_MAP_BYTES, PF_R | PF_W);
+    let got = windows_of_last_call();
+    let at = ok(r, "map 1 GiB")?.a1 as u64;
+    at_least_between_slices("process_map", got, KW1_MAP_BYTES / 4096, TABLE_CHUNK_PAGES)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_map` with REPLACE over a 1 GiB mapping clears the old translations in steps that scan at most 2048 page-table entries (`UNMAP_STEP_PTES` 64
+/// times `SCAN_PER_PTE` 32), a preemption point between two (T306, KW1).
+fn process_map_replace_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_map(
+        p,
+        v,
+        at,
+        0,
+        KW1_MAP_BYTES,
+        PF_R | PF_W | rt::abi::map_flags::REPLACE,
+    );
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "replace the 1 GiB mapping");
+    at_least_between_slices("process_map REPLACE", got, KW1_MAP_BYTES / 4096, 2048)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_protect` of a 1 GiB mapping changes its translations in steps that scan at most 2048 entries, a preemption point between two (T207, KW1).
+fn process_protect_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_protect(p, at, KW1_MAP_BYTES, PF_R);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "protect 1 GiB read-only");
+    at_least_between_slices("process_protect", got, KW1_MAP_BYTES / 4096, 2048)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_unmap` of a range of 1 GiB clears its translations in steps that scan at most 2048 entries, then frees its tables in slices of
+/// `TABLE_CHUNK_PAGES`, a preemption point between two of either (T207, T297, KW1).
+fn process_unmap_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "unmap 1 GiB");
+    at_least_between_slices("process_unmap", got, KW1_MAP_BYTES / 4096, 2048)?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `vmo_create` of a LARGE VMO takes, zeroes and enters one 2 MiB block per section, a preemption point after each (T318, KW1).
+fn vmo_create_takes_windows_in_slices() -> Outcome {
+    const BLOCKS: u64 = 16;
+    let root = root_job()?;
+    let j = job_large(root, BLOCKS * 512)?;
+    let r = sys::vmo_create_bytes(BLOCKS << 21, j, rt::abi::vmo_flags::LARGE);
+    let got = windows_of_last_call();
+    let v = ok(r, "a 32 MiB LARGE VMO")?.a1 as u64;
+    at_least_between_slices("vmo_create LARGE", got, BLOCKS, 1)?;
+    sys::handle_close(v);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// A 64 KiB `channel_write`, and a 64 KiB `socket_write`, copy the bytes in before the object lock is taken, in pieces of 16 KiB (`COPY_CHUNK`) under the
+/// caller's address-space lock, a preemption point between two pieces (T206, T215, KW1).
+fn channel_write_takes_windows_in_slices() -> Outcome {
+    const BYTES: usize = 65536;
+    const PIECE: u64 = 16 * 1024;
+    let (a, b) = channel()?;
+    let data = vec![0x5au8; BYTES];
+    let r = sys::channel_write(a, data.as_ptr(), BYTES, core::ptr::null(), 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "write 64 KiB");
+    at_least_between_slices("channel_write", got, BYTES as u64, PIECE)?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    let s = ok(sys::socket_create(), "a socket")?;
+    let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+    let r = sys::socket_write(sa, data.as_ptr(), BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "write 64 KiB to a socket");
+    ensure_eq!(r.a1, BYTES, "all of it");
+    at_least_between_slices("socket_write", got, BYTES as u64, PIECE)?;
+    sys::handle_close(sa);
+    sys::handle_close(sb);
+    Ok(())
+}
+
+/// A 64 KiB `channel_read`, and a 64 KiB `socket_read`, copy the bytes out after the object lock is let go, in pieces of 16 KiB, a preemption point
+/// between two pieces, and take them only once copied (OD161, T206, T215, KW1).
+fn channel_read_takes_windows_in_slices() -> Outcome {
+    const BYTES: usize = 65536;
+    const PIECE: u64 = 16 * 1024;
+    let (a, b) = channel()?;
+    let data = vec![0xa5u8; BYTES];
+    ok(
+        sys::channel_write(a, data.as_ptr(), BYTES, core::ptr::null(), 0),
+        "write 64 KiB",
+    )?;
+    let mut back = vec![0u8; BYTES];
+    let r = sys::channel_read(b, back.as_mut_ptr(), BYTES, core::ptr::null_mut(), 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "read 64 KiB");
+    ensure!(back == data, "the bytes came through");
+    at_least_between_slices("channel_read", got, BYTES as u64, PIECE)?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    let s = ok(sys::socket_create(), "a socket")?;
+    let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+    let w = sys::socket_write(sa, data.as_ptr(), BYTES);
+    ensure_eq!(
+        (st(w), w.a1),
+        (Some(S::Ok), BYTES),
+        "write 64 KiB to a socket"
+    );
+    let r = sys::socket_read(sb, back.as_mut_ptr(), BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), BYTES),
+        "read 64 KiB from a socket"
+    );
+    at_least_between_slices("socket_read", got, BYTES as u64, PIECE)?;
+    sys::handle_close(sa);
+    sys::handle_close(sb);
+    Ok(())
+}
+
+/// `handle_close` of the head of a chain of channels (each queuing both ends of the next) frees the chain in slices of `RELEASE_UNITS` (256)
+/// references, a preemption point between two (T206, KW1).
+fn handle_close_takes_windows_in_slices() -> Outcome {
+    const LINKS: u64 = 1200;
+    let mut prev: Option<(u64, u64)> = None;
+    let mut head = (0, 0);
+    for _ in 0..LINKS {
+        let (a, b) = channel()?;
+        if let Some((pa, pb)) = prev {
+            let hs = [pa, pb];
+            ok(
+                sys::channel_write(a, core::ptr::null(), 0, hs.as_ptr(), 2),
+                "queue the previous pair",
+            )?;
+        }
+        prev = Some((a, b));
+        head = (a, b);
+    }
+    sys::handle_close(head.0);
+    let r = sys::handle_close(head.1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // (two objects a link, each a reference to release)
+    at_least_between_slices("handle_close", got, 2 * LINKS, 256)?;
+    Ok(())
+}
+
+/// `process_kill` of a process that never started tears it down in the call: its handles are closed `TEARDOWN_HANDLES` (256) at a time, a preemption
+/// point between two (T206, KW1).
+fn process_kill_takes_windows_in_slices() -> Outcome {
+    const HANDLES: u64 = 4096;
+    // the unstarted process: given a copy of a table that holds `HANDLES` duplicates (a copy is the only way into the table of a process that has not
+    // started)
+    let e = ok(sys::event_create(), "an event")?.a1 as u64;
+    let mut dups = Vec::new();
+    for _ in 0..HANDLES {
+        dups.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+    }
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    for d in dups {
+        sys::handle_close(d);
+    }
+    sys::handle_close(src);
+    ok(r, "copy the table into the new process")?;
+    let r = sys::process_kill(p, 1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
+    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// `process_resume` of a process of 64 threads wakes them 16 at a time, a preemption point between two batches (KW1, AC7); a kill of a running process
+/// wakes them the same way.
+fn process_resume_takes_windows_in_slices() -> Outcome {
+    const THREADS: u64 = 64;
+    let root = root_job()?;
+    // (`crash` mode 104 makes threads until its job refuses one, and they sleep on a futex; they are limited by count, with room for their kernel stacks,
+    // records and stacks)
+    let j = job_kb(root, u64::MAX, THREADS, 8192, 8 << 20)?;
+    let (c, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 104, j)?;
+    let mut n = 0;
+    for _ in 0..500 {
+        n = job_use(j, R::Threads)?.0;
+        if n >= THREADS {
+            break;
+        }
+        nap(10)?;
+    }
+    let outcome = (|| -> Outcome {
+        ensure_eq!(n, THREADS, "the child made its threads");
+        ok(sys::process_suspend(c), "suspend the child")?;
+        let r = sys::process_resume(c);
+        let got = windows_of_last_call();
+        ensure_eq!(st(r), Some(S::Ok), "resume the child");
+        at_least_between_slices("process_resume", got, THREADS, 16)
+    })();
+    sys::process_kill(c, 1);
+    wait_ended(c, 3000)?;
+    sys::handle_close(c);
+    job_settled(j, R::Threads, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    outcome
+}
+
+/// `job_kill` of a job of processes takes a preemption point after each victim (KW1, AC7), beside what each victim's own teardown takes: the windows of
+/// one such victim killed alone are measured first, so the count isolates `job_kill`'s own.
+fn job_kill_takes_windows_in_slices() -> Outcome {
+    const PROCS: u64 = 16;
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * (PROCS + 3), 1 << 20)?;
+    // processes of the same kind (unstarted, nothing in it) killed alone: a teardown's own windows, the fewest of three (a teardown may also pay
+    // releases other calls left owed, or help a sweep, so one reading can be high; the fewest is what each victim takes at least)
+    let mut each = u64::MAX;
+    for _ in 0..3 {
+        let alone = proc_create_in(j)?;
+        let r = sys::process_kill(alone, 1);
+        let w = windows_of_last_call();
+        ensure_eq!(st(r), Some(S::Ok), "kill one alone");
+        each = each.min(w);
+        wait_ended(alone, 3000)?;
+        sys::handle_close(alone);
+    }
+    let mut made = Vec::new();
+    for _ in 0..PROCS {
+        made.push(proc_create_in(j)?);
+    }
+    let r = sys::job_kill(j, 1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "kill the job");
+    // (what the victims' teardowns take, then one between each two victims at least)
+    at_least_between_slices("job_kill", got.saturating_sub(PROCS * each), PROCS, 1)?;
+    for p in made {
+        wait_ended(p, 3000)?;
+        sys::handle_close(p);
+    }
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
 /// T206: closing the head of a chain of channels (each queues both ends of the next) is paid in slices with an interrupts window between them, and a
 /// timer tick taken in a window is recorded and handled at the window's own switch point (`irq::window`, `debug_stat(214)`): a few rounds of the close
 /// see at least one nested interrupt, every object is freed, and the stack budget check at the end of the boot (KT13) covers the depth.
@@ -4853,10 +5193,10 @@ fn a_close_that_frees_a_chain_takes_interrupts_between_its_slices() -> Outcome {
     Ok(())
 }
 
-/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with SHOULD_WAIT
+/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with RETRY
 /// (seen from a thread on another hart; with one hart nothing runs beside the call and the test passes without looking).
 fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
-    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with SHOULD_WAIT.
+    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with RETRY.
     static RANGE_V: AtomicU64 = AtomicU64::new(0);
     static RANGE_MODE: AtomicU32 = AtomicU32::new(0);
     static RANGE_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -4876,7 +5216,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
                 _ => sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
             };
             match st(r) {
-                Some(S::ShouldWait) => {
+                Some(S::Retry) => {
                     RANGE_SEEN.store(1, Ordering::SeqCst);
                 }
                 Some(S::Ok) if mode == 2 => {
@@ -4917,11 +5257,11 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
             let again = |f: &dyn Fn() -> Option<S>| {
                 for _ in 0..100_000 {
                     match f() {
-                        Some(S::ShouldWait) => sys::thread_yield(),
+                        Some(S::Retry) => sys::thread_yield(),
                         other => return other,
                     };
                 }
-                Some(S::ShouldWait)
+                Some(S::Retry)
             };
             for k in 0..16u64 {
                 ensure_eq!(
@@ -4942,7 +5282,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
         ensure_eq!(
             RANGE_SEEN.load(Ordering::SeqCst),
             1,
-            "round {mode}: a call made during the decommit was refused with SHOULD_WAIT"
+            "round {mode}: a call made during the decommit was refused with RETRY"
         );
     }
     ensure_eq!(
@@ -5477,7 +5817,7 @@ impl SwapRig {
 }
 
 /// Fill the pages `first .. first + count` of `v` with `sw_byte(p, salt)` in every byte, `SW_BATCH` pages a call. A call the machine had no frame for is
-/// asked again (the kernel makes room through the area: the write waits for the backend, `ShouldWait` is its way of saying the room is not there yet).
+/// asked again (the kernel makes room through the area: the write waits for the backend, `Retry` is its way of saying the room is not there yet).
 fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
     let mut buf = vec![0u8; (SW_BATCH * 4096) as usize];
     let mut at = first;
@@ -5492,7 +5832,7 @@ fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
             let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -5528,7 +5868,7 @@ fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Det
                     failed += 1;
                     break;
                 }
-                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -8935,11 +9275,7 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
         if r.status == 0 {
             break;
         }
-        ensure_eq!(
-            st(r),
-            Some(S::ShouldWait),
-            "a kernel copy waits for the pager"
-        );
+        ensure_eq!(st(r), Some(S::Retry), "a kernel copy waits for the pager");
         tries += 1;
         ensure!(tries < 10, "the page never arrived");
     }
@@ -9498,14 +9834,14 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
     Ok(())
 }
 
-/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (SHOULD_WAIT, then the retry).
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (RETRY, then the call again).
 fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
     let mut b = [0u8];
     for _ in 0..20 {
         let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
         match st(q) {
             Some(S::Ok) => return Ok(b[0]),
-            Some(S::ShouldWait) => {}
+            Some(S::Retry) => {}
             other => ensure!(false, "a read of page {p}: {other:?}"),
         }
     }
@@ -9846,6 +10182,44 @@ fn pager_calls_check_their_arguments() -> Outcome {
         Some(S::BadHandle),
         "pager_writeback_done needs a VMO"
     );
+    // KW1 (AC7): a range over `MAX_PAGER_RANGE_PAGES` is TOO_BIG for every range call, before anything else past the range is looked at
+    let cap = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
+    let big = ok(
+        sys::pager_create_vmo(pager, 2, (cap + 1) * 4096, 0),
+        "a pager VMO over the range limit",
+    )?
+    .a1 as u64;
+    let over = (cap + 1) * 4096;
+    for (what, r) in [
+        (
+            "pager_supply",
+            sys::pager_supply(pager, big, 0, over, src, 0),
+        ),
+        (
+            "pager_fail",
+            sys::pager_fail(pager, big, 0, over, S::PeerClosed as i32),
+        ),
+        (
+            "pager_query_dirty",
+            sys::pager_query_dirty(pager, big, 0, over, core::ptr::null_mut(), 0),
+        ),
+        (
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(pager, big, 0, over),
+        ),
+        (
+            "pager_writeback_done",
+            sys::pager_writeback_done(pager, big, 0, over),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
+    }
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
+        Some(S::Ok),
+        "pager_writeback_done at the limit"
+    );
+    sys::handle_close(big);
     // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
         st(sys::vmo_create_child(
@@ -22464,7 +22838,7 @@ fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
             }
             ensure_eq!(
                 st(r),
-                Some(S::ShouldWait),
+                Some(S::Retry),
                 "a pager's page is 'try again' at worst"
             );
             tries += 1;
@@ -22666,7 +23040,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         let mut b = [0u8; 1];
         let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
         ensure!(
-            r.status != 0 && st(r) != Some(S::ShouldWait),
+            r.status != 0 && st(r) != Some(S::Retry),
             "a kernel copy of a page past the end of the file fails ({what})"
         );
     }
@@ -22700,7 +23074,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::ShouldWait),
+        r.status != 0 && st(r) != Some(S::Retry),
         "an empty file has no page to read"
     );
     // a directory has no bytes to map; a connection that cannot read is refused
@@ -23049,7 +23423,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::ShouldWait),
+        r.status != 0 && st(r) != Some(S::Retry),
         "a kernel copy of a page nobody supplied fails"
     );
     m.end();
@@ -24921,6 +25295,18 @@ fn device_caps_need_the_resource() -> Outcome {
         let r = ok(sys::vmo_create_physical(res, pa, 4096), what)?;
         sys::handle_close(r.a1 as u64);
     }
+    // KW1 (AC7): a range inside a window but over `MAX_PHYSICAL_PAGES` is TOO_BIG (its page index would be built in one call); the limit itself is fine
+    let cap = rt::abi::limits::MAX_PHYSICAL_PAGES;
+    ensure_eq!(
+        st(sys::vmo_create_physical(res, 0x4000_0000, (cap + 1) * 4096)),
+        Some(S::TooBig),
+        "a range of the 32-bit window over the page limit"
+    );
+    let r = ok(
+        sys::vmo_create_physical(res, 0x4000_0000, cap * 4096),
+        "a range of the 32-bit window at the page limit",
+    )?;
+    sys::handle_close(r.a1 as u64);
     // a good one, the RTC page (the first entry of the table the kernel built from the tree); the kernel will not copy through it
     let dev = ok(
         sys::vmo_create_physical(res, 0x10_1000, 4096),
@@ -26542,6 +26928,37 @@ fn the_frame_ledger_balances_with_a_live_iommu_domain() -> Outcome {
     nap(100)?; // (the destruction's release ends with no lock held)
     ensure_eq!(sys::debug_stat(230), 0, "the audit once the domain is gone");
     Ok(())
+}
+
+/// `vmo_create_dma_in` of 1024 pages takes and zeroes its frames `RANGE_STEP` (64) at a time, and `iodomain_map` and `iodomain_unmap` of them enter and
+/// clear the device's translations in steps of 64 pages, a preemption point between two (OD168, KW1).
+fn iodomain_map_takes_windows_in_slices() -> Outcome {
+    const PAGES: u64 = 1024;
+    with_domain(|res, _, d, _| {
+        let r = sys::vmo_create_dma_in(res, PAGES, 0);
+        let made = windows_of_last_call();
+        let buf = ok(r, "a DMA VMO of 1024 pages")?.a1 as u64;
+        let outcome = (|| -> Outcome {
+            let r = sys::iodomain_map(d.drv, buf, 0, PAGES, 1);
+            let mapped = windows_of_last_call();
+            let io = ok(r, "map it for the device to read")?.a1 as u64;
+            let r = sys::iodomain_unmap(d.drv, io, PAGES);
+            let unmapped = windows_of_last_call();
+            ensure_eq!(st(r), Some(S::Ok), "unmap it");
+            // (all three read before any is judged: each is its own path, and a failure names every one that fell short)
+            let verdicts = [
+                at_least_between_slices("vmo_create_dma_in", made, PAGES, 64),
+                at_least_between_slices("iodomain_map", mapped, PAGES, 64),
+                at_least_between_slices("iodomain_unmap", unmapped, PAGES, 64),
+            ];
+            verdicts
+                .into_iter()
+                .collect::<Result<Vec<()>, Detail>>()
+                .map(|_| ())
+        })();
+        sys::handle_close(buf);
+        outcome
+    })
 }
 
 /// IOMMU-SPEC 4.1 to 4.3, 3.3 and IO3/IO4: through the driver's duplicate (IO_MAP and IO_UNMAP only), the device reaches what was
@@ -34845,6 +35262,10 @@ pub fn app_main() -> i32 {
             iodomain_maps_exactly_what_was_granted,
         ),
         (
+            "iodomain_map_takes_windows_in_slices",
+            iodomain_map_takes_windows_in_slices,
+        ),
+        (
             "the_frame_ledger_balances_with_a_live_iommu_domain",
             the_frame_ledger_balances_with_a_live_iommu_domain,
         ),
@@ -35250,6 +35671,54 @@ pub fn app_main() -> i32 {
         (
             "a_close_that_frees_a_chain_takes_interrupts_between_its_slices",
             a_close_that_frees_a_chain_takes_interrupts_between_its_slices,
+        ),
+        (
+            "vmo_decommit_takes_windows_in_slices",
+            vmo_decommit_takes_windows_in_slices,
+        ),
+        (
+            "process_map_takes_windows_in_slices",
+            process_map_takes_windows_in_slices,
+        ),
+        (
+            "process_map_replace_takes_windows_in_slices",
+            process_map_replace_takes_windows_in_slices,
+        ),
+        (
+            "process_protect_takes_windows_in_slices",
+            process_protect_takes_windows_in_slices,
+        ),
+        (
+            "process_unmap_takes_windows_in_slices",
+            process_unmap_takes_windows_in_slices,
+        ),
+        (
+            "vmo_create_takes_windows_in_slices",
+            vmo_create_takes_windows_in_slices,
+        ),
+        (
+            "channel_write_takes_windows_in_slices",
+            channel_write_takes_windows_in_slices,
+        ),
+        (
+            "channel_read_takes_windows_in_slices",
+            channel_read_takes_windows_in_slices,
+        ),
+        (
+            "handle_close_takes_windows_in_slices",
+            handle_close_takes_windows_in_slices,
+        ),
+        (
+            "process_kill_takes_windows_in_slices",
+            process_kill_takes_windows_in_slices,
+        ),
+        (
+            "process_resume_takes_windows_in_slices",
+            process_resume_takes_windows_in_slices,
+        ),
+        (
+            "job_kill_takes_windows_in_slices",
+            job_kill_takes_windows_in_slices,
         ),
         (
             "a_decommit_under_way_refuses_the_calls_that_would_race_it",

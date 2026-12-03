@@ -432,6 +432,10 @@ impl<K: Ord + Copy> FSet<K> {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &K> {
         self.0.keys()
     }
+    /// The keys in `r`, in order, from the first of them found by a search (not a walk from the start: a cursor over the set, KW1).
+    pub fn range<R: RangeBounds<K>>(&self, r: R) -> impl Iterator<Item = &K> {
+        self.0.range(r).map(|(k, _)| k)
+    }
     pub fn clear(&mut self) {
         self.0.clear()
     }

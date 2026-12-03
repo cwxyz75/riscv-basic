@@ -164,6 +164,9 @@ impl Net {
                 core::ptr::null_mut(),
                 0,
             );
+            if rd.status == Status::Retry.code() {
+                continue; // (AC6: a page a pager owed arrived; nothing was taken: read again)
+            }
             if rd.status == Status::ShouldWait.code() {
                 if wait.a1 as u32 & signals::PEER_CLOSED != 0 {
                     return Err(NetError::Closed);
@@ -292,6 +295,9 @@ fn next_event(ch: u64, deadline: u64) -> Result<Vec<u8>, NetError> {
         }
         let mut buf = alloc::vec![0u8; 2048];
         let rd = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        if rd.status == Status::Retry.code() {
+            continue; // (AC6: a page a pager owed arrived; nothing was taken: read again)
+        }
         if rd.status == Status::ShouldWait.code() {
             if wait.a1 as u32 & signals::PEER_CLOSED != 0 {
                 return Err(NetError::Closed);
@@ -672,6 +678,9 @@ impl Stream {
                 core::ptr::null_mut(),
                 0,
             );
+            if rd.status == Status::Retry.code() {
+                continue; // (AC6: nothing was taken: read again)
+            }
             if rd.status == Status::ShouldWait.code() {
                 if sys::object_signals(self.ch).a1 as u32 & signals::PEER_CLOSED != 0 {
                     self.chan_closed = true;
@@ -748,6 +757,8 @@ impl Stream {
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return Ok(r.a1),
                 Some(Status::Ok) => return Ok(0),
+                // (AC6: nothing was taken: call again now)
+                Some(Status::Retry) => {}
                 Some(Status::ShouldWait) => {
                     let w = sys::object_wait(
                         self.sock,
@@ -796,6 +807,8 @@ impl Stream {
             let w = sys::socket_write(self.sock, data.as_ptr(), n);
             match w.status() {
                 Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
+                // (AC6: nothing was written: call again now)
+                Some(Status::Retry) => {}
                 Some(Status::Ok) | Some(Status::ShouldWait) => {
                     let o = sys::object_wait(
                         self.sock,
