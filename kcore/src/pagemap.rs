@@ -770,6 +770,16 @@ impl PageMap {
     /// Frames (not holes) in the pages `first .. end`, without allocating: the cost is the leaves the range touches, not its length.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; lo and hi are inside the range, so hi - lo is at most 64
     pub fn count_frames_in(&self, first: u64, end: u64) -> u64 {
+        self.count_in(first, end, is_frame)
+    }
+
+    /// Pages out on swap in the pages `first .. end` (T323), as `count_frames_in` counts frames.
+    pub fn count_swapped_in(&self, first: u64, end: u64) -> u64 {
+        self.count_in(first, end, is_swap)
+    }
+
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `count_frames_in`
+    fn count_in(&self, first: u64, end: u64, which: fn(u64) -> bool) -> u64 {
         if first >= end {
             return 0;
         }
@@ -779,7 +789,7 @@ impl PageMap {
             let hi = end.min(key * CHUNK + CHUNK) - key * CHUNK;
             n += leaf.slots[lo as usize..hi as usize]
                 .iter()
-                .filter(|&&v| is_frame(v))
+                .filter(|&&v| which(v))
                 .count() as u64;
         }
         n

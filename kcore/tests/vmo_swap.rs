@@ -89,6 +89,10 @@ fn a_swapped_page_fails_closed_on_read_write_and_commit() {
     let id = reserve(&mut mm, &mut vmos, &mut jobs, job, 4, 7);
     let frames = vmos.frames_held();
     swap_out(&mut mm, &mut vmos, id, 2, 41);
+    assert!(
+        vmos.is_committed(id, 0, 4),
+        "a page out on swap is committed"
+    );
     assert_eq!(vmos.frames_held(), frames - 1, "the slot is no frame");
     let mut b = [9u8];
     assert_eq!(
@@ -170,27 +174,33 @@ fn a_pinned_page_is_not_written_out_and_a_decommit_keeps_it() {
 }
 
 #[test]
-fn a_pinned_page_in_a_childs_window_is_not_credited_either() {
+fn a_pinned_page_in_a_reserve_vmos_inherit_window_is_not_credited() {
+    // the one shape where a RESERVE VMO is windowed: a snapshot hides its pages under it, and it keeps a copy it wrote itself
     let (mut mm, mut vmos, mut jobs) = world();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 8, 3);
     let c = vmos
-        .child_prepare(&mut jobs, src, 0, 8, job, ChildMode::Private)
+        .child_prepare(&mut jobs, src, 0, 8, job, ChildMode::Snapshot)
         .unwrap();
-    vmos.child_attach(&mut jobs, c, src, 0, 8, ChildMode::Private);
-    // the child writes page 2 (a frame of its own), and a device pins it
-    vmos.write(&mut mm, &mut jobs, c, 2 * PAGE, &[8]).unwrap();
-    let pfn = vmos.own_frame(c, 2).unwrap();
+    vmos.child_attach(&mut jobs, c, src, 0, 8, ChildMode::Snapshot);
+    vmos.write(&mut mm, &mut jobs, src, 2 * PAGE, &[8]).unwrap();
+    let pfn = vmos.own_frame(src, 2).unwrap();
     mm.db.pin(pfn).unwrap();
+    let before = used(&jobs, job, Resource::Pages);
+    let charge = vmos.charge_of(src).unwrap();
+    assert!(
+        decommit(&mut mm, &mut vmos, &mut jobs, src, 0, 8),
+        "a page stayed"
+    );
     exact(&vmos, &jobs, job);
-    decommit(&mut mm, &mut vmos, &mut jobs, c, 0, 8);
-    exact(&vmos, &jobs, job);
-    let mut b = [0u8];
-    vmos.read(&mut mm, c, 2 * PAGE, &mut b).unwrap();
-    assert_eq!(b, [8], "the pinned page of the child stays");
+    assert_eq!(vmos.own_frame(src, 2), Some(pfn), "the pinned copy stays");
+    // the seven pages that went are credited and the kept one is not (absolute: not only equal to the VMO's own books)
+    assert_eq!(before - used(&jobs, job, Resource::Pages), 7);
+    assert_eq!(charge - vmos.charge_of(src).unwrap(), 7);
     assert_eq!(mm.db.unpin(pfn), Ok(false));
-    decommit(&mut mm, &mut vmos, &mut jobs, c, 0, 8);
+    decommit(&mut mm, &mut vmos, &mut jobs, src, 0, 8);
     exact(&vmos, &jobs, job);
+    assert_eq!(before - used(&jobs, job, Resource::Pages), 8);
 }
 
 #[test]
@@ -229,4 +239,34 @@ fn the_merge_without_a_swapped_page_is_exact_too() {
     vmos.release(&mut mm, &mut jobs, c).unwrap();
     vmos.drain_all(&mut mm, &mut jobs);
     exact(&vmos, &jobs, job);
+}
+
+#[test]
+fn a_shrink_of_a_reserve_vmo_credits_a_page_it_copied_once() {
+    // (a snapshot hides eight pages under the source; the source writes page 6 and keeps its own copy of it; a shrink to 4 pages gives back four pages,
+    // not five: the copy and the hidden node's page it shadows are one page of the source's)
+    let (mut mm, mut vmos, mut jobs) = world();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let src = reserve(&mut mm, &mut vmos, &mut jobs, job, 8, 3);
+    let c = vmos
+        .child_prepare(&mut jobs, src, 0, 8, job, ChildMode::Snapshot)
+        .unwrap();
+    vmos.child_attach(&mut jobs, c, src, 0, 8, ChildMode::Snapshot);
+    vmos.write(&mut mm, &mut jobs, src, 6 * PAGE, &[8]).unwrap();
+    vmos.set_resizable(src);
+    let before = used(&jobs, job, Resource::Pages);
+    assert_eq!(vmos.range_begin(&mut jobs, src, 4, 8, Some(4)), Ok(true));
+    let mut batch = [0u64; RANGE_STEP];
+    for _ in 0..5 {
+        let st = vmos
+            .range_step(&mut jobs, src, &mut batch, &|_| false)
+            .unwrap();
+        vmos.range_free(&mut mm, &batch[..st.n]);
+        if st.done {
+            break;
+        }
+    }
+    vmos.range_end(&mut mm, &mut jobs, src, true);
+    exact(&vmos, &jobs, job);
+    assert_eq!(before - used(&jobs, job, Resource::Pages), 4);
 }
