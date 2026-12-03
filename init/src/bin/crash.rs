@@ -63,6 +63,24 @@ pub fn app_main() -> i32 {
             // exit normally with a chosen code
             return 42;
         }
+        86 => {
+            // OF1: the program ends holding armed timers, one of them bound to a port and one periodic: what it held goes with it (the suite checks that the job
+            // it ran in has no object, and no timer fires afterwards)
+            let port = rt::sys::port_create().a1 as u64;
+            let soon = rt::sys::clock_ns() + 20_000_000;
+            let mut ok = true;
+            for i in 0..3u64 {
+                let t = rt::sys::timer_create();
+                ok &= t.status == 0
+                    && rt::sys::timer_set(t.a1 as u64, soon, i * 5_000_000, 0).status == 0;
+                if i == 1 {
+                    ok &= rt::sys::port_bind(port, t.a1 as u64, rt::abi::signals::SIGNALED, 1)
+                        .status
+                        == 0;
+                }
+            }
+            return i32::from(!ok);
+        }
         85 => {
             // AC4: the program runs in a job whose creation policy denies channels and sockets (and not ports): its own job is job 0, and the policy binds it;
             // exit code 0 when channel_create and socket_create are refused with ACCESS_DENIED and port_create is made

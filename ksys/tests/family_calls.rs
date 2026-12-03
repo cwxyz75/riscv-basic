@@ -82,6 +82,7 @@ impl FW {
             aspace: &mut self.aspace,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
             faults: Faults::default(),
+            timer: Default::default(),
             job_sched: &self.job_sched,
             windows: &WINDOWS,
             defer_out: false,

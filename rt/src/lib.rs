@@ -452,6 +452,10 @@ pub mod sys {
     pub fn port_create_in(job: u64) -> Ret {
         syscall(PORT_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
+    /// `timer_create` charged to `job` (OF1).
+    pub fn timer_create_in(job: u64) -> Ret {
+        syscall(TIMER_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
     /// `pager_create` charged to `job`.
     pub fn pager_create_in(job: u64) -> Ret {
         syscall(PAGER_CREATE, [job as usize, 0, 0, 0, 0, 0])
@@ -579,6 +583,44 @@ pub mod sys {
     pub fn event_create() -> Ret {
         syscall(EVENT_CREATE, [0; 6])
     }
+    /// A timer (OF1), charged to the caller's job: returns its handle. Its slack starts as the calling thread's.
+    pub fn timer_create() -> Ret {
+        syscall(TIMER_CREATE, [0; 6])
+    }
+    /// Arm a timer from a record (`abi::timer`: clock, absolute deadline in nanoseconds on the `clock_ns` clock, period (0: one-shot), slack
+    /// (`abi::timer::SLACK_KEEP`: keep it), flags), replacing any earlier arming and clearing its signal and count. Needs SET.
+    pub fn timer_set_record(timer: u64, record: &[u64; 5]) -> Ret {
+        syscall(
+            TIMER_SET,
+            [
+                timer as usize,
+                record.as_ptr() as usize,
+                core::mem::size_of_val(record),
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `timer_set_record` for the monotonic clock: fire at `deadline` (ns), then every `period` ns (0: once), no later than `slack` ns after.
+    pub fn timer_set(timer: u64, deadline: u64, period: u64, slack: u64) -> Ret {
+        timer_set_record(
+            timer,
+            &[abi::timer::CLOCK_MONOTONIC, deadline, period, slack, 0],
+        )
+    }
+    /// `timer_set` with a record of any pointer and size (for the tests of its errors).
+    pub fn timer_set_raw(timer: u64, ptr: usize, size: usize) -> Ret {
+        syscall(TIMER_SET, [timer as usize, ptr, size, 0, 0, 0])
+    }
+    /// Disarm a timer, clearing its signal and count (needs SET).
+    pub fn timer_cancel(timer: u64) -> Ret {
+        syscall(TIMER_CANCEL, [timer as usize, 0, 0, 0, 0, 0])
+    }
+    /// The expirations since the last set or take, cleared (the signal goes down); `a1` of the result (needs SET).
+    pub fn timer_take(timer: u64) -> Ret {
+        syscall(TIMER_TAKE, [timer as usize, 0, 0, 0, 0, 0])
+    }
     pub fn event_signal(ev: u64, clear: u32, set: u32) -> Ret {
         syscall(
             EVENT_SIGNAL,
@@ -639,6 +681,10 @@ pub mod sys {
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
         record(h, abi::info::JOB).map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    /// The TIMER topic (INSPECT; OF1).
+    pub fn timer_record(h: u64) -> Result<abi::info::TimerInfo, Ret> {
+        record(h, abi::info::TIMER).map(|b| abi::info::TimerInfo::from_bytes(&b))
     }
     fn ok(a1: u64, a2: u64) -> Ret {
         Ret {

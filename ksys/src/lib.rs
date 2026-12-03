@@ -84,7 +84,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, ReadError};
 use kcore::job::{JobId, Jobs, Payer};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, copy_to_user_in, read_versioned_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 /// The failure half of a syscall's reply: the status and the two result registers some errors carry.
@@ -108,6 +108,8 @@ pub struct ObjCtx<'a> {
     /// The job the process's new objects are charged to (read only: a call here charges nothing).
     pub job: JobId,
     pub faults: Faults,
+    /// What the timer calls need of the machine: the time now, the hart, the calling thread's timer slack (OF1; read inside the section the call runs in).
+    pub timer: kcore::timer::Env,
 }
 
 /// The calls that touch the job ledger and no memory (T304): [`ObjCtx`] plus the ledger. The kernel runs them
@@ -129,6 +131,8 @@ pub struct Ctx<'a, M: PhysMem> {
     /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
     pub mem: &'a mut dyn MemAccess<M>,
     pub faults: Faults,
+    /// What the timer calls need of the machine (OF1): see [`ObjCtx::timer`].
+    pub timer: kcore::timer::Env,
     /// Each job's scheduling slot (SCHED-SMP-SPEC 4.10): `job_create` resets the new job's and syncs the budgets.
     pub job_sched: &'a kcore::jobsched::JobSchedTable,
     /// The device windows a physical VMO may name (page-aligned `(start, end)` byte ranges, built from the device tree at boot: PL5).
@@ -214,6 +218,12 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
         nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
+        nr::TIMER_CANCEL => {
+            status_reply(ipc::timer_cancel_in(c.objs, c.handles, h(a, 0)).map(|()| (None, None)))
+        }
+        nr::TIMER_TAKE => status_reply(
+            ipc::timer_take_in(c.objs, c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
+        ),
         _ => return None,
     })
 }
@@ -221,7 +231,7 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
 /// A call that needs the job ledger and no memory (T304), decoded by [`ledger_call_of`] before the kernel takes `JOBS`: every variant is run by
 /// [`ledger_call`] (the match is exhaustive), so a call decoded here never reaches for memory and never falls through.
 pub enum LedgerCall {
-    /// `channel_create`, `socket_create`, `port_create`, `event_create` (the syscall number): an object charged to the caller's job.
+    /// `channel_create`, `socket_create`, `port_create`, `event_create`, `timer_create` (the syscall number): an object charged to the caller's job.
     Create(usize),
     /// `port_bind`, `port_rearm`, `port_unbind` (the syscall number): a binding charged or credited, dead bindings pruned and credited.
     Port(usize),
@@ -236,9 +246,14 @@ pub enum LedgerCall {
 /// staged bytes and copies a small write itself.
 pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
     match (n, staged) {
-        (nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::PORT_CREATE | nr::EVENT_CREATE, _) => {
-            Some(LedgerCall::Create(n))
-        }
+        (
+            nr::CHANNEL_CREATE
+            | nr::SOCKET_CREATE
+            | nr::PORT_CREATE
+            | nr::EVENT_CREATE
+            | nr::TIMER_CREATE,
+            _,
+        ) => Some(LedgerCall::Create(n)),
         (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
@@ -272,6 +287,7 @@ pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::SOCKET_READ => ipc_socket_read(a, c),
         nr::CHANNEL_WRITE => ipc_channel_write(a, c),
         nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => ipc_channel_read(n, a, c),
+        nr::TIMER_SET => ipc_timer_set(a, c),
         _ => return None,
     })
 }
@@ -321,6 +337,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         nr::SOCKET_CREATE => abi::deny::SOCKET,
         nr::PORT_CREATE => abi::deny::PORT,
         nr::EVENT_CREATE => abi::deny::EVENT,
+        nr::TIMER_CREATE => abi::deny::TIMER,
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
@@ -332,6 +349,8 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
     let r =
         match n {
+            nr::TIMER_CREATE => ipc::timer_create_in(objs, handles, &c.o.timer, &mut quota)
+                .map(|t| (Some(t.0), None)),
             nr::CHANNEL_CREATE => ipc::channel_create_in(objs, handles, &mut quota)
                 .map(|(x, y)| (Some(x.0), Some(y.0))),
             nr::SOCKET_CREATE => ipc::socket_create_in(objs, handles, &mut quota)
@@ -342,6 +361,37 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// `timer_set(timer, ptr, size)` (OF1): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:
+/// INVALID_ARGS for a size outside it or a bad pointer, NOT_SUPPORTED for a non-zero tail past it), then its fields (INVALID_ARGS for an unknown `flags` bit or
+/// clock). Nothing changes on an error; on success whatever armed the timer before is replaced, and its signal and count are cleared, in one step.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+// INVARIANT: `read_versioned_in` returns exactly `abi::timer::BYTES` (40) bytes, read at word indices below 5, so the slices are inside it and `try_into` of eight bytes cannot fail
+#[inline(never)]
+fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    use abi::timer as tm;
+    const _: () = assert!(tm::V1_WORDS == 5);
+    let r = (|| {
+        ipc::timer_set_check(c.objs, c.handles, h(a, 0))?;
+        let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::BYTES, tm::BYTES)?;
+        let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        if w(4) & !tm::FLAGS_KNOWN != 0 {
+            return Err(Status::InvalidArgs);
+        }
+        let spec = kcore::timer::Spec {
+            clock: w(0),
+            deadline: w(1),
+            period: w(2),
+            slack: (w(3) != tm::SLACK_KEEP).then_some(w(3)),
+        };
+        ipc::timer_set_in(c.objs, c.handles, h(a, 0), &c.timer, spec)
+    })();
+    status_reply(r.map(|()| (None, None)))
 }
 
 /// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with

@@ -47,7 +47,7 @@ fn pressure_moved() -> bool {
     crate::ledger::PRESSURE.moved()
 }
 
-fn commit_wake_held(sync: bool) {
+pub(super) fn commit_wake_held(sync: bool) {
     // (the wakes are made in the same critical section as the commit, and as one batch: every woken thread
     // is runnable before any of them runs, T62)
     with_state(|s| {

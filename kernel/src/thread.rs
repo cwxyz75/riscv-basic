@@ -574,7 +574,9 @@ fn hart_idle_step() -> bool {
             if sched().is_scheduler_online(hart()) {
                 return false; // (the call has published Draining but `begin_offline` has not finished, or was refused: nothing to drain yet)
             }
-            let left = sched().evacuate(hart());
+            // (OF1) the kernel timer objects homed here go to an online hart too: they fire there from now on
+            let timers_left = crate::user::timers::evacuate(hart());
+            let left = sched().evacuate(hart()).saturating_add(timers_left);
             // (what moved away may be a sleeper whose timer is now on a hart asleep with nothing armed, or a thread queued there: those harts are marked and must look)
             let pokes = sched().take_pokes();
             send_pokes(pokes, hart());
@@ -1390,6 +1392,10 @@ pub fn program_timer() -> Option<u64> {
     let h = hart();
     #[allow(unused_mut)] // (`ev` is changed only in debug builds)
     let mut ev = sched().next_event_on(h);
+    // (OF1) a kernel timer object's hard expiry on this hart, read from the hints with no lock
+    if let Some(t) = crate::user::timers::next_hard(h) {
+        ev = Some(ev.map_or(t, |e| e.min(t)));
+    }
     #[cfg(debug_assertions)]
     if sched().queued_on(h) > 0 {
         let at = WD_AT
@@ -1412,6 +1418,11 @@ pub fn timer_interrupt() -> bool {
     let now = now_ns();
     #[cfg(debug_assertions)]
     starvation_watchdog(h, now);
+    // (OF1) expire the kernel timer objects due on this hart first: their waiters are woken before the designation below is made. One look at the hint, and
+    // the object lock only when something is due.
+    if crate::user::timers::due(h, now) {
+        crate::user::timers::tick(h, now);
+    }
     let (pokes, switch) = {
         let sc = sched();
         sc.tick_on(h, now);
@@ -1424,6 +1435,24 @@ pub fn timer_interrupt() -> bool {
     send_pokes(pokes, h);
     program_timer();
     switch
+}
+
+/// What the timer calls need to know about their caller (OF1): the clock, the hart the timer will be homed on and the calling thread's timer slack. Only
+/// `timer_create`, `timer_set` and `timer_take` look at it, so every other call gets the empty environment and pays nothing (no clock read, no record lookup).
+pub fn timer_env(call: usize) -> kcore::timer::Env {
+    use abi::syscall::{TIMER_CREATE, TIMER_SET, TIMER_TAKE};
+    if !matches!(call, TIMER_CREATE | TIMER_SET | TIMER_TAKE) {
+        return kcore::timer::Env::default();
+    }
+    irq::off(|| kcore::timer::Env {
+        now: now_ns(),
+        hart: hart(),
+        slack: if call == TIMER_CREATE {
+            sched().timer_slack_of(running_here()).unwrap_or(0)
+        } else {
+            0
+        },
+    })
 }
 
 /// Nanoseconds since boot (the clock user mode sees; AB2).

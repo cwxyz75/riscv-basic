@@ -36,6 +36,7 @@ impl Bare {
                 handles: &mut self.handles,
                 job: JobId::ROOT,
                 faults: Faults::default(),
+                timer: Default::default(),
             },
         )
     }
@@ -49,6 +50,7 @@ impl Bare {
                     handles: &mut self.handles,
                     job: JobId::ROOT,
                     faults: Faults::default(),
+                    timer: Default::default(),
                 },
                 jobs: &mut self.jobs,
             },

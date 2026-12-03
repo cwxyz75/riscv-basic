@@ -1001,6 +1001,435 @@ fn job_denying(parent: u64, deny: u64) -> Result<u64, Detail> {
     .a1 as u64)
 }
 
+// ---- OF1: the timer object (SYSCALLS.md "Timers"; INVARIANTS TM1) ----
+
+const NEVER_NS: u64 = u64::MAX;
+
+/// A timer made with `timer_create` (the caller's job).
+fn timer() -> Result<u64, Detail> {
+    Ok(ok(sys::timer_create(), "timer_create")?.a1 as u64)
+}
+
+/// Arm `t` on the monotonic clock: absolute `deadline` ns, `period` ns (0 once), `slack` ns.
+fn arm(t: u64, deadline: u64, period: u64, slack: u64) -> Outcome {
+    ok(sys::timer_set(t, deadline, period, slack), "timer_set")?;
+    Ok(())
+}
+
+/// Is `t` signalled now?
+fn signalled(t: u64) -> Result<bool, Detail> {
+    Ok(ok(sys::object_signals(t), "object_signals")?.a1 as u32 & sig::SIGNALED != 0)
+}
+
+/// OF1 (SYSCALLS.md `timer_set`, `timer_take`): a timer fires at its absolute deadline and not before; the firing is a level (`SIGNALED`) that waits, a port
+/// binding and the TIMER topic all see; `timer_take` returns the expiry and puts the level down; a deadline in the past fires in the call; a set starts clean
+/// (it clears a signal that was up) and a cancel clears it too; a deadline of `u64::MAX` is never.
+fn timer_fires_after_its_deadline() -> Outcome {
+    use rt::abi::info;
+    let t = timer()?;
+    let r = (|| {
+        // a new timer: disarmed, quiet, nothing counted
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (
+                rec.clock,
+                rec.deadline,
+                rec.period,
+                rec.armed,
+                rec.expirations
+            ),
+            (0, NEVER_NS, 0, 0, 0),
+            "a new timer"
+        );
+        ensure!(!signalled(t)?, "a new timer is not signalled");
+        ensure_eq!(st(sys::timer_take(t)), Some(S::Ok), "take of a quiet timer");
+        ensure_eq!(sys::timer_take(t).a1, 0, "nothing to take");
+        // a deadline in the future: never early (the clock read after a signalled look is at or past the deadline), then fired
+        let deadline = sys::clock_ns() + 30_000_000;
+        arm(t, deadline, 0, 0)?;
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.deadline, rec.period, rec.slack, rec.armed),
+            (deadline, 0, 0, 1),
+            "the record says what was set"
+        );
+        let early = signalled(t)?;
+        ensure!(
+            !early || sys::clock_ns() >= deadline,
+            "the timer was signalled before its deadline"
+        );
+        wait_signal(t, sig::SIGNALED, 2000, "the timer fired")?;
+        ensure!(
+            sys::clock_ns() >= deadline,
+            "wait returned SIGNALED before the deadline"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.armed, rec.expirations),
+            (0, 1),
+            "a one-shot that fired is not armed and has one expiry"
+        );
+        ensure!(signalled(t)?, "the level stays up until taken");
+        ensure_eq!(sys::timer_take(t).a1, 1, "take returns the expiry");
+        ensure!(!signalled(t)?, "and puts the level down");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and a second take finds none");
+        // a deadline in the past fires in the call
+        arm(t, 1, 0, 0)?;
+        ensure!(signalled(t)?, "a deadline in the past fired in the call");
+        // a set starts clean
+        arm(t, sys::clock_ns() + 60_000_000_000, 0, 0)?;
+        ensure!(!signalled(t)?, "a set cleared the level");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and the count");
+        // a cancel clears too, and the timer does not fire after it
+        let soon = sys::clock_ns() + 20_000_000;
+        arm(t, soon, 0, 0)?;
+        wait_signal(t, sig::SIGNALED, 2000, "the timer fired again")?;
+        ensure_eq!(st(sys::timer_cancel(t)), Some(S::Ok), "cancel");
+        ensure!(!signalled(t)?, "a cancel cleared the level");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and the count");
+        ensure_eq!(
+            st(sys::timer_cancel(t)),
+            Some(S::Ok),
+            "a second cancel is fine"
+        );
+        let soon = sys::clock_ns() + 20_000_000;
+        arm(t, soon, 0, 0)?;
+        ensure_eq!(
+            st(sys::timer_cancel(t)),
+            Some(S::Ok),
+            "cancel before the deadline"
+        );
+        nap(80)?;
+        ensure!(!signalled(t)?, "a cancelled timer did not fire");
+        // a deadline of never disarms
+        arm(t, 1, 0, 0)?;
+        arm(t, NEVER_NS, 0, 0)?;
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.armed, rec.deadline, rec.expirations),
+            (0, NEVER_NS, 0),
+            "never"
+        );
+        ensure!(!signalled(t)?, "never clears the level");
+        // a port binding sees the level
+        let p = port()?;
+        let r = (|| {
+            ok(sys::port_bind(p, t, sig::SIGNALED, 7), "port_bind")?;
+            arm(t, sys::clock_ns() + 10_000_000, 0, 0)?;
+            let w = ok(sys::port_wait(p, sys::clock_get() + 2000), "port_wait")?;
+            ensure_eq!(
+                (w.a1, w.a2 as u32 & sig::SIGNALED),
+                (7, sig::SIGNALED),
+                "the port saw the timer"
+            );
+            Ok(())
+        })();
+        sys::handle_close(p);
+        r?;
+        // the topic of another kind is refused, and the record is the topic's size
+        let mut buf = [0u8; 64];
+        ensure_eq!(
+            sys::object_get_info(t, info::TIMER, &mut buf).a1,
+            info::TimerInfo::BYTES,
+            "the TIMER record's size"
+        );
+        Ok(())
+    })();
+    sys::handle_close(t);
+    r
+}
+
+/// OF1 (SYSCALLS.md `timer_take`, CNT1): a periodic timer fires once and does not fire again while it is signalled; the periods that pass meanwhile are
+/// counted, exactly, when the count is taken: `floor((now - deadline) / period) + 1` at the take (the clock reads before and after bound it), and the
+/// deadline moves on to the next period of the grid, so the count of the next take starts from there.
+fn a_periodic_timer_counts_missed_expiries() -> Outcome {
+    let t = timer()?;
+    let r = (|| {
+        const PERIOD: u64 = 10_000_000;
+        let first = sys::clock_ns() + PERIOD;
+        arm(t, first, PERIOD, 0)?;
+        wait_signal(t, sig::SIGNALED, 2000, "the periodic timer fired")?;
+        // (it stays signalled; the periods pass uncounted)
+        nap(120)?;
+        ensure!(signalled(t)?, "still signalled");
+        let before = sys::clock_ns();
+        let n = ok(sys::timer_take(t), "take")?.a1 as u64;
+        let after = sys::clock_ns();
+        let (lo, hi) = ((before - first) / PERIOD + 1, (after - first) / PERIOD + 1);
+        ensure!(
+            n >= lo && n <= hi && n >= 10,
+            "the count {n} is outside [{lo}, {hi}] for a take between {before} and {after} (first deadline {first})"
+        );
+        ensure!(!signalled(t)?, "the take put the level down");
+        // the deadline moved to the next period of the grid, past the take
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(rec.period, PERIOD, "the period");
+        ensure_eq!(rec.armed, 1, "a periodic timer stays armed");
+        ensure_eq!(
+            (rec.deadline - first) % PERIOD,
+            0,
+            "the deadline stayed on its grid"
+        );
+        ensure_eq!(
+            rec.deadline,
+            first + n * PERIOD,
+            "and moved past the periods counted"
+        );
+        // it fires again, once, and the next take counts from there
+        wait_signal(t, sig::SIGNALED, 2000, "the periodic timer fired again")?;
+        let again = ok(sys::timer_take(t), "take again")?.a1;
+        ensure!(again >= 1, "the second take counted the new expiry");
+        // a huge backlog saturates rather than wraps: a period of 1 ns that has run for a while counts a lot, and a set clears it
+        arm(t, sys::clock_ns(), 1, 0)?;
+        nap(20)?;
+        ensure!(
+            sys::timer_take(t).a1 > 1_000_000,
+            "a 1 ns period counts every ns"
+        );
+        ok(sys::timer_cancel(t), "cancel")?;
+        Ok(())
+    })();
+    sys::handle_close(t);
+    r
+}
+
+/// `h` names nothing now.
+fn ensure_gone(h: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::timer_take(h)),
+        Some(S::BadHandle),
+        "the handle is gone"
+    );
+    Ok(())
+}
+
+/// OF1 (INVARIANTS TM1): a timer whose last handle is closed is in no queue and never fires; the port bound to it gets nothing, the job gets its object back,
+/// and a duplicate keeps it alive until it too is closed.
+fn a_closed_timer_never_fires() -> Outcome {
+    let p = port()?;
+    let root = root_job()?;
+    let r = (|| {
+        let objects = objects_of(root)?;
+        let t = timer()?;
+        ok(sys::port_bind(p, t, sig::SIGNALED, 9), "port_bind")?;
+        arm(t, sys::clock_ns() + 30_000_000, 0, 0)?;
+        sys::handle_close(t);
+        nap(120)?;
+        ensure_eq!(
+            st(sys::port_wait(p, 0)),
+            Some(S::TimedOut),
+            "a closed timer fired into its port"
+        );
+        ensure_gone(t)?;
+        usage_settles(root, R::Objects, objects, 1000)?;
+        // a duplicate keeps it alive: it fires while one handle is left, and not after the last is closed
+        let t = timer()?;
+        let d = ok(sys::handle_duplicate(t, Rights::SAME.0), "duplicate")?.a1 as u64;
+        arm(t, sys::clock_ns() + 20_000_000, 0, 0)?;
+        sys::handle_close(t);
+        wait_signal(d, sig::SIGNALED, 2000, "a duplicate kept the timer alive")?;
+        ensure_eq!(sys::timer_take(d).a1, 1, "and it fired once");
+        arm(d, sys::clock_ns() + 20_000_000, 0, 0)?;
+        ok(
+            sys::port_bind(p, d, sig::SIGNALED, 10),
+            "bind the duplicate",
+        )?;
+        sys::handle_close(d);
+        nap(100)?;
+        ensure_eq!(
+            st(sys::port_wait(p, 0)),
+            Some(S::TimedOut),
+            "the timer fired after its last handle was closed"
+        );
+        usage_settles(root, R::Objects, objects, 1000)?;
+        Ok(())
+    })();
+    sys::handle_close(root);
+    sys::handle_close(p);
+    r
+}
+
+/// OF1 (INVARIANTS TM1): a process that ends with armed timers (one bound to a port, one periodic) leaves nothing behind: its job has no object once it is gone,
+/// and the kernel's timer queues hold nothing (a timer that outlived it would fire into a freed object).
+fn a_process_that_ends_with_armed_timers_leaves_nothing() -> Outcome {
+    let root = root_job()?;
+    let r = (|| {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let kb = job_use(j, R::KernelBytes)?.0;
+        let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 86, j)?;
+        wait_ended(p, 2000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "the program made its timers"
+        );
+        sys::handle_close(p);
+        nap(80)?; // (past the timers' deadlines: a timer that outlived its process fires now)
+        usage_settles(j, R::Objects, 0, 2000)?;
+        usage_settles(j, R::KernelBytes, kb, 2000)?;
+        sys::handle_close(j);
+        Ok(())
+    })();
+    sys::handle_close(root);
+    r
+}
+
+/// OF1 (SYSCALLS.md "Timers"): the errors of `timer_set`, `timer_cancel` and `timer_take` in order: the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for a
+/// handle without SET), then `timer_set`'s record (size, pointer, a byte past the known words, flags, clock). A refused call changes nothing.
+fn timer_set_errors() -> Outcome {
+    use rt::abi::rights::TimerRights;
+    let t = timer()?;
+    let e = event()?;
+    let r = (|| {
+        let good = [0u64, sys::clock_ns() + 60_000_000_000, 0, 0, 0];
+        let set =
+            |h: u64, rec: &[u64], bytes: usize| sys::timer_set_raw(h, rec.as_ptr() as usize, bytes);
+        let stale = 0xdead_beef_dead_beef;
+        for (what, h, want) in [
+            ("stale", stale, S::BadHandle),
+            ("an event", e, S::WrongType),
+        ] {
+            ensure_eq!(
+                st(set(h, &good, 40)),
+                Some(want),
+                "timer_set with a handle {what}"
+            );
+            ensure_eq!(
+                st(sys::timer_set(h, good[1], 0, 0)),
+                Some(want),
+                "the library's timer_set with a handle {what}"
+            );
+            ensure_eq!(st(sys::timer_cancel(h)), Some(want), "timer_cancel, {what}");
+            ensure_eq!(st(sys::timer_take(h)), Some(want), "timer_take, {what}");
+        }
+        let rights = sys::handle_basic(t)
+            .map_err(|r| detail_of("HANDLE_BASIC", r))?
+            .rights as u32;
+        let no_set = weaker(t, rights & !(TimerRights::SET.bits()))?;
+        ensure_eq!(
+            st(set(no_set, &good, 40)),
+            Some(S::AccessDenied),
+            "timer_set without SET"
+        );
+        ensure_eq!(
+            st(sys::timer_cancel(no_set)),
+            Some(S::AccessDenied),
+            "timer_cancel without SET"
+        );
+        ensure_eq!(
+            st(sys::timer_take(no_set)),
+            Some(S::AccessDenied),
+            "timer_take without SET"
+        );
+        // (a handle with no SET can still wait and inspect)
+        ensure!(sys::timer_record(no_set).is_ok(), "INSPECT without SET");
+        sys::handle_close(no_set);
+        // the record: the handle came first, then the size, the pointer, the tail, the words
+        let mut long = [0u64; 8];
+        long[1] = good[1];
+        ensure_eq!(
+            st(set(t, &good, 39)),
+            Some(S::InvalidArgs),
+            "a record of 39 bytes"
+        );
+        ensure_eq!(
+            st(set(t, &good, 0)),
+            Some(S::InvalidArgs),
+            "a record of no bytes"
+        );
+        ensure_eq!(
+            st(set(t, &long, 4097)),
+            Some(S::InvalidArgs),
+            "a record over 4096 bytes"
+        );
+        ensure_eq!(
+            st(sys::timer_set_raw(t, 8, 40)),
+            Some(S::InvalidArgs),
+            "a bad pointer"
+        );
+        ensure_eq!(
+            st(set(t, &long, 64)),
+            Some(S::Ok),
+            "a longer record with a zero tail"
+        );
+        long[7] = 1;
+        ensure_eq!(
+            st(set(t, &long, 64)),
+            Some(S::NotSupported),
+            "a word past the known ones"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        let (clock1, flags1) = ([1u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
+        ensure_eq!(
+            st(set(t, &clock1, 40)),
+            Some(S::InvalidArgs),
+            "a clock the kernel does not have"
+        );
+        ensure_eq!(
+            st(set(t, &flags1, 40)),
+            Some(S::InvalidArgs),
+            "a flag the kernel does not know"
+        );
+        ensure_eq!(
+            sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?,
+            rec,
+            "the refused calls changed nothing"
+        );
+        // the slack: keep (u64::MAX) leaves it, a value is clamped to 1 ms
+        arm(t, good[1], 0, 250_000)?;
+        arm(t, good[1], 0, rt::abi::timer::SLACK_KEEP)?;
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .slack,
+            250_000,
+            "SLACK_KEEP keeps the slack"
+        );
+        arm(t, good[1], 0, 1_000_000_000)?;
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .slack,
+            1_000_000,
+            "a slack above 1 ms is clamped"
+        );
+        Ok(())
+    })();
+    sys::handle_close(t);
+    sys::handle_close(e);
+    r
+}
+
+/// OF1 (KERNEL-V1-SPEC 3.5, SYSCALLS.md "Timers"): a timer is charged to its job like any object, with its queue record in the kernel bytes (more than an
+/// event's body), and what it charged comes back when it is closed.
+fn a_timer_is_charged_to_its_job_with_its_queue_record() -> Outcome {
+    let root = root_job()?;
+    let b = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = (|| {
+        let bytes = |j: u64| job_use(j, R::KernelBytes).map(|u| u.0);
+        let start = bytes(b)?;
+        let e = ok(sys::event_create_in(b), "event_create_in")?.a1 as u64;
+        let with_event = bytes(b)?;
+        let t = ok(sys::timer_create_in(b), "timer_create_in")?.a1 as u64;
+        let with_timer = bytes(b)?;
+        ensure!(
+            with_timer - with_event > with_event - start,
+            "a timer's kernel bytes ({}) are not more than an event's ({})",
+            with_timer - with_event,
+            with_event - start
+        );
+        ensure_eq!(objects_of(b)?, 2, "the job holds the two objects");
+        sys::handle_close(t);
+        sys::handle_close(e);
+        usage_settles(b, R::KernelBytes, start, 1000)?;
+        usage_settles(b, R::Objects, 0, 1000)?;
+        Ok(())
+    })();
+    sys::handle_close(b);
+    sys::handle_close(root);
+    r
+}
+
 /// T329 (SYSCALLS.md QUOTA): a creating call whose named job is at a limit is QUOTA with nothing charged or made. The channel, socket and port calls in a job
 /// allowed no objects (word 4 of the limits record, 0); `resource_dtb` in a job allowed no pages (its VMO's pages are charged first). The calls' NO_MEMORY rows are
 /// `counters_refuse_at_their_end`'s (the end of the koids).
@@ -1018,6 +1447,7 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
                 ("channel_create", sys::channel_create_in(no_objects)),
                 ("socket_create", sys::socket_create_in(no_objects)),
                 ("port_create", sys::port_create_in(no_objects)),
+                ("timer_create", sys::timer_create_in(no_objects)),
             ] {
                 ensure_eq!(
                     st(made),
@@ -1073,11 +1503,12 @@ fn every_creating_call_names_its_payer() -> Outcome {
             "a job handle without MANAGE",
         )?
         .a1 as u64;
-        let calls: [(&str, &dyn Fn(u64) -> Ret); 13] = [
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 14] = [
             ("channel_create", &|j| sys::channel_create_in(j)),
             ("socket_create", &|j| sys::socket_create_in(j)),
             ("event_create", &|j| sys::event_create_in(j)),
             ("port_create", &|j| sys::port_create_in(j)),
+            ("timer_create", &|j| sys::timer_create_in(j)),
             ("vmo_create", &|j| sys::vmo_create_in(1, j)),
             ("vmo_create_child", &|j| {
                 sys::vmo_create_child(src, 0, 4096, j, rt::abi::child_flags::PRIVATE)
@@ -1254,7 +1685,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
     use rt::abi::deny as d;
     let root = root_job()?;
     let r = (|| {
-        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD;
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER;
         let p = job_denying(root, policy)?;
         let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
         let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -1275,6 +1706,11 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
                 st(sys::event_create_in(j)),
                 Some(S::AccessDenied),
                 "event_create"
+            );
+            ensure_eq!(
+                st(sys::timer_create_in(j)),
+                Some(S::AccessDenied),
+                "timer_create"
             );
             ensure_eq!(
                 st(sys::vmo_create_in(1, j)),
@@ -2181,7 +2617,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 12, 0)),
+        st(sys::object_wait(e, 1 << 14, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -3861,6 +4297,7 @@ fn counters_refuse_at_their_end() -> Outcome {
     ensure_eq!(st(sys::channel_create()), Some(S::NoMemory), "a channel");
     ensure_eq!(st(sys::socket_create()), Some(S::NoMemory), "a socket");
     ensure_eq!(st(sys::port_create()), Some(S::NoMemory), "a port");
+    ensure_eq!(st(sys::timer_create()), Some(S::NoMemory), "a timer");
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
     let pages = job_use(root, R::Pages)?.0;
     ensure_eq!(
@@ -12572,7 +13009,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 12, 1)),
+        st(sys::port_bind(p, e, 1 << 14, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -17558,7 +17995,7 @@ fn syscalls_stay_fast_with_many_live_processes() -> Outcome {
 /// six calls it replaced moved here with their assertions: the koids of HANDLE_BASIC, the CPU time of the THREAD and PROCESS topics and the JOB
 /// topic's CPU and real-time figures.
 fn object_get_info_topics() -> Outcome {
-    use rt::abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, VmoInfo};
+    use rt::abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, TimerInfo, VmoInfo};
     INFO_GO.store(0, Ordering::SeqCst);
     let v = ok(
         sys::vmo_create_flags(3, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -17570,12 +18007,14 @@ fn object_get_info_topics() -> Outcome {
     let t = new_thread(info_waiter, 0)?;
     let j = job(root_job()?, 1, 1, 64)?;
     let e = event()?;
+    let tm = timer()?;
     let kinds = [
         (v, info::VMO, VmoInfo::BYTES, info::kind::VMO),
         (p, info::PROCESS, ProcessInfo::BYTES, info::kind::PROCESS),
         (t, info::THREAD, ThreadInfo::BYTES, info::kind::THREAD),
         (j, info::JOB, JobInfo::BYTES, info::kind::JOB),
         (e, info::HANDLE_BASIC, HandleBasic::BYTES, info::kind::EVENT),
+        (tm, info::TIMER, TimerInfo::BYTES, info::kind::TIMER),
     ];
     let r = (|| -> Outcome {
         let mut buf = [0u8; 512];
@@ -17617,7 +18056,13 @@ fn object_get_info_topics() -> Outcome {
                     "topic {topic} is unknown"
                 );
             }
-            for topic in [info::VMO, info::PROCESS, info::THREAD, info::JOB] {
+            for topic in [
+                info::VMO,
+                info::PROCESS,
+                info::THREAD,
+                info::JOB,
+                info::TIMER,
+            ] {
                 if topic != own {
                     ensure_eq!(
                         st(sys::object_get_info(h, topic, &mut buf)),
@@ -17738,7 +18183,7 @@ fn object_get_info_topics() -> Outcome {
         Ok(())
     })();
     INFO_GO.store(1, Ordering::SeqCst);
-    for h in [v, p, t, j, e] {
+    for h in [v, p, t, j, e, tm] {
         sys::handle_close(h);
     }
     r?;
@@ -36291,6 +36736,21 @@ pub fn app_main() -> i32 {
         (
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
+        ),
+        ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
+        (
+            "a_periodic_timer_counts_missed_expiries",
+            a_periodic_timer_counts_missed_expiries,
+        ),
+        ("a_closed_timer_never_fires", a_closed_timer_never_fires),
+        ("timer_set_errors", timer_set_errors),
+        (
+            "a_process_that_ends_with_armed_timers_leaves_nothing",
+            a_process_that_ends_with_armed_timers_leaves_nothing,
+        ),
+        (
+            "a_timer_is_charged_to_its_job_with_its_queue_record",
+            a_timer_is_charged_to_its_job_with_its_queue_record,
         ),
         (
             "creating_calls_at_a_job_limit_are_quota",
