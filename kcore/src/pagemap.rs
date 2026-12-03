@@ -11,6 +11,22 @@ pub const CHUNK: u64 = 64;
 const NONE: u64 = u64::MAX;
 /// A page that is explicitly empty: it reads as zeros whatever an ancestor holds, and has no frame (MM8: a decommit in a VMO that inherits).
 const HOLE: u64 = u64::MAX - 1;
+/// The tag of a page that is **out on swap** (T323, KERNEL-V1-SPEC 4.3 as amended 2026-12-01): a slot with bit 62 set and bit 63 clear holds the swap
+/// slot number in its low 62 bits. The two reserved encodings `NONE` and `HOLE` have bit 63 set and a frame number is below 2^52, so the three kinds of
+/// value cannot meet. No page-table entry ever holds a swap location: it is this index that says where the page went (a page goes out only after
+/// every mapping of it is removed), and a fault on it asks the family.
+const SWAP_TAG: u64 = 1 << 62;
+/// The swap slot numbers the tag can hold: `0 .. SWAP_SLOT_MAX`.
+pub const SWAP_SLOT_MAX: u64 = 1 << 62;
+
+/// Is `v` a frame number (not `NONE`, `HOLE` or a swap tag)?
+const fn is_frame(v: u64) -> bool {
+    v & (SWAP_TAG | (1 << 63)) == 0
+}
+/// Is `v` a swap slot (the tag)?
+const fn is_swap(v: u64) -> bool {
+    v >> 62 == 1
+}
 /// What one leaf costs the kernel heap, as the allocator charges it (T254, OD153 Q3): the block of its 64 slots at its size class, and its entry
 /// (the key, the box and the count) at its share of the map's chunks (`fmap::entry_bytes`). The map's own first chunk is the VMO record's
 /// (`job::VMO_RECORD_BYTES`).
@@ -103,6 +119,8 @@ pub enum Entry {
     /// Explicitly zero, no frame, shadows the ancestors.
     Hole,
     Frame(Pfn),
+    /// The page is out on swap at this slot (T323): it has a place in the VMO's index and no frame.
+    Swap(u64),
 }
 
 impl Entry {
@@ -110,6 +128,14 @@ impl Entry {
     pub fn frame(self) -> Option<Pfn> {
         match self {
             Entry::Frame(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The swap slot, if the entry is one.
+    pub fn swap_slot(self) -> Option<u64> {
+        match self {
+            Entry::Swap(n) => Some(n),
             _ => None,
         }
     }
@@ -147,22 +173,96 @@ struct Leaf {
     dirty: u64,
     /// Bit `i` is set when the page in slot `i` is in transit: written back and not yet confirmed (T317). Never both bits of a slot.
     transit: u64,
+    /// Bit `i` is set when the page in slot `i` was used since the reclaim sweep last passed it (T321): supplied, read, faulted on, written. The sweep
+    /// clears it (a second chance, as a clock's reference bit); a clean page whose bit is clear when the sweep comes is the next to be dropped. Only a
+    /// frame has a bit.
+    recent: u64,
 }
 
 impl Leaf {
-    /// The bits of slot `slot` cleared (its frame went, or a new one came: the page is clean, whatever it was).
+    /// The bits of slot `slot` cleared (its frame went, or a new one came: the page is clean, whatever it was, and has not been used since).
     fn forget(&mut self, slot: usize) {
         let m = !(1u64 << (slot & 63));
         self.dirty &= m;
         self.transit &= m;
+        self.recent &= m;
     }
+
+    /// One step of the reclaim sweep in this leaf (`PageMap::reclaim_scan`; `base` is the page of slot 0, `start` the slot to begin at): the clean pages
+    /// from `start` that were used since the sweep last passed are aged (their `recent` bit cleared), up to the end of the first run of pages that were
+    /// not, which is returned with the slot the step ended at. `None` when the leaf has no clean frame from `start` on. A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices are below CHUNK = 64; base + slot is a page number far below 2^64
+    fn sweep(&mut self, base: u64, start: u64) -> Option<SweepStep> {
+        let clean = self.frames() & !(self.dirty | self.transit);
+        if clean & (!0u64 << start) == 0 {
+            return None;
+        }
+        let (mut aged, mut run, mut stop) = (0u64, None::<(u64, u64)>, CHUNK);
+        for slot in start..CHUNK {
+            let bit = 1u64 << slot;
+            if clean & bit == 0 {
+                if run.is_some() {
+                    stop = slot;
+                    break;
+                }
+                continue;
+            }
+            if self.recent & bit != 0 {
+                if run.is_some() {
+                    stop = slot; // (not aged yet: the next step starts at it)
+                    break;
+                }
+                self.recent &= !bit;
+                aged |= bit;
+            } else {
+                run = Some(match run {
+                    Some((a, _)) => (a, base + slot + 1),
+                    None => (base + slot, base + slot + 1),
+                });
+            }
+        }
+        Some((aged, run, stop))
+    }
+
+    /// The slots that hold a frame, as a mask.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the shift is below 64
+    fn frames(&self) -> u64 {
+        let mut m = 0u64;
+        for (i, &v) in self.slots.iter().enumerate().take(CHUNK as usize) {
+            if is_frame(v) {
+                m |= 1u64 << i;
+            }
+        }
+        m
+    }
+}
+
+/// What one step of the reclaim sweep found in a leaf (`PageMap::reclaim_scan`, T321).
+/// What one leaf's sweep found: the pages aged (a mask), the run of victims `(first page, end page)` if any, and the slot it ended at.
+type SweepStep = (u64, Option<(u64, u64)>, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// The page number of the leaf's slot 0.
+    pub base: u64,
+    /// The clean pages the step passed that had been used since the last sweep: their `recent` bit is clear now (a second chance), as a mask over the
+    /// leaf's slots from `base`. The caller takes the accessed flag from their mappings, so that a later use is seen.
+    pub aged: u64,
+    /// The first run of clean pages that had not been used: `(first page, end page)`, the victims. At most one run a step; it lies in the leaf.
+    pub run: Option<(u64, u64)>,
+    /// Where the next step begins.
+    pub next: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct PageMap {
     leaves: FMap<u64, Leaf>,
-    /// Frames (not holes).
-    len: usize,
+    /// Frames (not holes, not slots). A `u32` (a VMO has at most `USER_TOP / PAGE_SIZE` pages, far below 2^32): the two counts share the 8 bytes one `usize` had,
+    /// so a VMO slot does not grow (the slot table builds one in a frame of its own, KT13).
+    len: u32,
+    /// Pages out on swap (T323), likewise.
+    swapped: u32,
 }
 
 /// The runs of dirty pages `PageMap::dirty_runs` is building: those written to the caller's buffer, those counted, and the one still open (its first
@@ -211,6 +311,7 @@ impl PageMap {
         PageMap {
             leaves: FMap::new(),
             len: 0,
+            swapped: 0,
         }
     }
 
@@ -230,7 +331,7 @@ impl PageMap {
 
     /// Frames in the map.
     pub fn len(&self) -> usize {
-        self.len
+        usize::try_from(self.len).unwrap_or(usize::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -250,9 +351,20 @@ impl PageMap {
         }
     }
 
+    /// Pages out on swap (T323).
+    pub fn swapped(&self) -> usize {
+        usize::try_from(self.swapped).unwrap_or(usize::MAX)
+    }
+
     pub fn get(&self, page: u64) -> Option<Pfn> {
         let v = self.raw(page);
-        (v != NONE && v != HOLE).then_some(v)
+        is_frame(v).then_some(v)
+    }
+
+    /// The swap slot of `page`, if it is out on swap (T323).
+    pub fn swap_slot(&self, page: u64) -> Option<u64> {
+        let v = self.raw(page);
+        is_swap(v).then_some(v & !SWAP_TAG)
     }
 
     /// What the map says about `page`.
@@ -264,6 +376,7 @@ impl PageMap {
         match v {
             NONE => Entry::None,
             HOLE => Entry::Hole,
+            s if is_swap(s) => Entry::Swap(s & !SWAP_TAG),
             pfn => Entry::Frame(pfn),
         }
     }
@@ -282,7 +395,57 @@ impl PageMap {
         self.put(page, HOLE)
     }
 
-    /// Turn a page that has a slot already (a frame or a hole) into a hole. Cannot fail; returns the frame it had.
+    /// Record that `page` is out on swap at `slot` (T323; a frame it had is the caller's to free: `swap_out` it instead when the frame is the page's own,
+    /// and take a slot it held first: `swap_slot`). `InvalidArgs` for a slot number the tag cannot hold (`SWAP_SLOT_MAX`), `NoMemory` as `insert`; nothing
+    /// changed on an error.
+    pub fn insert_swap(&mut self, page: u64, slot: u64) -> Result<(), abi::status::Status> {
+        if slot >= SWAP_SLOT_MAX {
+            return Err(abi::status::Status::InvalidArgs);
+        }
+        self.put(page, SWAP_TAG | slot)
+    }
+
+    /// The page's frame goes out to swap slot `slot` (T323): its entry becomes the slot, and the frame is returned (the caller frees it once the write is
+    /// acknowledged and every translation of it was shot down). What the page's bits said (dirty, in transit, used) is gone with the frame. `None`, and
+    /// nothing changed, when the page has no frame or the slot number is not one the tag can hold. Never allocates: the page has its place already.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is replaced
+    pub fn swap_out(&mut self, page: u64, slot: u64) -> Option<Pfn> {
+        if slot >= SWAP_SLOT_MAX {
+            return None;
+        }
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        if !is_frame(v) {
+            return None;
+        }
+        leaf.slots[at] = SWAP_TAG | slot;
+        leaf.forget(at);
+        self.len -= 1;
+        self.swapped += 1;
+        Some(v)
+    }
+
+    /// The page's slot is read back into frame `pfn` (T323): its entry becomes the frame, and the slot is returned (the caller frees it). The page counts as
+    /// used (it was just faulted on). `None`, and nothing changed, when the page is not out on swap. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; swapped is at least 1 when a slot is replaced
+    pub fn swap_in(&mut self, page: u64, pfn: Pfn) -> Option<u64> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        if !is_swap(v) || !is_frame(pfn) {
+            return None;
+        }
+        leaf.slots[at] = pfn;
+        leaf.forget(at);
+        leaf.recent |= 1u64 << at;
+        self.swapped -= 1;
+        self.len += 1;
+        Some(v & !SWAP_TAG)
+    }
+
+    /// Turn a page that has a slot already (a frame, a hole or a swap slot) into a hole. Cannot fail; returns the frame it had (a swap slot it had is
+    /// gone with the entry: read `swap_slot` first and free it).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is replaced
     pub fn make_hole(&mut self, page: u64) -> Option<Pfn> {
         let leaf = self.leaves.get_mut(&(page / CHUNK))?;
@@ -296,6 +459,10 @@ impl PageMap {
             Entry::Frame(pfn) => {
                 self.len -= 1;
                 Some(pfn)
+            }
+            Entry::Swap(_) => {
+                self.swapped -= 1;
+                None
             }
             _ => None,
         }
@@ -316,23 +483,34 @@ impl PageMap {
                     used: 0,
                     dirty: 0,
                     transit: 0,
+                    recent: 0,
                 },
             );
         }
         if let Some(leaf) = self.leaves.get_mut(&key) {
             let slot = &mut leaf.slots[(page % CHUNK) as usize];
-            let was_frame = matches!(Self::decode(*slot), Entry::Frame(_));
+            let was_frame = is_frame(*slot);
+            let was_swap = is_swap(*slot);
             let was_none = *slot == NONE;
-            let is_frame = matches!(Self::decode(raw), Entry::Frame(_));
+            let now_frame = is_frame(raw);
+            let now_swap = is_swap(raw);
             *slot = raw;
             leaf.forget((page % CHUNK) as usize);
+            if now_frame {
+                leaf.recent |= 1u64 << (page % CHUNK);
+            }
             if was_none {
                 leaf.used += 1;
             }
-            if is_frame && !was_frame {
+            if now_frame && !was_frame {
                 self.len += 1;
-            } else if was_frame && !is_frame {
+            } else if was_frame && !now_frame {
                 self.len -= 1;
+            }
+            if now_swap && !was_swap {
+                self.swapped += 1;
+            } else if was_swap && !now_swap {
+                self.swapped -= 1;
             }
         }
         Ok(())
@@ -344,7 +522,7 @@ impl PageMap {
         let leaf = self.leaves.get(&(page / CHUNK))?;
         let slot = (page % CHUNK) as usize;
         let v = leaf.slots[slot];
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return None;
         }
         let bit = 1u64 << slot;
@@ -366,14 +544,152 @@ impl PageMap {
         };
         let slot = (page % CHUNK) as usize;
         let v = leaf.slots[slot];
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return false;
         }
         let bit = 1u64 << slot;
         let was = leaf.dirty & bit != 0;
         leaf.dirty |= bit;
         leaf.transit &= !bit;
+        leaf.recent |= bit; // (a page that was written was used)
         !was
+    }
+
+    /// Put a clean page in transit to swap (T324): its frame is being written out. `false`, and nothing changed, when the page has no frame or is dirty or in
+    /// transit already. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn set_transit(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = (page % CHUNK) as usize;
+        if !is_frame(leaf.slots[slot]) {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        if (leaf.dirty | leaf.transit) & bit != 0 {
+            return false;
+        }
+        leaf.transit |= bit;
+        true
+    }
+
+    /// A page of an ordinary VMO that was in transit to swap is clean again (T324): it was used or written, or its write-out was given up. Returns whether it
+    /// was in transit. A pager's page in transit (a writeback) is the pager's, and is never ended here: callers use this for VMOs with no pager. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn cancel_transit(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let bit = 1u64 << (page % CHUNK);
+        let was = leaf.transit & bit != 0;
+        leaf.transit &= !bit;
+        was
+    }
+
+    /// Every page in transit to swap is clean again (T324: a SNAPSHOT moved the whole index into a hidden node, where no write-out is under way for it). For an
+    /// ordinary VMO's map only: a pager's pages in transit are a writeback. Never allocates.
+    pub fn cancel_all_transit(&mut self) {
+        for leaf in self.leaves.values_mut() {
+            leaf.transit = 0;
+        }
+    }
+
+    /// The page was used (a read, a fault, a mapping made): it will not be taken by the sweep that comes next (T321). Returns whether its bit changed; a
+    /// page with no frame is left alone (false). Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn touch(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = (page % CHUNK) as usize;
+        let v = leaf.slots[slot];
+        if !is_frame(v) {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        let was = leaf.recent & bit != 0;
+        leaf.recent |= bit;
+        !was
+    }
+
+    /// `touch`, and for an ordinary VMO's map (`ordinary`: no pager) `cancel_transit` too, in the one lookup a use costs (T324: the fault path's hot spot): `None`
+    /// when the page has no frame (nothing changed); otherwise `Some(whether a write-out of it was under way and is ended)`. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn used(&mut self, page: u64, ordinary: bool) -> Option<bool> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let slot = (page % CHUNK) as usize;
+        if !is_frame(leaf.slots[slot]) {
+            return None;
+        }
+        let bit = 1u64 << slot;
+        leaf.recent |= bit;
+        let was = ordinary && leaf.transit & bit != 0;
+        if was {
+            leaf.transit &= !bit;
+        }
+        Some(was)
+    }
+
+    /// The pages `first .. first + n` (`n` at most 64) that hold a frame, as a mask (bit `i` is page `first + i`): one lookup of each leaf the window touches,
+    /// not one of each page. What a fault-around asks before it looks at any page: most of the window's pages hold nothing.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= 64, so every shift is below 64; a slot index is below CHUNK
+    #[inline(never)]
+    pub fn frame_mask(&self, first: u64, n: u64) -> u64 {
+        let end = first.saturating_add(n.min(64));
+        let (mut mask, mut p) = (0u64, first);
+        while p < end {
+            let base = p - p % CHUNK;
+            let stop = end.min(base + CHUNK);
+            if let Some(leaf) = self.leaves.get(&(base / CHUNK)) {
+                for pg in p..stop {
+                    if is_frame(leaf.slots[(pg - base) as usize]) {
+                        mask |= 1u64 << (pg - first);
+                    }
+                }
+            }
+            p = stop;
+        }
+        mask
+    }
+
+    /// Was the page used since the sweep last passed it (T321)? False for a page with no frame.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn is_recent(&self, page: u64) -> bool {
+        self.leaves.get(&(page / CHUNK)).is_some_and(|l| {
+            l.recent >> (page % CHUNK) & 1 != 0 && l.frames() >> (page % CHUNK) & 1 != 0
+        })
+    }
+
+    /// One step of the reclaim sweep (T321): from page `from`, the first leaf (at or after it) that has a clean frame at or after `from`. Every clean
+    /// page of it up to the end of the first run of victims is looked at: a page that was used since the sweep last passed (`recent`) is **aged** (the
+    /// bit cleared, the page left in place, in the mask), and the first run of pages that were not used is returned as the victims; a page that is
+    /// not clean (dirty, in transit) or has no frame ends a run and is never named. The step ends at the run, or at the end of the leaf when there was
+    /// none, and `next` says where to go on. `None` when no clean frame is left from `from` on. Never allocates.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot indices are below CHUNK; the page of a slot is its leaf's base plus the index, far below 2^64
+    pub fn reclaim_scan(&mut self, from: u64) -> Option<Scan> {
+        let mut at = from;
+        loop {
+            let key = self.leaf_at_or_after(at / CHUNK)?;
+            let start = if key == at / CHUNK { at % CHUNK } else { 0 };
+            let leaf = self.leaves.get_mut(&key)?;
+            let base = key * CHUNK;
+            if let Some((aged, run, stop)) = leaf.sweep(base, start) {
+                return Some(Scan {
+                    base,
+                    aged,
+                    run,
+                    next: base + stop,
+                });
+            }
+            at = key.checked_add(1)?.checked_mul(CHUNK)?;
+        }
+    }
+
+    /// The number of the first leaf at or after `key` (a frame of its own: KT13).
+    #[inline(never)]
+    fn leaf_at_or_after(&self, key: u64) -> Option<u64> {
+        self.leaves.range(key..).next().map(|(&k, _)| k)
     }
 
     /// The bits of the pages `first .. end` that `leaf` (number `key`) holds, as a mask over its slots.
@@ -430,6 +746,7 @@ impl PageMap {
             if let Some(leaf) = self.leaves.get_mut(&key) {
                 let moved = leaf.transit & Self::window(key, first, end);
                 leaf.transit &= !moved;
+                leaf.recent |= moved; // (it was written a moment ago: it starts its life clean as a used page)
                 n += u64::from(moved.count_ones());
             }
             at = key + 1;
@@ -533,6 +850,16 @@ impl PageMap {
     /// Frames (not holes) in the pages `first .. end`, without allocating: the cost is the leaves the range touches, not its length.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; lo and hi are inside the range, so hi - lo is at most 64
     pub fn count_frames_in(&self, first: u64, end: u64) -> u64 {
+        self.count_in(first, end, is_frame)
+    }
+
+    /// Pages out on swap in the pages `first .. end` (T323), as `count_frames_in` counts frames.
+    pub fn count_swapped_in(&self, first: u64, end: u64) -> u64 {
+        self.count_in(first, end, is_swap)
+    }
+
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `count_frames_in`
+    fn count_in(&self, first: u64, end: u64, which: fn(u64) -> bool) -> u64 {
         if first >= end {
             return 0;
         }
@@ -542,7 +869,7 @@ impl PageMap {
             let hi = end.min(key * CHUNK + CHUNK) - key * CHUNK;
             n += leaf.slots[lo as usize..hi as usize]
                 .iter()
-                .filter(|&&v| v != NONE && v != HOLE)
+                .filter(|&&v| which(v))
                 .count() as u64;
         }
         n
@@ -604,8 +931,10 @@ impl PageMap {
         leaf.forget((page % CHUNK) as usize);
         leaf.used -= 1;
         let gone = leaf.used == 0 && self.leaves.len() as u64 > keep;
-        if v != HOLE {
+        if is_frame(v) {
             self.len -= 1;
+        } else if is_swap(v) {
+            self.swapped -= 1;
         }
         if gone {
             self.leaves.remove(&key);
@@ -625,7 +954,7 @@ impl PageMap {
         let leaf = self.leaves.get_mut(&key)?;
         let slot = &mut leaf.slots[(page % CHUNK) as usize];
         let v = *slot;
-        if v == NONE || v == HOLE {
+        if !is_frame(v) {
             return None;
         }
         *slot = NONE;
@@ -674,17 +1003,26 @@ impl PageMap {
         self.leaves.trim();
     }
 
-    /// Call `f` with every frame, and empty the map.
-    pub fn drain_pfns(&mut self, mut f: impl FnMut(Pfn)) {
+    /// Call `f` with every frame, and empty the map. **Swap slots in the map are dropped with it, unreported**: a map that may hold some (a VMO's, once
+    /// its pages can go out) is drained with `drain_entries`, which hands them over.
+    pub fn drain_pfns(&mut self, f: impl FnMut(Pfn)) {
+        self.drain_entries(f, |_| {});
+    }
+
+    /// Call `frame` with every frame and `slot` with every swap slot (T323), and empty the map.
+    pub fn drain_entries(&mut self, mut frame: impl FnMut(Pfn), mut slot: impl FnMut(u64)) {
         for leaf in self.leaves.values() {
             for &v in leaf.slots.iter() {
-                if v != NONE && v != HOLE {
-                    f(v);
+                if is_frame(v) {
+                    frame(v);
+                } else if is_swap(v) {
+                    slot(v & !SWAP_TAG);
                 }
             }
         }
         self.leaves.clear();
         self.len = 0;
+        self.swapped = 0;
     }
 }
 

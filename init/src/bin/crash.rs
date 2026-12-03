@@ -793,6 +793,8 @@ pub fn app_main() -> i32 {
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
+        // T324: the fake swap backend of the suite's swap tests
+        148 => return swap_backend(),
         n if n & 0xff == 42 => return churn((n >> 8) as u64),
         // slice A (OD76): floating-point state. 60: keep a private FP pattern across preemption and
         // yields (mode in bits 8-15, seed above); 61: read every FP register at first use (all zero
@@ -2913,5 +2915,152 @@ fn file_mapper() -> i32 {
             _ => return 3,
         };
         rt::sys::channel_write(rt::BOOTSTRAP, [reply].as_ptr(), 1, core::ptr::null(), 0);
+    }
+}
+
+/// T324 (OD254): the **fake swap backend** the suite's swap tests use, a swap pager in a NONPAGED job: its device is a table of one byte per slot (every page
+/// the tests write holds one byte value, so a page is its byte), which lets the tests commit more memory than the machine has. The parent sends, over the bootstrap
+/// channel, the request channel, the pager, the window VMO and the (unused here) handle of a VMO to wait on; the backend then serves requests until its channel
+/// has no writer: a WRITE copies the window page's first byte (after checking that the page is that byte throughout) into the slot's cell, a READ fills the window page
+/// from the cell, and either is answered with `swap_done`. A page that is not one byte throughout is answered with a failure status (the test that wants one).
+fn swap_backend() -> i32 {
+    use rt::abi::swap as sw;
+    rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+    let mut m = [0u8; 16];
+    let mut h = [0u64; 4];
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, m.as_mut_ptr(), 16, h.as_mut_ptr(), 4);
+    if r.status != 0 || r.a2 != 3 {
+        return -1;
+    }
+    let (ch, pager, window) = (h[0], h[1], h[2]);
+    // (the slots: a byte each, a heap vector; a value 0 in `have` says the cell was never written)
+    let slots = u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]) as usize;
+    let mut cell: alloc_free::Cells = alloc_free::Cells::new(slots);
+    // (the window is mapped, and the pages are copied with plain loads and stores: a `vmo_read` or `vmo_write` of a page takes a frame of the kernel's heap for its
+    // copy, which a machine at its floor of frames may refuse: the service that makes the room must not need any)
+    let size = rt::sys::vmo_get_size(window).a1 as u64;
+    let me = rt::sys::process_self().a1 as u64;
+    let mapped = rt::sys::process_map_anywhere(me, window, 0, size, 3);
+    if mapped.status != 0 {
+        return -4;
+    }
+    let base = mapped.a1 as *mut u8;
+    // (every page of it is touched now: a fault of the service for a frame would wait for the room it makes)
+    for p in 0..size / 4096 {
+        // SAFETY: the window is mapped read-write at `base` for `size` bytes, a multiple of the page size.
+        unsafe { core::ptr::write_volatile(base.add((p * 4096) as usize), 0) };
+    }
+    let windows = size / 4096;
+    // (bounded by what the parent does: the loop ends when the request channel has no writer, and the parent closes it or kills this process)
+    loop {
+        let w = rt::sys::object_wait(
+            ch,
+            rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+            u64::MAX,
+        );
+        if w.status != 0 {
+            return -2;
+        }
+        let mut b = [0u8; 40];
+        let r = rt::sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            // (nothing to read and the peer is gone: the kernel closed its end)
+            return 0;
+        }
+        if r.a1 != 40 {
+            continue;
+        }
+        let word = |i: usize| {
+            u64::from_le_bytes([
+                b[i * 8],
+                b[i * 8 + 1],
+                b[i * 8 + 2],
+                b[i * 8 + 3],
+                b[i * 8 + 4],
+                b[i * 8 + 5],
+                b[i * 8 + 6],
+                b[i * 8 + 7],
+            ])
+        };
+        let (kind, idx, slot) = (word(0), word(1), word(2) as usize);
+        let mut status = 0i32;
+        if idx >= windows {
+            status = -4;
+        } else if kind == sw::WRITE {
+            // SAFETY: `idx` is below the window's pages, which are mapped read-write.
+            let first = unsafe { core::ptr::read_volatile(base.add((idx * 4096) as usize)) };
+            let mut uniform = true;
+            for i in 1..4096 {
+                // SAFETY: as above.
+                if unsafe { core::ptr::read_volatile(base.add((idx * 4096) as usize + i)) } != first
+                {
+                    uniform = false;
+                }
+            }
+            if uniform {
+                cell.put(slot, first);
+            } else {
+                status = -10; // (not a page this device can keep)
+            }
+        } else if kind == sw::READ {
+            match cell.get(slot) {
+                Some(v) => {
+                    for i in 0..4096 {
+                        // SAFETY: as above.
+                        unsafe {
+                            core::ptr::write_volatile(base.add((idx * 4096) as usize + i), v)
+                        };
+                    }
+                }
+                None => status = -10,
+            }
+        } else {
+            status = -4;
+        }
+        if rt::sys::swap_done(pager, idx, status).status != 0 {
+            return -3;
+        }
+    }
+}
+
+/// The backend's table of cells: a page-aligned static is not needed, a fixed array of 32 Ki slots on the program's stack-free `static` is.
+mod alloc_free {
+    const MAX: usize = 1 << 15;
+    pub struct Cells {
+        n: usize,
+    }
+    static mut VALUES: [u8; MAX] = [0; MAX];
+    static mut HAVE: [bool; MAX] = [false; MAX];
+    impl Cells {
+        /// (a swap backend must not fault once the machine is full of the pages it serves: its memory is all touched here, before it is asked for anything)
+        pub fn new(n: usize) -> Cells {
+            let mut at = 0;
+            while at < MAX {
+                // SAFETY: the backend is one thread, the only user of these statics, and `at` is below the length.
+                unsafe {
+                    core::ptr::write_volatile(&raw mut VALUES[at], 0);
+                    core::ptr::write_volatile(&raw mut HAVE[at], false);
+                }
+                at += 4096;
+            }
+            Cells { n: n.min(MAX) }
+        }
+        pub fn put(&mut self, slot: usize, v: u8) {
+            if slot < self.n {
+                // SAFETY: the backend is one thread, the only user of these statics, and `slot` is below the length.
+                unsafe {
+                    VALUES[slot] = v;
+                    HAVE[slot] = true;
+                }
+            }
+        }
+        pub fn get(&self, slot: usize) -> Option<u8> {
+            if slot < self.n {
+                // SAFETY: as above.
+                unsafe { HAVE[slot].then_some(VALUES[slot]) }
+            } else {
+                None
+            }
+        }
     }
 }

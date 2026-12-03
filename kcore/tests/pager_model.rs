@@ -186,3 +186,44 @@ fn drained(p: &mut Pagers) -> Vec<u64> {
     p.drain_woken(&mut |w| out.extend_from_slice(w));
     out
 }
+
+/// A pager need is its thread's: a take by another thread finds nothing and leaves it (the smoke 47061581984 hang: one machine-wide slot let `fsd`'s
+/// answer to an empty channel take its client's need, and `fsd` then waited for a page only it could supply).
+#[test]
+fn a_pager_need_is_taken_only_by_the_thread_that_left_it() {
+    use kcore::aspace::PagerNeed;
+    use kcore::pager::{NeedSlots, NEED_SLOTS};
+    let need = |n: u64| PagerNeed {
+        pager: 4,
+        vmo: 9,
+        page: n,
+    };
+    let mut s = NeedSlots::new();
+    assert!(!s.any());
+    s.put(10, need(1));
+    s.put(11, need(2));
+    assert!(s.any());
+    assert_eq!(s.take(12), None, "a thread that left none takes none");
+    assert_eq!(s.take(11), Some(need(2)));
+    assert_eq!(s.take(11), None, "a need is taken once");
+    assert!(s.any(), "the other thread's is still held");
+    s.put(10, need(3));
+    assert_eq!(
+        s.take(10),
+        Some(need(3)),
+        "a thread's later need replaces its earlier"
+    );
+    assert!(!s.any());
+    // more threads than slots: the table never grows and a thread still gets its own need back or none, never another's
+    for round in 0..4u64 {
+        for t in 0..(3 * NEED_SLOTS as u64) {
+            s.put(100 + t, need(t + round));
+        }
+        for t in 0..(3 * NEED_SLOTS as u64) {
+            if let Some(n) = s.take(100 + t) {
+                assert_eq!(n, need(t + round));
+            }
+        }
+        assert!(!s.any());
+    }
+}

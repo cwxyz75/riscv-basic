@@ -7,7 +7,9 @@
 //! /proc/<pid>/status   Name, State (R running, Z exited), Pid, ExitCode
 //! /proc/<pid>/stat     `pid (name) R|Z`
 //! /proc/<pid>/cmdline  the arguments, each ended by a NUL
-//! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `job_info`)
+//! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `job_info`); CommitLimit and Committed_AS (the
+//!                       job's page limit and what it has committed: `job_info`), Cached (the cache of the session's pagers, from `memd`'s scope for the
+//!                       session: T322) and SwapTotal and SwapFree (none until `swapd`). Never more than the session's own job (UVI3).
 //! /proc/cpuinfo        one `processor : N` stanza per online hart
 //! /proc/uptime         seconds since boot, and an idle time of 0.00
 //! /proc/loadavg        `0.00 0.00 0.00 <running>/<known> <last pid>`: the averages are not measured (work item T131)
@@ -16,7 +18,8 @@
 //! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
 //! and `D<pid:u32 LE>` when it has waited for the program (the entry then goes).
 //!
-//! Handles: `ServiceFs` (the root connection), `Job` (the session job, INSPECT), `ServiceProc` (the control channel).
+//! Handles: `ServiceFs` (the root connection), `Job` (the session job, INSPECT), `ServiceProc` (the control channel), `ServiceMemd` (optional: a connection to
+//! `memd`'s scope for this session).
 #![no_std]
 #![no_main]
 
@@ -99,6 +102,10 @@ struct Conn {
 struct Procd {
     core: Core<Conn>,
     job: Option<u64>,
+    /// A connection to `memd` (the session's scope), asked synchronously for the cache and swap lines.
+    memd: Option<u64>,
+    /// The id of the last request to `memd` (a reply to an earlier one is never taken for the current).
+    memd_txid: core::cell::Cell<u32>,
     ctl: u64,
     entries: Vec<Entry>,
 }
@@ -118,6 +125,39 @@ fn parse_pid(name: &[u8]) -> Option<u32> {
 }
 
 impl Procd {
+    /// `memd`'s figures for this session, asked and answered on the spot (memd answers at once; a memd that does not within 200 ms is no memd).
+    fn memd_stat(&self) -> Option<proto::memd::Stat> {
+        let ch = self.memd?;
+        // (a late answer to an earlier call is read and dropped)
+        let mut buf = [0u8; 256];
+        while sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status
+            == 0
+        {}
+        let txid = self.memd_txid.get().wrapping_add(1).max(1);
+        self.memd_txid.set(txid);
+        let req = proto::memd::encode_request(txid, proto::memd::OP_STAT, &[]);
+        if sys::channel_write(ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
+            return None;
+        }
+        let until = sys::clock_get() + 200;
+        for _ in 0..8 {
+            let w = sys::object_wait(ch, signals::READABLE | signals::PEER_CLOSED, until);
+            if w.status != 0 {
+                return None;
+            }
+            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            if r.status != 0 {
+                return None;
+            }
+            if let Some(rep) = proto::memd::decode_reply(&buf[..r.a1]) {
+                if rep.txid == txid && rep.status == proto::memd::status::OK {
+                    return proto::memd::Stat::decode(rep.payload);
+                }
+            }
+        }
+        None
+    }
+
     fn entry(&self, pid: u32) -> Option<&Entry> {
         self.entries.iter().find(|e| e.pid == pid)
     }
@@ -194,19 +234,35 @@ impl Procd {
                 }
             }
             Node::Sys(SysFile::Meminfo) => {
-                let (total, free) = match self.job {
+                let (total, free, committed) = match self.job {
                     Some(j) => {
                         let r = sys::job_info(j, 2);
                         if r.status == 0 && r.a2 as u64 != u64::MAX {
                             let (used, limit) = (r.a1 as u64, r.a2 as u64);
-                            (limit * PAGE_KB, limit.saturating_sub(used) * PAGE_KB)
+                            (
+                                limit * PAGE_KB,
+                                limit.saturating_sub(used) * PAGE_KB,
+                                used * PAGE_KB,
+                            )
                         } else {
-                            (0, 0)
+                            (0, 0, 0)
                         }
                     }
-                    None => (0, 0),
+                    None => (0, 0, 0),
                 };
-                format!("MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\n").into_bytes()
+                // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
+                let (cached, swap_total, swap_free) = match self.memd_stat() {
+                    Some(st) => (
+                        st.cache_pages.saturating_mul(PAGE_KB),
+                        st.swap_total.saturating_mul(PAGE_KB),
+                        st.swap_free.saturating_mul(PAGE_KB),
+                    ),
+                    None => (0, 0, 0),
+                };
+                format!(
+                    "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nCommitLimit:    {total} kB\nCommitted_AS:   {committed} kB\nCached:         {cached} kB\nSwapTotal:      {swap_total} kB\nSwapFree:       {swap_free} kB\n"
+                )
+                .into_bytes()
             }
             Node::Sys(SysFile::Cpuinfo) => {
                 let n = self.job.map_or(1, |j| {
@@ -539,6 +595,8 @@ pub fn app_main() -> i32 {
     let mut d = Procd {
         core: Core::new(port, POOL, file::MAX_MESSAGE, 1, 30_000),
         job: env.handle(Role::Job),
+        memd: env.handle(Role::ServiceMemd),
+        memd_txid: core::cell::Cell::new(0),
         ctl,
         entries: Vec::new(),
     };

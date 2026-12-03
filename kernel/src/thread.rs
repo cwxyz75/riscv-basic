@@ -458,6 +458,7 @@ fn idle_mode() -> u8 {
 fn idle_main(_: usize) {
     loop {
         IDLE_SPINS.fetch_add(1, Ordering::Relaxed);
+        crate::stalldiag::idle_pass(hart());
         let was = irq::save_and_disable();
         if hart_idle_step() {
             // (a hart going offline spins until it is empty, so a late `switched` or a record in transit is noticed)
@@ -487,6 +488,49 @@ fn idle_main(_: usize) {
             irq::restore(was);
             continue;
         }
+        // (T321, OD251, the shape of OD218's batch: while the memory-pressure level is LOW or worse, an idle hart drops clean pages of pagers' VMOs, a leaf of
+        // a page index at a time, each batch under the locks it needs with a shootdown for each address space it changed, then a fresh look)
+        if kcore::reclaim::RECLAIM_PENDING.load(Ordering::Acquire)
+            && crate::ledger::PRESSURE.level() >= kcore::pressure::Level::Low
+            && kcore::reclaim::IDLE.due(now_ns())
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            let dropped = crate::user::reclaim_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::IDLE_STEPS,
+                false,
+            );
+            // (a batch that dropped nothing backs the idle harts off: the pages were aged or are in use, and doing it again at once is work for nothing)
+            kcore::reclaim::IDLE.done(now_ns(), dropped);
+            if dropped > 0 {
+                continue;
+            }
+            // (nothing dropped: the pages were aged, or are in use. Interrupts go off again and this look at the idle state goes on to the halt; the next
+            // wake takes another batch)
+            let _ = irq::save_and_disable();
+        }
+        // (T324, OD254: the same for the anonymous pages, with a swap area attached: an idle hart queues the write-out of pages nothing used, a leaf at a time)
+        if kcore::swap::SWAP_PENDING.load(Ordering::Acquire)
+            && kcore::swap::on()
+            && crate::ledger::PRESSURE.level() >= kcore::pressure::Level::Low
+            && kcore::swap::IDLE.due(now_ns())
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            let queued = crate::user::swap_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::IDLE_STEPS,
+                false,
+            );
+            kcore::swap::IDLE.done(now_ns(), queued);
+            if queued > 0 {
+                continue;
+            }
+            let _ = irq::save_and_disable();
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)
@@ -505,12 +549,14 @@ fn idle_main(_: usize) {
         if long && me.frame_cache.mirror() != 0 {
             crate::kmem::flush_frame_cache();
         }
+        crate::stalldiag::before_halt(hart(), idle_from, ev);
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);
         irq::restore(was);
@@ -1231,6 +1277,44 @@ fn starvation_report(verdict: kcore::watchdog::Verdict, tid: Tid, started: usize
         "{what} (per hart: current, queued, marked, in transit, next event: {harts}; the thread: {})",
         thread_record_text(tid)
     );
+}
+
+/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of every thread that is not
+/// idle-ready (state, deadline, park word), one line each.
+#[cold]
+#[inline(never)]
+pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
+    let sc = sched();
+    let mut v = alloc::vec::Vec::new();
+    v.push(alloc::format!(
+        "harts (current, queued, marked, in transit, next event): {}",
+        hart_states_text(started)
+    ));
+    for tid in sc.tids() {
+        if let Some(line) = sc.stall_line(tid) {
+            v.push(line);
+        }
+    }
+    v
+}
+
+/// `hart_states` in every build.
+#[cold]
+#[inline(never)]
+fn hart_states_text(started: usize) -> alloc::string::String {
+    let sc = sched();
+    let harts: alloc::vec::Vec<_> = (0..started)
+        .map(|i| {
+            (
+                sc.current_on(i),
+                sc.queued_on(i),
+                sc.resched_pending(i),
+                sc.in_transit(i),
+                sc.next_event_on(i),
+            )
+        })
+        .collect();
+    alloc::format!("{harts:?}")
 }
 
 /// The watchdog's verdict as the first words of its report.

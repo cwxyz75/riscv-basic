@@ -198,6 +198,8 @@ pub mod rights {
         pub const INTERRUPT: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0 | Self::INSPECT.0 | Self::MANAGE.0,
         );
+        /// A memory-pressure object (T320, OD236 (4)): wait for its level signals; no right to change anything.
+        pub const PRESSURE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0);
         pub const EVENT: Rights =
             Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::SIGNAL.0 | Self::WAIT.0);
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
@@ -353,6 +355,11 @@ pub mod signals {
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
     /// a job's.
     pub const NO_PROCESSES: u32 = 1 << 8;
+    /// A memory-pressure object's level (T320, OD236 (4)): exactly one of the three is set, the level the machine's free memory is at. Signal bits are
+    /// per object kind: these are a pressure object's.
+    pub const PRESSURE_NORMAL: u32 = 1 << 9;
+    pub const PRESSURE_LOW: u32 = 1 << 10;
+    pub const PRESSURE_CRITICAL: u32 = 1 << 11;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -365,6 +372,9 @@ pub mod signals {
         | STOPPED
         | SUSPENDED
         | NO_PROCESSES
+        | PRESSURE_NORMAL
+        | PRESSURE_LOW
+        | PRESSURE_CRITICAL
         | USER_MASK;
 }
 
@@ -582,6 +592,21 @@ pub mod syscall {
         FUTEX_UNLOCK_PI = 113,
         /// The debug resource (HD4): a privileged process (the one the kernel started) gets the handle that `debug_write` and `debug_stat` now need.
         DEBUG_ROOT = 114,
+        /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
+        MEMORY_PRESSURE_CREATE = 89,
+        /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
+        /// job's NONPAGED flag, and later to register a swap area; needs the root resource with MANAGE.
+        RESOURCE_SWAP = 86,
+        /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register the pager as a swap area (T324, OD254): `a0` the swap resource (MANAGE), `a1` a
+        /// pager handle (MANAGE), `a2` a VMO handle of the caller's (READ, WRITE) whose first `a3` pages, all committed, are the area's window (the kernel pins
+        /// them), `a4` the number of slots the area offers (they add to the commit limit), `a5` a job handle whose pages (and those below it) the area takes, or
+        /// 0 for every job's.
+        SWAP_ATTACH = 88,
+        /// `swap_done(pager, index, status)`: the swap pager says the request that used window page `index` is done, with `status` (0 ok) (T324, OD254).
+        /// (35: 60 was `thread_create`, retired, and no number is reused, AB5.)
+        SWAP_DONE = 35,
+        /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `a0` the swap resource (MANAGE), `a1` a job handle with SET_LIMITS.
+        JOB_SET_NONPAGED = 87,
         /// Choose how a wake picks a hart (PM4): `a0` the root resource (MANAGE), `a1` the policy, 0 spread or 1 pack.
         SYSTEM_SET_PLACEMENT = 115,
         /// Take a hart out of the scheduler or bring it back (PM1): `a0` the root resource (MANAGE), `a1` the hart's index, `a2` 1 online or 0 offline.
@@ -626,6 +651,23 @@ pub mod syscall {
 }
 
 /// Pagers (MM9, KERNEL-V1-SPEC 4.4): the request message on a pager's channel.
+/// The swap pager's side of the swap interface (T324, OD254; SYSCALLS.md `swap_attach`).
+pub mod swap {
+    /// A request: five little-endian words (kind, window page index, slot, byte length 4096, reserved 0) on the channel of the pager the area was registered
+    /// with. The page of the area's window VMO at `index * 4096` is the page of the request.
+    pub const REQUEST_BYTES: usize = 40;
+    /// Write the window page to the slot (the kernel copied the page in before it sent the request).
+    pub const WRITE: u64 = 1;
+    /// Read the slot into the window page (the kernel copies it out when `swap_done` says it is read).
+    pub const READ: u64 = 2;
+    /// The most pages a window holds (and the most requests in flight on an area).
+    pub const WINDOW_MAX: u64 = 64;
+    /// The most slots an area offers.
+    pub const SLOTS_MAX: u64 = 1 << 22;
+    /// The most areas at once.
+    pub const AREAS_MAX: u64 = 8;
+}
+
 pub mod pager {
     /// A request: five little-endian words (key, byte offset, byte length, kind, reserved 0).
     pub const REQUEST_BYTES: usize = 40;

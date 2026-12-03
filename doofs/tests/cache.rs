@@ -619,6 +619,42 @@ fn only_the_oldest_pages_are_dropped_to_stay_within_the_cap() {
 }
 
 #[test]
+fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
+    // T322: `memd` asks a pager to trim; the pager drops down to a target, never below what the kernel keeps
+    let (mut f, id, data) = setup(20 * 4096);
+    let mut k = Kernel::default();
+    let mut c = Cache::new(100, 10);
+    c.open(&mut k, id, 20 * 4096, QUOTA).unwrap();
+    for page in 0..20 {
+        assert_eq!(
+            read_page(&mut c, &mut k, &mut f, id, page),
+            Some(expect(&data, page))
+        );
+    }
+    assert_eq!(c.resident(), 20);
+    c.trim_to(&mut k, 10);
+    assert_eq!(c.resident(), 10);
+    assert_eq!(c.held(id), (10..20).collect::<Vec<_>>(), "the oldest went");
+    assert_eq!(k.vmos[&id].data.len(), 10, "and the kernel's count agrees");
+    // a target above what is held changes nothing
+    c.trim_to(&mut k, 50);
+    assert_eq!(c.resident(), 10);
+    // a dirty page stays whatever the target: the rest go
+    c.set_writable(id);
+    k.store(id, 15, 0, 0xee);
+    c.trim_to(&mut k, 0);
+    assert_eq!(c.held(id), vec![15], "only the dirty page is left");
+    assert_eq!(c.resident(), 1);
+    assert_eq!(k.state(id, 15), Some(St::Dirty));
+    // the cap itself is untouched, and what was dropped is asked for again
+    assert_eq!(c.cap(), 100);
+    assert_eq!(
+        read_page(&mut c, &mut k, &mut f, id, 3),
+        Some(expect(&data, 3))
+    );
+}
+
+#[test]
 fn the_cap_is_shared_by_every_file() {
     let mut f = fs(2000);
     let mut k = Kernel::default();

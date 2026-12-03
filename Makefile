@@ -165,7 +165,7 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_concurrency --test pager_writeback_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_concurrency --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
@@ -181,7 +181,7 @@ os-models:
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := shootdown_model io_frames record_bytes family_calls
+MIRI_KSYS_3 := shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance
@@ -327,9 +327,11 @@ os-boot-test-main: kernel
 
 # Only the fail-demo kernel: the check that the harness still sees a failure (CI runs it when the harness changed; the
 # normal kernel was just booted by the smoke run).
-# (the deliberate failure is a kernel test that runs in every shard, so the short one is enough to prove the harness sees it)
+# (the deliberate failure is a kernel test that runs in every shard, so the fast kernel-only boot (`k`, `kfast`: the `slow` tests of
+# `init/ktests.txt` are skipped) is enough to prove the harness sees it; shard b ran the swap tests, which take minutes in this
+# unoptimised kernel and went silent for longer than the stall limit)
 os-boot-test-fail-demo: kernel
-	OS_SHARD=b python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
+	OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
 
 os-boot-test-rr: kernel
 	python3 scripts/os_boot_test.py --rr $(OS_RR_ELF)

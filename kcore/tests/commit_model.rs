@@ -410,6 +410,78 @@ fn memory_charged_to_a_job_cannot_be_used_up_by_another_job_and_a_refusal_is_at_
     assert_eq!(w.jobs.commit_room(), 0);
 }
 
+/// T324 (OD254): the attached swap slots are commit. A full machine refuses a create at the call; with an area attached the limit is the machine's plus its slots, so
+/// a create the RAM alone could not back is accepted, up to the slots and not past them (and a job's own limit still says QUOTA first); a dead area takes its
+/// slots off the limit again (usage above it is not an error, and later charges fail until it is back under), and a second area adds its own.
+#[test]
+fn attached_swap_slots_are_commit_and_a_dead_area_takes_them_off_again() {
+    let mut w = World::new();
+    let base = LIMIT + grant_for(150) + grant_for(110);
+    w.jobs.set_commit_limit(base);
+    let a = w
+        .vmos
+        .create_with(&mut w.jobs, 150, w.job_ids[0], false)
+        .unwrap();
+    let b = w
+        .vmos
+        .create_with(&mut w.jobs, 110, w.job_ids[1], false)
+        .unwrap();
+    assert_eq!(w.jobs.commit_room(), 0);
+    assert_eq!(
+        w.vmos.create_with(&mut w.jobs, 40, w.job_ids[1], false),
+        Err(VmoError::NoMemory),
+        "the full machine refuses at the call"
+    );
+    assert_eq!(w.jobs.swap_attach(1, 60, None), kcore::job::SwapAttach::Ok);
+    assert_eq!(w.jobs.commit_limit(), base + 60, "the slots are commit");
+    let c = w
+        .vmos
+        .create_with(&mut w.jobs, 40, w.job_ids[1], false)
+        .expect("a commit the RAM could not back, the slots can");
+    // (20 pages of room are left: 30 are too many, and the job has the quota for them)
+    assert_eq!(
+        w.vmos.create_with(&mut w.jobs, 30, w.job_ids[1], false),
+        Err(VmoError::NoMemory),
+        "not past the slots"
+    );
+    assert_eq!(
+        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[0], false),
+        Err(VmoError::Quota),
+        "a job's own limit says QUOTA first"
+    );
+    // a second area adds its own, and a refused attach adds nothing
+    assert_eq!(
+        w.jobs.swap_attach(2, 0, None),
+        kcore::job::SwapAttach::Invalid
+    );
+    assert_eq!(w.jobs.commit_limit(), base + 60);
+    assert_eq!(w.jobs.swap_attach(2, 30, None), kcore::job::SwapAttach::Ok);
+    assert_eq!(w.jobs.commit_limit(), base + 90);
+    // the first area dies: its slots are off the limit, the usage above it stays, and a charge fails until the usage is back under
+    w.jobs.swap_kill(1);
+    assert_eq!(w.jobs.commit_limit(), base + 30);
+    assert_eq!(
+        w.vmos.create_with(&mut w.jobs, 1, w.job_ids[1], false),
+        Err(VmoError::NoMemory),
+        "over the limit: later charges fail"
+    );
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+    w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+    w.heap_safe_point();
+    let d = w
+        .vmos
+        .create_with(&mut w.jobs, 20, w.job_ids[1], false)
+        .expect("back under the limit, with the second area's slots");
+    for id in [a, b, d] {
+        assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, id), Ok(()));
+    }
+    w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+    w.heap_safe_point();
+    w.jobs.swap_kill(2);
+    assert_eq!(w.jobs.commit_limit(), base);
+    assert_eq!(w.jobs.committed(), 0, "nothing is left charged");
+}
+
 #[test]
 fn a_touch_of_an_uncommitted_reserve_page_is_a_fault_that_ends_the_process_and_a_decommit_gives_the_charge_back(
 ) {

@@ -129,6 +129,12 @@ pub enum Role {
     /// the holder do no more than the shell's own connections do; it is the source from which the shell derives the program's
     /// connections to that server, so that all of them are in one account.
     FsRoot = 55,
+    /// A connection to `memd` (T322, `proto::memd`): a client's end (a pager that takes trim notices, a reader of the scope's memory figures).
+    ServiceMemd = 56,
+    /// `memd`'s end of the control channel `init` holds the other end of: the only channel that may mark a job `oom: kill`.
+    MemdControl = 57,
+    /// The attach channel between the session manager and `memd` (both ends hold this role): the manager opens each session's scope on it.
+    MemdAttach = 58,
 }
 
 /// The queues a driver's startup message can name an interrupt for.
@@ -216,6 +222,9 @@ impl Role {
             53 => Role::DeviceDomain,
             54 => Role::BlkQueueDma,
             55 => Role::FsRoot,
+            56 => Role::ServiceMemd,
+            57 => Role::MemdControl,
+            58 => Role::MemdAttach,
             _ => return None,
         })
     }

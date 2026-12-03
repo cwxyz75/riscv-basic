@@ -283,6 +283,10 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     {
         return fail(Status::InvalidArgs);
     }
+    // (T324: a swap area's pager supplies swap pages only: a VMO made over it could never be served)
+    if c.mem.jobs().swap_is_area(pager) {
+        return fail(Status::BadState);
+    }
     let f = match c.mem.fresh() {
         Ok(f) => f,
         Err(e) => return fail(e),

@@ -58,6 +58,7 @@ pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let r = match n {
         nr::JOB_INFO => job_info(a, c),
         nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS => job_set(n, a, c).map(|()| (None, None)),
+        nr::JOB_SET_NONPAGED => job_set_nonpaged(a, c).map(|()| (None, None)),
         // (not reached: see above)
         _ => Err(Status::BadSyscall),
     };
@@ -123,6 +124,16 @@ fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
     }
 }
 
+/// `job_set_nonpaged(swap, job)` (T323, OD253): set the job's NONPAGED flag. `swap` must be a swap resource handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
+/// ACCESS_DENIED: the root resource is not one), `job` a job handle with SET_LIMITS. The flag is the job's own and is never cleared; a job is NONPAGED
+/// while it or any ancestor has it set. The handles are checked in that order, and nothing changes on an error; setting it again changes nothing.
+#[inline(never)]
+fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
+    ipc::swap_of(c.o.objs, c.o.handles, Handle(a[0]))?;
+    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[1]), Rights::SET_LIMITS)?;
+    c.jobs.set_nonpaged(job).map_err(job_status)
+}
+
 /// `job_set_limits(job, limits_ptr)`: the handle is checked before the record is read (BAD_HANDLE before a bad pointer).
 #[inline(never)]
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
@@ -132,7 +143,7 @@ fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), St
 }
 
 /// `job_info(job, which) -> used, limit` for `which` 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes (everything in the job and
-/// below it), 14 the pages of LARGE VMOs (T318), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
+/// below it), 14 the pages of LARGE VMOs (T318), 15 NONPAGED (T323), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
 /// Needs INSPECT.
 #[inline(never)]
 fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64>), Status> {
@@ -151,6 +162,14 @@ fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64
         8 => Resource::KernelBytes,
         // 14 (T318): the pages of LARGE VMOs the job and those below it hold, and the job's own limit
         14 => Resource::LargePages,
+        // 15 (T323): NONPAGED: `used` 1 when the job is NONPAGED (its own flag or an ancestor's), `limit` 1 when it is its own flag
+        15 => {
+            let own = c.jobs.is_nonpaged_own(job);
+            return Ok((
+                Some(u64::from(c.jobs.is_nonpaged(job))),
+                Some(u64::from(own)),
+            ));
+        }
         _ => return job_info_other(a[1], job, c),
     };
     let (used, limit) = reading(c.jobs, job, res)?;

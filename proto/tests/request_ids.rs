@@ -3,7 +3,7 @@
 //! before the decoder runs.
 
 use proto::retry::{self, Retry};
-use proto::{blk, clock, console, devmgr, file, launch, net, random, spawn};
+use proto::{blk, clock, console, devmgr, file, launch, memd, net, random, spawn};
 
 type Table = (&'static str, &'static [(&'static str, u16, Retry)]);
 
@@ -19,6 +19,7 @@ fn tables() -> Vec<Table> {
         ("console::term", console::term::REQUESTS),
         ("clock", clock::REQUESTS),
         ("random", random::REQUESTS),
+        ("memd", memd::REQUESTS),
     ]
 }
 
@@ -54,7 +55,7 @@ fn msg(txid: u32, op: u16, rest: &[u8]) -> Vec<u8> {
 #[test]
 fn a_key_tracks_exactly_the_requests_that_need_an_id() {
     type KeyFn = fn(&[u8]) -> Option<retry::Key>;
-    let keyed: [(&str, KeyFn); 7] = [
+    let keyed: [(&str, KeyFn); 8] = [
         ("file", file::request_key),
         ("net", net::request_key),
         ("devmgr", devmgr::request_key),
@@ -62,6 +63,7 @@ fn a_key_tracks_exactly_the_requests_that_need_an_id() {
         ("spawn", spawn::request_key),
         ("console", console::request_key),
         ("console::term", console::term::request_key),
+        ("memd", memd::request_key),
     ];
     for (module, key_of) in keyed {
         let table = tables().into_iter().find(|t| t.0 == module).unwrap().1;

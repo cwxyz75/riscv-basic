@@ -122,6 +122,10 @@ fn build_lib(mem: &mut dyn MemAccess<kmem::DirectMap>) {
                 .vmos
                 .frame(id, 0)
                 .expect("the data page's frame, just written");
+            // (T324: and pinned, so that the swap sweep never takes the page and leaves this address pointing into a free frame)
+            k.mm.db
+                .pin(pfn)
+                .expect("the data page's frame can be pinned");
             let word = kmem::direct_base() + (pfn << 12) + (libsys::page::HARTS_ONLINE * 8) as u64;
             HARTS_ONLINE_WORD.store(word, Ordering::SeqCst);
             // (and the count again, after the address is published: a hart that changed between the page's write and the store above

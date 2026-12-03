@@ -30,6 +30,31 @@ pub fn app_main() -> i32 {
     }
     drop(big);
     let arg1 = env.startup.args.get(1).map(|a| a.as_slice());
+    if arg1 == Some(b"commit") {
+        // (T322) `hello commit <pages>`: commit that many pages of its job's memory (the VMOs are charged whole and take no frame until touched), say how
+        // many it got on STDOUT, and hold them until it is ended: the hog `memd`'s test marks, or does not.
+        let want: u64 = env
+            .startup
+            .args
+            .get(2)
+            .and_then(|a| core::str::from_utf8(a).ok())
+            .and_then(|a| a.parse().ok())
+            .unwrap_or(0);
+        let (mut got, mut chunk) = (0u64, want.min(1 << 16));
+        while got < want && chunk > 0 {
+            let n = chunk.min(want - got);
+            if rt::sys::vmo_create(n).status == 0 {
+                got += n;
+            } else {
+                chunk /= 2;
+            }
+        }
+        let line = alloc::format!("committed {got}\n");
+        let _ = io::write_all(stdout, line.as_bytes());
+        loop {
+            io::nap(50);
+        }
+    }
     if arg1 == Some(b"hog") || arg1 == Some(b"trim") {
         if arg1 == Some(b"trim") {
             // (T207 PR 5) the heap gives memory back: three rounds of 32 MiB made and freed, and then the cap is still a clean failure

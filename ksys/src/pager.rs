@@ -22,7 +22,7 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy => Status::ShouldWait,
+        VmoError::Busy | VmoError::NeedPager => Status::ShouldWait,
         _ => Status::InvalidArgs,
     }
 }
@@ -255,12 +255,18 @@ pub fn pager_fail<M: PhysMem>(
 }
 
 /// The last handle to a pager was closed: the waits for its pages fail, and the kernel's end of its channel goes.
-pub fn pager_destroyed(us: &mut UserState, id: u64) {
-    us.pagers.destroy(id);
+pub fn pager_destroyed<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, id: u64) {
+    pager_gone(us, mem, id);
     if let Some(h) = us.pager_ends.remove(&id) {
         let UserState { objs, ktable, .. } = us;
         let _ = ktable.close(objs, h);
     }
+}
+
+/// A pager is dead: the waits for its pages fail, and if it was a swap area (T324) its I/O is undone and its window unpinned (`swap::swap_died`).
+fn pager_gone<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
+    us.pagers.destroy(pager);
+    crate::swap::swap_died(us, mem, pager);
 }
 
 /// Write the requests of `pager` that have not been written yet (its channel was full), oldest first, until one does not fit. Returns the
@@ -269,6 +275,10 @@ pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, p
     let Some(&end) = us.pager_ends.get(&pager) else {
         return;
     };
+    if us.swap.is_area(pager) {
+        swap_flush(us, mem, pager, end);
+        return;
+    }
     loop {
         let Some(r) = us.pagers.unsent(pager) else {
             return;
@@ -284,7 +294,7 @@ pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, p
             continue;
         };
         if ipc::channel_peer_closed(objs, ktable, end) {
-            pagers.destroy(pager);
+            pager_gone(us, mem, pager);
             return;
         }
         let mut msg = Vec::new();
@@ -299,6 +309,125 @@ pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, p
     }
 }
 
+/// `pager_flush` of a swap area (T324): the requests built and not yet written go on the channel (lowest window page first), then the reads that were
+/// waiting for a window page or a frame are begun, until something does not fit.
+#[inline(never)]
+fn swap_flush<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    area: u64,
+    end: abi::Handle,
+) {
+    // (bounded: each pass of the loop writes a request, begins a read or ends one request of `Pagers::unsent`, and the window holds a bounded number)
+    for _ in 0..abi::swap::WINDOW_MAX.saturating_mul(4).saturating_add(64) {
+        if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
+            pager_gone(us, mem, area);
+            return;
+        }
+        if us.swap.unsent(area).is_some() {
+            if !swap_write_request(us, mem, area, end) {
+                return;
+            }
+            continue;
+        }
+        if !swap_begin_read(us, mem, area) {
+            return;
+        }
+    }
+}
+
+/// One request built and not yet written goes on the area's channel. False when it did not fit (it stays queued, and the next flush tries again).
+#[inline(never)]
+fn swap_write_request<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    area: u64,
+    end: abi::Handle,
+) -> bool {
+    let Some((idx, io)) = us.swap.unsent(area) else {
+        return true;
+    };
+    let kind = match io.kind {
+        kcore::swap::Kind::Write => abi::swap::WRITE,
+        kcore::swap::Kind::Read => abi::swap::READ,
+    };
+    let local = io.slot & ((1u64 << kcore::job::SWAP_AREA_SHIFT) - 1);
+    // (on the stack: the request is built where the machine may be out of frames)
+    let msg = request_bytes([kind, idx as u64, local, 4096, 0]);
+    if write_request(us, mem, end, &msg) {
+        us.swap.mark_sent(area, idx);
+        true
+    } else {
+        // (full, or the pager's job has no room for the message)
+        false
+    }
+}
+
+/// A swap request's five words as the bytes of the message (little-endian).
+#[inline(never)]
+fn request_bytes(words: [u64; 5]) -> [u8; 40] {
+    let mut msg = [0u8; 40];
+    for (i, w) in words.iter().enumerate() {
+        let at = i.saturating_mul(8);
+        if let Some(dst) = msg.get_mut(at..at.saturating_add(8)) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    msg
+}
+
+/// The request goes on the area's channel: whether it was written.
+#[inline(never)]
+fn write_request<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    end: abi::Handle,
+    msg: &[u8; 40],
+) -> bool {
+    let UserState { objs, ktable, .. } = us;
+    ipc::channel_write_in(objs, ktable, end, msg, &[], mem.jobs()).is_ok()
+}
+
+/// The next wait for a page that is out on swap (or for room) begins its read. False when there is none or it must wait (no window page, no frame, the area
+/// died).
+#[inline(never)]
+fn swap_begin_read<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, area: u64) -> bool {
+    let Some(r) = us.pagers.unsent(area) else {
+        return false;
+    };
+    if r.vmo == kcore::swap::ROOM_VMO {
+        us.pagers.sent(area); // (a wait for room has nothing to send: a write that completes ends it)
+        return true;
+    }
+    let need = PagerNeed {
+        pager: area,
+        vmo: r.vmo,
+        page: r.page,
+    };
+    match kcore::swap::in_begin(mem, &mut us.swap, need) {
+        kcore::swap::Fetch::Started(_) | kcore::swap::Fetch::Joined => {
+            us.pagers.sent(area);
+            true
+        }
+        kcore::swap::Fetch::Gone => {
+            us.pagers.sent(area);
+            if mem.fam(r.vmo).vmos.still_needed(need) {
+                // (a page of a pager's VMO made over this pager, which is a swap area: nothing here can supply it)
+                us.pagers.fail(area, r.vmo, r.page, 1, Status::BadState);
+            } else {
+                // (the page is back, or its VMO went: the waiters look again)
+                us.pagers.supply(area, r.vmo, r.page, 1);
+            }
+            true
+        }
+        kcore::swap::Fetch::Dead => {
+            pager_gone(us, mem, area);
+            false
+        }
+        kcore::swap::Fetch::NoWindow | kcore::swap::Fetch::NoFrame => false,
+    }
+}
+
 /// A thread is about to wait for `need`: register it and queue the request (once per page, however many wait). `Err` when the pager is gone
 /// (the access fails). Returns the threads to wake (if writing the request found the pager's channel closed, that includes this one).
 pub fn pager_wait_begin<M: PhysMem>(
@@ -307,14 +436,31 @@ pub fn pager_wait_begin<M: PhysMem>(
     tid: Tid,
     need: PagerNeed,
 ) -> Result<(), Status> {
-    // (a page supplied since the call found it missing, or a VMO that is gone, is nothing to wait for)
-    if !mem.fam(need.vmo).vmos.still_needed(need) {
+    // (T324: a wait for room, or for a page that is out on swap: the area's own checks)
+    if need.vmo == kcore::swap::ROOM_VMO {
+        crate::swap::room_check(us, need.pager)?;
+    } else if us.swap.is_area(need.pager) {
+        if !us.swap.alive(need.pager) {
+            return Err(Status::PeerClosed);
+        }
+        if mem.fam(need.vmo).vmos.swap_still_needed(need).is_none() {
+            if mem.fam(need.vmo).vmos.still_needed(need) {
+                // (a page of a pager's VMO whose pager is a swap area: the area supplies swap pages only)
+                return Err(Status::BadState);
+            }
+            return Ok(());
+        }
+    } else if mem.fam(need.vmo).vmos.swap_still_needed(need).is_some() {
+        // (a page out on an area that is gone: its pager died and the area was removed with its last slot's pages still here)
+        return Err(Status::PeerClosed);
+    } else if !mem.fam(need.vmo).vmos.still_needed(need) {
+        // (a page supplied since the call found it missing, or a VMO that is gone, is nothing to wait for)
         return Ok(());
     }
     // a pager whose channel has no reader is dead, whether or not it has anything to write
     if let Some(&end) = us.pager_ends.get(&need.pager) {
         if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
-            us.pagers.destroy(need.pager);
+            pager_gone(us, mem, need.pager);
             return Err(Status::PeerClosed);
         }
     }
@@ -325,23 +471,26 @@ pub fn pager_wait_begin<M: PhysMem>(
 
 /// The request channel of a pager lost its reader (its user end's last handle went): the pager is dead and every wait for its pages fails.
 /// The kernel calls this after objects were destroyed; an empty table costs one test.
-pub fn reap_closed_channels(us: &mut UserState) {
+pub fn reap_closed_channels<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
     if us.pager_ends.is_empty() {
         return;
     }
-    let UserState {
-        objs,
-        ktable,
-        pager_ends,
-        pagers,
-        ..
-    } = us;
-    while let Some(p) = pager_ends
-        .iter()
-        .find(|(p, h)| pagers.exists(**p) && ipc::channel_peer_closed(objs, ktable, **h))
-        .map(|(p, _)| *p)
-    {
-        pagers.destroy(p);
+    loop {
+        let UserState {
+            objs,
+            ktable,
+            pager_ends,
+            pagers,
+            ..
+        } = &*us;
+        let Some(p) = pager_ends
+            .iter()
+            .find(|(p, h)| pagers.exists(**p) && ipc::channel_peer_closed(objs, ktable, **h))
+            .map(|(p, _)| *p)
+        else {
+            return;
+        };
+        pager_gone(us, mem, p);
     }
 }
 

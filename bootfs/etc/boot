@@ -1,2 +1,4 @@
 # the boot manifest (UV5a): a development image enables autologin; a real one does not
 autologin=on
+# `oom=kill:programs` (absent: nothing is marked) makes `memd` end the programs of a session when memory is critical, the largest first, one at a time (T322, OD252):
+# a development image's choice. Ending the job zeroes its limits, so a session whose programs were ended cannot start new ones until it is restarted.

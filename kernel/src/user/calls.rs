@@ -24,6 +24,8 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::JOB_ROOT
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
+        | nr::MEMORY_PRESSURE_CREATE
+        | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
@@ -62,6 +64,8 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
         nr::PAGER_CREATE => pager_create_call(),
         nr::PAGER_SUPPLY => pager_supply_call(a),
         nr::PAGER_FAIL => pager_fail_call(a),
+        nr::SWAP_ATTACH => swap_attach_call(a),
+        nr::SWAP_DONE => swap_done_call(a),
         nr::PAGER_QUERY_DIRTY => pager_query_dirty_call(a),
         nr::PAGER_WRITEBACK_BEGIN => pager_writeback_begin_call(a),
         nr::PAGER_WRITEBACK_DONE => pager_writeback_done_call(a),
@@ -270,6 +274,261 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     });
     super::waits::wake_pager_waiters();
     kept
+}
+
+/// One section of the reclaim sweep (T321) under the locks it needs: the object lock, the memory locks, and the address space of process `own` if there is
+/// one. The sweep has no caller (the idle loop runs it; a call that was refused memory runs it with nothing held), so none of its parts needs `me`.
+#[inline(never)]
+fn reclaim_section<R>(
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    locked_state(|s| reclaim_in(s, own, f))
+}
+
+/// `reclaim_section` inside a hold of the object lock the caller has (the drop of a run is one hold: see `reclaim_drop`).
+#[inline(never)]
+fn reclaim_in<R>(
+    s: &mut UserState,
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    let mut machine = KernelMachine::default();
+    let _as = match own {
+        Some(pid) => AsLocks::one(s, pid),
+        None => AsLocks::none(),
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        me: 0,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    f(&mut ctx)
+}
+
+/// One step of the reclaim sweep (T321, `ksys::reclaim`): pick a leaf of a pager's VMO, take the accessed flag from the mappings of the pages it ages and
+/// names, and drop the run of victims that no mapping showed used. Each part is a section of its own with nothing held between them (K5). Returns the pages
+/// dropped, `None` when no family is due. A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_step() -> Option<u64> {
+    let mut step = match reclaim_section(None, ksys::reclaim::reclaim_pick) {
+        ksys::reclaim::Picked::Nothing => return None,
+        ksys::reclaim::Picked::Drained => return Some(0),
+        ksys::reclaim::Picked::Step(st) => st,
+    };
+    while let Some(owner) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &step)) {
+        reclaim_section(Some(owner), |c| {
+            ksys::reclaim::reclaim_age_owner(c, &mut step, owner)
+        });
+    }
+    if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
+        return Some(0);
+    }
+    // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
+    // supply and a mapping of the VMO would answer SHOULD_WAIT until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    Some(locked_state(|s| reclaim_drop(s, &step)))
+}
+
+/// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
+/// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
+#[inline(never)]
+fn reclaim_drop(s: &mut UserState, step: &ksys::reclaim::Step) -> u64 {
+    let Some(call) = reclaim_in(s, None, |c| ksys::reclaim::reclaim_begin(c, step)) else {
+        return 0;
+    };
+    let mut dropped = 0u64;
+    let mut ok = true;
+    let mut batch = ksys::RangeBatch::EMPTY;
+    loop {
+        if reclaim_in(s, None, |c| ksys::vmo_range_take(c, call, &mut batch)).is_err() {
+            ok = false;
+            break;
+        }
+        reclaim_unmap_all(s, call, &mut batch);
+        dropped = dropped.saturating_add(batch.pages());
+        let done = reclaim_in(s, None, |c| {
+            ksys::vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch)
+        });
+        match done {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    reclaim_in(s, None, |c| {
+        ksys::reclaim::reclaim_end(c, call, dropped, ok)
+    });
+    dropped
+}
+
+/// Part B of the drop (`reclaim_drop`): every process that maps the pages taken has them cleared, one address space at a time, and the harts that ran it are
+/// shot down. A frame of its own (KT13).
+#[inline(never)]
+fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
+    while let Some(owner) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
+        reclaim_in(s, Some(owner), |c| {
+            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, call, batch, owner)
+        });
+    }
+}
+
+/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
+/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
+pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
+    assert!(
+        !crate::bkl::holds(),
+        "reclaim_pass entered with the big lock held"
+    );
+    let (mut dropped, mut steps) = (0u64, 0u64);
+    kcore::reclaim::note_pass();
+    while dropped < want && steps < max_steps {
+        steps = steps.saturating_add(1);
+        match reclaim_step() {
+            None => break,
+            Some(n) => dropped = dropped.saturating_add(n),
+        }
+        if switch && dropped < want && steps < max_steps {
+            irq::without(|| {});
+        }
+    }
+    dropped
+}
+
+/// One step of the swap-out sweep (T324, `ksys::swap`): pick a leaf of an anonymous VMO, take the accessed flag from the mappings of the pages it ages and
+/// names, and write out the run of victims that no mapping showed used, a page at a time. Each part is a section of its own with nothing held between them
+/// (K5). Returns the pages whose write was queued, `None` when no family is due. A frame of its own (KT13).
+#[inline(never)]
+fn swap_step() -> Option<u64> {
+    let mut step = match reclaim_section(None, ksys::swap::swap_pick) {
+        ksys::reclaim::Picked::Nothing => return None,
+        ksys::reclaim::Picked::Drained => return Some(0),
+        ksys::reclaim::Picked::Step(st) => st,
+    };
+    while let Some(owner) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &step)) {
+        reclaim_section(Some(owner), |c| {
+            ksys::reclaim::reclaim_age_owner(c, &mut step, owner)
+        });
+    }
+    let Some((first, end)) = reclaim_section(None, |c| ksys::swap::swap_settle(c, &step)) else {
+        return Some(0);
+    };
+    let vmo = step.pick.vmo;
+    let mut staged = 0u64;
+    let mut page = first;
+    while page < end {
+        match swap_out_page(vmo, page) {
+            kcore::swap::Stage::Staged { .. } => staged = staged.saturating_add(1),
+            kcore::swap::Stage::GivenUp => {}
+            // (no window page or no slot: the rest of the run waits for an answer)
+            kcore::swap::Stage::Full => break,
+        }
+        page = page.saturating_add(1);
+    }
+    if staged > 0 {
+        // (the requests go on the pagers' channels, and a pager found dead ends its waits)
+        locked_state(|s| ksys::swap::swap_flush_all(s, &mut crate::vmofam::Session::local()));
+        super::waits::wake_pager_waiters();
+    }
+    Some(staged)
+}
+
+/// The write-out of one page (T324): begin (the page is in transit, its frame pinned), take every mapping of it away one address space at a time with the
+/// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
+#[inline(never)]
+fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
+    let Some(pfn) = reclaim_section(None, |c| ksys::swap::swap_out_begin(c, vmo, page)) else {
+        return kcore::swap::Stage::GivenUp;
+    };
+    let bound = reclaim_section(None, |c| ksys::swap::swap_unmap_bound(c, vmo));
+    let mut cursor = 0u64;
+    while let Some(owner) =
+        reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, cursor, bound))
+    {
+        reclaim_section(Some(owner), |c| {
+            ksys::swap::swap_unmap_owner(c, vmo, page, owner)
+        });
+        cursor = owner;
+    }
+    locked_state(|s| {
+        let _as = AsLocks::none();
+        ksys::swap::swap_out_stage(s, &mut crate::vmofam::Session::local(), vmo, page, pfn)
+    })
+}
+
+/// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due. `switch`: a
+/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages queued. Call with no lock held.
+pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+    assert!(
+        !crate::bkl::holds(),
+        "swap_pass entered with the big lock held"
+    );
+    let (mut staged, mut steps) = (0u64, 0u64);
+    while staged < want && steps < max_steps {
+        steps = steps.saturating_add(1);
+        match swap_step() {
+            None => break,
+            Some(n) => staged = staged.saturating_add(n),
+        }
+        if switch && staged < want && steps < max_steps {
+            irq::without(|| {});
+        }
+    }
+    staged
+}
+
+/// The most times a thread that found the machine out of frames makes room and tries again (each try is one write that completed, or one pass that queued
+/// writes: a bound that is never reached by a machine whose swap pager answers).
+pub(crate) const SWAP_RETRIES: u32 = 1 << 16;
+
+/// A thread found the machine out of frames (T324, OD254) and the reclaim of clean pages gave it none: with swap attached, queue write-outs and wait for one to
+/// complete. `want` is the frames it lacks, `in_call` whether the wait is that of a call (a call's wait ends on an interrupt). True when it is worth trying
+/// again: a write completed, or one was queued and had completed by the time the wait began. False when nothing can come of it: no swap, no page to write,
+/// nothing in flight, or the area died. Nothing is held.
+pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
+    assert!(
+        !crate::bkl::holds(),
+        "swap_make_room entered with the big lock held"
+    );
+    if !kcore::swap::on() || irq::without(super::lifecycle::killed_now).is_some() {
+        return false;
+    }
+    // (a thread of a NONPAGED job is the swap service or what it waits on: the room it would wait for is made by the service's own answers, and it would wait for
+    // itself)
+    if any_state(|s| {
+        caller_pid(s)
+            .ok()
+            .and_then(|pid| s.procs.get(&pid).map(|p| p.job))
+            .is_some_and(|j| crate::kmem::jobs().jobs().is_nonpaged(j))
+    }) {
+        return false;
+    }
+    let staged = swap_pass(
+        want.clamp(1, kcore::reclaim::PASS_MAX_PAGES),
+        kcore::reclaim::PASS_MAX_STEPS,
+        true,
+    );
+    let Some(area) = any_state(|s| ksys::swap::room_area(s)) else {
+        return false;
+    };
+    let need = kcore::aspace::PagerNeed {
+        pager: area,
+        vmo: kcore::swap::ROOM_VMO,
+        page: 0,
+    };
+    match super::waits::pager_wait(need, in_call) {
+        Ok(()) => true,
+        // (nothing was in flight: the pages queued were answered already, or none could be queued)
+        Err(Status::NoMemory) => staged > 0,
+        // (the area died, or the caller was killed or interrupted: no more waits)
+        Err(_) => false,
+    }
 }
 
 /// One section of a chunked `vmo_create` of a LARGE VMO (T318) under the locks it needs (the object lock and the memory locks): `must` is false for the
@@ -1200,6 +1459,35 @@ pub(super) fn pager_fail_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         ksys::pager::pager_fail(s, &mut crate::vmofam::Session::call(), me, a)
+            .map_err(|e| (e, None, None))?;
+        Ok((None, None))
+    });
+    super::waits::wake_pager_waiters();
+    r
+}
+
+/// `swap_attach(swap, pager, window, window_pages, slots, scope)` (T324, OD254): register a pager as a swap area. Every family is marked due for the swap-out
+/// sweep afterwards (the pages it already has are candidates now).
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn swap_attach_call(a: [u64; 6]) -> Reply {
+    let r = locked_state(|s| -> Reply {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        ksys::swap::swap_attach(s, &mut crate::vmofam::Session::call(), me, a)
+            .map_err(|e| (e, None, None))?;
+        Ok((None, None))
+    });
+    if r.is_ok() {
+        crate::vmofam::swap_mark_all_due();
+    }
+    r
+}
+
+/// `swap_done(pager, index, status)` (T324, OD254): the swap pager's answer to a request. The threads it ends the waits of are woken.
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
+pub(super) fn swap_done_call(a: [u64; 6]) -> Reply {
+    let r = locked_state(|s| -> Reply {
+        let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        ksys::swap::swap_done(s, &mut crate::vmofam::Session::call(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((None, None))
     });

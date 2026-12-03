@@ -241,6 +241,12 @@ fn start(
         handles.push(c.ch);
         roles.push((Role::ServiceRegistry, handles.len() as u32 - 1));
     }
+    // a connection to `memd` (T322, `/svc/memd` of the session's registry), if there is one: the server registers its cache as a pager and trims it
+    // when memory is short
+    if let Ok(m) = reg.open(b"memd", 0, proto::file::rights::READ) {
+        handles.push(m.ch);
+        roles.push((Role::ServiceMemd, handles.len() as u32 - 1));
+    }
     let mut names: Vec<String> = alloc::vec![format!("vol-uuid-{}", v.uuid_hex)];
     if let Some(n) = &v.name {
         names.push(format!("vol-{n}"));

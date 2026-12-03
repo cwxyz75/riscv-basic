@@ -259,6 +259,16 @@ struct Conn {
     is_dir: bool,
     /// A listener channel the registry forwards opens of the published volume to (not a client connection).
     listener: bool,
+    /// The connection to `memd` (T322): its notices ask for a trim, its replies are not looked at.
+    memd: bool,
+}
+
+/// What `fsd` knows of `memd`: the connection's key and what it last reported.
+struct Memd {
+    key: u64,
+    reported: usize,
+    last_report: u64,
+    txid: u32,
 }
 
 struct Server {
@@ -279,7 +289,12 @@ struct Server {
     link_stop: Option<(usize, Vec<u8>)>,
     wall_offset: u64,
     next_wall_sync: u64,
+    /// The memory policy (T322): a pager that registered with `memd` trims its cache when asked.
+    memd: Option<Memd>,
 }
+
+/// Tell `memd` what the cache holds at most this often (ticks), when it changed.
+const REPORT_INTERVAL: u64 = 100;
 
 /// Re-read the wall clock this often (ticks).
 const WALL_RESYNC: u64 = 30_000;
@@ -342,6 +357,12 @@ impl Service for Server {
     }
 
     fn request(&mut self, key: u64, msg: &[u8], handles: &[u64]) {
+        if self.core.conn(key).is_some_and(|c| c.memd) {
+            for &h in handles {
+                sys::handle_close(h);
+            }
+            return self.memd_message(msg);
+        }
         if self.core.conn(key).is_some_and(|c| c.listener) {
             return self.forwarded_open(msg, handles);
         }
@@ -367,10 +388,20 @@ impl Service for Server {
     }
 
     fn next_deadline(&mut self) -> Option<u64> {
-        self.dirty_since.map(|t| t + COMMIT_INTERVAL)
+        let commit = self.dirty_since.map(|t| t + COMMIT_INTERVAL);
+        let report = self
+            .memd
+            .as_ref()
+            .filter(|m| m.reported != self.cache.resident())
+            .map(|m| m.last_report + REPORT_INTERVAL);
+        match (commit, report) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn tick(&mut self) {
+        self.report_to_memd(false);
         if let Some(t) = self.dirty_since {
             if sys::clock_get() >= t + COMMIT_INTERVAL {
                 self.sync();
@@ -380,6 +411,58 @@ impl Service for Server {
 }
 
 impl Server {
+    /// A message from `memd`: a notice asks for a trim for a level; anything else (the replies) is not looked at.
+    fn memd_message(&mut self, msg: &[u8]) {
+        let reply = proto::memd::decode_reply(msg);
+        let Some(level) = reply.as_ref().and_then(proto::memd::notice_level) else {
+            // the answer to the registration (txid 1): a refusal means this cache is not a pager, and it stops reporting
+            if reply
+                .as_ref()
+                .is_some_and(|r| r.txid == 1 && r.status != proto::memd::status::OK)
+            {
+                rt::println!("fsd: memd refused the registration: the cache is not trimmed");
+                self.memd = None;
+            }
+            return;
+        };
+        // (dirty pages are written back first: the kernel keeps them, and the cache can only give back clean ones)
+        let _ = self.flush();
+        let target = proto::memd::trim_target(self.cache.resident() as u64, level) as usize;
+        let released = self.cache.trim_to(&mut self.kernel, target);
+        rt::println!(
+            "fsd: trim level={} released={released} held={}",
+            if level == proto::memd::Level::Critical {
+                "critical"
+            } else {
+                "low"
+            },
+            self.cache.resident()
+        );
+        self.report_to_memd(true);
+    }
+
+    /// Tell `memd` what the cache holds, when it changed and the interval has passed (or at once, `now`).
+    fn report_to_memd(&mut self, now: bool) {
+        let resident = self.cache.resident();
+        let t = sys::clock_get();
+        let Some(m) = self.memd.as_mut() else {
+            return;
+        };
+        if m.reported == resident || (!now && t < m.last_report + REPORT_INTERVAL) {
+            return;
+        }
+        m.txid = m.txid.wrapping_add(1).max(2); // (1 is the registration's)
+        let req = proto::memd::encode_request(
+            m.txid,
+            proto::memd::OP_REPORT,
+            &(resident as u64).to_le_bytes(),
+        );
+        m.reported = resident;
+        m.last_report = t;
+        let key = m.key;
+        let _ = self.core.send(key, req, None);
+    }
+
     /// An open the registry forwarded to a listener: the client's endpoint becomes a connection to the volume's base
     /// directory in an account of its own, with the rights it asked for (never more than the mount allows).
     fn forwarded_open(&mut self, msg: &[u8], hs: &[u64]) {
@@ -628,6 +711,7 @@ impl Server {
                 rights,
                 is_dir,
                 listener: false,
+                memd: false,
             },
         )?;
         let _ = self.fs.retain(node);
@@ -1379,6 +1463,7 @@ pub fn app_main() -> i32 {
         link_stop: None,
         wall_offset: 0,
         next_wall_sync: 0,
+        memd: None,
         base: ROOT,
         allowed: if readonly {
             pr::READ | pr::ENUMERATE
@@ -1414,10 +1499,34 @@ pub fn app_main() -> i32 {
                 rights: 0,
                 is_dir: true,
                 listener: true,
+                memd: false,
             },
         ) {
             Some(_) => {}
             None => return 9,
+        }
+    }
+    // The memory policy (T322): a connection to `memd`, if the parent gave one. The cache registers as a pager and is asked to trim when memory is short.
+    if let Some(ch) = env.handle(Role::ServiceMemd) {
+        let conn = Conn {
+            node: ROOT,
+            rights: 0,
+            is_dir: true,
+            listener: false,
+            memd: true,
+        };
+        if let Some(key) = server.core.add_conn(ch, svc::ROOT, conn) {
+            let req = proto::memd::encode_request(1, proto::memd::OP_PAGER, &0u64.to_le_bytes());
+            if server.core.send(key, req, None) != Sent::Closed {
+                server.memd = Some(Memd {
+                    key,
+                    reported: 0,
+                    last_report: sys::clock_get(),
+                    txid: 1,
+                });
+            }
+        } else {
+            sys::handle_close(ch);
         }
     }
     // mounted and listening: tell the parent (it publishes the volume's names only now)

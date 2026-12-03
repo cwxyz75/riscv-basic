@@ -394,7 +394,9 @@ pub(super) fn wake_pager_waiters() {
         let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) else {
             return;
         };
-        crate::heap::nofail(|| thread::wake_many(w));
+        // (T324: with interrupts off for the whole of the section (`irq::off` makes its preemption point after it), so that a woken thread that preempts this one does so after the section, not inside it: it would
+        // run with this hart's class-N count raised, and a thread that allocates after its wait, as a call that is tried again does, would take class N's allocations)
+        irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(w)));
     }
 }
 
@@ -419,7 +421,9 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     commit_wake();
     loop {
         // a request that did not fit in a full channel is tried again every 10 ms, by the waiters of that pager
-        let unsent = any_state(|s| s.pagers.has_unsent(need.pager));
+        // (T324: a swap area's requests that were built and not written count too)
+        let unsent =
+            any_state(|s| s.pagers.has_unsent(need.pager) || s.swap.has_unsent(need.pager));
         let deadline = if unsent {
             thread::now_ns().saturating_add(10_000_000)
         } else {
@@ -441,7 +445,21 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
         if ended {
             break;
         }
-        with_state(|s| {
+        // (T324: a read of a page out on swap that waits for a frame or a window page: pages are written out, so that one comes free)
+        if kcore::swap::on()
+            && need.vmo != kcore::swap::ROOM_VMO
+            && any_state(|s| s.swap.is_area(need.pager))
+        {
+            // (a page fault waits here with the big lock held at depth 1, a call with none: the pass takes its own sections, so it is entered with nothing held)
+            crate::bkl::released(|| {
+                super::calls::swap_pass(
+                    kcore::reclaim::IDLE_BATCH,
+                    kcore::reclaim::IDLE_STEPS,
+                    true,
+                )
+            });
+        }
+        any_state(|s| {
             let mut mem = crate::vmofam::Session::call();
             ksys::pager::pager_flush(s, &mut mem, need.pager);
         });

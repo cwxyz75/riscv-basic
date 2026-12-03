@@ -56,15 +56,17 @@ pub struct FamCell {
     queued_copy: AtomicBool,
     queued_drain: AtomicBool,
     queued_notice: AtomicBool,
+    queued_reclaim: AtomicBool,
+    queued_swap: AtomicBool,
     dead: AtomicBool,
 }
 
 // A family's heap beyond its VMOs' records is no more than what a VMO's record pays for it (`kcore::vmofam::FAMILY_CELL_BYTES`,
 // `kcore/tests/record_bytes.rs`): the cell, as the heap's size class charges it, and its entries in the store's tables, each of which keeps room
-// for every family at up to twice its count (the four lists of cells, and the tag table's generation and free-list entries).
+// for every family at up to twice its count (the six lists of cells, and the tag table's generation and free-list entries).
 const _: () = assert!(
     kcore::job::charged_bytes(core::mem::size_of::<[FamCell; 1]>() as u64) as usize
-        + 2 * (4 * core::mem::size_of::<CellPtr>()
+        + 2 * (6 * core::mem::size_of::<CellPtr>()
             + core::mem::size_of::<(u32, bool)>()
             + core::mem::size_of::<u32>())
         <= kcore::vmofam::FAMILY_CELL_BYTES
@@ -85,6 +87,8 @@ impl FamCell {
             queued_copy: AtomicBool::new(false),
             queued_drain: AtomicBool::new(false),
             queued_notice: AtomicBool::new(false),
+            queued_reclaim: AtomicBool::new(false),
+            queued_swap: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
     }
@@ -129,8 +133,14 @@ struct Store {
     drains: ChunkVec<CellPtr>,
     /// The families with a dirty notice owed to a pager (T317), each at most once (`queued_notice`).
     notices: ChunkVec<CellPtr>,
-    /// The page a pager must supply that a call's access found absent (`pager_after_call` reads it).
-    need: Option<PagerNeed>,
+    /// The families a reclaim sweep may find a clean page of a pager's VMO in (T321, `Vmos::has_reclaim`), each at most once (`queued_reclaim`); the
+    /// sweep pops one and its section's end puts it back at the end, so the sweep goes round them.
+    reclaim: ChunkVec<CellPtr>,
+    /// The families the swap-out sweep may find a resident anonymous page in (T324, `Vmos::has_swap`), each at most once (`queued_swap`), as `reclaim`.
+    swap: ChunkVec<CellPtr>,
+    /// The pages pagers must supply that calls' accesses found absent, one per thread (`pager_after_call` of the thread reads its own: T324 smoke 47061581984,
+    /// where one slot for the machine let another hart's call take a need that was not its).
+    need: kcore::pager::NeedSlots,
     zero: Option<Pfn>,
     /// The family of the kernel's own VMOs (the self-tests' lazy regions in its address space): pinned for ever.
     kernel: CellPtr,
@@ -237,7 +247,9 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
         copies: ChunkVec::new(),
         drains: ChunkVec::new(),
         notices: ChunkVec::new(),
-        need: None,
+        reclaim: ChunkVec::new(),
+        swap: ChunkVec::new(),
+        need: kcore::pager::NeedSlots::new(),
         zero,
         kernel: CellPtr::NONE,
     });
@@ -260,6 +272,8 @@ fn new_family() -> Result<CellPtr, Status> {
         room(&mut st.copies).map_err(|_| Status::NoMemory)?;
         room(&mut st.drains).map_err(|_| Status::NoMemory)?;
         room(&mut st.notices).map_err(|_| Status::NoMemory)?;
+        room(&mut st.reclaim).map_err(|_| Status::NoMemory)?;
+        room(&mut st.swap).map_err(|_| Status::NoMemory)?;
         st.cells.try_reserve(1).map_err(|_| Status::NoMemory)?;
         let tag = st.tags.alloc();
         // (the tag's place in the table, made in this section with the room just reserved: at most one slot is new, and a second creator's
@@ -619,6 +633,8 @@ impl Session {
         let copies = vmos.has_copies() && !cell.queued_copy.load(Ordering::Acquire);
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
         let notice = vmos.has_notices() && !cell.queued_notice.load(Ordering::Acquire);
+        let reclaim = vmos.has_reclaim() && !cell.queued_reclaim.load(Ordering::Acquire);
+        let swap = vmos.has_swap() && !cell.queued_swap.load(Ordering::Acquire);
         let empty = vmos.is_empty() && !cell.dead.load(Ordering::Acquire);
         let to_slot = if self.call { need } else { None };
         if !self.call && need.is_some() {
@@ -626,8 +642,12 @@ impl Session {
         }
         // (the family that went is pinned by `tell_store` as well, so its cell outlives its own lock's release: a pin for the session's own,
         // if it had one, and that one, each given back)
-        let gone = (copies || dying || notice || empty || to_slot.is_some())
-            && tell_store(open.cell, (copies, dying, notice, empty), to_slot);
+        let gone = (copies || dying || notice || reclaim || swap || empty || to_slot.is_some())
+            && tell_store(
+                open.cell,
+                (copies, dying, notice, reclaim, swap, empty),
+                to_slot,
+            );
         drop(open.guard);
         if open.pinned {
             unpin(open.cell);
@@ -746,7 +766,7 @@ impl Session {
 #[inline(never)]
 fn tell_store(
     at: CellPtr,
-    (copies, dying, notice, empty): (bool, bool, bool, bool),
+    (copies, dying, notice, reclaim, swap, empty): (bool, bool, bool, bool, bool, bool),
     to_slot: Option<PagerNeed>,
 ) -> bool {
     // SAFETY: the caller's open section's cell: pinned, or kept by a live region, or the kernel's.
@@ -770,16 +790,43 @@ fn tell_store(
         cell.queued_notice.store(true, Ordering::Release);
         kcore::aspace::NOTICE_PENDING.store(true, Ordering::Release);
     }
+    if reclaim && !cell.queued_reclaim.load(Ordering::Acquire) {
+        st.reclaim.push(at);
+        cell.queued_reclaim.store(true, Ordering::Release);
+        kcore::reclaim::RECLAIM_PENDING.store(true, Ordering::Release);
+    }
+    if swap && !cell.queued_swap.load(Ordering::Acquire) {
+        st.swap.push(at);
+        cell.queued_swap.store(true, Ordering::Release);
+        kcore::swap::SWAP_PENDING.store(true, Ordering::Release);
+    }
     if let Some(n) = to_slot {
-        st.need = Some(n);
+        // (a call's session ends in the thread that made the call: the need is that thread's)
+        st.need.put(crate::thread::current(), n);
         kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
     }
     // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
     // section emptied it since): the list holds its address, so it stays alive until the pop that takes it off opens a section, whose end
     // retires it then. So a family on a list is never dead, and a pop never finds a cell that was freed.
-    let queued = cell.queued_copy.load(Ordering::Acquire)
+    // (a family with nothing left has nothing to sweep: it leaves the reclaim list here, or its flag would keep it from being retired with no pressure
+    // to pop it)
+    if empty && cell.queued_reclaim.load(Ordering::Acquire) {
+        if let Some(i) = st.reclaim.iter().position(|c| *c == at) {
+            st.reclaim.remove(i);
+        }
+        cell.queued_reclaim.store(false, Ordering::Release);
+    }
+    if empty && cell.queued_swap.load(Ordering::Acquire) {
+        if let Some(i) = st.swap.iter().position(|c| *c == at) {
+            st.swap.remove(i);
+        }
+        cell.queued_swap.store(false, Ordering::Release);
+    }
+    let queued = cell.queued_swap.load(Ordering::Acquire)
+        || cell.queued_copy.load(Ordering::Acquire)
         || cell.queued_drain.load(Ordering::Acquire)
-        || cell.queued_notice.load(Ordering::Acquire);
+        || cell.queued_notice.load(Ordering::Acquire)
+        || cell.queued_reclaim.load(Ordering::Acquire);
     if empty && at != st.kernel && !queued {
         // the family has gone: its tag is never valid again (CNT1)
         if let Some(i) = st.tags.index_of(cell.tag) {
@@ -905,6 +952,66 @@ impl MemAccess<DirectMap> for Session {
         self.open_cell(c, true);
         Some(self.sec())
     }
+
+    fn reclaimable(&mut self) -> Option<Sec<'_, DirectMap>> {
+        self.end();
+        let next = {
+            let mut g = STORE.lock();
+            let st = store(&mut g);
+            let first = if st.reclaim.is_empty() {
+                None
+            } else {
+                st.reclaim.remove(0)
+            };
+            match first {
+                Some(c) => {
+                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
+                    // store's lock.
+                    let cell = unsafe { c.cell() };
+                    cell.queued_reclaim.store(false, Ordering::Release);
+                    cell.pins.fetch_add(1, Ordering::Relaxed);
+                    Some(c)
+                }
+                None => {
+                    kcore::reclaim::RECLAIM_PENDING.store(false, Ordering::Release);
+                    None
+                }
+            }
+        };
+        let c = next?;
+        self.open_cell(c, true);
+        Some(self.sec())
+    }
+
+    fn swappable(&mut self) -> Option<Sec<'_, DirectMap>> {
+        self.end();
+        let next = {
+            let mut g = STORE.lock();
+            let st = store(&mut g);
+            let first = if st.swap.is_empty() {
+                None
+            } else {
+                st.swap.remove(0)
+            };
+            match first {
+                Some(c) => {
+                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
+                    // store's lock.
+                    let cell = unsafe { c.cell() };
+                    cell.queued_swap.store(false, Ordering::Release);
+                    cell.pins.fetch_add(1, Ordering::Relaxed);
+                    Some(c)
+                }
+                None => {
+                    kcore::swap::SWAP_PENDING.store(false, Ordering::Release);
+                    None
+                }
+            }
+        };
+        let c = next?;
+        self.open_cell(c, true);
+        Some(self.sec())
+    }
 }
 
 /// Give back up to `budget` pages of one family's dying VMOs (`Vmos::drain_dying`); whether any family still has some.
@@ -939,18 +1046,22 @@ pub fn drain_step(budget: usize) -> bool {
     kcore::aspace::DRAIN_PENDING.load(Ordering::Acquire)
 }
 
-/// Take the pager need a call left in the slot.
+/// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The flag that says some need is
+/// held stays up while another thread's is.
 pub fn take_need() -> Option<PagerNeed> {
+    let me = crate::thread::current();
     let mut g = STORE.lock();
     let st = store(&mut g);
-    kcore::aspace::PAGER_NEED_PENDING.store(false, Ordering::Release);
-    st.need.take()
+    let n = st.need.take(me);
+    kcore::aspace::PAGER_NEED_PENDING.store(st.need.any(), Ordering::Release);
+    n
 }
 
-/// Put a need in the slot (the call that waited for a pager's page: `pager_after_call` reads it).
+/// Put the calling thread's need in its slot (the call that waited for a pager's page: its `pager_after_call` reads it).
 pub fn put_need(need: PagerNeed) {
+    let me = crate::thread::current();
     let mut g = STORE.lock();
-    store(&mut g).need = Some(need);
+    store(&mut g).need.put(me, need);
     kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
 }
 
@@ -1041,6 +1152,45 @@ pub fn each_family(mut f: impl FnMut(&Vmos)) {
             let g = unsafe { c.cell() }.store.lock();
             if let Some(v) = g.as_ref() {
                 f(v);
+            }
+        }
+        unpin(c);
+    }
+}
+
+/// A swap area was attached (T324): every family's resident anonymous pages are candidates of the swap-out sweep now, so each family is marked due and put
+/// on the swap list (a family made or gone meanwhile may be missed or seen once: a family made later marks itself when it makes a frame). One family's lock at
+/// a time, no `JOBS`, no `FRAME`.
+pub fn swap_mark_all_due() {
+    let mut i = 0usize;
+    loop {
+        let c = {
+            let mut g = STORE.lock();
+            let st = store(&mut g);
+            let Some((at, &c)) = st
+                .cells
+                .iter()
+                .enumerate()
+                .skip(i)
+                .find(|&(_, &c)| c != CellPtr::NONE)
+            else {
+                return;
+            };
+            i = at.saturating_add(1);
+            // SAFETY: in the table under `VMOSTORE`: alive; pinned here.
+            unsafe { c.cell() }.pins.fetch_add(1, Ordering::Relaxed);
+            c
+        };
+        {
+            // SAFETY: pinned above.
+            let cell = unsafe { c.cell() };
+            let mut g = cell.store.lock();
+            if let Some(v) = g.as_mut() {
+                v.mark_swap_due();
+                if v.has_swap() && !cell.queued_swap.load(Ordering::Acquire) {
+                    // (the family is not empty, so it is not retired by this)
+                    let _ = tell_store(c, (false, false, false, false, true, false), None);
+                }
             }
         }
         unpin(c);

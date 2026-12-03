@@ -80,7 +80,7 @@ class Session(base.Session):
 BANNER = b"riscv-os S4 ready"
 LINES_TXT_LINES = 3  # bootfs/home/lines.txt: one, two, three
 LINES_HEAD2 = [b"one", b"two"]
-BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"volmgr"]
+BIN = [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"volmgr"]
 
 
 UUID = "6673642d73756974652d766f6c756d65"  # the volume etc/mounts calls `store`
@@ -351,7 +351,7 @@ def main():
     s.prompt()
     s.p.stdin.write(b"free\n")
     s.p.stdin.flush()
-    free_lines = [s.next_line("free") for _ in range(3)]
+    free_lines = [s.next_line("free") for _ in range(5)]
     print("memory before the hog:", free_lines[1:], flush=True)
     counts = []
     for attempt in (1, 2):
@@ -886,11 +886,11 @@ def main():
 
     step(b"nproc\n", [b"$ nproc", cpus], "nproc counts /proc/cpuinfo")
     step_re(b"cat /proc/cpuinfo\n", [b"$ cat /proc/cpuinfo"] + [x for i in range(int(cpus)) for x in (f"processor\t: {i}".encode(), b"")], "cpuinfo has a stanza per hart")
-    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"196608 \d+ \d+")], "free reads /proc/meminfo")
+    got = step_re(b"free\n", [b"$ free", b"total used free", re.compile(rb"196608 \d+ \d+"), b"limit committed cache swap-total swap-free", re.compile(rb"196608 \d+ \d+ 0 0")], "free reads /proc/meminfo")
     total, used, free = (int(x) for x in got[2].split())
     if used + free != total or used == 0:
         fail(s, f"free: {got[2]!r} does not add up")
-    step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +196608 kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB")], "meminfo")
+    step_re(b"cat /proc/meminfo\n", [b"$ cat /proc/meminfo", re.compile(rb"MemTotal: +196608 kB"), re.compile(rb"MemFree: +\d+ kB"), re.compile(rb"MemAvailable: +\d+ kB"), re.compile(rb"CommitLimit: +196608 kB"), re.compile(rb"Committed_AS: +\d+ kB"), re.compile(rb"Cached: +\d+ kB"), re.compile(rb"SwapTotal: +0 kB"), re.compile(rb"SwapFree: +0 kB")], "meminfo")
     step_re(b"cat /proc/uptime\n", [b"$ cat /proc/uptime", re.compile(rb"\d+\.\d\d 0\.00")], "uptime")
     step_re(b"cat /proc/loadavg\n", [b"$ cat /proc/loadavg", re.compile(rb"0\.00 0\.00 0\.00 1/\d+ \d+")], "loadavg: only cat is running")
     # a program sees itself and nothing else: not the services, not other sessions

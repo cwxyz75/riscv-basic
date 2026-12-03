@@ -14,6 +14,7 @@ pub mod console;
 pub mod devmgr;
 pub mod file;
 pub mod launch;
+pub mod memd;
 pub mod net;
 pub mod random;
 pub mod retry;

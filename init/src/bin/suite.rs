@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rt::abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -1569,7 +1571,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 9, 0)),
+        st(sys::object_wait(e, 1 << 12, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -4540,6 +4542,1568 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
     Ok(())
 }
 
+// ---- T322 (OD252): memd, the memory policy --------------------------------------------------------------------------------------------
+
+/// `memd` as `init` and the session manager start it, for a test: in a job of its own (ended with the rig), with the control connection `init` holds and
+/// the attach connection the session manager holds.
+struct MemdRig {
+    job: u64,
+    proc: u64,
+    ctl: u64,
+    attach: u64,
+    txid: u32,
+}
+
+/// What a scope gave: the listener's end the registry would hold (opens of `/svc/memd` are written to it), and whether `memd` marked the offered job.
+struct MemdScope {
+    listener: u64,
+    marked: u8,
+}
+
+impl Drop for MemdRig {
+    fn drop(&mut self) {
+        let _ = sys::job_kill(self.job, -1);
+        for h in [self.proc, self.ctl, self.attach] {
+            sys::handle_close(h);
+        }
+    }
+}
+
+/// Whether `p` is still alive (`process_info` is BAD_STATE for a process that has not ended).
+fn memd_alive(p: u64) -> bool {
+    sys::process_info(p).status != 0
+}
+
+/// VMOs a test commits to move the pressure level: closed when the test ends, whichever way, so a failed test does not leave the machine short for the ones after.
+#[derive(Default)]
+struct HeldVmos(Vec<u64>);
+
+impl Drop for HeldVmos {
+    fn drop(&mut self) {
+        for &v in &self.0 {
+            sys::handle_close(v);
+        }
+    }
+}
+
+/// One request on `ch` and its reply (a notice, or the answer to an earlier request, is read past): `(status, payload)`.
+fn memd_call(
+    ch: u64,
+    txid: u32,
+    op: u16,
+    payload: &[u8],
+    hs: &[u64],
+) -> Result<(i32, Vec<u8>), Detail> {
+    let req = proto::memd::encode_request(txid, op, payload);
+    ensure_eq!(
+        st(sys::channel_write(
+            ch,
+            req.as_ptr(),
+            req.len(),
+            hs.as_ptr(),
+            hs.len()
+        )),
+        Some(S::Ok),
+        "the request is written"
+    );
+    let until = sys::clock_get() + 5000;
+    for _ in 0..64 {
+        let w = sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, until);
+        ensure!(
+            w.status == 0,
+            "memd answers within 5 s (status {})",
+            w.status
+        );
+        let mut buf = [0u8; 256];
+        let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+        ensure!(r.status == 0, "a reply is read (status {})", r.status);
+        if let Some(rep) = proto::memd::decode_reply(&buf[..r.a1]) {
+            if rep.txid == txid {
+                return Ok((rep.status, rep.payload.to_vec()));
+            }
+        }
+    }
+    ensure!(false, "no reply to request {txid} among 64 messages");
+    Ok((0, Vec::new()))
+}
+
+impl MemdRig {
+    /// `memd` with `init`'s policy `honor` (does it honour the jobs a session offers for marking?).
+    fn start(honor: bool) -> Result<MemdRig, Detail> {
+        let bi = boot_image_vmo()?;
+        let (off, len) = image_entry(bi, b"bin/memd")?;
+        let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let root = root_job()?;
+        let job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(root);
+        let (ctl, ctl_theirs) = channel()?;
+        let (attach, attach_theirs) = channel()?;
+        let s = Startup {
+            args: vec![b"memd".to_vec()],
+            roles: vec![
+                (Role::Resource, 0),
+                (Role::MemdControl, 1),
+                (Role::MemdAttach, 2),
+            ],
+            ..Startup::default()
+        };
+        let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+        let proc = rt::spawn::spawn_in(&image, &bytes, &[res, ctl_theirs, attach_theirs], job)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn memd: {e:?}"));
+                d
+            })?;
+        let mut rig = MemdRig {
+            job,
+            proc,
+            ctl,
+            attach,
+            txid: 0,
+        };
+        let flags = if honor { proto::memd::HONOR_OFFERS } else { 0 };
+        let (status, _) = memd_call(ctl, rig.next_txid(), proto::memd::OP_POLICY, &[flags], &[])?;
+        ensure_eq!(status, proto::memd::status::OK, "the policy is accepted");
+        Ok(rig)
+    }
+
+    fn next_txid(&mut self) -> u32 {
+        self.txid += 1;
+        self.txid
+    }
+
+    /// A session's scope: `session` is its job (the figures), `offered` the job it offers for marking.
+    fn scope(&mut self, session: u64, offered: Option<u64>) -> Result<MemdScope, Detail> {
+        let (l_mine, l_theirs) = channel()?;
+        let dup = |h: u64, r: u32| -> Result<u64, Detail> {
+            Ok(ok(sys::handle_duplicate(h, r), "duplicate")?.a1 as u64)
+        };
+        let mut hs = vec![
+            l_mine,
+            dup(
+                session,
+                Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            )?,
+        ];
+        if let Some(o) = offered {
+            hs.push(dup(
+                o,
+                Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            )?);
+        }
+        let txid = self.next_txid();
+        let (status, p) = memd_call(
+            self.attach,
+            txid,
+            proto::memd::OP_SCOPE,
+            &[u8::from(offered.is_some())],
+            &hs,
+        )?;
+        ensure_eq!(status, proto::memd::status::OK, "the scope is opened");
+        Ok(MemdScope {
+            listener: l_theirs,
+            marked: p.first().copied().unwrap_or(0xff),
+        })
+    }
+
+    /// A client connection of the scope, the way the registry makes one: a forwarded open with the client's endpoint.
+    fn client(listener: u64) -> Result<u64, Detail> {
+        let (mine, theirs) = channel()?;
+        let open = proto::file::Request {
+            txid: 0,
+            op: proto::file::op::OPEN,
+            flags: 0,
+            rights: proto::file::rights::READ,
+            a: 0,
+            b: 0,
+            payload: &[],
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            st(sys::channel_write(
+                listener,
+                open.as_ptr(),
+                open.len(),
+                [theirs].as_ptr(),
+                1
+            )),
+            Some(S::Ok),
+            "the forwarded open"
+        );
+        Ok(mine)
+    }
+
+    /// The scope's figures, over a client connection.
+    fn stat(conn: u64) -> Result<proto::memd::Stat, Detail> {
+        let (status, p) = memd_call(conn, 1, proto::memd::OP_STAT, &[], &[])?;
+        ensure_eq!(status, proto::memd::status::OK, "stat");
+        proto::memd::Stat::decode(&p).ok_or_else(|| msg_at(line!()))
+    }
+}
+
+/// `hello commit <pages>` in `job`: a process that commits that much and holds it until it is ended. Returns (its process, the pages it got).
+fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let in_r_child = weaker(in_r, Rights::READ.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    sys::handle_close(in_r);
+    sys::handle_close(out_w);
+    let s = Startup {
+        args: vec![
+            b"hello".to_vec(),
+            b"commit".to_vec(),
+            format!("{pages}").into_bytes(),
+        ],
+        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn_in(&image, &bytes, &[in_r_child, out_w_child], job).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn hello: {e:?}"));
+        d
+    })?;
+    // (the line it prints once it holds the pages)
+    let until = sys::clock_get() + 20_000;
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") && sys::clock_get() < until {
+        let w = sys::object_wait(out_r, sig::READABLE | sig::PEER_CLOSED, until);
+        ensure!(w.status == 0, "the committer says what it holds");
+        let mut b = [0u8; 32];
+        let r = sys::socket_read(out_r, b.as_mut_ptr(), b.len());
+        if r.status == 0 {
+            line.extend_from_slice(&b[..r.a1]);
+        }
+    }
+    let text = core::str::from_utf8(&line).unwrap_or("");
+    let got = text
+        .trim()
+        .strip_prefix("committed ")
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(out_r);
+    sys::handle_close(in_w);
+    Ok((p, got))
+}
+
+/// Commit memory in `job` (VMOs the caller holds, pushed on `held`) until the pressure level is `want` (1 LOW, 2 CRITICAL): each step takes the available
+/// memory down to one page below `mark` (a VMO costs a little more than its pages: its index is committed with it).
+fn memd_climb(job: u64, held: &mut Vec<u64>, want: u64, mark: u64) -> Outcome {
+    for _ in 0..64 {
+        if sys::debug_stat(280) >= want {
+            return Ok(());
+        }
+        let avail = sys::debug_stat(285);
+        let mut pages = avail.saturating_sub(mark) + 1;
+        loop {
+            let v = sys::vmo_create_in(pages, job);
+            match st(v) {
+                Some(S::Ok) => {
+                    held.push(v.a1 as u64);
+                    break;
+                }
+                Some(s) if s != S::Ok && pages > 1 => pages /= 2,
+                other => ensure!(false, "a create of {pages} pages: {other:?}"),
+            }
+        }
+    }
+    ensure!(false, "the level did not reach {want}");
+    Ok(())
+}
+
+/// Wait (up to `ticks`) until `done` says so, polling.
+fn memd_until(ticks: u64, mut done: impl FnMut() -> Result<bool, Detail>) -> Result<bool, Detail> {
+    let until = sys::clock_get() + ticks;
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if sys::clock_get() >= until {
+            return Ok(false);
+        }
+        rt::io::nap(5);
+    }
+}
+
+/// The pages a swap-test VMO takes in one `vmo_write` or `vmo_read`.
+const SW_BATCH: u64 = 16;
+/// The window's pages (the bounce pages one request each uses) and the most tries a bounded loop of the swap tests makes.
+const SW_WIN: u64 = 8;
+const SW_TRIES: u32 = 20_000;
+/// The slots of the test areas (the fake backend's table holds 32 Ki) and the pages the tests commit beyond what the hog could commit without the area.
+const SW_SLOTS: u64 = 12_000;
+const SW_OVER: u64 = 8_000;
+
+/// The byte page `p` of a swap test holds throughout (the fake backend keeps a page as one byte: a page is uniform, which makes a device the size of
+/// the overcommit one byte a slot).
+fn sw_byte(p: u64, salt: u64) -> u8 {
+    // (a hash, not a ramp: a ramp repeats, and two pages a period apart exchanged would not be seen; two pages of equal byte still are not told apart, one in 256)
+    let h = p
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(salt.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    // (never 0: a page lost to a zero fill must not read as right)
+    ((h >> 56) % 255) as u8 + 1
+}
+
+/// A swap area in front of the fake backend (`crash` 148): a pad of committed frames makes the machine small, the pad's job and the backend's are
+/// not swapped (the area's scope is `hog`, a pageable job), and `hog` can commit `ceiling` pages without the area and `ceiling + slots` with it.
+struct SwapRig {
+    hog: u64,
+    ceiling: u64,
+    slots: u64,
+    backend: u64,
+    free: u64,
+    /// The handles the body made: closed when it is over, whatever became of it (a failed test leaves no VMO holding the machine's memory for the next).
+    held: core::cell::RefCell<Vec<u64>>,
+}
+
+impl SwapRig {
+    /// Take note of a handle the body made, and give it back.
+    fn keep(&self, h: u64) -> u64 {
+        self.held.borrow_mut().push(h);
+        h
+    }
+}
+
+/// Fill the pages `first .. first + count` of `v` with `sw_byte(p, salt)` in every byte, `SW_BATCH` pages a call. A call the machine had no frame for is
+/// asked again (the kernel makes room through the area: the write waits for the backend, `ShouldWait` is its way of saying the room is not there yet).
+fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
+    let mut buf = vec![0u8; (SW_BATCH * 4096) as usize];
+    let mut at = first;
+    while at < first + count {
+        let n = (first + count - at).min(SW_BATCH);
+        for i in 0..n {
+            let b = sw_byte(at + i, salt);
+            buf[(i * 4096) as usize..((i + 1) * 4096) as usize].fill(b);
+        }
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
+            match st(r) {
+                Some(S::Ok) => break,
+                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                    tries += 1;
+                    rt::io::nap(1);
+                }
+                other => ensure!(false, "write pages {at}..: {other:?} after {tries} tries"),
+            }
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+/// Read the pages `first .. first + count` of `v` back: `(good, failed)`, the pages that held `sw_byte(p, salt)` and the pages the read refused with
+/// `PeerClosed` (a page whose backend is gone). Any other answer, and any page with another content, is an error.
+fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Detail> {
+    let mut buf = vec![0u8; 4096];
+    let (mut good, mut failed) = (0u64, 0u64);
+    for p in first..first + count {
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_read(v, p * 4096, buf.as_mut_ptr(), 4096);
+            match st(r) {
+                Some(S::Ok) => {
+                    let b = sw_byte(p, salt);
+                    ensure!(
+                        buf.iter().all(|&x| x == b),
+                        "page {p} reads back {} for {b}",
+                        buf[0]
+                    );
+                    good += 1;
+                    break;
+                }
+                Some(S::PeerClosed) => {
+                    failed += 1;
+                    break;
+                }
+                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                    tries += 1;
+                    rt::io::nap(1);
+                }
+                other => ensure!(false, "read page {p}: {other:?} after {tries} tries"),
+            }
+        }
+    }
+    Ok((good, failed))
+}
+
+/// Read the pages `first .. first + count` of `v` through a mapping in this process, page by page (a page out on swap is read back by the page fault, and the
+/// fault-around maps its neighbours), and store the page's own byte into it (a write fault on a page that is clean again marks it written). Every page must show
+/// `sw_byte(p, salt)` at both ends. Returns the pages that did.
+fn sw_check_mapped(v: u64, first: u64, count: u64, salt: u64) -> Result<u64, Detail> {
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let base = map_anywhere(me, v, (first + count) * 4096, PF_R | PF_W, "swap map")?;
+    let mut good = 0u64;
+    for p in first..first + count {
+        let at = (base + p * 4096) as *mut u8;
+        // SAFETY: the mapping covers pages `0 .. first + count` of the VMO, read and write; `p` is inside it.
+        let (a, z) = unsafe {
+            (
+                core::ptr::read_volatile(at),
+                core::ptr::read_volatile(at.add(4095)),
+            )
+        };
+        let b = sw_byte(p, salt);
+        ensure!(a == b && z == b, "page {p} maps as {a} and {z} for {b}");
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(at.add(7), b) };
+        good += 1;
+    }
+    sys::process_unmap(me, base);
+    Ok(good)
+}
+
+/// Commit `pages` pages of a VMO of `job` up front, 256 pages a call: frames the test holds (the pad).
+fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
+    let v = ok(sys::vmo_create_in(pages, job), "the pad's VMO")?.a1 as u64;
+    let mut at = 0;
+    while at < pages {
+        let n = (pages - at).min(256);
+        ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit the pad")?;
+        at += n;
+    }
+    Ok(v)
+}
+
+/// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
+fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let padjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
+    ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
+    reclaim_settle();
+    let ceiling0 = reclaim_ceiling(hog)?;
+    reclaim_settle();
+    ensure!(ceiling0 > 12_000, "the machine has room: {ceiling0}");
+    // the machine, made small: the pad leaves the hog about 5000 pages (less what the service takes below)
+    let pad = sw_pad(padjob, ceiling0 - 5000)?;
+    let pager = ok(sys::pager_create(), "pager_create")?;
+    let (pg, ch) = (pager.a1 as u64, pager.a2 as u64);
+    let window = ok(sys::vmo_create_in(SW_WIN, svc), "the window")?.a1 as u64;
+    ok(
+        sys::vmo_commit(window, 0, SW_WIN * 4096),
+        "commit the window",
+    )?;
+    let (backend, boot) = launch_image_in(IMAGE.load(Ordering::Relaxed), 148, svc)?;
+    reclaim_settle();
+    let ceiling = reclaim_ceiling(hog)?;
+    reclaim_settle();
+    ensure!(
+        ceiling > 2000 && ceiling < 6000,
+        "the hog's room is what the pad left: {ceiling}"
+    );
+    // (the commit the area adds is more than the frames the commit limit leaves over: what the limit does not count, the kernel's reserve and the slack of the
+    // boot's promises, is a few thousand pages, and the pages beyond it have nowhere to be but swap)
+    let slots = SW_SLOTS;
+    let free0 = sys::debug_stat(285);
+    let r = (|| -> Outcome {
+        ok(
+            sys::swap_attach(swap, pg, window, SW_WIN, slots, hog),
+            "swap_attach",
+        )?;
+        let msg = slots.to_le_bytes();
+        let hs = [ch, pg, window];
+        ok(
+            sys::channel_write(boot, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()),
+            "hand the backend its handles",
+        )?;
+        let rig = SwapRig {
+            hog,
+            ceiling,
+            slots,
+            backend,
+            free: free0,
+            held: core::cell::RefCell::new(Vec::new()),
+        };
+        let r = body(&rig);
+        for h in rig.held.borrow().iter() {
+            sys::handle_close(*h);
+        }
+        r
+    })();
+    sys::process_kill(backend, -1);
+    let _ = wait_ended(backend, 5000);
+    for h in [backend, boot, pad] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// T324 (OD254): memory committed beyond RAM survives on swap. With a fake backend (a process in a NONPAGED job, keeping a page as one byte) the area's slots count
+/// in the commit limit: a VMO of `ceiling + slots / 2` pages, more than the hog's job could commit without the area, is made, filled with a byte a page (the
+/// kernel writes pages out as the machine fills, and the writer's calls wait for the room), and read back whole. Pages were written out and read back, the slots in
+/// use are the pages on swap (the identity at rest: `debug_stat` 299 is 0), and with the VMO closed no slot is left in use.
+fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
+    swap_rig(|r| {
+        let pages = r.ceiling + SW_OVER;
+        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        sw_fill(v, 0, pages, 1)?;
+        let (w0, p0) = (sys::debug_stat(292), sys::debug_stat(297));
+        ensure!(w0 > 0, "pages were written out: {w0}");
+        ensure!(
+            p0 >= SW_OVER / 8,
+            "pages are on swap after the fill: {p0} of {} slots",
+            r.slots
+        );
+        // (through a mapping first: the page fault reads a page back, as the kernel's copy does)
+        ensure_eq!(
+            sw_check_mapped(v, 0, 1024, 1)?,
+            1024,
+            "the first pages read through a mapping"
+        );
+        let (good, failed) = sw_check(v, 0, pages, 1)?;
+        ensure_eq!((good, failed), (pages, 0), "every page reads back");
+        ensure!(sys::debug_stat(293) > 0, "pages were read back");
+        // (at rest the books balance: writes done, none in flight)
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(299), 0, "slots == pages on swap, at rest");
+        sys::handle_close(v);
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure_eq!(sys::debug_stat(299), 0, "the books balance with it closed");
+        Ok(())
+    })
+}
+
+/// T324 (OD254): the swap backend dies and **only the pages on swap fail**. The same fill as `committed_memory_beyond_ram_survives_on_swap`, then the backend is
+/// killed: reading the VMO back, a page that is in memory still reads (its own content), a page that was on swap is refused with `PEER_CLOSED` (no hang, no
+/// wrong content), at least one page fails and no more than were on swap, the machine stays up (a new VMO is made and used), and closing the VMO gives every
+/// slot back.
+fn swapd_death_fails_only_the_pages_on_swap() -> Outcome {
+    swap_rig(|r| {
+        let pages = r.ceiling + SW_OVER;
+        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        sw_fill(v, 0, pages, 2)?;
+        reclaim_settle();
+        ok(sys::process_kill(r.backend, -1), "kill the backend")?;
+        wait_ended(r.backend, 5000)?;
+        reclaim_settle();
+        // (the area is dead: nothing moves any more, the pages on swap are the pages that fail)
+        let on_swap = sys::debug_stat(297);
+        ensure!(on_swap > 0, "pages are on swap: {on_swap}");
+        let (good, failed) = sw_check(v, 0, pages, 2)?;
+        ensure_eq!(good + failed, pages, "every page answers");
+        ensure_eq!(failed, on_swap, "exactly the pages that were on swap fail");
+        // the machine is up: the area's slots are off the commit limit, and the VMO that was committed beyond it is given back with its slots, so that a
+        // new VMO is made and used
+        sys::handle_close(v);
+        reclaim_settle();
+        let w = r.keep(ok(sys::vmo_create_in(64, r.hog), "a new VMO")?.a1 as u64);
+        sw_fill(w, 0, 64, 3)?;
+        ensure_eq!(sw_check(w, 0, 64, 3)?, (64, 0), "and it works");
+        sys::handle_close(w);
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure!(
+            sys::debug_stat(285) + r.ceiling / 2 >= r.free,
+            "the memory is back: {} for {}",
+            sys::debug_stat(285),
+            r.free
+        );
+        Ok(())
+    })
+}
+
+/// T324 (OD254): a SNAPSHOT child of a VMO whose pages went to swap sees its snapshot. A VMO of `n` pages is filled (salt 1) and snapshotted, the parent rewrites
+/// every page (salt 2: the snapshot keeps the old pages), then a second VMO takes the rest of the machine and more, so that the old pages go to swap. The child reads
+/// the old bytes, the parent the new ones, and the slots go back when all are closed.
+fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
+    swap_rig(|r| {
+        let n = r.ceiling / 4;
+        let v = r.keep(ok(sys::vmo_create_in(n, r.hog), "the parent's VMO")?.a1 as u64);
+        sw_fill(v, 0, n, 1)?;
+        let child = r.keep(
+            ok(
+                sys::vmo_create_child(v, 0, n * 4096, r.hog, rt::abi::child_flags::SNAPSHOT),
+                "a SNAPSHOT child",
+            )?
+            .a1 as u64,
+        );
+        sw_fill(v, 0, n, 2)?;
+        let press_pages = r.ceiling + SW_OVER - 2 * n;
+        let press =
+            r.keep(ok(sys::vmo_create_in(press_pages, r.hog), "the pressure VMO")?.a1 as u64);
+        let w0 = sys::debug_stat(292);
+        sw_fill(press, 0, press_pages, 4)?;
+        ensure!(
+            sys::debug_stat(292) > w0 + SW_OVER / 8,
+            "pages went to swap: {} writes",
+            sys::debug_stat(292) - w0
+        );
+        ensure_eq!(
+            sw_check_mapped(child, 0, n, 1)?,
+            n,
+            "the child sees its snapshot through a mapping"
+        );
+        ensure_eq!(
+            sw_check(child, 0, n, 1)?,
+            (n, 0),
+            "the child sees its snapshot"
+        );
+        ensure_eq!(sw_check(v, 0, n, 2)?, (n, 0), "the parent sees its writes");
+        ensure_eq!(
+            sw_check(press, 0, press_pages, 4)?,
+            (press_pages, 0),
+            "the pressure VMO is whole"
+        );
+        for h in [child, v, press] {
+            sys::handle_close(h);
+        }
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure_eq!(sys::debug_stat(299), 0, "the books balance");
+        Ok(())
+    })
+}
+
+/// T324 (OD254): `swap_attach` and `swap_done` check their arguments, in the order SYSCALLS.md lists, and a refused call changes nothing. `swap_attach`: no handle
+/// (BAD_HANDLE), an event for the swap resource (WRONG_TYPE), a swap resource without MANAGE, a window without WRITE (ACCESS_DENIED), a window or slot count out of
+/// its range (INVALID_ARGS), a window whose pages are not committed or a pager that is an area already (BAD_STATE), a pager whose channel is closed (PEER_CLOSED); an
+/// attach with all right makes an area, which the close of its channel takes out again. `swap_done`: no handle, the wrong
+/// kind, a pager without MANAGE, a pager that is no area, an answer to a request that was never sent, a status that is no status.
+fn swap_attach_and_done_check_their_arguments() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let root = root_job()?;
+    let scope = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let ev = event()?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pg, ch) = (r.a1 as u64, r.a2 as u64);
+    let win = vmo(2)?;
+    ensure_eq!(
+        st(sys::swap_attach(BAD, pg, win, 1, 4, 0)),
+        Some(S::BadHandle),
+        "no swap resource"
+    );
+    ensure_eq!(
+        st(sys::swap_attach(ev, pg, win, 1, 4, 0)),
+        Some(S::WrongType),
+        "an event is no swap resource"
+    );
+    let weak = weaker(swap, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(weak, pg, win, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a swap resource without MANAGE"
+    );
+    let read_only = weaker(win, Rights::READ.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, read_only, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a window without WRITE"
+    );
+    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, 1 << 23)] {
+        ensure_eq!(
+            st(sys::swap_attach(swap, pg, win, pages, slots, 0)),
+            Some(S::InvalidArgs),
+            "a window of {pages} pages and {slots} slots"
+        );
+    }
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 3, 4, 0)),
+        Some(S::InvalidArgs),
+        "a window larger than its VMO"
+    );
+    // (the window is not committed: no frame to pin)
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 1, 4, 0)),
+        Some(S::BadState),
+        "a window page that is not committed"
+    );
+    // (what the refused calls did not do shows below: the pager is no area yet, so the attach that is right is not refused as a second one)
+    let weak_pager = weaker(pg, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, weak_pager, win, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a pager without MANAGE"
+    );
+    let weak_scope = weaker(scope, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 1, 4, weak_scope)),
+        Some(S::AccessDenied),
+        "a scope job without SET_LIMITS"
+    );
+    let pager_vmo = ok(sys::pager_create_vmo(pg, 1, 8192, 0), "a pager's VMO")?.a1 as u64;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, pager_vmo, 1, 4, 0)),
+        Some(S::WrongType),
+        "a pager's VMO is no window"
+    );
+    sys::handle_close(pager_vmo);
+    ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+    ok(
+        sys::swap_attach(swap, pg, win, 2, 4, scope),
+        "swap_attach, all right",
+    )?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
+        Some(S::BadState),
+        "a pager that is an area already"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pg, 2, 4096, 0)),
+        Some(S::BadState),
+        "an area's pager supplies swap pages only: no VMO is made over it"
+    );
+    // swap_done
+    let weak_pg = weaker(pg, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_done(BAD, 0, 0)),
+        Some(S::BadHandle),
+        "no pager"
+    );
+    ensure_eq!(
+        st(sys::swap_done(ev, 0, 0)),
+        Some(S::WrongType),
+        "an event is no pager"
+    );
+    ensure_eq!(
+        st(sys::swap_done(weak_pg, 0, 0)),
+        Some(S::AccessDenied),
+        "a pager without MANAGE"
+    );
+    ensure_eq!(
+        st(sys::swap_done(pg, 0, 0)),
+        Some(S::InvalidArgs),
+        "an answer to a request that was never sent"
+    );
+    ensure_eq!(
+        st(sys::swap_done(pg, 0, 12_345)),
+        Some(S::InvalidArgs),
+        "a status that is no status (and index 0 has no request sent either: both are INVALID_ARGS)"
+    );
+    let other = ok(sys::pager_create(), "a second pager")?;
+    ensure_eq!(
+        st(sys::swap_done(other.a1 as u64, 0, 0)),
+        Some(S::BadState),
+        "a pager that is no area"
+    );
+    // the area's channel closes: the area is gone (and so is its slots' share of the limit), and the pager can no longer be attached
+    sys::handle_close(ch);
+    let mut gone = false;
+    for _ in 0..200 {
+        if st(sys::swap_attach(swap, pg, win, 2, 4, scope)) == Some(S::PeerClosed) {
+            gone = true;
+            break;
+        }
+        rt::io::nap(2);
+    }
+    ensure!(gone, "a pager whose channel is closed is gone");
+    ensure_eq!(sys::debug_stat(296), 0, "no slot was ever in use");
+    for h in [
+        weak_pager,
+        weak_scope,
+        weak,
+        read_only,
+        weak_pg,
+        pg,
+        win,
+        ev,
+        scope,
+        swap,
+        other.a1 as u64,
+        other.a2 as u64,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T322 (OD252): `memd` ends **only a marked job**. Two hogs commit the machine down to just below CRITICAL's mark: the unmarked one is the larger. With
+/// `memd` running and nothing marked (and a session's offer refused, `init`'s policy not honouring offers), neither is ended and the unmarked one's commits
+/// are refused, as in NT. `init`'s control connection then marks the smaller one: it, and only it, is ended, the other still holds its pages, the machine
+/// stays up and the level leaves CRITICAL; `memd` says so (one kill, the victim's koid, the mark gone).
+fn memd_ends_only_a_marked_hog() -> Outcome {
+    let root = root_job()?;
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts the test with plenty"
+    );
+    let crit = sys::debug_stat(283);
+    let want = sys::debug_stat(285).saturating_sub(crit);
+    let (a_pages, b_pages) = (want * 35 / 100, want * 55 / 100);
+    ensure!(
+        a_pages > crit / 4 + 64,
+        "the marked hog's pages ({a_pages}) bring the level out of CRITICAL (a band of {})",
+        crit / 4
+    );
+    let ja = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let jb = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (_guard_a, _guard_b) = (KillOnDrop(ja), KillOnDrop(jb));
+    let (pb, got_b) = start_committer(jb, b_pages)?;
+    let (pa, got_a) = start_committer(ja, a_pages)?;
+    ensure!(
+        got_a + 64 >= a_pages && got_b + 64 >= b_pages && got_b > got_a,
+        "the hogs got what they asked for: {got_a} (marked) and {got_b}"
+    );
+    // the rest of the way down to CRITICAL, from the unmarked job (the suite's own VMOs: nothing ends them but this test)
+    let mut held = HeldVmos::default();
+    memd_climb(jb, &mut held.0, 2, crit)?;
+    ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
+    // NT's default: a commit that does not fit is refused
+    ensure_eq!(
+        st(sys::vmo_create_in(sys::debug_stat(285) + 64, jb)),
+        Some(S::NoMemory),
+        "the unmarked hog's commit is refused"
+    );
+    let mut memd = MemdRig::start(false)?;
+    // a session whose job is `jb`, offering `jb` for marking: the policy does not honour offers
+    let scope = memd.scope(jb, Some(jb))?;
+    ensure_eq!(
+        scope.marked,
+        0,
+        "an offer is not honoured without the manifest's policy"
+    );
+    let me = MemdRig::client(scope.listener)?;
+    rt::io::nap(700);
+    let before = MemdRig::stat(memd.ctl)?;
+    ensure_eq!(
+        (before.kills, before.marks, before.level),
+        (0, 0, proto::memd::Level::Critical),
+        "memd is at CRITICAL with nothing marked: it ends nothing"
+    );
+    ensure!(memd_alive(pa) && memd_alive(pb), "both hogs are alive");
+    // `init`'s control connection marks the smaller hog; a client connection cannot
+    let (denied, _) = memd_call(me, 2, proto::memd::OP_MARK, &[], &[])?;
+    ensure_eq!(denied, proto::memd::status::DENIED, "a client cannot mark");
+    let h = ok(sys::handle_duplicate(ja, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let txid = memd.next_txid();
+    let (status, _) = memd_call(memd.ctl, txid, proto::memd::OP_MARK, &[], &[h])?;
+    ensure_eq!(status, proto::memd::status::OK, "the mark is accepted");
+    wait_ended(pa, 10_000)?;
+    job_settled(ja, 2, 0)?;
+    ensure!(
+        memd_alive(pb),
+        "the unmarked hog, the larger, was not ended"
+    );
+    ensure!(
+        job_use(jb, 2)?.0 >= got_b,
+        "and still holds its pages: {}",
+        job_use(jb, 2)?.0
+    );
+    ensure!(
+        memd_until(5000, || Ok(sys::debug_stat(280) != 2))?,
+        "the level leaves CRITICAL once the victim's pages are back"
+    );
+    let after = MemdRig::stat(memd.ctl)?;
+    let mine = MemdRig::stat(me)?;
+    ensure_eq!(
+        (mine.kills, mine.last_victim, mine.marks),
+        (0, 0, 0),
+        "a session sees nothing of a job it did not offer, nor of the machine's kills"
+    );
+    ensure_eq!(
+        (after.kills, after.last_victim, after.marks),
+        (1, ok(sys::object_info(ja), "object_info")?.a1 as u64, 0),
+        "memd ended one job, the marked one, and let go of the mark"
+    );
+    ensure!(memd_alive(memd.proc), "memd itself is up");
+    drop(held);
+    let _ = sys::job_kill(jb, -1);
+    for h in [me, scope.listener, pa, pb, ja, jb, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T322 (OD252, the manifest authority rule): who may say what to `memd` is decided by the connection. The control connection (`init`'s) marks a job and
+/// sets the policy and can do no more; the attach connection (the session manager's) opens scopes and can do no more; a client connection (a pager, a reader
+/// of `free`'s figures) registers, reports and reads its own scope and can mark nothing; a handle that is not a job with KILL is refused. A job a session
+/// offers is marked only if the policy honours offers, and a scope's marks go with the scope.
+fn memd_connection_classes_are_enforced() -> Outcome {
+    use proto::memd::{status as ms, *};
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(j);
+    let mut memd = MemdRig::start(true)?;
+    let t = memd.next_txid();
+    let attach = memd.attach;
+    let ctl = memd.ctl;
+    // each connection refuses the other classes' requests
+    for (ch, op, want) in [
+        (ctl, OP_SCOPE, ms::DENIED),
+        (ctl, OP_PAGER, ms::DENIED),
+        (attach, OP_MARK, ms::DENIED),
+        (attach, OP_POLICY, ms::DENIED),
+        (attach, OP_STAT, ms::DENIED),
+        (attach, OP_REPORT, ms::DENIED),
+    ] {
+        let (status, _) = memd_call(ch, t + 100 + u32::from(op), op, &[], &[])?;
+        ensure_eq!(
+            status,
+            want,
+            "request {op} on a connection of the wrong class"
+        );
+    }
+    // a MARK with a handle that is not a job with KILL
+    let (c0, c1) = channel()?;
+    let (status, _) = memd_call(ctl, t + 200, OP_MARK, &[], &[c1])?;
+    ensure_eq!(status, ms::BAD_HANDLE, "a channel is no job");
+    let weak = weaker(
+        j,
+        Rights::INSPECT.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+    )?;
+    let (status, _) = memd_call(ctl, t + 201, OP_MARK, &[], &[weak])?;
+    ensure_eq!(
+        status,
+        ms::BAD_HANDLE,
+        "a job without KILL cannot be marked"
+    );
+    sys::handle_close(c0);
+    // a scope that offers `j`, the policy honouring offers: marked, and gone with the scope
+    let scope = memd.scope(j, Some(j))?;
+    ensure_eq!(scope.marked, 1, "the policy honours the offer");
+    let me = MemdRig::client(scope.listener)?;
+    let (status, _) = memd_call(me, 7, OP_REPORT, &5u64.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::DENIED, "only a registered pager reports");
+    let (status, _) = memd_call(me, 8, OP_PAGER, &12u64.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a client registers as a pager");
+    let s = MemdRig::stat(me)?;
+    ensure_eq!(
+        (s.marks, s.pagers, s.cache_pages, s.kills),
+        (1, 1, 12, 0),
+        "one mark, one pager holding 12 pages, nothing ended"
+    );
+    ensure_eq!(
+        s.committed,
+        job_use(j, 2)?.0,
+        "the scope's committed pages are its job's (job_info 2)"
+    );
+    // the pager's cache shows in its scope, and no other
+    let scope2 = memd.scope(root, None)?;
+    let other = MemdRig::client(scope2.listener)?;
+    let s2 = MemdRig::stat(other)?;
+    ensure_eq!(
+        (s2.cache_pages, s2.committed > 0),
+        (0, true),
+        "another scope sees none of it"
+    );
+    // a pager that reports the largest number cannot make `memd` (or a reader of its figures) overflow
+    let me2 = MemdRig::client(scope.listener)?;
+    let (status, _) = memd_call(me2, 9, OP_PAGER, &u64::MAX.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a second pager");
+    let (status, _) = memd_call(me, 10, OP_REPORT, &u64::MAX.to_le_bytes(), &[])?;
+    ensure_eq!(status, ms::OK, "a pager reports the largest count");
+    let s = MemdRig::stat(me)?;
+    ensure_eq!(s.cache_pages, u64::MAX, "the sum saturates");
+    sys::handle_close(me2);
+    // closing the client, then the listener's last holder, ends the scope and its mark
+    sys::handle_close(me);
+    sys::handle_close(scope.listener);
+    ensure!(
+        memd_until(5000, || Ok(MemdRig::stat(ctl)?.marks == 0))?,
+        "a scope's marks go with the scope"
+    );
+    for h in [other, scope2.listener, j, root] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T322 (OD252): when memory runs short (LOW) `fsd` trims its page cache. The cache holds 64 pages of a file it read; the pressure level goes to LOW; `memd`
+/// asks the pager, which gives pages back (the oldest clean ones, down to half): its job's usage falls, the scope's figures (the cache pages, the pages
+/// released) say so, and a later read of the file is served again with the same bytes.
+fn fsd_trims_its_cache_on_low() -> Outcome {
+    let Some(mut rig) = DiskRig::start("memdfsd")? else {
+        return Ok(());
+    };
+    let root = root_job()?;
+    ensure!(
+        memd_until(3000, || Ok(sys::debug_stat(280) == 0))?,
+        "the machine starts the test with plenty"
+    );
+    let mut memd = MemdRig::start(false)?;
+    let sess = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard = KillOnDrop(sess);
+    let scope = memd.scope(sess, None)?;
+    let for_fsd = MemdRig::client(scope.listener)?;
+    let me = MemdRig::client(scope.listener)?;
+    let (p, mut fs, fj) = rig.fsd_with(&[], Some(for_fsd), sess)?;
+    let mut f = fs
+        .open(b"cached", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(64 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO"
+    );
+    // the pager registered and told memd what it holds
+    ensure!(
+        memd_until(5000, || {
+            let s = MemdRig::stat(me)?;
+            Ok(s.pagers == 1 && s.cache_pages == 64)
+        })?,
+        "the scope shows the pager and its 64 cached pages: {:?}",
+        MemdRig::stat(me).ok()
+    );
+    let used_before = job_use(fj, 2)?.0;
+    // LOW: commit memory in a job of the test's own down to just below LOW's mark
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guard_hog = KillOnDrop(hog);
+    let mut held = HeldVmos::default();
+    memd_climb(hog, &mut held.0, 1, sys::debug_stat(281))?;
+    ensure_eq!(sys::debug_stat(280), 1, "the level is LOW");
+    ensure!(
+        memd_until(8000, || {
+            let s = MemdRig::stat(me)?;
+            Ok(s.cache_pages <= 32 && s.released >= 32)
+        })?,
+        "fsd gave back at least half of its cache: {:?}",
+        MemdRig::stat(me).ok()
+    );
+    let s = MemdRig::stat(me)?;
+    ensure!(s.trims >= 1, "memd asked: {s:?}");
+    ensure!(
+        job_use(fj, 2)?.0 + 16 <= used_before,
+        "fsd's job usage fell: {} then {}",
+        used_before,
+        job_use(fj, 2)?.0
+    );
+    // the level comes back and the file is served again
+    drop(held);
+    ensure!(
+        memd_until(8000, || Ok(sys::debug_stat(280) == 0))?,
+        "the level returns to NORMAL"
+    );
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO again, the dropped pages asked of fsd again"
+    );
+    sys::process_kill(p, -1);
+    wait_ended(p, 5000)?;
+    rig.servers.done(p);
+    for h in [p, fj, f.ch, fs.ch, v, me, scope.listener, sess, hog, root] {
+        sys::handle_close(h);
+    }
+    rig.finish()
+}
+
+/// T322 (OD252): `/proc/meminfo` and `free` show the commit limit, what is committed, the file cache and the swap, **of the session's job** (UVI3): the lines
+/// are `job_info` of the job (the page limit and the pages used), the cache is what the session's pagers hold (`memd`'s scope), and the swap is none.
+fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
+    let Some(mut rig) = DiskRig::start("memdproc")? else {
+        return Ok(());
+    };
+    let root = root_job()?;
+    let mut memd = MemdRig::start(false)?;
+    // a session job with a page limit of 64 MiB, `fsd` under it, `procd` reading it
+    let sess = job(root, u64::MAX, u64::MAX, 16384)?;
+    let _guard = KillOnDrop(sess);
+    let scope = memd.scope(sess, None)?;
+    let for_fsd = MemdRig::client(scope.listener)?;
+    let for_procd = MemdRig::client(scope.listener)?;
+    let (p, mut fs, fj) = rig.fsd_with(&[], Some(for_fsd), sess)?;
+    let mut f = fs
+        .open(b"cached", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(40 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        vmo_bytes(v, 0, data.len())?,
+        data,
+        "the file through its VMO"
+    );
+    // procd, as the session starts it
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/procd")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let (root_mine, root_theirs) = channel()?;
+    let (ctl_mine, ctl_theirs) = channel()?;
+    let jh = ok(
+        sys::handle_duplicate(
+            sess,
+            Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+        ),
+        "duplicate",
+    )?
+    .a1 as u64;
+    let s = Startup {
+        args: vec![b"procd".to_vec()],
+        roles: vec![
+            (Role::ServiceFs, 0),
+            (Role::Job, 1),
+            (Role::ServiceProc, 2),
+            (Role::ServiceMemd, 3),
+        ],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let pd = rt::spawn::spawn_in(
+        &image,
+        &bytes,
+        &[root_theirs, jh, ctl_theirs, for_procd],
+        sess,
+    )
+    .map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn procd: {e:?}"));
+        d
+    })?;
+    let mut proc_root = Fs::new(root_mine);
+    let mut meminfo = proc_root
+        .open(b"meminfo", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (the cache figure follows fsd's report, a moment after the reads)
+    let field = |text: &str, name: &str| -> Option<u64> {
+        text.lines().find_map(|l| {
+            l.strip_prefix(name)?
+                .strip_prefix(':')?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+    };
+    let mut text = String::new();
+    let seen = memd_until(5000, || {
+        let bytes = meminfo.read_all().map_err(|e| msg_e(e, line!()))?;
+        text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(field(&text, "Cached") == Some(40 * 4))
+    })?;
+    ensure!(seen, "Cached is the 40 pages fsd holds, in kB: {text}");
+    // the job's own figures, `job_info` 2: the pages used and the page limit
+    let (used, limit) = job_use(sess, 2)?;
+    ensure_eq!(limit, 16384, "the session job's page limit");
+    ensure_eq!(
+        field(&text, "MemTotal"),
+        Some(limit * 4),
+        "MemTotal is the limit"
+    );
+    ensure_eq!(
+        field(&text, "CommitLimit"),
+        Some(limit * 4),
+        "CommitLimit is the job's page limit"
+    );
+    let committed = field(&text, "Committed_AS").unwrap_or(0);
+    ensure!(
+        committed >= 40 * 4 && committed / 4 <= used + 64 && used <= committed / 4 + 64,
+        "Committed_AS ({committed} kB) is the job's pages used ({used} pages, job_info 2)"
+    );
+    ensure_eq!(field(&text, "SwapTotal"), Some(0), "no swap");
+    ensure_eq!(field(&text, "SwapFree"), Some(0), "no swap");
+    ensure!(
+        field(&text, "MemFree").is_some_and(|f| f + committed >= limit * 4 - 256 && f <= limit * 4),
+        "MemFree and Committed_AS add up to the limit: {text}"
+    );
+    // the machine's figure is the machine's: the level from `debug_stat` agrees with memd's
+    let m = MemdRig::stat(MemdRig::client(scope.listener)?)?;
+    ensure_eq!(
+        m.level as u64,
+        sys::debug_stat(280),
+        "memd's level is the kernel's (debug_stat 280)"
+    );
+    for pr in [pd, p] {
+        sys::process_kill(pr, -1);
+        wait_ended(pr, 5000)?;
+    }
+    rig.servers.done(p);
+    for h in [
+        pd,
+        p,
+        fj,
+        f.ch,
+        fs.ch,
+        v,
+        meminfo.ch,
+        proc_root.ch,
+        ctl_mine,
+        scope.listener,
+        sess,
+        root,
+    ] {
+        sys::handle_close(h);
+    }
+    rig.finish()
+}
+
+/// T320 (OD236 (4)): the pressure object's handle, and what its waiter saw (the waiter thread of `pressure_rises_and_falls_with_the_commit`).
+static PRESSURE_H: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_STOP: AtomicU32 = AtomicU32::new(0);
+/// How many times the waiter woke, and the level signal it saw last (0 until it first woke).
+static PRESSURE_WAKES: AtomicU32 = AtomicU32::new(0);
+static PRESSURE_SEEN: AtomicU32 = AtomicU32::new(0);
+const PRESSURE_ALL: u32 = sig::PRESSURE_NORMAL | sig::PRESSURE_LOW | sig::PRESSURE_CRITICAL;
+
+/// The waiter: waits for any level but the one it last saw, and counts each wake, so a level that changes once wakes it once.
+extern "C" fn pressure_waiter(_arg: u64, _tid: u64) -> ! {
+    let h = PRESSURE_H.load(Ordering::SeqCst);
+    let mut last = sig::PRESSURE_NORMAL;
+    while PRESSURE_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::object_wait(h, PRESSURE_ALL & !last, sys::clock_get() + 20);
+        if r.status == 0 {
+            last = r.a1 as u32 & PRESSURE_ALL;
+            PRESSURE_SEEN.store(last, Ordering::SeqCst);
+            PRESSURE_WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// T320 (OD236 (4), NT's memory resource notification): a job commits towards the machine's limit and the pressure object signals LOW, then CRITICAL
+/// (the marks are `debug_stat` 281 to 284, derived from the RAM: a sixteenth and a sixty-fourth, each left a quarter higher up); it gives the memory
+/// back and the object signals LOW, then NORMAL; the level the kernel reports (`debug_stat` 280) is the object's. A thread waiting on the object for
+/// any level but the one it saw wakes once for each of the four changes and not again. The commit is the VMOs' (each is charged whole at the call and
+/// takes no frame), so the machine is never short of a frame, and only down to just below CRITICAL's mark, which is a sixty-fourth of the RAM.
+fn pressure_rises_and_falls_with_the_commit() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    let t = pressure_start(p);
+    let r = match t {
+        Ok(t) => pressure_climb_and_fall(res, p, hog, t),
+        Err(e) => Err(e),
+    };
+    sys::handle_close(p);
+    sys::handle_close(hog);
+    sys::handle_close(root);
+    sys::handle_close(res);
+    r
+}
+
+/// The part of the test before the waiter: the marks, and a machine with plenty (the test before may still be giving its memory back). Returns the waiter.
+fn pressure_start(p: u64) -> Result<u64, Detail> {
+    let marks = (
+        sys::debug_stat(281),
+        sys::debug_stat(282),
+        sys::debug_stat(283),
+        sys::debug_stat(284),
+    );
+    ensure!(
+        marks.2 > 0 && marks.3 > marks.2 && marks.3 <= marks.0 && marks.1 > marks.0,
+        "marks in order with a band above each: {marks:?}"
+    );
+    ensure_eq!(
+        marks.0 / 4,
+        marks.2,
+        "CRITICAL's mark is a quarter of LOW's (a sixty-fourth and a sixteenth of the RAM)"
+    );
+    let until = sys::clock_get() + 3000;
+    while sys::debug_stat(280) != 0 && sys::clock_get() < until {
+        rt::io::nap(2);
+    }
+    // (and what the test before gave back, or is still giving back at idle, has come back: the memory that steps the level up and down is this test's)
+    reclaim_settle();
+    ensure_eq!(
+        (
+            sys::debug_stat(280),
+            sys::object_signals(p).a1 as u32 & PRESSURE_ALL
+        ),
+        (0, sig::PRESSURE_NORMAL),
+        "the machine starts the test with plenty"
+    );
+    PRESSURE_H.store(p, Ordering::SeqCst);
+    PRESSURE_STOP.store(0, Ordering::SeqCst);
+    PRESSURE_WAKES.store(0, Ordering::SeqCst);
+    PRESSURE_SEEN.store(0, Ordering::SeqCst);
+    Ok(ok(
+        sys::thread_spawn(me()?, &spawn_rec(pressure_waiter)),
+        "the waiter",
+    )?
+    .a1 as u64)
+}
+
+fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
+    let level_of = |h: u64| -> u32 { sys::object_signals(h).a1 as u32 & PRESSURE_ALL };
+    let marks = (
+        sys::debug_stat(281),
+        sys::debug_stat(282),
+        sys::debug_stat(283),
+        sys::debug_stat(284),
+    );
+    let mut vmos: Vec<Vec<u64>> = vec![Vec::new(), Vec::new()];
+    // commit until the level is `want` (1 LOW, 2 CRITICAL): each step takes the available memory down to one page below the level's mark (or less: a VMO
+    // costs a little more than its pages, its index is committed with it)
+    let climb = |vmos: &mut Vec<Vec<u64>>, want: u64, mark: u64, into: usize| -> Outcome {
+        for _ in 0..64 {
+            if sys::debug_stat(280) >= want {
+                return Ok(());
+            }
+            let avail = sys::debug_stat(285);
+            let mut pages = avail.saturating_sub(mark) + 1;
+            loop {
+                let v = sys::vmo_create_in(pages, hog);
+                match st(v) {
+                    Some(S::Ok) => {
+                        vmos[into].push(v.a1 as u64);
+                        break;
+                    }
+                    Some(s) if s != S::Ok && pages > 1 => pages /= 2,
+                    other => ensure!(false, "a create of {pages} pages: {other:?}"),
+                }
+            }
+        }
+        ensure!(false, "the level did not reach {want}");
+        Ok(())
+    };
+    let wait_wakes = |n: u32| -> Outcome {
+        let until = sys::clock_get() + 2000;
+        while PRESSURE_WAKES.load(Ordering::SeqCst) < n && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            PRESSURE_WAKES.load(Ordering::SeqCst),
+            n,
+            "the waiter woke once for each change so far"
+        );
+        // and does not wake again with nothing changed
+        rt::io::nap(30);
+        ensure_eq!(
+            PRESSURE_WAKES.load(Ordering::SeqCst),
+            n,
+            "no change, no wake"
+        );
+        Ok(())
+    };
+    let r = (|| -> Outcome {
+        // (LOW is entered with the available memory in the middle of the band between CRITICAL's exit and LOW's mark, not just under the mark: the way back
+        // from CRITICAL then ends in LOW whatever the machine gives back or takes by itself meanwhile, within a third of LOW's mark either way)
+        let low_at = (marks.3 + marks.0) / 2;
+        ensure!(
+            marks.3 < low_at && low_at < marks.0,
+            "room between the marks: {marks:?}"
+        );
+        climb(&mut vmos, 1, low_at, 0)?;
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (1, sig::PRESSURE_LOW),
+            "committing towards the limit: LOW"
+        );
+        wait_wakes(1)?;
+        ensure_eq!(
+            PRESSURE_SEEN.load(Ordering::SeqCst),
+            sig::PRESSURE_LOW,
+            "the waiter saw LOW"
+        );
+        // (a handle made now shows the level it was made at)
+        let p2 = ok(sys::memory_pressure_create(res), "a second object")?.a1 as u64;
+        ensure_eq!(
+            level_of(p2),
+            sig::PRESSURE_LOW,
+            "a new object is at the level"
+        );
+        sys::handle_close(p2);
+        climb(&mut vmos, 2, marks.2, 1)?;
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (2, sig::PRESSURE_CRITICAL),
+            "committing on: CRITICAL, and only that signal"
+        );
+        wait_wakes(2)?;
+        // it gives the second part back: out of CRITICAL into LOW (the band is passed, LOW's exit is not)
+        for v in vmos[1].drain(..).rev() {
+            sys::handle_close(v);
+        }
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(280) != 1 && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (1, sig::PRESSURE_LOW),
+            "memory given back: LOW"
+        );
+        wait_wakes(3)?;
+        for v in vmos[0].drain(..).rev() {
+            sys::handle_close(v);
+        }
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(280) != 0 && sys::clock_get() < until {
+            rt::io::nap(1);
+        }
+        ensure_eq!(
+            (sys::debug_stat(280), level_of(p)),
+            (0, sig::PRESSURE_NORMAL),
+            "all given back: NORMAL"
+        );
+        wait_wakes(4)?;
+        ensure_eq!(
+            PRESSURE_SEEN.load(Ordering::SeqCst),
+            sig::PRESSURE_NORMAL,
+            "the waiter saw NORMAL last"
+        );
+        Ok(())
+    })();
+    PRESSURE_STOP.store(1, Ordering::SeqCst);
+    for v in vmos.iter().flatten() {
+        sys::handle_close(*v);
+    }
+    let ended = wait_signal(t, sig::TERMINATED, 2000, "the waiter ended");
+    sys::handle_close(t);
+    r?;
+    ended?;
+    Ok(())
+}
+
+/// T323 (OD253, S6-SPEC's swap resource): the NONPAGED flag of a job is set with the swap resource and nothing else. `resource_swap` is the root resource's
+/// (no handle, the wrong kind, no MANAGE: refused, nothing made); `job_set_nonpaged` refuses no handle, the wrong kind (the root resource is not the swap
+/// resource: the grant is its own and narrower), a swap resource without MANAGE, a handle that is not a job and a job handle without SET_LIMITS, and changes
+/// nothing when it refuses; with the right handles the flag is set for good and `job_info` 15 shows it on the job and on every job below it, those made before
+/// and those made after.
+fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let root = root_job()?;
+    let ev = event()?;
+    // the swap resource is the root resource's to derive
+    ensure_eq!(st(sys::resource_swap(BAD)), Some(S::BadHandle), "no handle");
+    ensure_eq!(
+        st(sys::resource_swap(ev)),
+        Some(S::WrongType),
+        "an event is no resource"
+    );
+    let weak_root = ok(sys::handle_duplicate(res, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::resource_swap(weak_root)),
+        Some(S::AccessDenied),
+        "a root resource handle without MANAGE"
+    );
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    ensure_eq!(
+        st(sys::resource_swap(swap)),
+        Some(S::WrongType),
+        "the swap resource derives nothing"
+    );
+    // the jobs: a parent, a child made before the flag, then (below) one made after
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let early = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+    let flag = |j: u64| -> Result<(u64, u64), Detail> {
+        let r = ok(sys::job_info(j, 15), "job_info 15")?;
+        Ok((r.a1 as u64, r.a2 as u64))
+    };
+    ensure_eq!(flag(parent)?, (0, 0), "no job starts NONPAGED");
+    // refused: the resource argument first
+    ensure_eq!(
+        st(sys::job_set_nonpaged(BAD, parent)),
+        Some(S::BadHandle),
+        "no swap resource handle"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(res, parent)),
+        Some(S::WrongType),
+        "the root resource is not the swap resource"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(parent, parent)),
+        Some(S::WrongType),
+        "a job is not a resource"
+    );
+    let weak_swap = ok(sys::handle_duplicate(swap, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::job_set_nonpaged(weak_swap, parent)),
+        Some(S::AccessDenied),
+        "a swap resource handle without MANAGE"
+    );
+    // then the job argument
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, BAD)),
+        Some(S::BadHandle),
+        "no job handle"
+    );
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, ev)),
+        Some(S::WrongType),
+        "an event is no job"
+    );
+    let inspect = ok(sys::handle_duplicate(parent, Rights::INSPECT.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::job_set_nonpaged(swap, inspect)),
+        Some(S::AccessDenied),
+        "a job handle without SET_LIMITS"
+    );
+    ensure_eq!(
+        flag(parent)?,
+        (0, 0),
+        "a refusal changed nothing (the parent)"
+    );
+    ensure_eq!(flag(early)?, (0, 0), "(and nothing below it)");
+    // set: the parent has it of its own; the child made before it, one made after and a grandchild have it by the parent
+    ok(sys::job_set_nonpaged(swap, parent), "job_set_nonpaged")?;
+    let late = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+    let grand = job(late, u64::MAX, u64::MAX, u64::MAX)?;
+    ensure_eq!(flag(parent)?, (1, 1), "the parent's own flag");
+    ensure_eq!(flag(early)?, (1, 0), "a child made before the flag");
+    ensure_eq!(flag(late)?, (1, 0), "a child made after");
+    ensure_eq!(flag(grand)?, (1, 0), "a grandchild");
+    ensure_eq!(flag(root)?, (0, 0), "the flag does not go up");
+    // for good: setting it again is harmless and there is no call that clears it
+    ok(sys::job_set_nonpaged(swap, parent), "again")?;
+    ensure_eq!(flag(parent)?, (1, 1), "still set");
+    for h in [
+        grand, late, early, parent, inspect, weak_swap, swap, weak_root, ev, root,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T320 (OD236 (4)): no handle to the root resource, no pressure object; the object's handle carries WAIT, DUPLICATE and TRANSFER and nothing else
+/// (it is not a resource, and cannot be narrowed up).
+fn pressure_needs_the_resource() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let ev = event()?;
+    ensure_eq!(
+        st(sys::memory_pressure_create(0xdead)),
+        Some(S::BadHandle),
+        "no handle"
+    );
+    ensure_eq!(
+        st(sys::memory_pressure_create(ev)),
+        Some(S::WrongType),
+        "an event is no resource"
+    );
+    let weak = ok(sys::handle_duplicate(res, Rights::TRANSFER.0), "dup")?.a1 as u64;
+    ensure_eq!(
+        st(sys::memory_pressure_create(weak)),
+        Some(S::AccessDenied),
+        "a resource handle without MANAGE"
+    );
+    let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    ensure_eq!(
+        st(sys::memory_pressure_create(p)),
+        Some(S::WrongType),
+        "a pressure object is no resource"
+    );
+    // the rights: WAIT (a wait on it works), and no more than it had (a duplicate may drop rights, never add one)
+    ensure!(
+        sys::object_wait(p, PRESSURE_ALL, sys::clock_get()).status == 0,
+        "WAIT: a level is always signalled"
+    );
+    let d = ok(
+        sys::handle_duplicate(p, Rights::WAIT.0),
+        "a duplicate with WAIT only",
+    )?
+    .a1 as u64;
+    ensure!(
+        sys::handle_duplicate(p, Rights::MANAGE.0).status != 0,
+        "no MANAGE to hand out"
+    );
+    ensure!(
+        sys::handle_duplicate(p, Rights::SIGNAL.0).status != 0,
+        "no SIGNAL: the level is the kernel's"
+    );
+    for h in [d, p, weak, ev, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T207 PR 4 (MM6), T297: there is no size cap below the user half. A 2 GiB RESERVE VMO (an ordinary one is charged its whole size, which the machine's
 /// commit limit refuses, OD192) is created, mapped whole, and one page per 2 MiB is committed and touched (1024 pages committed, and a page table
 /// each), read back, then decommitted whole in one call; the job's page usage is back where it started, and a page read afterwards is a fresh zero
@@ -6613,6 +8177,88 @@ fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
     Ok((pager, ch, v))
 }
 
+static PG_CHURNED: AtomicU32 = AtomicU32::new(0);
+/// How many absent pages the churn reader asks for (each a round trip to the pager).
+const PG_CHURN: u32 = 400;
+
+/// A pager thread that never waits on its channel: it reads it in a loop, so most of its reads find nothing and answer SHOULD_WAIT (as `fsd`'s do at the end
+/// of a batch of requests). A request it finds is served as `pg_server` does.
+extern "C" fn pg_busy_server(_arg: usize) -> ! {
+    let (mut empty, mut served) = (0u32, 0u32);
+    while PG_STOP.load(Ordering::SeqCst) == 0 {
+        let ch = PG_CH.load(Ordering::SeqCst);
+        let mut b = [0u8; 40];
+        let r = sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+        if r.status != 0 || r.a1 != 40 {
+            // (a yield now and then: at one hart the others must run too)
+            empty = empty.wrapping_add(1);
+            if empty % 16 == 0 {
+                sys::thread_yield();
+            }
+            continue;
+        }
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        let (key, off, kind) = (w(0), w(1), w(3));
+        if key != PG_KEY || kind != rt::abi::pager::READ {
+            continue;
+        }
+        let src = sys::vmo_create(1).a1 as u64;
+        let fill = [(off / 4096 + 1) as u8; 4096];
+        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
+        let r = sys::pager_supply(
+            PG_PAGER.load(Ordering::SeqCst),
+            PG_VMO.load(Ordering::SeqCst),
+            off,
+            4096,
+            src,
+            0,
+        );
+        sys::handle_close(src);
+        if r.status == 0 {
+            // (a few more calls before the next read of the channel, a different number each time: the reader that this supply woke asks for its next page at some
+            // moment of its own, and the empty read must come at that moment, before and after it, in some of the requests)
+            served = served.wrapping_add(1);
+            for _ in 0..(served.wrapping_mul(7) % 40) {
+                sys::clock_get();
+            }
+            PG_SERVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// The reader's buffer (two pages: one kernel copy of it meets two absent pages, so the copy that is tried again after the first page came in meets the second).
+static mut PG_BUF: [u8; 8192] = [0; 8192];
+
+/// A thread that drops two pages of the pager's VMO and reads them with one kernel copy, `PG_CHURN` times: each read is two round trips to the pager, the second
+/// asked for by the retry that the first one's supply woke (when the pager thread is polling for its next request: the pattern of the smoke hang).
+extern "C" fn pg_churn_reader(_arg: usize) -> ! {
+    let v = PG_VMO.load(Ordering::SeqCst);
+    for i in 0..PG_CHURN {
+        let page = (u64::from(i) * 2) % PG_PAGES;
+        sys::vmo_decommit(v, page * 4096, 8192);
+        let mut tries = 0;
+        loop {
+            let buf = core::ptr::addr_of_mut!(PG_BUF);
+            let r = sys::vmo_read(v, page * 4096, buf.cast(), 8192);
+            if r.status == 0 {
+                break;
+            }
+            tries += 1;
+            if tries > 1000 {
+                sys::thread_exit(1);
+            }
+        }
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        let (a, b) = unsafe { (PG_BUF[0], PG_BUF[4096]) };
+        if (a, b) != ((page + 1) as u8, (page + 2) as u8) {
+            sys::thread_exit(2);
+        }
+        PG_CHURNED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
 /// Read one request from `ch`: (key, offset, length, kind).
 fn pager_request(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
@@ -6703,6 +8349,46 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     for h in [v, mine, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// A pager need is its thread's (smoke 47061581984, hangs at two and four harts in `fsd_trims_its_cache_on_low`: the need was one slot for the machine, and a
+/// call on another hart that answered SHOULD_WAIT for another reason, as an empty channel read does, took it and waited for a page of a pager that it was
+/// itself, so nobody could supply it). A stress of the pattern: one thread reads absent pages of a pager's VMO in a loop while three pager threads poll the
+/// request channel without ever blocking on it. Each page is read through, correctly, and nothing waits for a page only its own thread could supply. (The
+/// race is a window of a few microseconds: the exact check is the kernel test `a_pager_need_is_taken_only_by_its_thread`, and this one catches it only now
+/// and then, more on a loaded host. At one hart the threads take turns and the race cannot occur.)
+fn a_pager_need_is_its_threads_own() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_CHURNED.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_busy_server, 0)?;
+    let server2 = new_thread(pg_busy_server, 0)?;
+    let server3 = new_thread(pg_busy_server, 0)?;
+    let reader = new_thread(pg_churn_reader, 0)?;
+    let w = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 30_000);
+    let done = PG_CHURNED.load(Ordering::SeqCst);
+    let code = sys::thread_info(reader).a1 as i64;
+    // (a deadlocked pager is freed by closing the pager: its waiters fail, and the threads end)
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::handle_close(pager);
+    let ended = [server, server2, server3]
+        .iter()
+        .all(|&t| sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2_000).status == 0);
+    ensure_eq!(
+        w.status,
+        0,
+        "the reader finishes ({done} of {PG_CHURN} pages read): the pager thread waits for no page of its own"
+    );
+    ensure_eq!(code, 0, "every page read had its pattern");
+    ensure_eq!(done, PG_CHURN, "every page was read");
+    ensure!(ended, "the pager threads end");
+    sys::handle_close(v);
+    sys::handle_close(ch);
     Ok(())
 }
 
@@ -7033,6 +8719,425 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
     for h in [v, mine, rv, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+// ---- T321: reclaim of a pager's clean pages ----
+
+/// The pages of the pager's VMO the reclaim tests cache (16 MiB: sixty-four leaves of its page index). The machine's available memory moves by a few
+/// hundred pages by itself (the kernel heap's headroom and the stacks of ended threads are given back at idle), so the tests ask for amounts a cache this
+/// size makes a difference of, thousands of pages, not tens.
+const RC_PAGES: u64 = 4096;
+
+/// A pager with a VMO of `RC_PAGES` pages, a thread of this process to serve what is asked of it, a job to hold the machine's memory in, and the most pages
+/// a VMO of that job can have while nothing is cached (`reclaim_ceiling`).
+struct RcRig {
+    /// The pages of the pager's VMO (`RC_PAGES`, or more: `aging_refaults_a_used_page`).
+    pages: u64,
+    pager: u64,
+    v: u64,
+    hog: u64,
+    ceiling: u64,
+}
+
+/// The most pages a `vmo_create_in` of `hog` is given now: the machine's limit as a create meets it (the commit, the frames, the leaves of the page index),
+/// found by bisection between what is available (`debug_stat` 285) and nothing. Nothing is cached when this runs, or a refused probe would take it.
+fn reclaim_ceiling(hog: u64) -> Result<u64, Detail> {
+    let (mut lo, mut hi) = (0u64, sys::debug_stat(285).saturating_add(4000));
+    ensure!(
+        hi < u64::MAX / 8192,
+        "the machine's available memory is known"
+    );
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let r = sys::vmo_create_in(mid, hog);
+        match st(r) {
+            Some(S::Ok) => {
+                sys::handle_close(r.a1 as u64);
+                lo = mid;
+            }
+            Some(S::NoMemory) => hi = mid,
+            other => ensure!(false, "a probe of {mid} pages: {other:?}"),
+        }
+    }
+    Ok(lo)
+}
+
+/// Wait until the machine's available memory (`debug_stat` 285) stops changing: what a probe gave back comes back to it a little later (the pages of a
+/// dying VMO and the kernel heap's headroom are given back in batches at the tails of calls and by the idle harts).
+fn reclaim_settle() {
+    let (mut last, mut same) = (u64::MAX, 0);
+    for _ in 0..400 {
+        let now = sys::debug_stat(285);
+        same = if now == last { same + 1 } else { 0 };
+        if same >= 8 {
+            return;
+        }
+        last = now;
+        rt::io::nap(2);
+    }
+}
+
+/// Run `body` with a pager's VMO of `RC_PAGES` pages (nothing supplied yet), served by a thread of this process that answers a request with the page's
+/// number plus one in every byte, and mapped read-write at `PG_MAP`.
+fn reclaim_rig(body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
+    reclaim_rig_of(RC_PAGES, body)
+}
+
+/// `reclaim_rig` with a VMO of `pages` pages (`PG_MAP` has room for `4 * RC_PAGES`: the next mappings of the suite are above it).
+fn reclaim_rig_of(pages: u64, body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
+    let me = me()?;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, pages * 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    let mine = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(mine, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    PG_NOTICES.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0);
+    let mapped = sys::process_map(me, v, PG_MAP, 0, pages * 4096, PF_R | PF_W);
+    let r = match (&server, st(mapped)) {
+        (Ok(_), Some(S::Ok)) => (|| -> Outcome {
+            reclaim_settle();
+            let ceiling = reclaim_ceiling(hog)?;
+            reclaim_settle();
+            ensure!(
+                ceiling > 3 * pages,
+                "the machine has room to probe: {ceiling}"
+            );
+            body(&RcRig {
+                pages,
+                pager,
+                v,
+                hog,
+                ceiling,
+            })
+        })(),
+        _ => {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!("the rig: the server thread, the mapping: {:?}", st(mapped)),
+            );
+            Err(d)
+        }
+    };
+    if st(mapped) == Some(S::Ok) {
+        sys::process_unmap(me, PG_MAP);
+    }
+    PG_STOP.store(1, Ordering::SeqCst);
+    if let Ok(t) = server {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
+    }
+    for h in [v, mine, pager, ch, hog, root] {
+        sys::handle_close(h);
+    }
+    r?;
+    ensure_eq!(
+        PG_BAD.load(Ordering::SeqCst),
+        0,
+        "every request was well formed"
+    );
+    Ok(())
+}
+
+/// Supply the pages `first .. first + count` of the rig's VMO as the test itself, `pager_supply` at a time of at most 64 pages (page `p` holds `p + 1` in
+/// every byte it is checked at): clean cache, mapped nowhere.
+fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
+    let mut at = first;
+    while at < first + count {
+        let n = (first + count - at).min(64);
+        let src = vmo(n)?;
+        for i in 0..n {
+            let b = [(at + i + 1) as u8];
+            ensure_eq!(
+                st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)),
+                Some(S::Ok),
+                "fill a page"
+            );
+        }
+        ensure_eq!(
+            st(sys::pager_supply(r.pager, r.v, at * 4096, n * 4096, src, 0)),
+            Some(S::Ok),
+            "supply {n} pages at {at}"
+        );
+        sys::handle_close(src);
+        at += n;
+    }
+    Ok(())
+}
+
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (SHOULD_WAIT, then the retry).
+fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
+    let mut b = [0u8];
+    for _ in 0..20 {
+        let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
+        match st(q) {
+            Some(S::Ok) => return Ok(b[0]),
+            Some(S::ShouldWait) => {}
+            other => ensure!(false, "a read of page {p}: {other:?}"),
+        }
+    }
+    ensure!(false, "the pager never served page {p}");
+    Ok(0)
+}
+
+/// A load of page `p` of the mapping (a page the pager has not served is asked for).
+fn reclaim_load(p: u64) -> u8 {
+    // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, `RC_PAGES` pages; the load waits for the pager.
+    unsafe { core::ptr::read_volatile((PG_MAP + p * 4096) as *const u8) }
+}
+
+/// Wait until the server has served `n` pages in all (it counts after the supply the reader's retry rides on).
+fn reclaim_served(n: u32) -> Outcome {
+    let until = sys::clock_get() + 500;
+    while PG_SERVED.load(Ordering::SeqCst) < n && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    ensure!(
+        PG_SERVED.load(Ordering::SeqCst) >= n,
+        "the pager served {} pages, not {n}",
+        PG_SERVED.load(Ordering::SeqCst)
+    );
+    Ok(())
+}
+
+/// The dirty pages of the rig's VMO: (runs, offset of the first, length of it); the tests' dirty pages are one run.
+fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
+    let mut out = [0u64; 4];
+    let q = ok(
+        sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
+        "pager_query_dirty",
+    )?;
+    Ok((q.a2 as u64, out[0], out[1]))
+}
+
+/// T321 (OD153, OD251, NT's standby list given back before an allocation fails): a machine whose memory is held by a pager's clean pages does not refuse a
+/// commit. A pager's VMO of 4096 pages is supplied whole (clean cache); a `vmo_create` that asks for 2048 pages less than the ceiling a machine without the
+/// cache had is NO_MEMORY at first, by about two thousand pages; the kernel runs one reclaim pass (the pages are aged, then dropped: every mapping removed
+/// and shot down before the frames go back, the pager's job credited) and tries again, and the create succeeds. The pages are not lost: the next touch asks
+/// the pager. (`debug_stat` 287 to 291 count the pages dropped, the refaults, the pages aged, the passes and the victims kept.)
+fn a_full_machine_drops_cache_before_refusing() -> Outcome {
+    reclaim_rig(|r| {
+        reclaim_supply(r, 0, RC_PAGES)?;
+        ensure_eq!(
+            reclaim_dirty(r)?.0,
+            0,
+            "nothing is dirty: every page is clean cache"
+        );
+        let (d0, p0) = (sys::debug_stat(287), sys::debug_stat(290));
+        let big = sys::vmo_create_in(r.ceiling - 2048, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after one pass: {:?}, {dropped} pages dropped",
+            st(big)
+        );
+        ensure!(dropped >= 1024, "the pass dropped {dropped} pages");
+        ensure!(sys::debug_stat(290) > p0, "a reclaim pass ran");
+        // the first pages went (the sweep takes the oldest): the next touch asks the pager, and the page is as it was
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        ensure_eq!(reclaim_read(r, 5)?, 6, "a dropped page is served again");
+        reclaim_served(served + 1)?;
+        Ok(())
+    })
+}
+
+/// T321 (PG1, PG2): reclaim takes clean pages and never a dirty one. Of a pager's 4096 pages all are supplied and the upper half is written (dirty, the
+/// pager's only copy); a commit that needs the memory of about a thousand pages drops clean ones and leaves every dirty page with its bytes, and the pager
+/// is asked for none of them; a commit that needs more than the clean pages can give is NO_MEMORY, as nothing more can go.
+fn a_dirty_mapped_page_is_never_dropped() -> Outcome {
+    reclaim_rig(|r| {
+        let half = RC_PAGES / 2;
+        reclaim_supply(r, 0, RC_PAGES)?;
+        for p in half..RC_PAGES {
+            let b = [p as u8 ^ 0x5a];
+            if p % 2 == 0 {
+                // (a store through the mapping: the write-protection fault makes the page dirty, PG2; the store the ticket names, made before the drop)
+                // SAFETY: PG_MAP is this test's read-write mapping of the pager's VMO, `RC_PAGES` pages, all supplied.
+                unsafe { core::ptr::write_volatile((PG_MAP + p * 4096 + 1) as *mut u8, b[0]) };
+            } else {
+                ensure_eq!(
+                    st(sys::vmo_write(r.v, p * 4096 + 1, b.as_ptr(), 1)),
+                    Some(S::Ok),
+                    "write page {p}"
+                );
+            }
+        }
+        let dirty = (1, half * 4096, half * 4096);
+        ensure_eq!(
+            reclaim_dirty(r)?,
+            dirty,
+            "the upper half is dirty, as one run"
+        );
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        let d0 = sys::debug_stat(287);
+        let big = sys::vmo_create_in(r.ceiling - 3000, r.hog);
+        let dropped = sys::debug_stat(287) - d0;
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds with the clean pages' memory: {:?}, {dropped} pages dropped",
+            st(big)
+        );
+        ensure!(dropped >= 512, "clean pages were dropped: {dropped}");
+        ensure!(
+            dropped <= half,
+            "no more than the clean pages went: {dropped}"
+        );
+        ensure_eq!(reclaim_dirty(r)?, dirty, "the dirty pages are still dirty");
+        // everything is more than the clean pages left can give: the commit is refused
+        ensure_eq!(
+            st(sys::vmo_create_in(r.ceiling, r.hog)),
+            Some(S::NoMemory),
+            "the machine is full of what cannot go"
+        );
+        // the dirty pages hold what was written to them, there for a read with no request to the pager
+        ensure_eq!(reclaim_dirty(r)?, dirty, "still dirty");
+        for p in half..RC_PAGES {
+            let mut b = [0u8];
+            ensure_eq!(
+                st(sys::vmo_read(r.v, p * 4096 + 1, b.as_mut_ptr(), 1)),
+                Some(S::Ok),
+                "read page {p}: it is there"
+            );
+            ensure_eq!(b[0], p as u8 ^ 0x5a, "the write to page {p} survived");
+        }
+        ensure_eq!(
+            PG_SERVED.load(Ordering::SeqCst),
+            served,
+            "no dirty page was asked of the pager"
+        );
+        Ok(())
+    })
+}
+
+/// T321 (Svade): the aging pass takes the accessed flag from a mapped clean page, and the next access to it takes the fault that sets it again, which is a
+/// use: the page stays and the pager is not asked. The pager's 4096 pages are supplied, and those of the last leaf of its page index are loaded through the
+/// mapping (mapped, flag set); a commit that needs about two thousand pages ages every leaf, takes the flag from the mapped pages (they were used since the
+/// last pass: they stay), and drops leaves from the first one on (the sweep takes the oldest, and what is unmapped first) until it has enough, which does not
+/// reach the last. A load of a page there faults once (`debug_stat` 288 counts it), finds the page, and a second load of it faults no more. (A machine that
+/// updates the flag itself, Svadu, would show no fault here: the QEMU CPU of this test does not.)
+fn aging_refaults_a_used_page() -> Outcome {
+    // (the pass a refusal runs takes at most `PASS_MAX_PAGES`, 4096, and on a machine of over 512 MiB it takes that many whatever the request, for its margin is a
+    // hundred and twenty-eighth of the pages asked for: a cache of 4096 pages would go whole, so there it is four times that and the last leaf is still not reached)
+    let big_machine = sys::debug_stat(281) * 16 > 131_072;
+    reclaim_rig_of(if big_machine { 4 * RC_PAGES } else { RC_PAGES }, |r| {
+        let (pages, last) = (r.pages, r.pages - 64);
+        reclaim_supply(r, 0, pages)?;
+        for p in last..pages {
+            ensure_eq!(
+                reclaim_load(p),
+                (p + 1) as u8,
+                "page {p} through the mapping"
+            );
+        }
+        let served = PG_SERVED.load(Ordering::SeqCst);
+        let (d0, f0, a0, k0) = (
+            sys::debug_stat(287),
+            sys::debug_stat(288),
+            sys::debug_stat(289),
+            sys::debug_stat(291),
+        );
+        // (about two thousand pages more than the machine has with the cache in it)
+        let big = sys::vmo_create_in(r.ceiling - pages + 2048, r.hog);
+        let (dropped, aged, kept) = (
+            sys::debug_stat(287) - d0,
+            sys::debug_stat(289) - a0,
+            sys::debug_stat(291) - k0,
+        );
+        sys::handle_close(big.a1 as u64);
+        ensure!(
+            st(big) == Some(S::Ok),
+            "the create succeeds after one pass: {:?}; dropped {dropped} aged {aged} kept {kept}",
+            st(big)
+        );
+        ensure!(
+            (1024..=pages - 64).contains(&dropped),
+            "leaves went, not the last: {dropped}"
+        );
+        ensure!(aged >= pages, "every page was aged first: {aged}");
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            0,
+            "nothing has used an aged page yet"
+        );
+        // a page of the last leaf stayed, with its flag taken: the first load faults and is counted, the second does not
+        ensure_eq!(
+            reclaim_load(last),
+            (last + 1) as u8,
+            "the page is still there"
+        );
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            1,
+            "the first load took the fault the cleared flag makes"
+        );
+        ensure_eq!(reclaim_load(last), (last + 1) as u8, "and again");
+        ensure_eq!(
+            sys::debug_stat(288) - f0,
+            1,
+            "the flag is set: no second fault"
+        );
+        ensure_eq!(
+            PG_SERVED.load(Ordering::SeqCst),
+            served,
+            "the pager was not asked for the used page"
+        );
+        Ok(())
+    })
+}
+
+/// T321 review: a pager's VMO that held clean pages leaves nothing behind when it is closed, with no memory pressure and no reclaim pass to let it go (the
+/// family of the VMO is on the reclaim list while it has clean pages, and must leave the list when the VMO goes, or its cell and its tag stay for good:
+/// `debug_stat` 250 counts the family cells). Thirty-two such VMOs are made and closed; the count of cells is what it was.
+fn a_closed_pager_vmo_leaves_no_family_behind() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let settle = |want: u64| {
+        let until = sys::clock_get() + 500;
+        while sys::debug_stat(250) > want && sys::clock_get() < until {
+            rt::io::nap(2);
+        }
+        sys::debug_stat(250)
+    };
+    let base = settle(0);
+    let mut bad = false;
+    for k in 0..32u64 {
+        let v = ok(
+            sys::pager_create_vmo(pager, k, 64 * 4096, 0),
+            "pager_create_vmo",
+        )?
+        .a1 as u64;
+        let src = vmo(64)?;
+        let b = [k as u8 + 1];
+        for i in 0..64 {
+            // (every page of the source is written: a page nobody wrote is a hole, which a supply does not take)
+            bad |= st(sys::vmo_write(src, i * 4096, b.as_ptr(), 1)) != Some(S::Ok);
+        }
+        bad |= st(sys::pager_supply(pager, v, 0, 64 * 4096, src, 0)) != Some(S::Ok);
+        sys::handle_close(src);
+        sys::handle_close(v);
+    }
+    let after = settle(base);
+    sys::handle_close(pager);
+    sys::handle_close(ch);
+    ensure!(!bad, "a VMO was made, filled and supplied");
+    ensure!(
+        after <= base,
+        "family cells are left behind by 32 closed pager VMOs (from {base} to {after})"
+    );
     Ok(())
 }
 
@@ -9379,7 +11484,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 10, 1)),
+        st(sys::port_bind(p, e, 1 << 12, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -11296,6 +13401,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"launcher".to_vec(),
             b"ls".to_vec(),
             b"lua".to_vec(),
+            b"memd".to_vec(),
             b"memfsd".to_vec(),
             b"netd".to_vec(),
             b"netdrv".to_vec(),
@@ -19140,6 +21246,19 @@ impl DiskRig {
 
     /// `fsd` on the volume (with `env` in its startup message, `CACHE_PAGES=8` say), in a job of its own: (its process, a root connection, its job).
     fn fsd(&mut self, env: &[&str]) -> Result<(u64, Fs, u64), Detail> {
+        let rootj = root_job()?;
+        let r = self.fsd_with(env, None, rootj);
+        sys::handle_close(rootj);
+        r
+    }
+
+    /// `fsd` with a connection to `memd` (T322: it registers as a pager) and its job under `parent`.
+    fn fsd_with(
+        &mut self,
+        env: &[&str],
+        memd: Option<u64>,
+        parent: u64,
+    ) -> Result<(u64, Fs, u64), Detail> {
         let blk = if self.blk != 0 {
             core::mem::take(&mut self.blk)
         } else {
@@ -19150,17 +21269,21 @@ impl DiskRig {
         let (off, len) = image_entry(bi, b"bin/fsd")?;
         let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
         let (mine, theirs) = channel()?;
+        let mut roles = vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)];
+        let mut hs = vec![theirs, blk];
+        if let Some(m) = memd {
+            roles.push((Role::ServiceMemd, 2));
+            hs.push(m);
+        }
         let s = Startup {
             args: vec![b"fsd".to_vec()],
             env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
-            roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+            roles,
             ..Startup::default()
         };
         let bytes = s.encode().map_err(|_| msg_at(line!()))?;
-        let rootj = root_job()?;
-        let fj = job(rootj, u64::MAX, u64::MAX, u64::MAX)?;
-        sys::handle_close(rootj);
-        let p = rt::spawn::spawn_in(&image, &bytes, &[theirs, blk], fj)
+        let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+        let p = rt::spawn::spawn_in(&image, &bytes, &hs, fj)
             .map(track)
             .map_err(|e| {
                 let mut d = Detail::new();
@@ -26634,7 +28757,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_create on a closed handle"
     );
     ensure_eq!(
-        st(sys::job_info(root, 15)),
+        st(sys::job_info(root, 16)),
         Some(S::InvalidArgs),
         "an unknown resource"
     );
@@ -26653,7 +28776,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     );
     sys::handle_close(child);
     ensure_eq!(
-        st(sys::job_info(root, 15)),
+        st(sys::job_info(root, 16)),
         Some(S::InvalidArgs),
         "the resource after the last"
     );
@@ -31710,6 +33833,50 @@ pub fn app_main() -> i32 {
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
         ),
         (
+            "pressure_rises_and_falls_with_the_commit",
+            pressure_rises_and_falls_with_the_commit,
+        ),
+        (
+            "pressure_needs_the_resource",
+            pressure_needs_the_resource,
+        ),
+        (
+            "a_nonpaged_job_needs_the_swap_resource",
+            a_nonpaged_job_needs_the_swap_resource,
+        ),
+        (
+            "committed_memory_beyond_ram_survives_on_swap",
+            committed_memory_beyond_ram_survives_on_swap,
+        ),
+        (
+            "swapd_death_fails_only_the_pages_on_swap",
+            swapd_death_fails_only_the_pages_on_swap,
+        ),
+        (
+            "a_fork_child_on_swap_sees_its_snapshot",
+            a_fork_child_on_swap_sees_its_snapshot,
+        ),
+        (
+            "swap_attach_and_done_check_their_arguments",
+            swap_attach_and_done_check_their_arguments,
+        ),
+        (
+            "memd_ends_only_a_marked_hog",
+            memd_ends_only_a_marked_hog,
+        ),
+        (
+            "memd_connection_classes_are_enforced",
+            memd_connection_classes_are_enforced,
+        ),
+        (
+            "fsd_trims_its_cache_on_low",
+            fsd_trims_its_cache_on_low,
+        ),
+        (
+            "proc_meminfo_shows_commit_cache_and_swap",
+            proc_meminfo_shows_commit_cache_and_swap,
+        ),
+        (
             "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
             a_two_gib_sparse_vmo_is_mapped_touched_and_given_back,
         ),
@@ -31774,6 +33941,10 @@ pub fn app_main() -> i32 {
             a_pager_serves_a_vmo_to_a_reader_in_another_process,
         ),
         (
+            "a_pager_need_is_its_threads_own",
+            a_pager_need_is_its_threads_own,
+        ),
+        (
             "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it",
             a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it,
         ),
@@ -31792,6 +33963,22 @@ pub fn app_main() -> i32 {
         (
             "pager_calls_check_their_arguments",
             pager_calls_check_their_arguments,
+        ),
+        (
+            "a_full_machine_drops_cache_before_refusing",
+            a_full_machine_drops_cache_before_refusing,
+        ),
+        (
+            "a_dirty_mapped_page_is_never_dropped",
+            a_dirty_mapped_page_is_never_dropped,
+        ),
+        (
+            "aging_refaults_a_used_page",
+            aging_refaults_a_used_page,
+        ),
+        (
+            "a_closed_pager_vmo_leaves_no_family_behind",
+            a_closed_pager_vmo_leaves_no_family_behind,
         ),
         (
             "suspend_and_state_calls_check_their_arguments_and_rights",
@@ -32182,7 +34369,7 @@ pub fn app_main() -> i32 {
         "net_tcp_echo_for_the_host",
     ];
     // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
-    // (`net_*` and the C sockets test) and the three heaviest stress tests. `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
+    // (`net_*` and the C sockets test), the three heaviest stress tests and the two swap tests (about a minute each: they fill the machine). `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
     const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
@@ -32199,6 +34386,8 @@ pub fn app_main() -> i32 {
                 "ten_thousand_threads_leak_nothing",
                 "a_thread_hog_cannot_exhaust_the_kernel",
                 "cycles_do_not_grow_memory",
+                "committed_memory_beyond_ram_survives_on_swap",
+                "a_fork_child_on_swap_sees_its_snapshot",
             ]
             .contains(&n)
     };

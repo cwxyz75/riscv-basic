@@ -296,6 +296,26 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release
+
+  kernel-only-release-content:
+    name: kernel (ktest release content)
+    needs: [changes, qemu]
+    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest-release
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content
 
   # AB8: the negative control of the entry check, and the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED).
@@ -416,6 +436,9 @@ jobs:
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: The Open POSIX Test Suite sources (the kernel-only boot runs the fork cases, and the deliberate failure must be the one failure)
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         if: steps.h.outputs.changed == 'true'
         run: rustup toolchain install

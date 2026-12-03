@@ -526,7 +526,7 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     Ok((Some(stat_value(s, me, a)), None))
 }
 
-/// `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
+/// `debug_stat` 280 to 286 (T320): the memory-pressure level, below. `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
 /// tight (`kmem::FRAMES_TIGHT`); 234: the heap's charges the commit refused at an allocation (an allocation that lacked headroom and charged
 /// what it lacked itself, OD227); 235: the heap's headroom top-ups it cut short (OD225); 236: the kernel's reserve (frames outside the commit,
 /// `ledger::reserve`); 237: the kernel's own charge for the heap (`Own::Heap`), in frames; 238: the heap's ordinary charged headroom, in frames; 239: the
@@ -571,6 +571,33 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         267 => kmem::lock_waits().1,
         268 => kmem::lock_waits().2,
         269 => kmem::lock_waits().3,
+        // 280 to 286 (T320, OD236 (4)): the memory-pressure level (0 NORMAL, 1 LOW, 2 CRITICAL), its marks (pages of available memory: LOW is entered
+        // below 281 and left at 282, CRITICAL entered below 283 and left at 284), the available memory it is computed from (the smaller of the free commit and
+        // the leaf's free frames above the reserve; all ones before the ledger has set them), and the times the level has changed. One load each, no lock.
+        280 => crate::ledger::PRESSURE.level() as u64,
+        281 => crate::ledger::PRESSURE.thresholds().low_enter,
+        282 => crate::ledger::PRESSURE.thresholds().low_exit,
+        283 => crate::ledger::PRESSURE.thresholds().critical_enter,
+        284 => crate::ledger::PRESSURE.thresholds().critical_exit,
+        285 => crate::ledger::PRESSURE.available(),
+        286 => crate::ledger::PRESSURE.changes(),
+        // 287 to 291 (T321, OD251): the reclaim of clean pages of pagers' VMOs: the pages dropped since boot, the refaults of pages the aging took the
+        // accessed flag from (the Svade fault a later use takes), the pages the sweep aged, the reclaim passes begun (a refused commit's, the idle loop's), and
+        // the victims kept because a mapping showed them used. One load each, no lock.
+        287 => kcore::reclaim::dropped(),
+        288 => kcore::reclaim::refaults(),
+        289 => kcore::reclaim::aged(),
+        290 => kcore::reclaim::passes(),
+        291 => kcore::reclaim::kept(),
+        // 292 to 299 (T324, OD254): swap: the pages written out and acknowledged, read back, written-out pages given up (touched, moved, or a failed write), reads
+        // that failed, the slots in use (pages on swap and writes in flight), the pages on swap by a count of every family's index, the writes in flight, and J6's
+        // swap identity: the slots in use less the pages on swap and the writes in flight (0 at rest; a reading made while pages move may be off by those)
+        292 => kcore::swap::counts().0,
+        293 => kcore::swap::counts().1,
+        294 => kcore::swap::counts().2,
+        295 => kcore::swap::counts().3,
+        296 => crate::kmem::jobs().jobs().swap_used(),
+        297 => crate::ledger::swap_pages(),
         _ => return None,
     })
 }
@@ -578,6 +605,12 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
 #[inline(never)]
 fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
+    // (T324: 298 the swap writes in flight, 299 J6's swap identity, both read from the object state)
+    match a[1] {
+        298 => return s.swap.writes_all(),
+        299 => return crate::ledger::swap_balance(s),
+        _ => {}
+    }
     match s
         .procs
         .get(&me)
@@ -1266,6 +1299,39 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>) {
+    let (mut ok, mut need, mut no_memory) = resolve_user_fault_once(va, access);
+    // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
+    if no_memory
+        && crate::bkl::released(|| {
+            super::calls::reclaim_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::PASS_MAX_STEPS,
+                true,
+            )
+        }) > 0
+    {
+        (ok, need, no_memory) = resolve_user_fault_once(va, access);
+    }
+    // (T324, OD254: committed memory is always there to be had. With swap attached, a thread that finds no frame has pages written out and waits for one to
+    // be freed; the page it needs is the next to be found, or the area died and the access fails as it did)
+    let mut tries = 0u32;
+    while no_memory
+        && tries < super::calls::SWAP_RETRIES
+        && crate::bkl::released(|| super::calls::swap_make_room(1, false))
+    {
+        tries = tries.saturating_add(1);
+        (ok, need, no_memory) = resolve_user_fault_once(va, access);
+    }
+    (ok, need)
+}
+
+/// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and whether it failed for want of memory.
+#[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
+#[inline(never)]
+fn resolve_user_fault_once(
+    va: u64,
+    access: Access,
+) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
     let pid = with_state(|s| s.pid_of(thread::current()));
     match pid {
         Some(pid) if va < abi::user::TOP => {
@@ -1297,19 +1363,23 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
                     fault_log_failed(e, pid, va);
                 }
             }
-            (r.is_ok(), pager_need)
+            (
+                r.is_ok(),
+                pager_need,
+                matches!(&r, Err(kcore::aspace::FaultError::NoMemory)),
+            )
         }
         Some(pid) => {
             if cfg!(feature = "fault-log") {
                 fault_log_above_top(pid, va);
             }
-            (false, None)
+            (false, None, false)
         }
         None => {
             if cfg!(feature = "fault-log") {
                 fault_log_no_process();
             }
-            (false, None)
+            (false, None, false)
         }
     }
 }
@@ -1418,11 +1488,13 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let growth_at_entry = kcore::handle::growth_events();
     let n = frame.arg(17) as usize;
     let a = syscall_args(frame);
-    if !syscall_special(frame, n, a) {
-        match direct_call(n, a) {
-            Some(r) => reply(frame, r),
-            None => object_call(frame, n, a),
-        }
+    dispatch_call(frame, n, a);
+    // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
+    // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
+    let mut tries = 0u32;
+    while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+        tries = tries.saturating_add(1);
+        dispatch_call(frame, n, a);
     }
     if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
         && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
@@ -1431,6 +1503,63 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     settle_handle_table(growth_at_entry);
+}
+
+/// The call's own path: the calls that take a path of their own, the direct calls, then the object calls (a frame of its own: KT13).
+#[inline(never)]
+fn dispatch_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
+    if !syscall_special(frame, n, a) {
+        match direct_call(n, a) {
+            Some(r) => reply(frame, r),
+            None => object_call(frame, n, a),
+        }
+    }
+}
+
+/// The calls that commit memory the machine may refuse (`NO_MEMORY`, not `QUOTA`: that is the job's) and that change nothing when they are refused: the
+/// pages to make room for (T321, OD251). `vmo_create` of a LARGE VMO takes its own path (a block at a time) and is not one.
+fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
+    let bytes = match n {
+        nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
+        nr::VMO_COMMIT => a[2],
+        nr::VMO_CREATE_CHILD => a[2],
+        nr::VMO_SET_SIZE => a[1],
+        // (T324: a kernel copy that faults a page in under a machine out of frames; it rewrites or rereads the same bytes if it is tried again)
+        nr::VMO_WRITE | nr::VMO_READ if kcore::swap::on() => a[3],
+        _ => return None,
+    };
+    Some(bytes.div_ceil(kcore::frame::PAGE_SIZE))
+}
+
+/// The call was refused for the machine's limit (OD153): run one reclaim pass sized from the request and say whether it dropped any page, so that the
+/// caller tries the call once more (`tries`: the retries so far; with swap attached and the refusal for want of frames, later ones wait for a write each).
+/// Nothing is held here. A frame of its own (KT13).
+#[inline(never)]
+fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tries: u32) -> bool {
+    if frame.arg(10) as i64 != i64::from(Status::NoMemory.code()) {
+        return false;
+    }
+    let Some(pages) = commit_pages(n, a) else {
+        return false;
+    };
+    // (what the machine lacks, as the pressure cell last saw it: the request less the memory available, and a little over it for the leaves of the page
+    // index the commit also pays for (a hundred and twenty-eighth of the pages) and what the cell's reading lags by; at least a batch, so that a refusal
+    // for want of something else, a heap frame or an index leaf, still makes room. There is one pass and one retry (OD153): the pass takes enough that the
+    // retry is not likely to fail on the margin)
+    let want = pages
+        .saturating_sub(crate::ledger::PRESSURE.available())
+        .saturating_add(pages / 128)
+        .saturating_add(64)
+        .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);
+    // (the one pass and the one retry; with no swap attached, that is all)
+    if tries == 0 && super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0 {
+        return true;
+    }
+    // (T324: writing pages out cures a want of frames, not a want of commit: a refusal with the commit room there is the frames')
+    if !kcore::swap::on() || crate::ledger::PRESSURE.room() < pages {
+        return false;
+    }
+    super::calls::swap_make_room(want, true)
 }
 
 /// The six argument registers of a system call.
@@ -1485,6 +1614,8 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::JOB_ROOT
         | nr::RESOURCE_ROOT
         | nr::DEBUG_ROOT
+        | nr::MEMORY_PRESSURE_CREATE
+        | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP
         | nr::PROCESS_UNMAP
@@ -1513,6 +1644,8 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PAGER_CREATE
         | nr::PAGER_SUPPLY
         | nr::PAGER_FAIL
+        | nr::SWAP_ATTACH
+        | nr::SWAP_DONE
         | nr::PAGER_QUERY_DIRTY
         | nr::PAGER_WRITEBACK_BEGIN
         | nr::PAGER_WRITEBACK_DONE => {
@@ -2178,8 +2311,7 @@ fn show_debug_line(text: &str, pass: &mut u32, fail: &mut u32) {
     }
 }
 
-/// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager-need slot is a syscall's on whichever
-/// hart, so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
+/// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager need is the calling thread's (one slot each, `vmofam::put_need`), so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
 /// big lock for `pager_after_call`. A frame of its own for the stack budget.
 #[inline(never)]
 fn copy_debug_bytes(

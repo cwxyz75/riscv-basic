@@ -583,6 +583,20 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         mine.or_else(|| self.cpu_of(tid))
     }
 
+    /// One line about a thread for a stall report (its state, park word, deadline, job and CPU time), read without cloning the record.
+    pub fn stall_line(&self, tid: Tid) -> Option<alloc::string::String> {
+        self.read_record(tid, |r| {
+            alloc::format!(
+                "thread {tid}: {:?} park {:?} deadline {:?} job {} cpu {} ms",
+                r.state,
+                r.park,
+                r.deadline,
+                r.job,
+                r.cpu / 1_000_000
+            )
+        })
+    }
+
     /// A thread's CPU nanoseconds so far (`record(tid).cpu` without cloning the record).
     pub fn cpu_of(&self, tid: Tid) -> Option<Time> {
         self.read_record(tid, |r| r.cpu)

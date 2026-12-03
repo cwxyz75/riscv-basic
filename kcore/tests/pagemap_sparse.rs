@@ -231,7 +231,16 @@ fn a_failing_allocator_means_no_memory_and_nothing_changed() {
     // a new chunk does
     let new_chunk = m.insert(64 * 1000, 70);
     let new_hole = m.insert_hole(64 * 2000);
+    // (T323) a swap slot is an entry like the others: no allocation in a leaf that exists, NO_MEMORY for one that does not, and a slot number the tag
+    // cannot hold is refused before anything is tried
+    let same_chunk_swap = m.insert_swap(7, 3);
+    let new_swap = m.insert_swap(64 * 3000, 3);
     FAILING.with(|c| c.set(false));
+    assert_eq!(same_chunk_swap, Ok(()));
+    assert_eq!(new_swap, Err(Status::NoMemory));
+    assert_eq!(m.entry(7), Entry::Swap(3));
+    assert_eq!(m.entry(64 * 3000), Entry::None);
+    assert_eq!(m.clear(7), Entry::Swap(3));
     assert_eq!(same_chunk, Ok(()));
     assert_eq!(new_chunk, Err(Status::NoMemory));
     assert_eq!(new_hole, Err(Status::NoMemory));
@@ -240,4 +249,31 @@ fn a_failing_allocator_means_no_memory_and_nothing_changed() {
     // and it works again once memory is back
     m.insert(64 * 1000, 70).unwrap();
     assert_eq!(m.get(64 * 1000), Some(70));
+}
+
+/// `frame_mask` (the fault-around's one walk of a window) says what `get` says of each page of the window, across leaf boundaries, holes, swap
+/// slots and leaves that do not exist, for every window length up to 64.
+#[test]
+fn frame_mask_agrees_with_get_page_by_page() {
+    let mut m = PageMap::new();
+    let mut r = Rng(0x5eed_1234_5678_9abc);
+    for p in 0..600u64 {
+        match r.next() % 5 {
+            0 | 1 => m.insert(p, 1000 + p).unwrap(),
+            2 => m.insert_hole(p).unwrap(),
+            3 => m.insert_swap(p, p).unwrap(),
+            _ => {}
+        }
+    }
+    // a gap of absent leaves, and a frame far out
+    m.insert(100_000, 7).unwrap();
+    for first in (0..700u64).chain(99_990..100_010) {
+        for n in [0u64, 1, 15, 16, 17, 63, 64, 100] {
+            let mask = m.frame_mask(first, n);
+            for i in 0..64u64 {
+                let want = i < n.min(64) && m.get(first + i).is_some();
+                assert_eq!(mask >> i & 1 == 1, want, "first {first} n {n} bit {i}");
+            }
+        }
+    }
 }
