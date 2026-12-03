@@ -246,6 +246,17 @@ pub fn release_all() -> u32 {
     depth
 }
 
+/// Run `f` with the lock released however deeply this hart holds it (none at all in a call, which runs without it; one in a page fault, which holds it for the whole
+/// of its handling), and take it again to the same depth after. For the reclaim and swap passes and the waits for a page or a frame: they take their own sections
+/// (`locked_state` is `irq::without`, which asserts that the hart does not hold the lock already, L20) and may switch threads, so they are entered with nothing held
+/// whichever way the caller was reached. Interrupts stay off throughout.
+pub fn without<R>(f: impl FnOnce() -> R) -> R {
+    let depth = release_all();
+    let r = f();
+    reacquire(depth);
+    r
+}
+
 /// Take the lock again to `depth` levels (the counterpart of `release_all`, run by the thread that resumed).
 pub fn reacquire(depth: u32) {
     for _ in 0..depth {

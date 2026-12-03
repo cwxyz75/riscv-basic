@@ -450,9 +450,16 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
             && need.vmo != kcore::swap::ROOM_VMO
             && any_state(|s| s.swap.is_area(need.pager))
         {
-            super::calls::swap_pass(kcore::reclaim::IDLE_BATCH, kcore::reclaim::IDLE_STEPS, true);
+            // (a page fault waits here with the big lock held at depth 1, a call with none: the pass takes its own sections, so it is entered with nothing held)
+            crate::bkl::without(|| {
+                super::calls::swap_pass(
+                    kcore::reclaim::IDLE_BATCH,
+                    kcore::reclaim::IDLE_STEPS,
+                    true,
+                )
+            });
         }
-        with_state(|s| {
+        any_state(|s| {
             let mut mem = crate::vmofam::Session::call();
             ksys::pager::pager_flush(s, &mut mem, need.pager);
         });
