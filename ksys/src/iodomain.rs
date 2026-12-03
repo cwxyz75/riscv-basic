@@ -9,7 +9,7 @@
 
 use crate::Reply;
 use abi::iodomain as io;
-use abi::rights::Rights;
+use abi::rights::{DomainRights, Rights, VmoRights};
 use abi::status::Status;
 use abi::Handle;
 use iommucore::iopt::Access;
@@ -694,7 +694,7 @@ fn map_targets<M: PhysMem>(
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(ipc::IoDomainRef, u64), Status> {
-    let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::IO_MAP);
+    let d = ipc::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_MAP);
     let v = dma_vmo(objs, handles, mem, a[1], writes);
     if let Some(s) = first_error(&[d.err(), v.err()]) {
         return Err(s);
@@ -723,11 +723,12 @@ fn dma_vmo<M: PhysMem>(
     if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
-    let mut need = Rights(Rights::DMA.0 | Rights::READ.0);
+    let mut need = VmoRights::DMA | Rights::READ;
     if writes {
-        need = need.union(Rights::WRITE);
+        need = need | Rights::WRITE;
     }
-    if !entry.rights.contains(need) {
+    // (the handle was checked to be a VMO's above)
+    if !entry.rights.contains(need.rights()) {
         return Err(Status::AccessDenied);
     }
     Ok(id)
@@ -892,7 +893,7 @@ fn settle_pending<E: IoEnv>(e: &mut E, p: Pending) {
 /// `iodomain_unmap(domain, io_address, pages)` (4.4, amendment parts 1 and 3).
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_unmap<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    let d = e.obj(|o| ipc::iodomain_of(o.objs, o.handles, Handle(a[0]), Rights::IO_UNMAP));
+    let d = e.obj(|o| ipc::iodomain_of(o.objs, o.handles, Handle(a[0]), DomainRights::IO_UNMAP));
     let d = match d.unwrap_or(Err(Status::BadState)) {
         Ok(d) => d,
         Err(s) => return err(s),
@@ -939,7 +940,7 @@ fn unmap_in<E: IoEnv>(e: &mut E, d: DomainId, io_address: u64, pages: u64) -> Re
 pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let started = e.obj_iommu(
         |objs, handles, s, mem, regs| -> Result<Option<Destroying>, Status> {
-            let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::IO_DESTROY)?;
+            let d = ipc::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_DESTROY)?;
             if !ipc::iodomain_mark_destroyed(objs, d.obj) {
                 return Ok(None);
             }
@@ -1104,7 +1105,10 @@ fn dma_publish<M: PhysMem>(
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
 fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64) -> Reply {
-    let rights = Rights((Rights::VMO.0 & !(Rights::EXECUTE.0 | Rights::RESIZE.0)) | Rights::DMA.0);
+    let rights = Rights(
+        (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
+            | VmoRights::DMA.bits(),
+    );
     match ipc::vmo_object_create_with(
         o.objs,
         o.handles,
@@ -1159,7 +1163,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let begun = e.irq_iommu(
         |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16), Status> {
             let (handles, _) = c.caller.ok_or(Status::BadState)?;
-            let d = ipc::iodomain_of(c.objs, handles, Handle(a[0]), Rights::IO_GRANT)?;
+            let d = ipc::iodomain_of(c.objs, handles, Handle(a[0]), DomainRights::IO_GRANT)?;
             let k = u16::try_from(index)
                 .ok()
                 .filter(|&k| u64::from(k) < iod::IO_VECTOR_PAGES)

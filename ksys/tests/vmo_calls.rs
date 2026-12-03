@@ -1,6 +1,7 @@
 //! The VMO calls on the host (TS3b): the error rows of SYSCALLS.md, over the kernel's real VMO table and address-space code.
 use abi::limits::{MAX_COMMIT_PAGES, MAX_MSG_BYTES};
 use abi::rights::Rights;
+use abi::rights::VmoRights;
 use abi::status::Status;
 use abi::syscall as nr;
 use kcore::job::{JobId, Limits};
@@ -156,7 +157,7 @@ fn vmo_commit_rows() {
         Status::TooBig
     );
     // (an ordinary VMO is committed with WRITE, OD213 (6): a handle without it cannot)
-    let no_write = w.narrow(v, Rights(Rights::READ.0 | Rights::MAP.0));
+    let no_write = w.narrow(v, Rights(Rights::READ.0 | VmoRights::MAP.bits()));
     assert_eq!(
         w.err(nr::VMO_COMMIT, [no_write, 0, 4096, 0, 0, 0]),
         Status::AccessDenied
@@ -232,10 +233,10 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
     let plain = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
     assert_eq!(rights_of(&w, plain), Rights::VMO);
     assert!(
-        rights_of(&w, plain).contains(Rights::RESIZE),
+        rights_of(&w, plain).contains(VmoRights::RESIZE.rights()),
         "T326: the creator's handle can resize and decommit"
     );
-    assert!(!rights_of(&w, plain).contains(Rights::COMMIT));
+    assert!(!rights_of(&w, plain).contains(VmoRights::COMMIT.rights()));
     let reserve = w
         .ok(
             nr::VMO_CREATE,
@@ -245,26 +246,33 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
         .unwrap();
     assert_eq!(
         rights_of(&w, reserve),
-        Rights(Rights::VMO.0 | Rights::COMMIT.0),
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits()),
         "a RESERVE VMO's handle has COMMIT"
     );
     // an ordinary VMO: WRITE is enough, COMMIT is not asked for
     let write_only = w.narrow(plain, Rights::WRITE);
     w.ok(nr::VMO_COMMIT, [write_only, 0, 4096, 0, 0, 0]);
     // a RESERVE VMO: WRITE is not enough; COMMIT alone is
-    let reserve_write = w.narrow(reserve, Rights(Rights::VMO.0 & !Rights::COMMIT.0));
+    let reserve_write = w.narrow(reserve, Rights(Rights::VMO.0 & !VmoRights::COMMIT.bits()));
     assert_eq!(
         w.err(nr::VMO_COMMIT, [reserve_write, 0, 4096, 0, 0, 0]),
         Status::AccessDenied,
         "no COMMIT, no commit of a RESERVE VMO (its job would pay)"
     );
-    let commit_only = w.narrow(reserve, Rights::COMMIT);
+    let commit_only = w.narrow(reserve, VmoRights::COMMIT.rights());
     w.ok(nr::VMO_COMMIT, [commit_only, 0, 4096, 0, 0, 0]);
     // a duplicate keeps no more than its source had: COMMIT is never gained
     assert_eq!(
         w.call(
             nr::HANDLE_DUPLICATE,
-            [plain, (Rights::VMO.0 | Rights::COMMIT.0) as u64, 0, 0, 0, 0]
+            [
+                plain,
+                (Rights::VMO.0 | VmoRights::COMMIT.bits()) as u64,
+                0,
+                0,
+                0,
+                0
+            ]
         )
         .unwrap()
         .unwrap_err()
@@ -330,7 +338,7 @@ fn vmo_create_large_rows() {
         .get(abi::Handle(v))
         .unwrap()
         .rights
-        .contains(Rights::RESIZE));
+        .contains(VmoRights::RESIZE.rights()));
     // reads see zeros, writes are kept
     w.ok(nr::VMO_WRITE, [v, block + 8, BASE, 3, 0, 0]);
 }

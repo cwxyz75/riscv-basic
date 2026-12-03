@@ -3,7 +3,7 @@
 //! a small trait.
 
 use crate::Reply;
-use abi::rights::Rights;
+use abi::rights::{kind, Need, ProcessRights, Rights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
@@ -347,7 +347,7 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
-    let need = Rights(Rights::WRITE.0 | Rights::RESIZE.0);
+    let need = VmoRights::RESIZE | Rights::WRITE;
     let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
@@ -597,14 +597,14 @@ pub struct UnmapCall {
 /// Mappings one unmap step clears at most, and the page-table entries it may look at (T207 PR 3b).
 pub const UNMAP_STEP_PTES: u64 = 64;
 
-/// The process a call on `a0` (a process handle with MANAGE) acts on: its id. A frame of its own (KT13).
-fn managed_target(
+/// The process a call on `a0` (a process handle with MAP_INTO) acts on: its id. A frame of its own (KT13).
+fn map_target(
     objs: &kcore::ipc::Kobjs,
     procs: &ProcTable,
     me: u64,
     a0: u64,
 ) -> Result<u64, Status> {
-    target_with(objs, procs, me, a0, Rights::MANAGE)
+    target_with(objs, procs, me, a0, ProcessRights::MAP_INTO)
 }
 
 /// The process the caller's handle `a0` names, which must carry `rights`: its id. A frame of its own (KT13).
@@ -614,7 +614,7 @@ fn target_with(
     procs: &ProcTable,
     me: u64,
     a0: u64,
-    rights: Rights,
+    rights: impl Into<Need<kind::Process>>,
 ) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a0), rights)?;
@@ -667,7 +667,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: [u64; 6],
 ) -> Result<UnmapCall, Status> {
-    let tpid = managed_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     ready_target(c.procs, c.mem.jobs(), tpid)?;
     let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
@@ -1350,7 +1350,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<ProtectCall, Status> {
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
-    let tpid = managed_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
         || flags & PF_W != 0 && flags & PF_X != 0
         || !in_user_range(vaddr, length)
@@ -1555,21 +1555,22 @@ fn resolve_map_args(
         Some(ipc::KObj::Vmo(id)) => *id,
         _ => return Err(Status::WrongType),
     };
-    let mut need = Rights(Rights::MAP.0 | Rights::READ.0);
+    let mut need = VmoRights::MAP | Rights::READ;
     if flags & PF_W != 0 {
-        need = need.union(Rights::WRITE);
+        need = need | Rights::WRITE;
     }
     if flags & PF_X != 0 {
-        need = need.union(Rights::EXECUTE);
+        need = need | VmoRights::EXECUTE;
     }
-    if !pe.rights.contains(Rights::MANAGE) || !ve.rights.contains(need) {
+    // (both kinds were checked just above, so each per-kind right is tested only against its own kind)
+    if !pe.rights.has(ProcessRights::MAP_INTO) || !ve.rights.contains(need.rights()) {
         return Err(Status::AccessDenied);
     }
     // what the mapping may later be raised to: read always, write and execute as the VMO handle's rights allow
     let max = Perms {
         read: true,
         write: ve.rights.contains(Rights::WRITE),
-        exec: ve.rights.contains(Rights::EXECUTE),
+        exec: ve.rights.has(VmoRights::EXECUTE),
         user: true,
     };
     Ok((tpid, vid, max))
@@ -2035,10 +2036,10 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
 fn child_rights(src: Rights, writable: bool) -> Rights {
     let mut rights = Rights::VMO.0;
     if !writable {
-        rights &= !(Rights::WRITE.0 | Rights::COMMIT.0 | Rights::RESIZE.0);
+        rights &= !(Rights::WRITE.0 | VmoRights::COMMIT.bits() | VmoRights::RESIZE.bits());
     }
-    if !src.contains(Rights::RESIZE) {
-        rights &= !Rights::RESIZE.0;
+    if !src.has(VmoRights::RESIZE) {
+        rights &= !VmoRights::RESIZE.bits();
     }
     Rights(rights)
 }
@@ -2190,11 +2191,17 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
         .map(|_| (None, None))
 }
 
-/// The process id a handle of `me` names, with MANAGE (a frame of its own: KT13).
+/// The process id a handle of `me` names, with `need` (a frame of its own: KT13).
 #[inline(never)]
-fn manage_pid(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Result<u64, Status> {
+fn right_pid(
+    need: ProcessRights,
+    objs: &Kobjs,
+    procs: &ProcTable,
+    me: u64,
+    h: u64,
+) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), need)?;
     Ok(pid)
 }
 
@@ -2207,8 +2214,9 @@ fn clone_handles_check(
     procs: &ProcTable,
     me: u64,
 ) -> Result<(u64, u64, JobId), Status> {
-    let spid = manage_pid(objs, procs, me, a[0])?;
-    let tpid = manage_pid(objs, procs, me, a[1])?;
+    // (the source is read: CLONE_FROM; the target is set up for starting: START)
+    let spid = right_pid(ProcessRights::CLONE_FROM, objs, procs, me, a[0])?;
+    let tpid = right_pid(ProcessRights::START, objs, procs, me, a[1])?;
     let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
     if source.exit_code.is_some()
@@ -2378,7 +2386,7 @@ fn target_room(target: &Process, jobs: &Jobs, vaddr: u64, pages: u64) -> Result<
     Ok(end)
 }
 
-/// The source and the target of `process_clone_region` (both handles need MANAGE), and the caller's job.
+/// The source and the target of `process_clone_region` (the source needs CLONE_FROM, the target MAP_INTO), and the caller's job.
 #[inline(never)]
 fn clone_procs(
     objs: &Kobjs,
@@ -2387,8 +2395,14 @@ fn clone_procs(
     a: &[u64; 6],
 ) -> Result<(u64, u64, JobId), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, spid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
-    let (_, tpid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    let (_, spid, _, _) = ipc::process_of(
+        objs,
+        &caller.handles,
+        Handle(a[0]),
+        ProcessRights::CLONE_FROM,
+    )?;
+    let (_, tpid, _, _) =
+        ipc::process_of(objs, &caller.handles, Handle(a[1]), ProcessRights::MAP_INTO)?;
     Ok((spid, tpid, caller.job))
 }
 
@@ -2807,8 +2821,7 @@ fn process_self<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let me = *me;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let rights =
-        Rights(Rights::MANAGE.0 | Rights::INSPECT.0 | Rights::WAIT.0 | Rights::DUPLICATE.0);
+    let rights = Rights::PROCESS_SELF;
     if p.handles.room() < 1 {
         return Err(Status::Quota);
     }

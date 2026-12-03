@@ -3,7 +3,7 @@
 //! exception goes and who resolves it, exactly once.
 
 use crate::{Process, UserState};
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
@@ -860,8 +860,12 @@ fn exc_of(
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     match target {
         Target::Process(h) => {
-            let (_, tpid, terminated, _) =
-                ipc::process_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+            let (_, tpid, terminated, _) = ipc::process_of(
+                &us.objs,
+                &caller.handles,
+                Handle(h),
+                ProcessRights::EXCEPTION,
+            )?;
             let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
             if terminated || p.exit_code.is_some() || p.killed.is_some() {
                 return Err(Status::BadState);

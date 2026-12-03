@@ -19,7 +19,7 @@ use crate::pager::pager_flush;
 use crate::proc::{Machine, PCtx};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
-use abi::rights::Rights;
+use abi::rights::{JobRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
@@ -116,7 +116,7 @@ fn attach_args(
             &us.objs,
             &caller.handles,
             Handle(a[5]),
-            Rights::SET_LIMITS,
+            JobRights::SET_LIMITS,
         )?)
     };
     let (pages, slots) = (a[3], a[4]);

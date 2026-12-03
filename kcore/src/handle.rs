@@ -322,10 +322,12 @@ impl HandleTable {
         Ok(())
     }
 
-    fn resolve_rights(old: Rights, requested: Rights) -> Result<Rights, Status> {
+    /// The rights of a duplicate or a replacement: `SAME`, or a subset of the source's that the object's kind may hold (H3, AC2). A source holds only
+    /// bits valid for its kind, so a bit of another kind is a widening and is refused with ACCESS_DENIED like any other.
+    fn resolve_rights(old: Rights, requested: Rights, kind_mask: u32) -> Result<Rights, Status> {
         if requested == Rights::SAME {
             Ok(old)
-        } else if requested.is_valid() && requested.is_subset_of(old) {
+        } else if requested.is_valid_for(kind_mask) && requested.is_subset_of(old) {
             Ok(requested)
         } else {
             Err(Status::AccessDenied)
@@ -343,7 +345,10 @@ impl HandleTable {
         if !entry.rights.contains(Rights::DUPLICATE) {
             return Err(Status::AccessDenied);
         }
-        let rights = Self::resolve_rights(entry.rights, rights)?;
+        let mask = reg
+            .get(entry.obj)
+            .map_or(abi::rights::KIND_MASK, |o| o.kind_rights_mask());
+        let rights = Self::resolve_rights(entry.rights, rights, mask)?;
         if self.room() == 0 {
             return Err(Status::Quota);
         }
@@ -497,7 +502,10 @@ impl HandleTable {
     ) -> Result<Handle, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let old = self.slots[slot].entry.expect("occupied");
-        let rights = Self::resolve_rights(old.rights, rights)?;
+        let mask = reg
+            .get(old.obj)
+            .map_or(abi::rights::KIND_MASK, |o| o.kind_rights_mask());
+        let rights = Self::resolve_rights(old.rights, rights, mask)?;
         // Removing may retire this slot (its last generation); then the new handle needs another
         // one, and if there is none the replace must fail with the old handle untouched.
         if self.slots[slot].gen + 1 >= GENERATIONS && self.slots_left() == 0 {

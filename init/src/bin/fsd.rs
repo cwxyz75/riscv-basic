@@ -38,7 +38,7 @@ use doofs::{AttrType, Fs, FsError, Limits, NodeId, Term, ROOT};
 use memfs::{Error, Kind};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
-use rt::abi::rights::Rights;
+use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::blk::BlkDevice;
 use rt::service::{self, Core, Sent, Service};
@@ -67,7 +67,7 @@ const PAGER_KEY: u64 = 1 << 63;
 /// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
 /// pager's handle has RESIZE and the server keeps its own).
 const FILE_VMO_RIGHTS: u32 =
-    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+    Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
 /// The rights of the handle `GetVmo` gives a connection that may write: also WRITE, so a client may map the file shared and writable (T317: the
 /// kernel tracks the stores and `fsd` writes the pages back).
 const FILE_VMO_RIGHTS_RW: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;

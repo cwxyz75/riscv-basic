@@ -2079,7 +2079,12 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 /// session is a large local).
 #[inline(never)]
 fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<Handle, Status> {
-    let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let rights = Rights(
+        Rights::READ.0
+            | abi::rights::VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0,
+    );
     let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(
         objs,

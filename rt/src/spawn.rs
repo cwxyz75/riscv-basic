@@ -5,7 +5,7 @@
 extern crate alloc;
 
 use crate::sys;
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::user::STACK_TOP;
 use alloc::vec::Vec;
 use kcore::elf;
@@ -55,10 +55,15 @@ pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
     }
 }
 
-/// The rights a launcher gives its caller on a started process: everything but `MANAGE`
-/// (the caller cannot map into the child or add threads to it).
+/// The rights a launcher gives its caller on a started process: wait, inspect, end, stop and continue it, and pass the handle on; not START,
+/// MAP_INTO, THREADS, EXCEPTION or CLONE_FROM (the caller cannot map into the child, add threads to it or handle its faults).
 pub fn caller_rights() -> u32 {
-    Rights::WAIT.0 | Rights::INSPECT.0 | Rights::KILL.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0
+    Rights::WAIT.0
+        | Rights::INSPECT.0
+        | ProcessRights::KILL.bits()
+        | ProcessRights::SUSPEND.bits()
+        | Rights::DUPLICATE.0
+        | Rights::TRANSFER.0
 }
 
 /// Create a process from `image`, send `startup` with `handles` (they move into the child's

@@ -233,7 +233,12 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
             .replace(
                 &mut s.objs,
                 h,
-                Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0),
+                Rights(
+                    Rights::READ.0
+                        | abi::rights::VmoRights::MAP.bits()
+                        | Rights::DUPLICATE.0
+                        | Rights::TRANSFER.0,
+                ),
             )
             .inspect_err(|_| {
                 let _ = s.ktable.close(&mut s.objs, h);

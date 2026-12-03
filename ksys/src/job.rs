@@ -3,7 +3,7 @@
 //! (`job_create`, `job_set_limits`) run over the whole context (`job_call`); the rest touch the ledger alone (`job_ledger_call`, T304).
 
 use crate::{Ctx, JobCtx, Reply};
-use abi::rights::Rights;
+use abi::rights::{JobRights, Rights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
@@ -117,7 +117,7 @@ fn job_make<M: PhysMem>(
 ///   of its own; the smallest along the ancestors applies).
 #[inline(never)]
 fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
-    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), Rights::SET_LIMITS)?;
+    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     match n {
         nr::JOB_SET_REGION_LIMIT => c.jobs.set_region_limit(job, a[1]).map_err(job_status),
         _ => c.jobs.set_io_limits(job, a[1], a[2]).map_err(job_status),
@@ -130,14 +130,14 @@ fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
 #[inline(never)]
 fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
     ipc::swap_of(c.o.objs, c.o.handles, Handle(a[0]))?;
-    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[1]), Rights::SET_LIMITS)?;
+    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
     c.jobs.set_nonpaged(job).map_err(job_status)
 }
 
 /// `job_set_limits(job, limits_ptr)`: the handle is checked before the record is read (BAD_HANDLE before a bad pointer).
 #[inline(never)]
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
-    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::SET_LIMITS)?;
+    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = read_limits(c, a[1])?;
     c.mem.jobs().set_limits(job, limits).map_err(job_status)
 }

@@ -208,9 +208,9 @@ fn rights_escalation_is_refused() {
         Err(Status::AccessDenied)
     );
     assert_eq!(
-        t.duplicate(&mut reg, e, Rights(1 << 20)),
+        t.duplicate(&mut reg, e, Rights(1 << 19)),
         Err(Status::AccessDenied),
-        "unassigned bit"
+        "a bit of another kind: the VMO's COMMIT (an event has no per-kind rights)"
     );
     // drop DUPLICATE with replace: the new handle cannot duplicate
     let weak = t.replace(&mut reg, e, Rights(Rights::SIGNAL.0)).unwrap();

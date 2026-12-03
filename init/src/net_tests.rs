@@ -76,7 +76,7 @@ fn rngd_job_and_conn(parent: u64, mine: u64, txid: u32) -> Result<(u64, u64), De
             sys::handle_duplicate(
                 j,
                 Rights::MANAGE
-                    .union(Rights::SET_LIMITS)
+                    .union(abi::rights::JobRights::SET_LIMITS.rights())
                     .union(Rights::INSPECT)
                     .union(Rights::DUPLICATE)
                     .union(Rights::TRANSFER)

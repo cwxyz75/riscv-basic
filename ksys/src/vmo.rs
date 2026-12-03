@@ -3,7 +3,7 @@
 
 use crate::{fail, Ctx, Reply};
 use abi::limits::MAX_MSG_BYTES;
-use abi::rights::Rights;
+use abi::rights::{Rights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
@@ -82,7 +82,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     };
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
     let rights = if reserve {
-        Rights(Rights::VMO.0 | Rights::COMMIT.0)
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
     } else {
         Rights::VMO
     };
@@ -119,7 +119,7 @@ fn large_status(e: kcore::aspace::VmoError) -> Status {
 
 /// The rights of a LARGE VMO's handle: a VMO's, never RESIZE (it is never resized, decommitted or copied).
 fn large_rights() -> Rights {
-    Rights(Rights::VMO.0 & !Rights::RESIZE.0)
+    Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
 }
 
 /// `vmo_create` with LARGE (T318): a VMO of whole 2 MiB blocks, every block committed at once in contiguous frames. This runs the whole in one section (the
@@ -322,7 +322,11 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     }
     let id = f.vmos.create_physical(f.jobs, pa >> 12, bytes >> 12);
     let rights = Rights(
-        Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+        Rights::READ.0
+            | Rights::WRITE.0
+            | VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0,
     );
     vmo_publish(c, id, rights)
 }
@@ -358,7 +362,7 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
     Some(if plain && !vmos.is_tracked(id) {
         Rights::WRITE
     } else {
-        Rights::COMMIT
+        VmoRights::COMMIT.rights()
     })
 }
 

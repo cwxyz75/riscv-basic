@@ -37,7 +37,7 @@ use netring::{ctl, state};
 use proto::bootimg;
 use proto::devmgr::{self, PciClaim, Status as DStatus};
 use proto::startup::{Role, Startup};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -277,27 +277,35 @@ fn driver_handles(h: &Held) -> Option<Vec<u64>> {
             d.bar,
             Rights::READ
                 .union(Rights::WRITE)
-                .union(Rights::MAP)
+                .union(VmoRights::MAP.rights())
                 .union(t)
         ),
-        (d.domain, Rights::IO_MAP.union(Rights::IO_UNMAP).union(t)),
+        (
+            d.domain,
+            DomainRights::IO_MAP
+                .rights()
+                .union(DomainRights::IO_UNMAP.rights())
+                .union(t)
+        ),
         (
             h.q,
-            Rights::DMA
+            VmoRights::DMA
+                .rights()
                 .union(Rights::READ)
                 .union(Rights::WRITE)
-                .union(Rights::MAP)
+                .union(VmoRights::MAP.rights())
                 .union(t),
         ),
         (
             h.rx,
-            Rights::DMA
+            VmoRights::DMA
+                .rights()
                 .union(Rights::READ)
                 .union(Rights::WRITE)
                 .union(t)
         ),
         // the transmit pool read-only for the device: no WRITE (IO4), and no MAP (the driver never maps a pool)
-        (h.tx, Rights::DMA.union(Rights::READ).union(t)),
+        (h.tx, VmoRights::DMA.rights().union(Rights::READ).union(t)),
     ];
     for &i in &d.irqs {
         want.push((i, Rights::WAIT.union(Rights::MANAGE).union(t)));
@@ -420,7 +428,9 @@ fn spawn_driver(h: &Held, image: &[u8]) -> Result<(u64, u64), i32> {
 
 /// The stack-side handles, in the order `[ring, rx pool (read-only), tx pool, to_stack (wait), to_driver (signal), ctl]`.
 fn stack_handles(h: &Held, ctl_end: u64) -> Option<Vec<u64>> {
-    let ro = Rights::READ.union(Rights::MAP).union(Rights::TRANSFER);
+    let ro = Rights::READ
+        .union(VmoRights::MAP.rights())
+        .union(Rights::TRANSFER);
     let rw = ro.union(Rights::WRITE);
     Some(alloc::vec![
         dup(h.ring, Rights::SAME)?,
@@ -1078,7 +1088,9 @@ fn rig_mode(h: &Held, parent: u64) -> i32 {
     let Some(mut hs) = driver_handles(h) else {
         return 24;
     };
-    let ro = Rights::READ.union(Rights::MAP).union(Rights::TRANSFER);
+    let ro = Rights::READ
+        .union(VmoRights::MAP.rights())
+        .union(Rights::TRANSFER);
     let (Some(srx), Some(stx)) = (dup(h.rx, ro), dup(h.tx, ro.union(Rights::WRITE))) else {
         return 24;
     };

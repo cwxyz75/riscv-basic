@@ -475,7 +475,8 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
     let Some(cimg) = image_entry(img, entries, b"bin/consoled") else {
         return 20;
     };
-    let kill_wait = Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let kill_wait =
+        rt::abi::rights::ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
     let (Some(spin_img), tty, ctl_pair) = (
         image_entry(img, entries, b"bin/spin"),
         sys::socket_create(),

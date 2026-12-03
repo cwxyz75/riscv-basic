@@ -268,6 +268,7 @@ fn run(lib: &Lib, r: &mut Report) {
     memory(lib, r);
     channels(lib, r);
     events(lib, r);
+    rights(lib, r);
 }
 
 /// `"sys_"` and the constant's name in lower case, in a buffer (no allocation here).
@@ -428,6 +429,57 @@ fn events(lib: &Lib, r: &mut Report) {
         none.status == Status::TimedOut.code(),
         "object_wait on a signal that is not set times out",
     );
+}
+
+/// AC2, P3: the rights are generic (bits 0 to 15) or of the object's kind (bits 16 to 30). The layout is the one SYSCALLS.md documents; an event (a kind
+/// with no per-kind rights) refuses every bit of the per-kind range, a VMO the bits that are another kind's, and a process handle MANAGE.
+fn rights(lib: &Lib, r: &mut Report) {
+    use abi::rights::{ProcessRights, Rights, VmoRights, GENERIC_MASK, KIND_MASK};
+    r.expect(
+        lib,
+        GENERIC_MASK == 0xffff
+            && KIND_MASK == 0x7fff_0000
+            && Rights::SAME.0 == 1 << 31
+            && Rights::DUPLICATE.0 == 1
+            && Rights::MANAGE.0 == 1 << 8
+            && Rights::INSPECT.0 == 1 << 9
+            && ProcessRights::START.bits() == 1 << 16
+            && VmoRights::MAP.bits() == 1 << 17,
+        "the rights layout is the documented one",
+    );
+    r.expect(
+        lib,
+        !Rights::PROCESS.contains(Rights::MANAGE) && Rights::PROCESS.has(ProcessRights::THREADS),
+        "MANAGE is no process right",
+    );
+    let e = lib.call("sys_event_create", [0; 6]);
+    r.expect(lib, e.status == 0, "event_create for the rights check");
+    let mut all_refused = true;
+    for bit in 16..31 {
+        let d = lib.call("sys_handle_duplicate", [e.a1, 1 << bit, 0, 0, 0, 0]);
+        all_refused &= d.status == Status::AccessDenied.code();
+    }
+    r.expect(
+        lib,
+        all_refused,
+        "an event handle is refused every bit of the per-kind range",
+    );
+    let v = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]);
+    r.expect(lib, v.status == 0, "vmo_create for the rights check");
+    let foreign = lib.call(
+        "sys_handle_duplicate",
+        [v.a1, ProcessRights::CLONE_FROM.bits() as usize, 0, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        foreign.status == Status::AccessDenied.code(),
+        "a VMO handle is refused a bit of another kind",
+    );
+    let own = lib.call(
+        "sys_handle_duplicate",
+        [v.a1, VmoRights::MAP.bits() as usize, 0, 0, 0, 0],
+    );
+    r.expect(lib, own.status == 0, "a VMO handle keeps its own MAP");
 }
 
 #[panic_handler]
