@@ -1198,3 +1198,11 @@ machine that can do that contradicts section 1 and D2 however few programs can r
    limit of zero is expressible and a shorter record sets neither. The limits stay hierarchical and have no default: the smallest value set on the job and its ancestors applies, usage is counted on
    the job and on every ancestor, and a job on which none is set and none of whose ancestors has one is unlimited. `job_info` reads usage and limit of each as before. "As `job_set_region_limit`" in
    the same passage reads "as the region limit", which is the third field of the same record (`job_set_region_limit` is gone too). The errors of setting them are those of `job_create` and `job_set_limits`.
+
+## Amendment 2026-12-03: the job's device readings are fields of `object_get_info`'s JOB topic (abi-coherence AC5; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+**Section 5.3 (line ~400), "`job_info` reads usage and limit of each with two new selectors"**, reads: the JOB topic of `object_get_info(job,
+JOB, buffer, size)` reads the usage and the effective limit of each (`io_pages_used`, `io_pages_limit`, `io_vectors_used`, `io_vectors_limit`;
+needs INSPECT). `job_info` is gone (no stub; its number is free; SYSCALLS.md, `object_get_info`).

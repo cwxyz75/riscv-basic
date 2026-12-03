@@ -113,7 +113,7 @@ fn read_dtb(res: u64, me: u64) -> Option<Vec<u8>> {
 }
 
 fn blkd_image(bi: u64) -> Option<Vec<u8>> {
-    let total = sys::vmo_get_size(bi).a1;
+    let total = sys::vmo_size(bi).a1;
     let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
     let entries = bootimg::parse_prefix(&prefix, total).ok()?;
     let e = entries.iter().find(|e| e.name == b"bin/blkd")?;
@@ -850,7 +850,7 @@ impl Service for DevMgr {
                 if d.status == 0 {
                     sys::handle_close(d.a1 as u64);
                 }
-                sys::job_info(j, 12).status == 0 && d.status == 0
+                sys::job_usage(j, sys::Reading::IoPages).status == 0 && d.status == 0
             };
             if hs.is_empty() || hs.len() > 2 || (hs.len() == 2 && !job_ok(hs[1])) {
                 for &h in hs {
@@ -982,7 +982,10 @@ impl Service for DevMgr {
                     // read-only: the claimant can map and read the time, nothing else
                     let d = sys::handle_duplicate(
                         vmo,
-                        Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
+                        Rights::READ.0
+                            | VmoRights::MAP.bits()
+                            | Rights::TRANSFER.0
+                            | Rights::INSPECT.0,
                     );
                     if d.status != 0 {
                         return self.reply(key, txid, Status::Failed, None);
@@ -1091,7 +1094,7 @@ impl DevMgr {
                 .get(usize::from(index))
                 .ok_or(Status::NoDevice)?;
             if what == ByClass::ReclaimNet {
-                let koid = sys::object_info(job);
+                let koid = sys::koids(job);
                 let held = pci.devs.get(i).and_then(|d| d.claim.as_ref());
                 if koid.status != 0
                     || !held.is_some_and(|c| {
@@ -1153,7 +1156,7 @@ impl DevMgr {
             return Err(Status::Busy);
         }
         // one function per driver job: its limits are this function's (`job_set_limits` replaces them)
-        let job_koid = sys::object_info(job);
+        let job_koid = sys::koids(job);
         if job_koid.status != 0 {
             return Err(Status::BadRequest);
         }

@@ -56,7 +56,7 @@ fn dup(h: u64, rights: Rights) -> Option<u64> {
 }
 
 fn read_bin(bi: u64, name: &[u8]) -> Option<Vec<u8>> {
-    let total = sys::vmo_get_size(bi).a1;
+    let total = sys::vmo_size(bi).a1;
     let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
     let entries = bootimg::parse_prefix(&prefix, total).ok()?;
     let e = entries.iter().find(|e| e.name == name)?;
@@ -243,7 +243,7 @@ fn reclaim(h: &Held) -> Result<(), i32> {
     };
     let mut st = h.stats.get();
     st.reclaims += 1;
-    st.io_pages_after = sys::job_info(h.drv_job, 12).a1 as u64;
+    st.io_pages_after = sys::job_usage(h.drv_job, sys::Reading::IoPages).a1 as u64;
     h.stats.set(st);
     Ok(())
 }
@@ -272,6 +272,8 @@ fn driver_handles(h: &Held) -> Option<Vec<u64>> {
     }
     let d = h.dev.borrow();
     let t = Rights::TRANSFER;
+    // (INSPECT on the queue and the pools: the driver checks their sizes, `object_get_info`'s VMO topic, AC5)
+    let i = Rights::INSPECT;
     let mut want = alloc::vec![
         (
             d.bar,
@@ -294,7 +296,8 @@ fn driver_handles(h: &Held) -> Option<Vec<u64>> {
                 .union(Rights::READ)
                 .union(Rights::WRITE)
                 .union(VmoRights::MAP.rights())
-                .union(t),
+                .union(t)
+                .union(i),
         ),
         (
             h.rx,
@@ -303,9 +306,17 @@ fn driver_handles(h: &Held) -> Option<Vec<u64>> {
                 .union(Rights::READ)
                 .union(Rights::WRITE)
                 .union(t)
+                .union(i)
         ),
         // the transmit pool read-only for the device: no WRITE (IO4), and no MAP (the driver never maps a pool)
-        (h.tx, VmoRights::DMA.rights().union(Rights::READ).union(t)),
+        (
+            h.tx,
+            VmoRights::DMA
+                .rights()
+                .union(Rights::READ)
+                .union(t)
+                .union(i)
+        ),
     ];
     for &i in &d.irqs {
         want.push((i, Rights::WAIT.union(Rights::MANAGE).union(t)));
@@ -430,7 +441,8 @@ fn spawn_driver(h: &Held, image: &[u8]) -> Result<(u64, u64), i32> {
 fn stack_handles(h: &Held, ctl_end: u64) -> Option<Vec<u64>> {
     let ro = Rights::READ
         .union(VmoRights::MAP.rights())
-        .union(Rights::TRANSFER);
+        .union(Rights::TRANSFER)
+        .union(Rights::INSPECT);
     let rw = ro.union(Rights::WRITE);
     Some(alloc::vec![
         dup(h.ring, Rights::SAME)?,
@@ -576,7 +588,7 @@ pub fn app_main() -> i32 {
         loop {
             let w = sys::object_wait(p, signals::TERMINATED, sys::clock_get() + 200);
             if w.status == 0 && w.a1 as u32 & signals::TERMINATED != 0 {
-                let code = sys::process_info(p).a1 as i32;
+                let code = sys::process_exit_code(p).a1 as i32;
                 rt::println!("##NETSUP child=netdrv exit={code}");
                 return 0;
             }
@@ -743,7 +755,7 @@ pub fn app_main() -> i32 {
                     continue; // a killed predecessor's late event
                 }
                 let Some(p) = child.proc.take() else { continue };
-                let code = sys::process_info(p).a1 as i32;
+                let code = sys::process_exit_code(p).a1 as i32;
                 sys::handle_close(p);
                 child.last_exit = code;
                 child.restarts += 1;
@@ -847,9 +859,9 @@ pub fn app_main() -> i32 {
                             let st = held.stats.get();
                             reply.extend_from_slice(&st.reclaims.to_le_bytes());
                             reply.extend_from_slice(&st.io_pages_after.to_le_bytes());
-                            for which in [12, 13] {
+                            for which in [sys::Reading::IoPages, sys::Reading::IoVectors] {
                                 reply.extend_from_slice(
-                                    &(sys::job_info(held.drv_job, which).a1 as u64).to_le_bytes(),
+                                    &(sys::job_usage(held.drv_job, which).a1 as u64).to_le_bytes(),
                                 );
                             }
                             reply.extend_from_slice(
@@ -860,8 +872,12 @@ pub fn app_main() -> i32 {
                             );
                             // the driver runs in the job the claim limits and charges (IOMMU-SPEC 9 step 2): its processes, and the
                             // limits the manager set on I/O-mapped pages and vectors
-                            let info = |which| sys::job_info(held.drv_job, which);
-                            for v in [info(0).a1, info(12).a2, info(13).a2] {
+                            let info = |which| sys::job_usage(held.drv_job, which);
+                            for v in [
+                                info(sys::Reading::Processes).a1,
+                                info(sys::Reading::IoPages).a2,
+                                info(sys::Reading::IoVectors).a2,
+                            ] {
                                 reply.extend_from_slice(&(v as u64).to_le_bytes());
                             }
                         }
@@ -1090,7 +1106,8 @@ fn rig_mode(h: &Held, parent: u64) -> i32 {
     };
     let ro = Rights::READ
         .union(VmoRights::MAP.rights())
-        .union(Rights::TRANSFER);
+        .union(Rights::TRANSFER)
+        .union(Rights::INSPECT);
     let (Some(srx), Some(stx)) = (dup(h.rx, ro), dup(h.tx, ro.union(Rights::WRITE))) else {
         return 24;
     };

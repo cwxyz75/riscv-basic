@@ -1394,3 +1394,15 @@ Section 10.1 (the 408 status and the limits) and the constants table. httpd allo
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-30, agreeing to the manager's recommendations on T298, T300 and T301: "Agreed to all three"); an agent may not amend a spec without it.**
 
 Sections 8.2 and 8.4, under the rule of OS-ARCHITECTURE's amendment of 2026-11-29 (OD189, OD193). `Connect` (op 16) and `Accept` (op 19) have no reply, but a client waits for their notices (`Connected` or `ConnectFailed`; `Accepted`), and one that gave up and posted again must not get a second connection. The **cookie is the request id**: the stack remembers, per endpoint channel, the cookies of its recent `Connect` and `Accept` requests (at least the last 16, and every one still pending). A request whose cookie it remembers is not acted on again: the handles it carries are closed, and if the first request has already been answered, the stack sends the same notice again (the same `Connected`, `Accepted` or `ConnectFailed`); if it is still pending, the one notice it will send answers both. A client that wants a second connection uses a new cookie. The other endpoint messages need no id: a datagram may be repeated by any network, a second `Connect` on a stream is refused `AlreadyConnected`, and `Abort` and `SetOption` are idempotent.
+
+## Amendment 2026-12-03: the job readings of P1 and the window check are the JOB topic of `object_get_info` (abi-coherence AC5; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+`job_info` is gone (no stub; its number is free); a job's usage is read through the JOB topic of `object_get_info(job, JOB, buffer, size)`
+(SYSCALLS.md). So:
+
+1. **Lines ~264-265, P1 `stream_buffers_are_charged_to_the_client`**, "`job_info(client, 5)` rose by the queued bytes and `job_info(server, 5)`
+   did not move" reads "the client job's `ipc_bytes_used` (the JOB topic) rose by the queued bytes and the server job's did not move".
+2. **Line ~1075**, "`job_info` shows the queued bytes on the **client's** job" reads "the JOB topic of `object_get_info` shows the queued bytes
+   (`ipc_bytes_used`) on the **client's** job".

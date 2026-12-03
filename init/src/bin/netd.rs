@@ -918,7 +918,7 @@ impl Netd {
         if !bindable {
             return false;
         }
-        let info = sys::object_info(h);
+        let info = sys::koids(h);
         if info.status != 0 {
             return false;
         }
@@ -935,7 +935,7 @@ impl Netd {
     }
 
     fn forget_socket(&mut self, h: u64) {
-        let info = sys::object_info(h);
+        let info = sys::koids(h);
         if info.status == 0 {
             let koid = info.a1 as u64;
             self.held_socks.retain(|&(k, _)| k != koid);

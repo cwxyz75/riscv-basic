@@ -531,6 +531,234 @@ pub mod iodomain {
     pub const MSI_DATA: u64 = 1;
 }
 
+/// `object_get_info(handle, topic, buffer, size) -> actual, avail` (AC5, P7, OD260; SYSCALLS.md "object_get_info"): one introspection call with a topic
+/// per kind. Each topic's record is a list of little-endian `u64` words; the kernel writes the first `min(size, record)` bytes (`actual`) and says how
+/// long the record is (`avail`), so a shorter buffer gets a prefix and a newer record only grows at the end (a minor bump), as the `(ptr, size)` input
+/// records do (AC3). HANDLE_BASIC needs no right; every other topic needs INSPECT.
+pub mod info {
+    /// Any handle: the object's koid, its peer's koid (0: none), its kind ([`kind`]) and the handle's rights. No right needed.
+    pub const HANDLE_BASIC: u64 = 0;
+    /// A VMO: [`VmoInfo`].
+    pub const VMO: u64 = 1;
+    /// A process: [`ProcessInfo`].
+    pub const PROCESS: u64 = 2;
+    /// A thread: [`ThreadInfo`]. Handle 0 names the calling thread (no right needed: the caller's own).
+    pub const THREAD: u64 = 3;
+    /// A job: [`JobInfo`].
+    pub const JOB: u64 = 4;
+    /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
+    pub const TOPICS: u64 = 5;
+
+    /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
+    pub mod kind {
+        pub const CHANNEL: u64 = 1;
+        pub const EVENT: u64 = 2;
+        pub const VMO: u64 = 3;
+        pub const PROCESS: u64 = 4;
+        pub const THREAD: u64 = 5;
+        pub const EXCEPTION: u64 = 6;
+        pub const PAGER: u64 = 7;
+        pub const SOCKET: u64 = 8;
+        pub const PORT: u64 = 9;
+        pub const JOB: u64 = 10;
+        pub const INTERRUPT: u64 = 11;
+        pub const RESOURCE: u64 = 12;
+        pub const DEVICE_DOMAIN: u64 = 13;
+        pub const DEBUG: u64 = 14;
+        pub const PRESSURE: u64 = 15;
+        pub const SWAP: u64 = 16;
+    }
+
+    /// A process's or a thread's `state` (PROCESS and THREAD).
+    pub mod state {
+        /// A process made by `process_create` that has not been started (a thread is never NEW).
+        pub const NEW: u64 = 0;
+        pub const RUNNING: u64 = 1;
+        /// Stopped: a process by `process_suspend`, a thread by `thread_suspend`.
+        pub const SUSPENDED: u64 = 2;
+        /// Over: the exit code is final (a process once it is TERMINATED, a thread once it has ended).
+        pub const ENDED: u64 = 3;
+    }
+
+    /// The bytes of a record of `words` words.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the records are a few dozen words
+    const fn bytes_of(words: usize) -> usize {
+        words * 8
+    }
+
+    macro_rules! record {
+        ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident,)* }) => {
+            $(#[$m])*
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+            pub struct $name {
+                $($(#[$fm])* pub $f: u64,)*
+            }
+            impl $name {
+                /// The words of the record this ABI knows.
+                pub const WORDS: usize = [$(stringify!($f)),*].len();
+                /// Its size in bytes (`avail`).
+                pub const BYTES: usize = bytes_of(Self::WORDS);
+                /// The fields as words, in order.
+                pub const fn words(&self) -> [u64; Self::WORDS] {
+                    [$(self.$f),*]
+                }
+                /// The record from its words; a word that is missing (a shorter prefix) reads as 0.
+                pub fn from_words(w: &[u64]) -> Self {
+                    let mut it = w.iter().copied();
+                    Self { $($f: it.next().unwrap_or(0),)* }
+                }
+                /// The record as the kernel writes it: the words, little endian.
+                pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+                    let mut out = [0u8; Self::BYTES];
+                    for (c, w) in out.chunks_exact_mut(8).zip(self.words()) {
+                        c.copy_from_slice(&w.to_le_bytes());
+                    }
+                    out
+                }
+                /// The record from the bytes a call wrote (a prefix of any length; the rest reads as 0).
+                pub fn from_bytes(b: &[u8]) -> Self {
+                    let mut words = [0u64; Self::WORDS];
+                    for (w, c) in words.iter_mut().zip(b.chunks(8)) {
+                        let mut x = [0u8; 8];
+                        for (d, s) in x.iter_mut().zip(c) {
+                            *d = *s;
+                        }
+                        *w = u64::from_le_bytes(x);
+                    }
+                    Self::from_words(&words)
+                }
+            }
+        };
+    }
+
+    record! {
+        /// HANDLE_BASIC (any kind; no right).
+        HandleBasic {
+            /// The object's kernel id (unique among live objects, never reused).
+            koid,
+            /// The peer's koid: the other end of a channel or socket; 0 for an object with none, or whose peer is gone.
+            peer_koid,
+            /// The object's kind ([`kind`]).
+            kind,
+            /// The handle's rights.
+            rights,
+        }
+    }
+
+    record! {
+        /// VMO (needs INSPECT).
+        VmoInfo {
+            /// The size in bytes (whole pages).
+            size,
+            /// The `vmo_create` flags the VMO has: `vmo_flags::RESIZABLE`, `RESERVE`, `LARGE`.
+            flags,
+            /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
+            /// costs nothing.
+            committed_pages,
+        }
+    }
+
+    record! {
+        /// PROCESS (needs INSPECT).
+        ProcessInfo {
+            /// [`state`]: NEW, RUNNING, SUSPENDED or ENDED.
+            state,
+            /// The exit code (a sign-extended `i32`; `-1000 - kind` after a fault) once ENDED, else 0.
+            exit_code,
+            /// CPU nanoseconds its threads have run, the ended ones and the live ones (the total once it has ended).
+            cpu_ns,
+        }
+    }
+
+    record! {
+        /// THREAD (needs INSPECT; handle 0 names the calling thread and needs none).
+        ThreadInfo {
+            /// [`state`]: RUNNING, SUSPENDED or ENDED.
+            state,
+            /// The exit code (a sign-extended `i32`) once ENDED, else 0.
+            exit_code,
+            /// CPU nanoseconds it has run (the total once it has ended).
+            cpu_ns,
+            /// The kernel thread id (what a PI futex word holds).
+            tid,
+            /// Its base priority (1 to 63; 0 once it has ended).
+            base_priority,
+            /// Its effective priority: the base raised by what is donated to it (L23; 0 once it has ended).
+            effective_priority,
+            /// Its scheduling flags (`thread_set_sched`: bit 0 round robin; 0 once it has ended).
+            sched_flags,
+        }
+    }
+
+    record! {
+        /// JOB (needs INSPECT). Every "used" counts the job and everything below it; a limit is the job's own unless it says "effective" (the smallest
+        /// along the ancestors). `u64::MAX` is no limit. The credits of objects destroyed since the last charge are applied first, so a reading taken after
+        /// the event a credit follows (a process's TERMINATED, a job's NO_PROCESSES) is exact.
+        JobInfo {
+            processes_used,
+            processes_limit,
+            threads_used,
+            threads_limit,
+            /// Pages committed (OD192).
+            pages_used,
+            pages_limit,
+            /// Jobs below this one, at any depth.
+            jobs_used,
+            jobs_limit,
+            objects_used,
+            objects_limit,
+            ipc_bytes_used,
+            ipc_bytes_limit,
+            /// Kernel memory in bytes (MM5).
+            kernel_bytes_used,
+            /// Its own kernel-bytes limit, or the derived default (an eighth of the page limit in bytes).
+            kernel_bytes_limit,
+            /// The pages of LARGE VMOs (T318).
+            large_pages_used,
+            large_pages_limit,
+            /// The scheduling limits (`job_set_sched`): the highest base priority.
+            max_prio,
+            /// The real-time budget in ns per 100 ms window.
+            rt_budget,
+            /// The CPU weight (stored for a later fair class).
+            cpu_weight,
+            /// The processors its threads may run on: the online harts (there is no affinity).
+            processors,
+            /// Nanoseconds its own threads have run at a real-time base priority in the current 100 ms window.
+            rt_used,
+            /// CPU nanoseconds run by the threads of the job and of the jobs below it.
+            cpu_ns,
+            /// The regions one address space of its processes may hold: effective, at most `MAX_REGIONS`.
+            regions_limit,
+            /// The I/O-mapped pages of its device domains and of those below it (IOMMU-SPEC 5.3).
+            io_pages_used,
+            /// The effective limit on them.
+            io_pages_limit,
+            /// The interrupt vectors of its device domains and of those below it.
+            io_vectors_used,
+            /// The effective limit on them.
+            io_vectors_limit,
+            /// 1 if the job is NONPAGED (its own flag or an ancestor's, T323).
+            nonpaged,
+            /// 1 if it has the NONPAGED flag of its own.
+            nonpaged_own,
+            /// The creation policy (`abi::deny`, AC4): the job's own mask.
+            deny_own,
+            /// The effective one: its own OR every ancestor's.
+            deny_effective,
+        }
+    }
+
+    /// The largest record of any topic (a buffer of this size takes any record whole).
+    pub const MAX_BYTES: usize = JobInfo::BYTES;
+    const _: () = assert!(
+        HandleBasic::BYTES <= MAX_BYTES
+            && VmoInfo::BYTES <= MAX_BYTES
+            && ProcessInfo::BYTES <= MAX_BYTES
+            && ThreadInfo::BYTES <= MAX_BYTES
+    );
+}
+
 pub mod signals {
     pub const READABLE: u32 = 1 << 0;
     pub const WRITABLE: u32 = 1 << 1;
@@ -757,11 +985,11 @@ pub mod syscall {
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
         OBJECT_WAIT = 33,
-        OBJECT_INFO = 34,
+        /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
+        OBJECT_GET_INFO = 34,
         VMO_CREATE = 40,
         VMO_READ = 41,
         VMO_WRITE = 42,
-        VMO_GET_SIZE = 43,
         VMO_CREATE_PHYSICAL = 44,
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
@@ -774,14 +1002,12 @@ pub mod syscall {
         PROCESS_UNMAP = 53,
         PROCESS_START = 54,
         PROCESS_KILL = 55,
-        PROCESS_INFO = 56,
         /// Stop every thread of a process until `PROCESS_RESUME` (SIG2): needs KILL.
         PROCESS_SUSPEND = 57,
         PROCESS_RESUME = 58,
         /// Change the permissions of a range of a process's mappings (MM7).
         PROCESS_PROTECT = 59,
         THREAD_EXIT = 61,
-        THREAD_INFO = 62,
         /// Reserved (T56): tell a thread to stop what it is blocked in. Validates its arguments, then
         /// answers NOT_SUPPORTED.
         THREAD_INTERRUPT = 63,
@@ -789,7 +1015,6 @@ pub mod syscall {
         THREAD_SPAWN = 64,
         /// Set a thread's base priority and flags (SCHED-SMP-SPEC 4.9, slice SC).
         THREAD_SET_SCHED = 65,
-        THREAD_GET_SCHED = 66,
         /// Describe the region of a process at or after an address (MM7).
         PROCESS_MAP_INFO = 67,
         /// Make a copy-on-write child of a range of a VMO (MM8): SNAPSHOT or PRIVATE.
@@ -838,7 +1063,6 @@ pub mod syscall {
         PORT_WAIT_MANY = 85,
         JOB_CREATE = 90,
         JOB_SET_LIMITS = 91,
-        JOB_INFO = 92,
         /// Set a job's `max_prio`, `rt_budget` and `cpu_weight`.
         JOB_SET_SCHED = 96,
         JOB_KILL = 93,

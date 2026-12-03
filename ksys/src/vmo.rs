@@ -20,7 +20,6 @@ pub fn vmo_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::PAGER_CREATE_VMO => pager_create_vmo(a, c),
         nr::VMO_CREATE_PHYSICAL => vmo_create_physical(a, c),
         nr::VMO_COMMIT => vmo_commit(a, c),
-        nr::VMO_GET_SIZE => vmo_get_size(a, c),
         nr::VMO_READ | nr::VMO_WRITE => vmo_rw(n, a, c),
         _ => return None,
     };
@@ -352,7 +351,8 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             | Rights::WRITE.0
             | VmoRights::MAP.bits()
             | Rights::DUPLICATE.0
-            | Rights::TRANSFER.0,
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
     );
     vmo_publish(c, id, rights, job)
 }
@@ -390,19 +390,6 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
     } else {
         VmoRights::COMMIT.rights()
     })
-}
-
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a VMO's size in bytes is below the user limit
-#[inline(never)]
-fn vmo_get_size<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let id = match ipc::vmo_of(c.objs, c.handles, Handle(a[0]), Rights::NONE) {
-        Ok(id) => id,
-        Err(e) => return fail(e),
-    };
-    match c.mem.fam(id).vmos.pages(id) {
-        Some(pages) => Ok((Some(pages * 4096), None)),
-        None => fail(Status::BadHandle),
-    }
 }
 
 #[inline(never)]

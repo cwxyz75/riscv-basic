@@ -1,0 +1,374 @@
+//! `object_get_info(handle, topic, buffer, size) -> actual, avail` (AC5, P7, OD260): the one introspection call. The kernel builds the topic's
+//! record (`abi::info`) under the locks the call holds, then copies the first `min(size, record)` bytes of it to the caller; `actual` is what it
+//! wrote and `avail` the record's size, so a shorter buffer gets a prefix (AC3's convention in the other direction: an older program reads the
+//! fields it knows).
+//!
+//! The order of the checks: BAD_HANDLE (handle 0 names the calling thread for the THREAD topic only), INVALID_ARGS for a topic the kernel does
+//! not know, WRONG_TYPE for a topic of another kind, ACCESS_DENIED without INSPECT (HANDLE_BASIC needs no right), then the copy (a bad pointer
+//! is INVALID_ARGS with nothing written, and a copy that fails reports OD161's status). Reading charges nothing (J1).
+
+use crate::proc::{Machine, PCtx};
+use abi::info;
+use abi::rights::Rights;
+use abi::status::Status;
+use abi::Handle;
+use kcore::aspace::AddressSpace;
+use kcore::handle::HandleTable;
+use kcore::ipc::{self, KObj, Kobjs};
+use kcore::job::{IoResource, JobId, Jobs, Resource};
+use kcore::pagetable::PhysMem;
+use kcore::vmofam::MemAccess;
+
+/// A live thread's scheduling state, as the machine's scheduler holds it (the THREAD topic's priorities and flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedReading {
+    pub base: u8,
+    pub effective: u8,
+    pub flags: u8,
+}
+
+/// What the call reads: the caller's handles, the objects, the process table (a process's state and live
+/// threads), the VMO store and the ledger, and the machine's scheduler. The kernel builds it from the process-table call's context
+/// ([`object_get_info`]); a host test that has no process table gives an empty one.
+pub struct InfoCtx<'a, M: PhysMem, X: Machine> {
+    pub objs: &'a mut Kobjs,
+    pub handles: &'a HandleTable,
+    pub procs: &'a crate::ProcTable,
+    pub mem: &'a mut dyn MemAccess<M>,
+    pub machine: &'a X,
+}
+
+/// `proc_call`'s `nr::OBJECT_GET_INFO`: [`object_get_info_in`] for the calling process.
+#[inline(never)]
+pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
+    object_get_info_in(
+        a,
+        &mut InfoCtx {
+            objs: &mut *c.objs,
+            handles: &caller.handles,
+            procs: &*c.procs,
+            mem: &mut *c.mem,
+            machine: &*c.machine,
+        },
+        caller.aspace.held_mut(),
+    )
+}
+
+/// The call: `a[0]` the handle, `a[1]` the topic, `a[2]` the buffer in `aspace` (the caller's), `a[3]` its size in bytes; `(actual, avail)`. A frame
+/// of its own (KT13).
+#[inline(never)]
+pub fn object_get_info_in<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut InfoCtx<'_, M, X>,
+    aspace: &mut AddressSpace,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let (topic, buf, size) = (a[1], a[2], a[3]);
+    let mut record = [0u8; info::MAX_BYTES];
+    let len = build(Handle(a[0]), topic, c, &mut record)?;
+    let n = usize::try_from(size).map_or(len, |s| s.min(len));
+    let out = record.get(..n).ok_or(Status::InvalidArgs)?;
+    kcore::usercopy::copy_to_user_in(aspace, &mut *c.mem, buf, out)?;
+    Ok((Some(n as u64), Some(len as u64)))
+}
+
+/// The record `object_get_info(h, topic, ..)` would copy out, whole, put in `out`; its length. Every check of the call, no user memory (the host tests
+/// that observe a job or a VMO through it, with no address space to copy to).
+pub fn info_record<M: PhysMem, X: Machine>(
+    h: Handle,
+    topic: u64,
+    c: &mut InfoCtx<'_, M, X>,
+    out: &mut [u8; info::MAX_BYTES],
+) -> Result<usize, Status> {
+    build(h, topic, c, out)
+}
+
+/// A record being written: its words in order, little endian, into the call's buffer (in place: a record is never a value on the stack, KT13). The
+/// order is the field order of the `abi::info` record; the host tests read every field back by name.
+struct Words<'a> {
+    out: &'a mut [u8; info::MAX_BYTES],
+    at: usize,
+}
+
+impl Words<'_> {
+    fn push(&mut self, v: u64) {
+        let end = self.at.saturating_add(8);
+        if let Some(c) = self.out.get_mut(self.at..end) {
+            c.copy_from_slice(&v.to_le_bytes());
+        }
+        self.at = end;
+    }
+    fn len(&self) -> usize {
+        self.at.min(info::MAX_BYTES)
+    }
+}
+
+/// Put the record of `topic` for the object `h` names in `out`, and say how long it is. Every check of the call is here; nothing is written to user
+/// memory and nothing is charged.
+#[inline(never)]
+fn build<M: PhysMem, X: Machine>(
+    h: Handle,
+    topic: u64,
+    c: &mut InfoCtx<'_, M, X>,
+    out: &mut [u8; info::MAX_BYTES],
+) -> Result<usize, Status> {
+    let mut w = Words { out, at: 0 };
+    // (H5: handle 0 is no handle; for the THREAD topic it names the caller's own thread, the one self-reference this call has, and needs no right)
+    if h.0 == 0 && topic == info::THREAD {
+        current_thread(c.machine, &mut w);
+        return Ok(w.len());
+    }
+    // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
+    match checked(h, topic, c, &mut w)? {
+        Target::Done => {}
+        Target::Vmo(id) => vmo(id, c, &mut w)?,
+        Target::Job(id) => job(id, c, &mut w)?,
+    }
+    Ok(w.len())
+}
+
+/// The handle checks of the call, in order (BAD_HANDLE, INVALID_ARGS for an unknown topic, WRONG_TYPE, ACCESS_DENIED), then the record of a topic
+/// that needs only the objects and the process table. A frame of its own (KT13).
+#[inline(never)]
+fn checked<M: PhysMem, X: Machine>(
+    h: Handle,
+    topic: u64,
+    c: &InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<Target, Status> {
+    let entry = c.handles.get(h)?;
+    let obj = c.objs.get(entry.obj).ok_or(Status::BadHandle)?;
+    if topic >= info::TOPICS {
+        return Err(Status::InvalidArgs);
+    }
+    let kind_fits = matches!(
+        (topic, obj),
+        (info::HANDLE_BASIC, _)
+            | (info::VMO, KObj::Vmo(_))
+            | (info::PROCESS, KObj::Process(_))
+            | (info::THREAD, KObj::Thread(_))
+            | (info::JOB, KObj::Job(_))
+    );
+    if !kind_fits {
+        return Err(Status::WrongType);
+    }
+    if topic != info::HANDLE_BASIC && !entry.rights.contains(Rights::INSPECT) {
+        return Err(Status::AccessDenied);
+    }
+    Ok(match obj {
+        _ if topic == info::HANDLE_BASIC => {
+            // `abi::info::HandleBasic`
+            let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
+            w.push(koid);
+            w.push(peer_koid);
+            w.push(obj.kind_code());
+            w.push(u64::from(entry.rights.0));
+            Target::Done
+        }
+        KObj::Process(p) => {
+            process(p, c, w);
+            Target::Done
+        }
+        KObj::Thread(t) => {
+            thread(t, c, w);
+            Target::Done
+        }
+        KObj::Vmo(id) => Target::Vmo(*id),
+        KObj::Job(j) => Target::Job(j.id),
+        // (not reached: `kind_fits` above)
+        _ => return Err(Status::WrongType),
+    })
+}
+
+/// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
+enum Target {
+    Done,
+    Vmo(u64),
+    Job(JobId),
+}
+
+/// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).
+#[inline(never)]
+fn vmo<M: PhysMem, X: Machine>(
+    id: u64,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let vmos = c.mem.fam(id).vmos;
+    let pages = vmos.pages(id).ok_or(Status::BadHandle)?;
+    let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+    w.push(pages.saturating_mul(4096));
+    w.push(
+        flag(vmos.is_resizable(id), abi::vmo_flags::RESIZABLE)
+            | flag(vmos.is_reserve(id), abi::vmo_flags::RESERVE)
+            | flag(vmos.is_large(id), abi::vmo_flags::LARGE),
+    );
+    w.push(vmos.committed_pages(id).unwrap_or(0));
+    Ok(())
+}
+
+/// The PROCESS topic (`abi::info::ProcessInfo`): its state, its exit code once ended, and the CPU time of its ended threads (the object keeps it) and
+/// of its live ones (the machine's scheduler).
+#[inline(never)]
+fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
+    let rec = c.procs.get(&p.pid);
+    w.push(if p.terminated {
+        info::state::ENDED
+    } else if p.stopped {
+        info::state::SUSPENDED
+    } else if rec.is_some_and(|r| matches!(r.state, crate::ProcState::Created)) {
+        info::state::NEW
+    } else {
+        info::state::RUNNING
+    });
+    w.push(if p.terminated {
+        p.exit_code as i64 as u64
+    } else {
+        0
+    });
+    let live = if p.terminated {
+        0
+    } else {
+        rec.map_or(0, |r| {
+            r.live_tids
+                .iter()
+                .fold(0u64, |s, &t| s.saturating_add(c.machine.thread_cpu_ns(t)))
+        })
+    };
+    w.push(p.cpu_ns.saturating_add(live));
+}
+
+/// The THREAD topic (`abi::info::ThreadInfo`) for a thread handle: its state and exit code (the object), and while it lives its CPU time and
+/// priorities (the scheduler).
+#[inline(never)]
+fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
+    // (a thread the scheduler still runs: registered, and one of its process's live threads)
+    let live = t.tid.filter(|tid| {
+        !t.terminated
+            && c.procs
+                .get(&t.pid)
+                .is_some_and(|p| p.live_tids.contains(tid))
+    });
+    w.push(if t.terminated {
+        info::state::ENDED
+    } else if t.suspended {
+        info::state::SUSPENDED
+    } else {
+        info::state::RUNNING
+    });
+    w.push(if t.terminated {
+        t.exit_code as i64 as u64
+    } else {
+        0
+    });
+    w.push(if t.terminated {
+        t.cpu_ns
+    } else {
+        live.map_or(0, |tid| c.machine.thread_cpu_ns(tid))
+    });
+    w.push(t.tid.unwrap_or(0));
+    sched(live.and_then(|tid| c.machine.thread_sched(tid)), w);
+}
+
+/// The THREAD topic for handle 0: the calling thread, which is running.
+fn current_thread<X: Machine>(m: &X, w: &mut Words<'_>) {
+    let tid = m.current_tid();
+    w.push(info::state::RUNNING);
+    w.push(0);
+    w.push(m.current_thread_cpu_ns());
+    w.push(tid);
+    sched(m.thread_sched(tid), w);
+}
+
+/// The THREAD topic's last three words: base priority, effective priority, flags (0 for a thread the scheduler does not hold).
+fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
+    w.push(s.map_or(0, |s| u64::from(s.base)));
+    w.push(s.map_or(0, |s| u64::from(s.effective)));
+    w.push(s.map_or(0, |s| u64::from(s.flags)));
+}
+
+/// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id`. The credits of objects
+/// destroyed since the last charge are applied first (`settle`, T308). Bounded: the ledger's counters, walks of the job's ancestors (the depth of the
+/// job tree), and one pass over the live jobs for the subtree's CPU time (AC6 names it).
+#[inline(never)]
+fn job<M: PhysMem, X: Machine>(
+    id: JobId,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let jobs = c.mem.jobs();
+    ipc::settle(c.objs, jobs);
+    if !jobs.exists(id) {
+        return Err(Status::BadState);
+    }
+    for r in RESOURCES {
+        resource(jobs, id, r, w);
+    }
+    scheduling(jobs, id, c.machine, w);
+    w.push(jobs.region_limit(id).min(abi::limits::MAX_REGIONS as u64));
+    w.push(jobs.io_usage(id, IoResource::MappedPages).unwrap_or(0));
+    w.push(jobs.io_limit(id, IoResource::MappedPages));
+    w.push(jobs.io_usage(id, IoResource::Vectors).unwrap_or(0));
+    w.push(jobs.io_limit(id, IoResource::Vectors));
+    w.push(u64::from(jobs.is_nonpaged(id)));
+    w.push(u64::from(jobs.is_nonpaged_own(id)));
+    w.push(own_deny(jobs, id));
+    w.push(jobs.effective_deny(id));
+    Ok(())
+}
+
+/// The ledger resources, in the JOB record's order.
+const RESOURCES: [Resource; 8] = [
+    Resource::Processes,
+    Resource::Threads,
+    Resource::Pages,
+    Resource::Jobs,
+    Resource::Objects,
+    Resource::IpcBytes,
+    Resource::KernelBytes,
+    Resource::LargePages,
+];
+
+/// The usage and the limit of one ledger resource (a frame of its own: the usage and limits records are copied out, KT13). The kernel-bytes limit is
+/// the one in force (the job's own, or the derived default).
+#[inline(never)]
+fn resource(jobs: &Jobs, id: JobId, r: Resource, w: &mut Words<'_>) {
+    w.push(jobs.usage(id).map_or(0, |u| u.get(r)));
+    w.push(jobs.limits(id).map_or(0, |l| match r {
+        Resource::Processes => l.processes,
+        Resource::Threads => l.threads,
+        Resource::Pages => l.pages,
+        Resource::Jobs => l.jobs,
+        Resource::Objects => l.objects,
+        Resource::IpcBytes => l.ipc_bytes,
+        Resource::KernelBytes => l.effective(Resource::KernelBytes),
+        Resource::LargePages => l.large_pages,
+    }));
+}
+
+/// The scheduling limits, the processors, the real-time figure and the CPU time of the job and the jobs below it (a frame of its own, KT13).
+#[inline(never)]
+fn scheduling<X: Machine>(jobs: &Jobs, id: JobId, machine: &X, w: &mut Words<'_>) {
+    let s = jobs.sched(id);
+    w.push(s.map_or(0, |s| u64::from(s.max_prio)));
+    w.push(s.map_or(0, |s| s.rt_budget));
+    w.push(s.map_or(0, |s| u64::from(s.cpu_weight)));
+    w.push(machine.harts_online());
+    w.push(machine.job_rt_used(id));
+    let mut cpu = 0u64;
+    jobs.for_each_live(|j| {
+        if jobs.is_within(j, id) {
+            cpu = cpu.saturating_add(machine.job_cpu_ns(j));
+        }
+    });
+    w.push(cpu);
+}
+
+/// The job's own creation-policy mask (a frame of its own, KT13).
+#[inline(never)]
+fn own_deny(jobs: &Jobs, id: JobId) -> u64 {
+    jobs.limits(id).map_or(0, |l| l.deny)
+}

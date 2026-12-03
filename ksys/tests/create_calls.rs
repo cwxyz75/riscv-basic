@@ -209,7 +209,7 @@ fn a_process_record_is_charged_as_kernel_bytes_and_a_short_job_refuses_it() {
     );
 }
 
-/// The koid of the object a handle of process 1 names (what `object_info` reports).
+/// The koid of the object a handle of process 1 names (what `object_get_info`'s HANDLE_BASIC reports).
 fn koid_of(w: &W, h: u64) -> u64 {
     let entry =
         w.us.procs
@@ -221,7 +221,7 @@ fn koid_of(w: &W, h: u64) -> u64 {
     w.us.objs.koid(entry.obj).unwrap()
 }
 
-/// KERNEL-V1-SPEC 3.3, OD158 (5): the process id is the process object's koid: the key the process is held under is the koid `object_info` reports for
+/// KERNEL-V1-SPEC 3.3, OD158 (5): the process id is the process object's koid: the key the process is held under is the koid `object_get_info`'s HANDLE_BASIC reports for
 /// the creator's handle to it, and the process's record names that object.
 #[test]
 fn a_created_process_s_id_is_its_objects_koid() {
@@ -702,9 +702,6 @@ mod payer {
                             faults: ksys::Faults::default(),
                         },
                         jobs: &mut self.jobs,
-                        harts_online: 4,
-                        job_sched: &self.sched,
-                        clock: || 0,
                     };
                     let call = ksys::ledger_call_of(n, None).unwrap();
                     status(Some(ksys::ledger_call(call, [job, 0, 0, 0, 0, 0], &mut c)))
@@ -753,9 +750,7 @@ mod payer {
                             &mut self.jobs,
                         ),
                         faults: ksys::Faults::default(),
-                        harts_online: 4,
                         job_sched: &self.sched,
-                        clock: || 0,
                         windows: &WINDOWS,
                         defer_out: false,
                         deferred: None,

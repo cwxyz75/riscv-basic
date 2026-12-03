@@ -7,8 +7,8 @@
 //! /proc/<pid>/status   Name, State (R running, Z exited), Pid, ExitCode
 //! /proc/<pid>/stat     `pid (name) R|Z`
 //! /proc/<pid>/cmdline  the arguments, each ended by a NUL
-//! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `job_info`); CommitLimit and Committed_AS (the
-//!                       job's page limit and what it has committed: `job_info`), Cached (the cache of the session's pagers, from `memd`'s scope for the
+//! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `object_get_info`'s JOB topic); CommitLimit and Committed_AS (the
+//!                       job's page limit and what it has committed: `object_get_info`'s JOB topic), Cached (the cache of the session's pagers, from `memd`'s scope for the
 //!                       session: T322) and SwapTotal and SwapFree (none until `swapd`). Never more than the session's own job (UVI3).
 //! /proc/cpuinfo        one `processor : N` stanza per online hart
 //! /proc/uptime         seconds since boot, and an idle time of 0.00
@@ -170,7 +170,7 @@ impl Procd {
 
     /// `Some(exit code)` once the program has ended.
     fn exited(e: &Entry) -> Option<i32> {
-        let r = sys::process_info(e.handle);
+        let r = sys::process_exit_code(e.handle);
         if r.status == 0 {
             Some(r.a1 as i64 as i32)
         } else {
@@ -236,7 +236,7 @@ impl Procd {
             Node::Sys(SysFile::Meminfo) => {
                 let (total, free, committed) = match self.job {
                     Some(j) => {
-                        let r = sys::job_info(j, 2);
+                        let r = sys::job_usage(j, sys::Reading::Pages);
                         if r.status == 0 && r.a2 as u64 != u64::MAX {
                             let (used, limit) = (r.a1 as u64, r.a2 as u64);
                             (
@@ -266,7 +266,7 @@ impl Procd {
             }
             Node::Sys(SysFile::Cpuinfo) => {
                 let n = self.job.map_or(1, |j| {
-                    let r = sys::job_info(j, 7);
+                    let r = sys::job_usage(j, sys::Reading::Processors);
                     if r.status == 0 {
                         (r.a1 as u64).max(1)
                     } else {

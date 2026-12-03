@@ -1,4 +1,4 @@
-//! The job calls that need only the caller's handles and the ledger (TS3b): `job_create`, `job_set_limits`, `job_info`. (`job_kill`
+//! The job calls that need only the caller's handles and the ledger (TS3b): `job_create`, `job_set_limits`, `job_set_nonpaged` (the JOB topic of `object_get_info` is `crate::info`'s). (`job_kill`
 //! and `job_set_sched` act on processes and threads and stay in the kernel.) The two that read a limits record from user memory
 //! (`job_create`, `job_set_limits`) run over the whole context (`job_call`); the rest touch the ledger alone (`job_ledger_call`, T304).
 
@@ -8,7 +8,7 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use kcore::ipc;
-use kcore::job::{IoResource, JobError, Limits, Resource, UNLIMITED};
+use kcore::job::{JobError, Limits, UNLIMITED};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::read_versioned_in;
 
@@ -68,10 +68,9 @@ pub fn job_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
     Some(r.map_err(|s| (s, None, None)))
 }
 
-/// The job calls over the ledger alone (T304): `job_info`, `job_set_nonpaged` (`crate::ledger_call_of` decodes only these as `LedgerCall::Job`).
+/// The job calls over the ledger alone (T304): `job_set_nonpaged` (`crate::ledger_call_of` decodes only it as `LedgerCall::Job`).
 pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let r = match n {
-        nr::JOB_INFO => job_info(a, c),
         nr::JOB_SET_NONPAGED => job_set_nonpaged(a, c).map(|()| (None, None)),
         // (not reached: see above)
         _ => Err(Status::BadSyscall),
@@ -146,129 +145,4 @@ fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), St
     let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = read_limits(c, a[1], a[2])?;
     c.mem.jobs().set_limits(job, limits).map_err(job_status)
-}
-
-/// `job_info(job, which) -> used, limit` for `which` 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes (everything in the job and
-/// below it), 14 the pages of LARGE VMOs (T318), 15 NONPAGED (T323), 6 the scheduling limits, 7 the processors, 8 kernel bytes, 9 and 10 the CPU time, 11 the region limit, 12 and 13 the I/O usage.
-/// Needs INSPECT.
-#[inline(never)]
-fn job_info(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(Option<u64>, Option<u64>), Status> {
-    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), Rights::INSPECT)?;
-    // (T308: the credits of objects destroyed since the last charge are applied first, so a reading after an event that ends something, a
-    // process's TERMINATED or its job's NO_PROCESSES, is exact and waits for no later charge to settle it)
-    ipc::settle(c.o.objs, c.jobs);
-    let res = match a[1] {
-        0 => Resource::Processes,
-        1 => Resource::Threads,
-        2 => Resource::Pages,
-        3 => Resource::Jobs,
-        4 => Resource::Objects,
-        5 => Resource::IpcBytes,
-        // 8: kernel memory in bytes (MM5), its limit the job's own or an eighth of the page limit (OD213 (8))
-        8 => Resource::KernelBytes,
-        // 14 (T318): the pages of LARGE VMOs the job and those below it hold, and the job's own limit
-        14 => Resource::LargePages,
-        // 15 (T323): NONPAGED: `used` 1 when the job is NONPAGED (its own flag or an ancestor's), `limit` 1 when it is its own flag
-        15 => {
-            let own = c.jobs.is_nonpaged_own(job);
-            return Ok((
-                Some(u64::from(c.jobs.is_nonpaged(job))),
-                Some(u64::from(own)),
-            ));
-        }
-        _ => return job_info_other(a[1], job, c),
-    };
-    let (used, limit) = reading(c.jobs, job, res)?;
-    Ok((Some(used), Some(limit)))
-}
-
-/// A ledger resource's use and limit for `job_info` (a frame of its own: the usage and limits records are copied out, KT13).
-#[inline(never)]
-fn reading(
-    jobs: &kcore::job::Jobs,
-    job: kcore::job::JobId,
-    res: Resource,
-) -> Result<(u64, u64), Status> {
-    let used = jobs.usage(job).ok_or(Status::BadState)?.get(res);
-    let limits = jobs.limits(job).ok_or(Status::BadState)?;
-    Ok((
-        used,
-        match res {
-            Resource::Processes => limits.processes,
-            Resource::Threads => limits.threads,
-            Resource::Pages => limits.pages,
-            Resource::Jobs => limits.jobs,
-            Resource::Objects => limits.objects,
-            Resource::IpcBytes => limits.ipc_bytes,
-            Resource::KernelBytes => limits.effective(Resource::KernelBytes),
-            Resource::LargePages => limits.large_pages,
-        },
-    ))
-}
-
-/// `job_info`'s answers that are not a ledger resource (`which` 6, 7 and 9 to 13; anything else is INVALID_ARGS).
-#[inline(never)]
-fn job_info_other(
-    which: u64,
-    job: kcore::job::JobId,
-    c: &mut JobCtx<'_>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    match which {
-        // 6: the job's scheduling limits: `max_prio` and `rt_budget` (nanoseconds per 100 ms window)
-        6 => {
-            let s = c.jobs.sched(job).ok_or(Status::BadState)?;
-            Ok((Some(u64::from(s.max_prio)), Some(s.rt_budget)))
-        }
-        // 7: the processors a job's threads may run on: every hart that is online (there is no affinity yet), the count
-        // in both `a1` and `a2` (UV6: what `/proc/cpuinfo` and `nproc` report)
-        7 => Ok((Some(c.harts_online), Some(c.harts_online))),
-        // 9 (SCHED-SMP-SPEC 4.5, 4.10): the real-time CPU nanoseconds this job's threads have run in the current 100 ms window, and the
-        // job's budget per window (accounted, not enforced). The spec's 7 and 8 were taken by UV6 and MM5 before this call was built.
-        9 => {
-            let s = c.jobs.sched(job).ok_or(Status::BadState)?;
-            Ok((
-                Some(c.job_sched.rt_used(job.index(), (c.clock)())),
-                Some(s.rt_budget),
-            ))
-        }
-        // 10: CPU nanoseconds run by the threads of this job and of the jobs below it (jobs already freed are not counted); no limit (0)
-        10 => Ok((Some(cpu_below(job, c)), Some(0))),
-        // 11 (PL8): the most regions one address space of this job's processes may hold: the effective limit (the smallest along the ancestors, at most
-        // `MAX_REGIONS`) in both `a1` and `a2`
-        11 => {
-            let l = c
-                .jobs
-                .region_limit(job)
-                .min(abi::limits::MAX_REGIONS as u64);
-            Ok((Some(l), Some(l)))
-        }
-        // 12 and 13 (IOMMU-SPEC 5.3): I/O-mapped pages and interrupt vectors of the job's device domains and of those below it,
-        // and the effective limit (the smallest along the ancestors; `u64::MAX`: none)
-        12 => io_info(job, IoResource::MappedPages, c),
-        13 => io_info(job, IoResource::Vectors, c),
-        _ => Err(Status::InvalidArgs),
-    }
-}
-
-/// CPU nanoseconds run by the threads of `job` and of the jobs below it (`job_info` 10).
-#[inline(never)]
-fn cpu_below(job: kcore::job::JobId, c: &mut JobCtx<'_>) -> u64 {
-    let mut sum = 0u64;
-    c.jobs.for_each_live(|j| {
-        if c.jobs.is_within(j, job) {
-            sum = sum.saturating_add(c.job_sched.cpu(j.index()));
-        }
-    });
-    sum
-}
-
-/// `job_info` 12 and 13: the I/O usage `r` of `job` and of those below it, and its effective limit.
-#[inline(never)]
-fn io_info(
-    job: kcore::job::JobId,
-    r: IoResource,
-    c: &mut JobCtx<'_>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let used = c.jobs.io_usage(job, r).ok_or(Status::BadState)?;
-    Ok((Some(used), Some(c.jobs.io_limit(job, r))))
 }

@@ -321,7 +321,61 @@ pub mod library {
 
 pub mod sys {
     use super::{syscall, Ret, SpawnArgs, StartArgs};
+
     use abi::syscall::*;
+
+    /// The readings of a job the callers of [`job_usage`] take as a pair, each two fields of the JOB topic (`abi::info::JobInfo`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Reading {
+        /// The usage and the limit of a resource (the job and everything below it).
+        Processes,
+        Threads,
+        Pages,
+        Jobs,
+        Objects,
+        IpcBytes,
+        KernelBytes,
+        LargePages,
+        /// `max_prio` and the real-time budget.
+        Sched,
+        /// The online harts, in both.
+        Processors,
+        /// The real-time nanoseconds run in the current window, and the budget.
+        RtTime,
+        /// The CPU nanoseconds of the job and the jobs below it, and 0.
+        CpuTime,
+        /// The effective region limit, in both.
+        Regions,
+        /// The I/O-mapped pages and the vectors: usage and effective limit.
+        IoPages,
+        IoVectors,
+        /// NONPAGED (the job's or an ancestor's), and the job's own flag.
+        Nonpaged,
+    }
+
+    impl Reading {
+        /// The pair from the record.
+        pub fn of(self, r: &abi::info::JobInfo) -> (u64, u64) {
+            match self {
+                Reading::Processes => (r.processes_used, r.processes_limit),
+                Reading::Threads => (r.threads_used, r.threads_limit),
+                Reading::Pages => (r.pages_used, r.pages_limit),
+                Reading::Jobs => (r.jobs_used, r.jobs_limit),
+                Reading::Objects => (r.objects_used, r.objects_limit),
+                Reading::IpcBytes => (r.ipc_bytes_used, r.ipc_bytes_limit),
+                Reading::KernelBytes => (r.kernel_bytes_used, r.kernel_bytes_limit),
+                Reading::LargePages => (r.large_pages_used, r.large_pages_limit),
+                Reading::Sched => (r.max_prio, r.rt_budget),
+                Reading::Processors => (r.processors, r.processors),
+                Reading::RtTime => (r.rt_used, r.rt_budget),
+                Reading::CpuTime => (r.cpu_ns, 0),
+                Reading::Regions => (r.regions_limit, r.regions_limit),
+                Reading::IoPages => (r.io_pages_used, r.io_pages_limit),
+                Reading::IoVectors => (r.io_vectors_used, r.io_vectors_limit),
+                Reading::Nonpaged => (r.nonpaged, r.nonpaged_own),
+            }
+        }
+    }
 
     /// Write to the kernel's console with this process's debug resource (HD4): BAD_HANDLE, and nothing printed, when it has none.
     pub fn debug_write(bytes: &[u8]) -> Ret {
@@ -546,8 +600,63 @@ pub mod sys {
             [h as usize, mask as usize, deadline as usize, 0, 0, 0],
         )
     }
-    pub fn object_info(h: u64) -> Ret {
-        syscall(OBJECT_INFO, [h as usize, 0, 0, 0, 0, 0])
+    /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
+    pub fn object_get_info(h: u64, topic: u64, buf: &mut [u8]) -> Ret {
+        object_get_info_raw(h, topic, buf.as_mut_ptr() as usize, buf.len())
+    }
+    /// `object_get_info` with any pointer and size (the tests of the error rows).
+    pub fn object_get_info_raw(h: u64, topic: u64, ptr: usize, size: usize) -> Ret {
+        syscall(
+            OBJECT_GET_INFO,
+            [h as usize, topic as usize, ptr, size, 0, 0],
+        )
+    }
+    /// The whole record of `topic` (a buffer of the largest record), or the call's refusal.
+    fn record(h: u64, topic: u64) -> Result<[u8; abi::info::MAX_BYTES], Ret> {
+        let mut b = [0u8; abi::info::MAX_BYTES];
+        let r = object_get_info(h, topic, &mut b);
+        if r.status != 0 {
+            return Err(r);
+        }
+        Ok(b)
+    }
+    /// HANDLE_BASIC: the object's koid, its peer's, its kind and the handle's rights (no right needed).
+    pub fn handle_basic(h: u64) -> Result<abi::info::HandleBasic, Ret> {
+        record(h, abi::info::HANDLE_BASIC).map(|b| abi::info::HandleBasic::from_bytes(&b))
+    }
+    /// The VMO topic (INSPECT).
+    pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {
+        record(h, abi::info::VMO).map(|b| abi::info::VmoInfo::from_bytes(&b))
+    }
+    /// The PROCESS topic (INSPECT).
+    pub fn process_record(h: u64) -> Result<abi::info::ProcessInfo, Ret> {
+        record(h, abi::info::PROCESS).map(|b| abi::info::ProcessInfo::from_bytes(&b))
+    }
+    /// The THREAD topic (INSPECT; handle 0 is the calling thread).
+    pub fn thread_record(h: u64) -> Result<abi::info::ThreadInfo, Ret> {
+        record(h, abi::info::THREAD).map(|b| abi::info::ThreadInfo::from_bytes(&b))
+    }
+    /// The JOB topic (INSPECT).
+    pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
+        record(h, abi::info::JOB).map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    fn ok(a1: u64, a2: u64) -> Ret {
+        Ret {
+            status: 0,
+            a1: a1 as usize,
+            a2: a2 as usize,
+        }
+    }
+    fn refused(s: abi::status::Status) -> Ret {
+        Ret {
+            status: s as i32,
+            a1: 0,
+            a2: 0,
+        }
+    }
+    /// The koid of the object `h` names (`a1`) and of its peer (`a2`, 0 for none): HANDLE_BASIC.
+    pub fn koids(h: u64) -> Ret {
+        handle_basic(h).map_or_else(|e| e, |r| ok(r.koid, r.peer_koid))
     }
     pub fn vmo_create(pages: u64) -> Ret {
         syscall(
@@ -815,8 +924,9 @@ pub mod sys {
     pub fn interrupt_ack(interrupt: u64) -> Ret {
         syscall(INTERRUPT_ACK, [interrupt as usize, 0, 0, 0, 0, 0])
     }
-    pub fn vmo_get_size(vmo: u64) -> Ret {
-        syscall(VMO_GET_SIZE, [vmo as usize, 0, 0, 0, 0, 0])
+    /// A VMO's size in bytes (`a1`): the VMO topic.
+    pub fn vmo_size(vmo: u64) -> Ret {
+        vmo_record(vmo).map_or_else(|e| e, |r| ok(r.size, 0))
     }
     pub fn process_create() -> Ret {
         syscall(PROCESS_CREATE, [0; 6])
@@ -917,9 +1027,15 @@ pub mod sys {
     pub fn job_set_limits_record(job: u64, ptr: usize, size: usize) -> Ret {
         syscall(JOB_SET_LIMITS, [job as usize, ptr, size, 0, 0, 0])
     }
-    /// `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes. Returns `a1` = used, `a2` = limit.
-    pub fn job_info(job: u64, which: u64) -> Ret {
-        syscall(JOB_INFO, [job as usize, which as usize, 0, 0, 0, 0])
+    /// One reading of the JOB topic as a pair (`a1`, `a2`): see [`Reading`].
+    pub fn job_usage(job: u64, which: Reading) -> Ret {
+        job_record(job).map_or_else(
+            |e| e,
+            |r| {
+                let (x, y) = which.of(&r);
+                ok(x, y)
+            },
+        )
     }
     /// Set a job's scheduling limits (`max_prio`, RT budget in ns per 100 ms window, CPU weight): SET_LIMITS.
     pub fn job_set_sched(job: u64, max_prio: u8, rt_budget_ns: u64, cpu_weight: u32) -> Ret {
@@ -941,10 +1057,6 @@ pub mod sys {
             THREAD_SET_SCHED,
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
-    }
-    /// `a1` packs the base priority (bits 0-7), flags (8-15) and effective priority (16-23); `a2` is the thread id.
-    pub fn thread_get_sched(thread: u64) -> Ret {
-        syscall(THREAD_GET_SCHED, [thread as usize, 0, 0, 0, 0, 0])
     }
     pub fn job_kill(job: u64, code: i32) -> Ret {
         syscall(JOB_KILL, [job as usize, code as usize, 0, 0, 0, 0])
@@ -1329,20 +1441,42 @@ pub mod sys {
             core::hint::spin_loop();
         }
     }
-    pub fn thread_info(thread: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, 0, 0, 0, 0, 0])
+    /// The exit code of an ended thread (`a1`, sign-extended); BAD_STATE while it runs: the THREAD topic.
+    pub fn thread_exit_code(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
-    /// `thread_info` with an explicit selector (tests of the error rows).
-    pub fn thread_info_which(thread: u64, which: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, which as usize, 0, 0, 0, 0])
+    /// A live thread's scheduling state as one word (`a1`: the base priority in bits 0 to 7, the flags in 8 to 15, the effective priority in 16 to
+    /// 23) and its thread id (`a2`); BAD_STATE once it has ended; handle 0 names the calling thread: the THREAD topic.
+    pub fn thread_sched(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(
+            |e| e,
+            |r| {
+                // (ended, or not yet known to the scheduler: no priority, as `thread_get_sched` said)
+                if r.state == abi::info::state::ENDED || r.base_priority == 0 {
+                    refused(abi::status::Status::BadState)
+                } else {
+                    ok(
+                        r.base_priority | r.sched_flags << 8 | r.effective_priority << 16,
+                        r.tid,
+                    )
+                }
+            },
+        )
     }
-    /// CPU nanoseconds a thread has run (`a1`); handle 0 names the calling thread (AB6).
+    /// CPU nanoseconds a thread has run (`a1`); handle 0 names the calling thread (AB6): the THREAD topic.
     pub fn thread_cpu_ns(thread: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, 1, 0, 0, 0, 0])
+        thread_record(thread).map_or_else(|e| e, |r| ok(r.cpu_ns, 0))
     }
-    /// CPU nanoseconds the threads of a process have run, ended and live (`a1`; AB6).
+    /// CPU nanoseconds the threads of a process have run, ended and live (`a1`; AB6): the PROCESS topic.
     pub fn process_cpu_ns(process: u64) -> Ret {
-        syscall(PROCESS_INFO, [process as usize, 1, 0, 0, 0, 0])
+        process_record(process).map_or_else(|e| e, |r| ok(r.cpu_ns, 0))
+    }
+    fn exit_code(state: u64, code: u64) -> Ret {
+        if state == abi::info::state::ENDED {
+            ok(code, 0)
+        } else {
+            refused(abi::status::Status::BadState)
+        }
     }
     pub fn process_kill(process: u64, code: i32) -> Ret {
         syscall(PROCESS_KILL, [process as usize, code as usize, 0, 0, 0, 0])
@@ -1354,8 +1488,9 @@ pub mod sys {
     pub fn process_resume(process: u64) -> Ret {
         syscall(PROCESS_RESUME, [process as usize, 0, 0, 0, 0, 0])
     }
-    pub fn process_info(process: u64) -> Ret {
-        syscall(PROCESS_INFO, [process as usize, 0, 0, 0, 0, 0])
+    /// The exit code of an ended process (`a1`, sign-extended); BAD_STATE until it has ended: the PROCESS topic.
+    pub fn process_exit_code(process: u64) -> Ret {
+        process_record(process).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
     /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (0: poll, `u64::MAX`: never).
     pub fn channel_call(ch: u64, args: &super::CallArgs) -> Ret {

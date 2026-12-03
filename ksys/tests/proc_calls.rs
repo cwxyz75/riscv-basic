@@ -1,4 +1,4 @@
-//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_info`, `thread_info`, `process_self`,
+//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_self`,
 //! over two processes with real address spaces, and the TLB work recorded rather than done.
 use abi::rights::Rights;
 use abi::rights::{JobRights, ProcessRights, VmoRights};
@@ -512,158 +512,6 @@ fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     );
     assert_eq!(
         w.err(nr::PROCESS_UNMAP, [v, VA, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-}
-
-#[test]
-fn process_and_thread_info_report_the_exit_code_only_when_ended() {
-    let (mut w, ph) = world();
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [ph, 0, 0, 0, 0, 0]),
-        Status::BadState,
-        "still running"
-    );
-    let (obj, ..) = ipc::process_of(
-        &w.objs,
-        &w.procs[&1].handles,
-        abi::Handle(ph),
-        Rights::INSPECT,
-    )
-    .unwrap();
-    ipc::process_mark_terminated(&mut w.objs, obj, -7);
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 0, 0, 0, 0, 0]).0,
-        Some(-7i64 as u64)
-    );
-    let manage_only = {
-        let p = w.procs.get_mut(&1).unwrap();
-
-        p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), ProcessRights::START.rights())
-            .unwrap()
-            .0
-    };
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [manage_only, 0, 0, 0, 0, 0]),
-        Status::AccessDenied
-    );
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    let v = w.vmo(1, JobId::ROOT);
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [v, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-    // threads: the same shape
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [ph, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-    let th = {
-        let p = w.procs.get_mut(&1).unwrap();
-        ipc::thread_object_create_in(&mut w.objs, &mut p.handles, 2, &mut W::q(&mut w.jobs))
-            .unwrap()
-    };
-    let (thandle, tobj) = th;
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [thandle.0, 0, 0, 0, 0, 0]),
-        Status::BadState,
-        "still running"
-    );
-    ipc::thread_mark_terminated(&mut w.objs, tobj, 3);
-    assert_eq!(w.ok(nr::THREAD_INFO, [thandle.0, 0, 0, 0, 0, 0]).0, Some(3));
-}
-
-/// AB6: `thread_info` 1 and `process_info` 1 give CPU nanoseconds: live threads from the machine, ended ones from the objects.
-#[test]
-fn thread_and_process_info_report_cpu_time() {
-    let (mut w, ph) = world();
-    let (pobj, target, ..) = ipc::process_of(
-        &w.objs,
-        &w.procs[&1].handles,
-        abi::Handle(ph),
-        Rights::INSPECT,
-    )
-    .unwrap();
-    let make = |w: &mut W, tid: u64| {
-        let p = w.procs.get_mut(&1).unwrap();
-        let (h, o) = ipc::thread_object_create_in(
-            &mut w.objs,
-            &mut p.handles,
-            target,
-            &mut W::q(&mut w.jobs),
-        )
-        .unwrap();
-        let t = w.procs.get_mut(&target).unwrap();
-        t.live_tids.try_insert(tid).unwrap();
-        ipc::thread_set_tid(&mut w.objs, o, tid);
-        (h.0, o)
-    };
-    let (h7, o7) = make(&mut w, 7);
-    let (h9, _) = make(&mut w, 9);
-    assert_eq!(
-        w.ok(nr::THREAD_INFO, [h7, 1, 0, 0, 0, 0]).0,
-        Some(7000),
-        "a live thread"
-    );
-    assert_eq!(w.ok(nr::THREAD_INFO, [h9, 1, 0, 0, 0, 0]).0, Some(9000));
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 1, 0, 0, 0, 0]).0,
-        Some(16_000),
-        "a process is the sum of its live threads"
-    );
-    // thread 7 ends having run 5 us: the object keeps it and the process's total grows by it
-    {
-        let p = w.procs.get_mut(&target).unwrap();
-        p.live_tids.remove(&7);
-    }
-    ipc::thread_cpu_final(&mut w.objs, Some(o7), Some(pobj), 5000);
-    ipc::thread_mark_terminated(&mut w.objs, o7, 0);
-    assert_eq!(
-        w.ok(nr::THREAD_INFO, [h7, 1, 0, 0, 0, 0]).0,
-        Some(5000),
-        "an ended thread"
-    );
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 1, 0, 0, 0, 0]).0,
-        Some(14_000),
-        "ended plus live"
-    );
-    // the exit code is still selector 0, and an unknown selector is refused
-    assert_eq!(w.ok(nr::THREAD_INFO, [h7, 0, 0, 0, 0, 0]).0, Some(0));
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [h7, 2, 0, 0, 0, 0]),
-        Status::InvalidArgs
-    );
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [ph, 2, 0, 0, 0, 0]),
-        Status::InvalidArgs
-    );
-    // INSPECT is the right
-    let manage_only = {
-        let p = w.procs.get_mut(&1).unwrap();
-        p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), ProcessRights::START.rights())
-            .unwrap()
-            .0
-    };
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [manage_only, 1, 0, 0, 0, 0]),
-        Status::AccessDenied
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [0x999, 1, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [ph, 1, 0, 0, 0, 0]),
         Status::WrongType
     );
 }
@@ -1694,12 +1542,21 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
     let calls = [
         (nr::PROCESS_SELF, [0; 6]),
         (nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
-        (nr::PROCESS_INFO, [ph1, 0, 0, 0, 0, 0]),
-        (nr::PROCESS_INFO, [ph1, 1, 0, 0, 0, 0]),
-        (nr::THREAD_INFO, [0, 1, 0, 0, 0, 0]),
+        // (AC5: it holds the caller's space alone, to copy its record out)
+        (
+            nr::OBJECT_GET_INFO,
+            [ph1, abi::info::PROCESS, VA + 64, 24, 0, 0],
+        ),
+        (
+            nr::OBJECT_GET_INFO,
+            [0, abi::info::THREAD, VA + 64, 56, 0, 0],
+        ),
     ];
     for (n, a) in calls {
-        assert!(ksys::call_holds_no_space(n), "call {n} holds no space");
+        assert!(
+            ksys::call_holds_no_space(n) || ksys::call_holds_caller_space_only(n),
+            "call {n} holds no space but the caller's"
+        );
         let _ = w.call(n, a);
         assert!(
             w.vmos.has_copies(),

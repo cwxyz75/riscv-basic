@@ -777,3 +777,15 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 1. **Section 3.5, the `pager_create() -> pager, channel` row,** becomes **`pager_create(job) -> pager, channel`**: the pager and its request channel are charged to the named job (0: the caller's own), as every creating call.
 2. **Section 4.4 (line ~303, "`pager_create()` returns ...")** reads "`pager_create(job)` returns ..." likewise, and `pager_create_vmo` gains the `job` argument, which is charged for the VMO.
 3. Every other call that creates an object takes the same `job` argument (SYSCALLS.md, "ABI"), and a job may deny whole kinds of object to itself and the jobs below it (SYSCALLS.md, "Creation policies").
+
+## Amendment 2026-12-03: one introspection call, `object_get_info` (abi-coherence AC5; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+1. **Section 3.4 (Time), "CPU time is readable for a thread, a process and a job (`thread_info`, `process_info` and `job_info` selectors), in
+   nanoseconds"** reads: CPU time is readable for a thread, a process and a job through `object_get_info(handle, topic, buffer, size)`, the
+   topics THREAD, PROCESS and JOB (each record's `cpu_ns`; handle 0 names the calling thread for THREAD), in nanoseconds. `thread_info`,
+   `process_info` and `job_info` are gone (no stub; their numbers are free), with `object_info`, `vmo_get_size` and `thread_get_sched`, whose
+   readings are the topics HANDLE_BASIC, VMO and THREAD (SYSCALLS.md, `object_get_info`).
+2. **The amendment of 2026-11-25 (line ~602), "two `job_info` selectors"**, reads: two fields each of the JOB topic of `object_get_info` (the
+   I/O-mapped pages and the interrupt vectors, usage and effective limit).

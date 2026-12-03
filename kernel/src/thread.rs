@@ -151,7 +151,7 @@ impl core::ops::DerefMut for KernelRef {
 /// every hart with no lock of its own; each call takes the locks it needs and says which. Set once, by `init`.
 static mut SCHED: Option<KSched> = None;
 
-/// What each job's threads have run (SCHED-SMP-SPEC 4.10): charged by the scheduler's run queues, read by `job_info`. Set once, by `init`.
+/// What each job's threads have run (SCHED-SMP-SPEC 4.10): charged by the scheduler's run queues, read by `object_get_info`'s JOB topic. Set once, by `init`.
 static mut JOB_SCHED: Option<alloc::sync::Arc<kcore::jobsched::JobSchedTable>> = None;
 
 /// Record what thread `tid`'s return to user mode needs (the full path, under the big lock).

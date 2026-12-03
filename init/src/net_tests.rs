@@ -241,7 +241,7 @@ fn start_stack() -> Result<Option<Net>, Detail> {
     if r.status != 0 {
         // netsup ended without handing anything over: no device (exit code 13)
         wait_ended(sup, 3000)?;
-        let code = sys::process_info(sup).a1 as i64;
+        let code = sys::process_exit_code(sup).a1 as i64;
         for h in [sup, mgr, mine, parent, mj, sj] {
             sys::handle_close(h);
         }
@@ -332,8 +332,8 @@ impl Net {
             sys::handle_close(h);
         }
         // everything the two jobs held is gone
-        let _ = job_settled_within(self.jobs[0], 2, 0, 1000);
-        let _ = job_settled_within(self.jobs[1], 2, 0, 1000);
+        let _ = job_settled_within(self.jobs[0], R::Pages, 0, 1000);
+        let _ = job_settled_within(self.jobs[1], R::Pages, 0, 1000);
         sys::handle_close(self.jobs[0]);
         sys::handle_close(self.jobs[1]);
     }
@@ -688,7 +688,7 @@ fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Det
     // a machine without a network device: netsup ends with 13 (NoDevice) before saying anything
     let up = sys::object_wait(sup, sig::TERMINATED, sys::clock_get() + 1500);
     if up.status == 0 {
-        let code = sys::process_info(sup).a1 as i64;
+        let code = sys::process_exit_code(sup).a1 as i64;
         sys::process_kill(rng, -1);
         for h in [sup, mgr, mine, ctl, reg, rng, mj, sj, rj, reg_mine] {
             sys::handle_close(h);
@@ -748,7 +748,7 @@ impl Full {
         }
         sys::handle_close(self.root.ch);
         for j in self.jobs {
-            let _ = job_settled_within(j, 2, 0, 1500);
+            let _ = job_settled_within(j, R::Pages, 0, 1500);
             sys::handle_close(j);
         }
     }
@@ -1015,7 +1015,7 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
     let cj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root);
     let (mgr, mine, sup_end) = start_mgr(res, bi, mj)?;
-    let mgr_pages0 = job_use(mj, 2)?.0;
+    let mgr_pages0 = job_use(mj, R::Pages)?.0;
     let (parent, parent_theirs) = channel()?;
     let bi2 = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup image")?.a1 as u64;
     let sup = spawn_prog(
@@ -1061,12 +1061,12 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
         );
         let [bar, dom, q, rx, tx, _, _, _, srx, stx] = hs;
         // the charge: the claimant's job pays for the pools and the queue memory, the manager's does not
-        let (cj_pages, _) = job_use(cj, 2)?;
+        let (cj_pages, _) = job_use(cj, R::Pages)?;
         ensure!(
             cj_pages >= 130,
             "the claimant's job pays for the 130 pages of DMA memory (it holds {cj_pages})"
         );
-        let mgr_grew = job_use(mj, 2)?.0.saturating_sub(mgr_pages0);
+        let mgr_grew = job_use(mj, R::Pages)?.0.saturating_sub(mgr_pages0);
         ensure!(
             mgr_grew < 130,
             "the manager's job does not pay for the claim (it grew by {mgr_grew} pages)"
@@ -1264,7 +1264,7 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
     sys::handle_close(parent);
     let ended = wait_ended(sup, 3000);
     // (T308: no kernel event: the claim's charge comes back when the manager drops the claim, in its own time)
-    let settled = usage_settles(cj, 2, 0, 3000);
+    let settled = usage_settles(cj, R::Pages, 0, 3000);
     sys::process_kill(mgr, -1);
     let _ = sys::object_wait(mgr, sig::TERMINATED, sys::clock_get() + 3000);
     for h in [sup, mgr, mine, me, mj, sj, cj, res] {
@@ -2838,15 +2838,19 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         // the driver runs in the job the claim limits and charges (IOMMU-SPEC 9 step 2): that job holds rngd, the domain's two
         // mapped pages, its one vector and the two DMA pages, under finite limits the manager set
         ensure_eq!(
-            (job_use(gj, 0)?.0, job_use(gj, 12)?.0, job_use(gj, 13)?.0),
+            (
+                job_use(gj, R::Processes)?.0,
+                job_use(gj, R::IoPages)?.0,
+                job_use(gj, R::IoVectors)?.0
+            ),
             (1, 2, 1),
             "rngd's own job holds rngd, the domain's two mapped pages and its one vector"
         );
-        let (io_limit, vec_limit) = (job_use(gj, 12)?.1, job_use(gj, 13)?.1);
+        let (io_limit, vec_limit) = (job_use(gj, R::IoPages)?.1, job_use(gj, R::IoVectors)?.1);
         // (the limits are effective ones, the smallest along the ancestors: neither `sj` nor the root has any, so these are the ones
         // the manager set on rngd's own job)
         ensure_eq!(
-            (job_use(sj, 12)?.1, job_use(sj, 13)?.1),
+            (job_use(sj, R::IoPages)?.1, job_use(sj, R::IoVectors)?.1),
             (u64::MAX, u64::MAX),
             "no I/O limits above rngd's job"
         );
@@ -2855,7 +2859,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
             "the manager set finite limits on rngd's job ({io_limit} I/O pages, {vec_limit} vectors)"
         );
         ensure!(
-            job_use(mj, 12)?.0 == 0,
+            job_use(mj, R::IoPages)?.0 == 0,
             "the manager's job holds no I/O-mapped page"
         );
         // its death drops the claim with its connection, and the mappings with the domain
@@ -2879,9 +2883,9 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         }
         // (T308: rngd's own credits were done at its TERMINATED; the domain and its DMA pages are the manager's to give back, in its own time,
         // which has no kernel event)
-        usage_settles(gj, 12, 0, 3000)?;
-        usage_settles(gj, 13, 0, 3000)?;
-        usage_settles(gj, 2, 0, 3000)?;
+        usage_settles(gj, R::IoPages, 0, 3000)?;
+        usage_settles(gj, R::IoVectors, 0, 3000)?;
+        usage_settles(gj, R::Pages, 0, 3000)?;
         sys::debug_write(b"entropy: rngd seeded from the PCI device through the IOMMU\n");
         Ok(())
     })();
@@ -2893,7 +2897,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     for h in [mine, reg_ch, gj_ch, res] {
         sys::handle_close(h);
     }
-    let settled = [mj, sj, rj].map(|j| job_settled(j, 2, 0));
+    let settled = [mj, sj, rj].map(|j| job_settled(j, R::Pages, 0));
     for j in [mj, sj, rj] {
         sys::handle_close(j);
     }
@@ -2964,7 +2968,7 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         let code = if timed_out {
             -9999
         } else {
-            sys::process_info(p).a1 as i64
+            sys::process_exit_code(p).a1 as i64
         };
         sys::handle_close(p);
         sys::handle_close(out_mine);
@@ -3053,7 +3057,7 @@ fn run_with_svc(
     let code = if timed_out {
         -9999
     } else {
-        sys::process_info(p).a1 as i64
+        sys::process_exit_code(p).a1 as i64
     };
     sys::handle_close(p);
     sys::handle_close(out_mine);

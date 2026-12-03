@@ -161,7 +161,7 @@ impl Memd {
     fn prune_marks(&mut self) {
         let mut j = 0;
         while j < self.marks.len() {
-            let r = sys::job_info(self.marks[j].job, 2);
+            let r = sys::job_usage(self.marks[j].job, sys::Reading::Pages);
             if r.status != 0 || r.a2 == 0 {
                 let m = self.marks.remove(j);
                 sys::handle_close(m.job);
@@ -176,7 +176,7 @@ impl Memd {
             .iter()
             .map(|m| Job {
                 koid: m.koid,
-                pages: sys::job_info(m.job, 2).a1 as u64,
+                pages: sys::job_usage(m.job, sys::Reading::Pages).a1 as u64,
                 marked: true,
             })
             .collect()
@@ -293,7 +293,7 @@ impl Memd {
         }
         let d = d.a1 as u64;
         // (a handle to anything but a job fails here)
-        if sys::job_info(d, 0).status != 0 {
+        if sys::job_usage(d, sys::Reading::Processes).status != 0 {
             sys::handle_close(d);
             return None;
         }
@@ -301,7 +301,7 @@ impl Memd {
     }
 
     fn add_mark(&mut self, job: u64, scope: Option<u32>) -> bool {
-        let koid = sys::object_info(job).a1 as u64;
+        let koid = sys::koids(job).a1 as u64;
         if self.marks.iter().any(|m| m.koid == koid) {
             sys::handle_close(job);
             return true;
@@ -319,7 +319,7 @@ impl Memd {
     fn stat_for(&self, scope: Option<u32>) -> Stat {
         let (committed, limit) = match scope.and_then(|s| self.scope_index(s)) {
             Some(i) => {
-                let r = sys::job_info(self.scopes[i].job, 2);
+                let r = sys::job_usage(self.scopes[i].job, sys::Reading::Pages);
                 (r.a1 as u64, r.a2 as u64)
             }
             None => (0, u64::MAX),

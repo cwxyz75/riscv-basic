@@ -19,7 +19,6 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::PROCESS_CREATE => process_create(a),
         nr::JOB_SET_SCHED => job_set_sched(a),
         nr::THREAD_SET_SCHED => thread_set_sched(a),
-        nr::THREAD_GET_SCHED => thread_get_sched(a),
         nr::JOB_KILL => job_kill(a),
         nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
@@ -27,8 +26,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_HANDLES
-        | nr::PROCESS_INFO
-        | nr::THREAD_INFO => process_table_call(n, a),
+        | nr::OBJECT_GET_INFO => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
@@ -81,47 +79,67 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
 pub(super) struct KernelMachine {
     cpu: kcore::chunkvec::ChunkVec<(kcore::sched::Tid, u64)>, // (one per thread of a process: in blocks of at most the stated order, OD227 point 7)
     current: u64,
+    current_tid: kcore::sched::Tid,
+    /// The scheduling state of the one thread the THREAD topic asks about (the caller's own for handle 0), read with the CPU times (AC5).
+    sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
 }
 
 impl KernelMachine {
-    /// For `thread_info` 1 and `process_info` 1: the CPU time of every thread the call may be asked about. The list is user-driven (as long as the
-    /// process has threads), so its memory is reserved first and a refusal is NO_MEMORY (`no_memory`), not the allocation-error panic (class R,
-    /// T150).
-    fn read_cpu(&mut self, s: &UserState, me: u64, n: usize, a: [u64; 6]) {
+    /// For `object_get_info`'s THREAD and PROCESS topics (AC5): the CPU time of every thread the call may be asked about, and the scheduling state of
+    /// the thread the THREAD topic names. The list is user-driven (as long as the process has threads), so its memory is reserved first and a refusal
+    /// is NO_MEMORY (`no_memory`), not the allocation-error panic (class R, T150). A handle the call will refuse reads nothing (the call says why).
+    fn read_cpu(&mut self, s: &UserState, me: u64, a: [u64; 6]) {
         let Some(caller) = s.procs.get(&me) else {
             return;
         };
         let h = abi::Handle(a[0]);
-        if n == nr::THREAD_INFO {
-            if a[0] == 0 {
-                self.current = thread::cpu_ns(thread::current());
-            } else if let Ok((obj, pid, ..)) =
-                ipc::thread_cpu_info(&s.objs, &caller.handles, h, Rights::INSPECT)
-            {
-                let tid = match s.objs.get(obj) {
-                    Some(ipc::KObj::Thread(t)) => t.tid,
-                    _ => None,
-                }
-                .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
-                if let Some(t) = tid {
-                    if !self.room(1) {
-                        return;
-                    }
-                    self.cpu.push((t, thread::cpu_ns(t)));
-                }
+        match a[1] {
+            abi::info::THREAD if a[0] == 0 => {
+                let tid = thread::current();
+                self.current = thread::cpu_ns(tid);
+                self.current_tid = tid;
+                self.sched = sched_of(s, tid).map(|r| (tid, r));
             }
-        } else if let Ok((pid, ..)) =
-            ipc::process_cpu_info(&s.objs, &caller.handles, h, Rights::INSPECT)
-        {
-            if let Some(p) = s.procs.get(&pid) {
-                if !self.room(p.live_tids.len()) {
-                    return;
-                }
-                for &t in p.live_tids.iter() {
-                    self.cpu.push((t, thread::cpu_ns(t)));
-                }
+            abi::info::THREAD => self.read_thread(s, &caller.handles, h),
+            abi::info::PROCESS => self.read_process(s, &caller.handles, h),
+            _ => {}
+        }
+    }
+
+    /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_thread(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        let tid = match s.objs.get(obj) {
+            Some(ipc::KObj::Thread(t)) => t.tid,
+            _ => None,
+        }
+        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        if let Some(t) = tid {
+            if !self.room(1) {
+                return;
+            }
+            self.cpu.push((t, thread::cpu_ns(t)));
+            self.sched = sched_of(s, t).map(|r| (t, r));
+        }
+    }
+
+    /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_process(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+        let Ok((pid, ..)) = ipc::process_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        if let Some(p) = s.procs.get(&pid) {
+            if !self.room(p.live_tids.len()) {
+                return;
+            }
+            for &t in p.live_tids.iter() {
+                self.cpu.push((t, thread::cpu_ns(t)));
             }
         }
     }
@@ -133,6 +151,17 @@ impl KernelMachine {
         self.no_memory |= !ok;
         ok
     }
+}
+
+/// A live thread's base and effective priority and its flags (the THREAD topic, AC5), read under the object lock and before the memory locks, as
+/// the THREAD topic read them; `None` for a thread the scheduler has forgotten.
+fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
+    let base = thread::priority_of(tid)?;
+    Some(ksys::SchedReading {
+        base,
+        effective: thread::effective_priority_of(tid).unwrap_or(base),
+        flags: s.thread(tid).map_or(0, |t| t.sched_flags),
+    })
 }
 
 impl ksys::Machine for KernelMachine {
@@ -162,6 +191,21 @@ impl ksys::Machine for KernelMachine {
     }
     fn current_thread_cpu_ns(&self) -> u64 {
         self.current
+    }
+    fn current_tid(&self) -> kcore::sched::Tid {
+        self.current_tid
+    }
+    fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
+        self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
+    }
+    fn harts_online(&self) -> u64 {
+        crate::smp::online() as u64
+    }
+    fn job_cpu_ns(&self, job: kcore::job::JobId) -> u64 {
+        thread::job_sched().cpu(job.index())
+    }
+    fn job_rt_used(&self, job: kcore::job::JobId) -> u64 {
+        thread::job_sched().rt_used(job.index(), crate::timer::now_ns())
     }
     fn random_below(&mut self, n: u64) -> u64 {
         // (a pool that is not seeded yet gives nothing: the placement is then the first fit, which is still a valid place)
@@ -1020,7 +1064,12 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
 /// The calls that only read and change the process table (`ksys::proc_call`).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
-    if (n == nr::PROCESS_INFO || n == nr::THREAD_INFO) && a[1] == 1 {
+    if n == nr::OBJECT_GET_INFO
+        && matches!(
+            a[1],
+            abi::info::THREAD | abi::info::PROCESS | abi::info::JOB
+        )
+    {
         thread::charge_running(); // (the CPU time of what runs now, the caller included, is brought up to date before it is read: AB6)
     }
     locked_state(|s| process_table_locked(s, n, a))
@@ -1031,15 +1080,17 @@ pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
 fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let mut machine = KernelMachine::default();
-    if (n == nr::PROCESS_INFO || n == nr::THREAD_INFO) && a[1] == 1 {
-        machine.read_cpu(s, me, n, a); // (before the memory lock: AB6)
+    if n == nr::OBJECT_GET_INFO {
+        machine.read_cpu(s, me, a); // (before the memory lock: AB6)
         if machine.no_memory {
             return Err((Status::NoMemory, None, None));
         }
     }
-    // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none)
+    // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none, or only the caller's)
     let _as = if ksys::call_holds_no_space(n) {
         AsLocks::none()
+    } else if ksys::call_holds_caller_space_only(n) {
+        AsLocks::caller(s)
     } else {
         AsLocks::all(s).map_err(|e| (e, None, None))?
     };
@@ -1864,20 +1915,6 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
         }
         thread::set_priority(tid, prio);
         Ok((None, None))
-    })
-}
-
-/// `thread_get_sched(thread) -> sched, tid`: `sched` packs the base priority (bits 0 to 7), the flags (8 to 15) and
-/// the effective priority (16 to 23: the base raised by what is donated to the thread, L23). Needs INSPECT (none for 0).
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_get_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, _) = thread_target(s, me, a[0], Rights::INSPECT)?;
-        let prio = u64::from(thread::priority_of(tid).ok_or((Status::BadState, None, None))?);
-        let eff = u64::from(thread::effective_priority_of(tid).unwrap_or(prio as u8));
-        let flags = u64::from(s.thread(tid).map_or(0, |t| t.sched_flags));
-        Ok((Some(prio | flags << 8 | eff << 16), Some(tid)))
     })
 }
 

@@ -69,7 +69,6 @@ impl FW {
             JobId::ROOT,
             Faults::default(),
             &mut self.jobs,
-            &self.job_sched,
             n,
             a,
             None,
@@ -83,9 +82,7 @@ impl FW {
             aspace: &mut self.aspace,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
             faults: Faults::default(),
-            harts_online: 4,
             job_sched: &self.job_sched,
-            clock: || 0,
             windows: &WINDOWS,
             defer_out: false,
             deferred: None,
@@ -97,6 +94,27 @@ impl FW {
     }
     fn ok(&mut self, n: usize, a: [u64; 6]) -> (Option<u64>, Option<u64>) {
         self.call(n, a).expect("succeeds")
+    }
+    /// `object_get_info`'s VMO record of `h` (AC5), the VMO read under its own family's section.
+    fn vmo_record(&mut self, h: u64) -> Result<abi::info::VmoInfo, Status> {
+        let procs = ksys::ProcTable::new();
+        let machine = common::WorldMachine {
+            sched: &self.job_sched,
+        };
+        let mut rec = [0u8; abi::info::MAX_BYTES];
+        ksys::info_record(
+            abi::Handle(h),
+            abi::info::VMO,
+            &mut ksys::InfoCtx {
+                objs: &mut self.objs,
+                handles: &self.handles,
+                procs: &procs,
+                mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
+                machine: &machine,
+            },
+            &mut rec,
+        )?;
+        Ok(abi::info::VmoInfo::from_bytes(&rec))
     }
     fn poke(&mut self, at: u64, d: &[u8]) {
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
@@ -150,7 +168,7 @@ fn every_vmo_is_a_family_and_the_calls_reach_it_through_its_own() {
     );
     // a commit in u's family
     w.ok(nr::VMO_COMMIT, [u, 0, 4096, 0, 0, 0]);
-    assert_eq!(w.ok(nr::VMO_GET_SIZE, [u, 0, 0, 0, 0, 0]).0, Some(4096));
+    assert_eq!(Some(w.vmo_record(u).unwrap().size), Some(4096));
     let tables = w.aspace.table().table_frames(&w.mm.mem, false) as usize;
     // (the kernel table's frames, made apart from the space's)
     let kernel_tables =
@@ -168,10 +186,7 @@ fn every_vmo_is_a_family_and_the_calls_reach_it_through_its_own() {
     assert_eq!(w.fams.count(), 1, "only the buffer's family is left");
     assert_eq!(w.fams.vmo_count(), 1);
     w.balanced(tables + kernel_tables);
-    assert_eq!(
-        w.call(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).unwrap_err().0,
-        Status::BadHandle
-    );
+    assert_eq!(w.vmo_record(v).unwrap_err(), Status::BadHandle);
 }
 
 /// A family's DMA share (T305 B): a DMA VMO larger than the machine's backstop is out of range (INVALID_ARGS), and one that fits the backstop

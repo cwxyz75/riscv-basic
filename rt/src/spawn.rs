@@ -356,7 +356,7 @@ pub fn read_image(vmo: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_IMAGE as u64 {
         return None;
     }
-    let size = sys::vmo_get_size(vmo);
+    let size = sys::vmo_size(vmo);
     if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
         return None;
     }

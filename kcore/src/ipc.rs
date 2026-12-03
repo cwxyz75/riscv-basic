@@ -73,7 +73,7 @@ pub struct ProcessObj {
     pub stopped: bool,
     pub exit_code: i32,
     /// CPU nanoseconds run by the threads that have ended (the live ones are read from the scheduler when asked); the whole figure once
-    /// the process is over (`process_info` 1, AB6).
+    /// the process is over (the PROCESS topic's CPU time, AB6).
     pub cpu_ns: u64,
     /// Destroying this object (the last handle closing) kills a still-running process. False
     /// for processes the kernel itself started: their `process_self` handles are only views.
@@ -92,7 +92,7 @@ pub struct ThreadObj {
     /// Stopped by `thread_suspend` (EX1): raises SUSPENDED.
     pub suspended: bool,
     pub exit_code: i32,
-    /// CPU nanoseconds the thread ran, final once it has ended (`thread_info` 1, AB6).
+    /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
 }
 
@@ -240,6 +240,32 @@ pub enum KObj {
     /// The swap resource (T323, S6-SPEC amendment 2026-12-01): a child of the root resource, the authority to set a job's NONPAGED flag (and, with the swap
     /// areas, to register one). Derived from the root resource with `resource_swap`; held by the swap pager and the service that attaches swap areas only.
     Swap,
+}
+
+impl KObj {
+    /// The object's kind as the ABI numbers it (`abi::info::kind`, `object_get_info`'s HANDLE_BASIC, AC5). Every variant is named: a new kind is given
+    /// its number here, deliberately.
+    pub fn kind_code(&self) -> u64 {
+        use abi::info::kind;
+        match self {
+            KObj::Channel(_) => kind::CHANNEL,
+            KObj::Event(_) => kind::EVENT,
+            KObj::Vmo(_) => kind::VMO,
+            KObj::Process(_) => kind::PROCESS,
+            KObj::Thread(_) => kind::THREAD,
+            KObj::Exception(_) => kind::EXCEPTION,
+            KObj::Pager(_) => kind::PAGER,
+            KObj::Socket(_) => kind::SOCKET,
+            KObj::Port(_) => kind::PORT,
+            KObj::Job(_) => kind::JOB,
+            KObj::Interrupt(_) => kind::INTERRUPT,
+            KObj::Resource => kind::RESOURCE,
+            KObj::IoDomain(_) => kind::DEVICE_DOMAIN,
+            KObj::Debug => kind::DEBUG,
+            KObj::Pressure(_) => kind::PRESSURE,
+            KObj::Swap => kind::SWAP,
+        }
+    }
 }
 
 impl Object for KObj {
@@ -2933,7 +2959,7 @@ pub fn thread_of(
     }
 }
 
-/// What `thread_info` 1 needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
+/// What the THREAD topic's CPU time needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
 pub fn thread_cpu_info(
     reg: &Kobjs,
     table: &HandleTable,
@@ -2954,7 +2980,7 @@ pub fn thread_cpu_info(
     }
 }
 
-/// What `process_info` 1 needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
+/// What the PROCESS topic's CPU time needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
 pub fn process_cpu_info(
     reg: &Kobjs,
     table: &HandleTable,
