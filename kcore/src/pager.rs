@@ -268,4 +268,31 @@ impl Pagers {
     pub fn waits(&self) -> usize {
         self.waits.len()
     }
+
+    /// Every wait, the requests not written and the threads whose wait ended and were not woken yet, as text (a stall report: `thread:pager/vmo/page`, `?` for
+    /// a wait with no result, `ok` or `err` for one with).
+    pub fn describe(&self) -> alloc::string::String {
+        let waits: Vec<_> = self
+            .waits
+            .iter()
+            .map(|(t, w)| {
+                let r = match w.result {
+                    None => "?",
+                    Some(Ok(())) => "ok",
+                    Some(Err(_)) => "err",
+                };
+                alloc::format!("{t}:{}/{}/{}={r}", w.pager, w.vmo, w.page)
+            })
+            .collect();
+        let unsent: Vec<_> = self
+            .unsent
+            .iter()
+            .map(|r| (r.pager, r.vmo, r.page))
+            .collect();
+        let woken: Vec<Tid> = self.woken.iter().copied().collect();
+        alloc::format!(
+            "pagers {} waits {waits:?} unsent {unsent:?} woken-not-yet {woken:?}",
+            self.pagers.len()
+        )
+    }
 }

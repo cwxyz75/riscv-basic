@@ -277,6 +277,20 @@ impl WaitTable {
         self.registered == 0
     }
 
+    /// Every registration, as (thread, object, what it waits for as text): a stall report.
+    pub fn registrations(&self) -> alloc::vec::Vec<(Waiter, ObjId, alloc::string::String)> {
+        let mut out = alloc::vec::Vec::new();
+        for (t, &slot) in self.idx.iter() {
+            if let Some(Rec {
+                on: Some((o, k)), ..
+            }) = self.recs.get(slot as usize).copied()
+            {
+                out.push((*t, o, alloc::format!("{k:?}")));
+            }
+        }
+        out
+    }
+
     /// How many threads are admitted.
     pub fn admitted(&self) -> usize {
         self.idx.len()

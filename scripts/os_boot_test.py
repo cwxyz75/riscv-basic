@@ -1340,12 +1340,18 @@ def stall_diagnosis():
     kernel prints its slide at boot)."""
     if not GUEST_MONITOR[0]:
         return ""
-    try:
-        text = qemu_monitor.monitor_command(GUEST_MONITOR[0], "info registers -a", wait=3.0)
-    except Exception as e:  # (the monitor unreachable or silent)
-        return f"\n  (the harts could not be asked: {e})"
-    keep = [l.strip() for l in text.split("\n") if re.match(r"^\s*(CPU#\d+|priv\b|pc\b)", l) or "x1/ra" in l]
-    return "".join("\n  " + l for l in keep)
+    # (three looks, half a second apart: a hart that is at the same pc each time is parked or spins in one place, one that moves is running)
+    out = ""
+    for n in range(3):
+        try:
+            text = qemu_monitor.monitor_command(GUEST_MONITOR[0], "info registers -a", wait=3.0)
+        except Exception as e:  # (the monitor unreachable or silent)
+            return out + f"\n  (the harts could not be asked: {e})"
+        keep = [l.strip() for l in text.split("\n") if re.match(r"^\s*(CPU#\d+|priv\b|pc\b)", l) or "x1/ra" in l]
+        out += f"\n  look {n + 1}:" + "".join("\n  " + l for l in keep)
+        if n < 2:
+            time.sleep(0.5)
+    return out
 
 
 def run_with(kernel, extra, fixtures):
@@ -1376,6 +1382,7 @@ def run_with(kernel, extra, fixtures):
         # the entropy source are PCI functions, `pci_args`. The wired-interrupt tests use the RTC.)
         *(["-append", " ".join(a for a in ("bench=full" if os.environ.get("OS_BENCH_FULL") == "1" else "",
                                            "net=lossy" if os.environ.get("OS_NET_LOSSY") else "",
+                                           "stalldump",  # (a hang with every hart idle prints what waits for what, after 25 s: `kernel/src/stalldiag.rs`)
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
                                            f"ram={os.environ.get('OS_RAM', '256M')}",

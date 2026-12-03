@@ -38,6 +38,7 @@ mod selftest;
 mod smp;
 #[cfg(not(feature = "release"))]
 mod smp_tests;
+mod stalldiag;
 mod thread;
 mod user;
 #[cfg(any(not(feature = "release"), feature = "release-suite"))]
