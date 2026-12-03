@@ -3045,6 +3045,14 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
         w.err(nr::PROCESS_CLONE_HANDLES, [ph, ph1, 0, 0, 0, 0]),
         Status::AccessDenied
     );
+    // (ACCESS_DENIED for another job comes before BAD_STATE for an ended process)
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "another job and an ended target: the job first"
+    );
+    w.procs.get_mut(&2).unwrap().exit_code = None;
     w.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     nothing_yet(&w);
     // a process that has ended or been killed, on either side
