@@ -597,6 +597,14 @@ pub mod syscall {
         /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
         /// job's NONPAGED flag, and later to register a swap area; needs the root resource with MANAGE.
         RESOURCE_SWAP = 86,
+        /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register the pager as a swap area (T324, OD254): `a0` the swap resource (MANAGE), `a1` a
+        /// pager handle (MANAGE), `a2` a VMO handle of the caller's (READ, WRITE) whose first `a3` pages, all committed, are the area's window (the kernel pins
+        /// them), `a4` the number of slots the area offers (they add to the commit limit), `a5` a job handle whose pages (and those below it) the area takes, or
+        /// 0 for every job's.
+        SWAP_ATTACH = 88,
+        /// `swap_done(pager, index, status)`: the swap pager says the request that used window page `index` is done, with `status` (0 ok) (T324, OD254).
+        /// (35: 60 was `thread_create`, retired, and no number is reused, AB5.)
+        SWAP_DONE = 35,
         /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `a0` the swap resource (MANAGE), `a1` a job handle with SET_LIMITS.
         JOB_SET_NONPAGED = 87,
         /// Choose how a wake picks a hart (PM4): `a0` the root resource (MANAGE), `a1` the policy, 0 spread or 1 pack.
@@ -643,6 +651,23 @@ pub mod syscall {
 }
 
 /// Pagers (MM9, KERNEL-V1-SPEC 4.4): the request message on a pager's channel.
+/// The swap pager's side of the swap interface (T324, OD254; SYSCALLS.md `swap_attach`).
+pub mod swap {
+    /// A request: five little-endian words (kind, window page index, slot, byte length 4096, reserved 0) on the channel of the pager the area was registered
+    /// with. The page of the area's window VMO at `index * 4096` is the page of the request.
+    pub const REQUEST_BYTES: usize = 40;
+    /// Write the window page to the slot (the kernel copied the page in before it sent the request).
+    pub const WRITE: u64 = 1;
+    /// Read the slot into the window page (the kernel copies it out when `swap_done` says it is read).
+    pub const READ: u64 = 2;
+    /// The most pages a window holds (and the most requests in flight on an area).
+    pub const WINDOW_MAX: u64 = 64;
+    /// The most slots an area offers.
+    pub const SLOTS_MAX: u64 = 1 << 22;
+    /// The most areas at once.
+    pub const AREAS_MAX: u64 = 8;
+}
+
 pub mod pager {
     /// A request: five little-endian words (key, byte offset, byte length, kind, reserved 0).
     pub const REQUEST_BYTES: usize = 40;

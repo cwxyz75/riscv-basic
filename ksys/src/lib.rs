@@ -29,6 +29,7 @@ pub mod pager;
 mod proc;
 pub mod reclaim;
 mod state;
+pub mod swap;
 mod thread;
 mod vmo;
 mod wait;

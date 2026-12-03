@@ -53,7 +53,9 @@ fn run(
     let mut batch = [0u64; RANGE_STEP];
     let mut steps = 0;
     loop {
-        let st = vmos.range_step(jobs, id, &mut batch, &|_| false).unwrap();
+        let st = vmos
+            .range_step(jobs, id, &mut batch, &|_, _| false)
+            .unwrap();
         assert!(st.n <= RANGE_STEP && st.next >= st.lo);
         vmos.range_free(mm, &batch[..st.n]);
         assert!(vmos.frames_held() <= vmos.charged_pages());
@@ -118,7 +120,7 @@ fn a_busy_vmo_refuses_what_would_race_the_cursor_and_the_end_frees_it() {
     // one step, then the caller ends the call (an error elsewhere): the VMO is free and what went stays gone
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_| false)
+        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
         .unwrap();
     vmos.range_free(&mut mm, &batch[..st.n]);
     vmos.range_end(&mut mm, &mut jobs, id, true);
@@ -219,7 +221,7 @@ fn a_hole_in_a_child_needs_no_charge_because_the_children_index_was_paid_for_whe
     let mut batch = [0u64; RANGE_STEP];
     loop {
         let st = vmos
-            .range_step(&mut jobs, c, &mut batch, &|_| false)
+            .range_step(&mut jobs, c, &mut batch, &|_, _| false)
             .unwrap();
         vmos.range_free(&mut mm, &batch[..st.n]);
         exact(&vmos, &jobs, job);
@@ -313,7 +315,7 @@ fn a_shrink_that_stops_short_gives_the_size_back() {
     );
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_| false)
+        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
         .unwrap();
     vmos.range_free(&mut mm, &batch[..st.n]);
     vmos.range_end(&mut mm, &mut jobs, id, false); // (the next step found no memory for its locks)
@@ -388,7 +390,7 @@ fn frames_taken_but_not_freed_are_detached_and_the_ledger_counts_them() {
     assert_eq!(vmos.range_begin(&mut jobs, id, 0, 200, None), Ok(true));
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_| false)
+        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
         .unwrap();
     // between the parts: out of the index and already credited (a RESERVE VMO is charged for what it commits), the frames still counted as taken
     assert_eq!(st.n, RANGE_STEP);
@@ -410,7 +412,7 @@ fn the_last_close_between_two_steps_does_not_lose_the_credit_of_the_frames_taken
     assert_eq!(vmos.range_begin(&mut jobs, id, 0, 300, None), Ok(true));
     let mut batch = [0u64; RANGE_STEP];
     let st = vmos
-        .range_step(&mut jobs, id, &mut batch, &|_| false)
+        .range_step(&mut jobs, id, &mut batch, &|_, _| false)
         .unwrap();
     // the last handle goes now: the VMO stays (the call holds it), nothing is freed or lost
     vmos.release(&mut mm, &mut jobs, id).unwrap();
@@ -440,7 +442,7 @@ fn a_step_covers_at_most_the_span_however_sparse_the_vmo_is() {
     let (mut steps, mut freed) = (0, 0);
     loop {
         let st = vmos
-            .range_step(&mut jobs, id, &mut batch, &|_| false)
+            .range_step(&mut jobs, id, &mut batch, &|_, _| false)
             .unwrap();
         assert!(
             st.next - st.lo <= kcore::aspace::RANGE_SPAN,

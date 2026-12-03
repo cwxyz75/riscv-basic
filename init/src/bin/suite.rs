@@ -4831,6 +4831,495 @@ fn memd_until(ticks: u64, mut done: impl FnMut() -> Result<bool, Detail>) -> Res
     }
 }
 
+/// The pages a swap-test VMO takes in one `vmo_write` or `vmo_read`.
+const SW_BATCH: u64 = 16;
+/// The window's pages (the bounce pages one request each uses) and the most tries a bounded loop of the swap tests makes.
+const SW_WIN: u64 = 8;
+const SW_TRIES: u32 = 20_000;
+/// The slots of the test areas (the fake backend's table holds 32 Ki) and the pages the tests commit beyond what the hog could commit without the area.
+const SW_SLOTS: u64 = 12_000;
+const SW_OVER: u64 = 8_000;
+
+/// The byte page `p` of a swap test holds throughout (the fake backend keeps a page as one byte: a page is uniform, which makes a device the size of
+/// the overcommit one byte a slot).
+fn sw_byte(p: u64, salt: u64) -> u8 {
+    // (a hash, not a ramp: a ramp repeats, and two pages a period apart exchanged would not be seen; two pages of equal byte still are not told apart, one in 256)
+    let h = p
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(salt.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    // (never 0: a page lost to a zero fill must not read as right)
+    ((h >> 56) % 255) as u8 + 1
+}
+
+/// A swap area in front of the fake backend (`crash` 148): a pad of committed frames makes the machine small, the pad's job and the backend's are
+/// not swapped (the area's scope is `hog`, a pageable job), and `hog` can commit `ceiling` pages without the area and `ceiling + slots` with it.
+struct SwapRig {
+    hog: u64,
+    ceiling: u64,
+    slots: u64,
+    backend: u64,
+    free: u64,
+    /// The handles the body made: closed when it is over, whatever became of it (a failed test leaves no VMO holding the machine's memory for the next).
+    held: core::cell::RefCell<Vec<u64>>,
+}
+
+impl SwapRig {
+    /// Take note of a handle the body made, and give it back.
+    fn keep(&self, h: u64) -> u64 {
+        self.held.borrow_mut().push(h);
+        h
+    }
+}
+
+/// Fill the pages `first .. first + count` of `v` with `sw_byte(p, salt)` in every byte, `SW_BATCH` pages a call. A call the machine had no frame for is
+/// asked again (the kernel makes room through the area: the write waits for the backend, `ShouldWait` is its way of saying the room is not there yet).
+fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
+    let mut buf = vec![0u8; (SW_BATCH * 4096) as usize];
+    let mut at = first;
+    while at < first + count {
+        let n = (first + count - at).min(SW_BATCH);
+        for i in 0..n {
+            let b = sw_byte(at + i, salt);
+            buf[(i * 4096) as usize..((i + 1) * 4096) as usize].fill(b);
+        }
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
+            match st(r) {
+                Some(S::Ok) => break,
+                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                    tries += 1;
+                    rt::io::nap(1);
+                }
+                other => ensure!(false, "write pages {at}..: {other:?} after {tries} tries"),
+            }
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+/// Read the pages `first .. first + count` of `v` back: `(good, failed)`, the pages that held `sw_byte(p, salt)` and the pages the read refused with
+/// `PeerClosed` (a page whose backend is gone). Any other answer, and any page with another content, is an error.
+fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Detail> {
+    let mut buf = vec![0u8; 4096];
+    let (mut good, mut failed) = (0u64, 0u64);
+    for p in first..first + count {
+        let mut tries = 0;
+        loop {
+            let r = sys::vmo_read(v, p * 4096, buf.as_mut_ptr(), 4096);
+            match st(r) {
+                Some(S::Ok) => {
+                    let b = sw_byte(p, salt);
+                    ensure!(
+                        buf.iter().all(|&x| x == b),
+                        "page {p} reads back {} for {b}",
+                        buf[0]
+                    );
+                    good += 1;
+                    break;
+                }
+                Some(S::PeerClosed) => {
+                    failed += 1;
+                    break;
+                }
+                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                    tries += 1;
+                    rt::io::nap(1);
+                }
+                other => ensure!(false, "read page {p}: {other:?} after {tries} tries"),
+            }
+        }
+    }
+    Ok((good, failed))
+}
+
+/// Read the pages `first .. first + count` of `v` through a mapping in this process, page by page (a page out on swap is read back by the page fault, and the
+/// fault-around maps its neighbours), and store the page's own byte into it (a write fault on a page that is clean again marks it written). Every page must show
+/// `sw_byte(p, salt)` at both ends. Returns the pages that did.
+fn sw_check_mapped(v: u64, first: u64, count: u64, salt: u64) -> Result<u64, Detail> {
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let base = map_anywhere(me, v, (first + count) * 4096, PF_R | PF_W, "swap map")?;
+    let mut good = 0u64;
+    for p in first..first + count {
+        let at = (base + p * 4096) as *mut u8;
+        // SAFETY: the mapping covers pages `0 .. first + count` of the VMO, read and write; `p` is inside it.
+        let (a, z) = unsafe {
+            (
+                core::ptr::read_volatile(at),
+                core::ptr::read_volatile(at.add(4095)),
+            )
+        };
+        let b = sw_byte(p, salt);
+        ensure!(a == b && z == b, "page {p} maps as {a} and {z} for {b}");
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(at.add(7), b) };
+        good += 1;
+    }
+    sys::process_unmap(me, base);
+    Ok(good)
+}
+
+/// Commit `pages` pages of a VMO of `job` up front, 256 pages a call: frames the test holds (the pad).
+fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
+    let v = ok(sys::vmo_create_in(pages, job), "the pad's VMO")?.a1 as u64;
+    let mut at = 0;
+    while at < pages {
+        let n = (pages - at).min(256);
+        ok(sys::vmo_commit(v, at * 4096, n * 4096), "commit the pad")?;
+        at += n;
+    }
+    Ok(v)
+}
+
+/// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
+fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let root = root_job()?;
+    let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let padjob = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let svc = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let _guards = (KillOnDrop(hog), KillOnDrop(padjob), KillOnDrop(svc));
+    ok(sys::job_set_nonpaged(swap, svc), "job_set_nonpaged")?;
+    reclaim_settle();
+    let ceiling0 = reclaim_ceiling(hog)?;
+    reclaim_settle();
+    ensure!(ceiling0 > 12_000, "the machine has room: {ceiling0}");
+    // the machine, made small: the pad leaves the hog about 5000 pages (less what the service takes below)
+    let pad = sw_pad(padjob, ceiling0 - 5000)?;
+    let pager = ok(sys::pager_create(), "pager_create")?;
+    let (pg, ch) = (pager.a1 as u64, pager.a2 as u64);
+    let window = ok(sys::vmo_create_in(SW_WIN, svc), "the window")?.a1 as u64;
+    ok(
+        sys::vmo_commit(window, 0, SW_WIN * 4096),
+        "commit the window",
+    )?;
+    let (backend, boot) = launch_image_in(IMAGE.load(Ordering::Relaxed), 148, svc)?;
+    reclaim_settle();
+    let ceiling = reclaim_ceiling(hog)?;
+    reclaim_settle();
+    ensure!(
+        ceiling > 2000 && ceiling < 6000,
+        "the hog's room is what the pad left: {ceiling}"
+    );
+    // (the commit the area adds is more than the frames the commit limit leaves over: what the limit does not count, the kernel's reserve and the slack of the
+    // boot's promises, is a few thousand pages, and the pages beyond it have nowhere to be but swap)
+    let slots = SW_SLOTS;
+    let free0 = sys::debug_stat(285);
+    let r = (|| -> Outcome {
+        ok(
+            sys::swap_attach(swap, pg, window, SW_WIN, slots, hog),
+            "swap_attach",
+        )?;
+        let msg = slots.to_le_bytes();
+        let hs = [ch, pg, window];
+        ok(
+            sys::channel_write(boot, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()),
+            "hand the backend its handles",
+        )?;
+        let rig = SwapRig {
+            hog,
+            ceiling,
+            slots,
+            backend,
+            free: free0,
+            held: core::cell::RefCell::new(Vec::new()),
+        };
+        let r = body(&rig);
+        for h in rig.held.borrow().iter() {
+            sys::handle_close(*h);
+        }
+        r
+    })();
+    sys::process_kill(backend, -1);
+    let _ = wait_ended(backend, 5000);
+    for h in [backend, boot, pad] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// T324 (OD254): memory committed beyond RAM survives on swap. With a fake backend (a process in a NONPAGED job, keeping a page as one byte) the area's slots count
+/// in the commit limit: a VMO of `ceiling + slots / 2` pages, more than the hog's job could commit without the area, is made, filled with a byte a page (the
+/// kernel writes pages out as the machine fills, and the writer's calls wait for the room), and read back whole. Pages were written out and read back, the slots in
+/// use are the pages on swap (the identity at rest: `debug_stat` 299 is 0), and with the VMO closed no slot is left in use.
+fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
+    swap_rig(|r| {
+        let pages = r.ceiling + SW_OVER;
+        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        sw_fill(v, 0, pages, 1)?;
+        let (w0, p0) = (sys::debug_stat(292), sys::debug_stat(297));
+        ensure!(w0 > 0, "pages were written out: {w0}");
+        ensure!(
+            p0 >= SW_OVER / 8,
+            "pages are on swap after the fill: {p0} of {} slots",
+            r.slots
+        );
+        // (through a mapping first: the page fault reads a page back, as the kernel's copy does)
+        ensure_eq!(
+            sw_check_mapped(v, 0, 1024, 1)?,
+            1024,
+            "the first pages read through a mapping"
+        );
+        let (good, failed) = sw_check(v, 0, pages, 1)?;
+        ensure_eq!((good, failed), (pages, 0), "every page reads back");
+        ensure!(sys::debug_stat(293) > 0, "pages were read back");
+        // (at rest the books balance: writes done, none in flight)
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(299), 0, "slots == pages on swap, at rest");
+        sys::handle_close(v);
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure_eq!(sys::debug_stat(299), 0, "the books balance with it closed");
+        Ok(())
+    })
+}
+
+/// T324 (OD254): the swap backend dies and **only the pages on swap fail**. The same fill as `committed_memory_beyond_ram_survives_on_swap`, then the backend is
+/// killed: reading the VMO back, a page that is in memory still reads (its own content), a page that was on swap is refused with `PEER_CLOSED` (no hang, no
+/// wrong content), at least one page fails and no more than were on swap, the machine stays up (a new VMO is made and used), and closing the VMO gives every
+/// slot back.
+fn swapd_death_fails_only_the_pages_on_swap() -> Outcome {
+    swap_rig(|r| {
+        let pages = r.ceiling + SW_OVER;
+        let v = r.keep(ok(sys::vmo_create_in(pages, r.hog), "a VMO beyond the machine")?.a1 as u64);
+        sw_fill(v, 0, pages, 2)?;
+        reclaim_settle();
+        ok(sys::process_kill(r.backend, -1), "kill the backend")?;
+        wait_ended(r.backend, 5000)?;
+        reclaim_settle();
+        // (the area is dead: nothing moves any more, the pages on swap are the pages that fail)
+        let on_swap = sys::debug_stat(297);
+        ensure!(on_swap > 0, "pages are on swap: {on_swap}");
+        let (good, failed) = sw_check(v, 0, pages, 2)?;
+        ensure_eq!(good + failed, pages, "every page answers");
+        ensure_eq!(failed, on_swap, "exactly the pages that were on swap fail");
+        // the machine is up: the area's slots are off the commit limit, and the VMO that was committed beyond it is given back with its slots, so that a
+        // new VMO is made and used
+        sys::handle_close(v);
+        reclaim_settle();
+        let w = r.keep(ok(sys::vmo_create_in(64, r.hog), "a new VMO")?.a1 as u64);
+        sw_fill(w, 0, 64, 3)?;
+        ensure_eq!(sw_check(w, 0, 64, 3)?, (64, 0), "and it works");
+        sys::handle_close(w);
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure!(
+            sys::debug_stat(285) + r.ceiling / 2 >= r.free,
+            "the memory is back: {} for {}",
+            sys::debug_stat(285),
+            r.free
+        );
+        Ok(())
+    })
+}
+
+/// T324 (OD254): a SNAPSHOT child of a VMO whose pages went to swap sees its snapshot. A VMO of `n` pages is filled (salt 1) and snapshotted, the parent rewrites
+/// every page (salt 2: the snapshot keeps the old pages), then a second VMO takes the rest of the machine and more, so that the old pages go to swap. The child reads
+/// the old bytes, the parent the new ones, and the slots go back when all are closed.
+fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
+    swap_rig(|r| {
+        let n = r.ceiling / 4;
+        let v = r.keep(ok(sys::vmo_create_in(n, r.hog), "the parent's VMO")?.a1 as u64);
+        sw_fill(v, 0, n, 1)?;
+        let child = r.keep(
+            ok(
+                sys::vmo_create_child(v, 0, n * 4096, r.hog, rt::abi::child_flags::SNAPSHOT),
+                "a SNAPSHOT child",
+            )?
+            .a1 as u64,
+        );
+        sw_fill(v, 0, n, 2)?;
+        let press_pages = r.ceiling + SW_OVER - 2 * n;
+        let press =
+            r.keep(ok(sys::vmo_create_in(press_pages, r.hog), "the pressure VMO")?.a1 as u64);
+        let w0 = sys::debug_stat(292);
+        sw_fill(press, 0, press_pages, 4)?;
+        ensure!(
+            sys::debug_stat(292) > w0 + SW_OVER / 8,
+            "pages went to swap: {} writes",
+            sys::debug_stat(292) - w0
+        );
+        ensure_eq!(
+            sw_check_mapped(child, 0, n, 1)?,
+            n,
+            "the child sees its snapshot through a mapping"
+        );
+        ensure_eq!(
+            sw_check(child, 0, n, 1)?,
+            (n, 0),
+            "the child sees its snapshot"
+        );
+        ensure_eq!(sw_check(v, 0, n, 2)?, (n, 0), "the parent sees its writes");
+        ensure_eq!(
+            sw_check(press, 0, press_pages, 4)?,
+            (press_pages, 0),
+            "the pressure VMO is whole"
+        );
+        for h in [child, v, press] {
+            sys::handle_close(h);
+        }
+        reclaim_settle();
+        ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
+        ensure_eq!(sys::debug_stat(299), 0, "the books balance");
+        Ok(())
+    })
+}
+
+/// T324 (OD254): `swap_attach` and `swap_done` check their arguments, in the order SYSCALLS.md lists, and a refused call changes nothing. `swap_attach`: no handle
+/// (BAD_HANDLE), an event for the swap resource (WRONG_TYPE), a swap resource without MANAGE, a window without WRITE (ACCESS_DENIED), a window or slot count out of
+/// its range (INVALID_ARGS), a window whose pages are not committed or a pager that is an area already (BAD_STATE), a pager whose channel is closed (PEER_CLOSED); an
+/// attach with all right makes an area, which the close of its channel takes out again. `swap_done`: no handle, the wrong
+/// kind, a pager without MANAGE, a pager that is no area, an answer to a request that was never sent, a status that is no status.
+fn swap_attach_and_done_check_their_arguments() -> Outcome {
+    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
+    let root = root_job()?;
+    let scope = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let ev = event()?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pg, ch) = (r.a1 as u64, r.a2 as u64);
+    let win = vmo(2)?;
+    ensure_eq!(
+        st(sys::swap_attach(BAD, pg, win, 1, 4, 0)),
+        Some(S::BadHandle),
+        "no swap resource"
+    );
+    ensure_eq!(
+        st(sys::swap_attach(ev, pg, win, 1, 4, 0)),
+        Some(S::WrongType),
+        "an event is no swap resource"
+    );
+    let weak = weaker(swap, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(weak, pg, win, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a swap resource without MANAGE"
+    );
+    let read_only = weaker(win, Rights::READ.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, read_only, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a window without WRITE"
+    );
+    for (pages, slots) in [(0, 4), (65, 4), (1, 0), (1, 1 << 23)] {
+        ensure_eq!(
+            st(sys::swap_attach(swap, pg, win, pages, slots, 0)),
+            Some(S::InvalidArgs),
+            "a window of {pages} pages and {slots} slots"
+        );
+    }
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 3, 4, 0)),
+        Some(S::InvalidArgs),
+        "a window larger than its VMO"
+    );
+    // (the window is not committed: no frame to pin)
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 1, 4, 0)),
+        Some(S::BadState),
+        "a window page that is not committed"
+    );
+    // (what the refused calls did not do shows below: the pager is no area yet, so the attach that is right is not refused as a second one)
+    let weak_pager = weaker(pg, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, weak_pager, win, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a pager without MANAGE"
+    );
+    let weak_scope = weaker(scope, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 1, 4, weak_scope)),
+        Some(S::AccessDenied),
+        "a scope job without SET_LIMITS"
+    );
+    let pager_vmo = ok(sys::pager_create_vmo(pg, 1, 8192, 0), "a pager's VMO")?.a1 as u64;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, pager_vmo, 1, 4, 0)),
+        Some(S::WrongType),
+        "a pager's VMO is no window"
+    );
+    sys::handle_close(pager_vmo);
+    ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
+    ok(
+        sys::swap_attach(swap, pg, win, 2, 4, scope),
+        "swap_attach, all right",
+    )?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
+        Some(S::BadState),
+        "a pager that is an area already"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pg, 2, 4096, 0)),
+        Some(S::BadState),
+        "an area's pager supplies swap pages only: no VMO is made over it"
+    );
+    // swap_done
+    let weak_pg = weaker(pg, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_done(BAD, 0, 0)),
+        Some(S::BadHandle),
+        "no pager"
+    );
+    ensure_eq!(
+        st(sys::swap_done(ev, 0, 0)),
+        Some(S::WrongType),
+        "an event is no pager"
+    );
+    ensure_eq!(
+        st(sys::swap_done(weak_pg, 0, 0)),
+        Some(S::AccessDenied),
+        "a pager without MANAGE"
+    );
+    ensure_eq!(
+        st(sys::swap_done(pg, 0, 0)),
+        Some(S::InvalidArgs),
+        "an answer to a request that was never sent"
+    );
+    ensure_eq!(
+        st(sys::swap_done(pg, 0, 12_345)),
+        Some(S::InvalidArgs),
+        "a status that is no status (and index 0 has no request sent either: both are INVALID_ARGS)"
+    );
+    let other = ok(sys::pager_create(), "a second pager")?;
+    ensure_eq!(
+        st(sys::swap_done(other.a1 as u64, 0, 0)),
+        Some(S::BadState),
+        "a pager that is no area"
+    );
+    // the area's channel closes: the area is gone (and so is its slots' share of the limit), and the pager can no longer be attached
+    sys::handle_close(ch);
+    let mut gone = false;
+    for _ in 0..200 {
+        if st(sys::swap_attach(swap, pg, win, 2, 4, scope)) == Some(S::PeerClosed) {
+            gone = true;
+            break;
+        }
+        rt::io::nap(2);
+    }
+    ensure!(gone, "a pager whose channel is closed is gone");
+    ensure_eq!(sys::debug_stat(296), 0, "no slot was ever in use");
+    for h in [
+        weak_pager,
+        weak_scope,
+        weak,
+        read_only,
+        weak_pg,
+        pg,
+        win,
+        ev,
+        scope,
+        swap,
+        other.a1 as u64,
+        other.a2 as u64,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T322 (OD252): `memd` ends **only a marked job**. Two hogs commit the machine down to just below CRITICAL's mark: the unmarked one is the larger. With
 /// `memd` running and nothing marked (and a session's offer refused, `init`'s policy not honouring offers), neither is ended and the unmarked one's commits
 /// are refused, as in NT. `init`'s control connection then marks the smaller one: it, and only it, is ended, the other still holds its pages, the machine
@@ -33232,6 +33721,22 @@ pub fn app_main() -> i32 {
         (
             "a_nonpaged_job_needs_the_swap_resource",
             a_nonpaged_job_needs_the_swap_resource,
+        ),
+        (
+            "committed_memory_beyond_ram_survives_on_swap",
+            committed_memory_beyond_ram_survives_on_swap,
+        ),
+        (
+            "swapd_death_fails_only_the_pages_on_swap",
+            swapd_death_fails_only_the_pages_on_swap,
+        ),
+        (
+            "a_fork_child_on_swap_sees_its_snapshot",
+            a_fork_child_on_swap_sees_its_snapshot,
+        ),
+        (
+            "swap_attach_and_done_check_their_arguments",
+            swap_attach_and_done_check_their_arguments,
         ),
         (
             "memd_ends_only_a_marked_hog",

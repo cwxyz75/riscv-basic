@@ -353,6 +353,49 @@ pub struct Jobs {
     /// Where the free commit is noted for the memory-pressure level (T320): a store of one word at every change of what is committed or of the
     /// limit, under the lock the change was made under. `None` until the kernel sets it (and in the host tests that do not look at pressure).
     pressure: Option<&'static crate::pressure::PressureCell>,
+    /// The swap areas attached (T324, OD254): each one's slot map. The machine's commit limit is `commit_limit` plus the slots of the areas that are alive
+    /// (`swap_commit`). The slot map is under this ledger's lock (`JOBS`), which every site that drops a slot with its page already holds, so swap adds no lock class.
+    swap: Vec<SwapArea>,
+    /// The slots of the areas that are alive: what the commit limit counts beyond RAM (KERNEL-V1-SPEC 4.7 as amended 2026-12-01).
+    swap_commit: u64,
+    /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
+    /// L4 allows that much unbacked commit.
+    swap_lost: u64,
+}
+
+/// The most swap areas attached at once.
+pub const SWAP_AREAS_MAX: usize = 8;
+/// A swap slot's number is `area << SWAP_AREA_SHIFT | local`, where `area` is the number the swap pager's pager has (never 0): the page index holds one word
+/// (`pagemap::SWAP_SLOT_MAX`), and a fault on a page whose slot names an area that is gone is a pager's death.
+pub const SWAP_AREA_SHIFT: u32 = 40;
+/// The most slots one area has (a 16 GiB device): its bitmap is 512 KiB.
+pub const SWAP_SLOTS_MAX: u64 = 1 << 22;
+
+/// One swap area's slot map.
+#[derive(Debug)]
+struct SwapArea {
+    id: u64,
+    /// Bit `i` set: slot `i` is in use (holds a page, or is reserved for a write in flight).
+    bits: Vec<u64>,
+    total: u64,
+    used: u64,
+    /// Where the next search starts (a word index).
+    hint: usize,
+    /// False once the swap pager died: no slot is handed out, the commit no longer counts the area, and the slots in use are given back as their pages go.
+    alive: bool,
+    /// The job whose pages (and those of the jobs below it) the area takes, `None` for every job's (the job is retained while the area lives).
+    scope: Option<JobId>,
+}
+
+/// What a swap area's slot map answers (`Jobs::swap_attach`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapAttach {
+    Ok,
+    /// The area number is 0 or too large for the slot's encoding, the count is 0 or over `SWAP_SLOTS_MAX`.
+    Invalid,
+    /// An area of that number was attached already (alive or dead), or `SWAP_AREAS_MAX` areas are.
+    Exists,
+    NoMemory,
 }
 
 /// The job ledger as a memory section reaches it (T311, OD231): a section takes the ledger's lock only when it charges or credits, so code
@@ -433,7 +476,198 @@ impl Jobs {
             heap_grant: 0,
             charges: 0,
             pressure: None,
+            swap: Vec::new(),
+            swap_commit: 0,
+            swap_lost: 0,
         }
+    }
+
+    /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
+    /// reserved first, so nothing changes on a refusal.
+    pub fn swap_attach(&mut self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
+        if area == 0 || area >= 1 << 20 || slots == 0 || slots > SWAP_SLOTS_MAX {
+            return SwapAttach::Invalid;
+        }
+        if self.swap.len() >= SWAP_AREAS_MAX || self.swap.iter().any(|a| a.id == area) {
+            return SwapAttach::Exists;
+        }
+        let words = slots.div_ceil(64) as usize;
+        let mut bits: Vec<u64> = Vec::new();
+        if bits.try_reserve_exact(words).is_err() || self.swap.try_reserve(1).is_err() {
+            return SwapAttach::NoMemory;
+        }
+        bits.resize(words, 0);
+        self.swap.push(SwapArea {
+            id: area,
+            bits,
+            total: slots,
+            used: 0,
+            hint: 0,
+            alive: true,
+            scope,
+        });
+        if let Some(j) = scope {
+            self.retain(j);
+        }
+        self.swap_commit = self.swap_commit.saturating_add(slots);
+        crate::swap::set_on();
+        self.note_pressure();
+        SwapAttach::Ok
+    }
+
+    /// Swap area `area` died (its swap pager did, T324; KERNEL-V1-SPEC 4.7 as amended 2026-12-01): no slot is handed out from it any more and the commit
+    /// limit falls by its slots. What is committed stays (a commit that no longer fits is refused from now on); the slots in use are given back, one by one, as
+    /// their pages go. Returns the slots the area had; 0 for an area that is unknown or died before.
+    pub fn swap_kill(&mut self, area: u64) -> u64 {
+        let Some(a) = self.swap.iter_mut().find(|a| a.id == area && a.alive) else {
+            return 0;
+        };
+        a.alive = false;
+        let n = a.total;
+        let scope = a.scope.take();
+        // (a dead area with no slot in use is gone: the table has room for the next, and what is left of one is its pages')
+        if a.used == 0 {
+            self.swap.retain(|a| a.id != area);
+        }
+        self.swap_commit = self.swap_commit.saturating_sub(n);
+        self.swap_lost = self.swap_lost.saturating_add(n);
+        if let Some(j) = scope {
+            self.release(j);
+        }
+        self.note_pressure();
+        n
+    }
+
+    /// A free slot of `area` (a global slot number), now in use; `None` when the area is full, dead or unknown. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `hint` and the word index are below `bits.len()`; a slot is below `total` (the tail bits of the last word are never handed out)
+    pub fn swap_alloc(&mut self, area: u64) -> Option<u64> {
+        let a = self.swap.iter_mut().find(|a| a.id == area && a.alive)?;
+        let n = a.bits.len();
+        for k in 0..n {
+            let w = (a.hint + k) % n;
+            let free = !a.bits[w];
+            if free == 0 {
+                continue;
+            }
+            let bit = u64::from(free.trailing_zeros());
+            let local = (w as u64) * 64 + bit;
+            if local >= a.total {
+                continue;
+            }
+            a.bits[w] |= 1 << bit;
+            a.used += 1;
+            a.hint = w;
+            return Some(area << SWAP_AREA_SHIFT | local);
+        }
+        None
+    }
+
+    /// Give back a slot (a global number) that is in use: its page went, or the write that reserved it was given up. Accepted for a dead area too. A slot that
+    /// is not in use is a bug of the caller (`false`; nothing changes).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the word index is checked against `bits.len()` first; `used` is at least 1 when a bit is set
+    pub fn swap_free(&mut self, slot: u64) -> bool {
+        let (area, local) = (slot >> SWAP_AREA_SHIFT, slot & ((1 << SWAP_AREA_SHIFT) - 1));
+        let Some(a) = self.swap.iter_mut().find(|a| a.id == area) else {
+            return false;
+        };
+        let w = (local / 64) as usize;
+        if local >= a.total || a.bits.get(w).is_none_or(|b| b >> (local % 64) & 1 == 0) {
+            return false;
+        }
+        a.bits[w] &= !(1 << (local % 64));
+        a.used -= 1;
+        if a.used == 0 && !a.alive {
+            self.swap.retain(|a| a.id != area);
+        }
+        true
+    }
+
+    /// Is `slot` (a global number) in use?
+    pub fn swap_in_use(&self, slot: u64) -> bool {
+        let (area, local) = (slot >> SWAP_AREA_SHIFT, slot & ((1 << SWAP_AREA_SHIFT) - 1));
+        self.swap.iter().find(|a| a.id == area).is_some_and(|a| {
+            local < a.total
+                && a.bits
+                    .get((local / 64) as usize)
+                    .is_some_and(|b| b >> (local % 64) & 1 != 0)
+        })
+    }
+
+    /// The slots in use in all areas, dead ones too (the audit: pages on swap plus writes in flight, J6).
+    pub fn swap_used(&self) -> u64 {
+        self.swap.iter().map(|a| a.used).sum()
+    }
+
+    /// The slots the commit counts: those of the areas that are alive.
+    pub fn swap_slots(&self) -> u64 {
+        self.swap_commit
+    }
+
+    /// Does the area exist and live?
+    pub fn swap_alive(&self, area: u64) -> bool {
+        self.swap.iter().any(|a| a.id == area && a.alive)
+    }
+
+    /// Does the live area `area` take pages charged to `job`: it has no scope, or the job is the scope or below it.
+    pub fn swap_covers(&self, area: u64, job: JobId) -> bool {
+        self.swap
+            .iter()
+            .any(|a| a.id == area && a.alive && a.scope.is_none_or(|s| self.is_within(job, s)))
+    }
+
+    /// Does any live area take pages charged to `job`? (A page of a job no area covers is never chosen for swap.)
+    pub fn swap_any_covers(&self, job: JobId) -> bool {
+        self.swap
+            .iter()
+            .any(|a| a.alive && a.scope.is_none_or(|s| self.is_within(job, s)))
+    }
+
+    /// The slots of the areas that died, in all.
+    pub fn swap_lost(&self) -> u64 {
+        self.swap_lost
+    }
+
+    /// The free slots of the areas that are alive (they back committed pages not yet touched: the ledger's L4).
+    pub fn swap_free_slots(&self) -> u64 {
+        self.swap
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| a.total.saturating_sub(a.used))
+            .sum()
+    }
+
+    /// Does the live area `area` have a free slot?
+    pub fn swap_has_room(&self, area: u64) -> bool {
+        self.swap
+            .iter()
+            .any(|a| a.id == area && a.alive && a.used < a.total)
+    }
+
+    /// Is `area` a swap area (alive, or dead with pages still on it)?
+    pub fn swap_is_area(&self, area: u64) -> bool {
+        self.swap.iter().any(|a| a.id == area)
+    }
+
+    /// Is any swap area alive?
+    pub fn swap_any_alive(&self) -> bool {
+        self.swap.iter().any(|a| a.alive)
+    }
+
+    /// The bits of an area's map agree with its count (the audit).
+    pub fn swap_audit(&self) -> Result<(), alloc::string::String> {
+        for a in &self.swap {
+            let set: u64 = a.bits.iter().map(|w| u64::from(w.count_ones())).sum();
+            if set != a.used || a.used > a.total {
+                return Err(alloc::format!(
+                    "swap area {}: {} slots counted in use, {} bits set, {} slots",
+                    a.id,
+                    a.used,
+                    set,
+                    a.total
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Note the free commit in the pressure cell (T320). Called at the end of every change of what is committed or of the limit; one store, and no lock
@@ -467,9 +701,9 @@ impl Jobs {
         self.charges
     }
 
-    /// The machine's commit limit in pages.
+    /// The machine's commit limit in pages: RAM less the kernel's reserve, plus the slots of the swap areas attached and alive (T324).
     pub fn commit_limit(&self) -> u64 {
-        self.commit_limit
+        self.commit_limit.saturating_add(self.swap_commit)
     }
 
     /// Set the machine's commit limit (at boot: RAM frames less the kernel's reserve). Usage above a new limit is not an error: later charges fail
@@ -596,7 +830,7 @@ impl Jobs {
 
     /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
     pub fn commit_room(&self) -> u64 {
-        match self.commit_limit {
+        match self.commit_limit() {
             UNLIMITED => UNLIMITED,
             l => l.saturating_sub(self.committed()),
         }

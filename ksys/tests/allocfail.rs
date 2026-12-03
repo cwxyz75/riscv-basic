@@ -1591,7 +1591,11 @@ fn pager_teardown(w: &mut UW) {
     for tid in [10, 11] {
         let _ = ksys::pager::pager_wait_end(&mut w.us, tid);
     }
-    ksys::pager::pager_destroyed(&mut w.us, id);
+    ksys::pager::pager_destroyed(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        id,
+    );
     w.us.pagers.drain_woken(&mut |_| {});
 }
 

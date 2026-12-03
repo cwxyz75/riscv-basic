@@ -222,7 +222,7 @@ impl W {
             let mut out = [0u64; 64];
             let st = self
                 .vmos
-                .range_step(&mut self.jobs, self.pv, &mut out, &|_| false)
+                .range_step(&mut self.jobs, self.pv, &mut out, &|_, _| false)
                 .unwrap();
             self.a
                 .unmap_vmo_pages(&mut self.mm, self.pv, st.lo, st.next - st.lo);

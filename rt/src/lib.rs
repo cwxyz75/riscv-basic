@@ -533,6 +533,42 @@ pub mod sys {
     pub fn job_set_nonpaged(swap: u64, job: u64) -> Ret {
         syscall(JOB_SET_NONPAGED, [swap as usize, job as usize, 0, 0, 0, 0])
     }
+    /// `swap_attach(swap, pager, window, window_pages, slots, scope)`: register `pager` as a swap area (T324, OD254). `window` is a VMO whose first `window_pages` pages
+    /// are committed (the kernel pins them), `slots` the area's size in pages, `scope` a job whose pages (and those below it) the area takes, or 0 for every job's.
+    pub fn swap_attach(
+        swap: u64,
+        pager: u64,
+        window: u64,
+        window_pages: u64,
+        slots: u64,
+        scope: u64,
+    ) -> Ret {
+        syscall(
+            SWAP_ATTACH,
+            [
+                swap as usize,
+                pager as usize,
+                window as usize,
+                window_pages as usize,
+                slots as usize,
+                scope as usize,
+            ],
+        )
+    }
+    /// `swap_done(pager, index, status)`: the swap pager says the request that used window page `index` is done (`status` 0: it was) (T324, OD254).
+    pub fn swap_done(pager: u64, index: u64, status: i32) -> Ret {
+        syscall(
+            SWAP_DONE,
+            [
+                pager as usize,
+                index as usize,
+                status as i64 as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
     pub fn vmo_create_physical(resource: u64, pa: u64, bytes: u64) -> Ret {
         syscall(
             VMO_CREATE_PHYSICAL,

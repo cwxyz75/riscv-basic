@@ -68,7 +68,9 @@ fn decommit(
     let mut batch = [0u64; RANGE_STEP];
     for _ in 0..(hi - lo + 1) {
         let st = vmos
-            .range_step(jobs, id, &mut batch, &|p| mm.db.is_pinned(p))
+            .range_step(jobs, id, &mut batch, &|p, own| {
+                mm.db.pins(p).is_some_and(|n| n > own)
+            })
             .unwrap();
         vmos.range_free(mm, &batch[..st.n]);
         assert!(st.err.is_none());
@@ -97,16 +99,19 @@ fn a_swapped_page_fails_closed_on_read_write_and_commit() {
     let mut b = [9u8];
     assert_eq!(
         vmos.read(&mut mm, id, 2 * PAGE, &mut b),
-        Err(VmoError::Swapped)
+        Err(VmoError::NeedPager)
     );
     assert_eq!(b, [9], "nothing was copied: not zeros");
+    // (T324: the page is asked of the swap pager the slot names, as a pager's page is)
+    let need = vmos.take_need().expect("a need was posted");
+    assert_eq!((need.vmo, need.page), (id, 2));
     assert_eq!(
         vmos.write(&mut mm, &mut jobs, id, 2 * PAGE, &[1]),
-        Err(VmoError::Swapped)
+        Err(VmoError::NeedPager)
     );
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, id, 2, 1),
-        Err(VmoError::Swapped)
+        Err(VmoError::NeedPager)
     );
     assert_eq!(vmos.frames_held(), frames - 1, "no frame was made for it");
     exact(&vmos, &jobs, job);
@@ -219,7 +224,7 @@ fn a_merge_of_a_hidden_node_keeps_a_swapped_page() {
     let mut b = [9u8];
     assert_eq!(
         vmos.read(&mut mm, src, 3 * PAGE, &mut b),
-        Err(VmoError::Swapped),
+        Err(VmoError::NeedPager),
         "the slot went with its page: not a hole that reads zeros"
     );
     vmos.read(&mut mm, src, 0, &mut b).unwrap();
@@ -259,7 +264,7 @@ fn a_shrink_of_a_reserve_vmo_credits_a_page_it_copied_once() {
     let mut batch = [0u64; RANGE_STEP];
     for _ in 0..5 {
         let st = vmos
-            .range_step(&mut jobs, src, &mut batch, &|_| false)
+            .range_step(&mut jobs, src, &mut batch, &|_, _| false)
             .unwrap();
         vmos.range_free(&mut mm, &batch[..st.n]);
         if st.done {

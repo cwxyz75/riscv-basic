@@ -89,6 +89,8 @@ pub struct UserState {
     pub pager_ends: kcore::fmap::FMap<u64, abi::Handle>,
     /// The next pager id.
     pub next_pager: u64,
+    /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
+    pub swap: kcore::swap::Swap,
     /// The kernel's end of each job's exception channel (EX2; handles in `ktable`).
     pub job_exc: kcore::fmap::FMap<kcore::job::JobId, abi::Handle>,
     /// The next exception serial.
@@ -264,6 +266,7 @@ impl UserState {
             pagers: kcore::pager::Pagers::new(),
             pager_ends: kcore::fmap::FMap::new(),
             next_pager: 1,
+            swap: kcore::swap::Swap::new(),
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             threads: kcore::fmap::FMap::new(),

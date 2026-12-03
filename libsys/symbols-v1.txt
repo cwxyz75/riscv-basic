@@ -106,3 +106,5 @@ sys_interrupt_deliver_here
 sys_memory_pressure_create
 sys_resource_swap
 sys_job_set_nonpaged
+sys_swap_attach
+sys_swap_done
