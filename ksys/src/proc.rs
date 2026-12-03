@@ -291,7 +291,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
-        VmoError::HasChildren | VmoError::Unclean | VmoError::Swapped => Status::BadState,
+        VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::Busy => Status::ShouldWait,

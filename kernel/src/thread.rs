@@ -510,6 +510,26 @@ fn idle_main(_: usize) {
             // wake takes another batch)
             let _ = irq::save_and_disable();
         }
+        // (T324, OD254: the same for the anonymous pages, with a swap area attached: an idle hart queues the write-out of pages nothing used, a leaf at a time)
+        if kcore::swap::SWAP_PENDING.load(Ordering::Acquire)
+            && kcore::swap::on()
+            && crate::ledger::PRESSURE.level() >= kcore::pressure::Level::Low
+            && kcore::swap::IDLE.due(now_ns())
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            let queued = crate::user::swap_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::IDLE_STEPS,
+                false,
+            );
+            kcore::swap::IDLE.done(now_ns(), queued);
+            if queued > 0 {
+                continue;
+            }
+            let _ = irq::save_and_disable();
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)

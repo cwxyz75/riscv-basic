@@ -257,7 +257,11 @@ fn a_destroyed_pager_fails_every_wait_and_refuses_new_ones() {
     let (vmo, _) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     w.begin(11, vmo, 1).unwrap();
-    pager_destroyed(&mut w.us, 1);
+    pager_destroyed(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+    );
     assert_eq!(w.woken(), vec![10, 11]);
     assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::PeerClosed)));
     assert_eq!(pager_wait_end(&mut w.us, 11), Some(Err(Status::PeerClosed)));
@@ -305,7 +309,10 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
     assert!(!w.us.pagers.any_unsent(), "the request was written");
     let p = w.us.procs.get_mut(&1).unwrap();
     p.handles.close(&mut w.us.objs, Handle(w.chan)).unwrap();
-    reap_closed_channels(&mut w.us);
+    reap_closed_channels(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+    );
     assert_eq!(w.woken(), vec![10], "the waiter fails");
     assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::PeerClosed)));
     assert_eq!(w.begin(11, vmo, 0), Err(Status::PeerClosed));

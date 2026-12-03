@@ -411,8 +411,6 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
-        // (T323) a page that is out on swap: there is no frame to commit, and no zero page in its place
-        Err(kcore::aspace::VmoError::Swapped) => fail(Status::BadState),
         // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
         Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
@@ -485,9 +483,7 @@ fn vmo_write_bytes<M: PhysMem>(
         .map_err(|e| match e {
             kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
             kcore::aspace::VmoError::Quota => Status::Quota,
-            kcore::aspace::VmoError::NotCommitted | kcore::aspace::VmoError::Swapped => {
-                Status::BadState
-            }
+            kcore::aspace::VmoError::NotCommitted => Status::BadState,
             // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
             kcore::aspace::VmoError::ReadOnly => Status::AccessDenied,
             _ => Status::NoMemory,
@@ -511,7 +507,6 @@ fn vmo_read_out<M: PhysMem>(
             .read(f.mm, id, offset, &mut data)
             .map_err(|e| match e {
                 kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
-                kcore::aspace::VmoError::Swapped => Status::BadState,
                 _ => Status::InvalidArgs,
             })?;
     }

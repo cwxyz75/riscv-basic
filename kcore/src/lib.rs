@@ -77,6 +77,7 @@ pub mod sched_smp;
 pub mod slab;
 pub mod stackwalk;
 pub mod suspend;
+pub mod swap;
 pub mod sync;
 pub mod testlog;
 pub mod ticket;

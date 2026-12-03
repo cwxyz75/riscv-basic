@@ -555,6 +555,38 @@ impl PageMap {
         !was
     }
 
+    /// Put a clean page in transit to swap (T324): its frame is being written out. `false`, and nothing changed, when the page has no frame or is dirty or in
+    /// transit already. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn set_transit(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = (page % CHUNK) as usize;
+        if !is_frame(leaf.slots[slot]) {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        if (leaf.dirty | leaf.transit) & bit != 0 {
+            return false;
+        }
+        leaf.transit |= bit;
+        true
+    }
+
+    /// A page of an ordinary VMO that was in transit to swap is clean again (T324): it was used or written, or its write-out was given up. Returns whether it
+    /// was in transit. A pager's page in transit (a writeback) is the pager's, and is never ended here: callers use this for VMOs with no pager. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn cancel_transit(&mut self, page: u64) -> bool {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let bit = 1u64 << (page % CHUNK);
+        let was = leaf.transit & bit != 0;
+        leaf.transit &= !bit;
+        was
+    }
+
     /// The page was used (a read, a fault, a mapping made): it will not be taken by the sweep that comes next (T321). Returns whether its bit changed; a
     /// page with no frame is left alone (false). Never allocates.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK

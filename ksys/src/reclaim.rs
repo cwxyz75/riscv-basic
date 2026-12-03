@@ -38,6 +38,21 @@ pub struct Step {
 }
 
 impl Step {
+    /// A step for `pick`, whose VMO is mapped by processes up to `bound` (T324's swap-out sweep builds its steps as the reclaim sweep does).
+    pub fn new(pick: ReclaimPick, bound: u64) -> Step {
+        Step {
+            pick,
+            bound,
+            cursor: 0,
+            used: 0,
+        }
+    }
+
+    /// The pages (bits of the leaf) whose mappings had the accessed flag set.
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+
     /// The bits (of the leaf's slots) the step takes the accessed flag from: the pages aged and the victims.
     pub fn mask(&self) -> u64 {
         self.pick.aged | self.pick.victims()
