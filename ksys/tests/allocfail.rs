@@ -1545,7 +1545,7 @@ fn pager_setup(w: &mut UW) {
     use kcore::job::JobId;
     w.us.pagers.reserve_room(16).unwrap();
     let id = w.us.next_pager;
-    let (pager, _chan) = ksys::pager::pager_create(&mut w.us, &mut w.jobs, 1).unwrap();
+    let (pager, _chan) = ksys::pager::pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
     let vmo = w
         .vmos
         .create_pager_in(&mut w.jobs, 8, JobId::ROOT, id, 0x77);

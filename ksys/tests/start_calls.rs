@@ -562,6 +562,36 @@ fn every_refusal_changes_nothing() {
     w.start(w.ph, CODE, SP, bh, 0).unwrap();
 }
 
+/// AC4 (P5): the first thread is a thread of the process's job: a job whose creation policy denies threads (itself or above it) refuses the start with
+/// ACCESS_DENIED, and the process is as it was (the end is still the caller's, and the retry in a job that allows them succeeds).
+#[test]
+fn a_job_that_denies_threads_refuses_the_start_and_changes_nothing() {
+    let mut w = world();
+    let bh = w.channel();
+    let denying = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                deny: abi::deny::THREAD,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let below = w.jobs.create(denying, Limits::UNLIMITED).unwrap();
+    for j in [denying, below] {
+        w.us.procs.get_mut(&2).unwrap().job = j;
+        let held = w.us.procs[&1].handles.len();
+        assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::AccessDenied));
+        assert_eq!(w.threads(j), 0, "no thread was charged");
+        assert_eq!(w.us.procs[&2].state, ProcState::Created);
+        assert_eq!(w.us.procs[&1].handles.len(), held, "the end stayed");
+        assert!(w.us.starts.is_empty());
+    }
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    w.start(w.ph, CODE, SP, bh, 0).unwrap();
+}
+
 /// AB7: a stand-in for the kernel's mapper of the system library: it maps a text and a data segment for real (`ksys::lib_map`, the code the kernel's
 /// mapper is made of), so the records and tables the mapping charges, and what a failure gives back, are tested here (T297).
 struct FakeLib {

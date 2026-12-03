@@ -58,7 +58,7 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
         nr::PROCESS_EXCEPTION_CHANNEL => exception_channel_call(a, false),
         nr::JOB_EXCEPTION_CHANNEL => exception_channel_call(a, true),
         nr::EXCEPTION_RESUME => exception_resume_call(a),
-        nr::PAGER_CREATE => pager_create_call(),
+        nr::PAGER_CREATE => pager_create_call(a),
         nr::PAGER_SUPPLY => pager_supply_call(a),
         nr::PAGER_FAIL => pager_fail_call(a),
         nr::SWAP_ATTACH => swap_attach_call(a),
@@ -1377,11 +1377,11 @@ fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
 
 /// `pager_create() -> (pager, channel)` (MM9).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn pager_create_call() -> Reply {
+pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (p, c) =
-            ksys::pager::pager_create(s, kmem::jobs().jobs(), me).map_err(|e| (e, None, None))?;
+        let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
+            .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
 }

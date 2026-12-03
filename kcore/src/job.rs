@@ -122,9 +122,12 @@ pub struct Limits {
     pub io_pages: u64,
     /// The job's own limit on interrupt vectors (IOMMU-SPEC 5.3): [`UNLIMITED`] none of its own.
     pub io_vectors: u64,
+    /// The kinds of object the job and every job below it may not create (AC4, `abi::deny`): the job's own mask. The effective mask of a job is its own OR every
+    /// ancestor's ([`Jobs::effective_deny`]); [`Jobs::set_limits`] may add bits and never clears one ([`JobError::Widened`]).
+    pub deny: u64,
 }
 
-/// Hand-written (a derive over eleven fields builds a frame past KT13's 1 KiB): the fields as one list, in declaration order.
+/// Hand-written (a derive over twelve fields builds a frame past KT13's 1 KiB): the fields as one list, in declaration order.
 impl core::fmt::Debug for Limits {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Limits")?;
@@ -141,6 +144,7 @@ impl core::fmt::Debug for Limits {
                 self.regions,
                 self.io_pages,
                 self.io_vectors,
+                self.deny,
             ])
             .finish()
     }
@@ -163,6 +167,7 @@ impl Limits {
         regions: UNLIMITED,
         io_pages: UNLIMITED,
         io_vectors: UNLIMITED,
+        deny: 0,
     };
 
     /// The own limit on a device resource (IOMMU-SPEC 5.3).
@@ -293,6 +298,10 @@ pub enum JobError {
     /// The charge is within every job's limit but would take the machine's committed pages past its commit limit (RAM less the kernel's
     /// reserve, OD192): the machine has no memory to give.
     NoCommit,
+    /// The job's effective creation-policy mask (its own OR every ancestor's) has the kind of the object being made (AC4): ACCESS_DENIED, nothing charged or made.
+    Denied,
+    /// `set_limits` would clear a bit of the job's own creation-policy mask (AC4): a widening, as rights never grow back: ACCESS_DENIED, nothing changed.
+    Widened,
 }
 
 impl JobError {
@@ -303,6 +312,7 @@ impl JobError {
             JobError::Exceeded => abi::status::Status::Quota,
             JobError::TooManyJobs | JobError::NoCommit => abi::status::Status::NoMemory,
             JobError::NoSuchJob => abi::status::Status::BadState,
+            JobError::Denied | JobError::Widened => abi::status::Status::AccessDenied,
         }
     }
 }
@@ -1105,8 +1115,41 @@ impl Jobs {
     /// not set is [`UNLIMITED`], so a shorter record clears them.
     pub fn set_limits(&mut self, id: JobId, limits: Limits) -> Result<(), JobError> {
         let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
+        // (AC4: the creation-policy mask only grows; the whole call is refused, nothing changes)
+        if rec.limits.deny & !limits.deny != 0 {
+            return Err(JobError::Widened);
+        }
         rec.limits = limits;
         Ok(())
+    }
+
+    /// The creation-policy mask that applies to `id` (AC4): its own `Limits::deny` OR every ancestor's, so a kind a job denies is denied to every job below it
+    /// (J5: a child never has more than its parent allows). 0 for a job that does not exist.
+    pub fn effective_deny(&self, id: JobId) -> u64 {
+        let mut cur = Some(id);
+        let mut mask = 0;
+        while let Some(c) = cur {
+            match self.rec(c) {
+                Some(r) => mask |= r.limits.deny,
+                None => break,
+            }
+            cur = self.parent(c);
+        }
+        mask
+    }
+
+    /// May a call that charges `job` make an object of `kind` (a bit of `abi::deny`)? [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has it
+    /// (AC4). It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes nothing. A job that does not exist is
+    /// [`JobError::NoSuchJob`].
+    pub fn admit(&self, job: JobId, kind: u64) -> Result<(), JobError> {
+        if !self.exists(job) {
+            return Err(JobError::NoSuchJob);
+        }
+        if self.effective_deny(job) & kind != 0 {
+            Err(JobError::Denied)
+        } else {
+            Ok(())
+        }
     }
 
     /// Charge `n` of `r` to `id` and every ancestor; all or nothing.

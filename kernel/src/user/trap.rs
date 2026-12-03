@@ -2057,19 +2057,24 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> 
     }
 }
 
-/// `resource_dtb(resource)`: a VMO holding a copy of the device tree, its seeds zeroed.
+/// `resource_dtb(resource, job)`: a VMO holding a copy of the device tree, its seeds zeroed, charged to the job `a[1]` names (a handle with MANAGE, or 0 for the
+/// caller's own, AC4), whose creation policy may forbid VMOs (ACCESS_DENIED, nothing made).
 #[inline(never)]
 fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) -> Reply {
     ipc::resource_of(objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+    let job = ipc::payer_of(objs, &p.handles, p.job, a[1]).map_err(|e| (e, None, None))?;
     let Some(blob) = crate::dtb::dtb_blob().filter(|b| b.len() <= abi::limits::MAX_DTB_BYTES)
     else {
         return fail(Status::NotSupported);
     };
-    let id = match dtb_vmo(blob, p.job) {
+    if let Err(e) = kmem::jobs().jobs().admit(job, abi::deny::VMO) {
+        return fail(ksys::job_status(e));
+    }
+    let id = match dtb_vmo(blob, job) {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    match dtb_object(objs, p, id) {
+    match dtb_object(objs, p, id, job) {
         Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
         Err(e) => fail(e),
     }
@@ -2078,7 +2083,12 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 /// `resource_dtb`'s VMO `id` as an object with a handle in `p`'s table; on a refusal the VMO goes again. A frame of its own (KT13: a section's
 /// session is a large local).
 #[inline(never)]
-fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<Handle, Status> {
+fn dtb_object(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    id: u64,
+    job: JobId,
+) -> Result<Handle, Status> {
     let rights = Rights(
         Rights::READ.0
             | abi::rights::VmoRights::MAP.bits()
@@ -2093,7 +2103,7 @@ fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<H
         rights,
         &mut ipc::Quota {
             jobs: mem.jobs(),
-            job: Some(p.job),
+            job: Some(job),
         },
     );
     if made.is_err() {
@@ -2142,7 +2152,7 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
-/// `interrupt_create(resource, irq)`: a wired source's object, its identity on the calling hart's interrupt file.
+/// `interrupt_create(resource, irq, job)`: a wired source's object, its identity on the calling hart's interrupt file.
 #[inline(never)]
 fn interrupt_create_call(
     objs: &mut ipc::Kobjs,
@@ -2150,8 +2160,8 @@ fn interrupt_create_call(
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let irq = match interrupt_create_check(objs, irq_objs, p, a) {
-        Ok(irq) => irq,
+    let (irq, job) = match interrupt_create_check(objs, irq_objs, p, a) {
+        Ok(x) => x,
         Err(e) => return fail(e),
     };
     let slot = irq as usize;
@@ -2159,7 +2169,7 @@ fn interrupt_create_call(
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
     }
-    match with_quota(p.job, |q| {
+    match with_quota(job, |q| {
         ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
     }) {
         Ok((hd, obj)) => {
@@ -2177,7 +2187,7 @@ fn interrupt_create_call(
     }
 }
 
-/// `interrupt_create`'s checks: the resource, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
+/// `interrupt_create`'s checks, and the job that pays (AC4: `a[2]`, a job handle with MANAGE or 0 for the caller's own): the resource, the job handle, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
 /// and any other source are refused) and its slot (T183: the table is sized by the highest allowed source, so an allowed source has a slot; a missing one
 /// is refused, not ignored), free.
 #[inline(never)]
@@ -2186,8 +2196,9 @@ fn interrupt_create_check(
     irq_objs: &[Option<kcore::object::ObjId>],
     p: &ksys::Process,
     a: [u64; 6],
-) -> Result<u64, Status> {
+) -> Result<(u64, JobId), Status> {
     ipc::resource_of(objs, &p.handles, Handle(a[0]))?;
+    let job = ipc::payer_of(objs, &p.handles, p.job, a[2])?;
     let irq = a[1];
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
@@ -2200,7 +2211,12 @@ fn interrupt_create_check(
     if owned {
         return Err(Status::BadState);
     }
-    Ok(irq)
+    // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before the identity is taken or anything is made)
+    kmem::jobs()
+        .jobs()
+        .admit(job, abi::deny::INTERRUPT)
+        .map_err(ksys::job_status)?;
+    Ok((irq, job))
 }
 
 /// `interrupt_deliver_here(interrupt)` for a wired source: its identity moves to this hart's file (IOMMU-SPEC 8.5; a vector's is the

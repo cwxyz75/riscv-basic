@@ -622,7 +622,10 @@ impl<'m> Host<'m> {
     pub fn io_used(&self, job: JobId) -> u64 {
         self.w.jobs.io_usage(job, IoResource::MappedPages).unwrap()
     }
-    pub fn kernel_bytes(&self, job: JobId) -> u64 {
+    /// The kernel bytes `job` holds once the credits of objects that died are applied (AC4: an object is charged to the job its call named, so a dead one's credit,
+    /// which the ledger takes at the next charge or reading, is part of what the job holds until then).
+    pub fn kernel_bytes(&mut self, job: JobId) -> u64 {
+        ipc::settle(&mut self.w.objs, &mut self.w.jobs);
         self.w.jobs.usage(job).unwrap().get(Resource::KernelBytes)
     }
 }

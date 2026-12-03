@@ -34,10 +34,15 @@ fn limits7(l: [u64; abi::job_limits::V1_WORDS - 1]) -> Vec<u8> {
 }
 
 /// The whole record (`abi::job_limits::BYTES`): no limits on the first six, the kernel-bytes limit derived, no limit on large pages, `set` and the three
-/// fields it governs (AC3).
+/// fields it governs (AC3), and no creation policy (AC4).
 fn limits_full(set: u64, regions: u64, io_pages: u64, io_vectors: u64) -> Vec<u8> {
+    limits_policy(set, regions, io_pages, io_vectors, 0)
+}
+
+/// `limits_full` with the creation-policy mask `deny` (word 12, AC4).
+fn limits_policy(set: u64, regions: u64, io_pages: u64, io_vectors: u64, deny: u64) -> Vec<u8> {
     [
-        NONE, NONE, NONE, NONE, NONE, NONE, 0, NONE, set, regions, io_pages, io_vectors,
+        NONE, NONE, NONE, NONE, NONE, NONE, 0, NONE, set, regions, io_pages, io_vectors, deny,
     ]
     .iter()
     .flat_map(|v| v.to_le_bytes())
@@ -124,13 +129,24 @@ fn job_create_failure_leaks_no_job() {
             },
         )
         .unwrap();
-    w.job = tiny;
-    let root = root_handle(&mut w, Rights::JOB);
+    // the parent's job may hold no object at all (AC4: the new job's handle is charged to the parent, the job the call names): the new job's object cannot be charged
+    w.jobs.retain(tiny);
+    let parent = ipc::job_object_create(
+        &mut w.objs,
+        &mut w.handles,
+        tiny,
+        Rights::JOB,
+        &mut Quota {
+            jobs: &mut w.jobs,
+            job: Some(JobId::ROOT),
+        },
+    )
+    .unwrap()
+    .0;
     w.poke(BASE, &limits([NONE; 6]));
-    // the caller's job may hold no object at all: the new job's handle cannot be charged
     let live = w.jobs.live();
     assert_eq!(
-        w.err(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]),
+        w.err(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]),
         Status::Quota
     );
     assert_eq!(
@@ -394,7 +410,7 @@ fn the_limits_record_is_a_versioned_ptr_size_record() {
     let mut w = world();
     let root = root_handle(&mut w, Rights::JOB);
     let max = abi::limits::MAX_REGIONS as u64;
-    // a record that sets the region limit (77), `size` bytes of it (zero-padded past the known 96)
+    // a record that sets the region limit (77), `size` bytes of it (zero-padded past the known record)
     let rec = |size: usize| -> Vec<u8> {
         let mut v = limits_full(REGIONS, 77, 0, 0);
         v.resize(size.max(BYTES), 0);
@@ -511,4 +527,101 @@ fn the_limits_record_is_a_versioned_ptr_size_record() {
         let j = call(&mut w, at, BYTES as u64).unwrap();
         assert_eq!(region_of(&mut w, j), 77, "{n} across a page boundary");
     }
+}
+
+/// AC4: the creation-policy mask is word 12 of the limits record. `job_create` sets it; `job_set_limits` may add bits and never clears one (ACCESS_DENIED, after the
+/// handle's rights and the record's own errors, with nothing changed); a bit the kernel does not know is INVALID_ARGS; a record that stops short of the word reads
+/// a zero mask, so it is refused on a job that has a bit of its own, and is accepted where the mask is empty.
+#[test]
+fn the_creation_policy_is_the_thirteenth_word_and_only_grows() {
+    use abi::deny::{CHANNEL, EVENT, KNOWN, VMO};
+    let mut w = world();
+    let root = root_handle(&mut w, Rights::JOB);
+    let mask_of = |w: &mut World, h: u64| -> u64 {
+        let e = w.handles.get(abi::Handle(h)).unwrap();
+        let ipc::KObj::Job(j) = w.objs.get(e.obj).unwrap() else {
+            panic!("a job")
+        };
+        w.jobs.limits(j.id).unwrap().deny
+    };
+    // job_create sets it
+    w.poke(BASE, &limits_policy(0, 0, 0, 0, CHANNEL | VMO));
+    let job = w.ok(nr::JOB_CREATE, [root, BASE, FULL, 0, 0, 0]).0.unwrap();
+    assert_eq!(mask_of(&mut w, job), CHANNEL | VMO);
+    // a bit the kernel does not know: INVALID_ARGS, from either call, and nothing made or changed
+    let unknown = !KNOWN & (1 << 40);
+    w.poke(BASE, &limits_policy(0, 0, 0, 0, unknown));
+    let live = w.jobs.live();
+    assert_eq!(
+        w.err(nr::JOB_CREATE, [root, BASE, FULL, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(
+        w.err(nr::JOB_SET_LIMITS, [job, BASE, FULL, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    assert_eq!(w.jobs.live(), live);
+    assert_eq!(mask_of(&mut w, job), CHANNEL | VMO);
+    // adding a bit, and setting the same mask again, are allowed
+    w.poke(BASE, &limits_policy(0, 0, 0, 0, CHANNEL | VMO | EVENT));
+    w.ok(nr::JOB_SET_LIMITS, [job, BASE, FULL, 0, 0, 0]);
+    assert_eq!(mask_of(&mut w, job), CHANNEL | VMO | EVENT);
+    w.ok(nr::JOB_SET_LIMITS, [job, BASE, FULL, 0, 0, 0]);
+    // clearing a bit, any one of them, is ACCESS_DENIED and changes nothing (not even a limit the same record sets)
+    for keep in [CHANNEL | VMO, CHANNEL | EVENT, VMO | EVENT, 0] {
+        let mut rec = limits_policy(0, 0, 0, 0, keep);
+        rec[..8].copy_from_slice(&7u64.to_le_bytes()); // (a different process limit)
+        w.poke(BASE, &rec);
+        assert_eq!(
+            w.err(nr::JOB_SET_LIMITS, [job, BASE, FULL, 0, 0, 0]),
+            Status::AccessDenied,
+            "keeping {keep:#x}"
+        );
+        assert_eq!(
+            mask_of(&mut w, job),
+            CHANNEL | VMO | EVENT,
+            "keeping {keep:#x}"
+        );
+        assert_eq!(
+            w.ok(nr::JOB_INFO, [job, 0, 0, 0, 0, 0]).1,
+            Some(NONE),
+            "the refused call set no limit"
+        );
+    }
+    // the rights come first: a handle without SET_LIMITS is ACCESS_DENIED whatever the record says, and a bad pointer is not looked at
+    let weak = w.narrow(job, Rights::INSPECT);
+    assert_eq!(
+        w.err(nr::JOB_SET_LIMITS, [weak, 0, FULL, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    // a record that stops short of the word is a zero mask: refused here (it would clear), accepted on a job with none
+    assert_eq!(
+        w.err(nr::JOB_SET_LIMITS, [job, BASE, FULL - 8, 0, 0, 0]),
+        Status::AccessDenied,
+        "a short record clears the mask"
+    );
+    w.poke(BASE, &limits([NONE; 6]));
+    let plain = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
+    assert_eq!(mask_of(&mut w, plain), 0);
+    w.ok(nr::JOB_SET_LIMITS, [plain, BASE, 64, 0, 0, 0]);
+    // the mask of the child of a denying job starts empty (the denial is the parent's, and inherited, not copied), and the child may add its own
+    let parent_of_two = job;
+    w.poke(BASE, &limits_policy(0, 0, 0, 0, 0));
+    let child = w
+        .ok(nr::JOB_CREATE, [parent_of_two, BASE, FULL, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(mask_of(&mut w, child), 0, "its own mask is its own");
+    // job_create names the parent as the payer, and the parent's policy: JOB denied there
+    let nojobs = {
+        w.poke(BASE, &limits_policy(0, 0, 0, 0, abi::deny::JOB));
+        w.ok(nr::JOB_CREATE, [root, BASE, FULL, 0, 0, 0]).0.unwrap()
+    };
+    w.poke(BASE, &limits([NONE; 6]));
+    let live = w.jobs.live();
+    assert_eq!(
+        w.err(nr::JOB_CREATE, [nojobs, BASE, 64, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(w.jobs.live(), live, "no job was made");
 }

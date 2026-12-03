@@ -338,7 +338,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         (0, 0, 0),
         "the thread charge and the table charge both went back"
     );
-    // the caller's job has no room for the thread's object
+    // the target process's job has no room for the thread's object (AC4: the thread's object is charged to the job of the process it belongs to, not the caller's)
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     let none = w
         .jobs
@@ -350,13 +350,14 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
             },
         )
         .unwrap();
-    w.us.procs.get_mut(&1).unwrap().job = none;
+    w.us.procs.get_mut(&2).unwrap().job = none;
     assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
-    w.us.procs.get_mut(&1).unwrap().job = JobId::ROOT;
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     assert_eq!(
         (w.threads_charged(JobId::ROOT), w.pages_used(JobId::ROOT)),
         (threads, pages)
     );
+    assert_eq!(w.threads_charged(none), 0, "the thread's charge went back");
     assert_eq!(w.us.procs[&2].threads_alive, 0);
     assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
     // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
@@ -687,7 +688,9 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         "the pages are the user stack's, and no more: not the kernel stack, not the tables"
     );
 
-    let snapshot = |w: &W, j: JobId| {
+    let snapshot = |w: &mut W, j: JobId| {
+        // (AC4: the thread's object is charged to the process's job, so the credit of the one a refused spawn made and closed is applied here, as the next charge or reading would)
+        ipc::settle(&mut w.us.objs, &mut w.jobs);
         (
             w.jobs.usage(j).unwrap(),
             w.jobs.kernel_frames(),
@@ -737,22 +740,26 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = short;
-    let before = snapshot(&w, short);
+    let before = snapshot(&mut w, short);
     assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::Quota));
-    assert_eq!(snapshot(&w, short), before, "a QUOTA spawn changed nothing");
+    assert_eq!(
+        snapshot(&mut w, short),
+        before,
+        "a QUOTA spawn changed nothing"
+    );
 
     // the machine's commit one frame short of the spawn: NO_MEMORY, and nothing changed
     let mut w = world();
     w.record(r);
     let open = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.us.procs.get_mut(&2).unwrap().job = open;
-    let before = snapshot(&w, open);
+    let before = snapshot(&mut w, open);
     let committed = w.jobs.committed();
     let pages = pages + grant;
     w.jobs.set_commit_limit(committed + frames + pages - 1);
     assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::NoMemory));
     assert_eq!(
-        snapshot(&w, open),
+        snapshot(&mut w, open),
         before,
         "a NO_MEMORY spawn changed nothing"
     );

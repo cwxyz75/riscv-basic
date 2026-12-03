@@ -769,3 +769,11 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 ## Amendment of 2026-12-03 (abi-coherence AC3, OD258): `sys_job_set_io_limits` and `sys_job_set_region_limit` are fields of the job limits record
 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved").** The list of the amendment of 2026-11-25 that names `sys_job_set_io_limits` (line ~600) no longer includes it: **there is no such call.** The job's limits on I/O-mapped pages and on interrupt vectors, and its limit on the regions of one address space (`job_set_region_limit`, also gone), are **fields of the limits record** that `sys_job_create` and `sys_job_set_limits` take as a versioned `(ptr, size)` record (SYSCALLS.md, "Versioned records"). A call's record is versioned from this date: a shorter record is zero-extended, a longer one with a zero tail is accepted, and a size below the first version or above 4096 is INVALID_ARGS, a non-zero byte past the known record NOT_SUPPORTED.
+
+## Amendment 2026-12-03: every creating call names the job it charges (abi-coherence AC4, OD259) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 3.5, the `pager_create() -> pager, channel` row,** becomes **`pager_create(job) -> pager, channel`**: the pager and its request channel are charged to the named job (0: the caller's own), as every creating call.
+2. **Section 4.4 (line ~303, "`pager_create()` returns ...")** reads "`pager_create(job)` returns ..." likewise, and `pager_create_vmo` gains the `job` argument, which is charged for the VMO.
+3. Every other call that creates an object takes the same `job` argument (SYSCALLS.md, "ABI"), and a job may deny whole kinds of object to itself and the jobs below it (SYSCALLS.md, "Creation policies").

@@ -380,6 +380,78 @@ pub mod sys {
     pub fn memory_pressure_create(resource: u64) -> Ret {
         syscall(MEMORY_PRESSURE_CREATE, [resource as usize, 0, 0, 0, 0, 0])
     }
+    // The creating calls that name the job they charge (AC4, SYSCALLS.md P5): each `_in` variant takes the job as its last argument, a job handle with MANAGE, or 0 for
+    // the caller's own (which is what the plain wrapper passes).
+    /// `channel_create` charged to `job`.
+    pub fn channel_create_in(job: u64) -> Ret {
+        syscall(CHANNEL_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `event_create` charged to `job`.
+    pub fn event_create_in(job: u64) -> Ret {
+        syscall(EVENT_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `socket_create` charged to `job`.
+    pub fn socket_create_in(job: u64) -> Ret {
+        syscall(SOCKET_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `port_create` charged to `job`.
+    pub fn port_create_in(job: u64) -> Ret {
+        syscall(PORT_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `pager_create` charged to `job`.
+    pub fn pager_create_in(job: u64) -> Ret {
+        syscall(PAGER_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `pager_create_vmo` charged to `job`.
+    pub fn pager_create_vmo_in(pager: u64, key: u64, bytes: u64, flags: u64, job: u64) -> Ret {
+        syscall(
+            PAGER_CREATE_VMO,
+            [
+                pager as usize,
+                key as usize,
+                bytes as usize,
+                flags as usize,
+                job as usize,
+                0,
+            ],
+        )
+    }
+    /// `interrupt_create` charged to `job`.
+    pub fn interrupt_create_in(resource: u64, irq: u32, job: u64) -> Ret {
+        syscall(
+            INTERRUPT_CREATE,
+            [resource as usize, irq as usize, job as usize, 0, 0, 0],
+        )
+    }
+    /// `memory_pressure_create` charged to `job`.
+    pub fn memory_pressure_create_in(resource: u64, job: u64) -> Ret {
+        syscall(
+            MEMORY_PRESSURE_CREATE,
+            [resource as usize, job as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `resource_swap` charged to `job`.
+    pub fn resource_swap_in(resource: u64, job: u64) -> Ret {
+        syscall(RESOURCE_SWAP, [resource as usize, job as usize, 0, 0, 0, 0])
+    }
+    /// `vmo_create_physical` charged to `job`.
+    pub fn vmo_create_physical_in(resource: u64, pa: u64, bytes: u64, job: u64) -> Ret {
+        syscall(
+            VMO_CREATE_PHYSICAL,
+            [
+                resource as usize,
+                pa as usize,
+                bytes as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `resource_dtb` charged to `job`.
+    pub fn resource_dtb_in(resource: u64, job: u64) -> Ret {
+        syscall(RESOURCE_DTB, [resource as usize, job as usize, 0, 0, 0, 0])
+    }
     pub fn handle_close(h: u64) -> Ret {
         syscall(HANDLE_CLOSE, [h as usize, 0, 0, 0, 0, 0])
     }
@@ -771,6 +843,8 @@ pub mod sys {
         pub regions: u64,
         pub io_pages: u64,
         pub io_vectors: u64,
+        /// The job's own creation-policy mask (AC4, `abi::deny`).
+        pub deny: u64,
     }
     impl JobLimits {
         /// `base` and no limits of the job's own on regions or I/O.
@@ -781,7 +855,13 @@ pub mod sys {
                 regions: 0,
                 io_pages: 0,
                 io_vectors: 0,
+                deny: 0,
             }
+        }
+        /// With the kinds of object in `mask` (`abi::deny`) forbidden to the job and every job below it (AC4). `job_set_limits` never clears a bit.
+        pub const fn with_deny(mut self, mask: u64) -> JobLimits {
+            self.deny = mask;
+            self
         }
         /// With a limit of `n` regions in one address space of the job's processes (PL8).
         pub const fn with_regions(mut self, n: u64) -> JobLimits {

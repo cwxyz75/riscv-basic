@@ -428,6 +428,11 @@ impl Gen {
                 let flags = u64::from(self.below(4) == 0);
                 c.args = [pages * 4096, job, flags, 0, 0, 0];
             }
+            // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
+            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE | nr::PORT_CREATE => {
+                c.args = [self.job(m), 0, 0, 0, 0, 0]
+            }
+            nr::RESOURCE_SWAP => c.args[1] = self.job(m),
             nr::CHANNEL_WRITE => {
                 let len = self.size(64);
                 let body = self.ptr(len.max(1));
@@ -525,13 +530,19 @@ impl Gen {
                 ]
             }
             nr::JOB_CREATE | nr::JOB_SET_LIMITS => {
-                // (the record of `abi::job_limits`, AC3: eight words of limits, of which the seventh is the kernel-bytes limit, 0 its derived default, T254, and the
+                // (the record of `abi::job_limits`, AC3, AC4: eight words of limits, of which the seventh is the kernel-bytes limit, 0 its derived default, T254, and the
                 // eighth the large-pages limit, T318; then the mask of which of the region limit and the two I/O limits the next three words set; the size is
                 // usually the whole record, sometimes the first version's and sometimes between the versions, so a short record is met as often as a full one)
                 let at = self.ptr(abi::job_limits::BYTES as u64);
                 let mut words: [u64; abi::job_limits::WORDS] =
                     core::array::from_fn(|_| self.limit());
                 words[8] = self.below(8);
+                // (the creation policy, AC4: usually none, now and then one kind, so that a denied create and a refused clear are met without the fuzzer's own jobs going mute)
+                words[abi::job_limits::DENY_WORD] = if self.below(8) == 0 {
+                    1 << self.below(12)
+                } else {
+                    0
+                };
                 let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 let size = match self.below(10) {
                     0 => abi::job_limits::MIN_BYTES,

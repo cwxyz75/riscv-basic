@@ -595,7 +595,7 @@ pub mod job_limits {
     /// The size of the first version: the smallest record the calls accept.
     pub const MIN_BYTES: usize = V1_WORDS * 8;
     /// The words of the record the kernel knows.
-    pub const WORDS: usize = 12;
+    pub const WORDS: usize = 13;
     /// The size of the record the kernel knows: a longer record is accepted only with a zero tail (NOT_SUPPORTED otherwise).
     pub const BYTES: usize = WORDS * 8;
     /// `set` bit: word 9 is the job's own limit on the regions of one address space.
@@ -606,6 +606,54 @@ pub mod job_limits {
     pub const IO_VECTORS: u64 = 4;
     /// Every bit of `set` the kernel knows; any other is INVALID_ARGS.
     pub const SET_KNOWN: u64 = REGIONS | IO_PAGES | IO_VECTORS;
+    /// The index of the word that is the job's own creation-policy mask (AC4, `abi::deny`): the kinds of object the job and every job below it may not create. It is the
+    /// job's whole own mask, not a delta: `job_create` sets it, and `job_set_limits` may add bits and never clear one (ACCESS_DENIED), so a record shorter than this word
+    /// (a zero) is refused on a job that has a bit of its own. A bit the kernel does not know is INVALID_ARGS.
+    pub const DENY_WORD: usize = 12;
+}
+
+/// The creation-policy mask of a job (AC4, SYSCALLS.md "Creation policies"): one bit for each kind of object a call can create. A job's effective mask is its own
+/// OR every ancestor's; a creating call whose charged job (the job the call names, 0 the caller's own; for `thread_spawn` the target process's job) has the call's
+/// kind in its effective mask is refused with ACCESS_DENIED, with nothing charged or made. DENY only: there is no other action. The set is final (a kind added later is a
+/// new bit, a minor bump).
+pub mod deny {
+    /// `process_create`.
+    pub const PROCESS: u64 = 1 << 0;
+    /// `job_create`.
+    pub const JOB: u64 = 1 << 1;
+    /// `thread_spawn` and the first thread `process_start` makes.
+    pub const THREAD: u64 = 1 << 2;
+    /// Every VMO: `vmo_create`, `vmo_create_child`, `vmo_create_physical`, `vmo_create_dma_in`, `pager_create_vmo`, `resource_dtb`.
+    pub const VMO: u64 = 1 << 3;
+    /// `channel_create`, and the channel `pager_create` and the exception-channel calls make.
+    pub const CHANNEL: u64 = 1 << 4;
+    /// `socket_create`.
+    pub const SOCKET: u64 = 1 << 5;
+    /// `event_create`.
+    pub const EVENT: u64 = 1 << 6;
+    /// `port_create`.
+    pub const PORT: u64 = 1 << 7;
+    /// `pager_create`.
+    pub const PAGER: u64 = 1 << 8;
+    /// `interrupt_create`, and the interrupt `iodomain_grant_vector` makes.
+    pub const INTERRUPT: u64 = 1 << 9;
+    /// `iodomain_create`.
+    pub const DEVICE_DOMAIN: u64 = 1 << 10;
+    /// `memory_pressure_create`.
+    pub const PRESSURE: u64 = 1 << 11;
+    /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
+    pub const KNOWN: u64 = PROCESS
+        | JOB
+        | THREAD
+        | VMO
+        | CHANNEL
+        | SOCKET
+        | EVENT
+        | PORT
+        | PAGER
+        | INTERRUPT
+        | DEVICE_DOMAIN
+        | PRESSURE;
 }
 
 /// Limits (SYSCALLS.md, "Limits").

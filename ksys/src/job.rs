@@ -21,21 +21,23 @@ pub fn job_status(e: JobError) -> Status {
 /// Read the limits record (AC3, SYSCALLS.md "Versioned records") of `size` bytes at `ptr`: words 0 to 7 are processes, threads, pages, jobs, objects, ipc bytes
 /// (`u64::MAX` means none), kernel bytes (`u64::MAX` none, 0 the default of an eighth of the page limit, OD213 (8)) and large pages (`u64::MAX` none of its own, 0 no
 /// large pages, T318); word 8 is the mask of which of the next three the record sets (a bit the kernel does not know is INVALID_ARGS), words 9 to 11 the region
-/// limit and the two I/O limits. A field the record does not set, or a short record does not reach, is no limit of the job's own.
+/// limit and the two I/O limits, word 12 the job's own creation-policy mask (AC4, `abi::deny`). A field the record does not set, or a short record does not reach,
+/// is no limit of the job's own (and a zero mask).
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
 )]
-// INVARIANT: `read_versioned_in` returns exactly `abi::job_limits::BYTES` (96) bytes, read at word indices 0 to 11, so the slices are inside it and `try_into` of eight bytes cannot fail
+// INVARIANT: `read_versioned_in` returns exactly `abi::job_limits::BYTES` (104) bytes, read at word indices 0 to 12, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
 fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64, size: u64) -> Result<Limits, Status> {
     use abi::job_limits as jl;
-    const _: () = assert!(jl::WORDS == 12 && jl::V1_WORDS == 8);
+    const _: () = assert!(jl::WORDS == 13 && jl::V1_WORDS == 8 && jl::DENY_WORD == 12);
     let raw = read_versioned_in(c.aspace, &mut *c.mem, ptr, size, jl::MIN_BYTES, jl::BYTES)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     let set = w(8);
-    if set & !jl::SET_KNOWN != 0 {
+    // (a bit of `set` or of the creation-policy mask the kernel does not know is INVALID_ARGS, AC4)
+    if set & !jl::SET_KNOWN != 0 || w(jl::DENY_WORD) & !abi::deny::KNOWN != 0 {
         return Err(Status::InvalidArgs);
     }
     let own = |bit: u64, word: usize| if set & bit != 0 { w(word) } else { UNLIMITED };
@@ -51,6 +53,7 @@ fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64, size: u64) -> Result<Li
         regions: own(jl::REGIONS, 9),
         io_pages: own(jl::IO_PAGES, 10),
         io_vectors: own(jl::IO_VECTORS, 11),
+        deny: w(jl::DENY_WORD),
     })
 }
 
@@ -88,6 +91,12 @@ fn job_create<M: PhysMem>(
     ipc::settle(c.objs, c.mem.jobs());
     let parent = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE)?;
     let limits = read_limits(c, a[1], a[2])?;
+    // (AC4: the new job and its object are charged to the parent, the job the call names; the parent's policy says whether it may have a child: ACCESS_DENIED
+    // with nothing charged or made)
+    c.mem
+        .jobs()
+        .admit(parent, abi::deny::JOB)
+        .map_err(job_status)?;
     job_make(c, parent, limits)
 }
 
@@ -108,7 +117,7 @@ fn job_make<M: PhysMem>(
         Rights::JOB,
         &mut ipc::Quota {
             jobs: c.mem.jobs(),
-            job: Some(c.job),
+            job: Some(parent),
         },
     ) {
         Ok(h) => Ok((Some(h.0), None)),

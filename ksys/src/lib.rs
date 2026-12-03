@@ -259,7 +259,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
 pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let a = &a;
     match call {
-        LedgerCall::Create(n) => ipc_create(n, c),
+        LedgerCall::Create(n) => ipc_create(n, a, c),
         LedgerCall::Port(n) => ipc_port(n, a, c),
         LedgerCall::StagedWrite { channel: true, st } => {
             status_reply(channel_write_staged(a, c, st).map(|()| (None, None)))
@@ -320,12 +320,25 @@ fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     Ok((Some(nh.0), None))
 }
 
-/// The calls that make objects: a channel or a socket (two handles), a port or an event (one), charged to the caller's job.
+/// The calls that make objects: a channel or a socket (two handles), a port or an event (one), charged to the job `a[0]` names (0: the caller's own, AC4):
+/// the job handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job's creation policy (ACCESS_DENIED), then the charge (QUOTA).
 #[inline(never)]
-fn ipc_create(n: usize, c: &mut JobCtx<'_>) -> Reply {
+fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
+    let kind = match n {
+        nr::CHANNEL_CREATE => abi::deny::CHANNEL,
+        nr::SOCKET_CREATE => abi::deny::SOCKET,
+        nr::PORT_CREATE => abi::deny::PORT,
+        nr::EVENT_CREATE => abi::deny::EVENT,
+        // (not reached: `ledger_call_of` decodes only these as `Create`)
+        _ => return fail(Status::BadSyscall),
+    };
+    let payer = match payer_admit(c.o.objs, c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
     let mut quota = ipc::Quota {
         jobs: c.jobs,
-        job: Some(c.o.job),
+        job: Some(payer),
     };
     let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
     let r =
@@ -337,13 +350,24 @@ fn ipc_create(n: usize, c: &mut JobCtx<'_>) -> Reply {
             nr::PORT_CREATE => {
                 ipc::port_create_in(objs, handles, &mut quota).map(|p| (Some(p.0), None))
             }
-            nr::EVENT_CREATE => {
-                ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None))
-            }
-            // (not reached: `ledger_call_of` decodes only these as `Create`)
-            _ => Err(Status::BadSyscall),
+            _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with
+/// MANAGE or 0 for `own`, the caller's job (`ipc::payer_of`: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job's effective mask (`Jobs::admit`: ACCESS_DENIED).
+/// Nothing is charged, reserved or made: it is the first of a call's charge checks. Every creating call asks it for its payer.
+pub fn payer_admit(
+    objs: &Kobjs,
+    handles: &HandleTable,
+    own: JobId,
+    jobs: &Jobs,
+    (value, kind): (u64, u64),
+) -> Result<JobId, Status> {
+    let job = ipc::payer_of(objs, handles, own, value)?;
+    jobs.admit(job, kind).map_err(job_status)?;
+    Ok(job)
 }
 
 /// A reply whose failure carries only its status (the frames of the calls stay small with a 4-byte error inside: KT13).

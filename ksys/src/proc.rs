@@ -2009,7 +2009,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
-    let (id, job, caller_job, writable) =
+    let (id, job, writable) =
         child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
     // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
     // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
@@ -2021,7 +2021,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
     child_publish(
         c,
-        caller_job,
+        job,
         child,
         (id, offset / 4096, bytes / 4096),
         (mode, writable, a[0]),
@@ -2049,7 +2049,7 @@ fn child_rights(src: Rights, writable: bool) -> Rights {
 #[inline(never)]
 fn child_publish<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
-    caller_job: JobId,
+    job: JobId,
     child: u64,
     (id, first, pages): (u64, u64, u64),
     (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
@@ -2077,7 +2077,7 @@ fn child_publish<M: PhysMem, X: Machine>(
         rights,
         &mut ipc::Quota {
             jobs: f.jobs.ledger(),
-            job: Some(caller_job),
+            job: Some(job),
         },
     ) {
         Ok(h) => h,
@@ -2105,19 +2105,14 @@ fn child_source<M: PhysMem>(
     me: u64,
     (vh, job_handle): (u64, u64),
     mode: kcore::aspace::ChildMode,
-) -> Result<(u64, JobId, JobId, bool), Status> {
+) -> Result<(u64, JobId, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
     let writable = caller
         .handles
         .get(Handle(vh))
         .is_ok_and(|e| e.rights.contains(Rights::WRITE));
-    let caller_job = caller.job;
-    let job = if job_handle == 0 {
-        caller_job
-    } else {
-        ipc::job_of(objs, &caller.handles, Handle(job_handle), Rights::MANAGE)?
-    };
+    let job = ipc::payer_of(objs, &caller.handles, caller.job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
         let vmos = &*mem.fam(id).vmos;
         let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
@@ -2128,7 +2123,11 @@ fn child_source<M: PhysMem>(
             return Err(Status::BadState);
         }
     }
-    Ok((id, job, caller_job, writable))
+    // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names)
+    mem.jobs()
+        .admit(job, abi::deny::VMO)
+        .map_err(crate::job_status)?;
+    Ok((id, job, writable))
 }
 
 /// `proc_call`'s `nr::PROCESS_CLONE_REGION` (a frame of its own: KT13).
@@ -2760,8 +2759,15 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
+    // (AC4: the job `a[1]` names pays for the object, and its policy may forbid pressure objects)
+    let job = crate::payer_admit(
+        objs,
+        &caller.handles,
+        caller.job,
+        jobs,
+        (a[1], abi::deny::PRESSURE),
+    )?;
     let level = jobs.pressure_shown();
-    let job = caller.job;
     ipc::pressure_object_create_in(
         objs,
         &mut caller.handles,
@@ -2792,7 +2798,8 @@ fn resource_swap<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
-    let job = caller.job;
+    // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy)
+    let job = ipc::payer_of(objs, &caller.handles, caller.job, a[1])?;
     ipc::swap_object_create_in(
         objs,
         &mut caller.handles,
