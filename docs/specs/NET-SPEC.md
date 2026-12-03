@@ -832,3 +832,10 @@ ACCESS_DENIED (no `DMA` right), the driver's address space has no pool mapping, 
 **Section 11 (line ~617), N3's check, "a test inspects `process_info`/region count"**, reads: a test inspects the driver's regions
 (`process_map_info`) and what `object_get_info` reports of the process (its PROCESS topic); `process_info` is gone (no stub; its number is free;
 SYSCALLS.md, `object_get_info`).
+
+## Amendment 2026-12-03: which items the `vmo_phys_addr` amendment covers (abi-coherence AC1 sweep; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+The AC1 amendment above names "the 2026-11-25 amendment's item 7 (line ~790)". It covers **item 2 (line ~790)**, whose "`vmo_phys_addr` is a
+stub that returns NOT_SUPPORTED" reads "there is no `vmo_phys_addr`", and **item 7 (line ~815)**, as it says. Nothing else changes.

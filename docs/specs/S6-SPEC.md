@@ -231,3 +231,16 @@ A new child of the root resource, the **swap resource**: the right to register a
 
 1. **Section 3, `interrupt_create(resource, irq) -> handle` (line ~63)** becomes **`interrupt_create(resource, irq, job) -> handle`**, and likewise `vmo_create_physical` and `resource_dtb`: each gains "and a `job` argument, as every creating call; the named job is charged".
 2. **Where the section says an object is "charged to the *caller's job*" (lines ~57 and ~193),** it is charged to the job named by the call's `job` argument (0: the caller's own job), and a creation policy of that job or one above it may deny the kind (SYSCALLS.md, "Creation policies").
+
+## Amendment 2026-12-03: the roots come with each program the kernel starts; the other mentions of the two removed DMA calls (abi-coherence AC1 sweep; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+1. **The AC1 amendment above (line ~223), "The kernel makes the root resource once and sends it to `init` in its startup message"**, reads: the
+   kernel makes the root resource, with the root job's handle and the debug resource, for **each program it starts itself**, and sends the three in
+   that program's startup message (`Role::Job`, `Role::Resource`, `Role::Debug`). In the interactive boot that program is `init` alone; the
+   kernel-only test boots also start the suite's harness and its `crash` programs this way, each with roots of its own. Every other program
+   holds a root only if a holder passed it a duplicate. The rest of that item stands.
+2. **Section 2, the slice S6a (line ~22), "`vmo_create_dma` and `vmo_phys_addr` (DMA)"**, and **section 7, check 2 (line ~146),
+   "`vmo_phys_addr` refuses a handle without DMA"**, name two calls that are gone with their numbers (IOMMU-SPEC's AC1 amendment): the slice's
+   DMA call is `vmo_create_dma_in` (IOMMU-SPEC 4.7), and no call returns a physical address, so the check has no such case.

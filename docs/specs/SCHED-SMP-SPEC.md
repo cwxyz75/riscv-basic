@@ -1641,3 +1641,27 @@ introspection call, `object_get_info(handle, topic, buffer, size)` (SYSCALLS.md;
 4. **Section 8.4, `job_set_sched` (line ~1327), "`job_info` gains selectors 6 (`max_prio`), 7 (RT time used this window, budget), 8 (CPU
    nanoseconds used by the job's subtree, 0)"**, reads: the JOB topic of `object_get_info` reports them (`max_prio`, `rt_budget`, `cpu_weight`;
    `rt_used`, the RT time used this window; `cpu_ns`, the CPU nanoseconds used by the job's subtree).
+
+## Amendment 2026-12-03: the other mentions of `thread_get_sched` and `job_info` (abi-coherence AC5 sweep; OD260, Q-AC5-SPECS) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+`thread_get_sched` is gone (no stub; its number, 66, is free), as `job_info` and `thread_info` are (the AC5 amendment above). A thread's scheduling
+reading is the THREAD topic of `object_get_info(thread, THREAD, buffer, size)`: the words `tid`, `base_priority`, `effective_priority` and
+`sched_flags`, beside `state`, `exit_code` and `cpu_ns` (SYSCALLS.md, `object_get_info`). Handle 0 names the calling thread and needs no right; a
+thread handle needs INSPECT. The AC5 amendment above did not list the following lines, which this one completes:
+
+1. **Section 4.10 (line ~838), "At every switch, timer event and `thread_get_sched` on a running thread, `ran = now - cur.started` is added"**
+   reads "At every switch, every timer event and every reading of CPU time through `object_get_info` (its THREAD, PROCESS and JOB topics, which
+   charge the calling hart's running thread before they read), `ran = now - cur.started` is added".
+2. **Section 4.10 (line ~844), "`job_info` sums a subtree on demand"** reads "the JOB topic of `object_get_info` sums a subtree on demand (its
+   `cpu_ns`)".
+3. **Section 5.1's table (line ~896), the row Identify, "`thread_get_sched(0)` -> sched, tid" with the note "`sched` packs base priority, flags and
+   effective priority"**, reads "`object_get_info(0, THREAD, buffer, size)` -> the THREAD record", with the note "the record carries `tid`,
+   `base_priority`, `effective_priority` and `sched_flags` as words of their own". "A thread also starts with its tid in `a1`" stands.
+4. **Section 5.10 (line ~1017), "`thread_get_sched` (66)"** is struck from the surface this adds: its readings are the THREAD topic of
+   `object_get_info`. The count in the same paragraph (line ~1020, "65 after this") is one fewer for it; SYSCALLS.md holds the table.
+5. **Section 7.1's table (line ~1123), row 8, "`thread_set_sched`, `thread_get_sched`"** reads "`thread_set_sched` and the scheduling words of
+   `object_get_info`'s THREAD topic".
+6. **Section 8.4, the entry `thread_get_sched(thread) -> status, sched, tid` (lines ~1306 to 1310)** is withdrawn. Its reading is the THREAD topic
+   of `object_get_info`, with that call's rights (INSPECT on a thread handle, none for handle 0, the caller) and its errors (SYSCALLS.md).

@@ -445,3 +445,10 @@ Section 4.5b's "one process" becomes: a program's job allows **256 processes** b
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: the rights layout of bits 0 to 15 generic and 16 to 30 per kind, and the split of process MANAGE, T5, OD159).** Section 3, item 1 ("`KILL` right"): `MANAGE` is no longer a process right at all. Process rights are START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM; `process_kill` needs KILL (bit 19 of the process range), `Rights::PROCESS` includes every one, and **`process_self` handles do not have KILL** (nor TRANSFER, SUSPEND or START; they have MAP_INTO, THREADS, EXCEPTION and CLONE_FROM). The rationale stands with the split carried through: a holder of KILL alone cannot map into a process, add threads to it or start it, and a holder of SUSPEND cannot kill it.
 
 Section 5, the launcher's reply: the process handle's rights are **`WAIT|INSPECT|KILL|SUSPEND|DUPLICATE|TRANSFER`** (none of START, MAP_INTO, THREADS, EXCEPTION or CLONE_FROM, so the caller cannot map into or add threads to the child); the earlier "not `MANAGE`" is the same statement.
+
+## Amendment 2026-12-03: the peer check reads the HANDLE_BASIC topic, not `object_info` (abi-coherence AC5 sweep; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+**Section 7 (line ~188), "The server also refuses an endpoint whose peer end it already serves (`object_info`)"** reads "(the `peer_koid` of
+the HANDLE_BASIC topic of `object_get_info`)". `object_info` is gone (no stub; SYSCALLS.md, `object_get_info`); the rule stands.
