@@ -87,7 +87,19 @@ pub mod roots {
 }
 pub mod sync;
 
-/// The argument record of `thread_spawn` (SYSCALLS.md): 64 bytes, little endian. Zero a field to take its default.
+/// The argument record of `process_start` (SYSCALLS.md; `abi::start_record`): 40 bytes, little endian.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartArgs {
+    pub entry: u64,
+    pub sp: u64,
+    /// The bootstrap channel end (0 with `start_features::NO_BOOTSTRAP`).
+    pub bootstrap: u64,
+    pub arg: u64,
+    pub features: u64,
+}
+
+/// The argument record of `thread_spawn` (SYSCALLS.md): 56 bytes, little endian (a versioned `(ptr, size)` record, AC3). Zero a field to take its default.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpawnArgs {
@@ -99,7 +111,6 @@ pub struct SpawnArgs {
     pub priority: u32,
     pub flags: u32,
     pub sp: u64,
-    pub reserved: u64,
 }
 
 /// One record of `port_wait_many` (SYSCALLS.md): a ready binding's key and the signals observed under its mask.
@@ -309,7 +320,7 @@ pub mod library {
 }
 
 pub mod sys {
-    use super::{syscall, Ret, SpawnArgs};
+    use super::{syscall, Ret, SpawnArgs, StartArgs};
     use abi::syscall::*;
 
     /// Write to the kernel's console with this process's debug resource (HD4): BAD_HANDLE, and nothing printed, when it has none.
@@ -664,13 +675,6 @@ pub mod sys {
     pub fn interrupt_deliver_here(interrupt: u64) -> Ret {
         syscall(INTERRUPT_DELIVER_HERE, [interrupt as usize, 0, 0, 0, 0, 0])
     }
-    /// Set a job's limits on I/O-mapped pages and interrupt vectors (`u64::MAX`: none of its own) (5.3): SET_LIMITS.
-    pub fn job_set_io_limits(job: u64, io_pages: u64, vectors: u64) -> Ret {
-        syscall(
-            JOB_SET_IO_LIMITS,
-            [job as usize, io_pages as usize, vectors as usize, 0, 0, 0],
-        )
-    }
     /// Choose how a wake picks a hart (PM4): 0 spread (the default), 1 pack (consolidate load on the low harts, so the others idle).
     pub fn system_set_placement(resource: u64, policy: u64) -> Ret {
         syscall(
@@ -749,25 +753,89 @@ pub mod sys {
     pub fn process_create_in(job: u64) -> Ret {
         syscall(PROCESS_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages (`u64::MAX` means
-    /// no limit; 0 large pages allows none), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
-    /// limit, in bytes (OD213 (8)).
-    pub type Limits = [u64; crate::abi::JOB_LIMITS_WORDS];
+    /// The first version of the limits record (`abi::job_limits::MIN_BYTES`): processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages
+    /// (`u64::MAX` means no limit; 0 large pages allows none), in that order. Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
+    /// limit, in bytes (OD213 (8)). The calls that take it send it as a shorter record, which the kernel zero-extends: no region limit and no I/O limits.
+    pub type Limits = [u64; crate::abi::job_limits::V1_WORDS];
     /// The kernel-bytes word of a [`Limits`] that asks for the default (an eighth of the page limit, in bytes).
     pub const KERNEL_BYTES_DERIVED: u64 = 0;
     /// No limit on anything.
-    pub const NO_LIMITS: Limits = [u64::MAX; crate::abi::JOB_LIMITS_WORDS];
+    pub const NO_LIMITS: Limits = [u64::MAX; crate::abi::job_limits::V1_WORDS];
+    /// The whole limits record (`abi::job_limits::BYTES`, AC3): the first version's words, then `set`, a mask of the `abi::job_limits` bits for the fields that
+    /// follow it, which are limits of the job's own only where their bit is set (zero is a limit: no regions, no I/O).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct JobLimits {
+        pub base: Limits,
+        pub set: u64,
+        pub regions: u64,
+        pub io_pages: u64,
+        pub io_vectors: u64,
+    }
+    impl JobLimits {
+        /// `base` and no limits of the job's own on regions or I/O.
+        pub const fn new(base: Limits) -> JobLimits {
+            JobLimits {
+                base,
+                set: 0,
+                regions: 0,
+                io_pages: 0,
+                io_vectors: 0,
+            }
+        }
+        /// With a limit of `n` regions in one address space of the job's processes (PL8).
+        pub const fn with_regions(mut self, n: u64) -> JobLimits {
+            self.set |= crate::abi::job_limits::REGIONS;
+            self.regions = n;
+            self
+        }
+        /// With limits of `pages` I/O-mapped pages and `vectors` interrupt vectors (IOMMU-SPEC 5.3).
+        pub const fn with_io(mut self, pages: u64, vectors: u64) -> JobLimits {
+            self.set |= crate::abi::job_limits::IO_PAGES | crate::abi::job_limits::IO_VECTORS;
+            self.io_pages = pages;
+            self.io_vectors = vectors;
+            self
+        }
+    }
+    /// A child job of `parent` (MANAGE) with the first version of the limits record (a shorter record than the kernel knows: no region or I/O limit).
     pub fn job_create(parent: u64, limits: &Limits) -> Ret {
-        syscall(
-            JOB_CREATE,
-            [parent as usize, limits.as_ptr() as usize, 0, 0, 0, 0],
+        job_create_record(
+            parent,
+            limits.as_ptr() as usize,
+            core::mem::size_of::<Limits>(),
         )
     }
-    pub fn job_set_limits(job: u64, limits: &Limits) -> Ret {
-        syscall(
-            JOB_SET_LIMITS,
-            [job as usize, limits.as_ptr() as usize, 0, 0, 0, 0],
+    /// `job_create` with the whole record, including the region limit and the I/O limits.
+    pub fn job_create_with(parent: u64, limits: &JobLimits) -> Ret {
+        job_create_record(
+            parent,
+            limits as *const JobLimits as usize,
+            core::mem::size_of::<JobLimits>(),
         )
+    }
+    /// `job_create` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own).
+    pub fn job_create_record(parent: u64, ptr: usize, size: usize) -> Ret {
+        syscall(JOB_CREATE, [parent as usize, ptr, size, 0, 0, 0])
+    }
+    /// Replace a job's limits (SET_LIMITS) with the first version of the record: the region limit and the I/O limits are cleared too.
+    pub fn job_set_limits(job: u64, limits: &Limits) -> Ret {
+        job_set_limits_record(
+            job,
+            limits.as_ptr() as usize,
+            core::mem::size_of::<Limits>(),
+        )
+    }
+    /// `job_set_limits` with the whole record.
+    pub fn job_set_limits_with(job: u64, limits: &JobLimits) -> Ret {
+        job_set_limits_record(
+            job,
+            limits as *const JobLimits as usize,
+            core::mem::size_of::<JobLimits>(),
+        )
+    }
+    /// `job_set_limits` with a record of any `size` at `ptr`.
+    pub fn job_set_limits_record(job: u64, ptr: usize, size: usize) -> Ret {
+        syscall(JOB_SET_LIMITS, [job as usize, ptr, size, 0, 0, 0])
     }
     /// `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes. Returns `a1` = used, `a2` = limit.
     pub fn job_info(job: u64, which: u64) -> Ret {
@@ -785,13 +853,6 @@ pub mod sys {
                 0,
                 0,
             ],
-        )
-    }
-    /// Set a job's limit on the regions one address space of its processes may hold (PL8): SET_LIMITS.
-    pub fn job_set_region_limit(job: u64, limit: u64) -> Ret {
-        syscall(
-            JOB_SET_REGION_LIMIT,
-            [job as usize, limit as usize, 0, 0, 0, 0],
         )
     }
     /// Set a thread's base priority (1 to 63) and flags (bit 0: round robin); `thread` 0 is the caller.
@@ -904,17 +965,7 @@ pub mod sys {
         )
     }
     pub fn process_start(process: u64, entry: u64, sp: u64, bootstrap: u64, arg: u64) -> Ret {
-        syscall(
-            PROCESS_START,
-            [
-                process as usize,
-                entry as usize,
-                sp as usize,
-                bootstrap as usize,
-                arg as usize,
-                0,
-            ],
-        )
+        process_start_features(process, entry, sp, bootstrap, arg, 0)
     }
     /// `process_start` with the `features` word (HD5): `start_features::NO_BOOTSTRAP` starts a process whose handles `process_clone_handles` copied, with
     /// no bootstrap channel (`bootstrap` must be 0; OD238).
@@ -926,17 +977,22 @@ pub mod sys {
         arg: u64,
         features: u64,
     ) -> Ret {
-        syscall(
-            PROCESS_START,
-            [
-                process as usize,
-                entry as usize,
-                sp as usize,
-                bootstrap as usize,
-                arg as usize,
-                features as usize,
-            ],
+        let rec = StartArgs {
+            entry,
+            sp,
+            bootstrap,
+            arg,
+            features,
+        };
+        process_start_record(
+            process,
+            &rec as *const StartArgs as usize,
+            core::mem::size_of::<StartArgs>(),
         )
+    }
+    /// `process_start` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own; AC3).
+    pub fn process_start_record(process: u64, ptr: usize, size: usize) -> Ret {
+        syscall(PROCESS_START, [process as usize, ptr, size, 0, 0, 0])
     }
     pub fn socket_create() -> Ret {
         syscall(SOCKET_CREATE, [0; 6])
@@ -1026,17 +1082,15 @@ pub mod sys {
     }
     /// Create and start a thread (SYSCALLS.md `thread_spawn`): `a1` is its handle (0 if detached), `a2` its tid.
     pub fn thread_spawn(process: u64, rec: &SpawnArgs) -> Ret {
-        syscall(
-            THREAD_SPAWN,
-            [
-                process as usize,
-                rec as *const SpawnArgs as usize,
-                0,
-                0,
-                0,
-                0,
-            ],
+        thread_spawn_record(
+            process,
+            rec as *const SpawnArgs as usize,
+            core::mem::size_of::<SpawnArgs>(),
         )
+    }
+    /// `thread_spawn` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own; AC3).
+    pub fn thread_spawn_record(process: u64, ptr: usize, size: usize) -> Ret {
+        syscall(THREAD_SPAWN, [process as usize, ptr, size, 0, 0, 0])
     }
     /// The user end of the channel the exceptions of `process`'s threads are delivered on (EX2; needs EXCEPTION): a message of
     /// `abi::exception::MESSAGE_BYTES` bytes with two handles (the thread, the exception) per fault the kernel cannot resolve.

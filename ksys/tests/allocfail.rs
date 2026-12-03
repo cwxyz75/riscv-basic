@@ -259,8 +259,8 @@ fn scenarios() -> Vec<Scenario> {
                 let limits: Vec<u8> = [u64::MAX; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
                 w.poke(BASE, &limits);
                 vec![
-                    go(w, nr::JOB_CREATE, [jh, BASE, 0, 0, 0, 0]),
-                    go(w, nr::JOB_SET_LIMITS, [jh, BASE, 0, 0, 0, 0]),
+                    go(w, nr::JOB_CREATE, [jh, BASE, 64, 0, 0, 0]),
+                    go(w, nr::JOB_SET_LIMITS, [jh, BASE, 64, 0, 0, 0]),
                     go(w, nr::JOB_INFO, [jh, 0, 0, 0, 0, 0]),
                 ]
             },
@@ -988,7 +988,7 @@ impl UW {
         .0
          .0
     }
-    fn record(&mut self, rec: [u64; 8]) {
+    fn record(&mut self, rec: &[u64]) {
         let bytes: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = self.us.procs.get_mut(&1).unwrap();
         kcore::usercopy::copy_to_user(
@@ -1043,9 +1043,11 @@ fn uscenarios() -> Vec<UScenario> {
             created: true,
             setup: |w| {
                 let bh = w.channel();
+                w.record(&[CODE, CODE + 0x10_000, bh, 99, 0]);
                 (
                     |w, bh| {
-                        let a = [w.ph, CODE, CODE + 0x10_000, bh, 99, 0];
+                        let _ = bh;
+                        let a = [w.ph, REC, abi::start_record::BYTES as u64, 0, 0, 0];
                         ksys::process_start(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1068,16 +1070,16 @@ fn uscenarios() -> Vec<UScenario> {
             setup: |w| {
                 let t = w.us.procs.get_mut(&2).unwrap();
                 kcore::ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+                w.record(&[
+                    CODE,
+                    CODE + 0x10_000,
+                    0,
+                    99,
+                    abi::start_features::NO_BOOTSTRAP,
+                ]);
                 (
                     |w, _| {
-                        let a = [
-                            w.ph,
-                            CODE,
-                            CODE + 0x10_000,
-                            0,
-                            99,
-                            abi::start_features::NO_BOOTSTRAP,
-                        ];
+                        let a = [w.ph, REC, abi::start_record::BYTES as u64, 0, 0, 0];
                         ksys::process_start(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1125,10 +1127,10 @@ fn uscenarios() -> Vec<UScenario> {
             name: "thread_spawn",
             created: false,
             setup: |w| {
-                w.record([CODE, 7, 0x1234, 0, 0, 0, 0, 0]);
+                w.record(&[CODE, 7, 0x1234, 0, 0, 0, 0]);
                 (
                     |w, _| {
-                        let a = [w.ph, REC, 0, 0, 0, 0];
+                        let a = [w.ph, REC, 56, 0, 0, 0];
                         ksys::thread_spawn(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1150,11 +1152,11 @@ fn uscenarios() -> Vec<UScenario> {
             name: "thread_spawn_covered",
             created: false,
             setup: |w| {
-                w.record([CODE, 7, 0x1234, 0, 0, 0, 0, 0]);
+                w.record(&[CODE, 7, 0x1234, 0, 0, 0, 0]);
                 let _ = exception_channel_on(w, false);
                 (
                     |w, _| {
-                        let a = [w.ph, REC, 0, 0, 0, 0];
+                        let a = [w.ph, REC, 56, 0, 0, 0];
                         let mut sp = ksys::thread_spawn(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1844,10 +1846,28 @@ fn iscenarios() -> Vec<IScenario> {
             },
         },
         IScenario {
-            name: "job_set_io_limits",
+            name: "job_set_limits_with_io_fields",
             run: |h, go| {
                 let job = h.child_job([UNLIMITED_6; 6]);
-                let _ = go(h, nr::JOB_SET_IO_LIMITS, [job, 10, 2, 0, 0, 0]);
+                let rec: Vec<u8> = [
+                    UNLIMITED_6,
+                    UNLIMITED_6,
+                    UNLIMITED_6,
+                    UNLIMITED_6,
+                    UNLIMITED_6,
+                    UNLIMITED_6,
+                    0,
+                    UNLIMITED_6,
+                    6,
+                    0,
+                    10,
+                    2,
+                ]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+                h.w.poke(BASE, &rec);
+                let _ = go(h, nr::JOB_SET_LIMITS, [job, BASE, 96, 0, 0, 0]);
             },
         },
     ]

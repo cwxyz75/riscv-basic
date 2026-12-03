@@ -1100,7 +1100,7 @@ pub mod claim {
     /// The kernel calls of a claim, made for one function and one driver job (which the implementation holds). Each returns `None`
     /// (or false) on any failure; the claim then undoes what it made.
     pub trait Kernel {
-        /// `job_set_io_limits(job, pages, vectors)`.
+        /// The job's limits on I/O-mapped pages and on interrupt vectors (the I/O fields of the limits record, `job_set_limits`, AC3).
         fn set_io_limits(&mut self, pages: u64, vectors: u64) -> bool;
         /// `iodomain_create` for the function, charged to the job: the control handle.
         fn domain_create(&mut self) -> Option<u64>;

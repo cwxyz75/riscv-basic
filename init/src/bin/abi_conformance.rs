@@ -203,6 +203,9 @@ fn run(lib: &Lib, r: &mut Report) {
         "sys_debug_root",
         "sys_vmo_create_dma",
         "sys_vmo_phys_addr",
+        // the two limits that were calls of their own are fields of the limits record now (AC3)
+        "sys_job_set_region_limit",
+        "sys_job_set_io_limits",
     ] {
         r.expect(lib, lib.at(sym).is_none(), sym);
     }
@@ -269,6 +272,7 @@ fn run(lib: &Lib, r: &mut Report) {
     channels(lib, r);
     events(lib, r);
     rights(lib, r);
+    records(lib, r);
 }
 
 /// `"sys_"` and the constant's name in lower case, in a buffer (no allocation here).
@@ -480,6 +484,59 @@ fn rights(lib: &Lib, r: &mut Report) {
         [v.a1, VmoRights::MAP.bits() as usize, 0, 0, 0, 0],
     );
     r.expect(lib, own.status == 0, "a VMO handle keeps its own MAP");
+}
+
+/// Versioned `(ptr, size)` records (AC3, P6): `thread_spawn` and `process_start` take theirs as a pointer and a size in a register of its own. A size below the
+/// first version or above 4096 is INVALID_ARGS, a set byte past the record the kernel knows is NOT_SUPPORTED, and both come before anything the record says.
+fn records(lib: &Lib, r: &mut Report) {
+    let zero = [0u64; 8];
+    let mut tail = [0u64; 8];
+    tail[7] = 1; // the last byte of 64: past both records
+    let p = lib.call("sys_process_create", [0; 6]);
+    r.expect(lib, p.status == 0, "process_create for the record check");
+    let is = |ret: Ret, s: Status| ret.status == s.code();
+    for (call, process, first, known) in [
+        ("sys_thread_spawn", 0usize, 56usize, 56usize),
+        ("sys_process_start", p.a1, 40, 40),
+    ] {
+        let at = |ptr: usize, size: usize| lib.call(call, [process, ptr, size, 0, 0, 0]);
+        let z = zero.as_ptr() as usize;
+        r.expect(
+            lib,
+            is(at(z, first - 1), Status::InvalidArgs),
+            "a size below the first version is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(z, 0), Status::InvalidArgs),
+            "size 0 is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(z, 4097), Status::InvalidArgs),
+            "a size over 4096 is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(8, known), Status::InvalidArgs),
+            "a bad pointer is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(tail.as_ptr() as usize, 64), Status::NotSupported),
+            "a set byte past the known record is NOT_SUPPORTED",
+        );
+        // a zero record of the known size, or longer with a zero tail, is read: what it says (no entry, no bootstrap handle) is what is refused
+        let read = |size: usize| {
+            let st = at(z, size).status;
+            st != Status::InvalidArgs.code() && st != Status::NotSupported.code()
+        };
+        r.expect(
+            lib,
+            read(known) && read(64),
+            "the known size, and a longer record with a zero tail, are read",
+        );
+    }
 }
 
 #[panic_handler]

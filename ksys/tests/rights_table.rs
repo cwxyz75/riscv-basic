@@ -321,7 +321,7 @@ fn process_rows() -> Vec<Row> {
             w.proc_call(nr::PROCESS_CLONE_HANDLES, [src, tgt, 0, 0, 0, 0])
         },
     ));
-    // process_start(process, entry, sp, bootstrap, arg, features): START
+    // process_start(process, record, size): START
     v.push(row(
         "process_start",
         "process",
@@ -330,16 +330,27 @@ fn process_rows() -> Vec<Row> {
         |r| {
             let mut w = pw();
             let ph = w.handle_to(2, r);
+            let rec: Vec<u8> = [CODE, SP, 0, 0, abi::start_features::NO_BOOTSTRAP]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            kcore::usercopy::copy_to_user_in(
+                w.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                REC,
+                &rec,
+            )
+            .unwrap();
             st(ksys::process_start(
                 &mut w.us,
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 &mut ksys::NoMap,
                 1,
-                [ph, CODE, SP, 0, 0, abi::start_features::NO_BOOTSTRAP],
+                [ph, REC, abi::start_record::BYTES as u64, 0, 0, 0],
             ))
         },
     ));
-    // thread_spawn(process, record): THREADS
+    // thread_spawn(process, record, size): THREADS
     v.push(row(
         "thread_spawn",
         "process",
@@ -348,7 +359,7 @@ fn process_rows() -> Vec<Row> {
         |r| {
             let mut w = pw();
             let ph = w.handle_to(2, r);
-            let rec: Vec<u8> = [CODE, 7, 0x1234, 0, 0, 0, 0, 0]
+            let rec: Vec<u8> = [CODE, 7, 0x1234, 0, 0, 0, 0]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
@@ -366,7 +377,7 @@ fn process_rows() -> Vec<Row> {
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 1,
                 10,
-                [ph, REC, 0, 0, 0, 0],
+                [ph, REC, abi::spawn::ARGS_BYTES as u64, 0, 0, 0],
             ))
         },
     ));
@@ -547,7 +558,7 @@ fn job_rows() -> Vec<Row> {
             ))
         },
     ));
-    // job_set_limits(job, record), job_set_region_limit(job, limit), job_set_io_limits(job, pages, vectors), job_set_nonpaged(swap, job): SET_LIMITS
+    // job_set_limits(job, record, size), job_set_nonpaged(swap, job): SET_LIMITS
     let on_host = |n: usize, args: fn(u64) -> [u64; 6]| {
         move |r: Rights| {
             let mem = IoMem::default();
@@ -565,21 +576,7 @@ fn job_rows() -> Vec<Row> {
         "job",
         j(JobRights::SET_LIMITS),
         none(),
-        on_host(nr::JOB_SET_LIMITS, |jh| [jh, BASE, 0, 0, 0, 0]),
-    ));
-    rows.push(row(
-        "job_set_region_limit",
-        "job",
-        j(JobRights::SET_LIMITS),
-        none(),
-        on_host(nr::JOB_SET_REGION_LIMIT, |jh| [jh, 100, 0, 0, 0, 0]),
-    ));
-    rows.push(row(
-        "job_set_io_limits",
-        "job",
-        j(JobRights::SET_LIMITS),
-        none(),
-        on_host(nr::JOB_SET_IO_LIMITS, |jh| [jh, 10, 10, 0, 0, 0]),
+        on_host(nr::JOB_SET_LIMITS, |jh| [jh, BASE, 64, 0, 0, 0]),
     ));
     rows.push(row(
         "job_set_nonpaged",

@@ -159,9 +159,10 @@ impl Launcher {
         let forwarded = &fwd[..];
         // Every program gets a job of its own under the launcher's (S4.5): it can make no more
         // processes than its allowance (OD247), only a few threads, and a bounded amount of memory, whatever it does.
-        let j = sys::job_create(
+        // (PL8: the regions of its address space are a quota too, no constant: a field of the limits record, AC3)
+        let j = sys::job_create_with(
             self.jobs,
-            &[
+            &sys::JobLimits::new([
                 u64::from(launch::clamp_processes(req.processes)),
                 PROGRAM_THREADS,
                 PROGRAM_PAGES,
@@ -170,7 +171,8 @@ impl Launcher {
                 PROGRAM_IPC_BYTES,
                 0,
                 u64::MAX,
-            ],
+            ])
+            .with_regions(PROGRAM_REGIONS),
         );
         if j.status != 0 {
             close_all(forwarded);
@@ -181,8 +183,6 @@ impl Launcher {
         // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
         // real-time budget. (Without this every job inherits the root's 63.)
         let _ = sys::job_set_sched(job, PROGRAM_MAX_PRIO, 0, 1024);
-        // (PL8: the regions of its address space are a quota too, no constant)
-        let _ = sys::job_set_region_limit(job, PROGRAM_REGIONS);
         let result = spawn::spawn_in_exact(&image, req.startup, forwarded, job);
         // (the process holds the job now; ours is not needed, and must not be kept: a
         // handle to its own job's MANAGE would let the launcher outlive nothing useful)

@@ -34,12 +34,17 @@ fn swap(w: &mut World) -> u64 {
 
 /// A child of `parent` with no limits of its own.
 fn child(w: &mut World, parent: u64) -> u64 {
-    let rec: Vec<u8> = [u64::MAX; abi::JOB_LIMITS_WORDS]
+    let rec: Vec<u8> = [u64::MAX; abi::job_limits::V1_WORDS]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
     w.poke(BASE, &rec);
-    w.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap()
+    w.ok(
+        nr::JOB_CREATE,
+        [parent, BASE, abi::job_limits::MIN_BYTES as u64, 0, 0, 0],
+    )
+    .0
+    .unwrap()
 }
 
 /// `job_info(job, 15)`: (NONPAGED now, the job's own flag).

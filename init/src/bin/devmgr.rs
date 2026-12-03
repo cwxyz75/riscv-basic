@@ -52,7 +52,7 @@
 //!    smaller than its class needs; bus mastering stays off; and refuse (`Busy`) a function already claimed, or a driver job that
 //!    already holds a claim (one function per job);
 //! 2. reset the device (10.4: it may have been left running; loud if it does not complete), set **finite limits of both kinds** on
-//!    the driver's job (`job_set_io_limits`: the pages of the class's DMA VMOs with a small margin, and exactly the class's vectors;
+//!    the driver's job (the I/O limits of the job's limits record: the pages of the class's DMA VMOs with a small margin, and exactly the class's vectors;
 //!    hierarchical, so a job the driver makes is bound by them), then `iodomain_create` for the function's requester id, naming
 //!    that job;
 //! 3. create the driver's DMA VMOs (`vmo_create_dma_in`, charged to the driver's job);
@@ -287,7 +287,14 @@ struct SysKernel {
 
 impl pcicore::claim::Kernel for SysKernel {
     fn set_io_limits(&mut self, pages: u64, vectors: u64) -> bool {
-        sys::job_set_io_limits(self.job, pages, vectors).status == 0
+        // (the record replaces ALL of the job's own limits (the claim sets the driver job's limits; the job is the claimant's own, which could set them itself, and
+        // the ancestors' limits still bound it): the claimed driver job is made for the driver and is documented to carry no limits of its own)
+        sys::job_set_limits_with(
+            self.job,
+            &sys::JobLimits::new(sys::NO_LIMITS).with_io(pages, vectors),
+        )
+        .status
+            == 0
     }
     fn domain_create(&mut self) -> Option<u64> {
         let r = sys::iodomain_create(self.res, u64::from(self.rid), self.job);
@@ -1145,7 +1152,7 @@ impl DevMgr {
         if d.claim.is_some() {
             return Err(Status::Busy);
         }
-        // one function per driver job: its limits are this function's (`job_set_io_limits` replaces them)
+        // one function per driver job: its limits are this function's (`job_set_limits` replaces them)
         let job_koid = sys::object_info(job);
         if job_koid.status != 0 {
             return Err(Status::BadRequest);

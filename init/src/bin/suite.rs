@@ -10670,7 +10670,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         }
         n
     };
-    let sr = sys::job_set_region_limit(j, held + 10);
+    let sr = set_region_limit(j, held + 10);
     ensure_eq!(
         sr.status,
         0,
@@ -10705,11 +10705,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     ensure_eq!(r.status, 0, "room again after an unmap");
     sys::handle_close(v);
     // lowering the quota below what is held leaves it and refuses more
-    ensure_eq!(
-        st(sys::job_set_region_limit(j, 1)),
-        Some(S::Ok),
-        "lower the quota"
-    );
+    ensure_eq!(st(set_region_limit(j, 1)), Some(S::Ok), "lower the quota");
     let v = vmo(1)?;
     ensure_eq!(
         st(sys::process_map_anywhere(p, v, 0, 4096, PF_R | PF_W)),
@@ -12260,7 +12256,7 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
 
 /// HD5: the reserved places in the ABI are named and refused with the stated status, and a refusal changes nothing (KERNEL-V1-SPEC 7.5).
 fn reserved_abi_space_is_refused() -> Outcome {
-    use rt::abi::{map_flags, start_features, syscall as nr, thread_state};
+    use rt::abi::{map_flags, start_features, thread_state};
     let p = proc_create()?;
     let v = vmo(1)?;
     let at = FIXED_WINDOW; // (a fresh child maps only the library, in the mapping arena: this is free)
@@ -12316,10 +12312,16 @@ fn reserved_abi_space_is_refused() -> Outcome {
             S::NotSupported,
         ),
     ] {
+        let rec = rt::StartArgs {
+            bootstrap: a,
+            features,
+            ..rt::StartArgs::default()
+        };
         ensure_eq!(
-            st(rt::syscall(
-                nr::PROCESS_START,
-                [q as usize, 0, 0, a as usize, 0, features as usize]
+            st(sys::process_start_record(
+                q,
+                &rec as *const rt::StartArgs as usize,
+                core::mem::size_of::<rt::StartArgs>()
             )),
             Some(want),
             "process_start with features {features:#x}"
@@ -18685,7 +18687,7 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
         let mut pending: Vec<u64> = Vec::new();
         let r = (|| {
             ok(
-                sys::job_set_io_limits(dj, MATRIX_IO_PAGES, MATRIX_VECTORS),
+                set_io_limits(dj, MATRIX_IO_PAGES, MATRIX_VECTORS),
                 "the driver's job's I/O limits",
             )?;
             // each device's rings first (mapped by the supervisor and the driver; the rows do not aim at them), so that the page after
@@ -19728,7 +19730,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
         sys::handle_close(root);
         let dj = dj?;
         let r = (|| {
-            ok(sys::job_set_io_limits(dj, 3, 2), "the parent's limits")?;
+            ok(set_io_limits(dj, 3, 2), "the parent's limits")?;
             let cj = job(dj, u64::MAX, u64::MAX, u64::MAX)?;
             let r = (|| {
                 ensure_eq!(
@@ -26243,7 +26245,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                 "create: a device id past the tree's"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(iojob, 0, 0)),
+                st(set_io_limits(iojob, 0, 0)),
                 Some(S::Ok),
                 "the domain's job maps nothing"
             );
@@ -26383,17 +26385,17 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
         .a1 as u64;
         let r2 = (|| {
             ensure_eq!(
-                st(sys::job_set_io_limits(BAD, 1, 1)),
+                st(set_io_limits(BAD, 1, 1)),
                 Some(S::BadHandle),
                 "set_io_limits: no job"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(ev, 1, 1)),
+                st(set_io_limits(ev, 1, 1)),
                 Some(S::WrongType),
                 "set_io_limits: an event"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(no_limits, 1, 1)),
+                st(set_io_limits(no_limits, 1, 1)),
                 Some(S::AccessDenied),
                 "set_io_limits: no SET_LIMITS"
             );
@@ -27936,6 +27938,29 @@ fn job(parent: u64, procs: u64, threads: u64, pages: u64) -> Result<u64, Detail>
     job_kb(parent, procs, threads, pages, rt::sys::KERNEL_BYTES_DERIVED)
 }
 
+/// The limits `job` gives, as the record's first version (AC3), for the calls below that replace a job's limits and set one more field of the record.
+const OPEN_LIMITS: rt::sys::Limits = [
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    rt::sys::KERNEL_BYTES_DERIVED,
+    u64::MAX,
+];
+
+/// A job's region quota (PL8), the region field of its limits record (AC3: the call `job_set_region_limit` is gone): the limits `job` gives, with this one.
+fn set_region_limit(j: u64, n: u64) -> rt::Ret {
+    sys::job_set_limits_with(j, &sys::JobLimits::new(OPEN_LIMITS).with_regions(n))
+}
+
+/// A job's limits on I/O-mapped pages and interrupt vectors (IOMMU-SPEC 5.3), the I/O fields of its limits record (AC3: the call `job_set_io_limits` is gone):
+/// the limits `job` gives, with these.
+fn set_io_limits(j: u64, pages: u64, vectors: u64) -> rt::Ret {
+    sys::job_set_limits_with(j, &sys::JobLimits::new(OPEN_LIMITS).with_io(pages, vectors))
+}
+
 /// `job` with a kernel-bytes limit of its own (OD213 (8), T254: kernel stacks, page tables and records are kernel bytes, not pages).
 fn job_kb(
     parent: u64,
@@ -29097,16 +29122,6 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_info on an event"
     );
     ensure_eq!(
-        st(sys::job_set_region_limit(ev, 5)),
-        Some(S::WrongType),
-        "job_set_region_limit on an event"
-    );
-    ensure_eq!(
-        st(sys::job_set_region_limit(0, 5)),
-        Some(S::BadHandle),
-        "job_set_region_limit on handle 0"
-    );
-    ensure_eq!(
         st(sys::job_create(
             0,
             &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
@@ -29180,11 +29195,6 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         )),
         Some(S::AccessDenied),
         "kill may not set limits"
-    );
-    ensure_eq!(
-        st(sys::job_set_region_limit(manage, 5)),
-        Some(S::AccessDenied),
-        "manage may not set the region limit"
     );
     ensure_eq!(
         st(sys::job_set_limits(
@@ -31916,12 +31926,286 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
     Ok(())
 }
 
+/// AC3, P6 (SYSCALLS.md "Versioned records"): `job_create`, `job_set_limits`, `thread_spawn` and `process_start` take their record as `(ptr, size)`. A shorter
+/// record than the kernel's is zero-extended and works, a longer one works with a zero tail and is NOT_SUPPORTED with any byte of it set, a size below the
+/// first version or above 4096 and a bad pointer are INVALID_ARGS, and a refusal changes nothing. One case per call, in the machine.
+fn versioned_records_accept_short_and_refuse_unknown_tails() -> Outcome {
+    use rt::abi::job_limits as jl;
+    // `words` as little-endian bytes, padded with zeros (or cut) to `size`
+    fn bytes(words: &[u64], size: usize) -> Vec<u8> {
+        let mut v: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        v.resize(size.max(v.len()), 0);
+        v.truncate(size);
+        v
+    }
+    let max_regions = rt::abi::limits::MAX_REGIONS as u64;
+    let none = u64::MAX;
+
+    // ---- job_create and job_set_limits: the limits record (64 bytes the first version, 96 the whole)
+    let root = root_job()?;
+    let first = [none, none, none, none, none, none, 0, none];
+    let with = |set: u64, regions: u64, pages: u64, vectors: u64| -> Vec<u64> {
+        let mut w = first.to_vec();
+        w.extend([set, regions, pages, vectors]);
+        w
+    };
+    let all = with(jl::SET_KNOWN, 33, 5, 3);
+    let create = |b: &[u8], size: usize| sys::job_create_record(root, b.as_ptr() as usize, size);
+    let limits_of = |j: u64| -> (u64, u64, u64) {
+        (
+            sys::job_info(j, 11).a2 as u64,
+            sys::job_info(j, 12).a2 as u64,
+            sys::job_info(j, 13).a2 as u64,
+        )
+    };
+    // the first version: a short record, zero-extended, sets none of the three
+    // (the typed wrapper sends the first version, 64 bytes)
+    let j = ok(
+        sys::job_create(root, &first),
+        "job_create, the first version",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        limits_of(j),
+        (max_regions, none, none),
+        "a short record sets no region or I/O limit"
+    );
+    // the whole record sets all three, and the job reports them
+    let whole = bytes(&all, jl::BYTES);
+    let k = ok(create(&whole, jl::BYTES), "job_create, the whole record")?.a1 as u64;
+    ensure_eq!(limits_of(k), (33, 5, 3), "the folded limits");
+    // (a mask that sets one, a value of zero: zero is a limit, not "none")
+    let zero = bytes(&with(jl::IO_PAGES, 0, 0, 0), jl::BYTES);
+    let z = ok(create(&zero, jl::BYTES), "a limit of zero")?.a1 as u64;
+    ensure_eq!(
+        limits_of(z),
+        (max_regions, 0, none),
+        "zero I/O pages is a limit"
+    );
+    // the region limit is enforced: a process of a job with a limit of one region holds one mapping
+    let one = bytes(&with(jl::REGIONS, 1, 0, 0), jl::BYTES);
+    let q = ok(create(&one, jl::BYTES), "a job with one region")?.a1 as u64;
+    let p = proc_create_in(q)?;
+    let (v1, v2) = (vmo(1)?, vmo(1)?);
+    let r = (|| -> Outcome {
+        ensure_eq!(
+            st(sys::process_map(p, v1, 0x1_0000, 0, 4096, PF_R)),
+            Some(S::Ok),
+            "the one region"
+        );
+        ensure_eq!(
+            sys::process_map(p, v2, 0x2_0000, 0, 4096, PF_R).status,
+            -15, // (QUOTA)
+            "a second is over the limit of the job made with it"
+        );
+        Ok(())
+    })();
+    for h in [p, v1, v2, q, z] {
+        sys::handle_close(h);
+    }
+    r?;
+    // longer than the kernel's record: a zero tail works, a set byte is NOT_SUPPORTED, wherever it is
+    let long = bytes(&all, 200);
+    let l = ok(
+        create(&long, 200),
+        "job_create, a longer record with a zero tail",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        limits_of(l),
+        (33, 5, 3),
+        "a longer record is read as far as the kernel knows it"
+    );
+    sys::handle_close(l);
+    for (size, at) in [(jl::BYTES + 1, jl::BYTES), (200, 199), (4096, 4095)] {
+        let mut b = bytes(&all, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(create(&b, size)),
+            Some(S::NotSupported),
+            "job_create: byte {at} of {size} set"
+        );
+        ensure_eq!(
+            st(sys::job_set_limits_record(k, b.as_ptr() as usize, size)),
+            Some(S::NotSupported),
+            "job_set_limits: byte {at} of {size} set"
+        );
+    }
+    // the sizes and the pointer and the mask
+    for size in [0, jl::MIN_BYTES - 1, 4097, 1 << 20] {
+        ensure_eq!(
+            st(create(&whole, size)),
+            Some(S::InvalidArgs),
+            "job_create: size {size}"
+        );
+        ensure_eq!(
+            st(sys::job_set_limits_record(k, whole.as_ptr() as usize, size)),
+            Some(S::InvalidArgs),
+            "job_set_limits: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::job_create_record(root, 8, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_create: a bad pointer"
+    );
+    ensure_eq!(
+        st(sys::job_set_limits_record(k, 8, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_set_limits: a bad pointer"
+    );
+    let odd = bytes(&with(jl::SET_KNOWN | 8, 1, 1, 1), jl::BYTES);
+    ensure_eq!(
+        st(create(&odd, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_create: a set bit nobody knows"
+    );
+    ensure_eq!(
+        st(sys::job_set_limits_record(
+            k,
+            odd.as_ptr() as usize,
+            jl::BYTES
+        )),
+        Some(S::InvalidArgs),
+        "job_set_limits: a set bit nobody knows"
+    );
+    ensure_eq!(limits_of(k), (33, 5, 3), "the refusals changed nothing");
+    // job_set_limits replaces what the job has: the first version clears the three, the whole record sets them
+    ok(
+        sys::job_set_limits(k, &first),
+        "job_set_limits, the first version",
+    )?;
+    ensure_eq!(
+        limits_of(k),
+        (max_regions, none, none),
+        "a short record clears them"
+    );
+    ok(
+        sys::job_set_limits_record(k, whole.as_ptr() as usize, jl::BYTES),
+        "job_set_limits, the whole record",
+    )?;
+    ensure_eq!(
+        limits_of(k),
+        (33, 5, 3),
+        "and the whole record sets them again"
+    );
+    for h in [j, k, root] {
+        sys::handle_close(h);
+    }
+
+    // ---- thread_spawn: the record is 56 bytes, its only version
+    let me = me()?;
+    let good = spawn_rec(spawn_probe);
+    let words = [
+        good.entry,
+        good.arg,
+        good.tp,
+        good.stack_bytes,
+        good.guard_bytes,
+        u64::from(good.priority) | u64::from(good.flags) << 32,
+        good.sp,
+    ];
+    let spawn = |b: &[u8], size: usize| sys::thread_spawn_record(me, b.as_ptr() as usize, size);
+    for size in [56, 57, 64, 4096] {
+        let b = bytes(&words, size);
+        // (56 through the typed wrapper, which sends `size_of::<SpawnArgs>()`)
+        let r = if size == 56 {
+            ok(sys::thread_spawn(me, &good), "thread_spawn: the known size")?
+        } else {
+            ok(
+                spawn(&b, size),
+                "thread_spawn: a longer record with a zero tail",
+            )?
+        };
+        sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 1000);
+        sys::handle_close(r.a1 as u64);
+    }
+    for (size, at) in [(57, 56), (64, 63), (4096, 4095)] {
+        let mut b = bytes(&words, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(spawn(&b, size)),
+            Some(S::NotSupported),
+            "thread_spawn: byte {at} of {size} set"
+        );
+    }
+    for size in [0, 55, 4097, 1 << 20] {
+        ensure_eq!(
+            st(spawn(&bytes(&words, 56), size)),
+            Some(S::InvalidArgs),
+            "thread_spawn: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::thread_spawn_record(me, 8, 56)),
+        Some(S::InvalidArgs),
+        "thread_spawn: a bad pointer"
+    );
+
+    // ---- process_start: the record is 40 bytes (entry, sp, bootstrap, arg, features), its only version
+    let code = vmo(1)?;
+    let stack = vmo(1)?;
+    let (mine, theirs) = channel()?;
+    let q = proc_create()?;
+    ok(
+        sys::process_map(q, code, 0x2_0000, 0, 4096, PF_R | PF_X),
+        "map some code",
+    )?;
+    ok(
+        sys::process_map(q, stack, 0x4_0000, 0, 4096, PF_R | PF_W),
+        "and a stack",
+    )?;
+    let rec = [0x2_0000, 0x4_1000, theirs, 0, 0];
+    let start = |b: &[u8], size: usize| sys::process_start_record(q, b.as_ptr() as usize, size);
+    for size in [0, 39, 4097, 1 << 20] {
+        ensure_eq!(
+            st(start(&bytes(&rec, 40), size)),
+            Some(S::InvalidArgs),
+            "process_start: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::process_start_record(q, 8, 40)),
+        Some(S::InvalidArgs),
+        "process_start: a bad pointer"
+    );
+    for (size, at) in [(41, 40), (64, 63), (4096, 4095)] {
+        let mut b = bytes(&rec, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(start(&b, size)),
+            Some(S::NotSupported),
+            "process_start: byte {at} of {size} set"
+        );
+    }
+    ensure_eq!(
+        sys::handle_duplicate(theirs, Rights::SAME.0).status,
+        0,
+        "the refusals left the bootstrap end with us"
+    );
+    // a longer record with a zero tail starts the process (its code is zeros: it ends at once with an illegal instruction)
+    let b = bytes(&rec, 64);
+    ok(
+        start(&b, 64),
+        "process_start: a longer record with a zero tail",
+    )?;
+    wait_ended(q, 2000)?;
+    for h in [q, mine, code, stack] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn thread_spawn_error_cases() -> Outcome {
     let me = me()?;
     let go = |p: u64, rec: &rt::SpawnArgs| st(sys::thread_spawn(p, rec));
     let good = spawn_rec(spawn_probe);
     ensure_eq!(
-        st(rt::syscall(abi_nr_spawn(), [me as usize, 8, 0, 0, 0, 0])),
+        st(sys::thread_spawn_record(
+            me,
+            8,
+            core::mem::size_of::<rt::SpawnArgs>()
+        )),
         Some(S::InvalidArgs),
         "a bad args pointer"
     );
@@ -31950,7 +32234,7 @@ fn thread_spawn_error_cases() -> Outcome {
     );
     let nothing = rt::SpawnArgs { entry: 0, ..good };
     ensure_eq!(go(me, &nothing), Some(S::InvalidArgs), "entry 0");
-    let cases: [(&str, rt::SpawnArgs); 8] = [
+    let cases: [(&str, rt::SpawnArgs); 7] = [
         (
             "stack bytes over 64 MiB",
             rt::SpawnArgs {
@@ -31973,13 +32257,6 @@ fn thread_spawn_error_cases() -> Outcome {
             },
         ),
         ("a reserved flag", rt::SpawnArgs { flags: 16, ..good }),
-        (
-            "the reserved word",
-            rt::SpawnArgs {
-                reserved: 1,
-                ..good
-            },
-        ),
         (
             "priority 64",
             rt::SpawnArgs {
@@ -32021,10 +32298,6 @@ fn thread_spawn_error_cases() -> Outcome {
     sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 1000);
     sys::handle_close(r.a1 as u64);
     Ok(())
-}
-
-fn abi_nr_spawn() -> usize {
-    rt::abi::syscall::THREAD_SPAWN
 }
 
 /// T160 (KT9, T177), T297: the machine has no more commit to promise while a process starts threads, and every start is refused with
@@ -34642,6 +34915,10 @@ pub fn app_main() -> i32 {
         ),
         ("the_stack_arena_is_the_kernels", the_stack_arena_is_the_kernels),
         ("thread_spawn_error_cases", thread_spawn_error_cases),
+        (
+            "versioned_records_accept_short_and_refuse_unknown_tails",
+            versioned_records_accept_short_and_refuse_unknown_tails,
+        ),
         (
             "thread_spawn_gives_every_stack_back",
             thread_spawn_gives_every_stack_back,

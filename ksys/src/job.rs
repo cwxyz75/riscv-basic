@@ -8,9 +8,9 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use kcore::ipc;
-use kcore::job::{IoResource, JobError, Limits, Resource};
+use kcore::job::{IoResource, JobError, Limits, Resource, UNLIMITED};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::copy_from_user_in;
+use kcore::usercopy::read_versioned_in;
 
 /// What a failed ledger call looks like to a program (OD188): running into a limit of the job or of an ancestor is QUOTA, the system-wide
 /// backstop on jobs NO_MEMORY, a job that is gone a bad state (`JobError::status`).
@@ -18,17 +18,27 @@ pub fn job_status(e: JobError) -> Status {
     e.status()
 }
 
-/// Read the eight limits (processes, threads, pages, jobs, objects, ipc bytes: `u64::MAX` means none; kernel bytes: `u64::MAX` none, 0 the default
-/// of an eighth of the page limit, OD213 (8); large pages: `u64::MAX` none of its own, 0 no large pages, T318) from the `abi::JOB_LIMITS_WORDS` words of user memory at `ptr`.
+/// Read the limits record (AC3, SYSCALLS.md "Versioned records") of `size` bytes at `ptr`: words 0 to 7 are processes, threads, pages, jobs, objects, ipc bytes
+/// (`u64::MAX` means none), kernel bytes (`u64::MAX` none, 0 the default of an eighth of the page limit, OD213 (8)) and large pages (`u64::MAX` none of its own, 0 no
+/// large pages, T318); word 8 is the mask of which of the next three the record sets (a bit the kernel does not know is INVALID_ARGS), words 9 to 11 the region
+/// limit and the two I/O limits. A field the record does not set, or a short record does not reach, is no limit of the job's own.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
-)] // INVARIANT: the record is eight words (64 bytes, copied in whole), read at word indices 0 to 7, so the slices are inside it and `try_into` of eight bytes cannot fail
-fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Status> {
-    const _: () = assert!(abi::JOB_LIMITS_WORDS == 8);
-    let raw = copy_from_user_in(c.aspace, &mut *c.mem, ptr, abi::JOB_LIMITS_WORDS * 8)?;
+)]
+// INVARIANT: `read_versioned_in` returns exactly `abi::job_limits::BYTES` (96) bytes, read at word indices 0 to 11, so the slices are inside it and `try_into` of eight bytes cannot fail
+#[inline(never)]
+fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64, size: u64) -> Result<Limits, Status> {
+    use abi::job_limits as jl;
+    const _: () = assert!(jl::WORDS == 12 && jl::V1_WORDS == 8);
+    let raw = read_versioned_in(c.aspace, &mut *c.mem, ptr, size, jl::MIN_BYTES, jl::BYTES)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    let set = w(8);
+    if set & !jl::SET_KNOWN != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let own = |bit: u64, word: usize| if set & bit != 0 { w(word) } else { UNLIMITED };
     Ok(Limits {
         processes: w(0),
         threads: w(1),
@@ -38,6 +48,9 @@ fn read_limits<M: PhysMem>(c: &mut Ctx<'_, M>, ptr: u64) -> Result<Limits, Statu
         ipc_bytes: w(5),
         kernel_bytes: w(6),
         large_pages: w(7),
+        regions: own(jl::REGIONS, 9),
+        io_pages: own(jl::IO_PAGES, 10),
+        io_vectors: own(jl::IO_VECTORS, 11),
     })
 }
 
@@ -52,12 +65,10 @@ pub fn job_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
     Some(r.map_err(|s| (s, None, None)))
 }
 
-/// The job calls over the ledger alone (T304): `job_info`, `job_set_region_limit`, `job_set_io_limits` (`crate::ledger_call_of` decodes only
-/// these as `LedgerCall::Job`).
+/// The job calls over the ledger alone (T304): `job_info`, `job_set_nonpaged` (`crate::ledger_call_of` decodes only these as `LedgerCall::Job`).
 pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let r = match n {
         nr::JOB_INFO => job_info(a, c),
-        nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS => job_set(n, a, c).map(|()| (None, None)),
         nr::JOB_SET_NONPAGED => job_set_nonpaged(a, c).map(|()| (None, None)),
         // (not reached: see above)
         _ => Err(Status::BadSyscall),
@@ -65,8 +76,8 @@ pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     r.map_err(|s| (s, None, None))
 }
 
-/// `job_create(parent, limits_ptr) -> handle`: a child job of the job `parent` (needs MANAGE) with the eight limits at `limits_ptr`. The child can
-/// never use more than any ancestor allows, whatever its own limits say.
+/// `job_create(parent, limits, size) -> handle`: a child job of the job `parent` (needs MANAGE) with the limits record of `size` bytes at `limits`
+/// (`read_limits`). The child can never use more than any ancestor allows, whatever its own limits say. The handle is checked before the record is read.
 #[inline(never)]
 fn job_create<M: PhysMem>(
     a: &[u64; 6],
@@ -76,7 +87,7 @@ fn job_create<M: PhysMem>(
     // to make another at once
     ipc::settle(c.objs, c.mem.jobs());
     let parent = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE)?;
-    let limits = read_limits(c, a[1])?;
+    let limits = read_limits(c, a[1], a[2])?;
     job_make(c, parent, limits)
 }
 
@@ -108,22 +119,6 @@ fn job_make<M: PhysMem>(
     }
 }
 
-/// The calls that set a job's limits; each needs SET_LIMITS (not MANAGE), and usage above a new limit is not undone (later charges fail until it is
-/// back under).
-/// - `job_set_limits(job, limits_ptr)`: the seven limits at `limits_ptr` (`job_set_limits`, below: it reads user memory).
-/// - `job_set_region_limit(job, limit)`: the most regions one address space of a process of the job may hold (PL8); the smallest value along the
-///   job's ancestors applies. A space already above a lowered limit keeps its regions and can add none.
-/// - `job_set_io_limits(job, io_pages, vectors)` (IOMMU-SPEC 5.3): the job's limits on I/O-mapped pages and on interrupt vectors (`u64::MAX`: none
-///   of its own; the smallest along the ancestors applies).
-#[inline(never)]
-fn job_set(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
-    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
-    match n {
-        nr::JOB_SET_REGION_LIMIT => c.jobs.set_region_limit(job, a[1]).map_err(job_status),
-        _ => c.jobs.set_io_limits(job, a[1], a[2]).map_err(job_status),
-    }
-}
-
 /// `job_set_nonpaged(swap, job)` (T323, OD253): set the job's NONPAGED flag. `swap` must be a swap resource handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
 /// ACCESS_DENIED: the root resource is not one), `job` a job handle with SET_LIMITS. The flag is the job's own and is never cleared; a job is NONPAGED
 /// while it or any ancestor has it set. The handles are checked in that order, and nothing changes on an error; setting it again changes nothing.
@@ -134,11 +129,13 @@ fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
     c.jobs.set_nonpaged(job).map_err(job_status)
 }
 
-/// `job_set_limits(job, limits_ptr)`: the handle is checked before the record is read (BAD_HANDLE before a bad pointer).
+/// `job_set_limits(job, limits, size)`: the limits record of `size` bytes at `limits` (`read_limits`) replaces every limit the job has of its own, the region
+/// limit and the two I/O limits with the rest; the handle is checked before the record is read (BAD_HANDLE before a bad pointer). Usage above a new limit
+/// is not undone (later charges fail until it is back under).
 #[inline(never)]
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
     let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
-    let limits = read_limits(c, a[1])?;
+    let limits = read_limits(c, a[1], a[2])?;
     c.mem.jobs().set_limits(job, limits).map_err(job_status)
 }
 
