@@ -474,3 +474,9 @@ channels and thread state (KERNEL-V1-SPEC 3.6), which lifts the limit "delivery 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-30, agreeing to the manager's recommendations on T298, T300 and T301: "Agreed to all three"); an agent may not amend a spec without it.**
 
 Section 10.1, under the rule of OS-ARCHITECTURE's amendment of 2026-11-29 (OD189, OD193). `authd`'s text protocol answers a `set` that is not allowed with `refused`, and a `set` succeeds only once while the store is empty, so a client that stopped waiting and sent it again could not tell its own success from a refusal. Every request of `authd`'s protocol that changes state (`set` today) therefore carries a client-chosen request id as its first argument (`set <id> <name> <password>`); `authd` remembers the replies to its client's recent ids (at least the last 16) and answers a repeated id with the first reply, without acting again. Read-only requests (`check`, `reset-allowed`, `count`) carry none and are always safe to repeat. A request that changes state and has no id is refused.
+
+## Amendment 2026-12-03: Q10 is answered: revocation is by proxy (OD264) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
+
+Section 15, item 10 and the sentence of section 8 (Adapters) that leaves "passing a service connection to another program, and revocation" open: **answered (OD264)**. Revocation is by proxy: the kernel has no revoke call; a program that passes a connection on and must keep the power to cut it off passes a proxy connection. Passing a connection on is an ordinary handle transfer. (Q-SIGINT's answer, OD263, goes into this specification with the userland signals, SIG4.)

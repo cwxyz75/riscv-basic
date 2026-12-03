@@ -791,3 +791,9 @@ Section 6.1 (the memory layers) gains the **swap pager**, a user-mode server tha
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
 
 Section 5.1 (jobs): **an object is charged to the job its creating call names** (a `job` argument, a job handle with MANAGE, or 0 for the caller's own job), for every call that makes an object; `thread_spawn` charges the target process's job and `job_create` its parent. A job also has a **creation-policy mask** (a field of its limits record) that denies whole kinds of object to the job and to every job below it; a denied create is ACCESS_DENIED and charges nothing, and a job's mask only grows (SYSCALLS.md, "Creation policies").
+
+## Amendment 2026-12-03: the timer object, user packets and WRITABLE; Q10 answered: revocation is by proxy (OD264, OD265, OD266) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
+
+Section 5.2: the row "Event / timer" is built as two objects, the event and a timer object that KERNEL-V1-SPEC's amendment of this date describes. Sections 5.3 and 5.4: a port takes user packets (`port_queue`), and a channel's WRITABLE signal means room for a message of the maximum size. **Section 18, Q10: answered (OD264, the owner, 2026-12-03): capability revocation is by proxy.** The kernel has no revoke call and no handle-derivation tree; a holder that may need to take a right back gives the other party a handle to a proxy it serves, and the proxy closing its end, or refusing, is the revocation. Passing a service connection on is an ordinary handle transfer; a passer that must keep the power to cut it off passes a proxy connection instead.
