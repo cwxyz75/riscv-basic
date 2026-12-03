@@ -52,8 +52,26 @@ pub fn swap_attach<M: PhysMem>(
         return Err(Status::BadState);
     }
     let window = pin_window(mem, vmo, pages)?;
-    if let Err(e) = us.swap.attach(pager, window.clone()) {
+    attach_area(us, mem, (pager, vmo), window, (slots, scope))
+}
+
+/// `swap_attach`'s last part, with the window pinned: the VMO held, the area in the table and in the ledger; every step undone if a later one is refused. A
+/// frame of its own (KT13).
+#[inline(never)]
+fn attach_area<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (u64, u64),
+    window: Vec<Pfn>,
+    (slots, scope): (u64, Option<kcore::job::JobId>),
+) -> Result<(), Status> {
+    if !hold_window(mem, vmo) {
         unpin_all(mem, &window);
+        return Err(Status::BadState);
+    }
+    if let Err(e) = us.swap.attach(pager, vmo, window.clone()) {
+        unpin_all(mem, &window);
+        unhold_window(mem, vmo);
         return Err(match e {
             ks::AttachError::NoMemory => Status::NoMemory,
             ks::AttachError::Exists => Status::BadState,
@@ -64,6 +82,7 @@ pub fn swap_attach<M: PhysMem>(
         other => {
             let frames = us.swap.detach(pager);
             unpin_all(mem, &frames);
+            unhold_window(mem, vmo);
             Err(match other {
                 SwapAttach::NoMemory => Status::NoMemory,
                 SwapAttach::Invalid => Status::InvalidArgs,
@@ -150,6 +169,19 @@ fn pin_window<M: PhysMem>(
     Ok(frames)
 }
 
+/// The area takes the window VMO (a reference, and no shrink while it is held).
+#[inline(never)]
+fn hold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) -> bool {
+    mem.fam(vmo).vmos.hold_swap_window(vmo)
+}
+
+/// The area does not have the window any more.
+#[inline(never)]
+fn unhold_window<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: u64) {
+    let f = mem.fam(vmo);
+    f.vmos.release_swap_window(f.mm, f.jobs, vmo);
+}
+
 /// Give back the pins `pin_window` took.
 #[inline(never)]
 fn unpin_all<M: PhysMem>(mem: &mut dyn MemAccess<M>, frames: &[Pfn]) {
@@ -174,9 +206,11 @@ pub fn swap_done<M: PhysMem>(
         return Err(Status::BadState);
     }
     let idx = usize::try_from(a[1]).map_err(|_| Status::InvalidArgs)?;
+    // (a status the waiter can act on: as `pager_fail`'s, not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[2] as i64)
         .ok()
         .and_then(Status::from_code)
+        .filter(|s| !matches!(s, Status::ShouldWait | Status::Interrupted))
         .ok_or(Status::InvalidArgs)?;
     let io = us
         .swap
@@ -232,6 +266,8 @@ fn wake_room(us: &mut UserState) {
 pub fn swap_died<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
     if us.swap.is_area(pager) {
         let _ = ks::die(mem, &mut us.swap, pager);
+        // (the writes it had in flight will never be answered: the threads that waited for one look again, and fail if there is none left)
+        wake_room(us);
     }
 }
 
@@ -343,9 +379,11 @@ pub fn swap_out_stage<M: PhysMem>(
     let area = {
         let jobs = mem.jobs();
         job.and_then(|j| {
-            us.swap
-                .area_ids()
-                .find(|a| jobs.swap_covers(*a, j) && us.swap.free_index(*a).is_some())
+            us.swap.area_ids().find(|a| {
+                jobs.swap_covers(*a, j)
+                    && us.swap.free_index(*a).is_some()
+                    && jobs.swap_has_room(*a)
+            })
         })
     };
     match area {

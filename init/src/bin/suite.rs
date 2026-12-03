@@ -4843,7 +4843,12 @@ const SW_OVER: u64 = 8_000;
 /// The byte page `p` of a swap test holds throughout (the fake backend keeps a page as one byte: a page is uniform, which makes a device the size of
 /// the overcommit one byte a slot).
 fn sw_byte(p: u64, salt: u64) -> u8 {
-    (p.wrapping_mul(7).wrapping_add(salt) % 251) as u8 + 1
+    // (a hash, not a ramp: a ramp repeats, and two pages a period apart exchanged would not be seen; two pages of equal byte still are not told apart, one in 256)
+    let h = p
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(salt.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    // (never 0: a page lost to a zero fill must not read as right)
+    ((h >> 56) % 255) as u8 + 1
 }
 
 /// A swap area in front of the fake backend (`crash` 148): a pad of committed frames makes the machine small, the pad's job and the backend's are
@@ -4927,6 +4932,32 @@ fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Det
         }
     }
     Ok((good, failed))
+}
+
+/// Read the pages `first .. first + count` of `v` through a mapping in this process, page by page (a page out on swap is read back by the page fault, and the
+/// fault-around maps its neighbours), and store the page's own byte into it (a write fault on a page that is clean again marks it written). Every page must show
+/// `sw_byte(p, salt)` at both ends. Returns the pages that did.
+fn sw_check_mapped(v: u64, first: u64, count: u64, salt: u64) -> Result<u64, Detail> {
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let base = map_anywhere(me, v, (first + count) * 4096, PF_R | PF_W, "swap map")?;
+    let mut good = 0u64;
+    for p in first..first + count {
+        let at = (base + p * 4096) as *mut u8;
+        // SAFETY: the mapping covers pages `0 .. first + count` of the VMO, read and write; `p` is inside it.
+        let (a, z) = unsafe {
+            (
+                core::ptr::read_volatile(at),
+                core::ptr::read_volatile(at.add(4095)),
+            )
+        };
+        let b = sw_byte(p, salt);
+        ensure!(a == b && z == b, "page {p} maps as {a} and {z} for {b}");
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(at.add(7), b) };
+        good += 1;
+    }
+    sys::process_unmap(me, base);
+    Ok(good)
 }
 
 /// Commit `pages` pages of a VMO of `job` up front, 256 pages a call: frames the test holds (the pad).
@@ -5025,6 +5056,12 @@ fn committed_memory_beyond_ram_survives_on_swap() -> Outcome {
             "pages are on swap after the fill: {p0} of {} slots",
             r.slots
         );
+        // (through a mapping first: the page fault reads a page back, as the kernel's copy does)
+        ensure_eq!(
+            sw_check_mapped(v, 0, 1024, 1)?,
+            1024,
+            "the first pages read through a mapping"
+        );
         let (good, failed) = sw_check(v, 0, pages, 1)?;
         ensure_eq!((good, failed), (pages, 0), "every page reads back");
         ensure!(sys::debug_stat(293) > 0, "pages were read back");
@@ -5105,6 +5142,11 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
             sys::debug_stat(292) - w0
         );
         ensure_eq!(
+            sw_check_mapped(child, 0, n, 1)?,
+            n,
+            "the child sees its snapshot through a mapping"
+        );
+        ensure_eq!(
             sw_check(child, 0, n, 1)?,
             (n, 0),
             "the child sees its snapshot"
@@ -5179,11 +5221,26 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
         Some(S::BadState),
         "a window page that is not committed"
     );
+    // (what the refused calls did not do shows below: the pager is no area yet, so the attach that is right is not refused as a second one)
+    let weak_pager = weaker(pg, Rights::TRANSFER.0)?;
     ensure_eq!(
-        sys::debug_stat(296),
-        0,
-        "the refused calls attached nothing"
+        st(sys::swap_attach(swap, weak_pager, win, 1, 4, 0)),
+        Some(S::AccessDenied),
+        "a pager without MANAGE"
     );
+    let weak_scope = weaker(scope, Rights::TRANSFER.0)?;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, win, 1, 4, weak_scope)),
+        Some(S::AccessDenied),
+        "a scope job without SET_LIMITS"
+    );
+    let pager_vmo = ok(sys::pager_create_vmo(pg, 1, 8192, 0), "a pager's VMO")?.a1 as u64;
+    ensure_eq!(
+        st(sys::swap_attach(swap, pg, pager_vmo, 1, 4, 0)),
+        Some(S::WrongType),
+        "a pager's VMO is no window"
+    );
+    sys::handle_close(pager_vmo);
     ok(sys::vmo_commit(win, 0, 8192), "commit the window")?;
     ok(
         sys::swap_attach(swap, pg, win, 2, 4, scope),
@@ -5193,6 +5250,11 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
         st(sys::swap_attach(swap, pg, win, 2, 4, scope)),
         Some(S::BadState),
         "a pager that is an area already"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pg, 2, 4096, 0)),
+        Some(S::BadState),
+        "an area's pager supplies swap pages only: no VMO is made over it"
     );
     // swap_done
     let weak_pg = weaker(pg, Rights::TRANSFER.0)?;
@@ -5219,7 +5281,7 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
     ensure_eq!(
         st(sys::swap_done(pg, 0, 12_345)),
         Some(S::InvalidArgs),
-        "a status that is no status"
+        "a status that is no status (and index 0 has no request sent either: both are INVALID_ARGS)"
     );
     let other = ok(sys::pager_create(), "a second pager")?;
     ensure_eq!(
@@ -5238,8 +5300,10 @@ fn swap_attach_and_done_check_their_arguments() -> Outcome {
         rt::io::nap(2);
     }
     ensure!(gone, "a pager whose channel is closed is gone");
-    ensure_eq!(sys::debug_stat(296), 0, "the area's slots are not in use");
+    ensure_eq!(sys::debug_stat(296), 0, "no slot was ever in use");
     for h in [
+        weak_pager,
+        weak_scope,
         weak,
         read_only,
         weak_pg,

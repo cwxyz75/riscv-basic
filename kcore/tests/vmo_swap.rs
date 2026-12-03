@@ -68,7 +68,9 @@ fn decommit(
     let mut batch = [0u64; RANGE_STEP];
     for _ in 0..(hi - lo + 1) {
         let st = vmos
-            .range_step(jobs, id, &mut batch, &|p| mm.db.is_pinned(p))
+            .range_step(jobs, id, &mut batch, &|p, own| {
+                mm.db.pins(p).is_some_and(|n| n > own)
+            })
             .unwrap();
         vmos.range_free(mm, &batch[..st.n]);
         assert!(st.err.is_none());
@@ -262,7 +264,7 @@ fn a_shrink_of_a_reserve_vmo_credits_a_page_it_copied_once() {
     let mut batch = [0u64; RANGE_STEP];
     for _ in 0..5 {
         let st = vmos
-            .range_step(&mut jobs, src, &mut batch, &|_| false)
+            .range_step(&mut jobs, src, &mut batch, &|_, _| false)
             .unwrap();
         vmos.range_free(&mut mm, &batch[..st.n]);
         if st.done {

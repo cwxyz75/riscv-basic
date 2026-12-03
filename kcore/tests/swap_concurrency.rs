@@ -91,10 +91,11 @@ fn swap_out_is_never_wrong(no_shootdown: bool, snapshot_keeps_transit: bool) {
     });
     let w3 = w.clone();
     let snapshotter = thread::spawn(move || {
-        // (a SNAPSHOT: the page's frame goes to the hidden node, and the transit is over)
+        // (a SNAPSHOT: the page's frame goes to the hidden node with the whole index, and the transit is over: `Vmos::place_hidden` calls
+        // `PageMap::cancel_all_transit`, the function used here)
         let mut k = w3.k.lock().unwrap();
         if !snapshot_keeps_transit {
-            k.map.cancel_transit(0);
+            k.map.cancel_all_transit();
         }
         k.snapshot_took = true;
     });

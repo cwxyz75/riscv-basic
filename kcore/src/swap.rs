@@ -45,6 +45,15 @@ pub static SWAP_PENDING: AtomicBool = AtomicBool::new(false);
 /// The idle loops' backoff for the swap-out sweep (the reclaim sweep's, `reclaim::IDLE`, with its own state: a batch that queued nothing leaves swap alone for a while).
 pub static IDLE: crate::reclaim::IdleBackoff = crate::reclaim::IdleBackoff::new();
 
+/// Write-outs between `out_begin` and the end of `out_stage`/`out_abandon`: a frame is pinned for the write-out and its page may have left its VMO meanwhile, in
+/// which case the pin is the frame's only holder and no term of the ledger counts it (J6 L1). The audit waits for this to be 0.
+static STAGING: AtomicU64 = AtomicU64::new(0);
+
+/// How many write-outs are between their begin and their stage (the ledger's audit is not read while any is).
+pub fn staging() -> u64 {
+    STAGING.load(Ordering::Acquire)
+}
+
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static READ: AtomicU64 = AtomicU64::new(0);
 static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
@@ -91,6 +100,8 @@ pub struct Io {
 
 struct Area {
     pager: u64,
+    /// The VMO the window is (held by the area: `Vmos::hold_swap_window`).
+    window_vmo: u64,
     /// The pinned frames of the window.
     window: Vec<Pfn>,
     /// One entry per window page: the I/O that has it, if one.
@@ -117,7 +128,12 @@ impl Swap {
     }
 
     /// Register area `pager` with the frames of its window (the caller pinned them). Nothing changes on an error.
-    pub fn attach(&mut self, pager: u64, window: Vec<Pfn>) -> Result<(), AttachError> {
+    pub fn attach(
+        &mut self,
+        pager: u64,
+        window_vmo: u64,
+        window: Vec<Pfn>,
+    ) -> Result<(), AttachError> {
         if self.areas.iter().any(|a| a.pager == pager) {
             return Err(AttachError::Exists);
         }
@@ -130,6 +146,7 @@ impl Swap {
             .map_err(|_| AttachError::NoMemory)?;
         self.areas.push(Area {
             pager,
+            window_vmo,
             window,
             io,
             alive: true,
@@ -228,6 +245,15 @@ impl Swap {
             .find_map(|(i, s)| s.filter(|io| !io.sent).map(|io| (i, io)))
     }
 
+    /// Is an I/O in flight for page `page` of VMO `vmo` on any area (a read or a write)? A page is never put out again while one is: the answer of the first
+    /// could be taken for the second's, when the page was dropped and made again meanwhile.
+    pub fn busy(&self, vmo: u64, page: u64) -> bool {
+        self.areas.iter().any(|a| {
+            a.io.iter()
+                .any(|s| s.is_some_and(|i| i.vmo == vmo && i.page == page))
+        })
+    }
+
     /// The request on window page `idx` was written.
     pub fn mark_sent(&mut self, pager: u64, idx: usize) {
         if let Some(Some(io)) = self.area_mut(pager).and_then(|a| a.io.get_mut(idx)) {
@@ -312,16 +338,24 @@ pub fn out_begin<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64, page: u64) -> 
         s.vmos.swap_cancel(id, page, pfn);
         return None;
     }
+    STAGING.fetch_add(1, Ordering::AcqRel);
     Some(pfn)
 }
 
 /// Give up a write-out that began (`out_begin`) and was not staged: the page is clean again if it is still in transit, and the pin is given back (the frame
 /// is freed if the page went and the pin was all that held it).
 pub fn out_abandon<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64, page: u64, pfn: Pfn) {
-    let s = mem.fam(id);
-    s.vmos.swap_cancel(id, page, pfn);
-    let _ = s.mm.db.unpin(pfn);
+    mem.fam(id).vmos.swap_cancel(id, page, pfn);
+    unpin_staging(mem, pfn);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The pin of a write-out that ends its staging (the page is staged, or the write-out is given up) goes, and the write-out is no longer between its begin and
+/// its stage. The frame may be the pin's alone (its page left its VMO meanwhile): it is freed here, under the frame lock and no family's section, since no
+/// family counts it.
+fn unpin_staging<M: PhysMem>(mem: &mut dyn MemAccess<M>, pfn: Pfn) {
+    let _ = mem.mm().db.unpin(pfn);
+    STAGING.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// `out_stage`'s claim: the page is still in transit with frame `pfn`, held by nothing but its index and the pin (the frame has the index's reference and the
@@ -340,15 +374,11 @@ fn stage_claim<M: PhysMem>(
         && s.mm.db.refs(pfn) == Some(2)
         && s.mm.db.pins(pfn) == Some(1);
     if !held {
-        s.vmos.swap_cancel(id, page, pfn);
-        let _ = s.mm.db.unpin(pfn);
-        GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+        out_abandon(mem, id, page, pfn);
         return Err(Stage::GivenUp);
     }
     let Some(slot) = s.jobs.ledger().swap_alloc(area) else {
-        s.vmos.swap_cancel(id, page, pfn);
-        let _ = s.mm.db.unpin(pfn);
-        GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+        out_abandon(mem, id, page, pfn);
         return Err(Stage::Full);
     };
     Ok(slot)
@@ -365,6 +395,10 @@ pub fn out_stage<M: PhysMem>(
     page: u64,
     pfn: Pfn,
 ) -> Stage {
+    if swap.busy(id, page) {
+        out_abandon(mem, id, page, pfn);
+        return Stage::GivenUp;
+    }
     let Some(idx) = swap.free_index(area) else {
         out_abandon(mem, id, page, pfn);
         return Stage::Full;
@@ -378,6 +412,8 @@ pub fn out_stage<M: PhysMem>(
         Err(stage) => return stage,
     };
     crate::aspace::copy_frame(mem.fam(id).mm, pfn, wpfn);
+    // (the copy is made: the frame is held by its index alone from here, and the page's own changes, which end the transit, are what the answer checks)
+    unpin_staging(mem, pfn);
     let io = Io {
         kind: Kind::Write,
         vmo: id,
@@ -423,15 +459,16 @@ pub fn out_done<M: PhysMem>(
         return Outcome::Stray;
     };
     let s = mem.fam(io.vmo);
-    if ok && s.vmos.swap_commit(io.vmo, io.page, io.pfn, io.slot) {
-        // (the page is the slot's now; the index's reference and the pin's are all that held the frame)
+    // (the index's reference is the frame's only holder: a mapping made since (a fault-around, a takeover's copy) or a pin means a store may be in the frame that the copy
+    // lacks, or the frame is another page's now)
+    let alone = s.mm.db.refs(io.pfn) == Some(1) && s.mm.db.pins(io.pfn) == Some(0);
+    if ok && alone && s.vmos.swap_commit(io.vmo, io.page, io.pfn, io.slot) {
+        // (the page is the slot's now; the index's reference was all that held the frame)
         let _ = s.mm.db.dec(io.pfn);
-        let _ = s.mm.db.unpin(io.pfn);
         WRITTEN.fetch_add(1, Ordering::Relaxed);
         return Outcome::Swapped;
     }
     s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
-    let _ = s.mm.db.unpin(io.pfn);
     s.jobs.ledger().swap_free(io.slot);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     Outcome::Kept
@@ -526,24 +563,27 @@ pub fn in_done<M: PhysMem>(
     let Some(io) = swap.take(area, idx) else {
         return Read::Stray;
     };
-    let s = mem.fam(io.vmo);
     let (vmo, page) = (io.vmo, io.page);
     match wpfn {
         Some(w) if ok => {
-            crate::aspace::copy_frame(s.mm, w, io.pfn);
+            crate::aspace::copy_frame(mem.mm(), w, io.pfn);
             // (the page still waits for this very slot: the frame becomes the page's, and the slot goes back)
-            if s.vmos.swap_slot_at(vmo, page) == Some(io.slot)
-                && s.vmos.swap_in_page(vmo, page, io.pfn) == Some(io.slot)
             {
-                s.jobs.ledger().swap_free(io.slot);
-                READ.fetch_add(1, Ordering::Relaxed);
-                return Read::Brought { vmo, page };
+                let s = mem.fam(vmo);
+                if s.vmos.swap_slot_at(vmo, page) == Some(io.slot)
+                    && s.vmos.swap_in_page(vmo, page, io.pfn) == Some(io.slot)
+                {
+                    s.jobs.ledger().swap_free(io.slot);
+                    READ.fetch_add(1, Ordering::Relaxed);
+                    return Read::Brought { vmo, page };
+                }
             }
-            let _ = s.mm.db.dec(io.pfn);
+            // (a frame of no family's: its VMO may be gone with its family, so it goes back under the frame lock alone)
+            let _ = mem.mm().db.dec(io.pfn);
             Read::Gone { vmo, page }
         }
         _ => {
-            let _ = s.mm.db.dec(io.pfn);
+            let _ = mem.mm().db.dec(io.pfn);
             FAILED.fetch_add(1, Ordering::Relaxed);
             Read::Failed { vmo, page }
         }
@@ -565,17 +605,17 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, area: u64) -
         match io.kind {
             Kind::Write => {
                 s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
-                let _ = s.mm.db.unpin(io.pfn);
                 s.jobs.ledger().swap_free(io.slot);
                 GIVEN_UP.fetch_add(1, Ordering::Relaxed);
             }
             Kind::Read => {
-                let _ = s.mm.db.dec(io.pfn);
+                let _ = mem.mm().db.dec(io.pfn);
                 FAILED.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-    // (the window frames were pinned at attach: the pins go now; the pager's VMO keeps its own references)
+    // (the window frames were pinned at attach: the pins go now, and the area's hold on the window VMO)
+    let window_vmo = swap.area(area).map(|a| a.window_vmo);
     let frames = swap.take_window(area);
     {
         let db = &mut mem.mm().db;
@@ -583,6 +623,12 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, area: u64) -
             let _ = db.unpin(pfn);
         }
     }
+    if let Some(wv) = window_vmo {
+        let f = mem.fam(wv);
+        f.vmos.release_swap_window(f.mm, f.jobs, wv);
+    }
+    // (a dead area has no I/O and no window: it is gone from the table, and what was on it fails as a page of a dead pager does)
+    swap.areas.retain(|a| a.pager != area);
     mem.jobs().swap_kill(area)
 }
 

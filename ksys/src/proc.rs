@@ -466,7 +466,9 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
     b.clear();
     // (T323: a page whose frame is pinned stays: the pin is another's claim on it)
     let st = vmos
-        .range_step(jobs, call.id, &mut b.frames, &|p| mm.db.is_pinned(p))
+        .range_step(jobs, call.id, &mut b.frames, &|p, own| {
+            mm.db.pins(p).is_some_and(|n| n > own)
+        })
         .map_err(range_status)?;
     (b.lo, b.next, b.n, b.done, b.err) = (st.lo, st.next, st.n, st.done, st.err);
     b.bound = vmos.max_mapper(call.id);

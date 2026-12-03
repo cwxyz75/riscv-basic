@@ -358,6 +358,9 @@ pub struct Jobs {
     swap: Vec<SwapArea>,
     /// The slots of the areas that are alive: what the commit limit counts beyond RAM (KERNEL-V1-SPEC 4.7 as amended 2026-12-01).
     swap_commit: u64,
+    /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
+    /// L4 allows that much unbacked commit.
+    swap_lost: u64,
 }
 
 /// The most swap areas attached at once.
@@ -475,6 +478,7 @@ impl Jobs {
             pressure: None,
             swap: Vec::new(),
             swap_commit: 0,
+            swap_lost: 0,
         }
     }
 
@@ -521,7 +525,12 @@ impl Jobs {
         a.alive = false;
         let n = a.total;
         let scope = a.scope.take();
+        // (a dead area with no slot in use is gone: the table has room for the next, and what is left of one is its pages')
+        if a.used == 0 {
+            self.swap.retain(|a| a.id != area);
+        }
         self.swap_commit = self.swap_commit.saturating_sub(n);
+        self.swap_lost = self.swap_lost.saturating_add(n);
         if let Some(j) = scope {
             self.release(j);
         }
@@ -567,6 +576,9 @@ impl Jobs {
         }
         a.bits[w] &= !(1 << (local % 64));
         a.used -= 1;
+        if a.used == 0 && !a.alive {
+            self.swap.retain(|a| a.id != area);
+        }
         true
     }
 
@@ -608,6 +620,32 @@ impl Jobs {
         self.swap
             .iter()
             .any(|a| a.alive && a.scope.is_none_or(|s| self.is_within(job, s)))
+    }
+
+    /// The slots of the areas that died, in all.
+    pub fn swap_lost(&self) -> u64 {
+        self.swap_lost
+    }
+
+    /// The free slots of the areas that are alive (they back committed pages not yet touched: the ledger's L4).
+    pub fn swap_free_slots(&self) -> u64 {
+        self.swap
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| a.total.saturating_sub(a.used))
+            .sum()
+    }
+
+    /// Does the live area `area` have a free slot?
+    pub fn swap_has_room(&self, area: u64) -> bool {
+        self.swap
+            .iter()
+            .any(|a| a.id == area && a.alive && a.used < a.total)
+    }
+
+    /// Is `area` a swap area (alive, or dead with pages still on it)?
+    pub fn swap_is_area(&self, area: u64) -> bool {
+        self.swap.iter().any(|a| a.id == area)
     }
 
     /// Is any swap area alive?

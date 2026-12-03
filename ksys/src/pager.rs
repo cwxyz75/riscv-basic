@@ -22,7 +22,7 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy => Status::ShouldWait,
+        VmoError::Busy | VmoError::NeedPager => Status::ShouldWait,
         _ => Status::InvalidArgs,
     }
 }
@@ -352,21 +352,40 @@ fn swap_write_request<M: PhysMem>(
         kcore::swap::Kind::Read => abi::swap::READ,
     };
     let local = io.slot & ((1u64 << kcore::job::SWAP_AREA_SHIFT) - 1);
-    let mut msg = Vec::new();
-    for w in [kind, idx as u64, local, 4096, 0] {
-        msg.extend_from_slice(&w.to_le_bytes());
-    }
-    let UserState {
-        objs, ktable, swap, ..
-    } = us;
-    match ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.jobs()) {
-        Ok(()) => {
-            swap.mark_sent(area, idx);
-            true
-        }
+    // (on the stack: the request is built where the machine may be out of frames)
+    let msg = request_bytes([kind, idx as u64, local, 4096, 0]);
+    if write_request(us, mem, end, &msg) {
+        us.swap.mark_sent(area, idx);
+        true
+    } else {
         // (full, or the pager's job has no room for the message)
-        Err(_) => false,
+        false
     }
+}
+
+/// A swap request's five words as the bytes of the message (little-endian).
+#[inline(never)]
+fn request_bytes(words: [u64; 5]) -> [u8; 40] {
+    let mut msg = [0u8; 40];
+    for (i, w) in words.iter().enumerate() {
+        let at = i.saturating_mul(8);
+        if let Some(dst) = msg.get_mut(at..at.saturating_add(8)) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    msg
+}
+
+/// The request goes on the area's channel: whether it was written.
+#[inline(never)]
+fn write_request<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    end: abi::Handle,
+    msg: &[u8; 40],
+) -> bool {
+    let UserState { objs, ktable, .. } = us;
+    ipc::channel_write_in(objs, ktable, end, msg, &[], mem.jobs()).is_ok()
 }
 
 /// The next wait for a page that is out on swap (or for room) begins its read. False when there is none or it must wait (no window page, no frame, the area
@@ -391,9 +410,14 @@ fn swap_begin_read<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, a
             true
         }
         kcore::swap::Fetch::Gone => {
-            // (the page is back, or its VMO went: the waiters look again)
             us.pagers.sent(area);
-            us.pagers.supply(area, r.vmo, r.page, 1);
+            if mem.fam(r.vmo).vmos.still_needed(need) {
+                // (a page of a pager's VMO made over this pager, which is a swap area: nothing here can supply it)
+                us.pagers.fail(area, r.vmo, r.page, 1, Status::BadState);
+            } else {
+                // (the page is back, or its VMO went: the waiters look again)
+                us.pagers.supply(area, r.vmo, r.page, 1);
+            }
             true
         }
         kcore::swap::Fetch::Dead => {
@@ -420,8 +444,15 @@ pub fn pager_wait_begin<M: PhysMem>(
             return Err(Status::PeerClosed);
         }
         if mem.fam(need.vmo).vmos.swap_still_needed(need).is_none() {
+            if mem.fam(need.vmo).vmos.still_needed(need) {
+                // (a page of a pager's VMO whose pager is a swap area: the area supplies swap pages only)
+                return Err(Status::BadState);
+            }
             return Ok(());
         }
+    } else if mem.fam(need.vmo).vmos.swap_still_needed(need).is_some() {
+        // (a page out on an area that is gone: its pager died and the area was removed with its last slot's pages still here)
+        return Err(Status::PeerClosed);
     } else if !mem.fam(need.vmo).vmos.still_needed(need) {
         // (a page supplied since the call found it missing, or a VMO that is gone, is nothing to wait for)
         return Ok(());

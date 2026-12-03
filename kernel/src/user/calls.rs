@@ -483,7 +483,7 @@ pub(crate) const SWAP_RETRIES: u32 = 1 << 16;
 /// again: a write completed, or one was queued and had completed by the time the wait began. False when nothing can come of it: no swap, no page to write,
 /// nothing in flight, or the area died. Nothing is held.
 pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
-    if !kcore::swap::on() {
+    if !kcore::swap::on() || irq::without(super::lifecycle::killed_now).is_some() {
         return false;
     }
     // (a thread of a NONPAGED job is the swap service or what it waits on: the room it would wait for is made by the service's own answers, and it would wait for
@@ -512,7 +512,9 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
     match super::waits::pager_wait(need, in_call) {
         Ok(()) => true,
         // (nothing was in flight: the pages queued were answered already, or none could be queued)
-        Err(_) => staged > 0,
+        Err(Status::NoMemory) => staged > 0,
+        // (the area died, or the caller was killed or interrupted: no more waits)
+        Err(_) => false,
     }
 }
 

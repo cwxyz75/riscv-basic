@@ -50,7 +50,7 @@ fn world() -> W {
         frames.push(f);
     }
     let mut swap = Swap::new();
-    swap.attach(AREA, frames).unwrap();
+    swap.attach(AREA, 0, frames).unwrap();
     assert_eq!(
         jobs.swap_attach(AREA, SLOTS, None),
         kcore::job::SwapAttach::Ok
@@ -111,6 +111,33 @@ impl W {
             }
         }
         panic!("a write needed the pager four times running");
+    }
+
+    /// Decommit page `page` of `id` (as `vmo_decommit` does: the page is taken, a page out on swap goes with its slot, a write-out under way is over) and
+    /// commit it again, so that it reads as zeros.
+    fn decommit(&mut self, id: u64, page: u64) {
+        assert_eq!(
+            self.vmos
+                .range_begin(&mut self.jobs, id, page, page + 1, None),
+            Ok(true)
+        );
+        let mm = &self.mm;
+        let mut batch = [0u64; kcore::aspace::RANGE_STEP];
+        let st = self
+            .vmos
+            .range_step(&mut self.jobs, id, &mut batch, &|p, own| {
+                mm.db.pins(p).is_some_and(|n| n > own)
+            })
+            .unwrap();
+        self.vmos.range_free(&mut self.mm, &batch[..st.n]);
+        assert!(st.done && st.err.is_none());
+        assert!(
+            !self.vmos.range_end(&mut self.mm, &mut self.jobs, id, true),
+            "a decommit takes a page whose write-out is under way"
+        );
+        self.vmos
+            .commit(&mut self.mm, &mut self.jobs, id, page, 1)
+            .unwrap();
     }
 
     /// The first byte of the page, reading it back from the device if it is out.
@@ -384,7 +411,7 @@ fn the_commit_limit_counts_the_slots_of_a_live_area_only() {
         w.mm.db.pin(f).unwrap();
         mm_frames.push(f);
     }
-    w.swap.attach(2, mm_frames).unwrap();
+    w.swap.attach(2, 0, mm_frames).unwrap();
     assert_eq!(w.jobs.swap_attach(2, 10, None), kcore::job::SwapAttach::Ok);
     assert_eq!(w.jobs.commit_limit(), base.saturating_add(10));
     {
@@ -472,7 +499,11 @@ fn run(seed: u64, steps: u64, early_free: bool) {
     let mut model: Vec<u8> = (0..PAGES).map(|p| 1u8.wrapping_add(p as u8)).collect();
     for step in 0..steps {
         let p = rng.below(PAGES);
-        match rng.below(6) {
+        match rng.below(7) {
+            6 => {
+                w.decommit(id, p);
+                model[p as usize] = 0;
+            }
             0 => {
                 let v = rng.below(256) as u8;
                 w.write(id, p, v);
@@ -488,7 +519,6 @@ fn run(seed: u64, steps: u64, early_free: bool) {
                         let pfn = w.vmos.swap_transit_frame(id, p).unwrap();
                         assert!(w.vmos.swap_commit(id, p, pfn, slot));
                         w.mm.db.dec(pfn).unwrap();
-                        w.mm.db.unpin(pfn).unwrap();
                         let (idx, _, _, _) = w.pending.remove(w.pending.len() - 1);
                         // (the window page is the harness's to free: the real code frees it when the answer comes)
                         let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
@@ -538,4 +568,96 @@ fn freeing_the_frame_before_the_ack_loses_the_page() {
     for seed in 1..=8 {
         run(seed, 600, true);
     }
+}
+
+/// A VMO closed while the write of one of its pages is in flight leaves nothing behind: the answer finds the page gone, the slot goes back, no frame is
+/// lost, and nothing is freed twice (T324 review: the frame belongs to no index once the page is gone).
+#[test]
+fn a_vmo_closed_with_a_write_in_flight_leaks_nothing() {
+    let mut w = world();
+    let frames_before = w.mm.db.free_count();
+    let id = w.vmo(4, 3);
+    assert!(w.out(id, 1).is_some());
+    w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
+    assert_eq!(w.jobs.swap_used(), 1, "the write still holds its slot");
+    assert_eq!(w.answer(0, true), Outcome::Kept, "the page went");
+    assert_eq!(w.jobs.swap_used(), 0);
+    w.audit();
+    assert_eq!(w.mm.db.free_count(), frames_before);
+}
+
+/// A VMO closed between the begin of a write-out and its stage: the pin alone held the frame, the stage gives the write-out up and frees it.
+#[test]
+fn a_vmo_closed_between_begin_and_stage_frees_the_frame_at_the_stage() {
+    let mut w = world();
+    let frames_before = w.mm.db.free_count();
+    let id = w.vmo(4, 3);
+    let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let pfn = kcore::swap::out_begin(&mut one, id, 2).unwrap();
+    assert!(
+        kcore::swap::staging() >= 1,
+        "the write-out is between its begin and its stage"
+    );
+    w.vmos.release(&mut w.mm, &mut w.jobs, id).unwrap();
+    let mut one = Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    assert_eq!(
+        kcore::swap::out_stage(&mut one, &mut w.swap, AREA, id, 2, pfn),
+        Stage::GivenUp
+    );
+    assert_eq!(w.jobs.swap_used(), 0);
+    assert_eq!(w.mm.db.free_count(), frames_before);
+}
+
+/// A page in transit is never mapped by a fault-around, and a decommit takes it (the write-out is over).
+#[test]
+fn a_page_in_transit_is_not_for_fault_around_and_a_decommit_ends_it() {
+    let mut w = world();
+    let id = w.vmo(4, 3);
+    assert!(w.out(id, 1).is_some());
+    assert!(w.vmos.in_transit(id, 1));
+    assert!(!w.vmos.in_transit(id, 2));
+    w.decommit(id, 1);
+    assert!(!w.vmos.in_transit(id, 1));
+    assert_eq!(w.read(id, 1), 0);
+    assert_eq!(w.answer(0, true), Outcome::Kept);
+    w.audit();
+}
+
+/// A mapping (or any other holder) of a frame whose write was staged keeps it: the acknowledgement does not free a frame that someone holds.
+#[test]
+fn a_frame_someone_holds_is_kept_at_the_acknowledgement() {
+    let mut w = world();
+    let id = w.vmo(4, 3);
+    assert!(w.out(id, 1).is_some());
+    let pfn = w.vmos.swap_transit_frame(id, 1).unwrap();
+    w.mm.db.inc(pfn).unwrap(); // (a fault-around's mapping)
+    assert_eq!(w.answer(0, true), Outcome::Kept);
+    w.mm.db.dec(pfn).unwrap();
+    assert_eq!(w.read(id, 1), 3u8.wrapping_add(1));
+    w.audit();
+}
+
+/// A SNAPSHOT of a VMO with a write-out under way ends it: the frame is the hidden node's, the answer finds the page where it was not and keeps it, and the
+/// child reads what the source held (T324 review: the transit followed the index into the hidden node and the page was never chosen again).
+#[test]
+fn a_snapshot_ends_a_write_out_under_way() {
+    let mut w = world();
+    let id = w.vmo(4, 50);
+    assert!(w.out(id, 1).is_some());
+    w.vmos.reserve_n(2).unwrap();
+    let child = w
+        .vmos
+        .child_prepare(&mut w.jobs, id, 0, 4, w.job, ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, child, id, 0, 4, ChildMode::Snapshot);
+    assert_eq!(
+        w.answer(0, true),
+        Outcome::Kept,
+        "the frame is the hidden node's"
+    );
+    w.write(id, 1, 99);
+    assert_eq!(w.read(child, 1), 51);
+    assert_eq!(w.read(id, 1), 99);
+    w.audit();
 }

@@ -1068,24 +1068,28 @@ Register a pager as a **swap area** (T324, OD254; KERNEL-V1-SPEC 4.4's swap page
 on a fault. `swap` is a swap resource handle with MANAGE (`resource_swap`); `pager` a pager handle with MANAGE (`pager_create`: the area's number is the pager's,
 and a slot is `area << 40 | local`); `window` a VMO handle with READ and WRITE whose first `window_pages` (1 to 64) pages are committed: the kernel **pins**
 them (PIN4) and uses them as the bounce pages of every request, so a frame that is being written out never leaves the kernel's hands and is never mapped by
-the service; `slots` (1 to 2^22) the area's size in pages; `scope` a job handle (any rights) or 0: with a job, the area takes only pages of VMOs charged to that
+the service; `slots` (1 to 2^22) the area's size in pages; `scope` a job handle (SET_LIMITS) or 0: with a job, the area takes only pages of VMOs charged to that
 job or below it, with 0 every job's (a service running the area would never put the pages of the jobs that are not NONPAGED out of reach of themselves: it
 and everything it waits on are marked NONPAGED, `job_set_nonpaged`). The area's slots are added to the **commit limit** (a commit the machine's RAM cannot
 back is accepted up to the limit plus the slots of the areas that are alive) and are taken off it when the area dies. Errors, in order: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED (the swap resource without MANAGE, the pager without MANAGE, the window without READ and WRITE, the scope job without SET_LIMITS);
-INVALID_ARGS (a window or slot count out of its range, the pager's number 0 or 2^20 or more, a window VMO smaller than `window_pages`); WRONG_TYPE also for a
-window that is a pager's VMO; PEER_CLOSED (the pager is gone: its channel closed); BAD_STATE (the pager is an area already, the area table is full: at most 8, a window page that is
-not committed or cannot be pinned); NO_MEMORY. A refused call changes nothing.
+INVALID_ARGS (a window or slot count out of its range, the pager's number 0 or 2^20 or more); PEER_CLOSED (the pager is gone: its channel closed); BAD_STATE
+(the pager is an area already, or 8 areas are attached: dead ones count until their pages are gone); then the window: WRONG_TYPE (a pager's VMO), INVALID_ARGS
+(smaller than `window_pages`), BAD_STATE (a page that is not committed or cannot be pinned, or the VMO is gone); NO_MEMORY. A refused call changes nothing.
+The area holds the window VMO while it lives: a shrink of it (`vmo_set_size`) is BAD_STATE, a decommit of a pinned page keeps it (BAD_STATE). A pager that is an
+area makes no VMO (`pager_create_vmo` is BAD_STATE for it).
 
 The **protocol**: the kernel picks a page of an eligible job (the sweep, with the accessed-flag ageing of reclaim; a clean pager's page is dropped first), puts
 it **in transit**, takes it out of every address space that maps it (one shootdown for each space: TLB2, the frame is not freed before every hart has dropped
 its translation), copies it into a window page and writes a request on the pager's channel: 5 little-endian words, the kind (1 WRITE, 2 READ), the window
 page's index, the area-local slot, 4096 and 0. The service does the I/O against the window (`vmo_read` of it for a WRITE, `vmo_write` into it for a READ)
 and answers with `swap_done`. The frame is freed **only when a WRITE is acknowledged with status 0 and the page was not used, written or moved meanwhile**
-(a store's fault, a snapshot, a decommit and a kill each end the transit: the write is given up and the slot freed); a failed write keeps the page. A page
+(a store's fault, a snapshot, a decommit and a kill each end the transit: the write is given up and the slot freed; a mapping or a pin on the frame keeps it, too); a failed write keeps the page. The pin the write-out takes on the frame is held until the page is copied into the window.
+A `pager_supply` whose source page is on swap reads it back first (SHOULD_WAIT, the kernel waits and the call goes again) and one whose page is in transit ends the transit. A page
 fault on a page on swap takes a window page, sends a READ and waits (no lock is held across the wait, PG1); readers of the same page join. A caller that needs
 a frame and finds none (a commit, a fault, a kernel copy of `vmo_read` or `vmo_write`) runs a sweep pass and waits for the room a write frees: the calls that
-commit (`vmo_create`, `vmo_commit`, `vmo_create_child`, `vmo_set_size`, `vmo_read`, `vmo_write`) and the faults retry after it, a bounded number of times, and
+commit (`vmo_create`, `vmo_commit`, `vmo_create_child`, `vmo_set_size`, `vmo_read`, `vmo_write`) retry after it only when the machine lacked frames (the commit room was there) and the faults always, a bounded number of times (a killed or
+interrupted caller stops waiting), and with no swap attached a refused commit is tried once more after one reclaim pass and no more, and
 every other kernel copy that finds the machine out of frames answers NO_MEMORY as before. When the area dies (the pager's last handle closes, or the service
 is killed) the pages on it fail as above, writes in flight are given up, its slots are dropped and the commit limit falls; pages still in memory are kept.
 Tests: `committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_the_pages_on_swap`, `a_fork_child_on_swap_sees_its_snapshot` (`init`),
@@ -1095,8 +1099,8 @@ Tests: `committed_memory_beyond_ram_survives_on_swap`, `swapd_death_fails_only_t
 ### swap_done(pager, index, status) -> status
 
 The swap service says the request that used window page `index` is done (T324, OD254); `pager` is the area's pager handle with MANAGE; `status` 0 for done,
-any other status code for a failure (a failed WRITE keeps the page and counts a failure; a failed READ fails the pages waiting on it with that status, as
-`pager_fail` does). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the pager is not an area); INVALID_ARGS (`status` is not a status code,
+any other status code `pager_fail` accepts for a failure (a failed WRITE keeps the page and counts a failure; a failed READ fails the pages waiting on it with that status, as
+`pager_fail` does). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the pager is not an area); INVALID_ARGS (`status` is not a status code, or one `pager_fail` refuses (the "try again" and "stopped by the caller" codes),
 or `index` names a window page with no request that has been sent: a second answer is refused and changes nothing).
 
 ### job_set_region_limit(job, limit) -> status

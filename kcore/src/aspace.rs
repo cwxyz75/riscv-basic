@@ -557,6 +557,9 @@ struct Vmo {
     /// Made with LARGE (T318): committed whole in 2 MiB blocks of contiguous frames at creation, mapped by block leaves where it can be, never
     /// resized, decommitted, copied, reclaimed or swapped (a reclaimer skips it by this flag).
     large: bool,
+    /// How many swap areas use this VMO as their window (T324): its pages are pinned for the areas' lives, so it is never shrunk (the pinned frames would
+    /// belong to no index).
+    swap_windows: u32,
 }
 
 impl Vmo {
@@ -733,6 +736,17 @@ impl Vmo {
         e
     }
 
+    /// A decommit takes the page at `page` (T324): if an ordinary VMO's page is in transit to swap, the write-out is over (the page is clean, and the write that
+    /// may be in flight is given up when it is answered). Returns how many of the frame's pins are the write-out's (the one `swap::out_begin` takes, held until
+    /// the page is staged): the decommit takes a page that only that pin holds, and the pin's release frees the frame then.
+    fn end_swap_transit(&mut self, page: u64) -> u32 {
+        if self.pager.is_none() && self.committed.cancel_transit(page) {
+            1
+        } else {
+            0
+        }
+    }
+
     /// A step of `Vmos::range_step` inside the window the VMO inherits: pages `at ..` (up to `stop` and `out.len()` of them) become explicit holes,
     /// and the frames they held go to `out`. (Where it stopped, how many frames, and `NoMemory` if a hole found no leaf.) A frame of its own (KT13).
     #[inline(never)]
@@ -742,14 +756,15 @@ impl Vmo {
         mut at: u64,
         stop: u64,
         out: &mut [Pfn],
-        pinned: Option<&dyn Fn(Pfn) -> bool>,
+        pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
     ) -> (u64, usize, Option<VmoError>, u64) {
         let (lo, mut kept) = (at, 0u64);
         let stop = stop.min(at.saturating_add(out.len() as u64));
         let mut n = 0usize;
         while at < stop {
             // (T323: a decommit does not take a page whose frame is pinned: the page stays where it is, its mappings go and come back at the next touch)
-            if pinned.is_some_and(|p| self.committed.get(at).is_some_and(p)) {
+            let own = self.end_swap_transit(at);
+            if pinned.is_some_and(|p| self.committed.get(at).is_some_and(|f| p(f, own))) {
                 self.kept = true;
                 // (the page is still committed: the step's credit must not count it, so its bit goes in the mask the caller clears from what was shown)
                 kept |= 1u64.checked_shl(at.saturating_sub(lo) as u32).unwrap_or(0);
@@ -787,7 +802,7 @@ impl Vmo {
         end: u64,
         out: &mut [Pfn],
         keep_unclean: bool,
-        pinned: Option<&dyn Fn(Pfn) -> bool>,
+        pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
     ) -> (u64, usize, u64) {
         let mut n = 0usize;
         let mut swaps = 0u64;
@@ -814,7 +829,8 @@ impl Vmo {
             }
             // (T323: nor a page whose frame is pinned: the pin is another's claim on the page where it is; it counts as used, so that the sweep does not
             // pick it again at once, only to have its mappings taken down for nothing)
-            if pinned.is_some_and(|p| self.committed.get(pg).is_some_and(p)) {
+            let own = self.end_swap_transit(pg);
+            if pinned.is_some_and(|p| self.committed.get(pg).is_some_and(|f| p(f, own))) {
                 self.committed.touch(pg);
                 self.kept = true;
                 at = pg.saturating_add(1);
@@ -2048,6 +2064,7 @@ impl Vmos {
             kept: false,
             notice_due: false,
             large: false,
+            swap_windows: 0,
         })
     }
 
@@ -2083,6 +2100,7 @@ impl Vmos {
             kept: false,
             notice_due: false,
             large: false,
+            swap_windows: 0,
         })
     }
 
@@ -2322,6 +2340,13 @@ impl Vmos {
         Some((pfn, own && self.writable_page(id, page)))
     }
 
+    /// Is page `page` of VMO `id`'s own index in transit to swap (T324)? What a fault-around leaves unmapped: a mapping of it would end the write-out.
+    pub fn in_transit(&self, id: u64, page: u64) -> bool {
+        self.vmo(id).is_some_and(|v| {
+            v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
+        })
+    }
+
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
     fn lookup_hit(&self, id: u64, page: u64) -> Option<Hit> {
         self.lookup_hit_inh(id, page, None)
@@ -2501,6 +2526,31 @@ impl Vmos {
             return false;
         }
         v.committed.swap_out(page, slot) == Some(pfn)
+    }
+
+    /// A swap area takes VMO `id` as its window (T324): a reference on it, and it may not be shrunk while any area holds it. `false` when the VMO is gone.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` areas hold one VMO
+    pub fn hold_swap_window(&mut self, id: u64) -> bool {
+        if self.retain(id).is_err() {
+            return false;
+        }
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.swap_windows += 1;
+        }
+        true
+    }
+
+    /// The area that held VMO `id` as its window is gone: the reference goes (`hold_swap_window`).
+    pub fn release_swap_window<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+    ) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.swap_windows = v.swap_windows.saturating_sub(1);
+        }
+        let _ = self.release(mm, jobs, id);
     }
 
     /// How many pages of this store are out on swap (the audit: they and the writes in flight are the slots in use, J6).
@@ -2990,6 +3040,33 @@ impl Vmos {
         Ok(())
     }
 
+    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
+    /// need is posted and the call answers `NeedPager` (SHOULD_WAIT, the kernel waits and the call goes again), as a page of a pager's VMO that is not supplied is.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
+    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
+        let Some(s) = self.vmo(src) else {
+            return Ok(()); // (`supply_src_ready` says so)
+        };
+        if s.pager.is_some() || spage.saturating_add(count) > s.pages {
+            return Ok(());
+        }
+        for i in 0..count {
+            if self
+                .vmo(src)
+                .is_some_and(|v| v.committed.swap_slot(spage + i).is_some())
+            {
+                self.post_swap_need(src, spage + i);
+                return Err(VmoError::NeedPager);
+            }
+        }
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            for i in 0..count {
+                v.committed.cancel_transit(spage + i);
+            }
+        }
+        Ok(())
+    }
+
     /// `supply_src_ready`, and the source marked as supplying until `supply_end` (T305 B): from here no `commit` fills the holes the supply's
     /// batches leave between their phases, so what the source holds when a batch settles is what the batch left.
     pub fn supply_begin<M: PhysMem>(
@@ -2999,6 +3076,7 @@ impl Vmos {
         spage: u64,
         count: u64,
     ) -> Result<(), VmoError> {
+        self.supply_swap_ready(src, spage, count)?;
         self.supply_src_ready(mm, src, spage, count)?;
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
             v.supplying = true;
@@ -3515,6 +3593,7 @@ impl Vmos {
             kept: false,
             notice_due: false,
             large: false,
+            swap_windows: 0,
         })
     }
 
@@ -3665,7 +3744,11 @@ impl Vmos {
             return 0; // (not reached: the caller found the source)
         };
         let (job, pages, parent, inherit) = (v.job, v.pages, v.parent, v.inherit);
-        let committed = core::mem::replace(&mut v.committed, PageMap::new());
+        let mut committed = core::mem::replace(&mut v.committed, PageMap::new());
+        if v.pager.is_none() {
+            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for)
+            committed.cancel_all_transit();
+        }
         // (built by `place_plain`, whose frame holds the one literal; the rest of what makes it a hidden node is set in the slot)
         let id = self.place_plain(
             VmoKind::Plain,
@@ -5059,6 +5142,10 @@ impl Vmos {
             if !vmo.resizable {
                 return Err(VmoError::NotResizable);
             }
+            // (T324: a swap area's window is pinned for the area's life: the frames stay the VMO's)
+            if vmo.swap_windows > 0 && shrink_to.is_some_and(|new| new < vmo.pages) {
+                return Err(VmoError::HasChildren); // (as a VMO with children: BAD_STATE, the pages are not the VMO's to give up)
+            }
             // (T326: a VMO with children may grow, a child's window being fixed when it was made; it may not shrink, a child may read the pages that
             // would go)
             if !vmo.children.is_empty() && shrink_to.is_some_and(|new| new < vmo.pages) {
@@ -5128,7 +5215,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         out: &mut [Pfn],
-        pinned: &dyn Fn(Pfn) -> bool,
+        pinned: &dyn Fn(Pfn, u32) -> bool,
     ) -> Result<RangeStep, VmoError> {
         // (at most 64 pages a step: the mask below says which of them a RESERVE VMO had committed)
         let out_len = out.len().min(64);
@@ -5174,7 +5261,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         at: (u64, u64, u64),
-        how: (bool, &mut [Pfn], &dyn Fn(Pfn) -> bool),
+        how: (bool, &mut [Pfn], &dyn Fn(Pfn, u32) -> bool),
         credit: (bool, u64, Option<u64>),
     ) -> Result<(u64, usize, Option<VmoError>), VmoError> {
         let (lo, windowed) = (at.0, how.0);
@@ -5200,7 +5287,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         at: (u64, u64, u64),
-        how: (bool, &mut [Pfn], &dyn Fn(Pfn) -> bool),
+        how: (bool, &mut [Pfn], &dyn Fn(Pfn, u32) -> bool),
     ) -> Result<(u64, usize, Option<VmoError>, bool, u64), VmoError> {
         let ((lo, end, inherit), (windowed, out, pinned)) = (at, how);
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
@@ -5469,7 +5556,9 @@ impl Vmos {
         id: u64,
         batch: &mut [Pfn; RANGE_STEP],
     ) -> Result<(usize, bool), VmoError> {
-        let st = self.range_step(jobs, id, batch, &|p| mm.db.is_pinned(p))?;
+        let st = self.range_step(jobs, id, batch, &|p, own| {
+            mm.db.pins(p).is_some_and(|n| n > own)
+        })?;
         let got = batch.get(..st.n).unwrap_or(&[]);
         self.range_free(mm, got);
         match st.err {
@@ -8213,6 +8302,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         while q < hi {
             if q != page_va {
                 let qpage = (q - start) / PAGE_SIZE;
+                // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen)
+                if vmos.in_transit(vmo, vmo_page0 + qpage) {
+                    q += PAGE_SIZE;
+                    continue;
+                }
                 if let Some((qpfn, qown)) = vmos.frame_info(vmo, vmo_page0 + qpage) {
                     let perms = own_perms(qown);
                     if self.table.translate(mm, q).is_none() {

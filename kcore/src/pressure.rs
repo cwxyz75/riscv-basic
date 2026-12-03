@@ -254,6 +254,12 @@ impl PressureCell {
         Level::from_u8(self.level.load(Ordering::Acquire))
     }
 
+    /// The free commit room the cell last saw (`u64::MAX` while unknown): a commit refused with room at least its size was refused for want of frames, not
+    /// of commit (T324: only that is cured by writing pages out).
+    pub fn room(&self) -> u64 {
+        self.room.load(Ordering::Relaxed)
+    }
+
     /// The available memory the cell's two inputs say (`u64::MAX` while neither is known).
     pub fn available(&self) -> u64 {
         available(

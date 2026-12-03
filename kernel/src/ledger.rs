@@ -84,6 +84,10 @@ pub struct Terms {
     pub committed: u64,
     /// Pages out on swap (T324): the slots in use less the writes in flight (a page under write-out still has its frame and holds its slot).
     pub swapped: u64,
+    /// The slots of the live swap areas that hold nothing (T324): they back committed pages not yet touched, as free frames do.
+    pub swap_free: u64,
+    /// The slots of the areas that died (T324): the commit they backed may stand unbacked.
+    pub swap_lost: u64,
     /// The kernel's own charge for the heap (`Own::Heap`), and for the IOMMU (`Own::Io`).
     pub heap_charge: u64,
     /// The heap's charged headroom (OD225): frames of `Own::Heap` no slab or run holds yet.
@@ -118,6 +122,8 @@ impl Terms {
         table_over: 0,
         committed: 0,
         swapped: 0,
+        swap_free: 0,
+        swap_lost: 0,
         heap_charge: 0,
         headroom: 0,
         drawn: 0,
@@ -302,6 +308,8 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     t.kernel_frames = jobs.kernel_frames();
     t.committed = jobs.committed();
     t.swapped = jobs.swap_used().saturating_sub(s.swap.writes_all());
+    t.swap_free = jobs.swap_free_slots();
+    t.swap_lost = jobs.swap_lost();
     t.heap_charge = jobs.own(kcore::job::Own::Heap);
     t.own_io = jobs.own(kcore::job::Own::Io);
     t.io_frames = jobs.io_frames();
@@ -316,7 +324,8 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
 /// the frames twice or not at all). `None`: one was under way or finished meanwhile.
 pub fn read() -> Option<Terms> {
     let before = kmem::cache_flushes();
-    if before.0 != 0 {
+    // (T324: a write-out between its begin and its stage holds a frame its page may have left: no term counts that frame, so the books are not read now)
+    if before.0 != 0 || kcore::swap::staging() != 0 {
         return None;
     }
     let mut t = Terms::ZERO;
@@ -451,7 +460,7 @@ fn l7(t: &Terms) -> (i64, i64) {
 fn l4(t: &Terms) -> i64 {
     // (T324: a page out on swap is committed and has no frame: its slot backs it, as a free frame backs a page not yet touched)
     let unbacked = t.committed as i64 - backed(t) as i64 - t.swapped as i64;
-    (unbacked - t.free as i64)
+    (unbacked - t.free as i64 - t.swap_free as i64 - t.swap_lost as i64)
         .max(t.vmo as i64 - t.charged as i64)
         .max(t.iommu as i64 - (t.io_frames + t.own_io) as i64)
 }
@@ -562,7 +571,7 @@ fn report_l4(t: &Terms) {
         t.pages_used,
         t.kernel_frames,
         backed(t),
-        t.free,
+        t.free + t.swap_free,
         l4(t)
     );
     let _ = writeln!(

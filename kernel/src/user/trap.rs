@@ -1485,10 +1485,10 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let n = frame.arg(17) as usize;
     let a = syscall_args(frame);
     dispatch_call(frame, n, a);
-    // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, again for each write
-    // that completes, until the commit is made or nothing more can be written out)
+    // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
+    // refused for want of frames, again for each write that completes, until the commit is made or nothing more can be written out)
     let mut tries = 0u32;
-    while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a) {
+    while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
         tries = tries.saturating_add(1);
         dispatch_call(frame, n, a);
     }
@@ -1528,9 +1528,10 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
 }
 
 /// The call was refused for the machine's limit (OD153): run one reclaim pass sized from the request and say whether it dropped any page, so that the
-/// caller tries the call once more. Nothing is held here. A frame of its own (KT13).
+/// caller tries the call once more (`tries`: the retries so far; with swap attached and the refusal for want of frames, later ones wait for a write each).
+/// Nothing is held here. A frame of its own (KT13).
 #[inline(never)]
-fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) -> bool {
+fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tries: u32) -> bool {
     if frame.arg(10) as i64 != i64::from(Status::NoMemory.code()) {
         return false;
     }
@@ -1546,8 +1547,13 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         .saturating_add(pages / 128)
         .saturating_add(64)
         .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);
-    if super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0 {
+    // (the one pass and the one retry; with no swap attached, that is all)
+    if tries == 0 && super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0 {
         return true;
+    }
+    // (T324: writing pages out cures a want of frames, not a want of commit: a refusal with the commit room there is the frames')
+    if !kcore::swap::on() || crate::ledger::PRESSURE.room() < pages {
+        return false;
     }
     super::calls::swap_make_room(want, true)
 }

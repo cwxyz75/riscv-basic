@@ -587,6 +587,14 @@ impl PageMap {
         was
     }
 
+    /// Every page in transit to swap is clean again (T324: a SNAPSHOT moved the whole index into a hidden node, where no write-out is under way for it). For an
+    /// ordinary VMO's map only: a pager's pages in transit are a writeback. Never allocates.
+    pub fn cancel_all_transit(&mut self) {
+        for leaf in self.leaves.values_mut() {
+            leaf.transit = 0;
+        }
+    }
+
     /// The page was used (a read, a fault, a mapping made): it will not be taken by the sweep that comes next (T321). Returns whether its bit changed; a
     /// page with no frame is left alone (false). Never allocates.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
