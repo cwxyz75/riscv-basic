@@ -43,7 +43,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -571,4 +570,42 @@ impl W {
             }
         }
     }
+}
+
+/// AC4: an exception channel is a channel of the job of the object it belongs to, and that job's creation policy may forbid channels:
+/// ACCESS_DENIED, with nothing charged (no exception room, no channel) and nothing left to undo.
+#[test]
+fn a_job_that_denies_channels_refuses_an_exception_channel_and_charges_nothing() {
+    let mut w = world();
+    let mut l = w.jobs.limits(w.child).unwrap();
+    l.deny = abi::deny::CHANNEL;
+    w.jobs.set_limits(w.child, l).unwrap();
+    let before = (
+        w.jobs.usage(w.child).unwrap(),
+        w.jobs.usage(JobId::ROOT).unwrap(),
+        w.us.objs.live(),
+        w.us.procs[&1].handles.len(),
+    );
+    for target in [Target::Process(w.ph), Target::Job(w.jh)] {
+        assert_eq!(
+            exception::exception_channel(&mut w.us, &mut w.jobs, 1, target),
+            Err(abi::status::Status::AccessDenied)
+        );
+    }
+    assert_eq!(
+        (
+            w.jobs.usage(w.child).unwrap(),
+            w.jobs.usage(JobId::ROOT).unwrap(),
+            w.us.objs.live(),
+            w.us.procs[&1].handles.len(),
+        ),
+        before,
+        "nothing was charged or made"
+    );
+    // a job that allows channels is served
+    l.deny = 0;
+    assert!(
+        w.jobs.set_limits(w.child, l).is_err(),
+        "the mask only grows"
+    );
 }

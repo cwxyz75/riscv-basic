@@ -272,11 +272,8 @@ fn events_objects_and_ports() {
         w.err(nr::OBJECT_SIGNALS, [0x44, 0, 0, 0, 0, 0]),
         Status::BadHandle
     );
-    assert!(w.ok(nr::OBJECT_INFO, [e, 0, 0, 0, 0, 0]).0.is_some());
-    assert_eq!(
-        w.err(nr::OBJECT_INFO, [0x44, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
+    assert_ne!(w.basic_record(e).unwrap().koid, 0);
+    assert_eq!(w.basic_record(0x44).unwrap_err(), Status::BadHandle);
     let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
     assert_eq!(
         w.err(nr::PORT_BIND, [0x44, p, 1, 1, 0, 0]),

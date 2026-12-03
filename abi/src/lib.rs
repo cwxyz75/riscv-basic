@@ -19,6 +19,7 @@
 /// The values of QEMU's test finisher (a SiFive test device; its address comes from the device tree): writing one ends the emulation with
 /// an exit status.
 pub mod arch;
+pub mod version;
 
 pub mod finisher {
     /// Write this to exit QEMU with status 0.
@@ -54,6 +55,10 @@ pub mod status {
         /// A call refused because the caller's job, or a job above it, is at one of its limits (OD188, KERNEL-V1-SPEC 4.7): the caller can
         /// free its own memory or ask for a larger limit. A machine with no memory to give (RAM, a system-wide backstop) is `NoMemory`.
         Quota = -15,
+        /// Nothing changed; call again now (AC6, KW1, OD261): a conflict the kernel did not wait out (a decommit, a shrink or a REPLACE under way on
+        /// the range or the VMO, a supply's source in motion, a restart limit reached, a page a pager owed that has arrived since the call began).
+        /// SHOULD_WAIT means only "would block".
+        Retry = -16,
     }
 
     impl Status {
@@ -79,6 +84,7 @@ pub mod status {
                 -13 => Status::BadSyscall,
                 -14 => Status::Interrupted,
                 -15 => Status::Quota,
+                -16 => Status::Retry,
                 _ => return None,
             })
         }
@@ -94,48 +100,218 @@ impl Handle {
 }
 
 /// Rights carried by a handle (SYSCALLS.md, "Rights"). Rights only ever shrink.
+///
+/// The 32 bits are in three ranges (AC2, P3, OD257): bits 0 to 15 are **generic** (the same meaning for every kind of object), bits 16 to 30 are **per kind**
+/// (the meaning is given by the object's kind, and two kinds use the same bit for different things), and bit 31 is [`Rights::SAME`], which is no right.
+/// The generic rights are constants of [`Rights`]; the per-kind rights are typed constants of the kind's own type ([`VmoRights`], [`ProcessRights`],
+/// [`JobRights`], [`DomainRights`]), so that a right of one kind cannot be named where another kind's handle is looked up (`Need<K>`).
 pub mod rights {
+    use core::marker::PhantomData;
+
+    /// The generic range: bits 0 to 15.
+    pub const GENERIC_MASK: u32 = 0xffff;
+    /// The per-kind range: bits 16 to 30.
+    pub const KIND_MASK: u32 = 0x7fff_0000;
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Rights(pub u32);
 
+    /// Markers for the kinds that have per-kind rights.
+    pub mod kind {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Vmo {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Process {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Job {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Domain {}
+    }
+
+    /// A set of per-kind rights (bits 16 to 30) of the kind `K`. Only the constants of the kind's own `impl` make one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct KindRights<K>(u32, PhantomData<K>);
+
+    pub type VmoRights = KindRights<kind::Vmo>;
+    pub type ProcessRights = KindRights<kind::Process>;
+    pub type JobRights = KindRights<kind::Job>;
+    pub type DomainRights = KindRights<kind::Domain>;
+
+    impl<K> KindRights<K> {
+        const fn bit(n: u32) -> KindRights<K> {
+            KindRights(1u32.wrapping_shl(16u32.wrapping_add(n)), PhantomData)
+        }
+        pub const NONE: KindRights<K> = KindRights(0, PhantomData);
+        pub const fn bits(self) -> u32 {
+            self.0
+        }
+        /// As a plain rights word (for a handle's default rights, an argument of `handle_duplicate`, and so on).
+        pub const fn rights(self) -> Rights {
+            Rights(self.0)
+        }
+        pub const fn union(self, other: KindRights<K>) -> KindRights<K> {
+            KindRights(self.0 | other.0, PhantomData)
+        }
+    }
+
+    impl VmoRights {
+        /// Map the VMO executable (`process_map` with `PF_X`).
+        pub const EXECUTE: VmoRights = Self::bit(0);
+        /// Map the VMO into an address space (`process_map`).
+        pub const MAP: VmoRights = Self::bit(1);
+        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
+        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
+        /// file behind its back. A duplicate has it only if its source had it.
+        pub const RESIZE: VmoRights = Self::bit(2);
+        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a holder with this right spends the
+        /// creator's quota (slice V). Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing
+        /// the VMO to someone else. An ordinary VMO, charged whole when it was made, is committed with WRITE.
+        pub const COMMIT: VmoRights = Self::bit(3);
+        /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It does not lead to a physical address:
+        /// no call returns one (IOMMU-SPEC 4.8, IOMMU12).
+        pub const DMA: VmoRights = Self::bit(4);
+        /// Every VMO right.
+        pub const MASK: VmoRights = Self::EXECUTE
+            .union(Self::MAP)
+            .union(Self::RESIZE)
+            .union(Self::COMMIT)
+            .union(Self::DMA);
+    }
+
+    impl ProcessRights {
+        /// `process_start`, and the target of `process_clone_handles` (the handles are installed into a process that has not started).
+        pub const START: ProcessRights = Self::bit(0);
+        /// Change the process's address space from outside: `process_map`, `process_unmap`, `process_protect`, and the target of `process_clone_region`.
+        pub const MAP_INTO: ProcessRights = Self::bit(1);
+        /// Add threads to the process (`thread_spawn`).
+        pub const THREADS: ProcessRights = Self::bit(2);
+        /// End the process (`process_kill`).
+        pub const KILL: ProcessRights = Self::bit(3);
+        /// Stop and continue the process (`process_suspend`, `process_resume`).
+        pub const SUSPEND: ProcessRights = Self::bit(4);
+        /// Handle the process's faults (`process_exception_channel`).
+        pub const EXCEPTION: ProcessRights = Self::bit(5);
+        /// The source of `process_clone_region` and `process_clone_handles`: the right to take a copy of the process's regions and handles. It is as strong as control of the process: a SHARE maps the source's own VMOs (writable ones too) into the target, and the handles copied are the source's.
+        pub const CLONE_FROM: ProcessRights = Self::bit(6);
+        /// Every process right.
+        pub const MASK: ProcessRights = Self::START
+            .union(Self::MAP_INTO)
+            .union(Self::THREADS)
+            .union(Self::KILL)
+            .union(Self::SUSPEND)
+            .union(Self::EXCEPTION)
+            .union(Self::CLONE_FROM);
+    }
+
+    impl JobRights {
+        /// End everything in the job (`job_kill`).
+        pub const KILL: JobRights = Self::bit(0);
+        /// Change a job's limits (`job_set_limits` and the calls that fold into it). Apart from MANAGE so that a program can be given the power to make
+        /// things inside a job without the power to lift the job's limits.
+        pub const SET_LIMITS: JobRights = Self::bit(1);
+        /// Every job right.
+        pub const MASK: JobRights = Self::KILL.union(Self::SET_LIMITS);
+    }
+
+    impl DomainRights {
+        /// Map a DMA VMO into the domain (`iodomain_map`, IOMMU-SPEC 4.1).
+        pub const IO_MAP: DomainRights = Self::bit(0);
+        /// Remove a mapping of the domain (`iodomain_unmap`).
+        pub const IO_UNMAP: DomainRights = Self::bit(1);
+        /// Grant an interrupt vector of the domain (`iodomain_grant_vector`, IOMMU7).
+        pub const IO_GRANT: DomainRights = Self::bit(2);
+        /// Destroy the domain (`iodomain_destroy`).
+        pub const IO_DESTROY: DomainRights = Self::bit(3);
+        /// Every device-domain right.
+        pub const MASK: DomainRights = Self::IO_MAP
+            .union(Self::IO_UNMAP)
+            .union(Self::IO_GRANT)
+            .union(Self::IO_DESTROY);
+    }
+
+    /// What a lookup of a handle of kind `K` requires: generic rights, and rights of `K`. A rights word with per-kind bits in it (that of another kind,
+    /// say) becomes a need no handle can meet, so a right of the wrong kind is refused and never silently dropped.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Need<K>(Rights, PhantomData<K>);
+
+    impl<K> Need<K> {
+        pub const fn rights(self) -> Rights {
+            self.0
+        }
+    }
+
+    impl<K> From<Rights> for Need<K> {
+        fn from(r: Rights) -> Need<K> {
+            if r.0 & KIND_MASK != 0 {
+                // (no handle holds all fifteen per-kind bits: the largest kind has seven)
+                Need(Rights(r.0 | KIND_MASK), PhantomData)
+            } else {
+                Need(r, PhantomData)
+            }
+        }
+    }
+
+    impl<K> From<KindRights<K>> for Need<K> {
+        fn from(r: KindRights<K>) -> Need<K> {
+            Need(Rights(r.0), PhantomData)
+        }
+    }
+
+    impl<K> core::ops::BitOr<Rights> for KindRights<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: Rights) -> Need<K> {
+            Need::from(o).or(Need::from(self))
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for Rights {
+        type Output = Need<K>;
+        fn bitor(self, o: KindRights<K>) -> Need<K> {
+            o | self
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for KindRights<K> {
+        type Output = KindRights<K>;
+        fn bitor(self, o: KindRights<K>) -> KindRights<K> {
+            self.union(o)
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for Need<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: KindRights<K>) -> Need<K> {
+            self.or(Need::from(o))
+        }
+    }
+
+    impl<K> core::ops::BitOr<Rights> for Need<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: Rights) -> Need<K> {
+            self.or(Need::from(o))
+        }
+    }
+
+    impl<K> Need<K> {
+        const fn or(self, o: Need<K>) -> Need<K> {
+            Need(Rights(self.0 .0 | o.0 .0), PhantomData)
+        }
+    }
+
     impl Rights {
         pub const NONE: Rights = Rights(0);
+        // ---- the generic range, bits 0 to 15 ----
         pub const DUPLICATE: Rights = Rights(1 << 0);
         pub const TRANSFER: Rights = Rights(1 << 1);
         pub const READ: Rights = Rights(1 << 2);
         pub const WRITE: Rights = Rights(1 << 3);
-        pub const EXECUTE: Rights = Rights(1 << 4);
-        pub const MAP: Rights = Rights(1 << 5);
         pub const SIGNAL: Rights = Rights(1 << 6);
         pub const WAIT: Rights = Rights(1 << 7);
+        /// The generic control right of the kinds that have one (thread, job, port, pager, interrupt, resource, exception). Not a process right (AC2, T5).
         pub const MANAGE: Rights = Rights(1 << 8);
         pub const INSPECT: Rights = Rights(1 << 9);
-        pub const KILL: Rights = Rights(1 << 10);
-        /// Change a job's limits (a job handle only). Apart from MANAGE so that a program can be
-        /// given the power to make things inside a job without the power to lift the job's limits.
-        pub const SET_LIMITS: Rights = Rights(1 << 11);
-        /// Every assigned right bit.
-        pub const ALL: Rights = Rights(0x7_ffff);
-        /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
-        /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
-        pub const DMA: Rights = Rights(1 << 12);
-        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
-        /// holder with this right spends the creator's quota (slice V). Only the handle `vmo_create` returns for a
-        /// RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing the VMO to someone else. An
-        /// ordinary VMO, charged whole when it was made, is committed with WRITE.
-        pub const COMMIT: Rights = Rights(1 << 13);
-        /// Map a DMA VMO into a device domain (`iodomain_map`; a domain handle only, IOMMU-SPEC 4.1).
-        pub const IO_MAP: Rights = Rights(1 << 14);
-        /// Remove a mapping of a device domain (`iodomain_unmap`).
-        pub const IO_UNMAP: Rights = Rights(1 << 15);
-        /// Grant an interrupt vector of a device domain (`iodomain_grant_vector`, IOMMU7).
-        pub const IO_GRANT: Rights = Rights(1 << 16);
-        /// Destroy a device domain (`iodomain_destroy`).
-        pub const IO_DESTROY: Rights = Rights(1 << 17);
-        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
-        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
-        /// file behind its back. A duplicate has it only if its source had it.
-        pub const RESIZE: Rights = Rights(1 << 18);
+        /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
+        pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
         pub const SAME: Rights = Rights(1 << 31);
 
@@ -147,22 +323,35 @@ pub mod rights {
                 | Self::SIGNAL.0
                 | Self::WAIT.0,
         );
+        /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::READ.0
                 | Self::WRITE.0
-                | Self::EXECUTE.0
-                | Self::MAP.0
-                | Self::RESIZE.0,
+                | Self::INSPECT.0
+                | VmoRights::EXECUTE.bits()
+                | VmoRights::MAP.bits()
+                | VmoRights::RESIZE.bits(),
         );
+        /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
-                | Self::MANAGE.0
-                | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | ProcessRights::MASK.bits(),
+        );
+        /// A process's own view of itself (`process_self`): its memory, threads and fault channel, and to be a source of a clone; it cannot be sent away,
+        /// and it cannot end, stop or start the process.
+        pub const PROCESS_SELF: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::INSPECT.0
+                | Self::WAIT.0
+                | ProcessRights::MAP_INTO.bits()
+                | ProcessRights::THREADS.bits()
+                | ProcessRights::EXCEPTION.bits()
+                | ProcessRights::CLONE_FROM.bits(),
         );
         pub const SOCKET: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
@@ -178,16 +367,15 @@ pub mod rights {
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
         );
-        /// A job: create children and processes in it, set limits (MANAGE), end everything in it
-        /// (KILL), read usage (MANAGE), wait for its processes to be gone (WAIT: `NO_PROCESSES`, T308).
+        /// A job: create children and processes in it (MANAGE), set limits (SET_LIMITS), end everything in it (KILL), read usage (INSPECT), wait for its
+        /// processes to be gone (WAIT: `NO_PROCESSES`, T308).
         pub const JOB: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::MANAGE.0
-                | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::SET_LIMITS.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | JobRights::MASK.bits(),
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
         pub const RESOURCE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
@@ -205,17 +393,15 @@ pub mod rights {
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
-            Self::IO_MAP.0
-                | Self::IO_UNMAP.0
-                | Self::IO_GRANT.0
-                | Self::IO_DESTROY.0
+            DomainRights::MASK.bits()
                 | Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::WAIT.0
                 | Self::INSPECT.0,
         );
         /// What a driver is given (a duplicate of the control handle): map and unmap its own buffers, nothing else.
-        pub const IODOMAIN_DRIVER: Rights = Rights(Self::IO_MAP.0 | Self::IO_UNMAP.0);
+        pub const IODOMAIN_DRIVER: Rights =
+            Rights(DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits());
 
         pub const fn union(self, other: Rights) -> Rights {
             Rights(self.0 | other.0)
@@ -226,14 +412,24 @@ pub mod rights {
             self.0 & other.0 == other.0
         }
 
+        /// Does `self` include the per-kind rights `r`? (For a handle whose kind has been checked.)
+        pub const fn has<K>(self, r: KindRights<K>) -> bool {
+            self.0 & r.0 == r.0
+        }
+
         /// Are all of `self`'s rights also in `other`?
         pub const fn is_subset_of(self, other: Rights) -> bool {
             self.0 & !other.0 == 0
         }
 
-        /// Only assigned bits are set.
+        /// Only assigned bits are set (the generic range and the per-kind range together, whatever the kind).
         pub const fn is_valid(self) -> bool {
             self.0 & !Self::ALL.0 == 0
+        }
+
+        /// Only rights an object whose per-kind rights are `kind_mask` may hold: the generic range, and those bits of the per-kind range.
+        pub const fn is_valid_for(self, kind_mask: u32) -> bool {
+            self.0 & !(GENERIC_MASK | (kind_mask & KIND_MASK)) == 0
         }
     }
 }
@@ -281,7 +477,14 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
-/// The `features` word of `process_start` (its sixth argument, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
+/// The record `process_start` reads (AC3, SYSCALLS.md "Versioned records"): five little-endian `u64` words, `entry`, `sp`, `bootstrap` (0 with
+/// `start_features::NO_BOOTSTRAP`), `arg` and `features`. This is its first version.
+pub mod start_record {
+    /// Bytes in the record.
+    pub const BYTES: usize = 40;
+}
+
+/// The `features` word of `process_start` (the last word of its record, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
 /// NOT_SUPPORTED; `NO_BOOTSTRAP` (bit 3, OD238) is the one bit that does something; any other bit is INVALID_ARGS.
 pub mod start_features {
     /// Forward-edge control-flow integrity (landing pads).
@@ -331,6 +534,234 @@ pub mod iodomain {
     /// The data word of every granted vector's MSI-X entry (IOMMU-SPEC 8.2): the kernel enables only identity 1 in a vector's own
     /// interrupt file. `iodomain_grant_vector` returns the address (`a2`); the data word is this constant.
     pub const MSI_DATA: u64 = 1;
+}
+
+/// `object_get_info(handle, topic, buffer, size) -> actual, avail` (AC5, P7, OD260; SYSCALLS.md "object_get_info"): one introspection call with a topic
+/// per kind. Each topic's record is a list of little-endian `u64` words; the kernel writes the first `min(size, record)` bytes (`actual`) and says how
+/// long the record is (`avail`), so a shorter buffer gets a prefix and a newer record only grows at the end (a minor bump), as the `(ptr, size)` input
+/// records do (AC3). HANDLE_BASIC needs no right; every other topic needs INSPECT.
+pub mod info {
+    /// Any handle: the object's koid, its peer's koid (0: none), its kind ([`kind`]) and the handle's rights. No right needed.
+    pub const HANDLE_BASIC: u64 = 0;
+    /// A VMO: [`VmoInfo`].
+    pub const VMO: u64 = 1;
+    /// A process: [`ProcessInfo`].
+    pub const PROCESS: u64 = 2;
+    /// A thread: [`ThreadInfo`]. Handle 0 names the calling thread (no right needed: the caller's own).
+    pub const THREAD: u64 = 3;
+    /// A job: [`JobInfo`].
+    pub const JOB: u64 = 4;
+    /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
+    pub const TOPICS: u64 = 5;
+
+    /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
+    pub mod kind {
+        pub const CHANNEL: u64 = 1;
+        pub const EVENT: u64 = 2;
+        pub const VMO: u64 = 3;
+        pub const PROCESS: u64 = 4;
+        pub const THREAD: u64 = 5;
+        pub const EXCEPTION: u64 = 6;
+        pub const PAGER: u64 = 7;
+        pub const SOCKET: u64 = 8;
+        pub const PORT: u64 = 9;
+        pub const JOB: u64 = 10;
+        pub const INTERRUPT: u64 = 11;
+        pub const RESOURCE: u64 = 12;
+        pub const DEVICE_DOMAIN: u64 = 13;
+        pub const DEBUG: u64 = 14;
+        pub const PRESSURE: u64 = 15;
+        pub const SWAP: u64 = 16;
+    }
+
+    /// A process's or a thread's `state` (PROCESS and THREAD).
+    pub mod state {
+        /// A process made by `process_create` that has not been started (a thread is never NEW).
+        pub const NEW: u64 = 0;
+        pub const RUNNING: u64 = 1;
+        /// Stopped: a process by `process_suspend`, a thread by `thread_suspend`.
+        pub const SUSPENDED: u64 = 2;
+        /// Over: the exit code is final (a process once it is TERMINATED, a thread once it has ended).
+        pub const ENDED: u64 = 3;
+    }
+
+    /// The bytes of a record of `words` words.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the records are a few dozen words
+    const fn bytes_of(words: usize) -> usize {
+        words * 8
+    }
+
+    macro_rules! record {
+        ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident,)* }) => {
+            $(#[$m])*
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+            pub struct $name {
+                $($(#[$fm])* pub $f: u64,)*
+            }
+            impl $name {
+                /// The words of the record this ABI knows.
+                pub const WORDS: usize = [$(stringify!($f)),*].len();
+                /// Its size in bytes (`avail`).
+                pub const BYTES: usize = bytes_of(Self::WORDS);
+                /// The fields as words, in order.
+                pub const fn words(&self) -> [u64; Self::WORDS] {
+                    [$(self.$f),*]
+                }
+                /// The record from its words; a word that is missing (a shorter prefix) reads as 0.
+                pub fn from_words(w: &[u64]) -> Self {
+                    let mut it = w.iter().copied();
+                    Self { $($f: it.next().unwrap_or(0),)* }
+                }
+                /// The record as the kernel writes it: the words, little endian.
+                pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+                    let mut out = [0u8; Self::BYTES];
+                    for (c, w) in out.chunks_exact_mut(8).zip(self.words()) {
+                        c.copy_from_slice(&w.to_le_bytes());
+                    }
+                    out
+                }
+                /// The record from the bytes a call wrote (a prefix of any length; the rest reads as 0).
+                pub fn from_bytes(b: &[u8]) -> Self {
+                    let mut words = [0u64; Self::WORDS];
+                    for (w, c) in words.iter_mut().zip(b.chunks(8)) {
+                        let mut x = [0u8; 8];
+                        for (d, s) in x.iter_mut().zip(c) {
+                            *d = *s;
+                        }
+                        *w = u64::from_le_bytes(x);
+                    }
+                    Self::from_words(&words)
+                }
+            }
+        };
+    }
+
+    record! {
+        /// HANDLE_BASIC (any kind; no right).
+        HandleBasic {
+            /// The object's kernel id (unique among live objects, never reused).
+            koid,
+            /// The peer's koid: the other end of a channel or socket; 0 for an object with none, or whose peer is gone.
+            peer_koid,
+            /// The object's kind ([`kind`]).
+            kind,
+            /// The handle's rights.
+            rights,
+        }
+    }
+
+    record! {
+        /// VMO (needs INSPECT).
+        VmoInfo {
+            /// The size in bytes (whole pages).
+            size,
+            /// The `vmo_create` flags the VMO has: `vmo_flags::RESIZABLE`, `RESERVE`, `LARGE`.
+            flags,
+            /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
+            /// costs nothing.
+            committed_pages,
+        }
+    }
+
+    record! {
+        /// PROCESS (needs INSPECT).
+        ProcessInfo {
+            /// [`state`]: NEW, RUNNING, SUSPENDED or ENDED.
+            state,
+            /// The exit code (a sign-extended `i32`; `-1000 - kind` after a fault) once ENDED, else 0.
+            exit_code,
+            /// CPU nanoseconds its threads have run, the ended ones and the live ones (the total once it has ended).
+            cpu_ns,
+        }
+    }
+
+    record! {
+        /// THREAD (needs INSPECT; handle 0 names the calling thread and needs none).
+        ThreadInfo {
+            /// [`state`]: RUNNING, SUSPENDED or ENDED.
+            state,
+            /// The exit code (a sign-extended `i32`) once ENDED, else 0.
+            exit_code,
+            /// CPU nanoseconds it has run (the total once it has ended).
+            cpu_ns,
+            /// The kernel thread id (what a PI futex word holds).
+            tid,
+            /// Its base priority (1 to 63; 0 once it has ended).
+            base_priority,
+            /// Its effective priority: the base raised by what is donated to it (L23; 0 once it has ended).
+            effective_priority,
+            /// Its scheduling flags (`thread_set_sched`: bit 0 round robin; 0 once it has ended).
+            sched_flags,
+        }
+    }
+
+    record! {
+        /// JOB (needs INSPECT). Every "used" counts the job and everything below it; a limit is the job's own unless it says "effective" (the smallest
+        /// along the ancestors). `u64::MAX` is no limit. The credits of objects destroyed since the last charge are applied first, so a reading taken after
+        /// the event a credit follows (a process's TERMINATED, a job's NO_PROCESSES) is exact.
+        JobInfo {
+            processes_used,
+            processes_limit,
+            threads_used,
+            threads_limit,
+            /// Pages committed (OD192).
+            pages_used,
+            pages_limit,
+            /// Jobs below this one, at any depth.
+            jobs_used,
+            jobs_limit,
+            objects_used,
+            objects_limit,
+            ipc_bytes_used,
+            ipc_bytes_limit,
+            /// Kernel memory in bytes (MM5).
+            kernel_bytes_used,
+            /// Its own kernel-bytes limit, or the derived default (an eighth of the page limit in bytes).
+            kernel_bytes_limit,
+            /// The pages of LARGE VMOs (T318).
+            large_pages_used,
+            large_pages_limit,
+            /// The scheduling limits (`job_set_sched`): the highest base priority.
+            max_prio,
+            /// The real-time budget in ns per 100 ms window.
+            rt_budget,
+            /// The CPU weight (stored for a later fair class).
+            cpu_weight,
+            /// The processors its threads may run on: the online harts (there is no affinity).
+            processors,
+            /// Nanoseconds its own threads have run at a real-time base priority in the current 100 ms window.
+            rt_used,
+            /// CPU nanoseconds run by the threads of the job and of the jobs below it.
+            cpu_ns,
+            /// The regions one address space of its processes may hold: effective, at most `MAX_REGIONS`.
+            regions_limit,
+            /// The I/O-mapped pages of its device domains and of those below it (IOMMU-SPEC 5.3).
+            io_pages_used,
+            /// The effective limit on them.
+            io_pages_limit,
+            /// The interrupt vectors of its device domains and of those below it.
+            io_vectors_used,
+            /// The effective limit on them.
+            io_vectors_limit,
+            /// 1 if the job is NONPAGED (its own flag or an ancestor's, T323).
+            nonpaged,
+            /// 1 if it has the NONPAGED flag of its own.
+            nonpaged_own,
+            /// The creation policy (`abi::deny`, AC4): the job's own mask.
+            deny_own,
+            /// The effective one: its own OR every ancestor's.
+            deny_effective,
+        }
+    }
+
+    /// The largest record of any topic (a buffer of this size takes any record whole).
+    pub const MAX_BYTES: usize = JobInfo::BYTES;
+    const _: () = assert!(
+        HandleBasic::BYTES <= MAX_BYTES
+            && VmoInfo::BYTES <= MAX_BYTES
+            && ProcessInfo::BYTES <= MAX_BYTES
+            && ThreadInfo::BYTES <= MAX_BYTES
+    );
 }
 
 pub mod signals {
@@ -384,11 +815,79 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
-/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes,
-/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI
-/// version 8) the pages of LARGE VMOs the job may hold, where 0 means none and `u64::MAX` no limit of the job's own (NT's large pages need a privilege:
-/// here the grant is this limit, and a job below one that has 0 can make none).
-pub const JOB_LIMITS_WORDS: usize = 8;
+/// The limits record `job_create` and `job_set_limits` read (AC3, SYSCALLS.md "Versioned records"): a versioned `(ptr, size)` record of little-endian `u64` words.
+/// Words 0 to 7 are its first version (the minimum size): processes, threads, pages, jobs, objects, ipc bytes, (OD213 (8), ABI version 2) kernel bytes, where 0
+/// means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI version 8) the pages of LARGE VMOs the job may hold, where 0
+/// means none and `u64::MAX` no limit of the job's own. Words 8 to 11 (AC3) are the limits that were calls of their own: `set`, a mask of which of the next three
+/// the record sets (zero, as a shorter record reads, sets none: the job has no limit of its own of those kinds), then the most regions one address space of a
+/// process of the job may hold (PL8, `REGIONS`), and the job's limits on I/O-mapped pages and on interrupt vectors (IOMMU-SPEC 5.3, `IO_PAGES`, `IO_VECTORS`).
+/// A mask rather than a sentinel because 0 is a limit a job may be given (no I/O at all) and a field added later must mean "as before" when it is zero.
+pub mod job_limits {
+    /// The words of the first version.
+    pub const V1_WORDS: usize = 8;
+    /// The size of the first version: the smallest record the calls accept.
+    pub const MIN_BYTES: usize = V1_WORDS * 8;
+    /// The words of the record the kernel knows.
+    pub const WORDS: usize = 13;
+    /// The size of the record the kernel knows: a longer record is accepted only with a zero tail (NOT_SUPPORTED otherwise).
+    pub const BYTES: usize = WORDS * 8;
+    /// `set` bit: word 9 is the job's own limit on the regions of one address space.
+    pub const REGIONS: u64 = 1;
+    /// `set` bit: word 10 is the job's own limit on I/O-mapped pages.
+    pub const IO_PAGES: u64 = 2;
+    /// `set` bit: word 11 is the job's own limit on interrupt vectors.
+    pub const IO_VECTORS: u64 = 4;
+    /// Every bit of `set` the kernel knows; any other is INVALID_ARGS.
+    pub const SET_KNOWN: u64 = REGIONS | IO_PAGES | IO_VECTORS;
+    /// The index of the word that is the job's own creation-policy mask (AC4, `abi::deny`): the kinds of object the job and every job below it may not create. It is the
+    /// job's whole own mask, not a delta: `job_create` sets it, and `job_set_limits` may add bits and never clear one (ACCESS_DENIED), so a record shorter than this word
+    /// (a zero) is refused on a job that has a bit of its own. A bit the kernel does not know is INVALID_ARGS.
+    pub const DENY_WORD: usize = 12;
+}
+
+/// The creation-policy mask of a job (AC4, SYSCALLS.md "Creation policies"): one bit for each kind of object a call can create. A job's effective mask is its own
+/// OR every ancestor's; a creating call whose charged job (the job the call names, 0 the caller's own; for `thread_spawn` the target process's job) has the call's
+/// kind in its effective mask is refused with ACCESS_DENIED, with nothing charged or made. DENY only: there is no other action. The set is final (a kind added later is a
+/// new bit, a minor bump).
+pub mod deny {
+    /// `process_create`.
+    pub const PROCESS: u64 = 1 << 0;
+    /// `job_create`.
+    pub const JOB: u64 = 1 << 1;
+    /// `thread_spawn` and the first thread `process_start` makes.
+    pub const THREAD: u64 = 1 << 2;
+    /// Every VMO: `vmo_create`, `vmo_create_child`, `vmo_create_physical`, `vmo_create_dma_in`, `pager_create_vmo`, `resource_dtb`.
+    pub const VMO: u64 = 1 << 3;
+    /// `channel_create`, and the channel `pager_create` and the exception-channel calls make.
+    pub const CHANNEL: u64 = 1 << 4;
+    /// `socket_create`.
+    pub const SOCKET: u64 = 1 << 5;
+    /// `event_create`.
+    pub const EVENT: u64 = 1 << 6;
+    /// `port_create`.
+    pub const PORT: u64 = 1 << 7;
+    /// `pager_create`.
+    pub const PAGER: u64 = 1 << 8;
+    /// `interrupt_create`, and the interrupt `iodomain_grant_vector` makes.
+    pub const INTERRUPT: u64 = 1 << 9;
+    /// `iodomain_create`.
+    pub const DEVICE_DOMAIN: u64 = 1 << 10;
+    /// `memory_pressure_create`.
+    pub const PRESSURE: u64 = 1 << 11;
+    /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
+    pub const KNOWN: u64 = PROCESS
+        | JOB
+        | THREAD
+        | VMO
+        | CHANNEL
+        | SOCKET
+        | EVENT
+        | PORT
+        | PAGER
+        | INTERRUPT
+        | DEVICE_DOMAIN
+        | PRESSURE;
+}
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
@@ -421,7 +920,17 @@ pub mod limits {
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
     /// Bytes buffered per socket endpoint.
     pub const SOCKET_BUFFER: usize = 65536;
-    /// Mapped regions in one address space: the hard backstop; a job's `job_set_region_limit` lowers it for its processes (PL8).
+    /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
+    /// any device window the system drives maps at once. A larger range is TOO_BIG.
+    pub const MAX_PHYSICAL_PAGES: u64 = 16384;
+    /// The most pages one `pager_supply`, `pager_fail`, `pager_query_dirty`, `pager_writeback_begin` or `pager_writeback_done` may name (KW1, AC7: each
+    /// works over its range in one section, under every address space's lock for a supply or a writeback's begin): 64 MiB. A longer range is TOO_BIG.
+    pub const MAX_PAGER_RANGE_PAGES: u64 = 16384;
+    /// The most slots (free ones included) the source's handle table may have for `process_clone_handles` (KW1, AC7): the copy walks every slot of the
+    /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
+    /// refused, as Linux's `fork` is when the descriptor table cannot be copied).
+    pub const CLONE_HANDLE_SLOTS: usize = 65536;
+    /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
     pub const MAX_REGIONS: usize = 16384;
 }
 
@@ -476,7 +985,6 @@ pub mod syscall {
         DEBUG_WRITE = 0,
         PROCESS_EXIT = 1,
         THREAD_YIELD = 2,
-        CLOCK_GET = 3,
         /// A kernel counter by index (a measuring aid for the boot-time suite, like `DEBUG_WRITE`).
         /// `debug_stat(debug, which)`: needs a debug resource handle with INSPECT (HD4).
         DEBUG_STAT = 4,
@@ -492,14 +1000,12 @@ pub mod syscall {
         EVENT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
         OBJECT_WAIT = 33,
-        OBJECT_INFO = 34,
+        /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
+        OBJECT_GET_INFO = 34,
         VMO_CREATE = 40,
         VMO_READ = 41,
         VMO_WRITE = 42,
-        VMO_GET_SIZE = 43,
         VMO_CREATE_PHYSICAL = 44,
-        // 45 was `vmo_create_dma` (two arguments) and 46 `vmo_phys_addr`: retired, never reused (IOMMU-SPEC 4.8, IOMMU12). Their
-        // library symbols stay as stubs that answer NOT_SUPPORTED without entering the kernel: `RETIRED`
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
         VMO_DECOMMIT = 48,
@@ -511,15 +1017,12 @@ pub mod syscall {
         PROCESS_UNMAP = 53,
         PROCESS_START = 54,
         PROCESS_KILL = 55,
-        PROCESS_INFO = 56,
         /// Stop every thread of a process until `PROCESS_RESUME` (SIG2): needs KILL.
         PROCESS_SUSPEND = 57,
         PROCESS_RESUME = 58,
         /// Change the permissions of a range of a process's mappings (MM7).
         PROCESS_PROTECT = 59,
-        // 60 was `thread_create`: retired, not reused (AB5)
         THREAD_EXIT = 61,
-        THREAD_INFO = 62,
         /// Reserved (T56): tell a thread to stop what it is blocked in. Validates its arguments, then
         /// answers NOT_SUPPORTED.
         THREAD_INTERRUPT = 63,
@@ -527,7 +1030,6 @@ pub mod syscall {
         THREAD_SPAWN = 64,
         /// Set a thread's base priority and flags (SCHED-SMP-SPEC 4.9, slice SC).
         THREAD_SET_SCHED = 65,
-        THREAD_GET_SCHED = 66,
         /// Describe the region of a process at or after an address (MM7).
         PROCESS_MAP_INFO = 67,
         /// Make a copy-on-write child of a range of a VMO (MM8): SNAPSHOT or PRIVATE.
@@ -571,27 +1073,19 @@ pub mod syscall {
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
-        PORT_WAIT = 83,
         PORT_REARM = 84,
         /// Up to `PORT_PACKETS_MAX` ready bindings in one call (AB4).
         PORT_WAIT_MANY = 85,
         JOB_CREATE = 90,
         JOB_SET_LIMITS = 91,
-        JOB_INFO = 92,
         /// Set a job's `max_prio`, `rt_budget` and `cpu_weight`.
         JOB_SET_SCHED = 96,
-        /// Set a job's limit on the regions one address space of its processes may hold (PL8): `a0` job (SET_LIMITS), `a1` the limit.
-        JOB_SET_REGION_LIMIT = 98,
         JOB_KILL = 93,
-        JOB_ROOT = 94,
-        RESOURCE_ROOT = 95,
         RESOURCE_DTB = 102,
         FUTEX_WAIT = 110,
         FUTEX_WAKE = 111,
         FUTEX_LOCK_PI = 112,
         FUTEX_UNLOCK_PI = 113,
-        /// The debug resource (HD4): a privileged process (the one the kernel started) gets the handle that `debug_write` and `debug_stat` now need.
-        DEBUG_ROOT = 114,
         /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
         MEMORY_PRESSURE_CREATE = 89,
         /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
@@ -603,7 +1097,6 @@ pub mod syscall {
         /// 0 for every job's.
         SWAP_ATTACH = 88,
         /// `swap_done(pager, index, status)`: the swap pager says the request that used window page `index` is done, with `status` (0 ok) (T324, OD254).
-        /// (35: 60 was `thread_create`, retired, and no number is reused, AB5.)
         SWAP_DONE = 35,
         /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `a0` the swap resource (MANAGE), `a1` a job handle with SET_LIMITS.
         JOB_SET_NONPAGED = 87,
@@ -627,8 +1120,6 @@ pub mod syscall {
         IODOMAIN_DESTROY = 122,
         /// `iodomain_fault_read(domain) -> (cause | direction << 16 | dropped << 32, io_address)` (7.4; the packing is SYSCALLS.md's).
         IODOMAIN_FAULT_READ = 123,
-        /// `job_set_io_limits(job, io_pages, vectors)` (5.3).
-        JOB_SET_IO_LIMITS = 124,
         /// `vmo_create_dma_in(resource, pages, job) -> vmo` (4.7).
         VMO_CREATE_DMA_IN = 125,
         /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the data word is `iodomain::MSI_DATA`).
@@ -638,16 +1129,6 @@ pub mod syscall {
     }
     /// One more than the largest number in the table.
     pub const LIMIT: usize = 128;
-
-    /// Calls the kernel no longer provides (KERNEL-V1-SPEC 3.1: the library is additive, so a call that goes stays in it as a stub that
-    /// returns NOT_SUPPORTED without entering the kernel): the constant's name, as `TABLE` would have spelled it (the library's symbol is
-    /// `sys_` and the name in lower case), and the number it had, which the kernel refuses (BAD_SYSCALL) and which is never given to
-    /// another call. IOMMU-SPEC 4.8 (IOMMU12): the two-argument `vmo_create_dma`, whose contiguous kind `vmo_create_dma_in` replaced, and
-    /// `vmo_phys_addr`: no physical address is learnable from user mode.
-    pub const RETIRED: &[(&str, usize)] = &[
-        ("VMO_CREATE_DMA", number(45)),
-        ("VMO_PHYS_ADDR", number(46)),
-    ];
 }
 
 /// Pagers (MM9, KERNEL-V1-SPEC 4.4): the request message on a pager's channel.
@@ -702,8 +1183,8 @@ pub mod user {
 
 /// `thread_spawn` (SYSCALLS.md): the argument record and its limits.
 pub mod spawn {
-    /// Bytes in the argument record.
-    pub const ARGS_BYTES: usize = 64;
+    /// Bytes in the argument record (AC3: a versioned `(ptr, size)` record; this is its first and only version, the reserved word is gone).
+    pub const ARGS_BYTES: usize = 56;
     /// Stack bytes when the record says 0.
     pub const DEFAULT_STACK: u64 = 256 * 1024;
     /// The most stack bytes one thread may ask for.
@@ -783,7 +1264,7 @@ pub mod layout {
 mod tests {
     use super::finisher;
 
-    /// No two calls share a number (a collision made `job_set_region_limit` and `exception_resume` the same call, PL8).
+    /// No two calls share a number (a collision once made two calls the same, PL8).
     #[test]
     fn syscall_numbers_are_unique() {
         let t = super::syscall::TABLE;
@@ -846,27 +1327,17 @@ mod syscall_table_tests {
         }
         assert!(TABLE.contains(&("DEBUG_WRITE", DEBUG_WRITE)));
         assert!(TABLE.len() >= 80);
-        // the numbers that are not calls stay not calls, shuffled or not
-        assert!(TABLE
-            .iter()
-            .all(|&(_, n)| n != number(5) && n != number(60)));
-    }
-
-    /// IOMMU12 (IOMMU-SPEC 4.8): a retired call's number is never given to another call, and its name is not a call any more.
-    #[test]
-    fn retired_numbers_and_names_are_not_calls() {
-        assert_eq!(
-            RETIRED,
-            &[
-                ("VMO_CREATE_DMA", number(45)),
-                ("VMO_PHYS_ADDR", number(46))
-            ]
-        );
-        for &(name, n) in RETIRED {
-            assert!(n < LIMIT);
+        // `clock_get` and `port_wait` are library functions with no kernel number (OD158 (3), T313), and the three root calls are gone (AC1)
+        for gone in [
+            "CLOCK_GET",
+            "PORT_WAIT",
+            "JOB_ROOT",
+            "RESOURCE_ROOT",
+            "DEBUG_ROOT",
+        ] {
             assert!(
-                TABLE.iter().all(|&(c, m)| m != n && c != name),
-                "{name} ({n}) is in the table"
+                TABLE.iter().all(|&(c, _)| c != gone),
+                "{gone} is in the table"
             );
         }
     }

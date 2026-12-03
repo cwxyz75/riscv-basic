@@ -34,7 +34,7 @@ use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
 
 fn read_image(vmo: u64) -> Option<Vec<u8>> {
-    let size = sys::vmo_get_size(vmo);
+    let size = sys::vmo_size(vmo);
     if size.status != 0 {
         return None;
     }

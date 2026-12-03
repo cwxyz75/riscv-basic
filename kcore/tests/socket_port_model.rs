@@ -297,6 +297,36 @@ fn port_bindings_have_no_fixed_cap() {
     port_bind(&mut reg, &t, port, e, 1 << 24, 7).unwrap();
 }
 
+/// KW1 (AC7): a port's bindings are bounded by the system-wide queued-data backstop (each costs 32 bytes of it, as SYSCALLS.md says), so a job with
+/// no queued-data limit still cannot grow one port's list (which `port_wait_many`, `object_signals` and every commit of a bound object walk) past a
+/// figure the kernel fixes: the bind past the backstop is NO_MEMORY and nothing changed, and an unbind makes room again.
+#[test]
+fn port_bindings_stop_at_the_system_queued_data_backstop() {
+    let (mut reg, mut t) = world();
+    reg.set_caps(16384, 64 * 32);
+    let port = port_create(&mut reg, &mut t).unwrap();
+    let e = event_create(&mut reg, &mut t).unwrap();
+    let base = reg.meter();
+    let room = (64 * 32 - base) / 32;
+    for k in 0..room as u64 {
+        port_bind(&mut reg, &t, port, e, 1 << 24, k).unwrap();
+    }
+    let meter = reg.meter();
+    assert_eq!(
+        port_bind(&mut reg, &t, port, e, 1 << 24, 9999),
+        Err(Status::NoMemory),
+        "past the backstop"
+    );
+    assert_eq!(reg.meter(), meter, "nothing was charged");
+    assert_eq!(
+        port_unbind(&mut reg, &t, port, 9999),
+        Err(Status::InvalidArgs),
+        "nothing was bound"
+    );
+    port_unbind(&mut reg, &t, port, 0).unwrap();
+    port_bind(&mut reg, &t, port, e, 1 << 24, 9999).expect("room again after an unbind");
+}
+
 #[test]
 fn oneshot_bindings_deliver_once_until_rearmed() {
     let (mut reg, mut t) = world();

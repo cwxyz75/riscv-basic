@@ -35,7 +35,7 @@ pub mod spawn;
 pub mod startup;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
-/// (`Role::Debug`) or, for the process the kernel started, from `debug_root`; without one the two calls are refused and print nothing.
+/// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
 pub mod debug {
     use core::sync::atomic::{AtomicU64, Ordering};
     static HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -48,21 +48,58 @@ pub mod debug {
     pub fn set(h: u64) {
         HANDLE.store(h, Ordering::Relaxed);
     }
+}
 
-    /// A kernel-started process takes its debug resource. True if it got one.
-    pub fn init_privileged() -> bool {
-        let r = crate::sys::debug_root();
-        if r.status == 0 {
-            set(r.a1 as u64);
-            true
-        } else {
-            false
+/// The root handles a program was started with (AC1: authority is only ever a handle; there is no call that makes one). The kernel starts `init` and the
+/// test harness's `suite` and `crash` with the root job, the root resource and a debug resource in their startup message; `take_from` stores the two
+/// that are not the debug resource (that one is `debug`'s), and `job` and `resource` give out a duplicate of each as a result, the way the removed
+/// `job_root` and `resource_root` did (BAD_HANDLE when the program has none).
+#[cfg(feature = "heap")]
+pub mod roots {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static JOB: AtomicU64 = AtomicU64::new(0);
+    static RESOURCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Keep the handles of `Role::Job` (the root job) and `Role::Resource` (the root resource) of the startup message `env`.
+    pub fn take_from(env: &crate::startup::Env) {
+        use proto::startup::Role;
+        if let Some(h) = env.handle(Role::Job) {
+            JOB.store(h, Ordering::Relaxed);
         }
+        if let Some(h) = env.handle(Role::Resource) {
+            RESOURCE.store(h, Ordering::Relaxed);
+        }
+    }
+
+    fn dup(h: u64) -> crate::Ret {
+        crate::sys::handle_duplicate(h, abi::rights::Rights::SAME.0)
+    }
+
+    /// A new handle to the root job (`a1`), or the status of the duplicate.
+    pub fn job() -> crate::Ret {
+        dup(JOB.load(Ordering::Relaxed))
+    }
+
+    /// A new handle to the root resource (`a1`).
+    pub fn resource() -> crate::Ret {
+        dup(RESOURCE.load(Ordering::Relaxed))
     }
 }
 pub mod sync;
 
-/// The argument record of `thread_spawn` (SYSCALLS.md): 64 bytes, little endian. Zero a field to take its default.
+/// The argument record of `process_start` (SYSCALLS.md; `abi::start_record`): 40 bytes, little endian.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartArgs {
+    pub entry: u64,
+    pub sp: u64,
+    /// The bootstrap channel end (0 with `start_features::NO_BOOTSTRAP`).
+    pub bootstrap: u64,
+    pub arg: u64,
+    pub features: u64,
+}
+
+/// The argument record of `thread_spawn` (SYSCALLS.md): 56 bytes, little endian (a versioned `(ptr, size)` record, AC3). Zero a field to take its default.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpawnArgs {
@@ -74,7 +111,6 @@ pub struct SpawnArgs {
     pub priority: u32,
     pub flags: u32,
     pub sp: u64,
-    pub reserved: u64,
 }
 
 /// One record of `port_wait_many` (SYSCALLS.md): a ready binding's key and the signals observed under its mask.
@@ -148,9 +184,11 @@ pub mod library {
     };
     /// `sys_raw`: the number in `a6`.
     static RAW: AtomicUsize = AtomicUsize::new(0);
-    /// The stubs of the retired calls (`abi::syscall::RETIRED`, in its order): 0 where the library has none.
-    static STUBS: [AtomicUsize; abi::syscall::RETIRED.len()] =
-        [const { AtomicUsize::new(0) }; abi::syscall::RETIRED.len()];
+    /// The library's own functions, which have no kernel number (`sys_clock_get`, `sys_port_wait`).
+    static CLOCK_GET: AtomicUsize = AtomicUsize::new(0);
+    static PORT_WAIT: AtomicUsize = AtomicUsize::new(0);
+    /// `sys_abi_version` (AC1b): the data page's major and minor, no kernel entry.
+    static ABI_VERSION: AtomicUsize = AtomicUsize::new(0);
     /// The base the kernel mapped the library at, and the data page's address.
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static DATA: AtomicUsize = AtomicUsize::new(0);
@@ -177,17 +215,18 @@ pub mod library {
                 RAW.store(at, Ordering::Relaxed);
             } else if sym.name == "libsys_data" {
                 DATA.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_clock_get" {
+                CLOCK_GET.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_port_wait" {
+                PORT_WAIT.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_abi_version" {
+                ABI_VERSION.store(at, Ordering::Relaxed);
             } else if sym.name.starts_with("sys_") {
                 if let Some(&(_, n)) = abi::syscall::TABLE
                     .iter()
                     .find(|&&(c, _)| libsys::is_wrapper_of(sym.name, c))
                 {
                     ENTRIES[n].store(at, Ordering::Relaxed);
-                } else if let Some(i) = abi::syscall::RETIRED
-                    .iter()
-                    .position(|&(c, _)| libsys::is_wrapper_of(sym.name, c))
-                {
-                    STUBS[i].store(at, Ordering::Relaxed);
                 }
             }
         }
@@ -210,25 +249,32 @@ pub mod library {
         f
     }
 
-    /// The library's stub for the retired call `constant` (`abi::syscall::RETIRED`'s name), or 0 when it has none.
-    pub fn stub(constant: &str) -> usize {
-        abi::syscall::RETIRED
-            .iter()
-            .position(|&(c, _)| c == constant)
-            .map_or(0, |i| STUBS[i].load(Ordering::Relaxed))
+    /// A library function's address, or the stop `entry` makes when there is no library (`unimp`).
+    fn nonzero(f: usize) -> usize {
+        if f == 0 {
+            // SAFETY: `unimp` raises an illegal-instruction exception: the process dies with it, by design.
+            unsafe { core::arch::asm!("unimp", options(noreturn)) }
+        }
+        f
     }
 
-    /// Call the library's stub for the retired call `constant` with `args` (IOMMU-SPEC 4.8: it answers NOT_SUPPORTED without entering the
-    /// kernel). A library without the stub gives NOT_SUPPORTED here too: the call is not made through its old number.
-    pub fn call_stub(constant: &str, args: [usize; 6]) -> crate::Ret {
-        match stub(constant) {
-            0 => crate::Ret {
-                status: abi::status::Status::NotSupported as i32,
-                a1: 0,
-                a2: 0,
-            },
-            f => crate::call(f, 0, args),
-        }
+    /// `clock_get`: the library computes it from the data page, with no kernel entry (`a1` the nanoseconds since boot).
+    pub fn clock_get() -> crate::Ret {
+        crate::call(nonzero(CLOCK_GET.load(Ordering::Relaxed)), 0, [0; 6])
+    }
+
+    /// `abi_version`: the kernel's ABI major (`a1`) and minor (`a2`), read from the data page with no kernel entry (AC1b).
+    pub fn abi_version() -> crate::Ret {
+        crate::call(nonzero(ABI_VERSION.load(Ordering::Relaxed)), 0, [0; 6])
+    }
+
+    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
+    pub fn port_wait(port: usize, deadline_ns: usize) -> crate::Ret {
+        crate::call(
+            nonzero(PORT_WAIT.load(Ordering::Relaxed)),
+            0,
+            [port, deadline_ns, 0, 0, 0, 0],
+        )
     }
 
     /// A call through the library's raw entry, which takes the number as an argument: for a number the library has no wrapper for (the suite's calls with
@@ -274,8 +320,62 @@ pub mod library {
 }
 
 pub mod sys {
-    use super::{syscall, Ret, SpawnArgs};
+    use super::{syscall, Ret, SpawnArgs, StartArgs};
+
     use abi::syscall::*;
+
+    /// The readings of a job the callers of [`job_usage`] take as a pair, each two fields of the JOB topic (`abi::info::JobInfo`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Reading {
+        /// The usage and the limit of a resource (the job and everything below it).
+        Processes,
+        Threads,
+        Pages,
+        Jobs,
+        Objects,
+        IpcBytes,
+        KernelBytes,
+        LargePages,
+        /// `max_prio` and the real-time budget.
+        Sched,
+        /// The online harts, in both.
+        Processors,
+        /// The real-time nanoseconds run in the current window, and the budget.
+        RtTime,
+        /// The CPU nanoseconds of the job and the jobs below it, and 0.
+        CpuTime,
+        /// The effective region limit, in both.
+        Regions,
+        /// The I/O-mapped pages and the vectors: usage and effective limit.
+        IoPages,
+        IoVectors,
+        /// NONPAGED (the job's or an ancestor's), and the job's own flag.
+        Nonpaged,
+    }
+
+    impl Reading {
+        /// The pair from the record.
+        pub fn of(self, r: &abi::info::JobInfo) -> (u64, u64) {
+            match self {
+                Reading::Processes => (r.processes_used, r.processes_limit),
+                Reading::Threads => (r.threads_used, r.threads_limit),
+                Reading::Pages => (r.pages_used, r.pages_limit),
+                Reading::Jobs => (r.jobs_used, r.jobs_limit),
+                Reading::Objects => (r.objects_used, r.objects_limit),
+                Reading::IpcBytes => (r.ipc_bytes_used, r.ipc_bytes_limit),
+                Reading::KernelBytes => (r.kernel_bytes_used, r.kernel_bytes_limit),
+                Reading::LargePages => (r.large_pages_used, r.large_pages_limit),
+                Reading::Sched => (r.max_prio, r.rt_budget),
+                Reading::Processors => (r.processors, r.processors),
+                Reading::RtTime => (r.rt_used, r.rt_budget),
+                Reading::CpuTime => (r.cpu_ns, 0),
+                Reading::Regions => (r.regions_limit, r.regions_limit),
+                Reading::IoPages => (r.io_pages_used, r.io_pages_limit),
+                Reading::IoVectors => (r.io_vectors_used, r.io_vectors_limit),
+                Reading::Nonpaged => (r.nonpaged, r.nonpaged_own),
+            }
+        }
+    }
 
     /// Write to the kernel's console with this process's debug resource (HD4): BAD_HANDLE, and nothing printed, when it has none.
     pub fn debug_write(bytes: &[u8]) -> Ret {
@@ -302,7 +402,7 @@ pub mod sys {
     }
     /// The kernel clock in nanoseconds since boot (the ABI's unit, SYSCALLS.md "Time").
     pub fn clock_ns() -> u64 {
-        syscall(CLOCK_GET, [0; 6]).a1 as u64
+        crate::library::clock_get().a1 as u64
     }
     /// The kernel clock in **milliseconds** since boot: the convenience unit of the servers and tests (`clock_ns() / 1e6`). Deadlines
     /// built on it (`clock_get() + 500`) are milliseconds too, and the wrappers below convert them to the ABI's nanoseconds.
@@ -330,13 +430,81 @@ pub mod sys {
             0
         }
     }
-    /// The debug resource, for a privileged process (the one the kernel started): ACCESS_DENIED for any other (HD4).
-    pub fn debug_root() -> Ret {
-        syscall(DEBUG_ROOT, [0, 0, 0, 0, 0, 0])
-    }
     /// `memory_pressure_create(resource)`: a memory-pressure object (T320); its level signals are `signals::PRESSURE_NORMAL`, `PRESSURE_LOW` and `PRESSURE_CRITICAL`.
     pub fn memory_pressure_create(resource: u64) -> Ret {
         syscall(MEMORY_PRESSURE_CREATE, [resource as usize, 0, 0, 0, 0, 0])
+    }
+    // The creating calls that name the job they charge (AC4, SYSCALLS.md P5): each `_in` variant takes the job as its last argument, a job handle with MANAGE, or 0 for
+    // the caller's own (which is what the plain wrapper passes).
+    /// `channel_create` charged to `job`.
+    pub fn channel_create_in(job: u64) -> Ret {
+        syscall(CHANNEL_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `event_create` charged to `job`.
+    pub fn event_create_in(job: u64) -> Ret {
+        syscall(EVENT_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `socket_create` charged to `job`.
+    pub fn socket_create_in(job: u64) -> Ret {
+        syscall(SOCKET_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `port_create` charged to `job`.
+    pub fn port_create_in(job: u64) -> Ret {
+        syscall(PORT_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `pager_create` charged to `job`.
+    pub fn pager_create_in(job: u64) -> Ret {
+        syscall(PAGER_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
+    /// `pager_create_vmo` charged to `job`.
+    pub fn pager_create_vmo_in(pager: u64, key: u64, bytes: u64, flags: u64, job: u64) -> Ret {
+        syscall(
+            PAGER_CREATE_VMO,
+            [
+                pager as usize,
+                key as usize,
+                bytes as usize,
+                flags as usize,
+                job as usize,
+                0,
+            ],
+        )
+    }
+    /// `interrupt_create` charged to `job`.
+    pub fn interrupt_create_in(resource: u64, irq: u32, job: u64) -> Ret {
+        syscall(
+            INTERRUPT_CREATE,
+            [resource as usize, irq as usize, job as usize, 0, 0, 0],
+        )
+    }
+    /// `memory_pressure_create` charged to `job`.
+    pub fn memory_pressure_create_in(resource: u64, job: u64) -> Ret {
+        syscall(
+            MEMORY_PRESSURE_CREATE,
+            [resource as usize, job as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `resource_swap` charged to `job`.
+    pub fn resource_swap_in(resource: u64, job: u64) -> Ret {
+        syscall(RESOURCE_SWAP, [resource as usize, job as usize, 0, 0, 0, 0])
+    }
+    /// `vmo_create_physical` charged to `job`.
+    pub fn vmo_create_physical_in(resource: u64, pa: u64, bytes: u64, job: u64) -> Ret {
+        syscall(
+            VMO_CREATE_PHYSICAL,
+            [
+                resource as usize,
+                pa as usize,
+                bytes as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `resource_dtb` charged to `job`.
+    pub fn resource_dtb_in(resource: u64, job: u64) -> Ret {
+        syscall(RESOURCE_DTB, [resource as usize, job as usize, 0, 0, 0, 0])
     }
     pub fn handle_close(h: u64) -> Ret {
         syscall(HANDLE_CLOSE, [h as usize, 0, 0, 0, 0, 0])
@@ -432,8 +600,63 @@ pub mod sys {
             [h as usize, mask as usize, deadline as usize, 0, 0, 0],
         )
     }
-    pub fn object_info(h: u64) -> Ret {
-        syscall(OBJECT_INFO, [h as usize, 0, 0, 0, 0, 0])
+    /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
+    pub fn object_get_info(h: u64, topic: u64, buf: &mut [u8]) -> Ret {
+        object_get_info_raw(h, topic, buf.as_mut_ptr() as usize, buf.len())
+    }
+    /// `object_get_info` with any pointer and size (the tests of the error rows).
+    pub fn object_get_info_raw(h: u64, topic: u64, ptr: usize, size: usize) -> Ret {
+        syscall(
+            OBJECT_GET_INFO,
+            [h as usize, topic as usize, ptr, size, 0, 0],
+        )
+    }
+    /// The whole record of `topic` (a buffer of the largest record), or the call's refusal.
+    fn record(h: u64, topic: u64) -> Result<[u8; abi::info::MAX_BYTES], Ret> {
+        let mut b = [0u8; abi::info::MAX_BYTES];
+        let r = object_get_info(h, topic, &mut b);
+        if r.status != 0 {
+            return Err(r);
+        }
+        Ok(b)
+    }
+    /// HANDLE_BASIC: the object's koid, its peer's, its kind and the handle's rights (no right needed).
+    pub fn handle_basic(h: u64) -> Result<abi::info::HandleBasic, Ret> {
+        record(h, abi::info::HANDLE_BASIC).map(|b| abi::info::HandleBasic::from_bytes(&b))
+    }
+    /// The VMO topic (INSPECT).
+    pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {
+        record(h, abi::info::VMO).map(|b| abi::info::VmoInfo::from_bytes(&b))
+    }
+    /// The PROCESS topic (INSPECT).
+    pub fn process_record(h: u64) -> Result<abi::info::ProcessInfo, Ret> {
+        record(h, abi::info::PROCESS).map(|b| abi::info::ProcessInfo::from_bytes(&b))
+    }
+    /// The THREAD topic (INSPECT; handle 0 is the calling thread).
+    pub fn thread_record(h: u64) -> Result<abi::info::ThreadInfo, Ret> {
+        record(h, abi::info::THREAD).map(|b| abi::info::ThreadInfo::from_bytes(&b))
+    }
+    /// The JOB topic (INSPECT).
+    pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
+        record(h, abi::info::JOB).map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    fn ok(a1: u64, a2: u64) -> Ret {
+        Ret {
+            status: 0,
+            a1: a1 as usize,
+            a2: a2 as usize,
+        }
+    }
+    fn refused(s: abi::status::Status) -> Ret {
+        Ret {
+            status: s as i32,
+            a1: 0,
+            a2: 0,
+        }
+    }
+    /// The koid of the object `h` names (`a1`) and of its peer (`a2`, 0 for none): HANDLE_BASIC.
+    pub fn koids(h: u64) -> Ret {
+        handle_basic(h).map_or_else(|e| e, |r| ok(r.koid, r.peer_koid))
     }
     pub fn vmo_create(pages: u64) -> Ret {
         syscall(
@@ -521,10 +744,6 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
-    /// The root resource (the process the kernel started only).
-    pub fn resource_root() -> Ret {
-        syscall(RESOURCE_ROOT, [0; 6])
-    }
     /// `resource_swap(resource)`: the swap resource, derived from the root resource (MANAGE) (T323, OD253).
     pub fn resource_swap(resource: u64) -> Ret {
         syscall(RESOURCE_SWAP, [resource as usize, 0, 0, 0, 0, 0])
@@ -574,18 +793,6 @@ pub mod sys {
             VMO_CREATE_PHYSICAL,
             [resource as usize, pa as usize, bytes as usize, 0, 0, 0],
         )
-    }
-    /// The two-argument DMA VMO call, retired (IOMMU-SPEC 4.8): the library's stub, which answers NOT_SUPPORTED whatever the arguments
-    /// and does not enter the kernel. `vmo_create_dma_in` is the call.
-    pub fn vmo_create_dma(resource: u64, pages: u64) -> Ret {
-        crate::library::call_stub(
-            "VMO_CREATE_DMA",
-            [resource as usize, pages as usize, 0, 0, 0, 0],
-        )
-    }
-    /// Retired (IOMMU-SPEC 4.8): no physical address is learnable from user mode. The library's stub answers NOT_SUPPORTED.
-    pub fn vmo_phys_addr(vmo: u64) -> Ret {
-        crate::library::call_stub("VMO_PHYS_ADDR", [vmo as usize, 0, 0, 0, 0, 0])
     }
     /// A DMA VMO of `pages` zeroed, pinned frames (not promised contiguous), charged to `job` (0: the caller's) (IOMMU-SPEC 4.7).
     pub fn vmo_create_dma_in(resource: u64, pages: u64, job: u64) -> Ret {
@@ -649,13 +856,6 @@ pub mod sys {
     pub fn interrupt_deliver_here(interrupt: u64) -> Ret {
         syscall(INTERRUPT_DELIVER_HERE, [interrupt as usize, 0, 0, 0, 0, 0])
     }
-    /// Set a job's limits on I/O-mapped pages and interrupt vectors (`u64::MAX`: none of its own) (5.3): SET_LIMITS.
-    pub fn job_set_io_limits(job: u64, io_pages: u64, vectors: u64) -> Ret {
-        syscall(
-            JOB_SET_IO_LIMITS,
-            [job as usize, io_pages as usize, vectors as usize, 0, 0, 0],
-        )
-    }
     /// Choose how a wake picks a hart (PM4): 0 spread (the default), 1 pack (consolidate load on the low harts, so the others idle).
     pub fn system_set_placement(resource: u64, policy: u64) -> Ret {
         syscall(
@@ -683,7 +883,8 @@ pub mod sys {
         syscall(RESOURCE_DTB, [resource as usize, 0, 0, 0, 0, 0])
     }
     /// Sleep if the 32-bit word at `addr` still equals `expected`; `deadline` is an absolute time in milliseconds on the `clock_get`
-    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT.
+    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT; RETRY when the word was in a page a pager owed
+    /// (the kernel waited for it: look at the word again, AC6).
     pub fn futex_wait(addr: *const u32, expected: u32, deadline: u64) -> Ret {
         futex_wait_ns(addr, expected, deadline_ns(deadline))
     }
@@ -724,8 +925,9 @@ pub mod sys {
     pub fn interrupt_ack(interrupt: u64) -> Ret {
         syscall(INTERRUPT_ACK, [interrupt as usize, 0, 0, 0, 0, 0])
     }
-    pub fn vmo_get_size(vmo: u64) -> Ret {
-        syscall(VMO_GET_SIZE, [vmo as usize, 0, 0, 0, 0, 0])
+    /// A VMO's size in bytes (`a1`): the VMO topic.
+    pub fn vmo_size(vmo: u64) -> Ret {
+        vmo_record(vmo).map_or_else(|e| e, |r| ok(r.size, 0))
     }
     pub fn process_create() -> Ret {
         syscall(PROCESS_CREATE, [0; 6])
@@ -734,29 +936,107 @@ pub mod sys {
     pub fn process_create_in(job: u64) -> Ret {
         syscall(PROCESS_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
-    /// The limits of a job: processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages (`u64::MAX` means
-    /// no limit; 0 large pages allows none), in that order (`abi::JOB_LIMITS_WORDS`). Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
-    /// limit, in bytes (OD213 (8)).
-    pub type Limits = [u64; crate::abi::JOB_LIMITS_WORDS];
+    /// The first version of the limits record (`abi::job_limits::MIN_BYTES`): processes, threads, pages, jobs, objects, ipc bytes, kernel bytes, large pages
+    /// (`u64::MAX` means no limit; 0 large pages allows none), in that order. Kernel bytes 0 ([`KERNEL_BYTES_DERIVED`]) is the default: an eighth of the page
+    /// limit, in bytes (OD213 (8)). The calls that take it send it as a shorter record, which the kernel zero-extends: no region limit and no I/O limits.
+    pub type Limits = [u64; crate::abi::job_limits::V1_WORDS];
     /// The kernel-bytes word of a [`Limits`] that asks for the default (an eighth of the page limit, in bytes).
     pub const KERNEL_BYTES_DERIVED: u64 = 0;
     /// No limit on anything.
-    pub const NO_LIMITS: Limits = [u64::MAX; crate::abi::JOB_LIMITS_WORDS];
+    pub const NO_LIMITS: Limits = [u64::MAX; crate::abi::job_limits::V1_WORDS];
+    /// The whole limits record (`abi::job_limits::BYTES`, AC3): the first version's words, then `set`, a mask of the `abi::job_limits` bits for the fields that
+    /// follow it, which are limits of the job's own only where their bit is set (zero is a limit: no regions, no I/O).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct JobLimits {
+        pub base: Limits,
+        pub set: u64,
+        pub regions: u64,
+        pub io_pages: u64,
+        pub io_vectors: u64,
+        /// The job's own creation-policy mask (AC4, `abi::deny`).
+        pub deny: u64,
+    }
+    impl JobLimits {
+        /// `base` and no limits of the job's own on regions or I/O.
+        pub const fn new(base: Limits) -> JobLimits {
+            JobLimits {
+                base,
+                set: 0,
+                regions: 0,
+                io_pages: 0,
+                io_vectors: 0,
+                deny: 0,
+            }
+        }
+        /// With the kinds of object in `mask` (`abi::deny`) forbidden to the job and every job below it (AC4). `job_set_limits` never clears a bit.
+        pub const fn with_deny(mut self, mask: u64) -> JobLimits {
+            self.deny = mask;
+            self
+        }
+        /// With a limit of `n` regions in one address space of the job's processes (PL8).
+        pub const fn with_regions(mut self, n: u64) -> JobLimits {
+            self.set |= crate::abi::job_limits::REGIONS;
+            self.regions = n;
+            self
+        }
+        /// With limits of `pages` I/O-mapped pages and `vectors` interrupt vectors (IOMMU-SPEC 5.3).
+        pub const fn with_io(mut self, pages: u64, vectors: u64) -> JobLimits {
+            self.set |= crate::abi::job_limits::IO_PAGES | crate::abi::job_limits::IO_VECTORS;
+            self.io_pages = pages;
+            self.io_vectors = vectors;
+            self
+        }
+    }
+    /// A child job of `parent` (MANAGE) with the first version of the limits record (a shorter record than the kernel knows: no region or I/O limit).
     pub fn job_create(parent: u64, limits: &Limits) -> Ret {
-        syscall(
-            JOB_CREATE,
-            [parent as usize, limits.as_ptr() as usize, 0, 0, 0, 0],
+        job_create_record(
+            parent,
+            limits.as_ptr() as usize,
+            core::mem::size_of::<Limits>(),
         )
     }
+    /// `job_create` with the whole record, including the region limit and the I/O limits.
+    pub fn job_create_with(parent: u64, limits: &JobLimits) -> Ret {
+        job_create_record(
+            parent,
+            limits as *const JobLimits as usize,
+            core::mem::size_of::<JobLimits>(),
+        )
+    }
+    /// `job_create` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own).
+    pub fn job_create_record(parent: u64, ptr: usize, size: usize) -> Ret {
+        syscall(JOB_CREATE, [parent as usize, ptr, size, 0, 0, 0])
+    }
+    /// Replace a job's limits (SET_LIMITS) with the first version of the record: the region limit and the I/O limits are cleared too.
     pub fn job_set_limits(job: u64, limits: &Limits) -> Ret {
-        syscall(
-            JOB_SET_LIMITS,
-            [job as usize, limits.as_ptr() as usize, 0, 0, 0, 0],
+        job_set_limits_record(
+            job,
+            limits.as_ptr() as usize,
+            core::mem::size_of::<Limits>(),
         )
     }
-    /// `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes. Returns `a1` = used, `a2` = limit.
-    pub fn job_info(job: u64, which: u64) -> Ret {
-        syscall(JOB_INFO, [job as usize, which as usize, 0, 0, 0, 0])
+    /// `job_set_limits` with the whole record.
+    pub fn job_set_limits_with(job: u64, limits: &JobLimits) -> Ret {
+        job_set_limits_record(
+            job,
+            limits as *const JobLimits as usize,
+            core::mem::size_of::<JobLimits>(),
+        )
+    }
+    /// `job_set_limits` with a record of any `size` at `ptr`.
+    pub fn job_set_limits_record(job: u64, ptr: usize, size: usize) -> Ret {
+        syscall(JOB_SET_LIMITS, [job as usize, ptr, size, 0, 0, 0])
+    }
+    /// One reading of the JOB topic as a pair (`a1`, `a2`): see [`Reading`].
+    pub fn job_usage(job: u64, which: Reading) -> Ret {
+        job_record(job).map_or_else(
+            |e| e,
+            |r| {
+                let (x, y) = which.of(&r);
+                ok(x, y)
+            },
+        )
     }
     /// Set a job's scheduling limits (`max_prio`, RT budget in ns per 100 ms window, CPU weight): SET_LIMITS.
     pub fn job_set_sched(job: u64, max_prio: u8, rt_budget_ns: u64, cpu_weight: u32) -> Ret {
@@ -772,13 +1052,6 @@ pub mod sys {
             ],
         )
     }
-    /// Set a job's limit on the regions one address space of its processes may hold (PL8): SET_LIMITS.
-    pub fn job_set_region_limit(job: u64, limit: u64) -> Ret {
-        syscall(
-            JOB_SET_REGION_LIMIT,
-            [job as usize, limit as usize, 0, 0, 0, 0],
-        )
-    }
     /// Set a thread's base priority (1 to 63) and flags (bit 0: round robin); `thread` 0 is the caller.
     pub fn thread_set_sched(thread: u64, priority: u8, flags: u8) -> Ret {
         syscall(
@@ -786,15 +1059,8 @@ pub mod sys {
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
     }
-    /// `a1` packs the base priority (bits 0-7), flags (8-15) and effective priority (16-23); `a2` is the thread id.
-    pub fn thread_get_sched(thread: u64) -> Ret {
-        syscall(THREAD_GET_SCHED, [thread as usize, 0, 0, 0, 0, 0])
-    }
     pub fn job_kill(job: u64, code: i32) -> Ret {
         syscall(JOB_KILL, [job as usize, code as usize, 0, 0, 0, 0])
-    }
-    pub fn job_root() -> Ret {
-        syscall(JOB_ROOT, [0; 6])
     }
     pub fn process_self() -> Ret {
         syscall(PROCESS_SELF, [0; 6])
@@ -892,17 +1158,7 @@ pub mod sys {
         )
     }
     pub fn process_start(process: u64, entry: u64, sp: u64, bootstrap: u64, arg: u64) -> Ret {
-        syscall(
-            PROCESS_START,
-            [
-                process as usize,
-                entry as usize,
-                sp as usize,
-                bootstrap as usize,
-                arg as usize,
-                0,
-            ],
-        )
+        process_start_features(process, entry, sp, bootstrap, arg, 0)
     }
     /// `process_start` with the `features` word (HD5): `start_features::NO_BOOTSTRAP` starts a process whose handles `process_clone_handles` copied, with
     /// no bootstrap channel (`bootstrap` must be 0; OD238).
@@ -914,17 +1170,22 @@ pub mod sys {
         arg: u64,
         features: u64,
     ) -> Ret {
-        syscall(
-            PROCESS_START,
-            [
-                process as usize,
-                entry as usize,
-                sp as usize,
-                bootstrap as usize,
-                arg as usize,
-                features as usize,
-            ],
+        let rec = StartArgs {
+            entry,
+            sp,
+            bootstrap,
+            arg,
+            features,
+        };
+        process_start_record(
+            process,
+            &rec as *const StartArgs as usize,
+            core::mem::size_of::<StartArgs>(),
         )
+    }
+    /// `process_start` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own; AC3).
+    pub fn process_start_record(process: u64, ptr: usize, size: usize) -> Ret {
+        syscall(PROCESS_START, [process as usize, ptr, size, 0, 0, 0])
     }
     pub fn socket_create() -> Ret {
         syscall(SOCKET_CREATE, [0; 6])
@@ -998,9 +1259,9 @@ pub mod sys {
     }
     /// `port_wait` with the deadline in nanoseconds.
     pub fn port_wait_ns(port: u64, deadline: u64) -> Ret {
-        syscall(PORT_WAIT, [port as usize, deadline as usize, 0, 0, 0, 0])
+        crate::library::port_wait(port as usize, deadline as usize)
     }
-    /// A thread on a stack the caller provides (`thread_spawn` with CALLER_STACK; the call `thread_create` is retired, AB5): it starts at
+    /// A thread on a stack the caller provides (`thread_spawn` with CALLER_STACK; the call `thread_create` is gone, AB5): it starts at
     /// `entry` with `a0 = arg` and `sp` as given. `a1` of the result is its handle, `a2` its tid.
     pub fn thread_on_stack(process: u64, entry: u64, sp: u64, arg: u64) -> Ret {
         let rec = SpawnArgs {
@@ -1014,19 +1275,17 @@ pub mod sys {
     }
     /// Create and start a thread (SYSCALLS.md `thread_spawn`): `a1` is its handle (0 if detached), `a2` its tid.
     pub fn thread_spawn(process: u64, rec: &SpawnArgs) -> Ret {
-        syscall(
-            THREAD_SPAWN,
-            [
-                process as usize,
-                rec as *const SpawnArgs as usize,
-                0,
-                0,
-                0,
-                0,
-            ],
+        thread_spawn_record(
+            process,
+            rec as *const SpawnArgs as usize,
+            core::mem::size_of::<SpawnArgs>(),
         )
     }
-    /// The user end of the channel the exceptions of `process`'s threads are delivered on (EX2; needs MANAGE): a message of
+    /// `thread_spawn` with a record of any `size` at `ptr` (a test's, or a caller that builds one of its own; AC3).
+    pub fn thread_spawn_record(process: u64, ptr: usize, size: usize) -> Ret {
+        syscall(THREAD_SPAWN, [process as usize, ptr, size, 0, 0, 0])
+    }
+    /// The user end of the channel the exceptions of `process`'s threads are delivered on (EX2; needs EXCEPTION): a message of
     /// `abi::exception::MESSAGE_BYTES` bytes with two handles (the thread, the exception) per fault the kernel cannot resolve.
     pub fn process_exception_channel(process: u64) -> Ret {
         syscall(PROCESS_EXCEPTION_CHANNEL, [process as usize, 0, 0, 0, 0, 0])
@@ -1183,33 +1442,56 @@ pub mod sys {
             core::hint::spin_loop();
         }
     }
-    pub fn thread_info(thread: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, 0, 0, 0, 0, 0])
+    /// The exit code of an ended thread (`a1`, sign-extended); BAD_STATE while it runs: the THREAD topic.
+    pub fn thread_exit_code(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
-    /// `thread_info` with an explicit selector (tests of the error rows).
-    pub fn thread_info_which(thread: u64, which: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, which as usize, 0, 0, 0, 0])
+    /// A live thread's scheduling state as one word (`a1`: the base priority in bits 0 to 7, the flags in 8 to 15, the effective priority in 16 to
+    /// 23) and its thread id (`a2`); BAD_STATE once it has ended; handle 0 names the calling thread: the THREAD topic.
+    pub fn thread_sched(thread: u64) -> Ret {
+        thread_record(thread).map_or_else(
+            |e| e,
+            |r| {
+                // (ended, or not yet known to the scheduler: no priority, as `thread_get_sched` said)
+                if r.state == abi::info::state::ENDED || r.base_priority == 0 {
+                    refused(abi::status::Status::BadState)
+                } else {
+                    ok(
+                        r.base_priority | r.sched_flags << 8 | r.effective_priority << 16,
+                        r.tid,
+                    )
+                }
+            },
+        )
     }
-    /// CPU nanoseconds a thread has run (`a1`); handle 0 names the calling thread (AB6).
+    /// CPU nanoseconds a thread has run (`a1`); handle 0 names the calling thread (AB6): the THREAD topic.
     pub fn thread_cpu_ns(thread: u64) -> Ret {
-        syscall(THREAD_INFO, [thread as usize, 1, 0, 0, 0, 0])
+        thread_record(thread).map_or_else(|e| e, |r| ok(r.cpu_ns, 0))
     }
-    /// CPU nanoseconds the threads of a process have run, ended and live (`a1`; AB6).
+    /// CPU nanoseconds the threads of a process have run, ended and live (`a1`; AB6): the PROCESS topic.
     pub fn process_cpu_ns(process: u64) -> Ret {
-        syscall(PROCESS_INFO, [process as usize, 1, 0, 0, 0, 0])
+        process_record(process).map_or_else(|e| e, |r| ok(r.cpu_ns, 0))
+    }
+    fn exit_code(state: u64, code: u64) -> Ret {
+        if state == abi::info::state::ENDED {
+            ok(code, 0)
+        } else {
+            refused(abi::status::Status::BadState)
+        }
     }
     pub fn process_kill(process: u64, code: i32) -> Ret {
         syscall(PROCESS_KILL, [process as usize, code as usize, 0, 0, 0, 0])
     }
-    /// Stop every thread of `process` until `process_resume` (needs KILL).
+    /// Stop every thread of `process` until `process_resume` (needs SUSPEND).
     pub fn process_suspend(process: u64) -> Ret {
         syscall(PROCESS_SUSPEND, [process as usize, 0, 0, 0, 0, 0])
     }
     pub fn process_resume(process: u64) -> Ret {
         syscall(PROCESS_RESUME, [process as usize, 0, 0, 0, 0, 0])
     }
-    pub fn process_info(process: u64) -> Ret {
-        syscall(PROCESS_INFO, [process as usize, 0, 0, 0, 0, 0])
+    /// The exit code of an ended process (`a1`, sign-extended); BAD_STATE until it has ended: the PROCESS topic.
+    pub fn process_exit_code(process: u64) -> Ret {
+        process_record(process).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
     /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (0: poll, `u64::MAX`: never).
     pub fn channel_call(ch: u64, args: &super::CallArgs) -> Ret {
@@ -1372,14 +1654,44 @@ _start:
 #[no_mangle]
 extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! {
     // (AB7: the system library first: no call can be made before its entry points are known)
-    let _ = library::init(library_base);
+    let have_library = library::init(library_base);
+    // (AC1b: keeps the program's ABI note in the link: the note is a static nothing else names, and an archive member that nothing references is not linked)
+    core::hint::black_box(&ABI_NOTE);
+    // The second line of P10, for a launcher that skipped the first (the kernel's loader and `rt::spawn` refuse a program that does not fit): this
+    // program was built for the pair compiled in below; the kernel says which it is. On a mismatch the program says so and ends before it runs.
+    if have_library {
+        let v = library::abi_version();
+        let running = (u32::try_from(v.a1), u32::try_from(v.a2));
+        let fits = matches!(running, (Ok(ma), Ok(mi)) if abi::version::compatible((abi::version::MAJOR, abi::version::MINOR), (ma, mi)));
+        if v.status != 0 || !fits {
+            // (a program prints only with a debug resource, which comes with its startup message, not yet read: the exit code is what a launcher sees)
+            println!(
+                "##PANIC user program: built for ABI {}.{}, the kernel is {}.{}",
+                abi::version::MAJOR,
+                abi::version::MINOR,
+                v.a1,
+                v.a2
+            );
+            sys::exit(EXIT_ABI_MISMATCH);
+        }
+    }
     START_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
-    // (HD4: the process the kernel started takes its debug resource; any other gets ACCESS_DENIED here and may be given one in its startup message)
-    let _ = debug::init_privileged();
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
 }
+
+/// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
+pub const EXIT_ABI_MISMATCH: i32 = -3003;
+
+/// The ABI note (AC1b, `abi::version`): the version pair this program was built against, as a standard ELF note in the section the linker scripts
+/// collect into a `PT_NOTE`. Every program links `rt`, so every program carries it; the kernel's loader and `rt::spawn` read it from the file.
+#[repr(C, align(4))]
+struct AbiNote([u8; abi::version::NOTE_BYTES]);
+
+#[used]
+#[link_section = ".note.sysabi"]
+static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
 static START_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 

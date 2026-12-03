@@ -363,7 +363,7 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             let mut mem = crate::vmofam::Session::local();
             let done = ksys::deferred_copy(cell.held_mut(), &mut mem, d, at, n);
             // (a copy that stopped for a page a pager owes leaves its need in the slot, for `pager_after_call`; any other leaves the slot as it was)
-            if done == Err(Status::ShouldWait) {
+            if done == Err(Status::Retry) {
                 if let Some(need) = mem.take_need() {
                     drop(mem);
                     crate::vmofam::put_need(need);
@@ -504,6 +504,16 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     if a[1] == 164 {
         return debug_phys_of(a);
     }
+    // 300 (AC6, KW1): the `irq::window()` passes of the calling thread's last system call before this one (the suite's check that a sliced call takes its
+    // preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
+    // The handle is checked under the object lock as for every selector; the count is the thread's own (this call sets it only as it ends).
+    if a[1] == 300 {
+        let last = crate::percpu::this()
+            .last_call_windows
+            .load(Ordering::Relaxed);
+        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
+        return Ok((Some(last), None));
+    }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
@@ -623,7 +633,7 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 
 /// `debug_stat` 271 to 274: see the match below. `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
 /// process table whose record names that very object, as the kernel reports it (all ones for a handle that is not a process's, or a process that is gone
-/// or whose record names another object). The suite compares it with `object_info`'s koid of the handle: a process id is the process object's koid
+/// or whose record names another object). The suite compares it with HANDLE_BASIC's koid of the handle: a process id is the process object's koid
 /// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
 #[inline(never)]
 fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
@@ -922,13 +932,12 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
 /// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
 pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
-/// Calls of the old numbers of `clock_get` and `port_wait` the kernel refused (BAD_SYSCALL, `debug_stat` 131): the system library answers
-/// them in user mode, or with `port_wait_many`, and the kernel does not (OD158 (3), T313), so a library whose clock entered the kernel would move
-/// it. Only those two numbers count (the fuzzers' and other processes' unknown numbers do not), and they are counted after the reply, so no
-/// call's own path pays for it.
+/// Calls the kernel refused as BAD_SYSCALL, a number it does not know (`debug_stat` 131): the system library answers `clock_get` in user mode, and
+/// `port_wait` with `port_wait_many`, and the kernel has no number for either (OD158 (3), T313, AC1), so a library whose clock entered the kernel would
+/// move it. Counted after the reply, so no call's own path pays for it.
 static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// The refused calls of the two old numbers since boot (`debug_stat` 131).
+/// The calls refused as BAD_SYSCALL since boot (`debug_stat` 131).
 pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
@@ -1235,11 +1244,19 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
         return;
     }
     frame.skip_trap_instruction(); // past the call instruction
+                                   // (AC6, KW1: the preemption points of this call are counted from here; `debug_stat` 300 reads the count of the call before)
+    crate::percpu::this()
+        .call_windows
+        .store(0, Ordering::Relaxed);
     syscall(frame);
     // (MM9) a kernel copy found a page of a pager's VMO missing: wait for it here, with no lock held
     pager_after_call(frame);
     // (MM8) a copy-on-write fault inside a kernel copy to or from user memory replaced translations this and other harts may cache
     super::calls::cow_sync();
+    // (AC6: the windows of the call that ends here, for `debug_stat` 300; the hart is the one the thread is on now, which carries its count)
+    let me = crate::percpu::this();
+    me.last_call_windows
+        .store(me.call_windows.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// A page fault from user mode: resolved in the process's address space, or waited for from its pager, or raised as an exception.
@@ -1306,7 +1323,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
             super::calls::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::PASS_MAX_STEPS,
-                true,
+                super::calls::Between::Switch,
             )
         }) > 0
     {
@@ -1494,10 +1511,12 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let mut tries = 0u32;
     while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
         tries = tries.saturating_add(1);
+        // (KW1: a preemption point between two tries, whatever the room-making in between waited for)
+        crate::irq::window();
         dispatch_call(frame, n, a);
     }
-    if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
-        && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
+    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
+        && nr::TABLE.iter().all(|&(_, m)| m != n)
     {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1552,7 +1571,13 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tr
         .saturating_add(64)
         .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);
     // (the one pass and the one retry; with no swap attached, that is all)
-    if tries == 0 && super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0 {
+    if tries == 0
+        && super::calls::reclaim_pass(
+            want,
+            kcore::reclaim::PASS_MAX_STEPS,
+            super::calls::Between::Window,
+        ) > 0
+    {
         return true;
     }
     // (T324: writing pages out cures a want of frames, not a want of commit: a refusal with the commit room there is the frames')
@@ -1609,11 +1634,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         nr::PROCESS_CREATE
         | nr::JOB_SET_SCHED
         | nr::THREAD_SET_SCHED
-        | nr::THREAD_GET_SCHED
         | nr::JOB_KILL
-        | nr::JOB_ROOT
-        | nr::RESOURCE_ROOT
-        | nr::DEBUG_ROOT
         | nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
@@ -1630,9 +1651,8 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_KILL
         | nr::PROCESS_SUSPEND
         | nr::PROCESS_RESUME
-        | nr::PROCESS_INFO
         | nr::THREAD_SPAWN
-        | nr::THREAD_INFO
+        | nr::OBJECT_GET_INFO
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
         | nr::PROCESS_EXCEPTION_CHANNEL
@@ -1716,10 +1736,12 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
         // feature)
         crate::chaos::point(crate::chaos::Point::CopyOut);
         // (OD161) the copy, then the commit; `None`: another read took what this one claimed, so it reads again (the next message, or
-        // the status an empty queue gives)
+        // the status an empty queue gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
+        // without one)
         if let Some(r) = finish_read(&d) {
             break r;
         }
+        crate::irq::window();
     };
     if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
         // (L22) a thread that read a `channel_call` request is lent its caller's priority, while the caller still waits for that reply
@@ -1754,8 +1776,16 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
                 crate::irq::window();
             }
-            // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise)
-            locked_state(ksys::exception::reap_closed_job_channels);
+            // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
+            // bounded too (KW1), and what it leaves owed is paid the same way
+            if locked_state(|s| {
+                ksys::exception::reap_closed_job_channels(s);
+                s.objs.owed() > 0
+            }) {
+                while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
+                    crate::irq::window();
+                }
+            }
         }
         notify();
     }
@@ -1829,6 +1859,7 @@ fn sweep_before_create(n: usize) {
         }) {
             break;
         }
+        crate::irq::window(); // (KW1: a preemption point between two slices, as below)
     }
     // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
     while locked_state(|s| {
@@ -1889,9 +1920,6 @@ fn dispatch_in(
     // on handles, events, channels, sockets and ports, over this machine's memory.
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
-    }
-    if n == nr::JOB_INFO {
-        thread::charge_running(); // (`job_info` 9 and 10 read the CPU accounts: the caller's own running time is charged first)
     }
     let UserState {
         objs,
@@ -1992,9 +2020,6 @@ fn ledger_section(
             faults: ksys_faults(),
         },
         jobs: jobs.jobs(),
-        harts_online: crate::smp::online() as u64,
-        job_sched: crate::thread::job_sched(),
-        clock: crate::timer::now_ns,
     };
     ksys::ledger_call(call, a, &mut ctx)
 }
@@ -2020,9 +2045,7 @@ fn ksys_section(
         aspace: as_cell.held_mut(),
         mem: &mut mem,
         faults: ksys_faults(),
-        harts_online: crate::smp::online() as u64,
         job_sched: crate::thread::job_sched(),
-        clock: crate::timer::now_ns,
         windows: crate::kmem::device_windows(),
         defer_out: true,
         deferred: None,
@@ -2061,19 +2084,24 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> 
     }
 }
 
-/// `resource_dtb(resource)`: a VMO holding a copy of the device tree, its seeds zeroed.
+/// `resource_dtb(resource, job)`: a VMO holding a copy of the device tree, its seeds zeroed, charged to the job `a[1]` names (a handle with MANAGE, or 0 for the
+/// caller's own, AC4), whose creation policy may forbid VMOs (ACCESS_DENIED, nothing made).
 #[inline(never)]
 fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) -> Reply {
     ipc::resource_of(objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+    let job = ipc::payer_of(objs, &p.handles, p.job, a[1]).map_err(|e| (e, None, None))?;
     let Some(blob) = crate::dtb::dtb_blob().filter(|b| b.len() <= abi::limits::MAX_DTB_BYTES)
     else {
         return fail(Status::NotSupported);
     };
-    let id = match dtb_vmo(blob, p.job) {
+    if let Err(e) = kmem::jobs().jobs().admit(job, abi::deny::VMO) {
+        return fail(ksys::job_status(e));
+    }
+    let id = match dtb_vmo(blob, job) {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    match dtb_object(objs, p, id) {
+    match dtb_object(objs, p, id, job) {
         Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
         Err(e) => fail(e),
     }
@@ -2082,8 +2110,19 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
 /// `resource_dtb`'s VMO `id` as an object with a handle in `p`'s table; on a refusal the VMO goes again. A frame of its own (KT13: a section's
 /// session is a large local).
 #[inline(never)]
-fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<Handle, Status> {
-    let rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+fn dtb_object(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    id: u64,
+    job: JobId,
+) -> Result<Handle, Status> {
+    let rights = Rights(
+        Rights::READ.0
+            | abi::rights::VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
+    );
     let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(
         objs,
@@ -2092,7 +2131,7 @@ fn dtb_object(objs: &mut ipc::Kobjs, p: &mut ksys::Process, id: u64) -> Result<H
         rights,
         &mut ipc::Quota {
             jobs: mem.jobs(),
-            job: Some(p.job),
+            job: Some(job),
         },
     );
     if made.is_err() {
@@ -2141,7 +2180,7 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
-/// `interrupt_create(resource, irq)`: a wired source's object, its identity on the calling hart's interrupt file.
+/// `interrupt_create(resource, irq, job)`: a wired source's object, its identity on the calling hart's interrupt file.
 #[inline(never)]
 fn interrupt_create_call(
     objs: &mut ipc::Kobjs,
@@ -2149,8 +2188,8 @@ fn interrupt_create_call(
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let irq = match interrupt_create_check(objs, irq_objs, p, a) {
-        Ok(irq) => irq,
+    let (irq, job) = match interrupt_create_check(objs, irq_objs, p, a) {
+        Ok(x) => x,
         Err(e) => return fail(e),
     };
     let slot = irq as usize;
@@ -2158,7 +2197,7 @@ fn interrupt_create_call(
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
     }
-    match with_quota(p.job, |q| {
+    match with_quota(job, |q| {
         ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
     }) {
         Ok((hd, obj)) => {
@@ -2176,7 +2215,7 @@ fn interrupt_create_call(
     }
 }
 
-/// `interrupt_create`'s checks: the resource, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
+/// `interrupt_create`'s checks, and the job that pays (AC4: `a[2]`, a job handle with MANAGE or 0 for the caller's own): the resource, the job handle, the source (only the sources the tree's admitted devices name on the APLIC: 0, a number past 32 bits
 /// and any other source are refused) and its slot (T183: the table is sized by the highest allowed source, so an allowed source has a slot; a missing one
 /// is refused, not ignored), free.
 #[inline(never)]
@@ -2185,8 +2224,9 @@ fn interrupt_create_check(
     irq_objs: &[Option<kcore::object::ObjId>],
     p: &ksys::Process,
     a: [u64; 6],
-) -> Result<u64, Status> {
+) -> Result<(u64, JobId), Status> {
     ipc::resource_of(objs, &p.handles, Handle(a[0]))?;
+    let job = ipc::payer_of(objs, &p.handles, p.job, a[2])?;
     let irq = a[1];
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
@@ -2199,7 +2239,12 @@ fn interrupt_create_check(
     if owned {
         return Err(Status::BadState);
     }
-    Ok(irq)
+    // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before the identity is taken or anything is made)
+    kmem::jobs()
+        .jobs()
+        .admit(job, abi::deny::INTERRUPT)
+        .map_err(ksys::job_status)?;
+    Ok((irq, job))
 }
 
 /// `interrupt_deliver_here(interrupt)` for a wired source: its identity moves to this hart's file (IOMMU-SPEC 8.5; a vector's is the

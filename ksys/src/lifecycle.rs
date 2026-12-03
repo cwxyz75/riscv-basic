@@ -2,7 +2,7 @@
 //! names and whether the caller may, and the state changes that belong to the tables. What the machine then does (waking threads,
 //! kicking harts, tearing a process down, setting a priority) stays in the kernel; each function returns what it must do.
 
-use abi::rights::Rights;
+use abi::rights::{JobRights, ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Kobjs};
@@ -17,7 +17,7 @@ pub fn kill_target(
     ph: Handle,
 ) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, tpid, terminated, _) = ipc::process_of(objs, &caller.handles, ph, Rights::KILL)?;
+    let (_, tpid, terminated, _) = ipc::process_of(objs, &caller.handles, ph, ProcessRights::KILL)?;
     if terminated || !procs.contains_key(&tpid) {
         return Err(Status::BadState);
     }
@@ -34,7 +34,8 @@ pub fn stop_target(
     stop: bool,
 ) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, tpid, terminated, _) = ipc::process_of(objs, &caller.handles, ph, Rights::KILL)?;
+    let (_, tpid, terminated, _) =
+        ipc::process_of(objs, &caller.handles, ph, ProcessRights::SUSPEND)?;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     if terminated || target.exit_code.is_some() || target.killed.is_some() {
         return Err(Status::BadState);
@@ -57,7 +58,7 @@ pub fn job_kill_begin(
     jh: Handle,
 ) -> Result<(JobId, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let job = ipc::job_of(objs, &caller.handles, jh, Rights::KILL)?;
+    let job = ipc::job_of(objs, &caller.handles, jh, JobRights::KILL)?;
     let mut limits = jobs.limits(job).ok_or(Status::BadState)?;
     limits.processes = 0;
     limits.threads = 0;
@@ -79,7 +80,7 @@ pub fn job_kill_next(
     after: u64,
 ) -> Option<u64> {
     let caller = procs.get(&me)?;
-    if ipc::job_of(objs, &caller.handles, jh, Rights::KILL).ok() != Some(job) {
+    if ipc::job_of(objs, &caller.handles, jh, JobRights::KILL).ok() != Some(job) {
         return None;
     }
     procs
@@ -154,7 +155,7 @@ pub fn job_set_sched(
         return Err(Status::InvalidArgs);
     }
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let job = ipc::job_of(objs, &caller.handles, Handle(a[0]), Rights::SET_LIMITS)?;
+    let job = ipc::job_of(objs, &caller.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = SchedLimits {
         max_prio: a[1] as u8,
         rt_budget: a[2],

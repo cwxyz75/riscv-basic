@@ -19,7 +19,7 @@ use crate::pager::pager_flush;
 use crate::proc::{Machine, PCtx};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
-use abi::rights::Rights;
+use abi::rights::{JobRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
@@ -116,7 +116,7 @@ fn attach_args(
             &us.objs,
             &caller.handles,
             Handle(a[5]),
-            Rights::SET_LIMITS,
+            JobRights::SET_LIMITS,
         )?)
     };
     let (pages, slots) = (a[3], a[4]);
@@ -210,7 +210,7 @@ pub fn swap_done<M: PhysMem>(
     let status = i32::try_from(a[2] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::ShouldWait | Status::Interrupted))
+        .filter(|s| !matches!(s, Status::ShouldWait | Status::Retry | Status::Interrupted))
         .ok_or(Status::InvalidArgs)?;
     let io = us
         .swap

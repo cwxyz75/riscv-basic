@@ -34,6 +34,7 @@ fn page_contents() -> Page {
     let (mult, shift, base) = crate::timer::clock_params();
     Page {
         abi_version: page::ABI,
+        abi_minor: page::ABI_MINOR,
         time_mult: mult,
         time_shift: shift,
         page_size: 4096,

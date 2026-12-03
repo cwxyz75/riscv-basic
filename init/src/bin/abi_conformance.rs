@@ -4,7 +4,7 @@
 //! number of checks that failed; each failure is one message on the bootstrap channel).
 //!
 //! What it checks: every call of the table has its function; each function (but the two that end the caller) answers a call made with nothing valid
-//! with a status the ABI defines and not `BAD_SYSCALL`; a number nothing defines is `BAD_SYSCALL`; `sys_abi_version` agrees with the data page; the
+//! with a status the ABI defines and not `BAD_SYSCALL`; a number nothing defines is `BAD_SYSCALL`; `sys_abi_version` agrees with the data page (its major in `a1` and minor in `a2`); the
 //! clock does not go back; a VMO, a channel and an event do what the reference says, with the errors it lists for a bad handle, a closed peer and a short buffer.
 #![no_std]
 #![no_main]
@@ -24,6 +24,15 @@ _start:
     j 1b
 "#
 );
+
+/// The ABI note (AC1b): this program has no `rt`, so it emits the note itself, from the same constants (`abi::version`), for the loaders that read it
+/// from the file (the build check of `kernel/build.rs` holds it to it too).
+#[repr(C, align(4))]
+struct AbiNote([u8; abi::version::NOTE_BYTES]);
+
+#[used]
+#[link_section = ".note.sysabi"]
+static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
 /// A word of writable data: the program's linker script starts the read-write segment on a page of its own only when there is something in it (a segment
 /// that shared a page with the read-only one would overlap it, and the loader refuses that).
@@ -139,7 +148,9 @@ fn defined(status: i32) -> bool {
 }
 
 #[no_mangle]
-extern "C" fn conformance_start(_arg: usize, bootstrap: usize, base: usize) -> ! {
+extern "C" fn conformance_start(_arg: usize, _a1: usize, base: usize) -> ! {
+    // (the bootstrap channel is handle 1, `abi::BOOTSTRAP_HANDLE`: SYSCALLS.md "The bootstrap handle"; `a1` holds nothing at start)
+    let bootstrap = abi::BOOTSTRAP_HANDLE.0 as usize;
     // SAFETY: the kernel mapped the library's first segment at `base` (read-only, at least a page), and nothing unmaps it.
     let head = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
     let len = libsys::image::image_len(head).unwrap_or(0);
@@ -176,6 +187,37 @@ fn run(lib: &Lib, r: &mut Report) {
             .any(|s| libsys::is_wrapper_of(s.name, name));
         r.expect(lib, has, name);
     }
+    // the library's own functions, which have no kernel number, are there too (AC1), and `port_wait` answers a call made with nothing valid as a call does
+    for sym in ["sys_clock_get", "sys_port_wait", "sys_abi_version"] {
+        r.expect(lib, lib.at(sym).is_some(), sym);
+    }
+    let w = lib.call("sys_port_wait", [0; 6]);
+    r.expect(
+        lib,
+        defined(w.status) && w.status != Status::BadSyscall.code(),
+        "sys_port_wait with nothing valid",
+    );
+    // authority is only ever a handle (AC1, P2): the library has no function that makes the root job, the root resource or a debug resource out of
+    // nothing, and none for the two old DMA calls (their numbers are free)
+    for sym in [
+        "sys_job_root",
+        "sys_resource_root",
+        "sys_debug_root",
+        "sys_vmo_create_dma",
+        "sys_vmo_phys_addr",
+        // the two limits that were calls of their own are fields of the limits record now (AC3)
+        "sys_job_set_region_limit",
+        "sys_job_set_io_limits",
+        // the six introspection calls `object_get_info` replaced (AC5, P7)
+        "sys_object_info",
+        "sys_vmo_get_size",
+        "sys_process_info",
+        "sys_thread_info",
+        "sys_job_info",
+        "sys_thread_get_sched",
+    ] {
+        r.expect(lib, lib.at(sym).is_none(), sym);
+    }
     // a call made with nothing valid (all arguments zero) answers with a status the ABI defines
     for &(name, _) in abi::syscall::TABLE {
         if name == "PROCESS_EXIT" || name == "THREAD_EXIT" {
@@ -198,11 +240,32 @@ fn run(lib: &Lib, r: &mut Report) {
         "an unassigned number is BAD_SYSCALL",
     );
     // the version
+    // (AC1b: `a1` the major and `a2` the minor, each the data page's word; and a program that runs at all fits the kernel it runs on)
     let v = lib.call("sys_abi_version", [0; 6]);
+    let page = lib.at("libsys_data").unwrap_or(0);
+    let words = if page == 0 {
+        (u64::MAX, u64::MAX)
+    } else {
+        // SAFETY: `libsys_data` is the data page the kernel mapped read-only after the library's text (a page, at least `WORDS * 8` bytes of it are the words).
+        unsafe {
+            (
+                core::ptr::read_volatile((page as *const u64).add(libsys::page::ABI_VERSION)),
+                core::ptr::read_volatile((page as *const u64).add(libsys::page::ABI_MINOR_WORD)),
+            )
+        }
+    };
     r.expect(
         lib,
-        v.status == 0 && v.a1 == libsys::page::ABI as usize,
-        "sys_abi_version is the data page's",
+        v.status == 0 && v.a1 as u64 == words.0 && v.a2 as u64 == words.1,
+        "sys_abi_version is the data page's major and minor",
+    );
+    r.expect(
+        lib,
+        abi::version::compatible(
+            (abi::version::MAJOR, abi::version::MINOR),
+            (v.a1 as u32, v.a2 as u32),
+        ),
+        "the version this program was built for fits the kernel's",
     );
     // the clock does not go back
     let (t1, t2) = (
@@ -217,6 +280,9 @@ fn run(lib: &Lib, r: &mut Report) {
     memory(lib, r);
     channels(lib, r);
     events(lib, r);
+    rights(lib, r);
+    records(lib, r);
+    topics(lib, r);
 }
 
 /// `"sys_"` and the constant's name in lower case, in a buffer (no allocation here).
@@ -253,8 +319,13 @@ fn memory(lib: &Lib, r: &mut Report) {
     let c = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]);
     r.expect(lib, c.status == 0, "vmo_create");
     let vmo = c.a1;
-    let size = lib.call("sys_vmo_get_size", [vmo, 0, 0, 0, 0, 0]);
-    r.expect(lib, size.status == 0 && size.a1 == 4096, "vmo_get_size");
+    let mut rec = [0u8; abi::info::MAX_BYTES];
+    let size = info(lib, vmo, abi::info::VMO, &mut rec);
+    r.expect(
+        lib,
+        size.status == 0 && abi::info::VmoInfo::from_bytes(&rec).size == 4096,
+        "the VMO topic's size",
+    );
     let src = *b"conformance";
     let w = lib.call(
         "sys_vmo_write",
@@ -287,7 +358,7 @@ fn memory(lib: &Lib, r: &mut Report) {
     );
     r.expect(
         lib,
-        lib.call("sys_vmo_get_size", [vmo, 0, 0, 0, 0, 0]).status == Status::BadHandle.code(),
+        info(lib, vmo, abi::info::VMO, &mut rec).status == Status::BadHandle.code(),
         "a closed handle is BAD_HANDLE",
     );
 }
@@ -296,6 +367,13 @@ fn channels(lib: &Lib, r: &mut Report) {
     let c = lib.call("sys_channel_create", [0; 6]);
     r.expect(lib, c.status == 0, "channel_create");
     let (a, b) = (c.a1, c.a2);
+    // a creating call names the job it charges, as its argument (AC4): a stale handle there is BAD_HANDLE, and the caller's own job is 0
+    let named = lib.call("sys_channel_create", [usize::MAX - 7, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        named.status == Status::BadHandle.code(),
+        "channel_create naming a stale job is BAD_HANDLE",
+    );
     let msg = *b"ping";
     let w = lib.call(
         "sys_channel_write",
@@ -330,6 +408,14 @@ fn channels(lib: &Lib, r: &mut Report) {
         lib,
         empty.status == Status::ShouldWait.code(),
         "an empty channel is SHOULD_WAIT",
+    );
+    // (AC6, KW1: "call again now" is a status of its own, -16; SHOULD_WAIT is only "would block", so the read above is never RETRY)
+    r.expect(
+        lib,
+        Status::Retry.code() == -16
+            && Status::from_code(-16) == Some(Status::Retry)
+            && empty.status != Status::Retry.code(),
+        "RETRY is -16 and would-block is not RETRY",
     );
     lib.call("sys_handle_close", [a, 0, 0, 0, 0, 0]);
     let gone = lib.call(
@@ -377,6 +463,297 @@ fn events(lib: &Lib, r: &mut Report) {
         none.status == Status::TimedOut.code(),
         "object_wait on a signal that is not set times out",
     );
+}
+
+/// AC2, P3: the rights are generic (bits 0 to 15) or of the object's kind (bits 16 to 30). The layout is the one SYSCALLS.md documents; an event (a kind
+/// with no per-kind rights) refuses every bit of the per-kind range, a VMO the bits that are another kind's, and a process handle MANAGE.
+fn rights(lib: &Lib, r: &mut Report) {
+    use abi::rights::{ProcessRights, Rights, VmoRights, GENERIC_MASK, KIND_MASK};
+    r.expect(
+        lib,
+        GENERIC_MASK == 0xffff
+            && KIND_MASK == 0x7fff_0000
+            && Rights::SAME.0 == 1 << 31
+            && Rights::DUPLICATE.0 == 1
+            && Rights::MANAGE.0 == 1 << 8
+            && Rights::INSPECT.0 == 1 << 9
+            && ProcessRights::START.bits() == 1 << 16
+            && VmoRights::MAP.bits() == 1 << 17,
+        "the rights layout is the documented one",
+    );
+    r.expect(
+        lib,
+        !Rights::PROCESS.contains(Rights::MANAGE) && Rights::PROCESS.has(ProcessRights::THREADS),
+        "MANAGE is no process right",
+    );
+    let e = lib.call("sys_event_create", [0; 6]);
+    r.expect(lib, e.status == 0, "event_create for the rights check");
+    let mut all_refused = true;
+    for bit in 16..31 {
+        let d = lib.call("sys_handle_duplicate", [e.a1, 1 << bit, 0, 0, 0, 0]);
+        all_refused &= d.status == Status::AccessDenied.code();
+    }
+    r.expect(
+        lib,
+        all_refused,
+        "an event handle is refused every bit of the per-kind range",
+    );
+    let v = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]);
+    r.expect(lib, v.status == 0, "vmo_create for the rights check");
+    let foreign = lib.call(
+        "sys_handle_duplicate",
+        [v.a1, ProcessRights::CLONE_FROM.bits() as usize, 0, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        foreign.status == Status::AccessDenied.code(),
+        "a VMO handle is refused a bit of another kind",
+    );
+    let own = lib.call(
+        "sys_handle_duplicate",
+        [v.a1, VmoRights::MAP.bits() as usize, 0, 0, 0, 0],
+    );
+    r.expect(lib, own.status == 0, "a VMO handle keeps its own MAP");
+}
+
+/// Versioned `(ptr, size)` records (AC3, P6): `thread_spawn` and `process_start` take theirs as a pointer and a size in a register of its own. A size below the
+/// first version or above 4096 is INVALID_ARGS, a set byte past the record the kernel knows is NOT_SUPPORTED, and both come before anything the record says.
+fn records(lib: &Lib, r: &mut Report) {
+    let zero = [0u64; 8];
+    let mut tail = [0u64; 8];
+    tail[7] = 1; // the last byte of 64: past both records
+    let p = lib.call("sys_process_create", [0; 6]);
+    r.expect(lib, p.status == 0, "process_create for the record check");
+    let is = |ret: Ret, s: Status| ret.status == s.code();
+    for (call, process, first, known) in [
+        ("sys_thread_spawn", 0usize, 56usize, 56usize),
+        ("sys_process_start", p.a1, 40, 40),
+    ] {
+        let at = |ptr: usize, size: usize| lib.call(call, [process, ptr, size, 0, 0, 0]);
+        let z = zero.as_ptr() as usize;
+        r.expect(
+            lib,
+            is(at(z, first - 1), Status::InvalidArgs),
+            "a size below the first version is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(z, 0), Status::InvalidArgs),
+            "size 0 is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(z, 4097), Status::InvalidArgs),
+            "a size over 4096 is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(8, known), Status::InvalidArgs),
+            "a bad pointer is INVALID_ARGS",
+        );
+        r.expect(
+            lib,
+            is(at(tail.as_ptr() as usize, 64), Status::NotSupported),
+            "a set byte past the known record is NOT_SUPPORTED",
+        );
+        // a zero record of the known size, or longer with a zero tail, is read: what it says (no entry, no bootstrap handle) is what is refused
+        let read = |size: usize| {
+            let st = at(z, size).status;
+            st != Status::InvalidArgs.code() && st != Status::NotSupported.code()
+        };
+        r.expect(
+            lib,
+            read(known) && read(64),
+            "the known size, and a longer record with a zero tail, are read",
+        );
+    }
+}
+
+/// The THREAD topic's live thread: it spins until the process ends (the first eight bytes of its record, its state, do not move, and the prefix check
+/// compares only those).
+extern "C" fn spinner(_: usize) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// `sys_object_get_info(h, topic, buf, buf.len())`.
+fn info(lib: &Lib, h: usize, topic: u64, buf: &mut [u8]) -> Ret {
+    lib.call(
+        "sys_object_get_info",
+        [
+            h,
+            topic as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+            0,
+        ],
+    )
+}
+
+/// One introspection call (AC5, P7): the same checks for every (kind, topic). The topic of the handle's own kind gives its whole record (`actual` and
+/// `avail` its size), a shorter buffer a prefix with `avail` exact, a size of 0 only `avail`; an unknown topic is INVALID_ARGS, a topic of another kind
+/// WRONG_TYPE, a bad pointer INVALID_ARGS; the handle without INSPECT is ACCESS_DENIED for every topic but HANDLE_BASIC, which needs no right. Handle 0
+/// is the calling thread for THREAD and BAD_HANDLE for the rest. The job is the one the suite sends on the bootstrap channel (`abi_conformance_passes`);
+/// the thread is one of this process's (`spinner`).
+fn topics(lib: &Lib, r: &mut Report) {
+    use abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, VmoInfo};
+    // the job the suite sends (it is written after the start: wait for it, briefly)
+    let now = lib.call("sys_clock_get", [0; 6]).a1;
+    lib.call(
+        "sys_object_wait",
+        [
+            r.bootstrap,
+            abi::signals::READABLE as usize,
+            now + 5_000_000_000,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut msg = [0u8; 8];
+    let mut job = [0u64; 1];
+    let got = lib.call(
+        "sys_channel_read",
+        [
+            r.bootstrap,
+            msg.as_mut_ptr() as usize,
+            8,
+            job.as_mut_ptr() as usize,
+            1,
+            0,
+        ],
+    );
+    r.expect(lib, got.status == 0 && got.a2 == 1, "the suite sent a job");
+    let vmo = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]).a1;
+    let process = lib.call("sys_process_create", [0; 6]).a1;
+    let event = lib.call("sys_event_create", [0; 6]).a1;
+    // a thread of this process that spins until the process ends (a zero record field is its default: the kernel provisions the stack)
+    let own_process = lib.call("sys_process_self", [0; 6]).a1;
+    let mut spawn = [0u64; 7];
+    spawn[0] = spinner as *const () as usize as u64;
+    let t = lib.call(
+        "sys_thread_spawn",
+        [own_process, spawn.as_ptr() as usize, 56, 0, 0, 0],
+    );
+    r.expect(lib, t.status == 0, "thread_spawn for the THREAD topic");
+    let thread = t.a1;
+    let kinds = [
+        (vmo, info::VMO, VmoInfo::BYTES, info::kind::VMO),
+        (
+            process,
+            info::PROCESS,
+            ProcessInfo::BYTES,
+            info::kind::PROCESS,
+        ),
+        (thread, info::THREAD, ThreadInfo::BYTES, info::kind::THREAD),
+        (job[0] as usize, info::JOB, JobInfo::BYTES, info::kind::JOB),
+        (
+            event,
+            info::HANDLE_BASIC,
+            HandleBasic::BYTES,
+            info::kind::EVENT,
+        ),
+    ];
+    let mut buf = [0u8; info::MAX_BYTES];
+    let mut short = [0u8; 8];
+    for (h, own, bytes, kind) in kinds {
+        let is = |ret: Ret, s: Status| ret.status == s.code();
+        let whole = info(lib, h, own, &mut buf);
+        r.expect(
+            lib,
+            whole.status == 0 && whole.a1 == bytes && whole.a2 == bytes,
+            "the topic of its own kind gives the whole record",
+        );
+        let first = buf;
+        let part = info(lib, h, own, &mut short);
+        r.expect(
+            lib,
+            part.status == 0 && part.a1 == 8 && part.a2 == bytes && short[..] == first[..8],
+            "a short buffer gets a prefix, and avail is exact",
+        );
+        let none = lib.call("sys_object_get_info", [h, own as usize, 0, 0, 0, 0]);
+        r.expect(
+            lib,
+            none.status == 0 && none.a1 == 0 && none.a2 == bytes,
+            "a size of 0 gives avail only",
+        );
+        for topic in [info::TOPICS, u64::MAX] {
+            r.expect(
+                lib,
+                is(info(lib, h, topic, &mut buf), Status::InvalidArgs),
+                "an unknown topic is INVALID_ARGS",
+            );
+        }
+        for topic in [info::VMO, info::PROCESS, info::THREAD, info::JOB] {
+            if topic != own {
+                r.expect(
+                    lib,
+                    is(info(lib, h, topic, &mut buf), Status::WrongType),
+                    "a topic of another kind is WRONG_TYPE",
+                );
+            }
+        }
+        r.expect(
+            lib,
+            is(
+                lib.call("sys_object_get_info", [h, own as usize, 8, bytes, 0, 0]),
+                Status::InvalidArgs,
+            ),
+            "a bad pointer is INVALID_ARGS",
+        );
+        // the basic topic: the kind, and the rights to take INSPECT away from
+        let b = info(lib, h, info::HANDLE_BASIC, &mut buf);
+        let basic = HandleBasic::from_bytes(&buf);
+        r.expect(
+            lib,
+            b.status == 0 && basic.kind == kind && basic.koid != 0,
+            "HANDLE_BASIC names the kind",
+        );
+        let less = basic.rights as usize & !(abi::rights::Rights::INSPECT.0 as usize);
+        let d = lib.call("sys_handle_duplicate", [h, less, 0, 0, 0, 0]);
+        r.expect(lib, d.status == 0, "a duplicate without INSPECT");
+        let denied = info(lib, d.a1, own, &mut buf);
+        r.expect(
+            lib,
+            if own == info::HANDLE_BASIC {
+                denied.status == 0
+            } else {
+                is(denied, Status::AccessDenied)
+            },
+            "every topic but HANDLE_BASIC needs INSPECT",
+        );
+        r.expect(
+            lib,
+            info(lib, d.a1, info::HANDLE_BASIC, &mut buf).status == 0
+                && HandleBasic::from_bytes(&buf).rights == less as u64,
+            "HANDLE_BASIC needs no right and reports the handle's rights",
+        );
+        lib.call("sys_handle_close", [d.a1, 0, 0, 0, 0, 0]);
+    }
+    // handle 0: the calling thread for THREAD, and no handle for any other topic
+    let me = info(lib, 0, info::THREAD, &mut buf);
+    let t = ThreadInfo::from_bytes(&buf);
+    r.expect(
+        lib,
+        me.status == 0
+            && me.a1 == ThreadInfo::BYTES
+            && t.state == info::state::RUNNING
+            && t.tid != 0
+            && t.base_priority != 0,
+        "handle 0 is the calling thread for THREAD",
+    );
+    for topic in [info::HANDLE_BASIC, info::VMO, info::PROCESS, info::JOB] {
+        r.expect(
+            lib,
+            info(lib, 0, topic, &mut buf).status == Status::BadHandle.code(),
+            "handle 0 is no handle for any other topic",
+        );
+    }
+    for h in [vmo, process, event, thread, own_process, job[0] as usize] {
+        lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
+    }
 }
 
 #[panic_handler]

@@ -1,6 +1,7 @@
-//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_info`, `thread_info`, `process_self`, `job_root`,
-//! `resource_root`, over two processes with real address spaces, and the TLB work recorded rather than done.
+//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_self`,
+//! over two processes with real address spaces, and the TLB work recorded rather than done.
 use abi::rights::Rights;
+use abi::rights::{JobRights, ProcessRights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::user::{BASE as USER_BASE, TOP};
@@ -104,7 +105,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -155,6 +155,34 @@ impl W {
         )
         .unwrap();
         h.0
+    }
+    /// A handle in process 1 to the root job, as the kernel makes it for `init`'s startup message (AC1: no call makes one).
+    fn root_job(&mut self) -> u64 {
+        self.jobs.retain(JobId::ROOT);
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::job_object_create(
+            &mut self.objs,
+            &mut p.handles,
+            JobId::ROOT,
+            Rights::JOB,
+            &mut Self::q(&mut self.jobs),
+        )
+        .unwrap()
+        .0
+    }
+    /// A handle in process 1 to the root resource, as the kernel makes it for the startup message.
+    fn root_resource(&mut self) -> u64 {
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::resource_object_create_in(&mut self.objs, &mut p.handles, &mut Self::q(&mut self.jobs))
+            .unwrap()
+            .0
+    }
+    /// A handle in process 1 to a debug resource, as the kernel makes it for the startup message.
+    fn debug_resource(&mut self) -> u64 {
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::debug_object_create_in(&mut self.objs, &mut p.handles, &mut Self::q(&mut self.jobs))
+            .unwrap()
+            .0
     }
     fn vmo(&mut self, pages: u64, job: JobId) -> u64 {
         let id = self.vmos.create_in(&mut self.jobs, pages, job).unwrap();
@@ -322,7 +350,7 @@ fn process_map_rows_in_order() {
             .duplicate(
                 &mut w.objs,
                 abi::Handle(v),
-                Rights(Rights::MAP.0 | Rights::READ.0),
+                Rights(VmoRights::MAP.bits() | Rights::READ.0),
             )
             .unwrap()
             .0
@@ -488,173 +516,45 @@ fn process_unmap_credits_the_tables_and_asks_for_the_shootdown() {
     );
 }
 
+/// AC1 (P2, INVARIANTS H5): authority is only a handle. The kernel has no call that makes the root job, the root resource or a debug resource for a
+/// caller (their numbers are free), no call consults who the caller is (`Process` has no privilege flag: this file builds one without), and the
+/// constructors the start-up uses (`user::Roots::make` calls the same `ipc::*_object_create`) give the documented rights; the suite's roots test is the oracle for what the kernel really sends.
 #[test]
-fn process_and_thread_info_report_the_exit_code_only_when_ended() {
-    let (mut w, ph) = world();
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [ph, 0, 0, 0, 0, 0]),
-        Status::BadState,
-        "still running"
-    );
-    let (obj, ..) = ipc::process_of(
-        &w.objs,
-        &w.procs[&1].handles,
-        abi::Handle(ph),
-        Rights::INSPECT,
-    )
-    .unwrap();
-    ipc::process_mark_terminated(&mut w.objs, obj, -7);
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 0, 0, 0, 0, 0]).0,
-        Some(-7i64 as u64)
-    );
-    let manage_only = {
-        let p = w.procs.get_mut(&1).unwrap();
-
-        p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), Rights::MANAGE)
-            .unwrap()
-            .0
-    };
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [manage_only, 0, 0, 0, 0, 0]),
-        Status::AccessDenied
-    );
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    let v = w.vmo(1, JobId::ROOT);
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [v, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-    // threads: the same shape
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [ph, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-    let th = {
-        let p = w.procs.get_mut(&1).unwrap();
-        ipc::thread_object_create_in(&mut w.objs, &mut p.handles, 2, &mut W::q(&mut w.jobs))
-            .unwrap()
-    };
-    let (thandle, tobj) = th;
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [thandle.0, 0, 0, 0, 0, 0]),
-        Status::BadState,
-        "still running"
-    );
-    ipc::thread_mark_terminated(&mut w.objs, tobj, 3);
-    assert_eq!(w.ok(nr::THREAD_INFO, [thandle.0, 0, 0, 0, 0, 0]).0, Some(3));
-}
-
-/// AB6: `thread_info` 1 and `process_info` 1 give CPU nanoseconds: live threads from the machine, ended ones from the objects.
-#[test]
-fn thread_and_process_info_report_cpu_time() {
-    let (mut w, ph) = world();
-    let (pobj, target, ..) = ipc::process_of(
-        &w.objs,
-        &w.procs[&1].handles,
-        abi::Handle(ph),
-        Rights::INSPECT,
-    )
-    .unwrap();
-    let make = |w: &mut W, tid: u64| {
-        let p = w.procs.get_mut(&1).unwrap();
-        let (h, o) = ipc::thread_object_create_in(
-            &mut w.objs,
-            &mut p.handles,
-            target,
-            &mut W::q(&mut w.jobs),
-        )
-        .unwrap();
-        let t = w.procs.get_mut(&target).unwrap();
-        t.live_tids.try_insert(tid).unwrap();
-        ipc::thread_set_tid(&mut w.objs, o, tid);
-        (h.0, o)
-    };
-    let (h7, o7) = make(&mut w, 7);
-    let (h9, _) = make(&mut w, 9);
-    assert_eq!(
-        w.ok(nr::THREAD_INFO, [h7, 1, 0, 0, 0, 0]).0,
-        Some(7000),
-        "a live thread"
-    );
-    assert_eq!(w.ok(nr::THREAD_INFO, [h9, 1, 0, 0, 0, 0]).0, Some(9000));
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 1, 0, 0, 0, 0]).0,
-        Some(16_000),
-        "a process is the sum of its live threads"
-    );
-    // thread 7 ends having run 5 us: the object keeps it and the process's total grows by it
-    {
-        let p = w.procs.get_mut(&target).unwrap();
-        p.live_tids.remove(&7);
+fn the_call_table_has_no_root_call_and_the_ipc_constructors_give_the_documented_rights() {
+    for gone in ["JOB_ROOT", "RESOURCE_ROOT", "DEBUG_ROOT"] {
+        assert!(
+            nr::TABLE.iter().all(|&(c, _)| c != gone),
+            "{gone} is a call"
+        );
     }
-    ipc::thread_cpu_final(&mut w.objs, Some(o7), Some(pobj), 5000);
-    ipc::thread_mark_terminated(&mut w.objs, o7, 0);
-    assert_eq!(
-        w.ok(nr::THREAD_INFO, [h7, 1, 0, 0, 0, 0]).0,
-        Some(5000),
-        "an ended thread"
-    );
-    assert_eq!(
-        w.ok(nr::PROCESS_INFO, [ph, 1, 0, 0, 0, 0]).0,
-        Some(14_000),
-        "ended plus live"
-    );
-    // the exit code is still selector 0, and an unknown selector is refused
-    assert_eq!(w.ok(nr::THREAD_INFO, [h7, 0, 0, 0, 0, 0]).0, Some(0));
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [h7, 2, 0, 0, 0, 0]),
-        Status::InvalidArgs
-    );
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [ph, 2, 0, 0, 0, 0]),
-        Status::InvalidArgs
-    );
-    // INSPECT is the right
-    let manage_only = {
-        let p = w.procs.get_mut(&1).unwrap();
-        p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), Rights::MANAGE)
-            .unwrap()
-            .0
-    };
-    assert_eq!(
-        w.err(nr::PROCESS_INFO, [manage_only, 1, 0, 0, 0, 0]),
-        Status::AccessDenied
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [0x999, 1, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
-    assert_eq!(
-        w.err(nr::THREAD_INFO, [ph, 1, 0, 0, 0, 0]),
-        Status::WrongType
-    );
-}
-
-#[test]
-fn the_root_handles_are_for_privileged_processes_only() {
+    // every number that is not a call is not the process-table calls' either
     let (mut w, _) = world();
-    for n in [nr::JOB_ROOT, nr::RESOURCE_ROOT, nr::DEBUG_ROOT] {
-        assert_eq!(w.err(n, [0; 6]), Status::AccessDenied);
+    for n in (0..nr::LIMIT).filter(|&n| nr::TABLE.iter().all(|&(_, m)| m != n)) {
+        let mut c = PCtx {
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        assert!(
+            proc_call(n, [0; 6], &mut c).is_none(),
+            "number {n} is answered"
+        );
     }
-    w.procs.get_mut(&1).unwrap().privileged = true;
-    let h = w.ok(nr::JOB_ROOT, [0; 6]).0.unwrap();
+    let h = w.root_job();
     assert_eq!(
-        ipc::job_of(&w.objs, &w.procs[&1].handles, abi::Handle(h), Rights::JOB).unwrap(),
+        ipc::job_of(
+            &w.objs,
+            &w.procs[&1].handles,
+            abi::Handle(h),
+            JobRights::MASK | Rights::MANAGE
+        )
+        .unwrap(),
         JobId::ROOT
     );
-    assert!(w.ok(nr::RESOURCE_ROOT, [0; 6]).0.is_some());
     // HD4: the debug resource, with the rights `debug_write` (WRITE) and `debug_stat` (INSPECT) check
-    let d = w.ok(nr::DEBUG_ROOT, [0; 6]).0.unwrap();
+    let d = w.debug_resource();
     let hs = &w.procs[&1].handles;
     assert_eq!(
         ipc::debug_of(&w.objs, hs, abi::Handle(d), Rights::WRITE),
@@ -673,8 +573,9 @@ fn the_root_handles_are_for_privileged_processes_only() {
         ipc::debug_of(&w.objs, hs, abi::Handle(0x999), Rights::WRITE),
         Err(Status::BadHandle)
     );
-    let r = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let r = w.root_resource();
     let hs = &w.procs[&1].handles;
+    assert_eq!(hs.get(abi::Handle(r)).unwrap().rights, Rights::RESOURCE);
     assert_eq!(
         ipc::debug_of(&w.objs, hs, abi::Handle(r), Rights::WRITE),
         Err(Status::WrongType),
@@ -698,8 +599,7 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
         w.err(nr::RESOURCE_SWAP, [ph, 0, 0, 0, 0, 0]),
         Status::WrongType
     );
-    w.procs.get_mut(&1).unwrap().privileged = true;
-    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let root = w.root_resource();
     let weak = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -754,17 +654,14 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         w.err(nr::MEMORY_PRESSURE_CREATE, [ph, 0, 0, 0, 0, 0]),
         Status::WrongType
     );
-    let dbg = {
-        w.procs.get_mut(&1).unwrap().privileged = true;
-        w.ok(nr::DEBUG_ROOT, [0; 6]).0.unwrap()
-    };
+    let dbg = w.debug_resource();
     assert_eq!(
         w.err(nr::MEMORY_PRESSURE_CREATE, [dbg, 0, 0, 0, 0, 0]),
         Status::WrongType,
         "the debug resource is not the root resource"
     );
     // the root resource, narrowed to a right that is not MANAGE
-    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let root = w.root_resource();
     let weak = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -876,7 +773,8 @@ fn process_self_gives_views_that_cannot_be_sent_away() {
     assert_ne!(h1, h2);
     for h in [h1, h2] {
         let e = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
-        assert!(e.rights.contains(Rights::INSPECT) && e.rights.contains(Rights::MANAGE));
+        assert_eq!(e.rights, Rights::PROCESS_SELF);
+        assert!(!e.rights.has(ProcessRights::KILL) && !e.rights.contains(Rights::MANAGE));
         assert!(
             !e.rights.contains(Rights::TRANSFER),
             "a self handle cannot be sent away"
@@ -1399,7 +1297,7 @@ fn unmap_with_a_length_splits_regions_credits_and_asks_for_the_shootdown() {
 fn protect_changes_rights_in_place_within_the_ceiling_and_pays_for_what_it_must() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
-    let ro = weaker(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0));
+    let ro = weaker(&mut w, v, Rights(Rights::READ.0 | VmoRights::MAP.bits()));
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
     touch(&mut w, 2, VA);
     // a downgrade: write goes, the other harts are told
@@ -1643,16 +1541,22 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
     assert!(w.vmos.has_copies(), "a copy is owed a sync");
     let calls = [
         (nr::PROCESS_SELF, [0; 6]),
-        (nr::JOB_ROOT, [0; 6]),
-        (nr::RESOURCE_ROOT, [0; 6]),
-        (nr::DEBUG_ROOT, [0; 6]),
         (nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
-        (nr::PROCESS_INFO, [ph1, 0, 0, 0, 0, 0]),
-        (nr::PROCESS_INFO, [ph1, 1, 0, 0, 0, 0]),
-        (nr::THREAD_INFO, [0, 1, 0, 0, 0, 0]),
+        // (AC5: it holds the caller's space alone, to copy its record out)
+        (
+            nr::OBJECT_GET_INFO,
+            [ph1, abi::info::PROCESS, VA + 64, 24, 0, 0],
+        ),
+        (
+            nr::OBJECT_GET_INFO,
+            [0, abi::info::THREAD, VA + 64, 56, 0, 0],
+        ),
     ];
     for (n, a) in calls {
-        assert!(ksys::call_holds_no_space(n), "call {n} holds no space");
+        assert!(
+            ksys::call_holds_no_space(n) || ksys::call_holds_caller_space_only(n),
+            "call {n} holds no space but the caller's"
+        );
         let _ = w.call(n, a);
         assert!(
             w.vmos.has_copies(),
@@ -1825,7 +1729,8 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
 fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
     let (mut w, ph) = world();
     let (v, id) = w.vmo_and_id(4, JobId::ROOT);
-    let narrow = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let narrow =
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let ro_src = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -1854,10 +1759,13 @@ fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
     );
     let r = rights_of(&w, c);
     assert!(
-        !r.contains(Rights::WRITE) && !r.contains(Rights::COMMIT),
+        !r.contains(Rights::WRITE) && !r.contains(VmoRights::COMMIT.rights()),
         "{r:?}"
     );
-    assert!(r.contains(narrow) && r.contains(Rights::EXECUTE), "{r:?}");
+    assert!(
+        r.contains(narrow) && r.contains(VmoRights::EXECUTE.rights()),
+        "{r:?}"
+    );
     // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
     assert_eq!(
         w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]),
@@ -1952,6 +1860,35 @@ fn process_clone_region_shares_or_snapshots_a_region_into_another_process() {
         w.err(nr::PROCESS_CLONE_REGION, [ph1, ph, VA, 0, 0, 0]),
         Status::InvalidArgs
     );
+    // a process that has ended is BAD_STATE, before any argument check of the region (no region at the address, or one in the target's way)
+    for (dead, name) in [(2u64, "target"), (1, "source")] {
+        w.procs.get_mut(&dead).unwrap().exit_code = Some(0);
+        for va in [VA + 0x10_0000, VA] {
+            assert_eq!(
+                w.err(
+                    nr::PROCESS_CLONE_REGION,
+                    [ph1, ph, va, abi::clone_mode::SHARE, 0, 0]
+                ),
+                Status::BadState,
+                "an ended {name}, at {va:#x}"
+            );
+        }
+        w.procs.get_mut(&dead).unwrap().exit_code = None;
+    }
+    // a SNAPSHOT of a VMO that is not charged to the target's job is ACCESS_DENIED (a fork child runs in its parent's job)
+    let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let (fv, _) = w.vmo_and_id(1, other);
+    let far = VA + 0x20_0000;
+    w.ok(nr::PROCESS_MAP, [ph1, fv, far, 0, 4096, W | R]);
+    assert_eq!(
+        w.err(
+            nr::PROCESS_CLONE_REGION,
+            [ph1, ph, far, abi::clone_mode::SNAPSHOT, 0, 0]
+        ),
+        Status::AccessDenied,
+        "a SNAPSHOT of another job's VMO"
+    );
+    w.ok(nr::PROCESS_UNMAP, [ph1, far, 0, 0, 0, 0]);
     // everything goes back: the processes' regions, then the VMOs
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
     w.ok(nr::PROCESS_UNMAP, [ph1, VA, 0, 0, 0, 0]);
@@ -2779,7 +2716,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     ] {
         assert_eq!(
             proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
-            Status::ShouldWait,
+            Status::Retry,
             "call {n} {args:x?}"
         );
     }
@@ -2938,12 +2875,21 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     let (mut w, ph) = world();
     let ph1 = w.handle_to(1);
     let e = event(&mut w);
-    let no_manage = Rights(Rights::PROCESS.0 & !Rights::MANAGE.0);
-    let weak_src = narrow(&mut w, ph1, no_manage).0;
-    let weak_dst = narrow(&mut w, ph, no_manage).0;
+    let weak_src = narrow(
+        &mut w,
+        ph1,
+        Rights(Rights::PROCESS.0 & !ProcessRights::CLONE_FROM.bits()),
+    )
+    .0;
+    let weak_dst = narrow(
+        &mut w,
+        ph,
+        Rights(Rights::PROCESS.0 & !ProcessRights::START.bits()),
+    )
+    .0;
     let nothing_yet =
         |w: &W| assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
-    // BAD_HANDLE for either, WRONG_TYPE for another kind, ACCESS_DENIED without MANAGE: the source is looked at first
+    // BAD_HANDLE for either, WRONG_TYPE for another kind, ACCESS_DENIED without CLONE_FROM (the source) or START (the target): the source is looked at first
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [0xdead, ph, 0, 0, 0, 0]),
         Status::BadHandle
@@ -2985,6 +2931,14 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
         w.err(nr::PROCESS_CLONE_HANDLES, [ph, ph1, 0, 0, 0, 0]),
         Status::AccessDenied
     );
+    // (ACCESS_DENIED for another job comes before BAD_STATE for an ended process)
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "another job and an ended target: the job first"
+    );
+    w.procs.get_mut(&2).unwrap().exit_code = None;
     w.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     nothing_yet(&w);
     // a process that has ended or been killed, on either side
@@ -3035,6 +2989,83 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
+    );
+    nothing_yet(&w);
+}
+
+/// KW1 (AC7): the copy walks every slot of the source in one section, so a source table of more than `CLONE_HANDLE_SLOTS` slots is TOO_BIG, after the
+/// handle, right, job and state checks and before any charge or reference; a table of exactly that many is copied.
+#[test]
+fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_effect() {
+    let (mut w, _) = world();
+    // (a source table that may grow past the limit: `world`'s holds 64)
+    w.procs.get_mut(&1).unwrap().handles =
+        kcore::fbox::FBox::try_new(HandleTable::new(kcore::handle::MAX_SLOTS))
+            .ok()
+            .expect("a handle table");
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let cap = abi::limits::CLONE_HANDLE_SLOTS;
+    let e = event(&mut w);
+    let nothing_yet =
+        |w: &W| assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
+    // fill the source's table to the limit (the slots are what the copy walks: a duplicate each)
+    while w.procs[&1].handles.slot_count() < cap {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles.duplicate(&mut w.objs, e, Rights::SAME).unwrap();
+    }
+    assert_eq!(w.procs[&1].handles.slot_count(), cap);
+    // one slot more: refused, and nothing changed (no reference taken, nothing charged, the target as it was)
+    let extra = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles.duplicate(&mut w.objs, e, Rights::SAME).unwrap()
+    };
+    let refs = w
+        .objs
+        .refs(w.procs[&1].handles.get(e).unwrap().obj)
+        .unwrap();
+    let kb = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::TooBig
+    );
+    assert_eq!(
+        w.objs
+            .refs(w.procs[&1].handles.get(e).unwrap().obj)
+            .unwrap(),
+        refs
+    );
+    assert_eq!(
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        kb
+    );
+    nothing_yet(&w);
+    // (the order: a refusal of the handles or the state comes first)
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState,
+        "an ended target before the size"
+    );
+    w.procs.get_mut(&2).unwrap().exit_code = None;
+    // a table that went back under the limit is not: the slots are what is counted, and a closed slot stays a slot
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, extra)
+        .unwrap();
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::TooBig,
+        "a free slot is walked too"
     );
     nothing_yet(&w);
 }
@@ -3193,7 +3224,7 @@ fn a_stranger_maps_a_read_only_child_whose_parent_holds_nothing() {
     let ro = narrow(
         &mut w,
         v,
-        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0),
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
     )
     .0;
     let jh = job_handle(&mut w, owner);
@@ -3227,7 +3258,7 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
         .unwrap();
     let ro_rights =
-        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let ro = narrow(&mut w, v, ro_rights).0;
     let pages = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
@@ -3261,7 +3292,10 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         "the whole size, charged at the call (OD192)"
     );
     // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
-    assert_eq!(rights_of(&w, c), Rights(Rights::VMO.0 & !Rights::RESIZE.0));
+    assert_eq!(
+        rights_of(&w, c),
+        Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
+    );
     w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
     put(&mut w, 2, VA, 9);
@@ -3376,18 +3410,26 @@ fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
 #[test]
 fn set_size_and_decommit_need_the_resize_right() {
     let (mut w, _) = world();
-    assert!(Rights::VMO.contains(Rights::RESIZE) && Rights::ALL.contains(Rights::RESIZE));
+    assert!(
+        Rights::VMO.contains(VmoRights::RESIZE.rights())
+            && Rights::ALL.contains(VmoRights::RESIZE.rights())
+    );
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
     for reserve in [false, true] {
         let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, reserve);
         w.vmos.set_resizable(id);
         w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
         assert!(
-            rights_of(&w, v).contains(Rights::RESIZE),
+            rights_of(&w, v).contains(VmoRights::RESIZE.rights()),
             "the creator's handle"
         );
-        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::RESIZE.0)).0;
-        let resize_only = narrow(&mut w, v, Rights(Rights::RESIZE.0 | Rights::MAP.0)).0;
+        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())).0;
+        let resize_only = narrow(
+            &mut w,
+            v,
+            Rights(VmoRights::RESIZE.bits() | VmoRights::MAP.bits()),
+        )
+        .0;
         for h in [write_only, resize_only] {
             assert_eq!(
                 w.err(nr::VMO_SET_SIZE, [h, 8 * 4096, 0, 0, 0, 0]),
@@ -3416,7 +3458,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     let (mut w, _) = world();
     let (v, _) = w.vmo_and_id(4, JobId::ROOT);
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
-    let no_resize = Rights(Rights::VMO.0 & !Rights::RESIZE.0);
+    let no_resize = Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits());
     let src = narrow(&mut w, v, no_resize).0;
     let (c, _) = w.ok(
         nr::VMO_CREATE_CHILD,
@@ -3424,7 +3466,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     assert_eq!(rights_of(&w, c.unwrap()), no_resize);
     // PRIVATE | WRITABLE from a handle with READ only: writable, and still no RESIZE
-    let read = narrow(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0)).0;
+    let read = narrow(&mut w, v, Rights(Rights::READ.0 | VmoRights::MAP.bits())).0;
     let (c, _) = w.ok(
         nr::VMO_CREATE_CHILD,
         [
@@ -3438,7 +3480,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     let r = rights_of(&w, c.unwrap());
     assert!(
-        r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        r.contains(Rights::WRITE) && !r.contains(VmoRights::RESIZE.rights()),
         "{r:?}"
     );
     // a read-only child of a handle that has everything: no WRITE, no RESIZE
@@ -3449,7 +3491,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     let r = rights_of(&w, c.unwrap());
     assert!(
-        !r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        !r.contains(Rights::WRITE) && !r.contains(VmoRights::RESIZE.rights()),
         "{r:?}"
     );
     // and from the full handle: every VMO right, RESIZE among them

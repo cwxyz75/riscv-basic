@@ -4,6 +4,7 @@
 //! (the independent half of the oracle: its own walker and caches, which only the invalidation commands drop).
 use abi::iodomain as io;
 use abi::rights::Rights;
+use abi::rights::{DomainRights, JobRights, VmoRights};
 use abi::signals;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -265,20 +266,20 @@ fn iodomain_map_rows() {
     );
     // a BAD_HANDLE VMO beats a WRONG_TYPE domain
     assert_eq!(h.err(m, [v, 0x999, 0, 1, RW, 0]), Status::BadHandle);
-    let no_map = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_MAP.0));
+    let no_map = h.narrow(d, Rights(Rights::IODOMAIN.0 & !DomainRights::IO_MAP.bits()));
     assert_eq!(h.err(m, [no_map, v, 0, 1, RW, 0]), Status::AccessDenied);
     let no_dma = h.narrow(v, Rights(Rights::READ.0 | Rights::WRITE.0));
     assert_eq!(
         h.err(m, [d, no_dma, 0, 1, io::READ, 0]),
         Status::AccessDenied
     );
-    let ro = h.narrow(v, Rights(Rights::READ.0 | Rights::DMA.0));
+    let ro = h.narrow(v, Rights(Rights::READ.0 | VmoRights::DMA.bits()));
     assert_eq!(
         h.err(m, [d, ro, 0, 1, RW, 0]),
         Status::AccessDenied,
         "IO4: wider than the handle"
     );
-    let wo = h.narrow(v, Rights(Rights::WRITE.0 | Rights::DMA.0));
+    let wo = h.narrow(v, Rights(Rights::WRITE.0 | VmoRights::DMA.bits()));
     assert_eq!(
         h.err(m, [d, wo, 0, 1, io::READ, 0]),
         Status::AccessDenied,
@@ -315,7 +316,7 @@ fn iodomain_map_rows() {
     // NO_MEMORY: the job's limit on I/O-mapped pages (5.3); nothing is left charged or mapped
     let job = h.child_job([NONE; 6]);
     let j = h.job_of(job);
-    h.ok(nr::JOB_SET_IO_LIMITS, [job, 3, NONE, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(job, 3, NONE), Status::Ok);
     let jd = h.ok(nr::IODOMAIN_CREATE, [res, 4, job, 0, 0, 0]).0.unwrap();
     let kb = h.kernel_bytes(j);
     assert_eq!(h.err(m, [jd, v, 0, 4, RW, 0]), Status::Quota);
@@ -352,7 +353,10 @@ fn iodomain_unmap_rows() {
     let u = nr::IODOMAIN_UNMAP;
     assert_eq!(h.err(u, [0x999, iova, 4, 0, 0, 0]), Status::BadHandle);
     assert_eq!(h.err(u, [v, iova, 4, 0, 0, 0]), Status::WrongType);
-    let no_unmap = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_UNMAP.0));
+    let no_unmap = h.narrow(
+        d,
+        Rights(Rights::IODOMAIN.0 & !DomainRights::IO_UNMAP.bits()),
+    );
     assert_eq!(h.err(u, [no_unmap, iova, 4, 0, 0, 0]), Status::AccessDenied);
     // not exactly a live mapping: a mapping is not split or merged
     for (at, pages) in [
@@ -401,9 +405,9 @@ fn each_domain_right_allows_its_call_alone() {
     let d = h.domain(res, 11);
     let v = h.dma(res, 2);
     let only = |h: &mut Host<'_>, r: Rights| h.narrow(d, r);
-    let map_only = only(&mut h, Rights::IO_MAP);
-    let unmap_only = only(&mut h, Rights::IO_UNMAP);
-    let destroy_only = only(&mut h, Rights::IO_DESTROY);
+    let map_only = only(&mut h, DomainRights::IO_MAP.rights());
+    let unmap_only = only(&mut h, DomainRights::IO_UNMAP.rights());
+    let destroy_only = only(&mut h, DomainRights::IO_DESTROY.rights());
     let inspect_only = only(&mut h, Rights::INSPECT);
     let iova = h.map(map_only, v, 0, 1, RW);
     for x in [unmap_only, destroy_only, inspect_only] {
@@ -625,10 +629,13 @@ fn vmo_create_dma_in_rows() {
     let e = h.w.handles.get(Handle(v)).unwrap();
     assert_eq!(
         e.rights,
-        Rights((Rights::VMO.0 & !(Rights::EXECUTE.0 | Rights::RESIZE.0)) | Rights::DMA.0)
+        Rights(
+            (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
+                | VmoRights::DMA.bits()
+        )
     );
     // (no COMMIT: DMA memory is fixed, committed at creation, and a commit of it is refused, OD213 (6), T307 B)
-    assert!(!e.rights.contains(Rights::COMMIT));
+    assert!(!e.rights.contains(VmoRights::COMMIT.rights()));
     assert_eq!(
         h.err(nr::VMO_COMMIT, [v, 0, 4096, 0, 0, 0]),
         Status::AccessDenied
@@ -645,47 +652,31 @@ fn vmo_create_dma_in_rows() {
 }
 
 #[test]
-fn job_set_io_limits_and_job_info() {
+fn the_io_limits_are_fields_of_the_limits_record_and_job_info_reads_them() {
     let mem = IoMem::default();
     let mut h = Host::new(&mem);
     let res = h.resource();
     let parent = h.child_job([NONE; 6]);
-    let s = nr::JOB_SET_IO_LIMITS;
-    assert_eq!(h.err(s, [0x999, 1, 1, 0, 0, 0]), Status::BadHandle);
-    assert_eq!(h.err(s, [res, 1, 1, 0, 0, 0]), Status::WrongType);
-    let weak = h.narrow(parent, Rights(Rights::JOB.0 & !Rights::SET_LIMITS.0));
-    assert_eq!(h.err(s, [weak, 1, 1, 0, 0, 0]), Status::AccessDenied);
+    assert_eq!(h.set_io_limits(0x999, 1, 1), Status::BadHandle);
+    assert_eq!(h.set_io_limits(res, 1, 1), Status::WrongType);
+    let weak = h.narrow(
+        parent,
+        Rights(Rights::JOB.0 & !JobRights::SET_LIMITS.bits()),
+    );
+    assert_eq!(h.set_io_limits(weak, 1, 1), Status::AccessDenied);
     // no default: unlimited until set
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(NONE))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 13, 0, 0, 0, 0]),
-        (Some(0), Some(NONE))
-    );
-    h.ok(s, [parent, 8, 3, 0, 0, 0]);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 13, 0, 0, 0, 0]),
-        (Some(0), Some(3))
-    );
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(NONE)));
+    assert_eq!(h.w.job_pair(parent, 13), (Some(0), Some(NONE)));
+    assert_eq!(h.set_io_limits(parent, 8, 3), Status::Ok);
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(8)));
+    assert_eq!(h.w.job_pair(parent, 13), (Some(0), Some(3)));
     // a child inherits the smaller cap and cannot exceed it
     let bytes: Vec<u8> = [NONE; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
     h.w.poke(BASE, &bytes);
-    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap();
-    h.ok(s, [child, 100, NONE, 0, 0, 0]);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(0), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 13, 0, 0, 0, 0]),
-        (Some(0), Some(3))
-    );
+    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.set_io_limits(child, 100, NONE), Status::Ok);
+    assert_eq!(h.w.job_pair(child, 12), (Some(0), Some(8)));
+    assert_eq!(h.w.job_pair(child, 13), (Some(0), Some(3)));
     let d = h
         .ok(nr::IODOMAIN_CREATE, [res, 20, child, 0, 0, 0])
         .0
@@ -693,27 +684,18 @@ fn job_set_io_limits_and_job_info() {
     let v = h.dma(res, 9);
     assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 9, RW, 0]), Status::Quota);
     h.map(d, v, 0, 5, RW);
+    assert_eq!(h.w.job_pair(child, 12), (Some(5), Some(8)));
     assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(5), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
+        h.w.job_pair(parent, 12),
         (Some(5), Some(8)),
         "counted on the ancestors"
     );
     // a new limit below the usage is not an error; later charges fail
-    h.ok(s, [parent, 2, 3, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(parent, 2, 3), Status::Ok);
     assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 1, RW, 0]), Status::Quota);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(5), Some(2))
-    );
+    assert_eq!(h.w.job_pair(child, 12), (Some(5), Some(2)));
     h.close(d);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(2))
-    );
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(2)));
 }
 
 /// 7.4: a device that faults the moment it is attached (a device a killed supervisor left running, 10.3), before the call has made
@@ -859,7 +841,7 @@ fn offline(h: &mut Host<'_>, f: u16) -> bool {
 }
 
 fn vector_usage(h: &mut Host<'_>, job: u64) -> (Option<u64>, Option<u64>) {
-    h.ok(nr::JOB_INFO, [job, 13, 0, 0, 0, 0])
+    h.w.job_pair(job, 13)
 }
 
 /// The state every vector test ends in: no route, no identity, no file frame, no charge left behind (the leak oracle of 8.3).
@@ -894,7 +876,10 @@ fn iodomain_grant_vector_rows() {
         Status::AccessDenied,
         "a driver's handle cannot grant"
     );
-    let all_but = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_GRANT.0));
+    let all_but = h.narrow(
+        d,
+        Rights(Rights::IODOMAIN.0 & !DomainRights::IO_GRANT.bits()),
+    );
     assert_eq!(h.err(g, [all_but, 0, 0, 0, 0, 0]), Status::AccessDenied);
     for bad in [256, 1 << 16, 1 << 32, u64::MAX] {
         assert_eq!(h.err(g, [d, bad, 0, 0, 0, 0]), Status::InvalidArgs, "{bad}");
@@ -1100,8 +1085,8 @@ fn revoke_stops_the_vector_and_gives_everything_back() {
     assert_eq!(vector_usage(&mut h, job).0, Some(0));
     assert_eq!(
         h.kernel_bytes(j),
-        0,
-        "the domain's bytes and its files', all given back"
+        3 * kcore::ipc::OBJECT_BYTES,
+        "the domain's bytes and its files' given back: what is left is the objects of the domain and of the two interrupts whose handles are still open (`y`, `x3`), charged to the job the domain's call named (AC4)"
     );
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x3, 0, 0, 0, 0, 0]),
@@ -1125,10 +1110,10 @@ fn the_vector_limit_is_hierarchical_and_a_refusal_charges_nothing() {
     let free_ids = h.ids.free_total();
     let res = h.resource();
     let parent = h.child_job([NONE; 6]);
-    h.ok(nr::JOB_SET_IO_LIMITS, [parent, NONE, 2, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(parent, NONE, 2), Status::Ok);
     let bytes: Vec<u8> = [NONE; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
     h.w.poke(BASE, &bytes);
-    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap();
+    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
     let a = h
         .ok(nr::IODOMAIN_CREATE, [res, 14, child, 0, 0, 0])
         .0
@@ -1338,4 +1323,125 @@ fn a_vector_leaked_by_a_fence_timeout_is_disabled() {
         Status::BadState,
         "and cannot be armed again"
     );
+}
+
+// ---- AC4: the device-domain calls name the job they charge, and a job's policy may deny a kind --------------------------------------------------------
+
+/// A child job of the root made with a limits record whose creation-policy word is `deny` (`job_create`'s whole record, 13 words), as a MANAGE handle.
+fn policy_job(h: &mut Host<'_>, deny: u64) -> u64 {
+    let root = h.root_job(Rights::JOB);
+    let mut words = vec![NONE; 8];
+    words.extend([0, 0, 0, 0, deny]);
+    let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    h.w.poke(BASE, &bytes);
+    h.ok(nr::JOB_CREATE, [root, BASE, 104, 0, 0, 0]).0.unwrap()
+}
+
+fn objects(h: &Host<'_>, job: JobId) -> u64 {
+    h.w.jobs.usage(job).unwrap().get(Resource::Objects)
+}
+
+#[test]
+fn the_device_domain_calls_charge_the_named_job_and_honour_its_policy() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    // the caller is in a job of its own, so that what it is not charged can be told from what the named job is
+    let me =
+        h.w.jobs
+            .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+            .unwrap();
+    h.w.job = me;
+    let (free, denies) = (
+        policy_job(&mut h, 0),
+        policy_job(
+            &mut h,
+            abi::deny::DEVICE_DOMAIN | abi::deny::VMO | abi::deny::INTERRUPT,
+        ),
+    );
+    let (jf, jd) = (h.job_of(free), h.job_of(denies));
+    // the VMO and the domain are charged to the job the call names, object and memory alike, and not to the caller's job
+    let (mine, theirs) = (objects(&h, me), objects(&h, jf));
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, 1, free, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        objects(&h, jf),
+        theirs + 1,
+        "the DMA VMO's object is the named job's"
+    );
+    assert_eq!(objects(&h, me), mine, "and not the caller's");
+    assert_eq!(h.w.jobs.usage(jf).unwrap().get(Resource::Pages), 1);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 1, free, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        objects(&h, jf),
+        theirs + 2,
+        "the domain's object is the named job's"
+    );
+    assert_eq!(objects(&h, me), mine);
+    let _ = (v, d);
+    // job 0 is the caller's own
+    let v0 = h.ok(nr::VMO_CREATE_DMA_IN, [res, 1, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(
+        objects(&h, me),
+        mine + 1,
+        "job 0 charges the caller's own job"
+    );
+    let _ = v0;
+    // a denied kind: ACCESS_DENIED with nothing charged or made
+    let snapshot = |h: &Host<'_>| {
+        (
+            h.w.jobs.usage(JobId::ROOT).unwrap(),
+            h.w.jobs.usage(jd).unwrap(),
+            h.w.objs.live(),
+            h.w.jobs.kernel_frames(),
+        )
+    };
+    let before = snapshot(&h);
+    assert_eq!(
+        h.err(nr::VMO_CREATE_DMA_IN, [res, 1, denies, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        h.err(nr::IODOMAIN_CREATE, [res, 2, denies, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        snapshot(&h),
+        before,
+        "a denied create charged and made nothing"
+    );
+    // and the device is free: the refused create did not claim it
+    h.domain(res, 2);
+    // a domain whose job forbids interrupts cannot grant a vector: the interrupt would be charged there
+    let d2 = h
+        .ok(nr::IODOMAIN_CREATE, [res, 3, free, 0, 0, 0])
+        .0
+        .unwrap();
+    let only = policy_job(&mut h, abi::deny::INTERRUPT);
+    let d3 = h
+        .ok(nr::IODOMAIN_CREATE, [res, 4, only, 0, 0, 0])
+        .0
+        .unwrap();
+    let jo = h.job_of(only);
+    let before = (h.w.jobs.usage(jo).unwrap(), h.w.objs.live());
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d3, 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!((h.w.jobs.usage(jo).unwrap(), h.w.objs.live()), before);
+    let jfree = h.job_of(free);
+    let (mine, theirs) = (objects(&h, me), objects(&h, jfree));
+    let (x, _) = h.grant(d2, 0);
+    assert!(x != 0, "the other domain's job allows it");
+    assert_eq!(
+        objects(&h, jfree),
+        theirs + 1,
+        "the interrupt object is charged to the domain's job"
+    );
+    assert_eq!(objects(&h, me), mine, "and not to the caller's");
 }

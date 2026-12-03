@@ -3,7 +3,7 @@
 //! pair that a *client* creates and hands to a *server*, and they print the numbers the owner decides on (`##PROTO`).
 //!
 //! The "client" and the "server" are children running the socket hand (`crash.rs` behaviour 70) in jobs of their own, so
-//! the jobs' ledgers (`job_info`, selector 5: IPC bytes) show who is charged. Where the test needs the server to be the
+//! the jobs' ledgers (`object_get_info`'s JOB topic, selector 5: IPC bytes) show who is charged. Where the test needs the server to be the
 //! program under test (the stack's side of a stream), the suite process itself plays the server, in the root job.
 use super::*;
 #[path = "storm_pattern.rs"]
@@ -87,7 +87,7 @@ impl Hand {
 }
 
 fn ipc_used(j: u64) -> Result<u64, Detail> {
-    Ok(job_use(j, 5)?.0)
+    Ok(job_use(j, R::IpcBytes)?.0)
 }
 
 const KIB: u64 = 1024;
@@ -146,7 +146,7 @@ fn charged_to(client_creates: bool) -> Outcome {
         "the bytes queued toward the closed end were freed ({u})"
     );
     creator.finish_ref();
-    job_is(creator_job, 5, 0).or_else(|_| {
+    job_is(creator_job, R::IpcBytes, 0).or_else(|_| {
         // (a few hundred bytes of channel messages may linger a moment; the bound is what matters)
         let u = ipc_used(creator_job)?;
         ensure!(u <= 8 * KIB, "the creator's job ledger came back: {u}");
@@ -464,8 +464,8 @@ pub fn a_dead_client_frees_everything() -> Outcome {
     sys::handle_close(end);
     sys::handle_close(hand.proc);
     sys::handle_close(hand.ch);
-    job_settled(j, 5, 0)?;
-    job_settled(j, 4, 0)?;
+    job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -569,7 +569,7 @@ pub fn a_kill_storm_on_a_stream_loses_no_range() -> Outcome {
         sys::handle_close(hand.proc);
         sys::handle_close(hand.ch);
     }
-    job_settled(j, 5, 0)?;
+    job_settled(j, R::IpcBytes, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -768,8 +768,8 @@ pub fn a_kill_storm_on_a_channel_loses_no_message() -> Outcome {
         sys::handle_close(hand.proc);
         sys::handle_close(hand.ch);
     }
-    job_settled(j, 5, 0)?;
-    job_settled(j, 4, 0)?;
+    job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -814,7 +814,7 @@ impl Held {
         if bound.status != 0 {
             return Err(Refuse::NotBindable);
         }
-        let info = sys::object_info(h);
+        let info = sys::koids(h);
         let (koid, peer) = (info.a1 as u64, info.a2 as u64);
         if self
             .0

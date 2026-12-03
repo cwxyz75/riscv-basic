@@ -1616,3 +1616,52 @@ Section 4.9 (Authority over priority). `job_set_sched` takes `max_prio` from **1
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-01, answering Q-PXM and Q-RCL one question at a time: "Yes, (a)" and the like, and "that's all fine for now" to Q-RCL Q3, after the owner's statement that "we should be able to use swap, although it should not be required"); an agent may not amend a spec without it.**
 
 Section 3.3 and 3.10. A page's place on swap is a slot in its family's page index and is guarded by the family's `VMO` lock, so **no lock class is added** for swap. The write-out and the read-back wait holding no lock (KERNEL-V1-SPEC 4.4, PG1); a pinned frame's count is part of the frame database's records under `FRAME`. Write-out and aging shootdowns are downgrades and removals in the existing unmap batch (3.10, TLB2). If building it shows a slot map that cannot live under the family lock, the leaf class it needs is a further amendment by the owner.
+
+## Amendment of 2026-12-03 (abi-coherence AC2, OD257): process MANAGE is split into per-kind process rights
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: the rights layout of bits 0 to 15 generic and 16 to 30 per kind, and the split of process MANAGE, T5, OD159).** **`thread_spawn`** (section 4 and the call's entry, "Rights: MANAGE on `process`") needs **THREADS on the process** handle, not MANAGE; its error "ACCESS_DENIED (no MANAGE; ...)" reads "no THREADS". The table that names MANAGE for the process calls reads MAP_INTO for map, unmap and protect, START for start, THREADS for thread_spawn, KILL for kill and SUSPEND for suspend and resume. MANAGE on a **thread** (set_sched, interrupt, suspend, read and write state) and on a **job** is unchanged. The handle `process_self` returns carries THREADS (so a program may spawn threads into itself); see KERNEL-V1-SPEC's amendment of this date.
+
+## Amendment of 2026-12-03 (abi-coherence AC3, OD258): `thread_spawn`'s record is a versioned `(ptr, size)` record
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: Q6 (a), records as `(ptr, size)`, and "All approved" for the spec amendments).** **`thread_spawn`** (section 5, the call's entry, "`args` points to a 64-byte record") becomes **`thread_spawn(process, args, size)`**: `args` and `size` are a versioned record under the convention of SYSCALLS.md, "Versioned records". The record is the entry's fields at offsets 0 to 55 (entry, argument, `tp`, stack bytes, guard bytes, priority and flags, stack pointer), **56 bytes in its first and only version**; the reserved word at offset 56 is gone. A `size` below 56 or above 4096 is INVALID_ARGS, a bad pointer is INVALID_ARGS, a non-zero byte past the 56 is NOT_SUPPORTED, and a longer record with a zero tail is read as the 56. The record is read before the handle (as the entry's error order already says), and a refused call changes nothing.
+
+## Amendment of 2026-12-03 (abi-coherence AC5, OD260): `job_info` and `thread_info` are topics of `object_get_info` — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+`job_info` and `thread_info` are gone (no stub, their numbers free); a job's and a thread's readings are the JOB and THREAD topics of the one
+introspection call, `object_get_info(handle, topic, buffer, size)` (SYSCALLS.md; KERNEL-V1-SPEC, amendment of the same date). So:
+
+1. **Section 4.9 (line ~815), "readable by `job_info`"**, reads "readable through the JOB topic of `object_get_info`" (its fields `max_prio`,
+   `rt_budget` and `cpu_weight`).
+2. **Section 5.1's table (line ~899), the row Join, "`object_wait(handle, TERMINATED, deadline)` then `thread_info`"**, reads "then the THREAD
+   topic of `object_get_info`" (its `state` ENDED and its `exit_code`).
+3. **Section 5.10 (line ~1019), "three new `job_info` selectors"**, reads "three fields of the JOB topic of `object_get_info`" (`max_prio` and
+   `rt_budget`, `rt_used`, `cpu_ns`).
+4. **Section 8.4, `job_set_sched` (line ~1327), "`job_info` gains selectors 6 (`max_prio`), 7 (RT time used this window, budget), 8 (CPU
+   nanoseconds used by the job's subtree, 0)"**, reads: the JOB topic of `object_get_info` reports them (`max_prio`, `rt_budget`, `cpu_weight`;
+   `rt_used`, the RT time used this window; `cpu_ns`, the CPU nanoseconds used by the job's subtree).
+
+## Amendment 2026-12-03: the other mentions of `thread_get_sched` and `job_info` (abi-coherence AC5 sweep; OD260, Q-AC5-SPECS) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+`thread_get_sched` is gone (no stub; its number, 66, is free), as `job_info` and `thread_info` are (the AC5 amendment above). A thread's scheduling
+reading is the THREAD topic of `object_get_info(thread, THREAD, buffer, size)`: the words `tid`, `base_priority`, `effective_priority` and
+`sched_flags`, beside `state`, `exit_code` and `cpu_ns` (SYSCALLS.md, `object_get_info`). Handle 0 names the calling thread and needs no right; a
+thread handle needs INSPECT. The AC5 amendment above did not list the following lines, which this one completes:
+
+1. **Section 4.10 (line ~838), "At every switch, timer event and `thread_get_sched` on a running thread, `ran = now - cur.started` is added"**
+   reads "At every switch, every timer event and every reading of CPU time through `object_get_info` (its THREAD, PROCESS and JOB topics, which
+   charge the calling hart's running thread before they read), `ran = now - cur.started` is added".
+2. **Section 4.10 (line ~844), "`job_info` sums a subtree on demand"** reads "the JOB topic of `object_get_info` sums a subtree on demand (its
+   `cpu_ns`)".
+3. **Section 5.1's table (line ~896), the row Identify, "`thread_get_sched(0)` -> sched, tid" with the note "`sched` packs base priority, flags and
+   effective priority"**, reads "`object_get_info(0, THREAD, buffer, size)` -> the THREAD record", with the note "the record carries `tid`,
+   `base_priority`, `effective_priority` and `sched_flags` as words of their own". "A thread also starts with its tid in `a1`" stands.
+4. **Section 5.10 (line ~1017), "`thread_get_sched` (66)"** is struck from the surface this adds: its readings are the THREAD topic of
+   `object_get_info`. The count in the same paragraph (line ~1020, "65 after this") is one fewer for it; SYSCALLS.md holds the table.
+5. **Section 7.1's table (line ~1123), row 8, "`thread_set_sched`, `thread_get_sched`"** reads "`thread_set_sched` and the scheduling words of
+   `object_get_info`'s THREAD topic".
+6. **Section 8.4, the entry `thread_get_sched(thread) -> status, sched, tid` (lines ~1306 to 1310)** is withdrawn. Its reading is the THREAD topic
+   of `object_get_info`, with that call's rights (INSPECT on a thread handle, none for handle 0, the caller) and its errors (SYSCALLS.md).

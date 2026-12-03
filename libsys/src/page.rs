@@ -1,9 +1,9 @@
-//! The data page (read-only for programs, written by the kernel): eight little-endian `u64` words at the start of the library's second segment.
+//! The data page (read-only for programs, written by the kernel): ten little-endian `u64` words at the start of the library's second segment.
 
 /// The page's size.
 pub const SIZE: usize = 4096;
 
-/// Word 0: the version of the layout and the call set (`ABI`).
+/// Word 0: the ABI major version (`ABI`): the layout of this page and the meaning of every call. A program runs only on the same major (P10).
 pub const ABI_VERSION: usize = 0;
 /// Word 1: `ns = (ticks * mult) >> shift` for the `time` counter.
 pub const TIME_MULT: usize = 1;
@@ -21,18 +21,25 @@ pub const HARTS_ONLINE: usize = 6;
 pub const FLAGS: usize = 7;
 /// Word 8: the `time` counter's value at the clock's zero (boot): `clock_get` is `((time - TIME_BASE) * TIME_MULT) >> TIME_SHIFT`.
 pub const TIME_BASE: usize = 8;
+/// Word 9: the ABI minor version (`ABI_MINOR`): additions since the major; a program runs on a kernel whose minor is at least its own (P10, AC1b).
+pub const ABI_MINOR_WORD: usize = 9;
 /// How many words are defined.
-pub const WORDS: usize = 9;
+pub const WORDS: usize = 10;
 
-/// The version the kernel writes in word 0 (AB9 gives the numbering its rules): 2 since the limits record of `job_create` and `job_set_limits` gained
+/// The major version the kernel writes in word 0 (AB9 gave the numbering its rules; AC1b made the number a major and a minor, `abi::version`, the one source of both): 2 since the limits record of `job_create` and `job_set_limits` gained
 /// its kernel-bytes word (OD213 (8), T254); 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no permissions (a guard
-/// page) (T306); 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT (OD213 (6), T307); 5 since `process_clone_handles` and the `WRITABLE` flag of `vmo_create_child` (OD235 (2), (5), T315); 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, and a VMO with children may grow (OD241, T326); 7 since `process_start`'s `NO_BOOTSTRAP` feature bit (OD238); 8 since the limits record's large-pages word and `vmo_create`'s `LARGE` flag (OD235 (6), T318); 9 since `memory_pressure_create` and the pressure object's signals (OD236 (4), T320); 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15 (OD253, T323); 11 since `swap_attach` and `swap_done` (OD254, T324).
-pub const ABI: u64 = 11;
+/// page) (T306); 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT (OD213 (6), T307); 5 since `process_clone_handles` and the `WRITABLE` flag of `vmo_create_child` (OD235 (2), (5), T315); 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, and a VMO with children may grow (OD241, T326); 7 since `process_start`'s `NO_BOOTSTRAP` feature bit (OD238); 8 since the limits record's large-pages word and `vmo_create`'s `LARGE` flag (OD235 (6), T318); 9 since `memory_pressure_create` and the pressure object's signals (OD236 (4), T320); 10 since `resource_swap`, `job_set_nonpaged` and the JOB topic's NONPAGED (OD253, T323); 11 since `swap_attach` and `swap_done` (OD254, T324); 12 since the root job, resource and debug handles arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs are gone (AC1); 13 since the data page has a minor word, `sys_abi_version` returns it in `a2`, and every program carries its version pair in an ELF note, which the loaders check (AC1b); 14 since the rights are two ranges, generic and per kind (AC2); 15 since the records are versioned `(ptr, size)` records (AC3); 16 since every creating call names the job it charges and a job has a creation-policy mask (AC4); 17 since `object_get_info` replaced `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched` (AC5); 18 since the status RETRY (-16) took SHOULD_WAIT's "try again" meanings and the calls bounded their work (KW1: `process_clone_handles`, `vmo_create_physical` and the pager range calls gained limits and `port_bind` checks the system-wide budget, AC6 and AC7).
+pub const ABI: u64 = abi::version::MAJOR as u64;
+/// The minor version the kernel writes in word 9 (`abi::version::MINOR`).
+pub const ABI_MINOR: u64 = abi::version::MINOR as u64;
 
 /// What the kernel puts in the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Page {
+    /// The ABI major.
     pub abi_version: u64,
+    /// The ABI minor.
+    pub abi_minor: u64,
     pub time_mult: u64,
     pub time_shift: u64,
     pub page_size: u64,
@@ -56,6 +63,7 @@ impl Page {
             self.harts_online,
             self.flags,
             self.time_base,
+            self.abi_minor,
         ];
         let mut out = [0u8; WORDS * 8];
         for (i, w) in words.iter().enumerate() {
@@ -80,6 +88,7 @@ impl Page {
             harts_online: w(HARTS_ONLINE)?,
             flags: w(FLAGS)?,
             time_base: w(TIME_BASE)?,
+            abi_minor: w(ABI_MINOR_WORD)?,
         })
     }
 }

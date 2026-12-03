@@ -63,6 +63,19 @@ pub fn app_main() -> i32 {
             // exit normally with a chosen code
             return 42;
         }
+        85 => {
+            // AC4: the program runs in a job whose creation policy denies channels and sockets (and not ports): its own job is job 0, and the policy binds it;
+            // exit code 0 when channel_create and socket_create are refused with ACCESS_DENIED and port_create is made
+            let denied = rt::abi::status::Status::AccessDenied as i32;
+            let c = rt::sys::channel_create();
+            let k = rt::sys::socket_create();
+            let p = rt::sys::port_create();
+            let ok = c.status == denied
+                && k.status == denied
+                && p.status == 0
+                && rt::sys::channel_create_in(0).status == denied;
+            return i32::from(!ok);
+        }
         84 => {
             // AB8: a system call from the program's own text, not from the system library: an illegal instruction (the process ends with
             // -1002); were it let through, the process would exit with 5
@@ -72,12 +85,17 @@ pub fn app_main() -> i32 {
             };
         }
         83 => {
-            // HD4: a program started with no startup message has no debug resource, and is not privileged: it can neither write a verdict
-            // line to the console nor ask for the resource (exit code 0: both refused as they should be)
+            // HD4: a program started with no startup message has no debug resource: it cannot write a verdict line to the console, and no
+            // call gives it one (AC1; exit code 0: the write is refused as it should be)
             let w = rt::sys::debug_write(b"##TEST forged_by_a_confined_child PASS");
-            let r = rt::sys::debug_root();
+            // and what it does hold, its bootstrap channel, is no root of any kind
+            let b = rt::BOOTSTRAP;
+            let wrong = rt::abi::status::Status::WrongType as i32;
             let ok = w.status == rt::abi::status::Status::BadHandle as i32
-                && r.status == rt::abi::status::Status::AccessDenied as i32;
+                && rt::sys::job_usage(b, rt::sys::Reading::Processes).status == wrong
+                && rt::sys::resource_dtb(b).status == wrong
+                && rt::syscall(rt::abi::syscall::DEBUG_STAT, [b as usize, 0, 0, 0, 0, 0]).status
+                    == wrong;
             return i32::from(!ok);
         }
         10 => {
@@ -179,7 +197,7 @@ pub fn app_main() -> i32 {
             // exits with 6, the last thread's code and so the process's
             let h = spawn(thread_exit_four, 0);
             let r = rt::sys::object_wait(h, rt::abi::signals::TERMINATED, u64::MAX);
-            if r.status != 0 || rt::sys::thread_info(h).a1 != 4 {
+            if r.status != 0 || rt::sys::thread_exit_code(h).a1 != 4 {
                 return 100;
             }
             rt::sys::thread_exit(6);
@@ -392,7 +410,7 @@ pub fn app_main() -> i32 {
             }
         }
         // T294: the kernel memory one kind of record costs. Make threads (104), VMOs (105) or mappings (106) until the job says no, then stay
-        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (`job_info` 8).
+        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (the JOB topic's kernel bytes).
         104 => {
             extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
                 static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -589,9 +607,9 @@ pub fn app_main() -> i32 {
                 if rd != 0 {
                     return 40 + rd.unsigned_abs() as i32;
                 }
-                // (SHOULD_WAIT: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
+                // (RETRY: another worker's decommit of the same VMO is under way, the control's case; the next round tries again)
                 let d = rt::sys::vmo_decommit(v, 0, PAGES * 4096).status;
-                if d != 0 && d != rt::abi::status::Status::ShouldWait as i32 {
+                if d != 0 && d != rt::abi::status::Status::Retry as i32 {
                     return 70 + d.unsigned_abs() as i32;
                 }
                 n = n.wrapping_add(1);
@@ -648,11 +666,12 @@ pub fn app_main() -> i32 {
             }
         }
         31 => {
-            // S4.5: no ambient authority over jobs. Bit 0: `job_root` is refused; bit 1: a job
+            // S4.5: no ambient authority over jobs. Bit 0: this program holds no root handle (AC1: it was started with no startup message,
+            // and there is no call that makes one); bit 1: a job
             // handle made up from nothing is refused; bit 2: a process cannot be made when the
             // job allows none beyond this one (the parent sets processes = 1).
             let mut code = 0;
-            if rt::sys::job_root().status == -3 {
+            if rt::roots::job().status == rt::abi::status::Status::BadHandle as i32 {
                 code |= 1;
             }
             if rt::sys::job_create(
@@ -679,10 +698,10 @@ pub fn app_main() -> i32 {
             return code;
         }
         50 => {
-            // S6a: no ambient device authority. Bit 0: `resource_root` is refused; bit 1: made-up
+            // S6a: no ambient device authority. Bit 0: this program holds no root resource (AC1); bit 1: made-up
             // handles mint nothing; bit 2: neither does an event (a wrong object).
             let mut code = 0;
-            if rt::sys::resource_root().status == -3 {
+            if rt::roots::resource().status == rt::abi::status::Status::BadHandle as i32 {
                 code |= 1;
             }
             // (the RTC's page is a device window; `vmo_create_dma_in` is the DMA call since IOMMU12)
@@ -851,7 +870,7 @@ pub fn app_main() -> i32 {
             if rt::sys::thread_set_sched(0, 12, 0).status != 0 {
                 return 2;
             }
-            let got = rt::sys::thread_get_sched(0);
+            let got = rt::sys::thread_sched(0);
             if got.status != 0 || got.a1 & 0xff != 12 || (got.a1 >> 16) & 0xff != 12 {
                 return 3;
             }
@@ -867,7 +886,7 @@ pub fn app_main() -> i32 {
             rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
             let mut b = [0u8; 1];
             rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
-            return (rt::sys::thread_get_sched(0).a1 & 0xff) as i32;
+            return (rt::sys::thread_sched(0).a1 & 0xff) as i32;
         }
         // 68: spawn three threads that sleep for ever, then (mode in the high bits) exit, fault or wait to be killed:
         // everything the process held, spawned stacks included, must come back (review 2026-11-15, finding 1).
@@ -1004,8 +1023,8 @@ pub fn app_main() -> i32 {
 
 /// IOMMU12, the hostile-driver matrix: a driver process that holds exactly the handles it is sent (a device claim's, in the driver's
 /// job) and makes the calls the suite asks for with them, nothing of its own. The first message carries the handles; the reply is
-/// their numbers here (8 bytes each). Then each request is eight words: an operation (0 a system call by number, 1 the library's
-/// `sys_vmo_phys_addr`, 2 its two-argument `sys_vmo_create_dma`, 3 map one of its handles into itself anywhere (handle, offset,
+/// their numbers here (8 bytes each). Then each request is eight words: an operation (0 a system call by number, 1 and 2 are gone with the
+/// two old DMA calls (AC1), 3 map one of its handles into itself anywhere (handle, offset,
 /// bytes, permissions; `a1` the address), 4 a store to its own memory or device mapping (address, width 1, 2, 4 or 8, value), 5 a load
 /// (address, width; `a1` the value), anything else exit), the number and six arguments; the reply is three words, the status
 /// (sign-extended), `a1` and `a2`. A closed channel ends it too. With 3 to 5 it drives its device itself: it writes the descriptors
@@ -1052,8 +1071,6 @@ fn hostile_driver() -> i32 {
         let args = [w(2), w(3), w(4), w(5), w(6), w(7)].map(|a| a as usize);
         let r = match w(0) {
             0 => rt::syscall(w(1) as usize, args),
-            1 => rt::sys::vmo_phys_addr(w(2)),
-            2 => rt::sys::vmo_create_dma(w(2), w(3)),
             3 => {
                 let me = rt::sys::process_self();
                 if me.status != 0 {
@@ -1359,6 +1376,10 @@ extern "C" fn ro_reader(_id: usize) -> ! {
 /// machine when the space ran on two. Exit code 0, or the number of the check that failed. QEMU drops its translations at every `satp` write, so this shows
 /// the paths run and fence the right number of harts, not that they fence enough (the host models do that).
 fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
+    // AC1: the kernel sends this program a debug resource (the counters below are read with it)
+    if let Ok(env) = rt::startup::read() {
+        rt::roots::take_from(&env);
+    }
     let me = rt::sys::process_self().a1 as u64;
     // (one unmap of a mapped, touched page; the sets and the count around it)
     let one_unmap = |tag: i32| -> Result<(u64, u64, u64, u64), i32> {
@@ -1746,6 +1767,10 @@ extern "C" fn churn_worker(slot: usize) -> ! {
 /// Random object, memory and thread churn from one process (several of them run at once on
 /// different harts); every call must behave. Exit code 0, or 100 + the operation that failed.
 fn churn(seed: u64) -> i32 {
+    // AC1: the kernel hands this program the root job in a startup message (the job churn below makes its jobs under it)
+    if let Ok(env) = rt::startup::read() {
+        rt::roots::take_from(&env);
+    }
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut rnd = move |n: u64| {
         x ^= x << 13;
@@ -1894,7 +1919,7 @@ fn churn(seed: u64) -> i32 {
 /// committed pages mapped, ended by `how` (0: `process_kill`, 1: closing the handle, 2: `job_kill`). 0, or 1700 + the step that failed
 /// (1750 + the status of the map that failed).
 fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
-    let root = rt::sys::job_root();
+    let root = rt::roots::job();
     if root.status != 0 {
         return 1700;
     }
@@ -2793,8 +2818,8 @@ fn replace_while_siblings_read() -> i32 {
                 R_PAGES * 4096,
                 1 | rt::abi::map_flags::REPLACE,
             );
-            // (SHOULD_WAIT: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
-            if r.status != rt::abi::status::Status::ShouldWait.code() {
+            // (RETRY: the workers faulted the old pages back in faster than the call could clear them; nothing changed, so again)
+            if r.status != rt::abi::status::Status::Retry.code() {
                 break r;
             }
             rt::sys::thread_yield();
@@ -2845,7 +2870,7 @@ fn file_mapper() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_get_size(v).a1 as u64;
+    let size = rt::sys::vmo_size(v).a1 as u64;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
     let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
@@ -2938,7 +2963,7 @@ fn swap_backend() -> i32 {
     let mut cell: alloc_free::Cells = alloc_free::Cells::new(slots);
     // (the window is mapped, and the pages are copied with plain loads and stores: a `vmo_read` or `vmo_write` of a page takes a frame of the kernel's heap for its
     // copy, which a machine at its floor of frames may refuse: the service that makes the room must not need any)
-    let size = rt::sys::vmo_get_size(window).a1 as u64;
+    let size = rt::sys::vmo_size(window).a1 as u64;
     let me = rt::sys::process_self().a1 as u64;
     let mapped = rt::sys::process_map_anywhere(me, window, 0, size, 3);
     if mapped.status != 0 {

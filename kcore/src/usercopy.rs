@@ -52,7 +52,7 @@ fn resolve<M: PhysMem>(
 
 /// The status a user copy reports for a fault the walk could not resolve (OD161; SYSCALLS.md, "Copying from and to user memory", whose
 /// table `kcore/tests/usercopy_status.rs` checks this against). A bad address is the status the caller would have met touching the memory
-/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), SHOULD_WAIT only a page a pager owes. Every arm is
+/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), RETRY only a page a pager owes (it has been waited for when the call returns: AC6). Every arm is
 /// named: a new kind of fault must be given its status here, deliberately.
 pub fn fault_status(e: &FaultError) -> Status {
     match e {
@@ -69,7 +69,7 @@ pub fn fault_status(e: &FaultError) -> Status {
         // (OD188) the VMO's job, or one above it, is at its page or kernel-byte limit
         FaultError::Quota => Status::Quota,
         // (MM9) the page is not supplied yet: the kernel asks the pager, waits, and the call answers "try again"
-        FaultError::NeedPager(_) => Status::ShouldWait,
+        FaultError::NeedPager(_) => Status::Retry,
         // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
         FaultError::Uncommitted => Status::InvalidArgs,
     }
@@ -222,6 +222,75 @@ pub fn copy_from_user_in<M: PhysMem>(
         done += n;
     }
     Ok(out)
+}
+
+/// The largest versioned record a call may pass (SYSCALLS.md, "Versioned records", AC3, P6): a `size` above it is INVALID_ARGS.
+pub const VERSIONED_MAX: usize = 4096;
+
+/// Read a versioned `(ptr, size)` record (AC3, SYSCALLS.md "Versioned records"): the kernel knows the record at its first version (`min` bytes) up to
+/// its current one (`known` bytes). Returns exactly `known` bytes: the first `min(size, known)` are the caller's, the rest are zero, so every field
+/// added after the first version must mean "the behaviour from before it existed" when zero.
+///
+/// - `size` below `min` or above [`VERSIONED_MAX`]: INVALID_ARGS, before the pointer is looked at.
+/// - a bad pointer, anywhere in the `size` bytes: the status of the copy (INVALID_ARGS, OD161), whatever the record would have said.
+/// - a non-zero byte at or past `known` (a field a newer program set, which this kernel cannot honour): NOT_SUPPORTED.
+///
+/// The whole record is copied and checked here, before the caller has any effect: an error changes nothing. (Pure of the call: the pieces that
+/// decide are [`versioned_fit`] and [`versioned_finish`].)
+pub fn read_versioned_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    ptr: u64,
+    size: u64,
+    min: usize,
+    known: usize,
+) -> Result<Vec<u8>, Status> {
+    let len = versioned_fit(size, min)?;
+    let raw = copy_from_user_in(aspace, mem, ptr, len)?;
+    versioned_finish(raw, known)
+}
+
+/// `read_versioned_in` over the memory, objects and jobs separately (the host tests' and the simple callers' form).
+pub fn read_versioned<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mm: &mut Mm<M>,
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    ptr: u64,
+    size: u64,
+    (min, known): (usize, usize),
+) -> Result<Vec<u8>, Status> {
+    read_versioned_in(
+        aspace,
+        &mut crate::vmofam::Single::new(mm, vmos, jobs),
+        ptr,
+        size,
+        min,
+        known,
+    )
+}
+
+/// The length to copy for a record of `size` bytes whose first version is `min` bytes: INVALID_ARGS below `min` or above [`VERSIONED_MAX`].
+pub fn versioned_fit(size: u64, min: usize) -> Result<usize, Status> {
+    if size < min as u64 || size > VERSIONED_MAX as u64 {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(size as usize)
+}
+
+/// A record as the caller wrote it, `raw`, to the kernel's `known` bytes: a tail past `known` must be zero (NOT_SUPPORTED), and a short record is
+/// padded with zeros (NO_MEMORY if the room cannot be had).
+pub fn versioned_finish(mut raw: Vec<u8>, known: usize) -> Result<Vec<u8>, Status> {
+    if raw.get(known..).is_some_and(|t| t.iter().any(|&b| b != 0)) {
+        return Err(Status::NotSupported);
+    }
+    if raw.len() < known {
+        // (zero-extended: the room is asked for, so that a refusal is NO_MEMORY and the call's allocations are all fallible)
+        raw.try_reserve_exact(known.saturating_sub(raw.len()))
+            .map_err(|_| Status::NoMemory)?;
+    }
+    raw.resize(known, 0); // (longer: only zeros are dropped)
+    Ok(raw)
 }
 
 /// Write `data` at user address `va`. Every page is checked before the first byte is

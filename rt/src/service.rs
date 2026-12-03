@@ -259,7 +259,7 @@ impl<C> Core<C> {
         // Both ends of one channel must never be served at once: neither would ever see PEER_CLOSED, the
         // connections could not be reclaimed, and a reply sent on one end would be read back as a request
         // on the other (an endless exchange).
-        let info = sys::object_info(ch);
+        let info = sys::koids(ch);
         if info.status != 0 || (info.a2 != 0 && self.own.contains(&(info.a2 as u64))) {
             return None;
         }
@@ -345,7 +345,10 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, bytes.as_ptr(), bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => {
+            Some(Status::ShouldWait)
+            | Some(Status::Retry)
+            | Some(Status::NoMemory)
+            | Some(Status::Quota) => {
                 match self
                     .conns
                     .hold(&mut self.accounts, key, bytes, handle, sys::clock_get())
@@ -381,7 +384,10 @@ impl<C> Core<C> {
         let r = sys::channel_write(slot.ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         match r.status() {
             Some(Status::Ok) => Sent::Sent,
-            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota) => Sent::Held,
+            Some(Status::ShouldWait)
+            | Some(Status::Retry)
+            | Some(Status::NoMemory)
+            | Some(Status::Quota) => Sent::Held,
             _ => {
                 self.close_conn(key);
                 Sent::Closed
@@ -431,7 +437,10 @@ impl<C> Core<C> {
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => self.bind(key, ch, false),
-            Some(Status::ShouldWait) | Some(Status::NoMemory) | Some(Status::Quota)
+            Some(Status::ShouldWait)
+            | Some(Status::Retry)
+            | Some(Status::NoMemory)
+            | Some(Status::Quota)
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still full: keep it, with its first `since`
@@ -472,16 +481,26 @@ impl<C> Core<C> {
         }
         let ch = slot.ch;
         let mut hs = [0u64; svc_max_handles()];
-        let r = sys::channel_read(
-            ch,
-            self.rx.as_mut_ptr(),
-            self.rx.len(),
-            hs.as_mut_ptr(),
-            self.max_handles.min(hs.len()),
-        );
+        // (RETRY, AC6: nothing was taken, a page of the buffer a pager owed has come: read again now, a few times, then as if nothing were there; the
+        // message stays queued and the channel readable)
+        let mut tries = 0;
+        let r = loop {
+            let r = sys::channel_read(
+                ch,
+                self.rx.as_mut_ptr(),
+                self.rx.len(),
+                hs.as_mut_ptr(),
+                self.max_handles.min(hs.len()),
+            );
+            if r.status() == Some(Status::Retry) && tries < 8 {
+                tries += 1;
+                continue;
+            }
+            break r;
+        };
         match r.status() {
             Some(Status::Ok) => {}
-            Some(Status::ShouldWait) => return Read::Nothing,
+            Some(Status::ShouldWait) | Some(Status::Retry) => return Read::Nothing,
             // PEER_CLOSED ends the connection quietly; BUFFER_TOO_SMALL (a message with more handles than
             // any request may carry, or too many bytes) is a protocol violation, as is any other error
             Some(Status::PeerClosed) => {

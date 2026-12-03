@@ -1,9 +1,9 @@
 //! The VMO calls (TS3b): create, physical creation, size, commit, read and write. (The two-argument `vmo_create_dma` and `vmo_phys_addr`
-//! are retired, IOMMU-SPEC 4.8: their numbers are BAD_SYSCALL, and `vmo_create_dma_in` is in `iodomain`'s calls.)
+//! are gone, with their numbers (AC1, IOMMU-SPEC 4.8): `vmo_create_dma_in` is in `iodomain`'s calls.)
 
 use crate::{fail, Ctx, Reply};
 use abi::limits::MAX_MSG_BYTES;
-use abi::rights::Rights;
+use abi::rights::{Rights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
@@ -20,19 +20,34 @@ pub fn vmo_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::PAGER_CREATE_VMO => pager_create_vmo(a, c),
         nr::VMO_CREATE_PHYSICAL => vmo_create_physical(a, c),
         nr::VMO_COMMIT => vmo_commit(a, c),
-        nr::VMO_GET_SIZE => vmo_get_size(a, c),
         nr::VMO_READ | nr::VMO_WRITE => vmo_rw(n, a, c),
         _ => return None,
     };
     Some(r)
 }
 
-/// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to the caller's job; without them the VMO goes again.
+/// The job `value` names (0: the caller's own) as the payer of a new VMO, and whether its policy lets it make one (AC4).
+fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<kcore::job::JobId, Status> {
+    crate::payer_admit(
+        c.objs,
+        c.handles,
+        c.job,
+        c.mem.jobs(),
+        (value, abi::deny::VMO),
+    )
+}
+
+/// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `job`; without them the VMO goes again.
 #[inline(never)]
-fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights) -> Reply {
+fn vmo_publish<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    id: u64,
+    rights: Rights,
+    job: kcore::job::JobId,
+) -> Reply {
     let mut quota = ipc::Quota {
         jobs: c.mem.jobs(),
-        job: Some(c.job),
+        job: Some(job),
     };
     match ipc::vmo_object_create_with(c.objs, c.handles, id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
@@ -58,13 +73,9 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         return fail(Status::InvalidArgs);
     }
     let pages = a[0].div_ceil(4096);
-    let job = if a[1] == 0 {
-        c.job
-    } else {
-        match ipc::job_of(c.objs, c.handles, Handle(a[1]), Rights::MANAGE) {
-            Ok(j) => j,
-            Err(e) => return fail(e),
-        }
+    let job = match payer(c, a[1]) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
     };
     let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
     let id = match vmo_create_made(
@@ -82,7 +93,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     };
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
     let rights = if reserve {
-        Rights(Rights::VMO.0 | Rights::COMMIT.0)
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
     } else {
         Rights::VMO
     };
@@ -119,7 +130,7 @@ fn large_status(e: kcore::aspace::VmoError) -> Status {
 
 /// The rights of a LARGE VMO's handle: a VMO's, never RESIZE (it is never resized, decommitted or copied).
 fn large_rights() -> Rights {
-    Rights(Rights::VMO.0 & !Rights::RESIZE.0)
+    Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
 }
 
 /// `vmo_create` with LARGE (T318): a VMO of whole 2 MiB blocks, every block committed at once in contiguous frames. This runs the whole in one section (the
@@ -131,13 +142,9 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let job = if a[1] == 0 {
-        c.job
-    } else {
-        match ipc::job_of(c.objs, c.handles, Handle(a[1]), Rights::MANAGE) {
-            Ok(j) => j,
-            Err(e) => return fail(e),
-        }
+    let job = match payer(c, a[1]) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
     };
     let f = match c.mem.fresh() {
         Ok(f) => f,
@@ -178,11 +185,13 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
 ) -> Result<LargeMake, Status> {
     let pages = large_pages_of(a)?;
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let job = if a[1] == 0 {
-        caller.job
-    } else {
-        ipc::job_of(c.objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?
-    };
+    let job = crate::payer_admit(
+        c.objs,
+        &caller.handles,
+        caller.job,
+        c.mem.jobs(),
+        (a[1], abi::deny::VMO),
+    )?;
     let f = c.mem.fresh()?;
     f.vmos.reserve_one().map_err(|_| Status::NoMemory)?;
     let id = f
@@ -268,12 +277,17 @@ fn vmo_create_made<M: PhysMem>(
     Ok(id)
 }
 
-/// `pager_create_vmo(pager, key, bytes, flags)`: a VMO whose pages the pager supplies (MM9); the memory is charged to the caller's job. `flags` is
-/// `RESIZABLE` or 0 (OD248, T317): a resizable one can be grown and shrunk with `vmo_set_size`, by a handle with RESIZE.
+/// `pager_create_vmo(pager, key, bytes, flags, job)`: a VMO whose pages the pager supplies (MM9); the memory and the object are charged to the job `a[4]` names
+/// (a handle with MANAGE, or 0 for the caller's own, AC4). `flags` is `RESIZABLE` or 0 (OD248, T317): a resizable one can be grown and shrunk with
+/// `vmo_set_size`, by a handle with RESIZE. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let pager = match ipc::pager_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE) {
         Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let job = match ipc::payer_of(c.objs, c.handles, c.job, a[4]) {
+        Ok(j) => j,
         Err(e) => return fail(e),
     };
     if a[2] == 0
@@ -287,6 +301,9 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if c.mem.jobs().swap_is_area(pager) {
         return fail(Status::BadState);
     }
+    if let Err(e) = c.mem.jobs().admit(job, abi::deny::VMO) {
+        return fail(crate::job_status(e));
+    }
     let f = match c.mem.fresh() {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -296,22 +313,35 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     }
     let id = f
         .vmos
-        .create_pager_in(f.jobs, a[2] / 4096, c.job, pager, a[1]);
+        .create_pager_in(f.jobs, a[2] / 4096, job, pager, a[1]);
     if a[3] & abi::vmo_flags::RESIZABLE != 0 {
         f.vmos.set_resizable(id);
     }
-    vmo_publish(c, id, Rights::PAGER_VMO)
+    vmo_publish(c, id, Rights::PAGER_VMO, job)
 }
 
-/// `vmo_create_physical(resource, pa, bytes)`: a VMO over device memory inside one of the device windows (PL5).
+/// `vmo_create_physical(resource, pa, bytes, job)`: a VMO over device memory inside one of the device windows (PL5). The VMO's object (it has no pages to
+/// charge) is charged to the job `a[3]` names (AC4). The handles are checked in argument order (the resource, then the job), then the range (the window,
+/// then `MAX_PHYSICAL_PAGES`), then the policy.
 #[inline(never)]
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if let Err(e) = ipc::resource_of(c.objs, c.handles, Handle(a[0])) {
         return fail(e);
     }
+    let job = match ipc::payer_of(c.objs, c.handles, c.job, a[3]) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
     let (pa, bytes) = (a[1], a[2]);
     if !kcore::devwin::in_window(c.windows, pa, bytes) {
         return fail(Status::InvalidArgs);
+    }
+    // (KW1, AC7: the page index is built here a page at a time, so the range is capped, before the policy and any charge)
+    if bytes / 4096 > abi::limits::MAX_PHYSICAL_PAGES {
+        return fail(Status::TooBig);
+    }
+    if let Err(e) = c.mem.jobs().admit(job, abi::deny::VMO) {
+        return fail(crate::job_status(e));
     }
     let f = match c.mem.fresh() {
         Ok(f) => f,
@@ -322,9 +352,14 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     }
     let id = f.vmos.create_physical(f.jobs, pa >> 12, bytes >> 12);
     let rights = Rights(
-        Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0,
+        Rights::READ.0
+            | Rights::WRITE.0
+            | VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
     );
-    vmo_publish(c, id, rights)
+    vmo_publish(c, id, rights, job)
 }
 
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).
@@ -358,21 +393,8 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
     Some(if plain && !vmos.is_tracked(id) {
         Rights::WRITE
     } else {
-        Rights::COMMIT
+        VmoRights::COMMIT.rights()
     })
-}
-
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a VMO's size in bytes is below the user limit
-#[inline(never)]
-fn vmo_get_size<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let id = match ipc::vmo_of(c.objs, c.handles, Handle(a[0]), Rights::NONE) {
-        Ok(id) => id,
-        Err(e) => return fail(e),
-    };
-    match c.mem.fam(id).vmos.pages(id) {
-        Some(pages) => Ok((Some(pages * 4096), None)),
-        None => fail(Status::BadHandle),
-    }
 }
 
 #[inline(never)]
@@ -415,10 +437,10 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         Err(kcore::aspace::VmoError::Quota) => fail(Status::Quota),
         // (OD192) a RESERVE VMO's page that was never committed, written by the kernel for the caller: nothing is committed by a write
         Err(kcore::aspace::VmoError::NotCommitted) => fail(Status::BadState),
-        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says "try again"
-        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::ShouldWait),
+        // (MM9) a page of a pager's VMO that is not there: the kernel asks the pager and waits, then the call says RETRY
+        Err(kcore::aspace::VmoError::NeedPager) => fail(Status::Retry),
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
-        Err(kcore::aspace::VmoError::Busy) => fail(Status::ShouldWait),
+        Err(kcore::aspace::VmoError::Busy) => fail(Status::Retry),
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
         Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
         Err(_) => fail(Status::InvalidArgs),
@@ -485,7 +507,7 @@ fn vmo_write_bytes<M: PhysMem>(
     f.vmos
         .write(f.mm, f.jobs, id, offset, data)
         .map_err(|e| match e {
-            kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+            kcore::aspace::VmoError::NeedPager => Status::Retry,
             kcore::aspace::VmoError::Quota => Status::Quota,
             kcore::aspace::VmoError::NotCommitted => Status::BadState,
             // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
@@ -510,7 +532,7 @@ fn vmo_read_out<M: PhysMem>(
         f.vmos
             .read(f.mm, id, offset, &mut data)
             .map_err(|e| match e {
-                kcore::aspace::VmoError::NeedPager => Status::ShouldWait,
+                kcore::aspace::VmoError::NeedPager => Status::Retry,
                 _ => Status::InvalidArgs,
             })?;
     }

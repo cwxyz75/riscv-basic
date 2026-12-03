@@ -236,7 +236,7 @@ fn regions(me: u64, out: &mut Vec<Region>) -> Result<(), c_int> {
 /// The child's own VMO for the parent's `vmo`: a SNAPSHOT child of it when any of its pieces holds pages (a guard range, every piece of which has
 /// none, gets a new RESERVE VMO of the same size instead: nothing is copied, nothing is charged).
 fn child_vmo(vmo: u64, any_committed: bool) -> Result<u64, c_int> {
-    let size = sys::vmo_get_size(vmo);
+    let size = sys::vmo_size(vmo);
     if size.status != 0 {
         return Err(12);
     }
@@ -254,9 +254,9 @@ fn child_vmo(vmo: u64, any_committed: bool) -> Result<u64, c_int> {
 #[repr(C)]
 struct Ctx([u64; CTX_WORDS]);
 
-/// The pid the child gets: its process koid (OD232), the id `object_info` of the process handle gives.
+/// The pid the child gets: its process koid (OD232), the id `object_get_info`'s HANDLE_BASIC of the process handle gives.
 fn pid_of(h: u64) -> Option<u32> {
-    let r = sys::object_info(h);
+    let r = sys::koids(h);
     (r.status == 0 && r.a1 != 0).then_some(r.a1 as u32)
 }
 

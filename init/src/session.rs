@@ -155,7 +155,10 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
         ),
         dup(
             apps,
-            Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+            Rights::INSPECT.0
+                | rt::abi::rights::JobRights::KILL.bits()
+                | Rights::TRANSFER.0
+                | Rights::DUPLICATE.0,
         ),
     ];
     if hs.iter().any(Option::is_none) {

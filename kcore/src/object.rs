@@ -59,6 +59,12 @@ impl ObjId {
 
 /// What the registry needs from the objects it stores.
 pub trait Object {
+    /// The per-kind rights an object of this kind may be given (the bits of `abi::rights::KIND_MASK` it uses); the generic range is open to every
+    /// kind. The default is every per-kind bit (a test object with no kind). `handle_duplicate` and `handle_replace` refuse a word with a bit outside
+    /// it (AC2, INVARIANTS H3).
+    fn kind_rights_mask(&self) -> u32 {
+        abi::rights::KIND_MASK
+    }
     /// The ids this object holds references to (queued handles, for a channel), each given to `out`.
     fn held(&self, out: &mut dyn FnMut(ObjId));
     /// How many ids `held` would push.
@@ -505,7 +511,7 @@ impl<T: Object> Registry<T> {
         &self.dirty
     }
 
-    /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_info` reports).
+    /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_get_info`'s HANDLE_BASIC reports).
     pub fn koid(&self, id: ObjId) -> Option<u64> {
         self.slot(id).map(|s| s.koid)
     }

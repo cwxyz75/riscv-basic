@@ -65,7 +65,7 @@ pub const OP_CLAIM_RTC: u16 = 5;
 /// `txid u32 | status i32 | count u32` and `count` [`PciEntry`] records of [`PCI_ENTRY_LEN`] bytes, in requester-id order.
 pub const OP_LIST_PCI: u16 = 6;
 /// Claim the PCI function with requester id `rid` (IOMMU8; IOMMU-SPEC 9): request `txid u32 | op u16 | rid u16`, carrying exactly
-/// one handle: the **driver's job** (a job handle with MANAGE and SET_LIMITS), which the manager limits (`job_set_io_limits`, set to
+/// one handle: the **driver's job** (a job handle with MANAGE and SET_LIMITS), which the manager limits (the I/O fields of its limits record, set to
 /// this function's needs) and charges for the device's domain and its DMA VMOs: **one function per driver job**, so a job that holds
 /// a live claim is refused (`Busy`). The reply is a [`PciClaim`] carrying, in order: a VMO over the BAR that holds the virtio
 /// structures (never the MSI-X table's BAR when the table has a BAR of its own), the driver's duplicate of the device's domain
@@ -78,6 +78,8 @@ pub const OP_LIST_PCI: u16 = 6;
 /// `txid | Ok` ([`decode_claim_pci_started`]): the driver waits for it before its device's first DMA (a virtio-pci device does not
 /// fetch from a queue while bus mastering is off, and nothing fetches again when it comes on). The claim is released (bus mastering
 /// off, the device reset, the domain destroyed) when the claimant's connection closes.
+/// **The claimed job's own limits are replaced** (AC3: the I/O limits are fields of the one `job_set_limits` record): pass a job made for the driver
+/// with no limits of its own; the ancestors' limits still bound it.
 pub const OP_CLAIM_PCI: u16 = 7;
 /// **Re-claim** network function number `index` after its driver died (IOMMU-SPEC 10.2 and 10.4; NET-SPEC amendment 2026-11-25
 /// part 4; OD166 point 2: nothing is mapped once and kept across driver lifetimes). Only on the connection that holds the function's

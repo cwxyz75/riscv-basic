@@ -1,6 +1,6 @@
 //! T323 (OD253): the NONPAGED flag of a job, on the host: `job_set_nonpaged(swap, job)` needs the swap resource (a child of the root resource, `resource_swap`)
 //! and a job handle with SET_LIMITS, the flag is the job's own and never cleared, and a job is NONPAGED while it or any ancestor has it set (so a child made
-//! before or after is covered); `job_info` 15 reads it. The error rows of SYSCALLS.md; nothing changes on an error. No loop here waits on anything.
+//! before or after is covered); the JOB topic's NONPAGED reads it. The error rows of SYSCALLS.md; nothing changes on an error. No loop here waits on anything.
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -34,17 +34,22 @@ fn swap(w: &mut World) -> u64 {
 
 /// A child of `parent` with no limits of its own.
 fn child(w: &mut World, parent: u64) -> u64 {
-    let rec: Vec<u8> = [u64::MAX; abi::JOB_LIMITS_WORDS]
+    let rec: Vec<u8> = [u64::MAX; abi::job_limits::V1_WORDS]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
     w.poke(BASE, &rec);
-    w.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap()
+    w.ok(
+        nr::JOB_CREATE,
+        [parent, BASE, abi::job_limits::MIN_BYTES as u64, 0, 0, 0],
+    )
+    .0
+    .unwrap()
 }
 
-/// `job_info(job, 15)`: (NONPAGED now, the job's own flag).
+/// the JOB topic's NONPAGED: (NONPAGED now, the job's own flag).
 fn flag(w: &mut World, job: u64) -> (u64, u64) {
-    let (used, own) = w.ok(nr::JOB_INFO, [job, 15, 0, 0, 0, 0]);
+    let (used, own) = w.job_pair(job, 15);
     (used.unwrap(), own.unwrap())
 }
 

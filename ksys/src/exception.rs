@@ -3,7 +3,7 @@
 //! exception goes and who resolves it, exactly once.
 
 use crate::{Process, UserState};
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
@@ -795,6 +795,9 @@ pub fn exception_channel(
     target: Target,
 ) -> Result<u64, Status> {
     let (existing, job, pid_or_job) = exc_target(us, me, target)?;
+    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone)
+    jobs.admit(job, abi::deny::CHANNEL)
+        .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
     let made = cover(us, jobs, pid_or_job)?;
     exc_make(us, jobs, me, (existing, job, pid_or_job))
@@ -841,7 +844,7 @@ fn exc_target(
     Ok((existing, job, pid_or_job))
 }
 
-/// The target of an exception channel call (a process or a job, MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
+/// The target of an exception channel call (a process with EXCEPTION or a job with MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
 /// and the process (`Ok`) or the job (`Err`).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
@@ -860,8 +863,12 @@ fn exc_of(
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     match target {
         Target::Process(h) => {
-            let (_, tpid, terminated, _) =
-                ipc::process_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+            let (_, tpid, terminated, _) = ipc::process_of(
+                &us.objs,
+                &caller.handles,
+                Handle(h),
+                ProcessRights::EXCEPTION,
+            )?;
             let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
             if terminated || p.exit_code.is_some() || p.killed.is_some() {
                 return Err(Status::BadState);
@@ -937,6 +944,9 @@ fn exc_pair(
     jobs: &mut Jobs,
     job: JobId,
 ) -> Result<(Handle, Handle), Status> {
+    // (AC4: the channel is charged to the job of the object it belongs to, and that job's creation policy may forbid channels: ACCESS_DENIED, nothing made)
+    jobs.admit(job, abi::deny::CHANNEL)
+        .map_err(crate::job_status)?;
     let (kernel_end, user_end) = ipc::channel_create_in(
         objs,
         ktable,
@@ -959,7 +969,8 @@ pub fn is_exception(us: &UserState, obj: ObjId) -> bool {
 }
 
 /// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
-/// calls this when objects have been destroyed). A process's own channel goes with the process.
+/// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
+/// `release_step` loop (KW1).
 pub fn reap_closed_job_channels(us: &mut UserState) {
     if us.job_exc.is_empty() {
         return;
@@ -977,7 +988,9 @@ pub fn reap_closed_job_channels(us: &mut UserState) {
         .map(|(j, _)| *j)
     {
         if let Some(h) = job_exc.remove(&j) {
-            let _ = ktable.close(objs, h);
+            // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays with `release_step` and a window
+            // between: the call's own close loop or a teardown's)
+            let _ = ktable.close_bounded(objs, h);
         }
     }
 }

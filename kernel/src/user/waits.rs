@@ -455,7 +455,11 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
                 super::calls::swap_pass(
                     kcore::reclaim::IDLE_BATCH,
                     kcore::reclaim::IDLE_STEPS,
-                    true,
+                    if in_call {
+                        super::calls::Between::Window
+                    } else {
+                        super::calls::Between::Switch
+                    },
                 )
             });
         }
@@ -477,8 +481,8 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     }
 }
 
-/// After a call that failed with SHOULD_WAIT because a page of a pager's VMO was not there (MM9): wait for the page, and make the call's answer
-/// what the wait came to: SHOULD_WAIT again (the page is there now, try again) or the pager's failure status.
+/// After a call that failed with RETRY because a page of a pager's VMO was not there (MM9): wait for the page, and make the call's answer
+/// what the wait came to: RETRY (the page is there now: nothing changed, call again; AC6) or the pager's failure status.
 pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     // (one load when no pager page was missing: the common case takes no lock)
     if !kcore::aspace::PAGER_NEED_PENDING.load(core::sync::atomic::Ordering::Acquire) {
@@ -488,7 +492,7 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     let Some(need) = need else {
         return;
     };
-    if frame.arg(10) as i64 != i64::from(Status::ShouldWait.code()) {
+    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) {
         return; // (the call went on without the page: nothing to wait for)
     }
     if let Err(status) = pager_wait(need, true) {
@@ -645,7 +649,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
-        if matches!(&r, Err((Status::ShouldWait, _, _))) {
+        if matches!(&r, Err((Status::Retry, _, _))) {
             if let Some(need) = irq::without(crate::vmofam::take_need) {
                 match pager_wait(need, true) {
                     Ok(()) => continue,

@@ -531,7 +531,27 @@ impl<'m> Host<'m> {
         let root = self.root_job(Rights::JOB);
         let bytes: Vec<u8> = l.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.w.poke(BASE, &bytes);
-        self.ok(nr::JOB_CREATE, [root, BASE, 0, 0, 0, 0]).0.unwrap()
+        self.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0])
+            .0
+            .unwrap()
+    }
+    /// `job_set_limits` on `job` with the whole record (AC3: the call `job_set_io_limits` is gone): no limit on the six counted resources, the kernel-bytes
+    /// limit derived, none on large pages, no region limit, and these limits on I/O-mapped pages and on interrupt vectors (`UNLIMITED` for none of its own).
+    /// The status.
+    pub fn set_io_limits(&mut self, job: u64, pages: u64, vectors: u64) -> Status {
+        use abi::job_limits::{IO_PAGES, IO_VECTORS};
+        let u = kcore::job::UNLIMITED;
+        let set =
+            (if pages == u { 0 } else { IO_PAGES }) | (if vectors == u { 0 } else { IO_VECTORS });
+        let rec: Vec<u8> = [u, u, u, u, u, u, 0, u, set, 0, pages, vectors]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        self.w.poke(BASE, &rec);
+        match self.call(nr::JOB_SET_LIMITS, [job, BASE, rec.len() as u64, 0, 0, 0]) {
+            Ok(_) => Status::Ok,
+            Err(e) => e.0,
+        }
     }
     pub fn job_of(&self, h: u64) -> JobId {
         let e = self.w.handles.get(Handle(h)).unwrap();
@@ -602,7 +622,10 @@ impl<'m> Host<'m> {
     pub fn io_used(&self, job: JobId) -> u64 {
         self.w.jobs.io_usage(job, IoResource::MappedPages).unwrap()
     }
-    pub fn kernel_bytes(&self, job: JobId) -> u64 {
+    /// The kernel bytes `job` holds once the credits of objects that died are applied (AC4: an object is charged to the job its call named, so a dead one's credit,
+    /// which the ledger takes at the next charge or reading, is part of what the job holds until then).
+    pub fn kernel_bytes(&mut self, job: JobId) -> u64 {
+        ipc::settle(&mut self.w.objs, &mut self.w.jobs);
         self.w.jobs.usage(job).unwrap().get(Resource::KernelBytes)
     }
 }

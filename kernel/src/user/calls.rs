@@ -19,19 +19,14 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::PROCESS_CREATE => process_create(a),
         nr::JOB_SET_SCHED => job_set_sched(a),
         nr::THREAD_SET_SCHED => thread_set_sched(a),
-        nr::THREAD_GET_SCHED => thread_get_sched(a),
         nr::JOB_KILL => job_kill(a),
-        nr::JOB_ROOT
-        | nr::RESOURCE_ROOT
-        | nr::DEBUG_ROOT
-        | nr::MEMORY_PRESSURE_CREATE
+        nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_HANDLES
-        | nr::PROCESS_INFO
-        | nr::THREAD_INFO => process_table_call(n, a),
+        | nr::OBJECT_GET_INFO => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
@@ -61,7 +56,7 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
         nr::PROCESS_EXCEPTION_CHANNEL => exception_channel_call(a, false),
         nr::JOB_EXCEPTION_CHANNEL => exception_channel_call(a, true),
         nr::EXCEPTION_RESUME => exception_resume_call(a),
-        nr::PAGER_CREATE => pager_create_call(),
+        nr::PAGER_CREATE => pager_create_call(a),
         nr::PAGER_SUPPLY => pager_supply_call(a),
         nr::PAGER_FAIL => pager_fail_call(a),
         nr::SWAP_ATTACH => swap_attach_call(a),
@@ -84,47 +79,67 @@ fn process_call_rest(n: usize, a: [u64; 6]) -> Reply {
 pub(super) struct KernelMachine {
     cpu: kcore::chunkvec::ChunkVec<(kcore::sched::Tid, u64)>, // (one per thread of a process: in blocks of at most the stated order, OD227 point 7)
     current: u64,
+    current_tid: kcore::sched::Tid,
+    /// The scheduling state of the one thread the THREAD topic asks about (the caller's own for handle 0), read with the CPU times (AC5).
+    sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
 }
 
 impl KernelMachine {
-    /// For `thread_info` 1 and `process_info` 1: the CPU time of every thread the call may be asked about. The list is user-driven (as long as the
-    /// process has threads), so its memory is reserved first and a refusal is NO_MEMORY (`no_memory`), not the allocation-error panic (class R,
-    /// T150).
-    fn read_cpu(&mut self, s: &UserState, me: u64, n: usize, a: [u64; 6]) {
+    /// For `object_get_info`'s THREAD and PROCESS topics (AC5): the CPU time of every thread the call may be asked about, and the scheduling state of
+    /// the thread the THREAD topic names. The list is user-driven (as long as the process has threads), so its memory is reserved first and a refusal
+    /// is NO_MEMORY (`no_memory`), not the allocation-error panic (class R, T150). A handle the call will refuse reads nothing (the call says why).
+    fn read_cpu(&mut self, s: &UserState, me: u64, a: [u64; 6]) {
         let Some(caller) = s.procs.get(&me) else {
             return;
         };
         let h = abi::Handle(a[0]);
-        if n == nr::THREAD_INFO {
-            if a[0] == 0 {
-                self.current = thread::cpu_ns(thread::current());
-            } else if let Ok((obj, pid, ..)) =
-                ipc::thread_cpu_info(&s.objs, &caller.handles, h, Rights::INSPECT)
-            {
-                let tid = match s.objs.get(obj) {
-                    Some(ipc::KObj::Thread(t)) => t.tid,
-                    _ => None,
-                }
-                .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
-                if let Some(t) = tid {
-                    if !self.room(1) {
-                        return;
-                    }
-                    self.cpu.push((t, thread::cpu_ns(t)));
-                }
+        match a[1] {
+            abi::info::THREAD if a[0] == 0 => {
+                let tid = thread::current();
+                self.current = thread::cpu_ns(tid);
+                self.current_tid = tid;
+                self.sched = sched_of(s, tid).map(|r| (tid, r));
             }
-        } else if let Ok((pid, ..)) =
-            ipc::process_cpu_info(&s.objs, &caller.handles, h, Rights::INSPECT)
-        {
-            if let Some(p) = s.procs.get(&pid) {
-                if !self.room(p.live_tids.len()) {
-                    return;
-                }
-                for &t in p.live_tids.iter() {
-                    self.cpu.push((t, thread::cpu_ns(t)));
-                }
+            abi::info::THREAD => self.read_thread(s, &caller.handles, h),
+            abi::info::PROCESS => self.read_process(s, &caller.handles, h),
+            _ => {}
+        }
+    }
+
+    /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_thread(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        let tid = match s.objs.get(obj) {
+            Some(ipc::KObj::Thread(t)) => t.tid,
+            _ => None,
+        }
+        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        if let Some(t) = tid {
+            if !self.room(1) {
+                return;
+            }
+            self.cpu.push((t, thread::cpu_ns(t)));
+            self.sched = sched_of(s, t).map(|r| (t, r));
+        }
+    }
+
+    /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_process(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+        let Ok((pid, ..)) = ipc::process_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        if let Some(p) = s.procs.get(&pid) {
+            if !self.room(p.live_tids.len()) {
+                return;
+            }
+            for &t in p.live_tids.iter() {
+                self.cpu.push((t, thread::cpu_ns(t)));
             }
         }
     }
@@ -136,6 +151,17 @@ impl KernelMachine {
         self.no_memory |= !ok;
         ok
     }
+}
+
+/// A live thread's base and effective priority and its flags (the THREAD topic, AC5), read under the object lock and before the memory locks, as
+/// the THREAD topic read them; `None` for a thread the scheduler has forgotten.
+fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
+    let base = thread::priority_of(tid)?;
+    Some(ksys::SchedReading {
+        base,
+        effective: thread::effective_priority_of(tid).unwrap_or(base),
+        flags: s.thread(tid).map_or(0, |t| t.sched_flags),
+    })
 }
 
 impl ksys::Machine for KernelMachine {
@@ -158,13 +184,31 @@ impl ksys::Machine for KernelMachine {
         cfg!(feature = "fault-skip-cow-protect")
     }
     fn thread_cpu_ns(&self, tid: kcore::sched::Tid) -> u64 {
+        // (the list is in thread order, as `read_process` read the process's set: a search (by blocks, then within one), not a walk from the start, so
+        // the PROCESS topic's sum over its threads is not quadratic in them, KW1)
+        let at = self.cpu.partition_point(|(t, _)| *t < tid);
         self.cpu
-            .iter()
-            .find(|(t, _)| *t == tid)
+            .get(at)
+            .filter(|(t, _)| *t == tid)
             .map_or(0, |(_, ns)| *ns)
     }
     fn current_thread_cpu_ns(&self) -> u64 {
         self.current
+    }
+    fn current_tid(&self) -> kcore::sched::Tid {
+        self.current_tid
+    }
+    fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
+        self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
+    }
+    fn harts_online(&self) -> u64 {
+        crate::smp::online() as u64
+    }
+    fn job_cpu_ns(&self, job: kcore::job::JobId) -> u64 {
+        thread::job_sched().cpu(job.index())
+    }
+    fn job_rt_used(&self, job: kcore::job::JobId) -> u64 {
+        thread::job_sched().rt_used(job.index(), crate::timer::now_ns())
     }
     fn random_below(&mut self, n: u64) -> u64 {
         // (a pool that is not seeded yet gives nothing: the placement is then the first fit, which is still a valid place)
@@ -248,7 +292,7 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
             return Ok(());
         }
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::without(|| {});
+        irq::window();
     })();
     // (T317: a pager's VMO kept its dirty pages: the clean ones went, and the call says BAD_STATE)
     let kept = range_finish_call(call, r.is_ok());
@@ -328,7 +372,7 @@ fn reclaim_step() -> Option<u64> {
         return Some(0);
     }
     // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
-    // supply and a mapping of the VMO would answer SHOULD_WAIT until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(locked_state(|s| reclaim_drop(s, &step)))
 }
 
@@ -378,9 +422,32 @@ fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys:
     }
 }
 
-/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
-/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
-pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+/// What comes between two steps of a reclaim or swap-out pass (KW1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Between {
+    /// Nothing: the idle loop's pass.
+    Nothing,
+    /// A switch point (`irq::without`): a page fault's pass, which takes no interrupt on top of the fault's frame.
+    Switch,
+    /// A preemption point (`irq::window()`): a system call's pass.
+    Window,
+}
+
+impl Between {
+    /// The point between two steps.
+    fn point(self) {
+        match self {
+            Between::Nothing => {}
+            Between::Switch => irq::without(|| {}),
+            Between::Window => irq::window(),
+        }
+    }
+}
+
+/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `between`: what
+/// comes between two steps (a system call's pass has a preemption point, a page fault's a switch point, the idle loop's nothing). Returns the pages
+/// dropped. Call with no lock held.
+pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
     assert!(
         !crate::bkl::holds(),
@@ -394,8 +461,8 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             None => break,
             Some(n) => dropped = dropped.saturating_add(n),
         }
-        if switch && dropped < want && steps < max_steps {
-            irq::without(|| {});
+        if dropped < want && steps < max_steps {
+            between.point();
         }
     }
     dropped
@@ -462,9 +529,9 @@ fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
     })
 }
 
-/// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due. `switch`: a
-/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages queued. Call with no lock held.
-pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+/// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
+/// `between`: as `reclaim_pass`'s. Returns the pages queued. Call with no lock held.
+pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     assert!(
         !crate::bkl::holds(),
         "swap_pass entered with the big lock held"
@@ -476,8 +543,8 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             None => break,
             Some(n) => staged = staged.saturating_add(n),
         }
-        if switch && staged < want && steps < max_steps {
-            irq::without(|| {});
+        if staged < want && steps < max_steps {
+            between.point();
         }
     }
     staged
@@ -512,7 +579,11 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
     let staged = swap_pass(
         want.clamp(1, kcore::reclaim::PASS_MAX_PAGES),
         kcore::reclaim::PASS_MAX_STEPS,
-        true,
+        if in_call {
+            Between::Window
+        } else {
+            Between::Switch
+        },
     );
     let Some(area) = any_state(|s| ksys::swap::room_area(s)) else {
         return false;
@@ -583,7 +654,7 @@ pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
             Ok(Err(e)) | Err(e) => return give_back(e),
         }
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::without(|| {});
+        irq::window();
     }
     match large_section(true, |ctx| ksys::vmo_create_large_finish(ctx, make)) {
         Ok(r) => r,
@@ -608,7 +679,7 @@ fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
             Attempt::Again => {}
         }
     }
-    bad(Status::ShouldWait)
+    bad(Status::Retry)
 }
 
 /// One section of a replacement (T306) under the locks it needs: `all` takes every address space (`AsLocks::all`: the handles name the target), else
@@ -683,7 +754,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
         }) {
             Ok(true) => {}
             Ok(false) => {
-                irq::without(|| {}); // (the switch point between two batches)
+                irq::window(); // (the switch point between two batches)
                 continue;
             }
             Err(e) => break Err(e),
@@ -692,7 +763,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
             Ok(ksys::process_replace_end(ctx, &a, &call))
         }) {
             Ok(Some(r)) => break r,
-            Ok(None) => irq::without(|| {}), // (a page came back: clear again)
+            Ok(None) => irq::window(), // (a page came back: clear again)
             Err(e) => break Err(e),
         }
     };
@@ -740,7 +811,7 @@ fn map_build(plan: &mut ksys::TablePlan) -> Result<(), Status> {
         if locked_state(|s| map_slice(s, plan, false))? {
             return Ok(());
         }
-        irq::without(|| {});
+        irq::window();
     }
 }
 
@@ -838,7 +909,7 @@ fn map_slice_in(
 #[inline(never)]
 fn map_undo(plan: &mut ksys::TablePlan) {
     while !locked_state(|s| map_slice(s, plan, true)).unwrap_or(true) {
-        irq::without(|| {});
+        irq::window();
     }
 }
 
@@ -937,12 +1008,12 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
     };
     let finish = || {
         while part(true) == Ok(false) {
-            irq::without(|| {});
+            irq::window();
         }
     };
     let mut r = part(false);
     while r == Ok(false) {
-        irq::without(|| {});
+        irq::window();
         r = part(false);
     }
     match r {
@@ -1004,7 +1075,7 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
     };
     let mut r = part(&mut call, false);
     while r == Ok(false) {
-        irq::without(|| {});
+        irq::window();
         r = part(&mut call, false);
     }
     match r {
@@ -1023,7 +1094,12 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
 /// The calls that only read and change the process table (`ksys::proc_call`).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
-    if (n == nr::PROCESS_INFO || n == nr::THREAD_INFO) && a[1] == 1 {
+    if n == nr::OBJECT_GET_INFO
+        && matches!(
+            a[1],
+            abi::info::THREAD | abi::info::PROCESS | abi::info::JOB
+        )
+    {
         thread::charge_running(); // (the CPU time of what runs now, the caller included, is brought up to date before it is read: AB6)
     }
     locked_state(|s| process_table_locked(s, n, a))
@@ -1034,15 +1110,17 @@ pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
 fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let mut machine = KernelMachine::default();
-    if (n == nr::PROCESS_INFO || n == nr::THREAD_INFO) && a[1] == 1 {
-        machine.read_cpu(s, me, n, a); // (before the memory lock: AB6)
+    if n == nr::OBJECT_GET_INFO {
+        machine.read_cpu(s, me, a); // (before the memory lock: AB6)
         if machine.no_memory {
             return Err((Status::NoMemory, None, None));
         }
     }
-    // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none)
+    // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none, or only the caller's)
     let _as = if ksys::call_holds_no_space(n) {
         AsLocks::none()
+    } else if ksys::call_holds_caller_space_only(n) {
+        AsLocks::caller(s)
     } else {
         AsLocks::all(s).map_err(|e| (e, None, None))?
     };
@@ -1109,7 +1187,6 @@ pub(crate) fn drain_dying() {
         if !more || crate::bkl::holds() {
             return;
         }
-        irq::without(|| {});
         irq::window();
     }
 }
@@ -1242,7 +1319,7 @@ pub(super) fn process_kill(a: [u64; 6]) -> Reply {
 }
 
 /// `process_suspend(process)` and `process_resume(process)` (SIG2): stop or continue every thread of a process. Both need
-/// KILL on the handle (the right to end a process is the right to stop it), are idempotent, and refuse an ended process
+/// SUSPEND on the handle (AC2: it was KILL), are idempotent, and refuse an ended process
 /// (BAD_STATE). A process may stop itself: its calling thread parks as it returns.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
@@ -1380,11 +1457,11 @@ fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
 
 /// `pager_create() -> (pager, channel)` (MM9).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn pager_create_call() -> Reply {
+pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (p, c) =
-            ksys::pager::pager_create(s, kmem::jobs().jobs(), me).map_err(|e| (e, None, None))?;
+        let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
+            .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
 }
@@ -1870,20 +1947,6 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
     })
 }
 
-/// `thread_get_sched(thread) -> sched, tid`: `sched` packs the base priority (bits 0 to 7), the flags (8 to 15) and
-/// the effective priority (16 to 23: the base raised by what is donated to the thread, L23). Needs INSPECT (none for 0).
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn thread_get_sched(a: [u64; 6]) -> Reply {
-    locked_state(|s| -> Reply {
-        let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (tid, _) = thread_target(s, me, a[0], Rights::INSPECT)?;
-        let prio = u64::from(thread::priority_of(tid).ok_or((Status::BadState, None, None))?);
-        let eff = u64::from(thread::effective_priority_of(tid).unwrap_or(prio as u8));
-        let flags = u64::from(s.thread(tid).map_or(0, |t| t.sched_flags));
-        Ok((Some(prio | flags << 8 | eff << 16), Some(tid)))
-    })
-}
-
 /// `job_set_sched(job, max_prio, rt_budget_ns, cpu_weight)`: needs SET_LIMITS. No value may exceed the parent job's;
 /// lowering `max_prio` lowers the base priority of every thread in the job and below that is above it.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1966,6 +2029,8 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         after = pid;
         // (each kill allocates nothing: T257)
         request_kill(pid, code);
+        // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
+        irq::window();
     }
     if me_inside {
         exit_process(code);

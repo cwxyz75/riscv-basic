@@ -22,23 +22,42 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy | VmoError::NeedPager => Status::ShouldWait,
+        VmoError::Busy | VmoError::NeedPager => Status::Retry,
         _ => Status::InvalidArgs,
     }
 }
 
 /// `pager_create() -> (pager, channel)`: a pager and the user end of the channel the kernel writes its requests on (it keeps the other end).
-pub fn pager_create(us: &mut UserState, jobs: &mut Jobs, me: u64) -> Result<(u64, u64), Status> {
-    let job = pager_room(us, me)?;
+pub fn pager_create(
+    us: &mut UserState,
+    jobs: &mut Jobs,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(u64, u64), Status> {
+    let job = pager_room(us, jobs, me, a[0])?;
     pager_make(us, jobs, me, job)
 }
 
-/// `pager_create`'s room, before anything changes: the caller's job, room for both handles (so that the inserts cannot fail and strand an end),
+/// `pager_create`'s room, before anything changes: the job `value` names (0: the caller's own; a job handle with MANAGE; AC4) and its creation policy (a pager and its
+/// channel are made: either kind forbidden is ACCESS_DENIED), room for both handles (so that the inserts cannot fail and strand an end),
 /// and room for the pager and its channel's end. A frame of its own (KT13).
 #[inline(never)]
-fn pager_room(us: &mut UserState, me: u64) -> Result<kcore::job::JobId, Status> {
+fn pager_room(
+    us: &mut UserState,
+    jobs: &Jobs,
+    me: u64,
+    value: u64,
+) -> Result<kcore::job::JobId, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let job = caller.job;
+    let job = crate::payer_admit(
+        &us.objs,
+        &caller.handles,
+        caller.job,
+        jobs,
+        (value, abi::deny::PAGER),
+    )?;
+    jobs.admit(job, abi::deny::CHANNEL)
+        .map_err(crate::job_status)?;
     if caller.handles.room() < 2 {
         return Err(Status::Quota);
     }
@@ -116,6 +135,11 @@ fn range<M: PhysMem>(
         return Err(Status::InvalidArgs);
     }
     let (first, count) = pager_window(mem.fam(vmo).vmos, pager, vmo, offset / 4096, length / 4096)?;
+    // (KW1, AC7: every range call works over its range in one section, so the range is capped, after it is known to be the pager's and inside the VMO and
+    // before anything else is looked at)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
     Ok((pager, vmo, first, count))
 }
 
@@ -248,7 +272,12 @@ pub fn pager_fail<M: PhysMem>(
     let status = i32::try_from(a[4] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::Ok | Status::ShouldWait | Status::Interrupted))
+        .filter(|s| {
+            !matches!(
+                s,
+                Status::Ok | Status::ShouldWait | Status::Retry | Status::Interrupted
+            )
+        })
         .ok_or(Status::InvalidArgs)?;
     us.pagers.fail(pager, vmo, first, count, status);
     Ok(())

@@ -2,9 +2,7 @@
 //! machine facts, whether the kernel half of its own table still matches the snapshot and the kernel table itself, are passed in.
 
 use crate::{ProcState, Process, UserState};
-use abi::rights::Rights;
 use abi::status::Status;
-use abi::Handle;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::fbox::FBox;
@@ -66,11 +64,14 @@ fn charge_create(
     a0: u64,
 ) -> Result<kcore::job::JobId, Status> {
     let creator = us.procs.get(&me).ok_or(Status::BadState)?;
-    let job = if a0 == 0 {
-        creator.job
-    } else {
-        ipc::job_of(&us.objs, &creator.handles, Handle(a0), Rights::MANAGE)?
-    };
+    // (the job handle's checks, then the job's creation policy, AC4; nothing is charged before both)
+    let job = crate::payer_admit(
+        &us.objs,
+        &creator.handles,
+        creator.job,
+        jobs,
+        (a0, abi::deny::PROCESS),
+    )?;
     jobs.charge(job, Resource::Processes, 1)
         .map_err(crate::job_status)?;
     // the kernel's record of the process (T294)
@@ -193,7 +194,6 @@ fn make_record(
         job,
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
-        privileged: false,
         libsys: Default::default(),
     }))
 }

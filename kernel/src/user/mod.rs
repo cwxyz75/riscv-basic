@@ -378,11 +378,10 @@ pub fn report_processes() {
                     .map(|(&k, n)| (k, n))
                     .collect();
                 alloc::format!(
-                    "leak: proc {pid}: state {:?} detached {} privileged {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
+                    "leak: proc {pid}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
                      handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
                     p.state,
                     p.detached,
-                    p.privileged,
                     p.killed,
                     p.exit_code,
                     p.stopped,
@@ -478,6 +477,8 @@ pub enum LoadError {
     NoProgram,
     /// The kernel's top-level page-table slots changed since boot (new processes would not see them).
     KernelHalfChanged,
+    /// The program carries no ABI note, a malformed one, or one for another ABI than this kernel's (AC1b, `abi::version`).
+    Abi,
 }
 
 mod aslocks;

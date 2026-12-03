@@ -1,9 +1,9 @@
 //! Processes and the calls that act across them (TS3b): the process record, and `process_map`, `process_unmap`, `process_self`,
-//! `process_info`, `thread_info`, `job_root` and `resource_root` over the process table, with the machine's part (TLB shootdowns) behind
+//! `object_get_info` over the process table, with the machine's part (TLB shootdowns) behind
 //! a small trait.
 
 use crate::Reply;
-use abi::rights::Rights;
+use abi::rights::{kind, Need, ProcessRights, Rights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
@@ -56,12 +56,33 @@ pub trait Machine {
     fn skip_cow_protect(&self) -> bool {
         false
     }
-    /// CPU nanoseconds the live thread `tid` has run (AB6: `thread_info` 1 and `process_info` 1); 0 where there is no scheduler.
+    /// CPU nanoseconds the live thread `tid` has run (AB6: `object_get_info`'s THREAD and PROCESS topics, AC5); 0 where there is no scheduler.
     fn thread_cpu_ns(&self, _tid: Tid) -> u64 {
         0
     }
-    /// The same for the calling thread (`thread_info` with handle 0).
+    /// The same for the calling thread (the THREAD topic with handle 0).
     fn current_thread_cpu_ns(&self) -> u64 {
+        0
+    }
+    /// The calling thread's id (the THREAD topic with handle 0); 0 where there is no scheduler.
+    fn current_tid(&self) -> Tid {
+        0
+    }
+    /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
+    /// know it (it has ended) or there is no scheduler.
+    fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
+        None
+    }
+    /// The harts that are online (the JOB topic's `processors`); 1 where there is no machine.
+    fn harts_online(&self) -> u64 {
+        1
+    }
+    /// CPU nanoseconds the threads of job `job` itself have run (SCHED-SMP-SPEC 4.10; the JOB topic sums them over the job's subtree).
+    fn job_cpu_ns(&self, _job: JobId) -> u64 {
+        0
+    }
+    /// Nanoseconds job `job`'s threads have run at a real-time base priority in the current 100 ms window (the JOB topic's `rt_used`).
+    fn job_rt_used(&self, _job: JobId) -> u64 {
         0
     }
     /// Negative control: leave out the shootdown that call number `call` (`VMO_DECOMMIT` or `PROCESS_PROTECT`) owes the other harts before a
@@ -141,9 +162,6 @@ pub struct Process {
     pub stacks: kcore::fmap::FMap<Tid, SpawnStack>,
     /// Where the next stack search in the arena starts (just above the last stack handed out).
     pub stack_hint: u64,
-    /// Started by the kernel (`start`): may ask for the root job (`job_root`). Nothing a program
-    /// creates is privileged.
-    pub privileged: bool,
     /// Where the system library (AB7) is mapped in this process: its base and its text range (all zero when it is not).
     pub libsys: LibRange,
 }
@@ -294,7 +312,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
         VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
-        VmoError::Busy => Status::ShouldWait,
+        VmoError::Busy => Status::Retry,
         _ => Status::InvalidArgs,
     }
 }
@@ -350,7 +368,7 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
-    let need = Rights(Rights::WRITE.0 | Rights::RESIZE.0);
+    let need = VmoRights::RESIZE | Rights::WRITE;
     let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
@@ -600,14 +618,14 @@ pub struct UnmapCall {
 /// Mappings one unmap step clears at most, and the page-table entries it may look at (T207 PR 3b).
 pub const UNMAP_STEP_PTES: u64 = 64;
 
-/// The process a call on `a0` (a process handle with MANAGE) acts on: its id. A frame of its own (KT13).
-fn managed_target(
+/// The process a call on `a0` (a process handle with MAP_INTO) acts on: its id. A frame of its own (KT13).
+fn map_target(
     objs: &kcore::ipc::Kobjs,
     procs: &ProcTable,
     me: u64,
     a0: u64,
 ) -> Result<u64, Status> {
-    target_with(objs, procs, me, a0, Rights::MANAGE)
+    target_with(objs, procs, me, a0, ProcessRights::MAP_INTO)
 }
 
 /// The process the caller's handle `a0` names, which must carry `rights`: its id. A frame of its own (KT13).
@@ -617,7 +635,7 @@ fn target_with(
     procs: &ProcTable,
     me: u64,
     a0: u64,
-    rights: Rights,
+    rights: impl Into<Need<kind::Process>>,
 ) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (_, tpid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a0), rights)?;
@@ -657,7 +675,7 @@ fn unmap_range_begin<M: PhysMem>(
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
-            kcore::aspace::RegionError::Busy => Status::ShouldWait,
+            kcore::aspace::RegionError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         });
     }
@@ -670,7 +688,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: [u64; 6],
 ) -> Result<UnmapCall, Status> {
-    let tpid = managed_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     ready_target(c.procs, c.mem.jobs(), tpid)?;
     let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
@@ -685,7 +703,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
             .held_mut()
             .unmap_region_begin(a[1])
             .map_err(|x| match x {
-                kcore::aspace::RegionError::Busy => Status::ShouldWait,
+                kcore::aspace::RegionError::Busy => Status::Retry,
                 _ => Status::InvalidArgs,
             })?;
         return Ok(UnmapCall {
@@ -1077,7 +1095,7 @@ pub struct ReplaceCall {
 }
 
 /// How many times a replacement's clearing pass starts again because a sibling faulted pages of the range back in, before the call gives up with
-/// SHOULD_WAIT (nothing changed: try again).
+/// RETRY (nothing changed: call again).
 pub const REPLACE_RESTARTS: u32 = 8;
 
 /// The status of a refusal of the regions of a replacement.
@@ -1085,7 +1103,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
     match x {
         kcore::aspace::RegionError::Quota => Status::Quota,
         kcore::aspace::RegionError::TooMany => Status::NoMemory,
-        kcore::aspace::RegionError::Busy => Status::ShouldWait,
+        kcore::aspace::RegionError::Busy => Status::Retry,
         kcore::aspace::RegionError::Wide => Status::TooBig,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
@@ -1136,7 +1154,7 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
 
 /// One step of a replacement's clearing: a batch of the range's translations dropped, and every hart's cached ones with them before the locks go
 /// (TLB2: the frames stay with the old regions' VMOs until the end, which gives them back). `Ok(true)` when the pass reached the end of the range with no
-/// page faulted back in since it began; a fault that mapped one starts the pass again (SHOULD_WAIT after `REPLACE_RESTARTS`). A target that ended is
+/// page faulted back in since it began; a fault that mapped one starts the pass again (RETRY after `REPLACE_RESTARTS`). A target that ended is
 /// BAD_STATE (its teardown takes its regions).
 pub fn process_replace_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
@@ -1156,7 +1174,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     if space.refaults() != call.seen {
         call.restarts = call.restarts.saturating_add(1);
         if call.restarts > REPLACE_RESTARTS {
-            return Err(Status::ShouldWait);
+            return Err(Status::Retry);
         }
         call.cursor = call.start;
         call.seen = space.refaults();
@@ -1353,7 +1371,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<ProtectCall, Status> {
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
-    let tpid = managed_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
         || flags & PF_W != 0 && flags & PF_X != 0
         || !in_user_range(vaddr, length)
@@ -1372,7 +1390,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
             kcore::aspace::ProtectError::Denied => Status::AccessDenied,
             kcore::aspace::ProtectError::TooMany => Status::NoMemory,
             kcore::aspace::ProtectError::Quota => Status::Quota,
-            kcore::aspace::ProtectError::Busy => Status::ShouldWait,
+            kcore::aspace::ProtectError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         })?;
     Ok(ProtectCall {
@@ -1558,21 +1576,22 @@ fn resolve_map_args(
         Some(ipc::KObj::Vmo(id)) => *id,
         _ => return Err(Status::WrongType),
     };
-    let mut need = Rights(Rights::MAP.0 | Rights::READ.0);
+    let mut need = VmoRights::MAP | Rights::READ;
     if flags & PF_W != 0 {
-        need = need.union(Rights::WRITE);
+        need = need | Rights::WRITE;
     }
     if flags & PF_X != 0 {
-        need = need.union(Rights::EXECUTE);
+        need = need | VmoRights::EXECUTE;
     }
-    if !pe.rights.contains(Rights::MANAGE) || !ve.rights.contains(need) {
+    // (both kinds were checked just above, so each per-kind right is tested only against its own kind)
+    if !pe.rights.has(ProcessRights::MAP_INTO) || !ve.rights.contains(need.rights()) {
         return Err(Status::AccessDenied);
     }
     // what the mapping may later be raised to: read always, write and execute as the VMO handle's rights allow
     let max = Perms {
         read: true,
         write: ve.rights.contains(Rights::WRITE),
-        exec: ve.rights.contains(Rights::EXECUTE),
+        exec: ve.rights.has(VmoRights::EXECUTE),
         user: true,
     };
     Ok((tpid, vid, max))
@@ -1679,31 +1698,17 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
         nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
-        // `process_info(process, which)`: 0 the exit code of an ended process (BAD_STATE while it runs), 1 the CPU nanoseconds its threads have
-        // run, ended and live (needs INSPECT, works while it runs; AB6)
-        nr::PROCESS_INFO if a[1] == 1 => process_cpu(a, c),
-        nr::PROCESS_INFO if a[1] != 0 => Err(Status::InvalidArgs),
-        nr::PROCESS_INFO => process_info(a, c),
-        // `thread_info(thread, which)`: 0 the exit code of an ended thread, 1 its CPU nanoseconds (works while it runs; AB6)
-        // (handle 0 names the calling thread, as in `thread_set_sched`: it needs no right)
-        nr::THREAD_INFO if a[1] == 1 && a[0] == 0 => {
-            Ok((Some(c.machine.current_thread_cpu_ns()), None))
-        }
-        nr::THREAD_INFO if a[1] == 1 => thread_cpu(a, c),
-        nr::THREAD_INFO if a[1] != 0 => Err(Status::InvalidArgs),
-        nr::THREAD_INFO => thread_info(a, c),
-        nr::RESOURCE_ROOT => resource_root(c),
-        nr::DEBUG_ROOT => debug_root(c),
+        // `object_get_info(handle, topic, buffer, size)` (AC5): the record of the topic, a prefix of it copied to the caller
+        nr::OBJECT_GET_INFO => crate::info::object_get_info(a, c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
         nr::RESOURCE_SWAP => resource_swap(a, c),
-        nr::JOB_ROOT => job_root(c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
     };
 
-    // (a call that holds no address space leaves the sync to the kernel's own, which takes every space's lock first: the sync reaches all of them, and
-    // another hart's copy may have set the flag at any moment)
-    if !call_holds_no_space(n) {
+    // (a call that holds no address space, or only the caller's, leaves the sync to the kernel's own, which takes every space's lock first: the sync
+    // reaches all of them, and another hart's copy may have set the flag at any moment)
+    if !call_holds_no_space(n) && !call_holds_caller_space_only(n) {
         cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
     }
     Some(r.map_err(e))
@@ -1716,15 +1721,16 @@ pub fn call_holds_no_space(n: usize) -> bool {
     matches!(
         n,
         nr::PROCESS_SELF
-            | nr::JOB_ROOT
-            | nr::RESOURCE_ROOT
-            | nr::DEBUG_ROOT
             | nr::MEMORY_PRESSURE_CREATE
             | nr::RESOURCE_SWAP
             | nr::PROCESS_CLONE_HANDLES
-            | nr::PROCESS_INFO
-            | nr::THREAD_INFO
     )
+}
+
+/// The calls of `proc_call` that touch only the caller's own address space (to copy their answer out), so the kernel runs them holding that space's lock
+/// alone (`AsLocks::caller`): `object_get_info` (AC5). Like the calls of [`call_holds_no_space`] they must not run `cow_sync`.
+pub fn call_holds_caller_space_only(n: usize) -> bool {
+    n == nr::OBJECT_GET_INFO
 }
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).
@@ -1959,7 +1965,7 @@ fn map_admit<M: PhysMem>(
     }
     // (a stranger's mapping of pages being taken away would outlive the promise above: wait for the call to end)
     if vmo_job != Some(target_job) && f.vmos.is_busy(vid) {
-        return Err(Status::ShouldWait);
+        return Err(Status::Retry);
     }
     Ok(())
 }
@@ -1999,7 +2005,7 @@ fn child_prepare<M: PhysMem, X: Machine>(
             VmoError::NotCopyable => Status::NotSupported,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
-            VmoError::Busy => Status::ShouldWait,
+            VmoError::Busy => Status::Retry,
             _ => Status::InvalidArgs,
         })
 }
@@ -2017,7 +2023,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
-    let (id, job, caller_job, writable) =
+    let (id, job, writable) =
         child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
     // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
     // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
@@ -2029,7 +2035,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
     child_publish(
         c,
-        caller_job,
+        job,
         child,
         (id, offset / 4096, bytes / 4096),
         (mode, writable, a[0]),
@@ -2044,10 +2050,10 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
 fn child_rights(src: Rights, writable: bool) -> Rights {
     let mut rights = Rights::VMO.0;
     if !writable {
-        rights &= !(Rights::WRITE.0 | Rights::COMMIT.0 | Rights::RESIZE.0);
+        rights &= !(Rights::WRITE.0 | VmoRights::COMMIT.bits() | VmoRights::RESIZE.bits());
     }
-    if !src.contains(Rights::RESIZE) {
-        rights &= !Rights::RESIZE.0;
+    if !src.has(VmoRights::RESIZE) {
+        rights &= !VmoRights::RESIZE.bits();
     }
     Rights(rights)
 }
@@ -2057,7 +2063,7 @@ fn child_rights(src: Rights, writable: bool) -> Rights {
 #[inline(never)]
 fn child_publish<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
-    caller_job: JobId,
+    job: JobId,
     child: u64,
     (id, first, pages): (u64, u64, u64),
     (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
@@ -2085,7 +2091,7 @@ fn child_publish<M: PhysMem, X: Machine>(
         rights,
         &mut ipc::Quota {
             jobs: f.jobs.ledger(),
-            job: Some(caller_job),
+            job: Some(job),
         },
     ) {
         Ok(h) => h,
@@ -2113,19 +2119,14 @@ fn child_source<M: PhysMem>(
     me: u64,
     (vh, job_handle): (u64, u64),
     mode: kcore::aspace::ChildMode,
-) -> Result<(u64, JobId, JobId, bool), Status> {
+) -> Result<(u64, JobId, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
     let writable = caller
         .handles
         .get(Handle(vh))
         .is_ok_and(|e| e.rights.contains(Rights::WRITE));
-    let caller_job = caller.job;
-    let job = if job_handle == 0 {
-        caller_job
-    } else {
-        ipc::job_of(objs, &caller.handles, Handle(job_handle), Rights::MANAGE)?
-    };
+    let job = ipc::payer_of(objs, &caller.handles, caller.job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
         let vmos = &*mem.fam(id).vmos;
         let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
@@ -2136,7 +2137,11 @@ fn child_source<M: PhysMem>(
             return Err(Status::BadState);
         }
     }
-    Ok((id, job, caller_job, writable))
+    // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names)
+    mem.jobs()
+        .admit(job, abi::deny::VMO)
+        .map_err(crate::job_status)?;
+    Ok((id, job, writable))
 }
 
 /// `proc_call`'s `nr::PROCESS_CLONE_REGION` (a frame of its own: KT13).
@@ -2162,7 +2167,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
 /// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
-/// same object in the target as in the source (as NT's inherited handles do). MANAGE on both processes (resolved in the caller's table), both running,
+/// same object in the target as in the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running,
 /// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
 /// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
 /// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs the object lock (the
@@ -2199,15 +2204,21 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
         .map(|_| (None, None))
 }
 
-/// The process id a handle of `me` names, with MANAGE (a frame of its own: KT13).
+/// The process id a handle of `me` names, with `need` (a frame of its own: KT13).
 #[inline(never)]
-fn manage_pid(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Result<u64, Status> {
+fn right_pid(
+    need: ProcessRights,
+    objs: &Kobjs,
+    procs: &ProcTable,
+    me: u64,
+    h: u64,
+) -> Result<u64, Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    let (_, pid, _, _) = ipc::process_of(objs, &caller.handles, Handle(h), need)?;
     Ok(pid)
 }
 
-/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then the processes' state, their job and the
+/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then their job, the processes' state and the
 /// target's table. Returns the two process ids and the target's job.
 #[inline(never)]
 fn clone_handles_check(
@@ -2216,10 +2227,14 @@ fn clone_handles_check(
     procs: &ProcTable,
     me: u64,
 ) -> Result<(u64, u64, JobId), Status> {
-    let spid = manage_pid(objs, procs, me, a[0])?;
-    let tpid = manage_pid(objs, procs, me, a[1])?;
+    // (the source is read: CLONE_FROM; the target is set up for starting: START)
+    let spid = right_pid(ProcessRights::CLONE_FROM, objs, procs, me, a[0])?;
+    let tpid = right_pid(ProcessRights::START, objs, procs, me, a[1])?;
     let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if source.job != target.job {
+        return Err(Status::AccessDenied);
+    }
     if source.exit_code.is_some()
         || source.killed.is_some()
         || target.exit_code.is_some()
@@ -2227,13 +2242,14 @@ fn clone_handles_check(
     {
         return Err(Status::BadState);
     }
-    if source.job != target.job {
-        return Err(Status::AccessDenied);
-    }
     let job = target.job;
     // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
     if target.handles.slot_count() != 0 {
         return Err(Status::BadState);
+    }
+    // (KW1, AC7: the copy walks every slot of the source, and of the plan, in one section: a table of more slots is TOO_BIG, before any effect)
+    if source.handles.slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
+        return Err(Status::TooBig);
     }
     Ok((spid, tpid, job))
 }
@@ -2387,7 +2403,7 @@ fn target_room(target: &Process, jobs: &Jobs, vaddr: u64, pages: u64) -> Result<
     Ok(end)
 }
 
-/// The source and the target of `process_clone_region` (both handles need MANAGE), and the caller's job.
+/// The source and the target of `process_clone_region` (the source needs CLONE_FROM, the target MAP_INTO), and the caller's job.
 #[inline(never)]
 fn clone_procs(
     objs: &Kobjs,
@@ -2396,8 +2412,14 @@ fn clone_procs(
     a: &[u64; 6],
 ) -> Result<(u64, u64, JobId), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, spid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
-    let (_, tpid, _, _) = ipc::process_of(objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    let (_, spid, _, _) = ipc::process_of(
+        objs,
+        &caller.handles,
+        Handle(a[0]),
+        ProcessRights::CLONE_FROM,
+    )?;
+    let (_, tpid, _, _) =
+        ipc::process_of(objs, &caller.handles, Handle(a[1]), ProcessRights::MAP_INTO)?;
     Ok((spid, tpid, caller.job))
 }
 
@@ -2429,7 +2451,7 @@ fn clone_v1(
         return Err(Status::BadState);
     }
     if vmo_job != target_job && vmos.is_busy(vid) {
-        return Err(Status::ShouldWait);
+        return Err(Status::Retry);
     }
     Ok(vmo_job)
 }
@@ -2463,7 +2485,7 @@ fn clone_source(
             VmoError::JobMismatch => Status::AccessDenied,
             VmoError::Gone => Status::BadHandle,
             VmoError::NotCopyable => Status::NotSupported,
-            VmoError::Busy => Status::ShouldWait,
+            VmoError::Busy => Status::Retry,
             VmoError::NoMemory => Status::NoMemory,
             VmoError::Quota => Status::Quota,
             _ => Status::InvalidArgs,
@@ -2635,176 +2657,6 @@ fn map_record(aspace: &AddressSpace, vaddr: u64, bytes: &mut [u8; 48]) -> u64 {
     next
 }
 
-/// `proc_call`'s `nr::PROCESS_INFO if a[1] == 1` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn process_cpu<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        machine,
-        me,
-        ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (pid, terminated, ended) =
-        ipc::process_cpu_info(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    let live = if terminated {
-        0
-    } else {
-        procs.get(&pid).map_or(0, |p| {
-            p.live_tids
-                .iter()
-                .fold(0u64, |s, &t| s.saturating_add(machine.thread_cpu_ns(t)))
-        })
-    };
-    Ok((Some(ended.saturating_add(live)), None))
-}
-
-/// `proc_call`'s `nr::PROCESS_INFO` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn process_info<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs, procs, me, ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, _, terminated, code) =
-        ipc::process_of(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if !terminated {
-        return Err(Status::BadState);
-    }
-    Ok((Some(code as i64 as u64), None))
-}
-
-/// `proc_call`'s `nr::THREAD_INFO if a[1] == 1` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn thread_cpu<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        machine,
-        me,
-        ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (obj, pid, terminated, final_ns) =
-        ipc::thread_cpu_info(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if terminated {
-        return Ok((Some(final_ns), None));
-    }
-    let tid = match objs.get(obj) {
-        Some(ipc::KObj::Thread(t)) => t.tid,
-        _ => None,
-    }
-    .filter(|t| procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
-    Ok((Some(tid.map_or(0, |t| machine.thread_cpu_ns(t))), None))
-}
-
-/// `proc_call`'s `nr::THREAD_INFO` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn thread_info<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs, procs, me, ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (terminated, code) = ipc::thread_of(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if !terminated {
-        return Err(Status::BadState);
-    }
-    Ok((Some(code as i64 as u64), None))
-}
-
-/// `proc_call`'s `nr::RESOURCE_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn resource_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    match ipc::resource_object_create_in(
-        objs,
-        &mut caller.handles,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => Err(x),
-    }
-}
-
-/// `proc_call`'s `nr::DEBUG_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn debug_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    match ipc::debug_object_create_in(
-        objs,
-        &mut caller.handles,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => Err(x),
-    }
-}
-
 /// `proc_call`'s `nr::MEMORY_PRESSURE_CREATE` (T320, OD236 (4); a frame of its own: KT13): a memory-pressure object at the level the machine is at now, for a
 /// holder of the root resource (MANAGE). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED from the handle; QUOTA or NO_MEMORY as any object's creation; nothing changes
 /// on an error.
@@ -2823,8 +2675,15 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
+    // (AC4: the job `a[1]` names pays for the object, and its policy may forbid pressure objects)
+    let job = crate::payer_admit(
+        objs,
+        &caller.handles,
+        caller.job,
+        jobs,
+        (a[1], abi::deny::PRESSURE),
+    )?;
     let level = jobs.pressure_shown();
-    let job = caller.job;
     ipc::pressure_object_create_in(
         objs,
         &mut caller.handles,
@@ -2855,7 +2714,8 @@ fn resource_swap<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
-    let job = caller.job;
+    // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy)
+    let job = ipc::payer_of(objs, &caller.handles, caller.job, a[1])?;
     ipc::swap_object_create_in(
         objs,
         &mut caller.handles,
@@ -2865,46 +2725,6 @@ fn resource_swap<M: PhysMem, X: Machine>(
         },
     )
     .map(|h| (Some(h.0), None))
-}
-
-/// `proc_call`'s `nr::JOB_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn job_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    jobs.retain(JobId::ROOT);
-    match ipc::job_object_create(
-        objs,
-        &mut caller.handles,
-        JobId::ROOT,
-        Rights::JOB,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => {
-            jobs.release(JobId::ROOT);
-            Err(x)
-        }
-    }
 }
 
 /// `proc_call`'s `nr::PROCESS_SELF` (a frame of its own: KT13).
@@ -2924,8 +2744,7 @@ fn process_self<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let me = *me;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let rights =
-        Rights(Rights::MANAGE.0 | Rights::INSPECT.0 | Rights::WAIT.0 | Rights::DUPLICATE.0);
+    let rights = Rights::PROCESS_SELF;
     if p.handles.room() < 1 {
         return Err(Status::Quota);
     }

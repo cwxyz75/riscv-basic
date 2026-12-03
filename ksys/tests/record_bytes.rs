@@ -114,7 +114,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -209,7 +208,7 @@ fn a_threads_record_pays_for_what_it_holds() {
                 &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
                 1,
                 10,
-                [h.0, REC, 0, 0, 0, 0],
+                [h.0, REC, 56, 0, 0, 0],
             )
             .unwrap();
             tid += 1;

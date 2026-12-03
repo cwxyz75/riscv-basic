@@ -97,8 +97,8 @@ pub fn port_poll_many<M: PhysMem>(
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
     let len = cap * abi::limits::PORT_PACKET_BYTES;
     verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
-        // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says "try again"
-        Status::ShouldWait => Status::ShouldWait,
+        // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
+        Status::Retry => Status::Retry,
         _ => Status::InvalidArgs,
     })?;
     // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)

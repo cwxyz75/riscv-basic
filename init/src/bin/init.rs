@@ -19,7 +19,7 @@ use session::*;
 /// Read the boot image table through the VMO: (header, then entries) as `proto::bootimg::parse`
 /// wants contiguous bytes, so read the whole image (it is small) into the heap.
 fn read_image(vmo: u64) -> Option<Vec<u8>> {
-    let size = rt::sys::vmo_get_size(vmo);
+    let size = rt::sys::vmo_size(vmo);
     if size.status != 0 {
         return None;
     }
@@ -44,6 +44,8 @@ pub fn app_main() -> i32 {
     else {
         return 3;
     };
+    // (AC1: the kernel started `init` with the root job and the root resource in its startup message; no call makes them)
+    rt::roots::take_from(&env);
     if env.startup.args.get(1).map(|a| a.as_slice()) != Some(b"repl") {
         // production: `init` reads only the image's table and the session manager's program, never the whole image
         let recovery = env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"recovery");
@@ -58,7 +60,7 @@ pub fn app_main() -> i32 {
     // The job the launcher makes each program's job in (T294: it has no other way to give a program a job of its own, so it refuses to run
     // without one): under the root, no limits of its own (each program's job has its own).
     // (only the job: `own_powers` would make a resource handle too, which nothing here would close)
-    let root = rt::sys::job_root();
+    let root = rt::roots::job();
     if root.status != 0 {
         return 8;
     }
@@ -361,7 +363,7 @@ fn run_program(
         sys::handle_close(proc);
         return String::from("run: the program did not finish\r\n");
     }
-    let code = sys::process_info(proc);
+    let code = sys::process_exit_code(proc);
     sys::handle_close(proc);
     out.push_str(&alloc::format!("[exit {}]\r\n", code.a1 as i64));
     out
@@ -473,7 +475,8 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
     let Some(cimg) = image_entry(img, entries, b"bin/consoled") else {
         return 20;
     };
-    let kill_wait = Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0;
+    let kill_wait =
+        rt::abi::rights::ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
     let (Some(spin_img), tty, ctl_pair) = (
         image_entry(img, entries, b"bin/spin"),
         sys::socket_create(),
@@ -522,7 +525,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                             sys::clock_get() + 3000,
                         );
                         let msg = if w.status == 0 {
-                            alloc::format!("job: exit {}\n", sys::process_info(j).a1 as i64)
+                            alloc::format!("job: exit {}\n", sys::process_exit_code(j).a1 as i64)
                         } else {
                             String::from("job: still running\n")
                         };
@@ -668,7 +671,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
         sys::clock_get() + 5000,
     );
     let code = if w.status == 0 {
-        sys::process_info(consoled).a1 as i64
+        sys::process_exit_code(consoled).a1 as i64
     } else {
         -1
     };
@@ -718,8 +721,8 @@ fn read_session_lines(sock: u64, mut each: impl FnMut(&str) -> bool) {
 /// program forever, ended by closing the session: its job must be empty afterwards.
 /// The authority `init` alone has, for the test aids that build sessions themselves.
 fn own_powers() -> Option<Powers> {
-    let job = rt::sys::job_root();
-    let res = rt::sys::resource_root();
+    let job = rt::roots::job();
+    let res = rt::roots::resource();
     (job.status == 0 && res.status == 0).then_some(Powers {
         root_job: job.a1 as u64,
         resource: res.a1 as u64,
@@ -773,7 +776,7 @@ fn sessions_test(
             sys::clock_get() + 5000,
         );
         let code = if w.status == 0 {
-            sys::process_info(stack.sh).a1 as i64
+            sys::process_exit_code(stack.sh).a1 as i64
         } else {
             -999
         };
@@ -795,7 +798,7 @@ fn sessions_test(
         l != "spinning"
     });
     let job = sys::handle_duplicate(stack.session, rt::abi::rights::Rights::SAME.0);
-    let running = sys::job_info(job.a1 as u64, 0).a1;
+    let running = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     say(&alloc::format!(
         "job processes while open: {}\r\n",
         if running >= 5 {
@@ -806,13 +809,13 @@ fn sessions_test(
     ));
     stop_stack(stack);
     // (processes are reaped a moment after the kill)
-    let mut left = sys::job_info(job.a1 as u64, 0).a1;
+    let mut left = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     for _ in 0..100 {
         if left == 0 {
             break;
         }
         io::nap(20);
-        left = sys::job_info(job.a1 as u64, 0).a1;
+        left = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     }
     say(&alloc::format!("job processes after close: {left}\r\n"));
     sys::handle_close(mine);
@@ -884,7 +887,7 @@ fn terminal_demo(tty: u64, ctl: u64, txid: &mut u32, mode: u8, query: bool, firs
                     let _ = io::write_all(tty, alloc::format!("raw: {b:02x}\n").as_bytes());
                 }
             }
-            Some(Status::ShouldWait) => {}
+            Some(Status::ShouldWait) | Some(Status::Retry) => {}
             _ => return,
         }
         let mut rb = [0u8; 16];
@@ -933,7 +936,7 @@ fn read_until(sock: u64, needle: &[u8], ms: u64) -> Option<Vec<u8>> {
         let r = sys::socket_read(sock, buf.as_mut_ptr(), buf.len());
         match r.status() {
             Some(rt::abi::status::Status::Ok) if r.a1 > 0 => got.extend_from_slice(&buf[..r.a1]),
-            Some(rt::abi::status::Status::ShouldWait) => {
+            Some(rt::abi::status::Status::ShouldWait) | Some(rt::abi::status::Status::Retry) => {
                 if sys::clock_get() >= deadline {
                     return None;
                 }
@@ -1009,7 +1012,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         return 25;
     }
     say("attached: a prompt, and a job running");
-    let before = sys::job_info(job, 0).a1;
+    let before = sys::job_usage(job, sys::Reading::Processes).a1;
 
     // 2. the backend closes: a detach, not a hangup
     sys::handle_close(mine);
@@ -1022,7 +1025,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         } else {
             "runs"
         },
-        if sys::job_info(job, 0).a1 >= before {
+        if sys::job_usage(job, sys::Reading::Processes).a1 >= before {
             "runs"
         } else {
             "lost processes"
@@ -1072,13 +1075,13 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     ));
     sys::handle_close(mine);
     stop_stack(stack);
-    let mut left = sys::job_info(job, 0).a1;
+    let mut left = sys::job_usage(job, sys::Reading::Processes).a1;
     for _ in 0..100 {
         if left == 0 {
             break;
         }
         io::nap(20);
-        left = sys::job_info(job, 0).a1;
+        left = sys::job_usage(job, sys::Reading::Processes).a1;
     }
     say(&alloc::format!("job processes after the hangup: {left}"));
     sys::handle_close(job);
@@ -1117,7 +1120,7 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
         .unwrap_or("")
         .lines()
         .any(|l| l.trim() == "oom=kill:programs");
-    let res = sys::resource_root();
+    let res = rt::roots::resource();
     if res.status != 0 {
         return None;
     }
@@ -1171,7 +1174,7 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     use rt::abi::rights::Rights;
     use rt::sys;
     // the table is at the start of the image; the program is read from its extent
-    let total = sys::vmo_get_size(image_vmo);
+    let total = sys::vmo_size(image_vmo);
     if total.status != 0 {
         return 4;
     }
@@ -1192,8 +1195,8 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
             return 50;
         }
     }
-    let job = sys::job_root();
-    let res = sys::resource_root();
+    let job = rt::roots::job();
+    let res = rt::roots::resource();
     if job.status != 0 || res.status != 0 {
         return 51;
     }
@@ -1254,5 +1257,5 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     if w.status != 0 {
         return 55;
     }
-    sys::process_info(p).a1 as i64 as i32
+    sys::process_exit_code(p).a1 as i64 as i32
 }

@@ -14,9 +14,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rt::abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{DomainRights, JobRights, ProcessRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as S;
+use rt::sys::Reading as R;
 use rt::{ensure, ensure_eq, println, report, sys, Detail, Ret};
 
 type Outcome = Result<(), Detail>;
@@ -245,9 +246,9 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
     );
     let reads = mem_takes_of(
         || {
+            // (AC5: `object_get_info`, which replaced `object_info`, copies its record to the caller's memory, so it is no call over the handles alone)
             for _ in 0..1000 {
                 sys::object_signals(e);
-                ok(sys::object_info(e), "object_info")?;
             }
             Ok(())
         },
@@ -256,7 +257,7 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
     ensure_eq!(
         reads,
         [0, 0, 0],
-        "takes of VMO, JOBS, FRAME by 1000 object_signals and object_info"
+        "takes of VMO, JOBS, FRAME by 1000 object_signals"
     );
     ok(sys::handle_close(e), "close the event")?;
     Ok(())
@@ -309,7 +310,7 @@ fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
             while sys::channel_read(ch, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0).status == 0 {
                 made[i] = u64::from_le_bytes(buf);
             }
-            let info = sys::process_info(p);
+            let info = sys::process_exit_code(p);
             if r.is_ok() && i == 0 {
                 // (the ledger's audit while the four work: every section publishes its family's totals with FRAME held, so a reading at
                 // any moment balances, not only at rest)
@@ -361,7 +362,7 @@ fn run_family_workers(vmos: [u64; 4], rounds: u64) -> Outcome {
 /// four unrelated families work are counted (`debug_stat` 266 to 269), and no fault's section waits for `JOBS` (267: a fresh page's fault
 /// charges nothing and credits nothing, so it never reaches the ledger).
 fn unrelated_families_do_not_contend() -> Outcome {
-    let harts = job_use(root_job()?, 7)?.0;
+    let harts = job_use(root_job()?, R::Processors)?.0;
     ensure_eq!(sys::debug_stat(230), 0, "the audit before");
     let families = sys::debug_stat(249);
     let mut vmos = [0u64; 4];
@@ -696,9 +697,9 @@ fn unknown_syscalls_are_refused() -> Outcome {
         "syscall 999"
     );
     ensure_eq!(
-        st(rt::syscall(rt::abi::syscall::number(5), [0; 6])),
+        st(rt::syscall(unused_call_number()?, [0; 6])),
         Some(S::BadSyscall),
-        "unassigned number 5"
+        "an unassigned number"
     );
     ensure_eq!(
         st(rt::syscall(usize::MAX, [0; 6])),
@@ -806,9 +807,9 @@ fn debug_calls_need_a_debug_resource() -> Outcome {
     for h in [inspect_only, write_only, e] {
         sys::handle_close(h);
     }
-    // a second `debug_root` from the privileged suite is another handle to the same kind of authority
-    let again = sys::debug_root();
-    ensure_eq!(again.status, 0, "debug_root again");
+    // another handle to the same debug resource is a duplicate of it (no call makes a new one, AC1)
+    let again = sys::handle_duplicate(dbg, Rights::SAME.0);
+    ensure_eq!(again.status, 0, "duplicate the debug resource");
     sys::handle_close(again.a1 as u64);
     // a refused `debug_stat` reads as 0, not as the selector it was given
     rt::debug::set(0);
@@ -819,16 +820,573 @@ fn debug_calls_need_a_debug_resource() -> Outcome {
         0,
         "a process with no debug resource reads no counters"
     );
-    // a program the suite started with no startup message (so no debug resource, and not privileged) can neither forge a verdict line nor ask for the resource
+    // a program the suite started with no startup message (so no debug resource) cannot forge a verdict line, and no call gives it one
     let (p, _mine) = launch(83)?;
     wait_ended(p, 500)?;
-    let r = sys::process_info(p);
+    let r = sys::process_exit_code(p);
     ensure_eq!(
         (r.status, r.a1 as i64),
         (0, 0),
-        "the confined child's debug_write was BAD_HANDLE and its debug_root ACCESS_DENIED"
+        "the confined child's debug_write was BAD_HANDLE"
     );
     Ok(())
+}
+
+/// AC1 (P2, INVARIANTS H5, J3): the kernel starts this process with the root job, the root resource and a debug resource in its startup message (the
+/// first message on its bootstrap channel), and no call makes any of them. Each is a handle of its kind with the documented rights (`Rights::JOB`,
+/// `Rights::RESOURCE`, `Rights::DEBUG`, and no more: a duplicate that asks for a right the handle lacks is refused), and the root job is the root: a job
+/// made under it shows in its `object_get_info`'s JOB topic, and this process (started by the kernel) is one of its processes.
+fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome {
+    let job = ok(rt::roots::job(), "the root job")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let dbg = rt::debug::handle();
+    ensure!(dbg != 0, "a debug resource arrived");
+    // the kinds: each call checks the kind of the handle it is given
+    ensure_eq!(
+        st(sys::job_usage(job, sys::Reading::Processes)),
+        Some(S::Ok),
+        "the root job is a job"
+    );
+    ensure_eq!(
+        st(sys::job_usage(res, sys::Reading::Processes)),
+        Some(S::WrongType),
+        "the resource is not a job"
+    );
+    ensure_eq!(
+        st(sys::job_usage(dbg, sys::Reading::Processes)),
+        Some(S::WrongType),
+        "the debug resource is not a job"
+    );
+    let dtb = sys::resource_dtb(res);
+    ensure_eq!(
+        st(dtb),
+        Some(S::Ok),
+        "the root resource is a resource (it reads the device tree)"
+    );
+    sys::handle_close(dtb.a1 as u64);
+    ensure_eq!(
+        st(sys::resource_dtb(job)),
+        Some(S::WrongType),
+        "a job is not a resource"
+    );
+    ensure_eq!(
+        st(sys::resource_dtb(dbg)),
+        Some(S::WrongType),
+        "a debug resource is not a resource"
+    );
+    let stat = |h: u64| {
+        st(rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [h as usize, 0, 0, 0, 0, 0],
+        ))
+    };
+    ensure_eq!(stat(dbg), Some(S::Ok), "the debug resource reads a counter");
+    ensure_eq!(
+        stat(job),
+        Some(S::WrongType),
+        "a job is not a debug resource"
+    );
+    ensure_eq!(
+        stat(res),
+        Some(S::WrongType),
+        "the root resource is not a debug resource"
+    );
+    // the rights: exactly the documented ones (a duplicate of a handle can only have fewer)
+    for (h, want, what) in [
+        (job, Rights::JOB, "the root job"),
+        (res, Rights::RESOURCE, "the root resource"),
+        (dbg, Rights::DEBUG, "the debug resource"),
+    ] {
+        let d = sys::handle_duplicate(h, want.0);
+        ensure_eq!(
+            st(d),
+            Some(S::Ok),
+            "{what} has all of its documented rights"
+        );
+        sys::handle_close(d.a1 as u64);
+        ensure_eq!(
+            st(sys::handle_duplicate(h, want.0 | Rights::READ.0)),
+            Some(S::AccessDenied),
+            "{what} has nothing beyond them"
+        );
+    }
+    // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    let (jobs_before, _) = job_use(job, R::Jobs)?;
+    let (procs, _) = job_use(job, R::Processes)?;
+    ensure!(
+        procs >= 1,
+        "the root job holds this process ({procs} processes)"
+    );
+    let child = self::job(job, u64::MAX, u64::MAX, u64::MAX)?;
+    ensure_eq!(
+        job_use(job, R::Jobs)?.0,
+        jobs_before + 1,
+        "a child job made under the root job is visible in its JOB topic"
+    );
+    sys::handle_close(child);
+    for h in [job, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// AC1: a program the launcher (here, `process_create` and `process_start` by the suite) starts holds no root job, no root resource and no debug
+/// resource, and nothing it can call gives it one: the three calls that did are gone, and no number that is not a call is answered. The crash
+/// program's variants look from inside: 31 (no root job: bit 0), 50 (no root resource: bit 0) and 83 (no debug resource: `debug_write` is BAD_HANDLE).
+fn a_launched_program_holds_no_root() -> Outcome {
+    // the control: the predicate the crash program applies (the stash answers BAD_HANDLE) is false here, in the process the kernel started with
+    // its roots, so a launched program that reports it true is telling something, not answering for everyone
+    let (jd, rd) = (rt::roots::job(), rt::roots::resource());
+    ensure!(
+        jd.status == 0 && rd.status == 0,
+        "this process, started by the kernel, holds the roots the crash program's check looks for"
+    );
+    sys::handle_close(jd.a1 as u64);
+    sys::handle_close(rd.a1 as u64);
+    let root = root_job()?;
+    let j = job(root, 1, u64::MAX, u64::MAX)?;
+    let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 31, j)?;
+    wait_ended(p, 500)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    ensure_eq!(
+        code & 1,
+        1,
+        "a launched program holds no root job (exit code {code})"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    let (p, _mine) = launch(50)?;
+    wait_ended(p, 2000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    ensure_eq!(
+        code & 1,
+        1,
+        "a launched program holds no root resource (exit code {code})"
+    );
+    sys::handle_close(p);
+    let (p, _mine) = launch(83)?;
+    wait_ended(p, 500)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "a launched program holds no debug resource"
+    );
+    sys::handle_close(p);
+    // nothing to call: the numbers the three root calls had are free, as is every number that is not a call, with any arguments
+    for n in (0..rt::abi::syscall::LIMIT)
+        .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+    {
+        ensure_eq!(
+            st(rt::library::raw(n, [0; 6])),
+            Some(S::BadSyscall),
+            "number {n} is no call"
+        );
+    }
+    Ok(())
+}
+
+/// The job `j`'s kernel objects alive now (the JOB topic's objects, its objects and those of the jobs below it).
+fn objects_of(j: u64) -> Result<u64, Detail> {
+    Ok(job_use(j, R::Objects)?.0)
+}
+
+/// A child job of `parent` with no limits and the creation-policy mask `deny` (`abi::deny`).
+fn job_denying(parent: u64, deny: u64) -> Result<u64, Detail> {
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(deny);
+    Ok(ok(
+        rt::sys::job_create_with(parent, &l),
+        "job_create with a policy",
+    )?
+    .a1 as u64)
+}
+
+/// AC4 (P5, INVARIANTS J1 and J5): every call that makes an object takes the job it charges, the last argument (0: the caller's own job), and the object count of
+/// that job moves, not another's (read with the JOB topic's objects). The handle errors are the job argument's: BAD_HANDLE for a stale value, WRONG_TYPE for a handle of
+/// another kind, ACCESS_DENIED for a job handle without MANAGE; each leaves every count as it was. Run for each of the calls the machine allows (the device-domain
+/// calls inside a brought-up test function; `interrupt_create` where the machine admits the RTC's source).
+fn every_creating_call_names_its_payer() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let root = root_job()?;
+    let ev = event()?;
+    let src = vmo(1)?;
+    let (pager, pch) = {
+        let r = ok(sys::pager_create(), "a pager of the caller's own")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let r = (|| {
+        let b = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let plain = ok(
+            sys::handle_duplicate(b, Rights::DUPLICATE.0 | Rights::INSPECT.0),
+            "a job handle without MANAGE",
+        )?
+        .a1 as u64;
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 13] = [
+            ("channel_create", &|j| sys::channel_create_in(j)),
+            ("socket_create", &|j| sys::socket_create_in(j)),
+            ("event_create", &|j| sys::event_create_in(j)),
+            ("port_create", &|j| sys::port_create_in(j)),
+            ("vmo_create", &|j| sys::vmo_create_in(1, j)),
+            ("vmo_create_child", &|j| {
+                sys::vmo_create_child(src, 0, 4096, j, rt::abi::child_flags::PRIVATE)
+            }),
+            ("vmo_create_physical", &|j| {
+                sys::vmo_create_physical_in(res, RTC_PA, 4096, j)
+            }),
+            ("pager_create", &|j| sys::pager_create_in(j)),
+            ("pager_create_vmo", &|j| {
+                sys::pager_create_vmo_in(pager, 1, 4096, 0, j)
+            }),
+            ("memory_pressure_create", &|j| {
+                sys::memory_pressure_create_in(res, j)
+            }),
+            ("resource_swap", &|j| sys::resource_swap_in(res, j)),
+            ("resource_dtb", &|j| sys::resource_dtb_in(res, j)),
+            ("process_create", &|j| sys::process_create_in(j)),
+        ];
+        for (name, call) in calls {
+            // the job's usage must move on the job named, for a call that succeeds: B by its handle, the root's own job (the caller's) for 0
+            let before = objects_of(b)?;
+            let made = call(b);
+            ensure_eq!(st(made), Some(S::Ok), "{name} naming a job");
+            ensure!(
+                objects_of(b)? > before,
+                "{name}: the named job's object count moved"
+            );
+            let (b_then, root_then) = (objects_of(b)?, objects_of(root)?);
+            let zero = call(0);
+            ensure_eq!(st(zero), Some(S::Ok), "{name} with job 0");
+            ensure_eq!(
+                objects_of(b)?,
+                b_then,
+                "{name}: job 0 did not charge the named job"
+            );
+            ensure!(
+                objects_of(root)? > root_then,
+                "{name}: job 0 charged the caller's own job"
+            );
+            // the handle errors, with nothing changed
+            let before = (objects_of(b)?, objects_of(root)?);
+            for (what, value, want) in [
+                ("without MANAGE", plain, S::AccessDenied),
+                ("of another kind", ev, S::WrongType),
+                ("stale", 0xdead_beef_dead_beef, S::BadHandle),
+            ] {
+                ensure_eq!(
+                    st(call(value)),
+                    Some(want),
+                    "{name} with a job handle {what}"
+                );
+            }
+            ensure_eq!(
+                (objects_of(b)?, objects_of(root)?),
+                before,
+                "{name}: the refused calls charged nothing"
+            );
+            // what the calls made goes again (the handles of the made objects; a pair's second too)
+            for r in [made, zero] {
+                sys::handle_close(r.a1 as u64);
+                if matches!(name, "channel_create" | "socket_create" | "pager_create") {
+                    sys::handle_close(r.a2 as u64);
+                }
+            }
+        }
+        // job_create's parent is the job charged (its object and its job count), and 0 is no parent
+        let before = (objects_of(b)?, job_use(b, R::Jobs)?.0);
+        let child = ok(
+            sys::job_create(b, &rt::sys::NO_LIMITS),
+            "job_create under b",
+        )?
+        .a1 as u64;
+        let after = (objects_of(b)?, job_use(b, R::Jobs)?.0);
+        ensure!(
+            after.0 > before.0 && after.1 > before.1,
+            "job_create charged the parent: {before:?} -> {after:?}"
+        );
+        ensure_eq!(
+            st(sys::job_create(0, &rt::sys::NO_LIMITS)),
+            Some(S::BadHandle),
+            "job_create names its parent"
+        );
+        ensure_eq!(
+            st(sys::job_create(plain, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "job_create's parent needs MANAGE"
+        );
+        sys::handle_close(child);
+        // interrupt_create, where the machine admits the RTC's source (the same rows: the interrupt is charged to the job named)
+        let before = objects_of(b)?;
+        let irq = sys::interrupt_create_in(res, RTC_IRQ, b);
+        match st(irq) {
+            Some(S::Ok) => {
+                ensure!(
+                    objects_of(b)? > before,
+                    "interrupt_create: the named job's object count moved"
+                );
+                sys::handle_close(irq.a1 as u64);
+                ensure_eq!(
+                    st(sys::interrupt_create_in(
+                        res,
+                        RTC_IRQ,
+                        0xdead_beef_dead_beef
+                    )),
+                    Some(S::BadHandle),
+                    "interrupt_create with a stale job"
+                );
+                ensure_eq!(
+                    st(sys::interrupt_create_in(res, RTC_IRQ, ev)),
+                    Some(S::WrongType),
+                    "an event is no job"
+                );
+            }
+            Some(S::NotSupported) | Some(S::InvalidArgs) => {} // (no interrupt controller, or the source is not admitted here)
+            other => ensure!(false, "interrupt_create naming a job: {other:?}"),
+        }
+        // the device-domain calls, inside a brought-up test function (a domain needs a device)
+        with_test_function(|res, _, _| {
+            let before = objects_of(b)?;
+            let dma = ok(
+                sys::vmo_create_dma_in(res, 1, b),
+                "vmo_create_dma_in naming a job",
+            )?
+            .a1 as u64;
+            ensure!(
+                objects_of(b)? > before,
+                "vmo_create_dma_in: the named job's object count moved"
+            );
+            let dom = ok(
+                sys::iodomain_create(res, IOMMU_TEST_DID, b),
+                "iodomain_create naming a job",
+            )?
+            .a1 as u64;
+            ensure!(
+                objects_of(b)? > before + 1,
+                "iodomain_create: the named job's object count moved"
+            );
+            for (what, value, want) in [
+                ("without MANAGE", plain, S::AccessDenied),
+                ("of another kind", ev, S::WrongType),
+                ("stale", 0xdead_beef_dead_beef, S::BadHandle),
+            ] {
+                ensure_eq!(
+                    st(sys::vmo_create_dma_in(res, 1, value)),
+                    Some(want),
+                    "vmo_create_dma_in with a job handle {what}"
+                );
+                ensure_eq!(
+                    st(sys::iodomain_create(res, IOMMU_TEST_DID, value)),
+                    Some(want),
+                    "iodomain_create with a job handle {what}"
+                );
+            }
+            sys::handle_close(dom);
+            sys::handle_close(dma);
+            Ok(())
+        })?;
+        nap(100)?; // (the domain's destruction ends with no lock held; the tests after this one want the device unattached)
+        sys::handle_close(plain);
+        sys::handle_close(b);
+        Ok(())
+    })();
+    for h in [pager, pch, src, ev, root] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// AC4 (P5, INVARIANTS J5 and the policy row): a job's creation policy denies a kind to the job and every job below it. A denied create is ACCESS_DENIED with nothing
+/// charged (the object counts of the jobs it could have touched are as they were), whichever job the call names or the caller's own job is; a kind the policy does not
+/// deny is made; a grandchild inherits the denial; a job below does not leak a denial upward or sideways; `job_set_limits` may add a bit and a clear is ACCESS_DENIED, as is
+/// a record too short to carry the mask on a job that has one; a program running in the denied job sees its own job (job 0) denied.
+fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
+    use rt::abi::deny as d;
+    let root = root_job()?;
+    let r = (|| {
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD;
+        let p = job_denying(root, policy)?;
+        let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
+        let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let both = [p, g];
+        // every denied kind, naming either job: ACCESS_DENIED, and no job's object count moved
+        let counts = |js: &[u64]| -> Result<Vec<u64>, Detail> {
+            js.iter().map(|&j| objects_of(j)).collect()
+        };
+        let src = vmo(1)?;
+        let before = counts(&[p, g, sibling, root])?;
+        for j in both {
+            ensure_eq!(
+                st(sys::channel_create_in(j)),
+                Some(S::AccessDenied),
+                "channel_create in the denied job {j:#x}"
+            );
+            ensure_eq!(
+                st(sys::event_create_in(j)),
+                Some(S::AccessDenied),
+                "event_create"
+            );
+            ensure_eq!(
+                st(sys::vmo_create_in(1, j)),
+                Some(S::AccessDenied),
+                "vmo_create"
+            );
+            ensure_eq!(
+                st(sys::process_create_in(j)),
+                Some(S::AccessDenied),
+                "process_create"
+            );
+            ensure_eq!(
+                st(sys::vmo_create_child(
+                    src,
+                    0,
+                    4096,
+                    j,
+                    rt::abi::child_flags::PRIVATE
+                )),
+                Some(S::AccessDenied),
+                "vmo_create_child"
+            );
+        }
+        // (the `vmo(1)` above made objects in the caller's own job, the root; the denied jobs and the sibling are as they were)
+        let after = counts(&[p, g, sibling])?;
+        ensure_eq!(
+            after,
+            before[..3].to_vec(),
+            "a denied create charged no job it could have named"
+        );
+        // the kinds the policy does not deny are made, in the denied job and below it
+        for j in both {
+            for r in [sys::socket_create_in(j), sys::port_create_in(j)] {
+                ensure_eq!(st(r), Some(S::Ok), "a kind the policy does not deny");
+                sys::handle_close(r.a1 as u64);
+                if r.a2 != 0 {
+                    sys::handle_close(r.a2 as u64);
+                }
+            }
+        }
+        // the sibling has no policy of its own: it is not bound by the grandchild's ancestors
+        let e = sys::event_create_in(sibling);
+        ensure_eq!(st(e), Some(S::Ok), "a sibling of the denied job is free");
+        sys::handle_close(e.a1 as u64);
+        // job_set_limits: adding a bit is allowed; a record that clears one is ACCESS_DENIED; so is one too short to carry the mask
+        let more = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy | d::SOCKET);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &more)),
+            Some(S::Ok),
+            "adding a bit"
+        );
+        ensure_eq!(
+            st(sys::socket_create_in(g)),
+            Some(S::AccessDenied),
+            "the added bit binds the grandchild"
+        );
+        let fewer = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &fewer)),
+            Some(S::AccessDenied),
+            "a clear is refused"
+        );
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(
+                p,
+                &rt::sys::JobLimits::new(rt::sys::NO_LIMITS)
+            )),
+            Some(S::AccessDenied),
+            "clearing all is refused"
+        );
+        ensure_eq!(
+            st(rt::sys::job_set_limits(p, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "a short record clears the mask"
+        );
+        ensure_eq!(
+            st(sys::socket_create_in(g)),
+            Some(S::AccessDenied),
+            "and the mask is as it was"
+        );
+        // an unknown bit is INVALID_ARGS
+        let junk = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy | (1 << 40));
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &junk)),
+            Some(S::InvalidArgs),
+            "an unknown bit"
+        );
+        ensure_eq!(
+            st(rt::sys::job_create_with(root, &junk)),
+            Some(S::InvalidArgs),
+            "an unknown bit at job_create"
+        );
+        // the grandchild may add its own, and the root (the caller's own job) is not bound by its descendants
+        let own = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::PORT);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(g, &own)),
+            Some(S::Ok),
+            "the grandchild adds a bit of its own"
+        );
+        ensure_eq!(
+            st(sys::port_create_in(g)),
+            Some(S::AccessDenied),
+            "the grandchild's own bit"
+        );
+        let e = sys::event_create();
+        ensure_eq!(
+            st(e),
+            Some(S::Ok),
+            "the caller's own job is not bound by a job below it"
+        );
+        sys::handle_close(e.a1 as u64);
+        // a program in the denied job: its own job is job 0, and the policy binds it through the tree (the crash program's variant 85 exits 0 when it sees
+        // channel_create(0) and port_create... denied and what is not denied made)
+        let w = job_denying(root, d::CHANNEL | d::SOCKET)?;
+        let (proc, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 85, w)?;
+        wait_ended(proc, 1000)?;
+        ensure_eq!(
+            sys::process_exit_code(proc).a1 as i64,
+            0,
+            "the program in the denied job saw its own job's policy"
+        );
+        sys::handle_close(proc);
+        // a job that denies threads refuses `process_start`'s first thread, and `thread_spawn` (`ksys/tests/create_calls.rs`: the start needs a loaded image)
+        let nojobs = job_denying(root, d::JOB)?;
+        ensure_eq!(
+            st(sys::job_create(nojobs, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "job_create under a job that denies jobs"
+        );
+        sys::handle_close(nojobs);
+        // the machine-only creators (`interrupt_create`, `resource_dtb`, `vmo_create_physical`) honour the policy too: INTERRUPT and VMO denied
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+        let nm = job_denying(root, d::INTERRUPT | d::VMO)?;
+        let before = objects_of(nm)?;
+        ensure_eq!(
+            st(sys::resource_dtb_in(res, nm)),
+            Some(S::AccessDenied),
+            "resource_dtb in a job that denies VMOs"
+        );
+        ensure_eq!(
+            st(sys::vmo_create_physical_in(res, RTC_PA, 4096, nm)),
+            Some(S::AccessDenied),
+            "vmo_create_physical in a job that denies VMOs"
+        );
+        // (a machine with no RTC source admitted, or one already owned, says so before the policy is asked)
+        let irq = sys::interrupt_create_in(res, RTC_IRQ, nm);
+        ensure!(
+            matches!(
+                st(irq),
+                Some(S::AccessDenied | S::NotSupported | S::InvalidArgs | S::BadState)
+            ),
+            "interrupt_create in a job that denies interrupts: {:?}",
+            st(irq)
+        );
+        ensure_eq!(objects_of(nm)?, before, "nothing was charged");
+        sys::handle_close(nm);
+        sys::handle_close(src);
+        for h in [p, g, sibling, w] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::handle_close(root);
+    r
 }
 
 fn abi_debug() -> usize {
@@ -2204,7 +2762,7 @@ fn weaker(h: u64, rights: u32) -> Result<u64, Detail> {
 
 fn vmo_basics() -> Outcome {
     let v = vmo(3)?;
-    ensure_eq!(sys::vmo_get_size(v).a1, 3 * 4096, "size of a 3 page VMO");
+    ensure_eq!(sys::vmo_size(v).a1, 3 * 4096, "size of a 3 page VMO");
     let data: [u8; 20] = core::array::from_fn(|i| i as u8 + 1);
     ensure_eq!(
         st(sys::vmo_write(v, 4090, data.as_ptr(), 20)),
@@ -2288,12 +2846,9 @@ fn vmo_basics() -> Outcome {
         Some(S::WrongType),
         "an event is no VMO"
     );
-    ensure_eq!(st(sys::vmo_get_size(BAD)), Some(S::BadHandle), "bad handle");
+    ensure_eq!(st(sys::vmo_size(BAD)), Some(S::BadHandle), "bad handle");
     ensure_eq!(
-        st(rt::syscall(
-            rt::abi::syscall::VMO_GET_SIZE,
-            [v as usize ^ (1usize << 40), 0, 0, 0, 0, 0]
-        )),
+        st(sys::vmo_size(v ^ (1u64 << 40))),
         Some(S::BadHandle),
         "a wide handle"
     );
@@ -2401,7 +2956,7 @@ fn process_map_argument_checks() -> Outcome {
         Some(S::AccessDenied),
         "no MAP right"
     );
-    let ro_map = weaker(v, Rights::READ.0 | Rights::MAP.0)?;
+    let ro_map = weaker(v, Rights::READ.0 | VmoRights::MAP.bits())?;
     ensure_eq!(
         st(sys::process_map(p, ro_map, 0x8_0000, 0, 4096, PF_W)),
         Some(S::AccessDenied),
@@ -2417,11 +2972,11 @@ fn process_map_argument_checks() -> Outcome {
         Some(S::Ok),
         "R with READ|MAP"
     );
-    let no_manage = weaker(p, Rights::WAIT.0)?;
+    let no_map_into = weaker(p, Rights::WAIT.0)?;
     ensure_eq!(
-        st(sys::process_map(no_manage, v, 0x9_0000, 0, 4096, PF_R)),
+        st(sys::process_map(no_map_into, v, 0x9_0000, 0, 4096, PF_R)),
         Some(S::AccessDenied),
-        "no MANAGE"
+        "no MAP_INTO"
     );
     let e = event()?;
     ensure_eq!(
@@ -2466,9 +3021,9 @@ fn process_map_argument_checks() -> Outcome {
         "no mapping starts there"
     );
     ensure_eq!(
-        st(sys::process_unmap(no_manage, 0x1_0000)),
+        st(sys::process_unmap(no_map_into, 0x1_0000)),
         Some(S::AccessDenied),
-        "unmap needs MANAGE"
+        "unmap needs MAP_INTO"
     );
     ensure_eq!(st(sys::process_unmap(p, 0x1_0000)), Some(S::Ok), "unmap");
     ensure_eq!(
@@ -2547,26 +3102,30 @@ fn process_start_argument_checks() -> Outcome {
         Some(S::WrongType),
         "an event as the process"
     );
-    let no_manage = weaker(p, Rights::INSPECT.0)?;
+    let no_start = weaker(p, Rights::INSPECT.0)?;
     ensure_eq!(
-        st(sys::process_start(no_manage, 0x2_0000, 0x4_1000, theirs, 0)),
+        st(sys::process_start(no_start, 0x2_0000, 0x4_1000, theirs, 0)),
         Some(S::AccessDenied),
-        "no MANAGE"
+        "no START"
     );
     ensure!(
         sys::object_signals(theirs).status == 0 && sys::object_signals(mine).status == 0,
         "a refused start left the handle with us"
     );
-    // process_kill / process_info argument checks on the same process
-    ensure_eq!(st(sys::process_info(p)), Some(S::BadState), "not ended yet");
+    // process_kill / PROCESS topic argument checks on the same process
     ensure_eq!(
-        st(sys::process_info(no_manage)),
+        st(sys::process_exit_code(p)),
+        Some(S::BadState),
+        "not ended yet"
+    );
+    ensure_eq!(
+        st(sys::process_exit_code(no_start)),
         Some(S::BadState),
         "INSPECT is enough"
     );
     let weak = weaker(p, Rights::WAIT.0)?;
     ensure_eq!(
-        st(sys::process_info(weak)),
+        st(sys::process_exit_code(weak)),
         Some(S::AccessDenied),
         "info needs INSPECT"
     );
@@ -2610,7 +3169,7 @@ fn fetch_the_program_image() -> Outcome {
         "the reply carries a handle (call: status, nbytes, nhandles)"
     );
     let image = got[0];
-    let size = sys::vmo_get_size(image).a1;
+    let size = sys::vmo_size(image).a1;
     ensure!(size > 1000, "the image VMO is {size} bytes");
     let mut head = [0u8; 4];
     sys::vmo_read(image, 0, head.as_mut_ptr(), 4);
@@ -2655,7 +3214,7 @@ fn launch_image_with(
 ) -> Result<(u64, u64), Detail> {
     ensure!(image != 0, "no image was fetched");
     // (the image is read whole and parsed by the runtime's loader, which places a static-PIE, relocates it and maps its stack: HD2)
-    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let proc = if job == 0 {
@@ -2702,7 +3261,7 @@ static TRACKED_H: [AtomicU64; TRACKED_MAX] = [const { AtomicU64::new(0) }; TRACK
 static TRACKED_ID: [AtomicU64; TRACKED_MAX] = [const { AtomicU64::new(0) }; TRACKED_MAX];
 
 fn track(p: u64) -> u64 {
-    let id = sys::object_info(p).a1 as u64;
+    let id = sys::koids(p).a1 as u64;
     for i in 0..TRACKED_MAX {
         if TRACKED_H[i]
             .compare_exchange(0, p, Ordering::SeqCst, Ordering::SeqCst)
@@ -2725,7 +3284,7 @@ fn reap_tracked() {
             continue;
         }
         let id = TRACKED_ID[i].load(Ordering::SeqCst);
-        let info = sys::object_info(h);
+        let info = sys::koids(h);
         if info.status == 0 && info.a1 as u64 == id {
             sys::process_kill(h, -1);
             sys::handle_close(h);
@@ -2814,7 +3373,7 @@ fn wait_ended_or_say(proc: u64, threads: &[u64], ticks: u64) -> Outcome {
     }
     let mut d = Detail::new();
     let _ = sys::debug_stat(132); // (the kernel prints its scheduler state: T243)
-    let pi = sys::process_info(proc);
+    let pi = sys::process_exit_code(proc);
     let _ = core::fmt::Write::write_fmt(
         &mut d,
         format_args!(
@@ -2827,7 +3386,7 @@ fn wait_ended_or_say(proc: u64, threads: &[u64], ticks: u64) -> Outcome {
         ),
     );
     for &t in threads {
-        let ti = sys::thread_info(t);
+        let ti = sys::thread_exit_code(t);
         let _ = core::fmt::Write::write_fmt(
             &mut d,
             format_args!(
@@ -2937,7 +3496,12 @@ fn the_system_library_is_in_every_process() -> Outcome {
     let base = rt::library::base();
     ensure!(base != 0, "the runtime found the library");
     let page = rt::library::page().ok_or_else(|| detail("read the data page"))?;
-    ensure_eq!(page.abi_version, libsys::page::ABI, "the ABI version");
+    ensure_eq!(page.abi_version, libsys::page::ABI, "the ABI major");
+    ensure_eq!(
+        page.abi_minor,
+        libsys::page::ABI_MINOR,
+        "the ABI minor (AC1b)"
+    );
     ensure_eq!(page.page_size, 4096, "the page size");
     ensure!(
         page.time_mult != 0 && page.time_shift == 32,
@@ -3044,14 +3608,14 @@ fn the_system_library_is_in_every_process() -> Outcome {
 }
 
 /// OD158 (3), T313: `clock_get` is the system library's alone. 1000 calls through the library make no kernel entry: the kernel answers the
-/// old number BAD_SYSCALL now and counts every refusal of it (`debug_stat` 131, which counts only the two old numbers), so a library clock that trapped would both fail and move the
-/// count; the same number through the raw entry is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
+/// number (it has none) BAD_SYSCALL and counts every such refusal (`debug_stat` 131), so a library clock that trapped would both fail and move the
+/// count; a number that is not a call, through the raw entry, is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
 /// is the `time` counter, the clock's zero is the page's `time_base`).
 fn the_library_clock_makes_no_kernel_entry() -> Outcome {
     let before = sys::debug_stat(131);
     let mut last = 0u64;
     for _ in 0..1000 {
-        let r = rt::syscall(rt::abi::syscall::CLOCK_GET, [0; 6]); // (through the library's wrapper, as `sys::clock_get`, with its status)
+        let r = rt::library::clock_get(); // (the library's function, as `sys::clock_ns` calls it, with its status)
         ensure_eq!(r.status, 0, "clock_get through the library");
         let t = r.a1 as u64;
         ensure!(t >= last, "the clock went back: {last} then {t}");
@@ -3062,11 +3626,12 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
         before,
         "1000 clock_get calls reached the kernel's refusal of its old number"
     );
+    let none = unused_call_number()?;
     for _ in 0..10 {
         ensure_eq!(
-            st(rt::library::raw(rt::abi::syscall::CLOCK_GET, [0; 6])),
+            st(rt::library::raw(none, [0; 6])),
             Some(S::BadSyscall),
-            "the kernel has no clock_get of its own"
+            "the kernel has no clock_get of its own: a number that is no call is refused"
         );
     }
     ensure_eq!(
@@ -3074,10 +3639,12 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
         before + 10,
         "the control: ten raw calls were refused and counted"
     );
+    // (and the library's `sys_port_wait` is one `port_wait_many` of a record of one: a bad handle is the kernel's answer, and the key and observed signals are 0)
+    let w = rt::library::port_wait(0x7777_7777, 0);
     ensure_eq!(
-        st(rt::library::raw(rt::abi::syscall::PORT_WAIT, [0; 6])),
-        Some(S::BadSyscall),
-        "nor a port_wait of its own (the library wraps port_wait_many)"
+        (st(w), w.a1, w.a2),
+        (Some(S::BadHandle), 0, 0),
+        "the library's port_wait"
     );
     // the library's clock and the `time` counter agree: the counter read before and after brackets the clock
     let page = rt::library::page().ok_or_else(|| detail("read the data page"))?;
@@ -3097,10 +3664,18 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
     Ok(())
 }
 
+/// A number below `abi::syscall::LIMIT` that is not a call in this build (AC1: the three root calls, `clock_get` and `port_wait`, and the two stubs left
+/// their numbers free; a build with `ABI_SHUFFLE_SEED` moves every number, so the free one is looked for in the table).
+fn unused_call_number() -> Result<usize, Detail> {
+    (0..rt::abi::syscall::LIMIT)
+        .find(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        .ok_or_else(|| detail("every number below LIMIT is a call"))
+}
+
 /// A child's exit code once it has ended (waited for up to `ticks`).
 fn exit_code_of(p: u64, ticks: u64) -> Result<i64, Detail> {
     wait_ended(p, ticks)?;
-    Ok(sys::process_info(p).a1 as i64)
+    Ok(sys::process_exit_code(p).a1 as i64)
 }
 
 /// T261 A5 (CNT1, OD158 (2)): the end-of-range counter boot's one test (`shard=e`, `make os-ktest-counters-end`, a soak target), with the kernel's
@@ -3155,7 +3730,7 @@ fn counters_refuse_at_their_end() -> Outcome {
     // (user threads until the thread ids' margin)
     let root = root_job()?;
     let me = me()?;
-    let base = job_use(root, 1)?.0;
+    let base = job_use(root, R::Threads)?.0;
     let rec = spawn_rec(spawn_probe);
     let mut made = 0u64;
     loop {
@@ -3182,7 +3757,7 @@ fn counters_refuse_at_their_end() -> Outcome {
         Some(S::NoMemory),
         "and refused again"
     );
-    usage_settles(root, 1, base, 1000)?;
+    usage_settles(root, R::Threads, base, 1000)?;
     // a process that needs a thread is refused at its start, with nothing charged for the thread
     let p = proc_create()?;
     let code = vmo(2)?;
@@ -3206,7 +3781,7 @@ fn counters_refuse_at_their_end() -> Outcome {
     for h in [p, code, data, mine, theirs] {
         sys::handle_close(h);
     }
-    usage_settles(root, 1, base, 1000)?;
+    usage_settles(root, R::Threads, base, 1000)?;
     // (objects until the koid's end; nothing is reused, so it stays refused)
     let mut events = 0u64;
     loop {
@@ -3250,7 +3825,7 @@ fn counters_refuse_at_their_end() -> Outcome {
 fn child_exit_code_and_terminated_signal() -> Outcome {
     let (p, mine) = launch(8)?;
     wait_ended(p, 500)?;
-    let r = sys::process_info(p);
+    let r = sys::process_exit_code(p);
     ensure_eq!((r.status, r.a1 as i64), (0, 42), "the child's exit code");
     ensure!(
         sys::object_signals(mine).a1 as u32 & sig::PEER_CLOSED != 0,
@@ -3263,7 +3838,7 @@ fn child_faults_are_contained() -> Outcome {
     for (variant, want) in [(1u64, -1001i64), (7, -1001), (5, -1002), (84, -1002)] {
         let (p, _mine) = launch(variant)?;
         wait_ended(p, 500)?;
-        let r = sys::process_info(p);
+        let r = sys::process_exit_code(p);
         ensure_eq!(
             (r.status, r.a1 as i64),
             (0, want),
@@ -3290,13 +3865,13 @@ fn fp_state_is_private_to_each_thread_and_process() -> Outcome {
     let (fresh, _m) = launch(61)?;
     wait_ended(fresh, 3000)?;
     ensure_eq!(
-        sys::process_info(fresh).a1 as i64,
+        sys::process_exit_code(fresh).a1 as i64,
         0,
         "a process's first FP use sees zero registers"
     );
     for (i, p) in procs.into_iter().enumerate() {
         wait_ended(p, 6000)?;
-        let code = sys::process_info(p).a1 as i64;
+        let code = sys::process_exit_code(p).a1 as i64;
         sys::handle_close(p);
         ensure_eq!(code, 0, "FP process {i} kept its own registers");
     }
@@ -3304,7 +3879,7 @@ fn fp_state_is_private_to_each_thread_and_process() -> Outcome {
     let (bad, _m) = launch(63)?;
     wait_ended(bad, 3000)?;
     ensure_eq!(
-        sys::process_info(bad).a1 as i64,
+        sys::process_exit_code(bad).a1 as i64,
         -1002,
         "an illegal instruction after FP use is fatal"
     );
@@ -3313,7 +3888,7 @@ fn fp_state_is_private_to_each_thread_and_process() -> Outcome {
     let (fresh, _m) = launch(61)?;
     wait_ended(fresh, 3000)?;
     ensure_eq!(
-        sys::process_info(fresh).a1 as i64,
+        sys::process_exit_code(fresh).a1 as i64,
         0,
         "a killed process's FP registers are not inherited"
     );
@@ -3336,14 +3911,14 @@ fn vector_state_is_private_to_each_thread_and_process() -> Outcome {
     let (fresh, _m) = launch(93)?;
     wait_ended(fresh, 3000)?;
     ensure_eq!(
-        sys::process_info(fresh).a1 as i64,
+        sys::process_exit_code(fresh).a1 as i64,
         0,
         "a process's first vector use sees zero registers"
     );
     sys::handle_close(fresh);
     for (i, p) in procs.into_iter().enumerate() {
         wait_ended(p, 6000)?;
-        let code = sys::process_info(p).a1 as i64;
+        let code = sys::process_exit_code(p).a1 as i64;
         sys::handle_close(p);
         ensure_eq!(code, 0, "vector process {i} kept its own registers");
     }
@@ -3355,13 +3930,13 @@ fn vector_state_is_private_to_each_thread_and_process() -> Outcome {
     ] {
         let (e, _m) = launch(arg)?;
         wait_ended(e, 3000)?;
-        ensure_eq!(sys::process_info(e).a1 as i64, 0, "{}", what);
+        ensure_eq!(sys::process_exit_code(e).a1 as i64, 0, "{}", what);
         sys::handle_close(e);
     }
     let (bad, _m) = launch(95)?;
     wait_ended(bad, 3000)?;
     ensure_eq!(
-        sys::process_info(bad).a1 as i64,
+        sys::process_exit_code(bad).a1 as i64,
         -1002,
         "an illegal instruction after vector use is fatal"
     );
@@ -3370,7 +3945,7 @@ fn vector_state_is_private_to_each_thread_and_process() -> Outcome {
     let (fresh, _m) = launch(93)?;
     wait_ended(fresh, 3000)?;
     ensure_eq!(
-        sys::process_info(fresh).a1 as i64,
+        sys::process_exit_code(fresh).a1 as i64,
         0,
         "a killed process's vector registers are not inherited"
     );
@@ -3641,13 +4216,17 @@ fn parent_and_child_talk() -> Outcome {
         "the reversed message"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 3, "its exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 3, "its exit code");
     Ok(())
 }
 
 fn kill_a_spinning_child() -> Outcome {
     let (p, _mine) = launch(15)?;
-    ensure_eq!(st(sys::process_info(p)), Some(S::BadState), "still running");
+    ensure_eq!(
+        st(sys::process_exit_code(p)),
+        Some(S::BadState),
+        "still running"
+    );
     let r = sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 4);
     ensure_eq!(
         st(r),
@@ -3656,7 +4235,11 @@ fn kill_a_spinning_child() -> Outcome {
     );
     ensure_eq!(st(sys::process_kill(p, 77)), Some(S::Ok), "kill it");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 77, "the exit code we gave");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        77,
+        "the exit code we gave"
+    );
     ensure_eq!(
         st(sys::process_kill(p, 1)),
         Some(S::BadState),
@@ -3708,7 +4291,7 @@ fn process_suspend_stops_a_spinner_and_resume_restarts_it() -> Outcome {
     );
     child_is_silent(mine, 10)?;
     ensure_eq!(
-        st(sys::process_info(p)),
+        st(sys::process_exit_code(p)),
         Some(S::BadState),
         "a stopped process has not ended"
     );
@@ -3785,13 +4368,17 @@ fn a_stopped_process_whose_wait_ends_stays_parked_until_resumed() -> Outcome {
         "its wait ended but it did not run"
     );
     ensure_eq!(
-        st(sys::process_info(p)),
+        st(sys::process_exit_code(p)),
         Some(S::BadState),
         "and it has not exited"
     );
     ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "resume");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 3, "it finished its work");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        3,
+        "it finished its work"
+    );
     let mut buf = [0u8; 8];
     let r = sys::channel_read(mine, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
     ensure_eq!(
@@ -3816,19 +4403,19 @@ fn a_stopped_process_can_be_killed_and_suspend_needs_the_kill_right() -> Outcome
         "kill it while stopped"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -7, "the kill's code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -7, "the kill's code");
     // rights, handle types
     let (q, _m) = launch(15)?;
-    let no_kill = weaker(q, Rights::PROCESS.0 & !Rights::KILL.0)?;
+    let no_suspend = weaker(q, Rights::PROCESS.0 & !ProcessRights::SUSPEND.bits())?;
     ensure_eq!(
-        st(sys::process_suspend(no_kill)),
+        st(sys::process_suspend(no_suspend)),
         Some(S::AccessDenied),
-        "suspend needs KILL"
+        "suspend needs SUSPEND (AC2: it was KILL)"
     );
     ensure_eq!(
-        st(sys::process_resume(no_kill)),
+        st(sys::process_resume(no_suspend)),
         Some(S::AccessDenied),
-        "resume needs KILL"
+        "resume needs SUSPEND"
     );
     let ev = event()?;
     ensure_eq!(
@@ -3858,7 +4445,7 @@ fn a_stopped_process_with_parked_threads_is_killed_without_a_resume() -> Outcome
         "kill it while its threads are parked"
     );
     wait_ended(p, 1000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -6, "the kill's code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -6, "the kill's code");
     thread_ended_with(t, -6)?;
     thread_ended_with(late, -6)
 }
@@ -3866,7 +4453,10 @@ fn a_stopped_process_with_parked_threads_is_killed_without_a_resume() -> Outcome
 fn a_process_can_stop_itself() -> Outcome {
     let (p, mine) = launch(72)?;
     let r = (|| -> Outcome {
-        let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+        let me_with_kill = weaker(
+            p,
+            ProcessRights::SUSPEND.bits() | Rights::WAIT.0 | Rights::TRANSFER.0,
+        )?;
         let sent = st(sys::channel_write(
             mine,
             b"k".as_ptr(),
@@ -3892,7 +4482,11 @@ fn a_process_can_stop_itself() -> Outcome {
             "resume it from outside"
         );
         wait_ended(p, 500)?;
-        ensure_eq!(sys::process_info(p).a1 as i64, 4, "it went on to its end");
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            4,
+            "it went on to its end"
+        );
         Ok(())
     })();
     if r.is_err() {
@@ -3913,7 +4507,7 @@ fn kill_a_blocked_child() -> Outcome {
     ensure_eq!(st(r), Some(S::TimedOut), "the child is blocked in a wait");
     ensure_eq!(st(sys::process_kill(p, -5)), Some(S::Ok), "kill it");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -5, "its exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -5, "its exit code");
     Ok(())
 }
 
@@ -3952,7 +4546,7 @@ fn a_process_that_never_started_can_be_killed() -> Outcome {
         sig::TERMINATED,
         "TERMINATED at once"
     );
-    ensure_eq!(sys::process_info(p).a1 as i64, 5, "exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 5, "exit code");
     ensure_eq!(
         st(sys::process_map(p, v, 0x2_0000, 0, 4096, PF_R)),
         Some(S::BadState),
@@ -3970,7 +4564,7 @@ fn a_process_that_never_started_can_be_killed() -> Outcome {
 fn process_self_and_mapping_into_ourselves() -> Outcome {
     let me = ok(sys::process_self(), "process_self")?.a1 as u64;
     ensure_eq!(
-        st(sys::process_info(me)),
+        st(sys::process_exit_code(me)),
         Some(S::BadState),
         "we have not ended"
     );
@@ -4082,7 +4676,7 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     };
     let me = me()?;
     let root = root_job()?;
-    let base = job_use(root, 2)?.0;
+    let base = job_use(root, R::Pages)?.0;
     let v = ok(sys::vmo_create_flags(GIB2 / 4096, 0, 0), "a 2 GiB VMO")?.a1 as u64;
     let commit_all = |v: u64| -> Outcome {
         let mut off = 0;
@@ -4099,7 +4693,7 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     commit_all(v)?;
     check("the commit")?;
     ensure_eq!(
-        job_use(root, 2)?.0 - base,
+        job_use(root, R::Pages)?.0 - base,
         GIB2 / 4096,
         "all of it is charged"
     );
@@ -4119,7 +4713,7 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     check("the decommit")?;
     // (an ordinary VMO is charged its whole size when it is made and keeps the charge through a decommit, OD199: the pages come back when the VMO goes)
     ensure_eq!(
-        job_use(root, 2)?.0 - base,
+        job_use(root, R::Pages)?.0 - base,
         GIB2 / 4096,
         "a decommit keeps the charge of an ordinary VMO"
     );
@@ -4136,8 +4730,348 @@ fn a_two_gib_vmo_committed_whole_stays_within_the_latency_bound() -> Outcome {
     // (T308: the holder's credits are done at its TERMINATED; the root job's count also moves with the rest of the system, which has no event)
     wait_ended(child, 20_000)?;
     sys::handle_close(child);
-    usage_settles(root, 2, base, 20_000)?;
+    usage_settles(root, R::Pages, base, 20_000)?;
     check("the kill")
+}
+
+// ---- AC6 (KW1): one test per sliced work class. Each drives a call with a large argument and reads `debug_stat` 300, the `irq::window()` passes
+// (preemption points) of the call this thread made last, and asserts at least one between each two of the slices the work class names
+// (SYSCALLS.md, the Work column: `sliced(<unit>, <N>)` takes `units / N` slices, so `units / N - 1` points between them at least). Each was
+// mutation-checked once by removing its path's window (the PR of AC6 and AC7 says how). -----------------------------------------------------------
+
+/// The preemption points of this thread's last system call (`debug_stat` 300, AC6). Read straight after the call measured: any call in between
+/// would be the one counted.
+fn windows_of_last_call() -> u64 {
+    sys::debug_stat(300)
+}
+
+/// At least one preemption point between each two of the `units / n` slices of a call.
+fn at_least_between_slices(what: &str, got: u64, units: u64, n: u64) -> Outcome {
+    let min = (units / n).saturating_sub(1);
+    println!(
+        "kw1: {what}: {got} preemption points for {units} units in slices of {n} (at least {min})"
+    );
+    ensure!(
+        got >= min,
+        "{what}: {got} preemption points for {units} units in slices of {n}: at least {min} expected"
+    );
+    Ok(())
+}
+
+/// `vmo_decommit` of 64 Ki pages, the first 4096 of them committed: a batch takes at most 64 committed pages (`RANGE_STEP`) or covers at most 2048
+/// (`RANGE_SPAN`), with a preemption point between two batches (T207, KW1). `vmo_set_size` takes the same path.
+fn vmo_decommit_takes_windows_in_slices() -> Outcome {
+    const PAGES: u64 = 65536;
+    const COMMITTED: u64 = 4096;
+    let v = ok(
+        sys::vmo_create_flags(PAGES, 0, rt::abi::vmo_flags::RESERVE),
+        "a 256 MiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let mut at = 0;
+    while at < COMMITTED {
+        ok(
+            sys::vmo_commit(v, at * 4096, 1024 * 4096),
+            "commit 1024 pages",
+        )?;
+        at += 1024;
+    }
+    let r = sys::vmo_decommit(v, 0, PAGES * 4096);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "decommit the whole VMO");
+    // (the committed part in batches of 64 pages, the rest in spans of 2048)
+    let batches = COMMITTED / 64 + (PAGES - COMMITTED) / 2048;
+    at_least_between_slices("vmo_decommit", got, batches, 1)?;
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
+/// change, and its address. A RESERVE VMO's mapping costs its page tables only.
+const KW1_MAP_BYTES: u64 = 1 << 30;
+fn kw1_mapping(p: u64) -> Result<(u64, u64), Detail> {
+    let v = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "a 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let at = map_anywhere(p, v, KW1_MAP_BYTES, PF_R | PF_W, "map 1 GiB")?;
+    Ok((v, at))
+}
+
+/// `process_map` of 1 GiB builds its page tables in slices of `TABLE_CHUNK_PAGES` (32,768 pages: 128 MiB) with a preemption point between two (T297, KW1).
+fn process_map_takes_windows_in_slices() -> Outcome {
+    const TABLE_CHUNK_PAGES: u64 = 512 * 64;
+    let v = ok(
+        sys::vmo_create_flags(KW1_MAP_BYTES / 4096, 0, rt::abi::vmo_flags::RESERVE),
+        "a 1 GiB RESERVE VMO",
+    )?
+    .a1 as u64;
+    let p = me()?;
+    let r = sys::process_map_anywhere(p, v, 0, KW1_MAP_BYTES, PF_R | PF_W);
+    let got = windows_of_last_call();
+    let at = ok(r, "map 1 GiB")?.a1 as u64;
+    at_least_between_slices("process_map", got, KW1_MAP_BYTES / 4096, TABLE_CHUNK_PAGES)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_map` with REPLACE over a 1 GiB mapping clears the old translations in steps that scan at most 2048 page-table entries (`UNMAP_STEP_PTES` 64
+/// times `SCAN_PER_PTE` 32), a preemption point between two (T306, KW1).
+fn process_map_replace_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_map(
+        p,
+        v,
+        at,
+        0,
+        KW1_MAP_BYTES,
+        PF_R | PF_W | rt::abi::map_flags::REPLACE,
+    );
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "replace the 1 GiB mapping");
+    at_least_between_slices("process_map REPLACE", got, KW1_MAP_BYTES / 4096, 2048)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_protect` of a 1 GiB mapping changes its translations in steps that scan at most 2048 entries, a preemption point between two (T207, KW1).
+fn process_protect_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_protect(p, at, KW1_MAP_BYTES, PF_R);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "protect 1 GiB read-only");
+    at_least_between_slices("process_protect", got, KW1_MAP_BYTES / 4096, 2048)?;
+    ok(sys::process_unmap(p, at), "unmap it")?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_unmap` of a range of 1 GiB clears its translations in steps that scan at most 2048 entries, then frees its tables in slices of
+/// `TABLE_CHUNK_PAGES`, a preemption point between two of either (T207, T297, KW1).
+fn process_unmap_takes_windows_in_slices() -> Outcome {
+    let p = me()?;
+    let (v, at) = kw1_mapping(p)?;
+    let r = sys::process_unmap_range(p, at, KW1_MAP_BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "unmap 1 GiB");
+    at_least_between_slices("process_unmap", got, KW1_MAP_BYTES / 4096, 2048)?;
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `vmo_create` of a LARGE VMO takes, zeroes and enters one 2 MiB block per section, a preemption point after each (T318, KW1).
+fn vmo_create_takes_windows_in_slices() -> Outcome {
+    const BLOCKS: u64 = 16;
+    let root = root_job()?;
+    let j = job_large(root, BLOCKS * 512)?;
+    let r = sys::vmo_create_bytes(BLOCKS << 21, j, rt::abi::vmo_flags::LARGE);
+    let got = windows_of_last_call();
+    let v = ok(r, "a 32 MiB LARGE VMO")?.a1 as u64;
+    at_least_between_slices("vmo_create LARGE", got, BLOCKS, 1)?;
+    sys::handle_close(v);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// A 64 KiB `channel_write`, and a 64 KiB `socket_write`, copy the bytes in before the object lock is taken, in pieces of 16 KiB (`COPY_CHUNK`) under the
+/// caller's address-space lock, a preemption point between two pieces (T206, T215, KW1).
+fn channel_write_takes_windows_in_slices() -> Outcome {
+    const BYTES: usize = 65536;
+    const PIECE: u64 = 16 * 1024;
+    let (a, b) = channel()?;
+    let data = vec![0x5au8; BYTES];
+    let r = sys::channel_write(a, data.as_ptr(), BYTES, core::ptr::null(), 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "write 64 KiB");
+    at_least_between_slices("channel_write", got, BYTES as u64, PIECE)?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    let s = ok(sys::socket_create(), "a socket")?;
+    let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+    let r = sys::socket_write(sa, data.as_ptr(), BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "write 64 KiB to a socket");
+    ensure_eq!(r.a1, BYTES, "all of it");
+    at_least_between_slices("socket_write", got, BYTES as u64, PIECE)?;
+    sys::handle_close(sa);
+    sys::handle_close(sb);
+    Ok(())
+}
+
+/// A 64 KiB `channel_read`, and a 64 KiB `socket_read`, copy the bytes out after the object lock is let go, in pieces of 16 KiB, a preemption point
+/// between two pieces, and take them only once copied (OD161, T206, T215, KW1).
+fn channel_read_takes_windows_in_slices() -> Outcome {
+    const BYTES: usize = 65536;
+    const PIECE: u64 = 16 * 1024;
+    let (a, b) = channel()?;
+    let data = vec![0xa5u8; BYTES];
+    ok(
+        sys::channel_write(a, data.as_ptr(), BYTES, core::ptr::null(), 0),
+        "write 64 KiB",
+    )?;
+    let mut back = vec![0u8; BYTES];
+    let r = sys::channel_read(b, back.as_mut_ptr(), BYTES, core::ptr::null_mut(), 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "read 64 KiB");
+    ensure!(back == data, "the bytes came through");
+    at_least_between_slices("channel_read", got, BYTES as u64, PIECE)?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    let s = ok(sys::socket_create(), "a socket")?;
+    let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+    let w = sys::socket_write(sa, data.as_ptr(), BYTES);
+    ensure_eq!(
+        (st(w), w.a1),
+        (Some(S::Ok), BYTES),
+        "write 64 KiB to a socket"
+    );
+    let r = sys::socket_read(sb, back.as_mut_ptr(), BYTES);
+    let got = windows_of_last_call();
+    ensure_eq!(
+        (st(r), r.a1),
+        (Some(S::Ok), BYTES),
+        "read 64 KiB from a socket"
+    );
+    at_least_between_slices("socket_read", got, BYTES as u64, PIECE)?;
+    sys::handle_close(sa);
+    sys::handle_close(sb);
+    Ok(())
+}
+
+/// `handle_close` of the head of a chain of channels (each queuing both ends of the next) frees the chain in slices of `RELEASE_UNITS` (256)
+/// references, a preemption point between two (T206, KW1).
+fn handle_close_takes_windows_in_slices() -> Outcome {
+    const LINKS: u64 = 1200;
+    let mut prev: Option<(u64, u64)> = None;
+    let mut head = (0, 0);
+    for _ in 0..LINKS {
+        let (a, b) = channel()?;
+        if let Some((pa, pb)) = prev {
+            let hs = [pa, pb];
+            ok(
+                sys::channel_write(a, core::ptr::null(), 0, hs.as_ptr(), 2),
+                "queue the previous pair",
+            )?;
+        }
+        prev = Some((a, b));
+        head = (a, b);
+    }
+    sys::handle_close(head.0);
+    let r = sys::handle_close(head.1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // (two objects a link, each a reference to release)
+    at_least_between_slices("handle_close", got, 2 * LINKS, 256)?;
+    Ok(())
+}
+
+/// `process_kill` of a process that never started tears it down in the call: its handles are closed `TEARDOWN_HANDLES` (256) at a time, a preemption
+/// point between two (T206, KW1).
+fn process_kill_takes_windows_in_slices() -> Outcome {
+    const HANDLES: u64 = 4096;
+    // the unstarted process: given a copy of a table that holds `HANDLES` duplicates (a copy is the only way into the table of a process that has not
+    // started)
+    let e = ok(sys::event_create(), "an event")?.a1 as u64;
+    let mut dups = Vec::new();
+    for _ in 0..HANDLES {
+        dups.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+    }
+    let p = proc_create()?;
+    let src = me()?;
+    let r = sys::process_clone_handles(src, p);
+    for d in dups {
+        sys::handle_close(d);
+    }
+    sys::handle_close(src);
+    ok(r, "copy the table into the new process")?;
+    let r = sys::process_kill(p, 1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "kill the unstarted process");
+    at_least_between_slices("process_kill (teardown)", got, HANDLES, 256)?;
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    sys::handle_close(e);
+    Ok(())
+}
+
+/// `process_resume` of a process of 64 threads wakes them 16 at a time, a preemption point between two batches (KW1, AC7); a kill of a running process
+/// wakes them the same way.
+fn process_resume_takes_windows_in_slices() -> Outcome {
+    const THREADS: u64 = 64;
+    let root = root_job()?;
+    // (`crash` mode 104 makes threads until its job refuses one, and they sleep on a futex; they are limited by count, with room for their kernel stacks,
+    // records and stacks)
+    let j = job_kb(root, u64::MAX, THREADS, 8192, 8 << 20)?;
+    let (c, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 104, j)?;
+    let mut n = 0;
+    for _ in 0..500 {
+        n = job_use(j, R::Threads)?.0;
+        if n >= THREADS {
+            break;
+        }
+        nap(10)?;
+    }
+    let outcome = (|| -> Outcome {
+        ensure_eq!(n, THREADS, "the child made its threads");
+        ok(sys::process_suspend(c), "suspend the child")?;
+        let r = sys::process_resume(c);
+        let got = windows_of_last_call();
+        ensure_eq!(st(r), Some(S::Ok), "resume the child");
+        at_least_between_slices("process_resume", got, THREADS, 16)
+    })();
+    sys::process_kill(c, 1);
+    wait_ended(c, 3000)?;
+    sys::handle_close(c);
+    job_settled(j, R::Threads, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    outcome
+}
+
+/// `job_kill` of a job of processes takes a preemption point after each victim (KW1, AC7), beside what each victim's own teardown takes: the windows of
+/// one such victim killed alone are measured first, so the count isolates `job_kill`'s own.
+fn job_kill_takes_windows_in_slices() -> Outcome {
+    const PROCS: u64 = 16;
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * (PROCS + 3), 1 << 20)?;
+    // processes of the same kind (unstarted, nothing in it) killed alone: a teardown's own windows, the fewest of three (a teardown may also pay
+    // releases other calls left owed, or help a sweep, so one reading can be high; the fewest is what each victim takes at least)
+    let mut each = u64::MAX;
+    for _ in 0..3 {
+        let alone = proc_create_in(j)?;
+        let r = sys::process_kill(alone, 1);
+        let w = windows_of_last_call();
+        ensure_eq!(st(r), Some(S::Ok), "kill one alone");
+        each = each.min(w);
+        wait_ended(alone, 3000)?;
+        sys::handle_close(alone);
+    }
+    let mut made = Vec::new();
+    for _ in 0..PROCS {
+        made.push(proc_create_in(j)?);
+    }
+    let r = sys::job_kill(j, 1);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "kill the job");
+    // (what the victims' teardowns take, then one between each two victims at least)
+    at_least_between_slices("job_kill", got.saturating_sub(PROCS * each), PROCS, 1)?;
+    for p in made {
+        wait_ended(p, 3000)?;
+        sys::handle_close(p);
+    }
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
 }
 
 /// T206: closing the head of a chain of channels (each queues both ends of the next) is paid in slices with an interrupts window between them, and a
@@ -4216,7 +5150,7 @@ fn a_close_that_frees_a_chain_takes_interrupts_between_its_slices() -> Outcome {
         sys::handle_close(head.1);
         Ok((sys::debug_stat(214) - t0, sys::debug_stat(215) - n0))
     }
-    let harts = job_use(root_job()?, 7)?.0 as usize;
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
     let mut spinners = Vec::new();
     muster(harts, &mut spinners)?;
     // (only the interrupts taken while a chain was being closed count: a tick in a window of the spinners' own teardown between rounds does not)
@@ -4259,10 +5193,10 @@ fn a_close_that_frees_a_chain_takes_interrupts_between_its_slices() -> Outcome {
     Ok(())
 }
 
-/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with SHOULD_WAIT
+/// T207: while a chunked decommit is under way, a second decommit, a `vmo_set_size` and a `vmo_create_child` on the VMO are refused with RETRY
 /// (seen from a thread on another hart; with one hart nothing runs beside the call and the test passes without looking).
 fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
-    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with SHOULD_WAIT.
+    // T207 (3a, 3d): a chunked decommit holds its VMO to the end, and the calls that would race its cursor are refused with RETRY.
     static RANGE_V: AtomicU64 = AtomicU64::new(0);
     static RANGE_MODE: AtomicU32 = AtomicU32::new(0);
     static RANGE_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -4282,7 +5216,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
                 _ => sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
             };
             match st(r) {
-                Some(S::ShouldWait) => {
+                Some(S::Retry) => {
                     RANGE_SEEN.store(1, Ordering::SeqCst);
                 }
                 Some(S::Ok) if mode == 2 => {
@@ -4294,7 +5228,7 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
         sys::thread_exit(0)
     }
 
-    let harts = job_use(root_job()?, 7)?.0;
+    let harts = job_use(root_job()?, R::Processors)?.0;
     if harts < 2 {
         return Ok(()); // (nothing runs beside the call on one hart: the refusal cannot be seen)
     }
@@ -4323,11 +5257,11 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
             let again = |f: &dyn Fn() -> Option<S>| {
                 for _ in 0..100_000 {
                     match f() {
-                        Some(S::ShouldWait) => sys::thread_yield(),
+                        Some(S::Retry) => sys::thread_yield(),
                         other => return other,
                     };
                 }
-                Some(S::ShouldWait)
+                Some(S::Retry)
             };
             for k in 0..16u64 {
                 ensure_eq!(
@@ -4348,11 +5282,11 @@ fn a_decommit_under_way_refuses_the_calls_that_would_race_it() -> Outcome {
         ensure_eq!(
             RANGE_SEEN.load(Ordering::SeqCst),
             1,
-            "round {mode}: a call made during the decommit was refused with SHOULD_WAIT"
+            "round {mode}: a call made during the decommit was refused with RETRY"
         );
     }
     ensure_eq!(
-        sys::vmo_get_size(v).a1 as u64,
+        sys::vmo_size(v).a1 as u64,
         16384 * 4096,
         "the size is untouched"
     );
@@ -4372,7 +5306,7 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
     )?;
     // (a job whose one page allows 512 kernel bytes cannot hold a leaf, `kcore::pagemap::LEAF_BYTES`, and 64 pages are more than its one)
     let tiny = job(root, 1, 1, 1)?;
-    let before = job_use(tiny, 8)?;
+    let before = job_use(tiny, R::KernelBytes)?;
     ensure_eq!(
         st(sys::vmo_create_child(
             parent,
@@ -4384,7 +5318,11 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
         Some(S::Quota),
         "a PRIVATE child the tiny job cannot pay for is QUOTA at the call"
     );
-    ensure_eq!(job_use(tiny, 8)?, before, "nothing was charged");
+    ensure_eq!(
+        job_use(tiny, R::KernelBytes)?,
+        before,
+        "nothing was charged"
+    );
     // a job that can pay: the child holds its whole size, and a decommit of a hole charges nothing more
     let fair = job(root, 1, 1, 64)?;
     let child = ok(
@@ -4392,9 +5330,9 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
         "a PRIVATE child in a job that can pay",
     )?
     .a1 as u64;
-    let paid = job_use(fair, 8)?;
+    let paid = job_use(fair, R::KernelBytes)?;
     ensure_eq!(
-        job_use(fair, 2)?.0,
+        job_use(fair, R::Pages)?.0,
         64,
         "the child is charged its whole size when it is made"
     );
@@ -4403,7 +5341,11 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
         Some(S::Ok),
         "a hole needs no charge: its leaf was paid for"
     );
-    ensure_eq!(job_use(fair, 8)?, paid, "nothing more was charged");
+    ensure_eq!(
+        job_use(fair, R::KernelBytes)?,
+        paid,
+        "nothing more was charged"
+    );
     let mut b = [0u8; 1];
     ok(sys::vmo_read(child, 0, b.as_mut_ptr(), 1), "read the child")?;
     ensure_eq!(b[0], 0, "the hole reads zero");
@@ -4418,7 +5360,7 @@ fn a_child_the_job_cannot_pay_for_is_refused_at_the_call_and_its_holes_cost_noth
 fn a_touch_of_an_uncommitted_reserve_page_ends_the_toucher() -> Outcome {
     let (p, _m) = launch(111)?;
     wait_ended(p, 2000)?;
-    let r = sys::process_info(p);
+    let r = sys::process_exit_code(p);
     ensure_eq!(
         (r.status, r.a1 as i64),
         (0, -1001),
@@ -4448,7 +5390,7 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
         for (k, &j) in jobs.iter().enumerate() {
             for pages in [4096u64, 64, 1] {
                 loop {
-                    let before = job_use(j, 2)?.0;
+                    let before = job_use(j, R::Pages)?.0;
                     let v = sys::vmo_create_in(pages, j);
                     match st(v) {
                         Some(S::Ok) => {
@@ -4458,7 +5400,7 @@ fn a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails() ->
                         Some(s @ (S::Quota | S::NoMemory)) => {
                             refused[k] = Some(s);
                             ensure_eq!(
-                                job_use(j, 2)?.0,
+                                job_use(j, R::Pages)?.0,
                                 before,
                                 "a refused create charged job {k} nothing"
                             );
@@ -4569,9 +5511,9 @@ impl Drop for MemdRig {
     }
 }
 
-/// Whether `p` is still alive (`process_info` is BAD_STATE for a process that has not ended).
+/// Whether `p` is still alive (the PROCESS topic is BAD_STATE for a process that has not ended).
 fn memd_alive(p: u64) -> bool {
-    sys::process_info(p).status != 0
+    sys::process_exit_code(p).status != 0
 }
 
 /// VMOs a test commits to move the pressure level: closed when the test ends, whichever way, so a failed test does not leave the machine short for the ones after.
@@ -4633,7 +5575,7 @@ impl MemdRig {
         let bi = boot_image_vmo()?;
         let (off, len) = image_entry(bi, b"bin/memd")?;
         let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
-        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         let root = root_job()?;
         let job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         sys::handle_close(root);
@@ -4689,7 +5631,10 @@ impl MemdRig {
         if let Some(o) = offered {
             hs.push(dup(
                 o,
-                Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::INSPECT.0
+                    | JobRights::KILL.bits()
+                    | Rights::TRANSFER.0
+                    | Rights::DUPLICATE.0,
             )?);
         }
         let txid = self.next_txid();
@@ -4872,7 +5817,7 @@ impl SwapRig {
 }
 
 /// Fill the pages `first .. first + count` of `v` with `sw_byte(p, salt)` in every byte, `SW_BATCH` pages a call. A call the machine had no frame for is
-/// asked again (the kernel makes room through the area: the write waits for the backend, `ShouldWait` is its way of saying the room is not there yet).
+/// asked again (the kernel makes room through the area: the write waits for the backend, `Retry` is its way of saying the room is not there yet).
 fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
     let mut buf = vec![0u8; (SW_BATCH * 4096) as usize];
     let mut at = first;
@@ -4887,7 +5832,7 @@ fn sw_fill(v: u64, first: u64, count: u64, salt: u64) -> Outcome {
             let r = sys::vmo_write(v, at * 4096, buf.as_ptr(), (n * 4096) as usize);
             match st(r) {
                 Some(S::Ok) => break,
-                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -4923,7 +5868,7 @@ fn sw_check(v: u64, first: u64, count: u64, salt: u64) -> Result<(u64, u64), Det
                     failed += 1;
                     break;
                 }
-                Some(S::ShouldWait) | Some(S::NoMemory) if tries < SW_TRIES => {
+                Some(S::Retry) | Some(S::NoMemory) if tries < SW_TRIES => {
                     tries += 1;
                     rt::io::nap(1);
                 }
@@ -4974,7 +5919,7 @@ fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
 
 /// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
 fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -5173,7 +6118,7 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
 /// attach with all right makes an area, which the close of its channel takes out again. `swap_done`: no handle, the wrong
 /// kind, a pager without MANAGE, a pager that is no area, an answer to a request that was never sent, a status that is no status.
 fn swap_attach_and_done_check_their_arguments() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
     let scope = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -5382,15 +6327,15 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let (status, _) = memd_call(memd.ctl, txid, proto::memd::OP_MARK, &[], &[h])?;
     ensure_eq!(status, proto::memd::status::OK, "the mark is accepted");
     wait_ended(pa, 10_000)?;
-    job_settled(ja, 2, 0)?;
+    job_settled(ja, R::Pages, 0)?;
     ensure!(
         memd_alive(pb),
         "the unmarked hog, the larger, was not ended"
     );
     ensure!(
-        job_use(jb, 2)?.0 >= got_b,
+        job_use(jb, R::Pages)?.0 >= got_b,
         "and still holds its pages: {}",
-        job_use(jb, 2)?.0
+        job_use(jb, R::Pages)?.0
     );
     ensure!(
         memd_until(5000, || Ok(sys::debug_stat(280) != 2))?,
@@ -5405,7 +6350,7 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     ensure_eq!(
         (after.kills, after.last_victim, after.marks),
-        (1, ok(sys::object_info(ja), "object_info")?.a1 as u64, 0),
+        (1, ok(sys::koids(ja), "HANDLE_BASIC")?.a1 as u64, 0),
         "memd ended one job, the marked one, and let go of the mark"
     );
     ensure!(memd_alive(memd.proc), "memd itself is up");
@@ -5477,8 +6422,8 @@ fn memd_connection_classes_are_enforced() -> Outcome {
     );
     ensure_eq!(
         s.committed,
-        job_use(j, 2)?.0,
-        "the scope's committed pages are its job's (job_info 2)"
+        job_use(j, R::Pages)?.0,
+        "the scope's committed pages are its job's (the JOB topic's pages)"
     );
     // the pager's cache shows in its scope, and no other
     let scope2 = memd.scope(root, None)?;
@@ -5550,7 +6495,7 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
         "the scope shows the pager and its 64 cached pages: {:?}",
         MemdRig::stat(me).ok()
     );
-    let used_before = job_use(fj, 2)?.0;
+    let used_before = job_use(fj, R::Pages)?.0;
     // LOW: commit memory in a job of the test's own down to just below LOW's mark
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let _guard_hog = KillOnDrop(hog);
@@ -5568,10 +6513,10 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
     let s = MemdRig::stat(me)?;
     ensure!(s.trims >= 1, "memd asked: {s:?}");
     ensure!(
-        job_use(fj, 2)?.0 + 16 <= used_before,
+        job_use(fj, R::Pages)?.0 + 16 <= used_before,
         "fsd's job usage fell: {} then {}",
         used_before,
-        job_use(fj, 2)?.0
+        job_use(fj, R::Pages)?.0
     );
     // the level comes back and the file is served again
     drop(held);
@@ -5594,7 +6539,7 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
 }
 
 /// T322 (OD252): `/proc/meminfo` and `free` show the commit limit, what is committed, the file cache and the swap, **of the session's job** (UVI3): the lines
-/// are `job_info` of the job (the page limit and the pages used), the cache is what the session's pagers hold (`memd`'s scope), and the swap is none.
+/// are `object_get_info`'s JOB topic of the job (the page limit and the pages used), the cache is what the session's pagers hold (`memd`'s scope), and the swap is none.
 fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     let Some(mut rig) = DiskRig::start("memdproc")? else {
         return Ok(());
@@ -5678,8 +6623,8 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         Ok(field(&text, "Cached") == Some(40 * 4))
     })?;
     ensure!(seen, "Cached is the 40 pages fsd holds, in kB: {text}");
-    // the job's own figures, `job_info` 2: the pages used and the page limit
-    let (used, limit) = job_use(sess, 2)?;
+    // the job's own figures, the JOB topic's pages: the pages used and the page limit
+    let (used, limit) = job_use(sess, R::Pages)?;
     ensure_eq!(limit, 16384, "the session job's page limit");
     ensure_eq!(
         field(&text, "MemTotal"),
@@ -5694,7 +6639,7 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     let committed = field(&text, "Committed_AS").unwrap_or(0);
     ensure!(
         committed >= 40 * 4 && committed / 4 <= used + 64 && used <= committed / 4 + 64,
-        "Committed_AS ({committed} kB) is the job's pages used ({used} pages, job_info 2)"
+        "Committed_AS ({committed} kB) is the job's pages used ({used} pages, the JOB topic)"
     );
     ensure_eq!(field(&text, "SwapTotal"), Some(0), "no swap");
     ensure_eq!(field(&text, "SwapFree"), Some(0), "no swap");
@@ -5762,7 +6707,7 @@ extern "C" fn pressure_waiter(_arg: u64, _tid: u64) -> ! {
 /// any level but the one it saw wakes once for each of the four changes and not again. The commit is the VMOs' (each is charged whole at the call and
 /// takes no frame), so the machine is never short of a frame, and only down to just below CRITICAL's mark, which is a sixty-fourth of the RAM.
 fn pressure_rises_and_falls_with_the_commit() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
@@ -5955,10 +6900,10 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
 /// T323 (OD253, S6-SPEC's swap resource): the NONPAGED flag of a job is set with the swap resource and nothing else. `resource_swap` is the root resource's
 /// (no handle, the wrong kind, no MANAGE: refused, nothing made); `job_set_nonpaged` refuses no handle, the wrong kind (the root resource is not the swap
 /// resource: the grant is its own and narrower), a swap resource without MANAGE, a handle that is not a job and a job handle without SET_LIMITS, and changes
-/// nothing when it refuses; with the right handles the flag is set for good and `job_info` 15 shows it on the job and on every job below it, those made before
+/// nothing when it refuses; with the right handles the flag is set for good and the JOB topic's NONPAGED shows it on the job and on every job below it, those made before
 /// and those made after.
 fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let root = root_job()?;
     let ev = event()?;
     // the swap resource is the root resource's to derive
@@ -5984,7 +6929,7 @@ fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
     let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let early = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
     let flag = |j: u64| -> Result<(u64, u64), Detail> {
-        let r = ok(sys::job_info(j, 15), "job_info 15")?;
+        let r = ok(sys::job_usage(j, sys::Reading::Nonpaged), "the JOB topic")?;
         Ok((r.a1 as u64, r.a2 as u64))
     };
     ensure_eq!(flag(parent)?, (0, 0), "no job starts NONPAGED");
@@ -6056,7 +7001,7 @@ fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
 /// T320 (OD236 (4)): no handle to the root resource, no pressure object; the object's handle carries WAIT, DUPLICATE and TRANSFER and nothing else
 /// (it is not a resource, and cannot be narrowed up).
 fn pressure_needs_the_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::memory_pressure_create(0xdead)),
@@ -6115,8 +7060,8 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     let root = root_job()?;
     // (the root job counts the whole system: the teardowns of the processes the tests before this one ended (the fork tests', since S11-FORK) are
     // still crediting their pages back, and a baseline read in the middle of them would make the credit look like a missing charge)
-    usage_quiet(root, 2, 20_000)?;
-    let before = job_use(root, 2)?.0;
+    usage_quiet(root, R::Pages, 20_000)?;
+    let before = job_use(root, R::Pages)?.0;
     let v = ok(
         sys::vmo_create_flags(
             GIB2 / 4096,
@@ -6126,9 +7071,9 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         "a 2 GiB RESERVE VMO",
     )?
     .a1 as u64;
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, GIB2, "its size");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, GIB2, "its size");
     ensure_eq!(
-        job_use(root, 2)?.0,
+        job_use(root, R::Pages)?.0,
         before,
         "nothing is charged when a RESERVE VMO is made"
     );
@@ -6145,7 +7090,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         unsafe { core::ptr::write_volatile((base + i * STEP) as *mut u64, i + 1) };
     }
     // (the pages are charged to this process's job, and the frames to the VMO's; the page tables are kernel bytes, T254)
-    let touched = job_use(root, 2)?.0 - before;
+    let touched = job_use(root, R::Pages)?.0 - before;
     ensure!(touched >= n, "a page per touch is charged");
     for i in 0..n {
         // SAFETY: as above.
@@ -6158,7 +7103,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
         "decommit all of it"
     );
     ensure_eq!(
-        touched - (job_use(root, 2)?.0 - before),
+        touched - (job_use(root, R::Pages)?.0 - before),
         n,
         "the frames are credited back (the tables stay while the mapping does)"
     );
@@ -6180,7 +7125,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     // (everything is given back: the count settles at `before`. Waiting first for `before + 1` spent its whole 20 s bound in every boot of
     // every smoke job, at every hart count, debug and release: the count never stops there. T308: this test's credits are done when the unmap
     // returns, the tail's batches included; the root job's count also moves with the rest of the system, which has no event)
-    usage_settles(root, 2, before, 20_000)?;
+    usage_settles(root, R::Pages, before, 20_000)?;
     ensure_eq!(
         st(sys::vmo_create_flags(abi_top_pages() + 1, 0, 0)),
         Some(S::InvalidArgs),
@@ -6212,7 +7157,7 @@ fn job_large(parent: u64, large_pages: u64) -> Result<u64, Detail> {
 }
 
 /// T318 (OD235 (6), NT's large pages): a 64 MiB LARGE VMO is mapped by 2 MiB leaves, so the page tables its mapping is charged for are the level-1
-/// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with `job_info` 8, the kernel bytes). Stores and
+/// tables only, where the same mapping of an ordinary VMO costs a level-0 table per 2 MiB more (read with the JOB topic's kernel bytes, the kernel bytes). Stores and
 /// loads through the leaves are the VMO's: the walk of a 2 MiB leaf works (QEMU, not a performance claim), a mapping from an offset that does not agree
 /// with the address reaches the same frames by 4 KiB leaves, and a read of the VMO by call sees what the mappings stored.
 fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
@@ -6229,19 +7174,19 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     )?
     .a1 as u64;
     ensure_eq!(
-        job_use(j, 14)?,
+        job_use(j, R::LargePages)?,
         (MIB64 / 4096, MIB64 / 4096),
         "its pages are the job's large pages"
     );
-    ensure_eq!(job_use(j, 2)?.0, MIB64 / 4096, "and its pages");
-    let kb0 = job_use(j, 8)?.0;
+    ensure_eq!(job_use(j, R::Pages)?.0, MIB64 / 4096, "and its pages");
+    let kb0 = job_use(j, R::KernelBytes)?.0;
     let at = ok(
         sys::process_map_anywhere(p, v, 0, MIB64, PF_R | PF_W),
         "map it into the job's process",
     )?
     .a1 as u64;
     ensure_eq!(at % MIB2, 0, "placed where its blocks are leaves");
-    let large_cost = job_use(j, 8)?.0 - kb0;
+    let large_cost = job_use(j, R::KernelBytes)?.0 - kb0;
     let record = kcore::job::REGION_RECORD_BYTES;
     ensure!(
         large_cost >= record && (large_cost - record).is_multiple_of(4096),
@@ -6257,12 +7202,12 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     // the same mapping of an ordinary VMO needs a level-0 table for each 2 MiB (16 MiB of it here: eight)
     const PLAIN: u64 = 16 << 20;
     let w = ok(sys::vmo_create_bytes(PLAIN, j, 0), "an ordinary 16 MiB VMO")?.a1 as u64;
-    let kb1 = job_use(j, 8)?.0;
+    let kb1 = job_use(j, R::KernelBytes)?.0;
     ok(
         sys::process_map_anywhere(p, w, 0, PLAIN, PF_R | PF_W),
         "map it too",
     )?;
-    let plain_cost = job_use(j, 8)?.0 - kb1;
+    let plain_cost = job_use(j, R::KernelBytes)?.0 - kb1;
     ensure!(
         plain_cost >= record + (PLAIN / MIB2) * 4096,
         "an ordinary mapping is charged a level-0 table per 2 MiB ({plain_cost} bytes)"
@@ -6329,7 +7274,7 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
     sys::handle_close(p);
     sys::handle_close(v);
     sys::handle_close(w);
-    usage_settles(j, 14, 0, 20_000)?;
+    usage_settles(j, R::LargePages, 0, 20_000)?;
     Ok(())
 }
 
@@ -6359,7 +7304,7 @@ fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
         "a 4 MiB LARGE VMO",
     )?
     .a1 as u64;
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 2 * MIB2, "its size");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 2 * MIB2, "its size");
     for (flags, what) in [
         (rt::abi::child_flags::SNAPSHOT, "SNAPSHOT"),
         (rt::abi::child_flags::PRIVATE, "PRIVATE"),
@@ -6464,7 +7409,7 @@ fn a_large_vmo_refuses_children_and_partial_protect() -> Outcome {
     Ok(())
 }
 
-/// T318: a job's limit on the pages of LARGE VMOs (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA, and the
+/// T318: a job's limit on the pages of LARGE VMOs (the eighth word of the limits record, the JOB topic's large pages) refuses a block past it with QUOTA, and the
 /// limit of an ancestor binds a job below it; 0 allows none; a VMO's close credits its pages back.
 fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
     const MIB2: u64 = 2 << 20;
@@ -6473,7 +7418,7 @@ fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
     let j = job_large(root, 1024)?; // two blocks
     let a = ok(sys::vmo_create_bytes(MIB2, j, large), "the first block")?.a1 as u64;
     let b = ok(sys::vmo_create_bytes(MIB2, j, large), "the second block")?.a1 as u64;
-    ensure_eq!(job_use(j, 14)?, (1024, 1024), "two blocks held");
+    ensure_eq!(job_use(j, R::LargePages)?, (1024, 1024), "two blocks held");
     ensure_eq!(
         st(sys::vmo_create_bytes(MIB2, j, large)),
         Some(S::Quota),
@@ -6482,7 +7427,7 @@ fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
     // an ordinary VMO is not counted
     let plain = ok(sys::vmo_create_bytes(MIB2, j, 0), "an ordinary VMO")?.a1 as u64;
     ensure_eq!(
-        job_use(j, 14)?.0,
+        job_use(j, R::LargePages)?.0,
         1024,
         "an ordinary VMO is not a large one"
     );
@@ -6494,14 +7439,22 @@ fn a_jobs_large_page_limit_refuses_one_more() -> Outcome {
         "a job below is held to the limit above"
     );
     sys::handle_close(a);
-    usage_settles(j, 14, 512, 20_000)?;
+    usage_settles(j, R::LargePages, 512, 20_000)?;
     let c = ok(
         sys::vmo_create_bytes(MIB2, child, large),
         "a block fits again",
     )?
     .a1 as u64;
-    ensure_eq!(job_use(child, 14)?.0, 512, "counted in the child");
-    ensure_eq!(job_use(j, 14)?.0, 1024, "and in the job above it");
+    ensure_eq!(
+        job_use(child, R::LargePages)?.0,
+        512,
+        "counted in the child"
+    );
+    ensure_eq!(
+        job_use(j, R::LargePages)?.0,
+        1024,
+        "and in the job above it"
+    );
     // a job with 0 can make none
     let none = job_large(root, 0)?;
     ensure_eq!(
@@ -6521,7 +7474,7 @@ fn abi_top_pages() -> u64 {
 
 /// MM6: `vmo_decommit` and `vmo_set_size` from user mode. A resizable VMO is mapped and written; a decommitted range reads zero through
 /// the mapping (its translations are gone) and through the VMO, the rest keeps its data; the argument and rights errors; a resize changes
-/// `vmo_get_size`, a shrink takes the tail's data with it.
+/// the VMO topic's size, a shrink takes the tail's data with it.
 fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     const BASE: u64 = 0x540_0000;
     let me = me()?;
@@ -6602,7 +7555,7 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         "past the end"
     );
     let weak = ok(
-        sys::handle_duplicate(v, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(v, Rights::READ.0 | VmoRights::MAP.bits()),
         "a duplicate without WRITE",
     )?
     .a1 as u64;
@@ -6618,11 +7571,11 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     );
     // T326 (OD241): WRITE is not enough, the handle needs RESIZE too, and a duplicate cannot gain it
     ensure!(
-        Rights::VMO.contains(Rights::RESIZE),
+        Rights::VMO.has(VmoRights::RESIZE),
         "vmo_create's handle has RESIZE"
     );
     let no_resize = ok(
-        sys::handle_duplicate(v, Rights::VMO.0 & !Rights::RESIZE.0),
+        sys::handle_duplicate(v, Rights::VMO.0 & !VmoRights::RESIZE.bits()),
         "a duplicate without RESIZE",
     )?
     .a1 as u64;
@@ -6656,9 +7609,9 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     ensure_eq!(st(sys::vmo_set_size(v, 0)), Some(S::InvalidArgs), "no size");
     // resizing
     ensure_eq!(st(sys::vmo_set_size(v, 12 * 4096)), Some(S::Ok), "grow");
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 12 * 4096, "the new size");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 12 * 4096, "the new size");
     ensure_eq!(st(sys::vmo_set_size(v, 5 * 4096)), Some(S::Ok), "shrink");
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 5 * 4096, "the shrunk size");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 5 * 4096, "the shrunk size");
     ensure_eq!(st(sys::vmo_set_size(v, 8 * 4096)), Some(S::Ok), "grow back");
     let mut b = [0xffu8; 4];
     ensure_eq!(
@@ -6719,11 +7672,7 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
             Some(S::BadState),
             "a shrink under a stranger's mapping"
         );
-        ensure_eq!(
-            sys::vmo_get_size(shared).a1 as u64,
-            4 * 4096,
-            "nothing changed"
-        );
+        ensure_eq!(sys::vmo_size(shared).a1 as u64, 4 * 4096, "nothing changed");
         ensure_eq!(
             st(sys::vmo_set_size(shared, 8 * 4096)),
             Some(S::Ok),
@@ -6882,7 +7831,7 @@ fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
     sys::handle_close(ev);
     // the ceiling: a mapping made through a handle without WRITE can never be made writable
     let ro = ok(
-        sys::handle_duplicate(c, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(c, Rights::READ.0 | VmoRights::MAP.bits()),
         "a read-only handle",
     )?
     .a1 as u64;
@@ -6915,7 +7864,7 @@ fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
 fn a_write_to_a_protected_page_ends_the_process() -> Outcome {
     let (p, _m) = launch(101)?;
     wait_ended(p, 1000)?;
-    let r = sys::process_info(p);
+    let r = sys::process_exit_code(p);
     ensure_eq!((r.status, r.a1 as i64), (0, -1001), "a page fault ended it");
     Ok(())
 }
@@ -7215,7 +8164,7 @@ fn thread_suspend_stops_a_thread_and_its_registers_can_be_read_and_written() -> 
     let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
     ensure_eq!(r.status, 0, "the thread saw the new a1 and ended");
     ensure_eq!(
-        sys::thread_info(t).a1,
+        sys::thread_exit_code(t).a1,
         77,
         "its exit code says it saw the value"
     );
@@ -7267,7 +8216,11 @@ fn a_stopped_thread_can_be_sent_to_a_handler_and_back() -> Outcome {
         0,
         "it ends"
     );
-    ensure_eq!(sys::thread_info(t).a1, 77, "having gone back to its loop");
+    ensure_eq!(
+        sys::thread_exit_code(t).a1,
+        77,
+        "having gone back to its loop"
+    );
     // (another thread redirected to a function of its own)
     let (u, _) = ex1_spawn(ex1_spin_a1, 0)?;
     ex1_pause(2)?;
@@ -7286,7 +8239,7 @@ fn a_stopped_thread_can_be_sent_to_a_handler_and_back() -> Outcome {
         0,
         "it ends"
     );
-    ensure_eq!(sys::thread_info(u).a1, 55, "at the new pc");
+    ensure_eq!(sys::thread_exit_code(u).a1, 55, "at the new pc");
     Ok(())
 }
 
@@ -7339,7 +8292,7 @@ fn a_thread_started_suspended_runs_only_after_resume_with_registers_written_firs
         "it runs and ends"
     );
     ensure_eq!(
-        sys::thread_info(t).a1,
+        sys::thread_exit_code(t).a1,
         77,
         "from the registers that were written"
     );
@@ -7360,7 +8313,7 @@ fn a_thread_started_suspended_and_resumed_at_once_runs() -> Outcome {
             "it runs"
         );
         ensure_eq!(
-            sys::thread_info(t).a1,
+            sys::thread_exit_code(t).a1,
             77,
             "from the registers that were written"
         );
@@ -7665,7 +8618,7 @@ fn fp_and_vector_state_round_trip_through_thread_state() -> Outcome {
         0,
         "it ran and ended"
     );
-    ensure_eq!(sys::thread_info(t).a1, 66, "having seen f1");
+    ensure_eq!(sys::thread_exit_code(t).a1, 66, "having seen f1");
     // a thread that has run (it uses the FP unit: its first FP instruction turned it on) gets FP state written while it is stopped: the unit is
     // loaded from the new state when it runs again
     let (u, _) = ex1_spawn(ex1_spin_f1, 0)?;
@@ -7713,7 +8666,7 @@ fn fp_and_vector_state_round_trip_through_thread_state() -> Outcome {
         0,
         "it sees the new f1 and ends"
     );
-    ensure_eq!(sys::thread_info(u).a1, 66, "its exit code says it did");
+    ensure_eq!(sys::thread_exit_code(u).a1, 66, "its exit code says it did");
     Ok(())
 }
 
@@ -7822,7 +8775,7 @@ fn a_handler_thread_can_make_a_faulting_store_succeed_and_retry() -> Outcome {
         0,
         "the thread goes on and ends"
     );
-    ensure_eq!(sys::thread_info(t).a1, 42, "its store went through");
+    ensure_eq!(sys::thread_exit_code(t).a1, 42, "its store went through");
     // SAFETY: the page is writable now and was written by the retried store.
     ensure_eq!(
         unsafe { core::ptr::read_volatile(EX2_PAGE as *const u32) },
@@ -7873,7 +8826,11 @@ fn a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction() -> Outco
         "KILL"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -1002, "the usual exit code");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        -1002,
+        "the usual exit code"
+    );
     Ok(())
 }
 
@@ -7924,7 +8881,7 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
         "the exception is delivered with the job at its limit"
     );
     ensure_eq!(
-        job_use(j, 8)?.0,
+        job_use(j, R::KernelBytes)?.0,
         used,
         "and nothing was charged to its kernel bytes"
     );
@@ -7934,11 +8891,15 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
         "KILL"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -1002, "the usual exit code");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        -1002,
+        "the usual exit code"
+    );
     for h in [th, eh, mine, p, jch] {
         sys::handle_close(h);
     }
-    job_settled(j, 0, 0)?;
+    job_settled(j, R::Processes, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -7952,7 +8913,7 @@ fn child_ready(p: u64, mine: u64) -> Outcome {
         20_000,
         "the child says it is ready",
     )?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     ensure!(
         r.a1 as u32 & sig::READABLE != 0,
         "the child ended before it was ready (exit code {code})"
@@ -7967,11 +8928,11 @@ fn child_ready(p: u64, mine: u64) -> Outcome {
 /// Set job `j`'s kernel-byte limit to its use, once the use has held still for two naps, and check that the use is still the limit after the
 /// limit is set (a charge that came in between is taken into a new limit): from then on no kernel bytes can be charged to `j`. The limit.
 fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
-    let mut used = job_use(j, 8)?.0;
+    let mut used = job_use(j, R::KernelBytes)?.0;
     let mut steady = 0u32;
     for _ in 0..100 {
         nap(2)?;
-        let now = job_use(j, 8)?.0;
+        let now = job_use(j, R::KernelBytes)?.0;
         if now == used {
             steady += 1;
             if steady >= 2 {
@@ -7999,7 +8960,7 @@ fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
             Some(S::Ok),
             "set the limit"
         );
-        let now = job_use(j, 8)?.0;
+        let now = job_use(j, R::KernelBytes)?.0;
         if now == used {
             return Ok(used);
         }
@@ -8039,7 +9000,7 @@ fn next_reaches_the_job_channel_and_closing_the_handle_is_next() -> Outcome {
     sys::handle_close(th2);
     wait_ended(p, 500)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         -1002,
         "the process ended as it always did"
     );
@@ -8061,7 +9022,7 @@ fn next_reaches_the_job_channel_and_closing_the_handle_is_next() -> Outcome {
     sys::handle_close(th2);
     wait_ended(q, 500)?;
     ensure_eq!(
-        sys::process_info(q).a1 as i64,
+        sys::process_exit_code(q).a1 as i64,
         -1002,
         "ended with the usual code"
     );
@@ -8099,7 +9060,7 @@ fn a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_
         Ok(())
     })?;
     wait_ended(q, 500)?;
-    ensure_eq!(sys::process_info(q).a1 as i64, -1002, "the usual code");
+    ensure_eq!(sys::process_exit_code(q).a1 as i64, -1002, "the usual code");
     Ok(())
 }
 
@@ -8292,7 +9253,7 @@ fn pager_reader(v: u64) -> Result<(u64, u64), Detail> {
 /// MM9: a pager thread serves a 16-page VMO; a reader in another process and a kernel copy in this one both see the pattern.
 fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, PG_PAGES * 4096, "its size");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, PG_PAGES * 4096, "its size");
     ensure_eq!(
         st(sys::vmo_commit(v, 0, 4096)),
         Some(S::AccessDenied),
@@ -8314,11 +9275,7 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
         if r.status == 0 {
             break;
         }
-        ensure_eq!(
-            st(r),
-            Some(S::ShouldWait),
-            "a kernel copy waits for the pager"
-        );
+        ensure_eq!(st(r), Some(S::Retry), "a kernel copy waits for the pager");
         tries += 1;
         ensure!(tries < 10, "the page never arrived");
     }
@@ -8327,7 +9284,7 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     let (p, _m) = pager_reader(v)?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         4,
         "it saw page 3 hold 3 + 1"
     );
@@ -8372,7 +9329,7 @@ fn a_pager_need_is_its_threads_own() -> Outcome {
     let reader = new_thread(pg_churn_reader, 0)?;
     let w = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 30_000);
     let done = PG_CHURNED.load(Ordering::SeqCst);
-    let code = sys::thread_info(reader).a1 as i64;
+    let code = sys::thread_exit_code(reader).a1 as i64;
     // (a deadlocked pager is freed by closing the pager: its waiters fail, and the threads end)
     PG_STOP.store(1, Ordering::SeqCst);
     sys::handle_close(pager);
@@ -8412,7 +9369,7 @@ fn killing_a_reader_waiting_for_a_pager_leaks_nothing() -> Outcome {
     );
     ensure_eq!(st(sys::process_kill(p, -5)), Some(S::Ok), "kill it");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -5, "its exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -5, "its exit code");
     // (the kernel checks after init that no waiter or pager is left)
     for h in [v, pager, ch] {
         sys::handle_close(h);
@@ -8432,7 +9389,7 @@ fn a_pager_that_dies_fails_the_reader_with_a_pager_fault() -> Outcome {
     );
     wait_ended(p, 1000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
         "the reader ended with a PAGER fault"
     );
@@ -8691,9 +9648,9 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         Some(S::Ok),
         "shrink it"
     );
-    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 2 * 4096, "its size");
+    ensure_eq!(sys::vmo_size(rv).a1 as u64, 2 * 4096, "its size");
     ensure_eq!(st(sys::vmo_set_size(rv, 5 * 4096)), Some(S::Ok), "grow it");
-    ensure_eq!(sys::vmo_get_size(rv).a1 as u64, 5 * 4096, "its size");
+    ensure_eq!(sys::vmo_size(rv).a1 as u64, 5 * 4096, "its size");
     ensure_eq!(
         st(sys::vmo_set_size(v, 4096)),
         Some(S::AccessDenied),
@@ -8877,14 +9834,14 @@ fn reclaim_supply(r: &RcRig, first: u64, count: u64) -> Outcome {
     Ok(())
 }
 
-/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (SHOULD_WAIT, then the retry).
+/// The first byte of page `p` of the rig's VMO through `vmo_read`: a page that is not there is asked of the pager (RETRY, then the call again).
 fn reclaim_read(r: &RcRig, p: u64) -> Result<u8, Detail> {
     let mut b = [0u8];
     for _ in 0..20 {
         let q = sys::vmo_read(r.v, p * 4096, b.as_mut_ptr(), 1);
         match st(q) {
             Some(S::Ok) => return Ok(b[0]),
-            Some(S::ShouldWait) => {}
+            Some(S::Retry) => {}
             other => ensure!(false, "a read of page {p}: {other:?}"),
         }
     }
@@ -9225,6 +10182,44 @@ fn pager_calls_check_their_arguments() -> Outcome {
         Some(S::BadHandle),
         "pager_writeback_done needs a VMO"
     );
+    // KW1 (AC7): a range over `MAX_PAGER_RANGE_PAGES` is TOO_BIG for every range call, before anything else past the range is looked at
+    let cap = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
+    let big = ok(
+        sys::pager_create_vmo(pager, 2, (cap + 1) * 4096, 0),
+        "a pager VMO over the range limit",
+    )?
+    .a1 as u64;
+    let over = (cap + 1) * 4096;
+    for (what, r) in [
+        (
+            "pager_supply",
+            sys::pager_supply(pager, big, 0, over, src, 0),
+        ),
+        (
+            "pager_fail",
+            sys::pager_fail(pager, big, 0, over, S::PeerClosed as i32),
+        ),
+        (
+            "pager_query_dirty",
+            sys::pager_query_dirty(pager, big, 0, over, core::ptr::null_mut(), 0),
+        ),
+        (
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(pager, big, 0, over),
+        ),
+        (
+            "pager_writeback_done",
+            sys::pager_writeback_done(pager, big, 0, over),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
+    }
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
+        Some(S::Ok),
+        "pager_writeback_done at the limit"
+    );
+    sys::handle_close(big);
     // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
         st(sys::vmo_create_child(
@@ -9252,7 +10247,7 @@ fn pager_calls_check_their_arguments() -> Outcome {
 fn touching_past_a_shrunk_vmo_ends_the_process_cleanly() -> Outcome {
     let (p, _m) = launch(100)?;
     wait_ended(p, 1000)?;
-    let r = sys::process_info(p);
+    let r = sys::process_exit_code(p);
     ensure_eq!((r.status, r.a1 as i64), (0, -1001), "a page fault ended it");
     Ok(())
 }
@@ -9366,14 +10361,14 @@ fn caller_stack_argument_checks() -> Outcome {
         Some(S::BadHandle),
         "a wide handle"
     );
-    // syscall 60 was `thread_create`: retired, never reused (AB5)
+    // `thread_create` is gone (AB5): a number that is no call is refused whatever the arguments
     ensure_eq!(
         st(rt::syscall(
-            60,
+            unused_call_number()?,
             [me as usize, entry as usize, top as usize, 0, 0, 0]
         )),
         Some(S::BadSyscall),
-        "the retired number"
+        "a number that is no call"
     );
     // a process that has not started, and one that has ended
     let p = proc_create()?;
@@ -9384,19 +10379,19 @@ fn caller_stack_argument_checks() -> Outcome {
     );
     ensure_eq!(st(sys::process_kill(p, 1)), Some(S::Ok), "end it");
     ensure_eq!(go(p, entry, top), Some(S::BadState), "an ended process");
-    // thread_info
+    // the THREAD topic
     ensure_eq!(
-        st(sys::thread_info(BAD)),
+        st(sys::thread_exit_code(BAD)),
         Some(S::BadHandle),
         "info: bad handle"
     );
     ensure_eq!(
-        st(sys::thread_info(ev)),
+        st(sys::thread_exit_code(ev)),
         Some(S::WrongType),
         "info: an event"
     );
     ensure_eq!(
-        st(sys::thread_info(me)),
+        st(sys::thread_exit_code(me)),
         Some(S::WrongType),
         "info: a process"
     );
@@ -9409,11 +10404,11 @@ fn threads_share_memory_and_report_exit_codes() -> Outcome {
     let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
     ensure_eq!(r.status, 0, "the thread ended");
     ensure_eq!(COUNTER.load(Ordering::SeqCst), 42, "it wrote our memory");
-    let r = sys::thread_info(t);
+    let r = sys::thread_exit_code(t);
     ensure_eq!((r.status, r.a1 as i64), (0, 7), "its exit code");
     let weak = weaker(t, Rights::WAIT.0)?;
     ensure_eq!(
-        st(sys::thread_info(weak)),
+        st(sys::thread_exit_code(weak)),
         Some(S::AccessDenied),
         "info needs INSPECT"
     );
@@ -9439,7 +10434,11 @@ fn a_user_signal_wakes_a_blocked_thread() -> Outcome {
         0,
         "the thread is still blocked"
     );
-    ensure_eq!(st(sys::thread_info(t)), Some(S::BadState), "not ended yet");
+    ensure_eq!(
+        st(sys::thread_exit_code(t)),
+        Some(S::BadState),
+        "not ended yet"
+    );
     let t0 = sys::clock_get();
     ensure_eq!(
         st(sys::event_signal(ev, 0, 1 << 24)),
@@ -9455,7 +10454,7 @@ fn a_user_signal_wakes_a_blocked_thread() -> Outcome {
         "it woke {} ticks after the signal",
         woke.saturating_sub(t0)
     );
-    ensure_eq!(sys::thread_info(t).a1, 0, "exit code 0");
+    ensure_eq!(sys::thread_exit_code(t).a1, 0, "exit code 0");
     Ok(())
 }
 
@@ -9818,11 +10817,11 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         "an event is no thread"
     );
     ensure_eq!(
-        st(sys::thread_get_sched(ev)),
+        st(sys::thread_sched(ev)),
         Some(S::WrongType),
         "get on an event"
     );
-    let before = ok(sys::thread_get_sched(0), "thread_get_sched")?;
+    let before = ok(sys::thread_sched(0), "the THREAD topic")?;
     ensure_eq!(
         before.a1 & 0xff,
         10,
@@ -9833,7 +10832,7 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         Some(S::Ok),
         "set own priority (round robin)"
     );
-    let after = ok(sys::thread_get_sched(0), "thread_get_sched")?;
+    let after = ok(sys::thread_sched(0), "the THREAD topic")?;
     ensure_eq!(
         after.a1 & 0xffff,
         14 | 1 << 8,
@@ -9852,10 +10851,10 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         Some(S::Ok),
         "set a job's maximum priority"
     );
-    ensure_eq!(job_use(j, 6)?, (15, 0), "job_info says so");
+    ensure_eq!(job_use(j, R::Sched)?, (15, 0), "the JOB topic says so");
     let g = job(j, u64::MAX, u64::MAX, u64::MAX)?;
     ensure_eq!(
-        job_use(g, 6)?.0,
+        job_use(g, R::Sched)?.0,
         15,
         "a child starts at its parent's maximum"
     );
@@ -9879,7 +10878,11 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         Some(S::InvalidArgs),
         "a maximum of 0 is refused (OD185)"
     );
-    ensure_eq!(job_use(g, 6)?.0, 15, "and the refusal changed nothing");
+    ensure_eq!(
+        job_use(g, R::Sched)?.0,
+        15,
+        "and the refusal changed nothing"
+    );
     ensure_eq!(
         st(sys::job_set_sched(g, 10, 0, 0)),
         Some(S::InvalidArgs),
@@ -9904,7 +10907,7 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
     let (p, _m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 66, j)?;
     wait_ended(p, 3000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         0,
         "the confined program's checks"
     );
@@ -9941,11 +10944,11 @@ fn thread_priority_is_bounded_by_the_job() -> Outcome {
         Some(S::Ok),
         "lower the job's maximum"
     );
-    ensure_eq!(job_use(g, 6)?.0, 8, "and its child's");
+    ensure_eq!(job_use(g, R::Sched)?.0, 8, "and its child's");
     sys::channel_write(m, b"g".as_ptr(), 1, core::ptr::null(), 0);
     wait_ended(p, 3000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         8,
         "the live thread was clamped to the new maximum"
     );
@@ -9992,17 +10995,21 @@ fn thread_limit_and_slots_are_reused() -> Outcome {
         LIMIT - 1,
         "threads created on top of the child's first"
     );
-    ensure_eq!(job_use(j, 1)?.0, LIMIT, "the job's thread level is full");
+    ensure_eq!(
+        job_use(j, R::Threads)?.0,
+        LIMIT,
+        "the job's thread level is full"
+    );
     ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill the child");
     wait_ended(p, 1000)?;
     for &t in &ts {
         sys::handle_close(t);
     }
     sys::handle_close(p);
-    job_settled(j, 1, 0)?;
+    job_settled(j, R::Threads, 0)?;
     // the slots are the job's: another process in it can make threads again
     let (p2, _m2) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
-    ensure_eq!(job_use(j, 1)?.0, 1, "the job's slots came back");
+    ensure_eq!(job_use(j, R::Threads)?.0, 1, "the job's slots came back");
     ensure_eq!(st(sys::process_kill(p2, 3)), Some(S::Ok), "kill the second");
     wait_ended(p2, 1000)?;
     sys::handle_close(p2);
@@ -10106,7 +11113,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("job and socket", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -10180,7 +11187,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("job set sched", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -10201,7 +11208,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         }),
         ("resource dtb", || {
             // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
-            let res = sys::resource_root();
+            let res = rt::roots::resource();
             if res.status == 0 {
                 let d = sys::resource_dtb(res.a1 as u64);
                 if d.status == 0 {
@@ -10274,7 +11281,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("exception channel (job)", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -10463,11 +11470,11 @@ fn kernel_allocation_failure_sweep() -> Outcome {
 }
 
 /// PL8: a job's region quota bounds the regions of one address space of its processes (the quota replaces the constant): mapping one more VMO than it allows is
-/// QUOTA, an unmap makes room, a lowered quota leaves what is mapped and refuses more, and `job_info` 11 reports the effective value.
+/// QUOTA, an unmap makes room, a lowered quota leaves what is mapped and refuses more, and the JOB topic's region limit reports the effective value.
 fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let before = ok(sys::job_info(j, 11), "job_info 11")?.a1 as u64;
+    let before = ok(sys::job_usage(j, sys::Reading::Regions), "the JOB topic")?.a1 as u64;
     ensure_eq!(
         before,
         rt::abi::limits::MAX_REGIONS as u64,
@@ -10494,7 +11501,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         }
         n
     };
-    let sr = sys::job_set_region_limit(j, held + 10);
+    let sr = set_region_limit(j, held + 10);
     ensure_eq!(
         sr.status,
         0,
@@ -10503,7 +11510,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         sr.a2
     );
     ensure_eq!(
-        ok(sys::job_info(j, 11), "job_info 11")?.a1 as u64,
+        ok(sys::job_usage(j, sys::Reading::Regions), "the JOB topic")?.a1 as u64,
         held + 10,
         "the quota shows"
     );
@@ -10529,11 +11536,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     ensure_eq!(r.status, 0, "room again after an unmap");
     sys::handle_close(v);
     // lowering the quota below what is held leaves it and refuses more
-    ensure_eq!(
-        st(sys::job_set_region_limit(j, 1)),
-        Some(S::Ok),
-        "lower the quota"
-    );
+    ensure_eq!(st(set_region_limit(j, 1)), Some(S::Ok), "lower the quota");
     let v = vmo(1)?;
     ensure_eq!(
         st(sys::process_map_anywhere(p, v, 0, 4096, PF_R | PF_W)),
@@ -10547,7 +11550,7 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
     ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill");
     wait_ended(p, 1000)?;
     sys::handle_close(p);
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -10563,7 +11566,11 @@ fn second_thread_outlives_the_first() -> Outcome {
     );
     ensure_eq!(st(sys::process_kill(p, 77)), Some(S::Ok), "kill it");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 77, "the kill's exit code");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        77,
+        "the kill's exit code"
+    );
     Ok(())
 }
 
@@ -10571,7 +11578,7 @@ fn a_thread_can_end_the_whole_process() -> Outcome {
     let (p, _m) = launch(18)?;
     wait_ended(p, 500)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         9,
         "exit(9) from the second thread"
     );
@@ -10581,14 +11588,18 @@ fn a_thread_can_end_the_whole_process() -> Outcome {
 fn a_fault_in_any_thread_ends_the_process() -> Outcome {
     let (p, _m) = launch(19)?;
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -1001, "the page fault");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -1001, "the page fault");
     Ok(())
 }
 
 fn the_last_thread_sets_the_exit_code() -> Outcome {
     let (p, _m) = launch(20)?;
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 6, "the last thread's code");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        6,
+        "the last thread's code"
+    );
     Ok(())
 }
 
@@ -10613,13 +11624,17 @@ fn threads_created_but_not_run_when_the_process_ends() -> Outcome {
         let (p, _m) = launch(22)?;
         wait_ended(p, 500)?;
         ensure_eq!(
-            sys::process_info(p).a1 as i64,
+            sys::process_exit_code(p).a1 as i64,
             3,
             "exit(3) with unstarted threads"
         );
         let (p, _m) = launch(23)?;
         wait_ended(p, 500)?;
-        ensure_eq!(sys::process_info(p).a1 as i64, 8, "the last thread's code");
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            8,
+            "the last thread's code"
+        );
     }
     Ok(())
 }
@@ -10632,7 +11647,7 @@ fn kill_a_process_that_is_creating_threads() -> Outcome {
         ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill");
         // (T266, T197: 5 s, beyond any host pause; a timeout prints the scheduler state. The latency of a kill is T267's)
         wait_ended_or_say(p, &[], 5000)?;
-        ensure_eq!(sys::process_info(p).a1 as i64, 5, "the kill's code");
+        ensure_eq!(sys::process_exit_code(p).a1 as i64, 5, "the kill's code");
     }
     Ok(())
 }
@@ -10759,7 +11774,7 @@ fn thread_ended_with(t: u64, code: i64) -> Outcome {
         sig::TERMINATED,
         "a thread is TERMINATED once its process is"
     );
-    let r = sys::thread_info(t);
+    let r = sys::thread_exit_code(t);
     ensure_eq!((r.status, r.a1 as i64), (0, code), "thread exit code");
     Ok(())
 }
@@ -10838,7 +11853,7 @@ fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
     // T226 (OD160): the thread is made pinned to this thread's hart (the test-only pin, `debug_stat` 219) at a priority below this
     // thread's, so it cannot run before this thread blocks, which it does only after the kill (in `wait_ended`): the kill comes first at
     // every hart count, every time. (Made free, it could start on another hart as soon as it existed, and the test was a race.)
-    let mine = ok(sys::thread_get_sched(0), "thread_get_sched")?.a1 as u32 & 0xff;
+    let mine = ok(sys::thread_sched(0), "the THREAD topic")?.a1 as u32 & 0xff;
     ensure!(
         mine > 1,
         "the suite runs above the lowest priority (it runs at {mine})"
@@ -10904,7 +11919,7 @@ fn a_thread_killed_before_it_ran_runs_no_user_code() -> Outcome {
         ensure_eq!(killed, Some(S::Ok), "kill before it ran");
         wait_ended(p, 1000)?;
         ensure_eq!(
-            sys::process_info(p).a1 as i64,
+            sys::process_exit_code(p).a1 as i64,
             55,
             "round {round}: the kill's code, not the thread's own (42)"
         );
@@ -10927,7 +11942,7 @@ fn kill_a_child_whose_threads_never_ran() -> Outcome {
     // with spinning threads would now take every hart)
     ensure_eq!(st(sys::process_kill(p, 55)), Some(S::Ok), "kill");
     wait_ended(p, 1000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 55, "exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 55, "exit code");
     for t in ts {
         thread_ended_with(t, 55)?;
     }
@@ -10946,10 +11961,14 @@ fn kill_a_child_with_blocked_and_spinning_threads() -> Outcome {
         *t = child_thread(p, i as u64, 15)?;
     }
     nap(6)?;
-    ensure_eq!(st(sys::process_info(p)), Some(S::BadState), "still running");
+    ensure_eq!(
+        st(sys::process_exit_code(p)),
+        Some(S::BadState),
+        "still running"
+    );
     ensure_eq!(st(sys::process_kill(p, -9)), Some(S::Ok), "kill");
     wait_ended(p, 1000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -9, "exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -9, "exit code");
     for t in ts {
         thread_ended_with(t, -9)?;
     }
@@ -11000,7 +12019,7 @@ fn a_thread_made_by_the_parent_faults_or_exits() -> Outcome {
     started_and_blocked(b)?;
     let t = child_thread(p, 1, 7)?; // null load
     wait_ended_or_say(p, &[b, t], 1000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -1001, "the fault code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, -1001, "the fault code");
     thread_ended_with(t, -1001)?;
     thread_ended_with(b, -1001)?;
     let (p, _m) = launch(16)?;
@@ -11009,7 +12028,11 @@ fn a_thread_made_by_the_parent_faults_or_exits() -> Outcome {
     started_and_blocked(b)?;
     let t = child_thread(p, 1, 8)?; // exit(42)
     wait_ended_or_say(p, &[b, t], 1000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 42, "exit(42) from a thread");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        42,
+        "exit(42) from a thread"
+    );
     thread_ended_with(t, 42)?;
     thread_ended_with(b, 42)?;
     ensure_eq!(
@@ -11403,7 +12426,7 @@ fn a_child_reads_a_socket_to_the_end() -> Outcome {
     );
     wait_ended(p, 1000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         128,
         "the child counted every byte"
     );
@@ -11433,7 +12456,7 @@ fn a_blocked_writer_wakes_when_space_appears() -> Outcome {
     let t = new_thread(worker_write_when_writable, a as usize)?;
     sleep_in_thread(5);
     ensure_eq!(
-        st(sys::thread_info(t)),
+        st(sys::thread_exit_code(t)),
         Some(S::BadState),
         "the writer is still blocked"
     );
@@ -11441,7 +12464,7 @@ fn a_blocked_writer_wakes_when_space_appears() -> Outcome {
     sys::socket_read(b, buf.as_mut_ptr(), 8);
     let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
     ensure_eq!(r.status, 0, "the writer was woken by our read");
-    ensure_eq!(sys::thread_info(t).a1, 3, "and wrote 3 bytes");
+    ensure_eq!(sys::thread_exit_code(t).a1, 3, "and wrote 3 bytes");
     Ok(())
 }
 
@@ -11551,10 +12574,7 @@ fn port_argument_checks() -> Outcome {
         "wait needs WAIT"
     );
     ensure_eq!(
-        st(rt::syscall(
-            rt::abi::syscall::PORT_WAIT,
-            [p as usize ^ (1usize << 40), 0, 0, 0, 0, 0]
-        )),
+        st(rt::library::port_wait(p as usize ^ (1usize << 40), 0)),
         Some(S::BadHandle),
         "wide handle"
     );
@@ -11921,7 +12941,7 @@ fn kill_a_child_blocked_in_port_wait() -> Outcome {
     ensure_eq!(st(r), Some(S::TimedOut), "the child waits on its port");
     ensure_eq!(st(sys::process_kill(p, 31)), Some(S::Ok), "kill it");
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 31, "exit code");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 31, "exit code");
     Ok(())
 }
 
@@ -12087,7 +13107,7 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
 
 /// HD5: the reserved places in the ABI are named and refused with the stated status, and a refusal changes nothing (KERNEL-V1-SPEC 7.5).
 fn reserved_abi_space_is_refused() -> Outcome {
-    use rt::abi::{map_flags, start_features, syscall as nr, thread_state};
+    use rt::abi::{map_flags, start_features, thread_state};
     let p = proc_create()?;
     let v = vmo(1)?;
     let at = FIXED_WINDOW; // (a fresh child maps only the library, in the mapping arena: this is free)
@@ -12143,10 +13163,16 @@ fn reserved_abi_space_is_refused() -> Outcome {
             S::NotSupported,
         ),
     ] {
+        let rec = rt::StartArgs {
+            bootstrap: a,
+            features,
+            ..rt::StartArgs::default()
+        };
         ensure_eq!(
-            st(rt::syscall(
-                nr::PROCESS_START,
-                [q as usize, 0, 0, a as usize, 0, features as usize]
+            st(sys::process_start_record(
+                q,
+                &rec as *const rt::StartArgs as usize,
+                core::mem::size_of::<rt::StartArgs>()
             )),
             Some(want),
             "process_start with features {features:#x}"
@@ -12265,19 +13291,135 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
     Ok(())
 }
 
+/// AC2, P3: rights are generic (bits 0 to 15) or of the object's kind (bits 16 to 30). A bit of another kind is refused, and each process right opens
+/// exactly its own calls: a handle with only that right is refused every other process call and not its own.
+fn rights_are_generic_or_of_the_kind() -> Outcome {
+    // a VMO handle duplicated with a bit of another kind is ACCESS_DENIED (the VMO uses bits 16 to 20: a process's EXCEPTION and CLONE_FROM, bits 21 and
+    // 22, are not its own; its bit 19 is COMMIT, which an ordinary VMO handle does not hold)
+    let v = vmo(1)?;
+    for (name, bit) in [
+        ("a process's EXCEPTION", ProcessRights::EXCEPTION.bits()),
+        ("a process's CLONE_FROM", ProcessRights::CLONE_FROM.bits()),
+        ("a bit no kind uses", 1 << 30),
+        (
+            "COMMIT (an ordinary VMO handle lacks it)",
+            VmoRights::COMMIT.bits(),
+        ),
+        ("MANAGE (no VMO has it)", Rights::MANAGE.0),
+    ] {
+        ensure_eq!(
+            st(sys::handle_duplicate(v, bit)),
+            Some(S::AccessDenied),
+            "a VMO handle cannot be duplicated with {name}"
+        );
+    }
+    // a process handle takes no bit of the VMO's that is not also a process bit, no MANAGE (T5, OD159) and no bit no kind uses
+    let p = proc_create()?;
+    for (name, bit) in [
+        ("MANAGE", Rights::MANAGE.0),
+        ("bit 23", 1 << 23),
+        ("bit 30", 1 << 30),
+    ] {
+        ensure_eq!(
+            st(sys::handle_duplicate(p, bit)),
+            Some(S::AccessDenied),
+            "a process handle cannot be duplicated with {name}"
+        );
+    }
+    // a kind with no per-kind rights (an event) takes none of the per-kind range
+    let e = event()?;
+    for bit in 16..31 {
+        ensure_eq!(
+            st(sys::handle_duplicate(e, 1 << bit)),
+            Some(S::AccessDenied),
+            "an event handle cannot be duplicated with bit {bit}"
+        );
+    }
+    // each process right opens exactly its own call
+    let other = proc_create()?;
+    let pages = vmo(1)?;
+    type Probe = fn(u64, u64, u64) -> Option<S>;
+    let probes: [(&str, u32, Probe); 7] = [
+        ("START", ProcessRights::START.bits(), |h, _, _| {
+            st(sys::process_start_features(
+                h,
+                0x1_0000,
+                0,
+                0,
+                0,
+                rt::abi::start_features::NO_BOOTSTRAP,
+            ))
+        }),
+        ("MAP_INTO", ProcessRights::MAP_INTO.bits(), |h, _, pages| {
+            st(sys::process_map(h, pages, 0x7_0000, 0, 4096, PF_R))
+        }),
+        ("THREADS", ProcessRights::THREADS.bits(), |h, _, _| {
+            st(sys::thread_on_stack(
+                h,
+                0x1_0000,
+                0x20_0000_0000 + 0x4000,
+                0,
+            ))
+        }),
+        ("KILL", ProcessRights::KILL.bits(), |h, _, _| {
+            st(sys::process_kill(h, 3))
+        }),
+        ("SUSPEND", ProcessRights::SUSPEND.bits(), |h, _, _| {
+            st(sys::process_suspend(h))
+        }),
+        ("EXCEPTION", ProcessRights::EXCEPTION.bits(), |h, _, _| {
+            st(sys::process_exception_channel(h))
+        }),
+        (
+            "CLONE_FROM",
+            ProcessRights::CLONE_FROM.bits(),
+            |h, other, _| st(sys::process_clone_handles(h, other)),
+        ),
+    ];
+    for (i, (right_name, right, _)) in probes.iter().enumerate() {
+        let target = proc_create()?;
+        let only = weaker(target, *right)?;
+        // every call but this right's is refused, with nothing changed
+        for (j, (call_name, _, probe)) in probes.iter().enumerate() {
+            if i != j {
+                ensure_eq!(
+                    probe(only, other, pages),
+                    Some(S::AccessDenied),
+                    "{right_name} alone does not allow the {call_name} call"
+                );
+            }
+        }
+        // and its own call is not refused for want of the right
+        let own = (probes[i].2)(only, other, pages);
+        ensure!(
+            own != Some(S::AccessDenied),
+            "{right_name} alone allows its own call (got {own:?})"
+        );
+        sys::handle_close(only);
+        let _ = sys::process_kill(target, 1);
+        sys::handle_close(target);
+    }
+    let _ = sys::process_kill(p, 1);
+    let _ = sys::process_kill(other, 1);
+    Ok(())
+}
+
 // --- The KILL right (S4a) ---------------------------------------------------------------------
 
 fn kill_needs_the_kill_right_and_nothing_else() -> Outcome {
     let (p, _m) = launch(15)?;
-    // MANAGE (and everything but KILL) is not enough to end a process
-    let all_but_kill = weaker(p, Rights::PROCESS.0 & !Rights::KILL.0)?;
+    // everything but KILL is not enough to end a process
+    let all_but_kill = weaker(p, Rights::PROCESS.0 & !ProcessRights::KILL.bits())?;
     ensure_eq!(
         st(sys::process_kill(all_but_kill, 9)),
         Some(S::AccessDenied),
-        "kill needs KILL, not MANAGE"
+        "kill needs KILL"
     );
-    // KILL alone cannot do what MANAGE does: no mapping, no new threads
-    let kill_only = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    // KILL alone cannot map into the process or add threads to it
+    let kill_only = weaker(
+        p,
+        ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
     let v = vmo(1)?;
     ensure_eq!(
         st(sys::process_map(kill_only, v, 0x7_0000, 0, 4096, PF_R)),
@@ -12312,7 +13454,7 @@ fn kill_needs_the_kill_right_and_nothing_else() -> Outcome {
     let r = sys::channel_read(b, mb.as_mut_ptr(), 4, hb.as_mut_ptr(), 1);
     ensure_eq!((r.status, r.a2), (0, 1), "received it");
     ensure_eq!(
-        st(sys::process_info(hb[0])),
+        st(sys::process_exit_code(hb[0])),
         Some(S::AccessDenied),
         "no INSPECT on the narrowed handle"
     );
@@ -12322,7 +13464,11 @@ fn kill_needs_the_kill_right_and_nothing_else() -> Outcome {
         "the KILL-only handle kills"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 9, "with the code it gave");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        9,
+        "with the code it gave"
+    );
     // process_self handles carry no KILL: a process ends itself with process_exit
     let me = me()?;
     ensure_eq!(
@@ -12471,18 +13617,118 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
     sys::job_kill(j, 1);
     sys::handle_close(p);
     sys::handle_close(mine);
-    for which in [0, 1, 2, 3, 4, 5, 8] {
+    for which in [
+        R::Processes,
+        R::Threads,
+        R::Pages,
+        R::Jobs,
+        R::Objects,
+        R::IpcBytes,
+        R::KernelBytes,
+    ] {
         job_settled(j, which, 0)?;
     }
     sys::handle_close(j);
     Ok(heap_before.wrapping_sub(sys::debug_stat(109)) as i64)
 }
 
+/// AC1b (P10): a program runs only on the ABI it was built for. Copies of the `hello` image with their note patched (the major one up and one down, the
+/// minor one above the kernel's, and the note's type changed so that it is no longer the ABI note) are each refused by `rt::spawn` with
+/// `AbiMismatch`, before anything is made: the job they were to run in has the counts it had. `map_image`, which a caller that builds the process itself
+/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 3: no stdin or stdout in its startup message, which it
+/// says after the runtime started and the program's own code ran): the negative control.
+fn programs_are_refused_unless_their_abi_fits() -> Outcome {
+    let hello = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(hello != 0, "no hello image was fetched");
+    let size = ok(sys::vmo_size(hello), "the image's size")?.a1 as u64;
+    let image = rt::spawn::read_image(hello, 0, size).ok_or_else(|| detail("read the image"))?;
+    let (major, minor) = (abi::version::MAJOR, abi::version::MINOR);
+    let note = abi::version::note(major, minor);
+    let at = image
+        .windows(note.len())
+        .position(|w| w == note)
+        .ok_or_else(|| detail("the hello image has no note with this build's pair"))?;
+    // the kernel's pair is the one this build carries
+    let v = rt::library::abi_version();
+    ensure_eq!(
+        (v.status, v.a1, v.a2),
+        (0, major as usize, minor as usize),
+        "sys_abi_version"
+    );
+    let startup = Startup {
+        args: vec![b"hello".to_vec()],
+        ..Startup::default()
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let counts = || -> Result<[u64; 5], Detail> {
+        Ok([
+            job_use(j, R::Processes)?.0,
+            job_use(j, R::Threads)?.0,
+            job_use(j, R::Pages)?.0,
+            job_use(j, R::Jobs)?.0,
+            job_use(j, R::Objects)?.0,
+        ])
+    };
+    let before = counts()?;
+    let parsed = kcore::elf::parse(&image).map_err(|_| detail("parse the image"))?;
+    // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
+    for (what, field, bytes) in [
+        ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
+        ("major - 1", 20, major.wrapping_sub(1).to_le_bytes()),
+        ("minor + 1", 24, minor.wrapping_add(1).to_le_bytes()),
+        ("no note", 8, 0x7f7f_7f7fu32.to_le_bytes()),
+    ] {
+        let mut copy = image.clone();
+        copy[at + field..at + field + 4].copy_from_slice(&bytes);
+        let r = rt::spawn::spawn_in(&copy, &startup, &[], j);
+        ensure!(
+            r == Err(rt::spawn::SpawnError::AbiMismatch),
+            "{what}: spawn_in answered {r:?}"
+        );
+        ensure_eq!(counts()?, before, "{what}: the job's counts");
+        // the path that builds the process itself
+        let p = ok(sys::process_create_in(j), "process_create_in")?.a1 as u64;
+        let m = rt::spawn::map_image(p, &parsed, &copy, j);
+        sys::handle_close(p);
+        ensure!(
+            m == Err(rt::spawn::SpawnError::AbiMismatch),
+            "{what}: map_image answered {m:?}"
+        );
+    }
+    // the negative control: the unpatched image runs in the same job
+    let p = rt::spawn::spawn_in(&image, &startup, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ =
+            core::fmt::Write::write_fmt(&mut d, format_args!("spawn the unpatched hello: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 3000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        3,
+        "the unpatched program ran to its own exit code"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
+}
+
 /// AB9: the conformance program (built against `libsys` alone) runs to the end with no check failed; each failure it found comes back as a message.
 fn abi_conformance_passes() -> Outcome {
     let (p, mine) = launch_image(ABI_CONFORMANCE_IMAGE.load(Ordering::Relaxed), 0)?;
+    // (AC5: a job for its loop over the topics, the one kind it cannot make for itself)
+    let j = job(root_job()?, 1, 1, 1)?;
+    ensure_eq!(
+        st(sys::channel_write(mine, [0u8; 8].as_ptr(), 8, &j, 1)),
+        Some(S::Ok),
+        "send the conformance program a job"
+    );
     wait_ended(p, 3000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     let mut said = Detail::new();
     let mut buf = [0u8; 256];
     loop {
@@ -12581,7 +13827,7 @@ fn runtime_startup_heap_and_stdio() -> Outcome {
     ensure_eq!(&out[..], &b"args=hello world\nabc"[..], "what it printed");
     wait_ended(p, 1000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         2,
         "exit code: the number of arguments"
     );
@@ -12596,7 +13842,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
     {
         let _warm: Vec<u8> = vec![1u8; 1 << 20];
     }
-    let before = job_use(root, 2)?.0;
+    let before = job_use(root, R::Pages)?.0;
     let mut peak = 0;
     for round in 0..2 {
         let mut blocks: Vec<Vec<u8>> = Vec::new();
@@ -12609,7 +13855,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
             b.resize(1 << 20, i as u8);
             blocks.push(b);
         }
-        peak = job_use(root, 2)?.0 - before;
+        peak = job_use(root, R::Pages)?.0 - before;
         ensure!(peak >= 64 * 256, "64 MiB held is charged ({peak} pages)");
         for (i, b) in blocks.iter().enumerate() {
             ensure!(
@@ -12618,7 +13864,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
             );
         }
     }
-    let after = job_use(root, 2)?.0;
+    let after = job_use(root, R::Pages)?.0;
     // (what stays is a spare arena of at most 1 MiB and the tables of what it holds)
     ensure!(
         after <= before + 300,
@@ -12633,7 +13879,7 @@ fn runtime_heap_stops_at_its_cap_after_giving_memory_back() -> Outcome {
     let (p, in_w, out_r) = start_hello(&[b"hello", b"trim"])?;
     let _ = (out_r, in_w);
     wait_ended(p, 60_000)?;
-    let blocks = sys::process_info(p).a1 as i64;
+    let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
         (64..=128).contains(&blocks),
         "the heap gave {blocks} MiB before refusing after three trims (cap 128 MiB; an exit code of 94 is an allocation that failed too soon)"
@@ -12645,7 +13891,7 @@ fn runtime_heap_stops_at_its_cap() -> Outcome {
     let (p, in_w, out_r) = start_hello(&[b"hello", b"hog"])?;
     let _ = out_r;
     wait_ended(p, 30_000)?;
-    let blocks = sys::process_info(p).a1 as i64;
+    let blocks = sys::process_exit_code(p).a1 as i64;
     // (the lower bound is what the machine has left for one program: 256 MiB less the kernel, which grows its heap in 2 MiB
     // steps and never gives it back (T81), the boot image and the other programs; it was 112 and a run that had grown the
     // kernel heap once more got 111, and the boot image has grown with every program since (the volume services alone are 2 MiB of debug code), CI saw 99, and 83 once authd, procd and the login programs were in the image (the lower bound is now 64). The test is about the cap stopping the heap, not about the exact figure.)
@@ -12664,7 +13910,7 @@ fn runtime_heap_stops_at_its_cap() -> Outcome {
 fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcome {
     let image = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let root = root_job()?;
     let j = job_kb(
@@ -12685,12 +13931,12 @@ fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcom
     };
     send_startup(mine, &s, &[in_r, out_w])?;
     wait_ended(p, 30_000)?;
-    let blocks = sys::process_info(p).a1 as i64;
+    let blocks = sys::process_exit_code(p).a1 as i64;
     ensure!(
         (1..=4).contains(&blocks),
         "the program wrote {blocks} blocks of 1 MiB and exited normally when the allocator said no (a fault is an exit code below -1000)"
     );
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     for h in [p, in_w, out_r, j, root] {
         sys::handle_close(h);
     }
@@ -12713,7 +13959,7 @@ fn runtime_refuses_a_bad_startup_message() -> Outcome {
     );
     wait_ended(p, 1000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         -2001,
         "the exit code for a malformed message"
     );
@@ -12729,7 +13975,7 @@ fn runtime_without_a_startup_message() -> Outcome {
     );
     wait_ended(p, 1000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         -2002,
         "the exit code when nothing arrives"
     );
@@ -12766,7 +14012,11 @@ fn runtime_io_fails_instead_of_spinning_without_wait() -> Outcome {
     ensure_eq!(rt::io::write_all(c, &big), Ok(()), "a 70000-byte write_all");
     let r = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 5000);
     ensure_eq!(r.status, 0, "the reader finished");
-    ensure_eq!(sys::thread_info(reader).a1, 70_000, "and saw every byte");
+    ensure_eq!(
+        sys::thread_exit_code(reader).a1,
+        70_000,
+        "and saw every byte"
+    );
     Ok(())
 }
 
@@ -12848,7 +14098,7 @@ fn fetch_boot_image_vmo() -> Result<u64, Detail> {
     );
     println!(
         "suite: the boot image ({} KiB) came in {took} ms",
-        sys::vmo_get_size(got[0]).a1 / 1024
+        sys::vmo_size(got[0]).a1 / 1024
     );
     Ok(got[0])
 }
@@ -12862,7 +14112,7 @@ const BOOT_IMAGE_FETCH_TICKS: u64 = 10_000;
 /// (offset, length) of a boot image entry.
 fn image_entry(vmo: u64, name: &[u8]) -> Result<(u64, u64), Detail> {
     // only the table at the front is needed, not the whole image (which is megabytes)
-    let size = sys::vmo_get_size(vmo).a1;
+    let size = sys::vmo_size(vmo).a1;
     let prefix = rt::spawn::read_image(vmo, 0, (size as u64).min(128 * 1024)).ok_or_else(|| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
@@ -13019,7 +14269,7 @@ fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
     ensure_eq!(&out[..], &b"args=hello x\nabc"[..], "what it printed");
     wait_ended(proc, 2000)?;
     ensure_eq!(
-        sys::process_info(proc).a1 as i64,
+        sys::process_exit_code(proc).a1 as i64,
         2,
         "exit code: the number of arguments"
     );
@@ -13059,7 +14309,7 @@ fn the_process_handle_the_launcher_returns_cannot_manage() -> Outcome {
     let _ = (in_w, out_r);
     ensure_eq!(st(sys::process_kill(proc, 55)), Some(S::Ok), "KILL works");
     wait_ended(proc, 2000)?;
-    ensure_eq!(sys::process_info(proc).a1 as i64, 55, "its exit code");
+    ensure_eq!(sys::process_exit_code(proc).a1 as i64, 55, "its exit code");
     Ok(())
 }
 
@@ -13067,29 +14317,29 @@ fn the_process_handle_the_launcher_returns_cannot_manage() -> Outcome {
 /// memory is charged there and given back when it ends: the job we hold shows one job below it, one process, its threads and its pages.
 fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     let (_lp, ch, bi, programs) = start_launcher_with_jobs()?;
-    ensure_eq!(job_use(programs, 3)?.0, 0, "no job below it yet");
+    ensure_eq!(job_use(programs, R::Jobs)?.0, 0, "no job below it yet");
     let (off, len) = image_entry(bi, b"bin/hello")?;
     let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"x"])?;
     let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w])?;
     ensure_eq!(status, 0, "the launcher started it");
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(
-        job_use(programs, 3)?.0,
+        job_use(programs, R::Jobs)?.0,
         1,
         "the program's own job is below the launcher's"
     );
     ensure_eq!(
-        job_use(programs, 0)?.0,
+        job_use(programs, R::Processes)?.0,
         1,
         "one process is charged below it"
     );
-    ensure_eq!(job_use(programs, 1)?.0, 1, "with one thread");
-    let pages = job_use(programs, 2)?.0;
+    ensure_eq!(job_use(programs, R::Threads)?.0, 1, "with one thread");
+    let pages = job_use(programs, R::Pages)?.0;
     ensure!(
         pages >= 8,
         "its image and stack are charged there ({pages} pages)"
     );
-    let kb = job_use(programs, 8)?.0;
+    let kb = job_use(programs, R::KernelBytes)?.0;
     ensure!(
         kb >= kcore::job::PROCESS_RECORD_BYTES + kcore::job::THREAD_RECORD_BYTES,
         "and so are its process and thread records ({kb} kernel bytes)"
@@ -13098,10 +14348,10 @@ fn a_launcher_started_program_is_charged_to_a_job_of_its_own() -> Outcome {
     ensure_eq!(st(sys::process_kill(proc, 1)), Some(S::Ok), "kill it");
     wait_ended(proc, 3000)?;
     sys::handle_close(proc);
-    job_settled(programs, 0, 0)?;
-    job_settled(programs, 1, 0)?;
-    job_settled(programs, 2, 0)?;
-    job_settled(programs, 8, 0)?;
+    job_settled(programs, R::Processes, 0)?;
+    job_settled(programs, R::Threads, 0)?;
+    job_settled(programs, R::Pages, 0)?;
+    job_settled(programs, R::KernelBytes, 0)?;
     sys::handle_close(programs);
     Ok(())
 }
@@ -13124,7 +14374,7 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
     let w = sys::object_wait(out_r, sig::PEER_CLOSED, sys::clock_get() + 1000);
     ensure_eq!(w.status, 0, "the stdout end was released");
     // extents outside the VMO, or empty
-    let size = sys::vmo_get_size(bi).a1 as u64;
+    let size = sys::vmo_size(bi).a1 as u64;
     let (bytes, _a, in_r, _b, out_w) = hello_startup(&[b"x"])?;
     let (status, _) = ask_launcher(ch, bi, 2, size - 4, 100, &bytes, &[in_r, out_w])?;
     ensure_eq!(
@@ -13183,7 +14433,7 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
     );
     wait_ended(lp, 5000)?;
     ensure_eq!(
-        sys::process_info(lp).a1 as i64,
+        sys::process_exit_code(lp).a1 as i64,
         0,
         "the launcher ended cleanly"
     );
@@ -13191,6 +14441,50 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
         sys::object_signals(ch).a1 as u32 & sig::PEER_CLOSED != 0,
         "and our channel to it is closed"
     );
+    Ok(())
+}
+
+/// AC1b: the launcher refuses a program built for another ABI, or with no note, with `ABI_MISMATCH` (which libc turns into `ENOEXEC`), leaving nothing
+/// running; the unpatched image started the same way runs.
+fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    // vmo_read and vmo_write move at most MAX_MSG_BYTES a call (TooBig beyond), so the image is written in chunks
+    let mut image =
+        rt::spawn::read_image(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
+    let note = abi::version::note(abi::version::MAJOR, abi::version::MINOR);
+    let at = image
+        .windows(note.len())
+        .position(|w| w == note)
+        .ok_or_else(|| detail("hello has no note with this build's pair"))?;
+    image[at + 20..at + 24].copy_from_slice(&abi::version::MAJOR.wrapping_add(1).to_le_bytes());
+    let pages = len.div_ceil(4096);
+    let v = vmo(pages)?;
+    for (i, chunk) in image.chunks(MAX_MSG_BYTES).enumerate() {
+        ensure_eq!(
+            sys::vmo_write(v, (i * MAX_MSG_BYTES) as u64, chunk.as_ptr(), chunk.len()).status,
+            0,
+            "write the patched image"
+        );
+    }
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, v, 7, 0, len, &bytes, &[in_r, out_w])?;
+    ensure_eq!(
+        status,
+        proto::file::status::ABI_MISMATCH,
+        "a program built for another major"
+    );
+    ensure!(proc.is_none(), "no process came back");
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    sys::handle_close(v);
+    // the negative control: the unpatched image, from the boot image, runs
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 8, off, len, &bytes, &[in_r, out_w])?;
+    ensure_eq!(status, 0, "the unpatched program starts");
+    sys::handle_close(in_w);
+    ensure_eq!(&read_to_end(out_r)?[..], &b"args=hello\n"[..], "it ran");
+    wait_ended(proc.ok_or_else(|| msg_at(line!()))?, 2000)?;
     Ok(())
 }
 
@@ -14363,7 +15657,11 @@ fn account_probe_says(p: &AccountProbe) -> Result<(usize, i32), Detail> {
 fn end_account_probe(p: AccountProbe) -> Outcome {
     sys::handle_close(p.in_w);
     wait_ended(p.proc, 10_000)?;
-    ensure_eq!(sys::process_info(p.proc).a1 as i64, 0, "it ended cleanly");
+    ensure_eq!(
+        sys::process_exit_code(p.proc).a1 as i64,
+        0,
+        "it ended cleanly"
+    );
     sys::handle_close(p.proc);
     sys::handle_close(p.out_r);
     Ok(())
@@ -14685,7 +15983,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
         );
     }
     // the server's job holds the file data it keeps (7 MiB of it)
-    let pages = job_use(mj, 2)?.0;
+    let pages = job_use(mj, R::Pages)?.0;
     ensure!(
         pages >= 6 * 256 + 128,
         "memfsd's own job is charged for the file data ({pages} pages)"
@@ -15217,7 +16515,7 @@ fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
     rt::io::nap(200);
     let died = sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 10).status == 0;
     let exit = if died {
-        sys::process_info(p).a1 as i64
+        sys::process_exit_code(p).a1 as i64
     } else {
         0
     };
@@ -15397,16 +16695,16 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     // (a first request settles whatever memfsd allocates on its first reply)
     let _ = prog.size();
-    let (objects0, pages0) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    let (objects0, pages0) = (job_use(mj, R::Objects)?.0, job_use(mj, R::Pages)?.0);
     let (v, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, hlen), "the file is at offset 0 of its VMO");
-    let size = sys::vmo_get_size(v).a1 as u64;
+    let size = sys::vmo_size(v).a1 as u64;
     ensure_eq!(
         size,
         hlen.div_ceil(4096) * 4096,
         "the file rounded up to a page, not the image"
     );
-    let (objects1, pages1) = (job_use(mj, 4)?.0, job_use(mj, 2)?.0);
+    let (objects1, pages1) = (job_use(mj, R::Objects)?.0, job_use(mj, R::Pages)?.0);
     ensure_eq!(objects1, objects0 + 1, "memfsd made one VMO");
     ensure_eq!(
         pages1,
@@ -15447,19 +16745,19 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     // a second request duplicates the VMO memfsd made
     let (v2, _, _) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        job_use(mj, 4)?.0,
+        job_use(mj, R::Objects)?.0,
         objects1,
         "a second GETVMO of the file makes no new VMO"
     );
-    ensure_eq!(job_use(mj, 2)?.0, pages0, "nor any page");
-    ensure_eq!(sys::vmo_get_size(v2).a1 as u64, size, "the same VMO");
+    ensure_eq!(job_use(mj, R::Pages)?.0, pages0, "nor any page");
+    ensure_eq!(sys::vmo_size(v2).a1 as u64, size, "the same VMO");
     // another file has another VMO, with its bytes only
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        (toff, tlen, sys::vmo_get_size(tv).a1),
+        (toff, tlen, sys::vmo_size(tv).a1),
         (0, 13, 4096),
         "a page of its own"
     );
@@ -15467,7 +16765,7 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     sys::vmo_read(tv, 0, page.as_mut_ptr(), 4096);
     ensure!(page.starts_with(b"hello"), "it is the file's bytes");
     ensure!(page[13..].iter().all(|&b| b == 0), "and zeros");
-    ensure_eq!(job_use(mj, 4)?.0, objects1 + 1, "one more VMO");
+    ensure_eq!(job_use(mj, R::Objects)?.0, objects1 + 1, "one more VMO");
     for h in [v, v2, tv] {
         sys::handle_close(h);
     }
@@ -15587,8 +16885,8 @@ impl Mapper {
     /// The exit code of the mapper once it has ended.
     fn exit_code(&self) -> Result<i64, Detail> {
         wait_ended(self.proc, 2000)?;
-        let r = sys::process_info(self.proc);
-        ensure_eq!(r.status, 0, "process_info of the mapper");
+        let r = sys::process_exit_code(self.proc);
+        ensure_eq!(r.status, 0, "the PROCESS topic of the mapper");
         Ok(r.a1 as i64)
     }
 
@@ -15621,7 +16919,7 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     }
     let (v, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, first.len() as u64), "the file at offset 0");
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4 * 4096, "its pages");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 4 * 4096, "its pages");
     let m = start_mapper(v)?;
     ensure!(m.writable, "a writable connection's handle maps read-write");
     // a store through the mapping is a `read`
@@ -15667,7 +16965,7 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     );
     // a truncate below the mapping: what stays in the last page is zero, the pages past it are gone
     f.set_size(100).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(sys::vmo_get_size(v).a1 as u64, 4096, "one page");
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 4096, "one page");
     ensure_eq!(m.cmd(b'R', 99, 0)?, Some(99), "what stays");
     ensure_eq!(
         m.cmd(b'R', 100, 0)?,
@@ -15716,24 +17014,24 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     // an empty file: a page, zeros, mappable
     let (ev, eoff, elen) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        (eoff, elen, sys::vmo_get_size(ev).a1),
+        (eoff, elen, sys::vmo_size(ev).a1),
         (0, 0, 4096),
         "an empty file's VMO"
     );
     // (the first request settles what memfsd allocates on its first reply)
-    let base = job_use(mj, 2)?.0;
+    let base = job_use(mj, R::Pages)?.0;
     for i in 0..16u64 {
         rw.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
             .map_err(|e| msg_e(e, line!()))?;
     }
-    let used = job_use(mj, 2)?.0;
+    let used = job_use(mj, R::Pages)?.0;
     ensure!(
         used >= base + 127,
         "the file's pages are memfsd's job's ({base} to {used})"
     );
     // the same VMO, grown: the handle taken when the file was empty is the file
     ensure_eq!(
-        sys::vmo_get_size(ev).a1 as u64,
+        sys::vmo_size(ev).a1 as u64,
         512 * 1024,
         "the handle follows the file"
     );
@@ -15792,7 +17090,7 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         b"hi"[..],
         "the file is as it was"
     );
-    ensure_eq!(sys::vmo_get_size(ev).a1 as u64, 512 * 1024, "and its VMO");
+    ensure_eq!(sys::vmo_size(ev).a1 as u64, 512 * 1024, "and its VMO");
     // the handle can be passed on but not made bigger than the connection's rights (a duplicate only narrows)
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -15824,7 +17122,7 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     ro.close();
     let until = sys::clock_get() + 2000;
     loop {
-        let now = job_use(mj, 2)?.0;
+        let now = job_use(mj, R::Pages)?.0;
         if now < base + 16 {
             break;
         }
@@ -15865,13 +17163,9 @@ fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome
     // the file grows by four pages under it: no EBUSY any more
     rw.write(5 * 4096, &alloc::vec![0x32u8; 4096])
         .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(sys::vmo_size(rv).a1 as u64, 6 * 4096, "the file's VMO grew");
     ensure_eq!(
-        sys::vmo_get_size(rv).a1 as u64,
-        6 * 4096,
-        "the file's VMO grew"
-    );
-    ensure_eq!(
-        sys::vmo_get_size(child).a1 as u64,
+        sys::vmo_size(child).a1 as u64,
         2 * 4096,
         "the child's window is as it was"
     );
@@ -16121,7 +17415,7 @@ fn a_server_is_left_running_by_a_test() -> Outcome {
     let (p, root, _bi) = start_memfsd()?;
     let _ = root; // (left open, as the tests leave them)
     LEFT_H.store(p, Ordering::SeqCst);
-    LEFT_ID.store(sys::object_info(p).a1 as u64, Ordering::SeqCst);
+    LEFT_ID.store(sys::koids(p).a1 as u64, Ordering::SeqCst);
     ensure!(LEFT_ID.load(Ordering::SeqCst) != 0, "the server is there");
     Ok(())
 }
@@ -16133,7 +17427,7 @@ fn the_server_the_last_test_left_is_gone() -> Outcome {
         LEFT_ID.load(Ordering::SeqCst),
     );
     ensure!(h != 0 && id != 0, "the test before this one ran");
-    let info = sys::object_info(h);
+    let info = sys::koids(h);
     ensure!(
         info.status != 0 || info.a1 as u64 != id,
         "the server the last test left is still there"
@@ -16150,7 +17444,7 @@ fn servers_a_test_leaves_do_not_use_up_the_cells() -> Outcome {
         root.close();
         reap_tracked();
         ensure!(
-            sys::object_info(p).status != 0,
+            sys::koids(p).status != 0,
             "round {round}: the ended server's handle is closed"
         );
     }
@@ -16161,7 +17455,7 @@ fn memfsd_exits_when_every_client_is_gone() -> Outcome {
     let (p, root, _bi) = start_memfsd()?;
     root.close();
     wait_ended(p, 5000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 0, "a clean exit");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 0, "a clean exit");
     Ok(())
 }
 
@@ -16193,10 +17487,223 @@ fn syscalls_stay_fast_with_many_live_processes() -> Outcome {
     Ok(())
 }
 
-fn object_info_names_objects_and_peers() -> Outcome {
+/// AC5 (P7, OD260): one introspection call, `object_get_info(handle, topic, buffer, size) -> actual, avail`. For each (kind, topic): the record against
+/// the object's state, INSPECT needed (and not for HANDLE_BASIC), WRONG_TYPE for a topic of another kind, INVALID_ARGS for an unknown topic, a short
+/// buffer gets a prefix with `avail` exact, a bad pointer writes nothing, and handle 0 is the calling thread for THREAD only. The per-call tests of the
+/// six calls it replaced moved here with their assertions: the koids of HANDLE_BASIC, the CPU time of the THREAD and PROCESS topics and the JOB
+/// topic's CPU and real-time figures.
+fn object_get_info_topics() -> Outcome {
+    use rt::abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, VmoInfo};
+    INFO_GO.store(0, Ordering::SeqCst);
+    let v = ok(
+        sys::vmo_create_flags(3, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable VMO",
+    )?
+    .a1 as u64;
+    sys::vmo_write(v, 4096, b"x".as_ptr(), 1); // (one page committed)
+    let p = proc_create()?;
+    let t = new_thread(info_waiter, 0)?;
+    let j = job(root_job()?, 1, 1, 64)?;
+    let e = event()?;
+    let kinds = [
+        (v, info::VMO, VmoInfo::BYTES, info::kind::VMO),
+        (p, info::PROCESS, ProcessInfo::BYTES, info::kind::PROCESS),
+        (t, info::THREAD, ThreadInfo::BYTES, info::kind::THREAD),
+        (j, info::JOB, JobInfo::BYTES, info::kind::JOB),
+        (e, info::HANDLE_BASIC, HandleBasic::BYTES, info::kind::EVENT),
+    ];
+    let r = (|| -> Outcome {
+        let mut buf = [0u8; 512];
+        for (h, own, bytes, kind) in kinds {
+            // the whole record, then every shorter buffer: a prefix of it, `avail` exact, nothing written past `actual`
+            buf.fill(0xa5);
+            let whole = ok(sys::object_get_info(h, own, &mut buf), "the whole record")?;
+            ensure_eq!(
+                (whole.a1, whole.a2),
+                (bytes, bytes),
+                "topic {own}: actual and avail"
+            );
+            ensure!(
+                buf[bytes..].iter().all(|&b| b == 0xa5),
+                "topic {own}: nothing past the record"
+            );
+            let first = buf;
+            // (a live thread's CPU time, its third word, moves between two readings: the other words do not)
+            let moves = |i: usize| own == info::THREAD && (16..24).contains(&i);
+            for size in [0, 1, 7, 8, 9, bytes - 1, bytes, bytes + 1] {
+                buf.fill(0xa5);
+                let part = ok(sys::object_get_info(h, own, &mut buf[..size]), "a prefix")?;
+                ensure_eq!(
+                    (part.a1, part.a2),
+                    (size.min(bytes), bytes),
+                    "topic {own}, size {size}"
+                );
+                ensure!(
+                    (0..part.a1).all(|i| moves(i) || buf[i] == first[i])
+                        && buf[part.a1..].iter().all(|&b| b == 0xa5),
+                    "topic {own}, size {size}: exactly a prefix"
+                );
+            }
+            // the refusals
+            for topic in [info::TOPICS, u64::MAX] {
+                ensure_eq!(
+                    st(sys::object_get_info(h, topic, &mut buf)),
+                    Some(S::InvalidArgs),
+                    "topic {topic} is unknown"
+                );
+            }
+            for topic in [info::VMO, info::PROCESS, info::THREAD, info::JOB] {
+                if topic != own {
+                    ensure_eq!(
+                        st(sys::object_get_info(h, topic, &mut buf)),
+                        Some(S::WrongType),
+                        "a handle of topic {own} asked for topic {topic}"
+                    );
+                }
+            }
+            // (a buffer the caller cannot write: refused before anything is written)
+            for (at, what) in [
+                (8usize, "page 0"),
+                (rt::abi::user::TOP as usize - 8, "the top of the user half"),
+            ] {
+                ensure_eq!(
+                    st(sys::object_get_info_raw(h, own, at, bytes)),
+                    Some(S::InvalidArgs),
+                    "topic {own}: a bad pointer at {what}"
+                );
+            }
+            let basic = sys::handle_basic(h).map_err(|r| detail_of("HANDLE_BASIC", r))?;
+            ensure_eq!(basic.kind, kind, "topic {own}: the kind");
+            let less = weaker(h, basic.rights as u32 & !Rights::INSPECT.0)?;
+            let denied = st(sys::object_get_info(less, own, &mut buf));
+            if own == info::HANDLE_BASIC {
+                ensure_eq!(denied, Some(S::Ok), "HANDLE_BASIC needs no right");
+            } else {
+                ensure_eq!(denied, Some(S::AccessDenied), "topic {own} needs INSPECT");
+            }
+            let none = weaker(h, 0)?;
+            ensure_eq!(
+                sys::handle_basic(none)
+                    .map(|b| b.rights)
+                    .map_err(|r| r.status),
+                Ok(0),
+                "HANDLE_BASIC of a handle with no right"
+            );
+            sys::handle_close(less);
+            sys::handle_close(none);
+        }
+        // handle 0: the calling thread for THREAD, no handle for the rest (H5)
+        let me = sys::thread_record(0).map_err(|r| detail_of("the THREAD topic of handle 0", r))?;
+        ensure!(
+            me.state == info::state::RUNNING
+                && me.tid == sys::thread_sched(0).a2 as u64
+                && me.base_priority >= 1,
+            "handle 0 is the calling thread: {me:?}"
+        );
+        for topic in [info::HANDLE_BASIC, info::VMO, info::PROCESS, info::JOB] {
+            ensure_eq!(
+                st(sys::object_get_info(0, topic, &mut buf)),
+                Some(S::BadHandle),
+                "handle 0, topic {topic}"
+            );
+        }
+        // the records say what the objects are
+        let vr = sys::vmo_record(v).map_err(|r| detail_of("VMO", r))?;
+        ensure_eq!(
+            (vr.size, vr.flags, vr.committed_pages),
+            (3 * 4096, rt::abi::vmo_flags::RESIZABLE, 1),
+            "the VMO's size, flags and committed pages"
+        );
+        let pr = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+        ensure_eq!(
+            (pr.state, pr.exit_code, pr.cpu_ns),
+            (info::state::NEW, 0, 0),
+            "a process not started"
+        );
+        ensure_eq!(
+            st(sys::process_exit_code(p)),
+            Some(S::BadState),
+            "no exit code yet"
+        );
+        let tr = sys::thread_record(t).map_err(|r| detail_of("THREAD", r))?;
+        ensure!(
+            tr.state == info::state::RUNNING
+                && tr.tid != 0
+                && tr.tid != me.tid
+                && tr.base_priority >= 1,
+            "a live thread: {tr:?}"
+        );
+        let jr = sys::job_record(j).map_err(|r| detail_of("JOB", r))?;
+        ensure_eq!(
+            (
+                jr.processes_limit,
+                jr.threads_limit,
+                jr.pages_limit,
+                jr.processes_used
+            ),
+            (1, 1, 64, 0),
+            "the job's limits and usage"
+        );
+        ensure!(
+            jr.processors >= 1 && jr.regions_limit >= 1,
+            "the job's processors and regions: {jr:?}"
+        );
+        // they end: the exit codes and the states
+        ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "end the process");
+        wait_ended(p, 3000)?;
+        let pr = sys::process_record(p).map_err(|r| detail_of("PROCESS", r))?;
+        ensure_eq!(
+            (pr.state, pr.exit_code),
+            (info::state::ENDED, 5),
+            "an ended process"
+        );
+        INFO_GO.store(1, Ordering::SeqCst);
+        wait_signal(t, sig::TERMINATED, 3000, "the thread ended")?;
+        let tr = sys::thread_record(t).map_err(|r| detail_of("THREAD", r))?;
+        ensure_eq!(
+            (tr.state, tr.exit_code, tr.base_priority),
+            (info::state::ENDED, 7, 0),
+            "an ended thread"
+        );
+        ensure_eq!(
+            st(sys::thread_sched(t)),
+            Some(S::BadState),
+            "an ended thread has no priority"
+        );
+        Ok(())
+    })();
+    INFO_GO.store(1, Ordering::SeqCst);
+    for h in [v, p, t, j, e] {
+        sys::handle_close(h);
+    }
+    r?;
+    // the per-call tests that moved here (AC5)
+    handle_basic_names_objects_and_peers()?;
+    cpu_time_is_counted_per_thread_and_process()?;
+    job_cpu_time_is_counted_with_its_threads()
+}
+
+static INFO_GO: AtomicU32 = AtomicU32::new(0);
+
+/// `object_get_info_topics`' live thread: it waits for the word, then ends with 7.
+extern "C" fn info_waiter(_: usize) -> ! {
+    while INFO_GO.load(Ordering::SeqCst) == 0 {
+        rt::io::nap(1);
+    }
+    sys::thread_exit(7)
+}
+
+/// A refused introspection call, as a test's detail.
+fn detail_of(what: &str, r: Ret) -> Detail {
+    let mut d = Detail::new();
+    let _ = core::fmt::Write::write_fmt(&mut d, format_args!("{what}: status {}", r.status));
+    d
+}
+
+fn handle_basic_names_objects_and_peers() -> Outcome {
     let (a, b) = channel()?;
-    let ia = ok(sys::object_info(a), "info a")?;
-    let ib = ok(sys::object_info(b), "info b")?;
+    let ia = ok(sys::koids(a), "info a")?;
+    let ib = ok(sys::koids(b), "info b")?;
     ensure!(
         ia.a1 != 0 && ib.a1 != 0 && ia.a1 != ib.a1,
         "two ends, two ids"
@@ -16205,25 +17712,22 @@ fn object_info_names_objects_and_peers() -> Outcome {
     ensure_eq!(ib.a2, ia.a1, "b's peer is a");
     let dup = ok(sys::handle_duplicate(a, Rights::SAME.0), "dup")?.a1 as u64;
     ensure_eq!(
-        ok(sys::object_info(dup), "info dup")?.a1,
+        ok(sys::koids(dup), "info dup")?.a1,
         ia.a1,
         "a duplicate names the same object"
     );
     let e = event()?;
-    let ie = ok(sys::object_info(e), "info e")?;
+    let ie = ok(sys::koids(e), "info e")?;
     ensure_eq!((ie.a1 != 0, ie.a2), (true, 0), "an event has no peer");
     sys::handle_close(b);
     ensure_eq!(
-        ok(sys::object_info(a), "info a again")?.a2,
+        ok(sys::koids(a), "info a again")?.a2,
         0,
         "once the peer is gone it reads 0"
     );
-    ensure_eq!(st(sys::object_info(BAD)), Some(S::BadHandle), "bad handle");
+    ensure_eq!(st(sys::koids(BAD)), Some(S::BadHandle), "bad handle");
     ensure_eq!(
-        st(rt::syscall(
-            rt::abi::syscall::OBJECT_INFO,
-            [a as usize ^ (1usize << 40), 0, 0, 0, 0, 0]
-        )),
+        st(sys::koids(a ^ (1u64 << 40))),
         Some(S::BadHandle),
         "a wide handle"
     );
@@ -16231,7 +17735,7 @@ fn object_info_names_objects_and_peers() -> Outcome {
     sys::handle_close(e);
     let e2 = event()?;
     ensure!(
-        ok(sys::object_info(e2), "info e2")?.a1 != ie.a1,
+        ok(sys::koids(e2), "info e2")?.a1 != ie.a1,
         "a freed object's id is never reused"
     );
     Ok(())
@@ -16252,11 +17756,11 @@ fn kernel_pid_of(h: u64) -> u64 {
 }
 
 /// T261 PR 2 (OD158 (5), KERNEL-V1-SPEC 3.3): the process id is the process object's koid. Our own process was started by the kernel's loader, which
-/// gives it a process object like any other (the kernel holds the handle); a process we create is held under the koid `object_info` reports for our
+/// gives it a process object like any other (the kernel holds the handle); a process we create is held under the koid `object_get_info`'s HANDLE_BASIC reports for our
 /// handle to it, a duplicate names the same id, and no two share one.
 fn a_process_id_is_its_objects_koid() -> Outcome {
     let mine = me()?;
-    let koid = ok(sys::object_info(mine), "object_info of our own process")?.a1 as u64;
+    let koid = ok(sys::koids(mine), "HANDLE_BASIC of our own process")?.a1 as u64;
     ensure!(koid != 0, "our process object has a koid");
     ensure_eq!(
         kernel_pid_of(mine),
@@ -16269,7 +17773,7 @@ fn a_process_id_is_its_objects_koid() -> Outcome {
         // (an object of another kind between: ids are koids, not a count of processes)
         let e = event()?;
         let p = proc_create()?;
-        let k = ok(sys::object_info(p), "object_info of a new process")?.a1 as u64;
+        let k = ok(sys::koids(p), "HANDLE_BASIC of a new process")?.a1 as u64;
         ensure_eq!(
             kernel_pid_of(p),
             k,
@@ -16456,7 +17960,7 @@ fn rights_cannot_be_widened() -> Outcome {
     ensure_eq!(
         st(sys::handle_duplicate(e, 1 << 20)),
         Some(S::AccessDenied),
-        "an unassigned bit"
+        "a bit of another kind (VMO's RESIZE, an event has no per-kind rights)"
     );
     let dup = ok(
         sys::handle_duplicate(e, Rights::SIGNAL.0),
@@ -16619,7 +18123,7 @@ fn blk_rig() -> Result<Option<BlkRig>, Detail> {
     }
     // (the boot image first: an error there returns before anything is held)
     let bi = boot_image_vmo()?;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let job = root_job().and_then(|root| {
         let j = job(root, u64::MAX, u64::MAX, u64::MAX);
         sys::handle_close(root);
@@ -16749,26 +18253,14 @@ impl BlkRig {
                     "the disk at slot {slot} is claimed"
                 );
                 let claim = claim.ok_or_else(|| msg_at(line!()))?;
-                // what the driver is given holds no physical address and no control of its domain: the BAR and the two DMA VMOs
-                // answer no address, and the domain handle maps and unmaps, nothing more
-                for (&h, what) in hs[..4].iter().zip([
-                    "the BAR",
-                    "the domain",
-                    "the queue memory",
-                    "the data buffer",
-                ]) {
-                    ensure_eq!(
-                        st(sys::vmo_phys_addr(h)),
-                        Some(S::NotSupported),
-                        "{what}: no physical address (IOMMU-SPEC 4.8)"
-                    );
-                }
+                // what the driver is given holds no control of its domain: the domain handle maps and unmaps, nothing more (no call
+                // learns a physical address: none exists, IOMMU-SPEC 4.8)
                 for (r, what) in [
                     (sys::iodomain_destroy(hs[1]), "destroy"),
                     (sys::iodomain_fault_read(hs[1]), "read faults"),
                     (sys::iodomain_grant_vector(hs[1], 0), "grant a vector"),
                     (
-                        sys::handle_duplicate(hs[1], Rights::IO_MAP.0),
+                        sys::handle_duplicate(hs[1], DomainRights::IO_MAP.bits()),
                         "duplicate it",
                     ),
                 ] {
@@ -16968,7 +18460,7 @@ fn blk_round_trip() -> Outcome {
     );
     // the driver mapped its own two buffers into its domain: the queue page and the four data pages, charged to its job
     ensure_eq!(
-        sys::job_info(d.job, 12).a1 as u64,
+        sys::job_usage(d.job, sys::Reading::IoPages).a1 as u64,
         5,
         "the driver's I/O-mapped pages (its queue page and its data buffer)"
     );
@@ -17142,7 +18634,7 @@ fn blk_round_trip() -> Outcome {
     sys::handle_close(d.ch);
     d.ch = 0;
     wait_ended(d.p, 2000)?;
-    let code = sys::process_info(d.p).a1 as i64;
+    let code = sys::process_exit_code(d.p).a1 as i64;
     rig.release(d)?;
     ensure_eq!(code, 0, "the driver exits 0 when its client is gone");
     Ok(())
@@ -17312,8 +18804,8 @@ fn blk_driver_restart() -> Outcome {
     vectors_at_baseline(live, ids)?;
     // both drivers' processes, threads and memory are gone: the rig's job is back to nothing (T308: the processes at its NO_PROCESSES; the
     // domains' DMA pages are the manager's to give back, in its own time, which has no kernel event)
-    job_settled(rig.job, 0, 0)?;
-    usage_settles(rig.job, 2, 0, 3000)?;
+    job_settled(rig.job, R::Processes, 0)?;
+    usage_settles(rig.job, R::Pages, 0, 3000)?;
     Ok(())
 }
 
@@ -17327,7 +18819,7 @@ fn blk_driver_killed_mid_write() -> Outcome {
     if !pci_disks_present()? {
         return Ok(());
     }
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
@@ -17342,7 +18834,7 @@ fn blk_driver_killed_mid_write() -> Outcome {
             "the driver's domain, with its five pages mapped"
         );
         ensure_eq!(
-            sys::job_info(dj, 12).a1 as u64,
+            sys::job_usage(dj, sys::Reading::IoPages).a1 as u64,
             5,
             "the pages are the driver's job's (below the drivers' job)"
         );
@@ -17365,7 +18857,7 @@ fn blk_driver_killed_mid_write() -> Outcome {
             "bus mastering is off once the driver died"
         );
         ensure_eq!(
-            sys::job_info(dj, 12).a1 as u64,
+            sys::job_usage(dj, sys::Reading::IoPages).a1 as u64,
             0,
             "no I/O page is charged below"
         );
@@ -17565,7 +19057,7 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
         );
         wait_ended(d.p, 3000)?;
         ensure_eq!(
-            sys::process_info(d.p).a1 as i64,
+            sys::process_exit_code(d.p).a1 as i64,
             10,
             "a driver whose device does not answer exits 10"
         );
@@ -17632,8 +19124,8 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
     // its own time, which has no kernel event)
     let settled = released.and_then(|_| {
         job_quiet(dj)?;
-        usage_settles(dj, 4, 0, 3000)?;
-        usage_settles(dj, 2, 0, 3000)
+        usage_settles(dj, R::Objects, 0, 3000)?;
+        usage_settles(dj, R::Pages, 0, 3000)
     });
     sys::handle_close(dj);
     settled?;
@@ -17840,13 +19332,6 @@ fn blk_driver_cannot_reach_outside() -> Outcome {
                     }
                 };
                 let r = (|| {
-                    if k == 0 {
-                        ensure_eq!(
-                            st(sys::vmo_phys_addr(b.hs[3])),
-                            Some(S::NotSupported),
-                            "the driver's data VMO has no physical address"
-                        );
-                    }
                     // (the third case aims a megabyte past the data page: nothing of the domain is mapped there)
                     let target = if target == 1 {
                         b.data_io + 0x10_0000
@@ -18007,7 +19492,7 @@ impl Hostile {
         }
     }
 
-    /// One operation (0 a system call, 1 the library's `sys_vmo_phys_addr`): the status, `a1` and `a2`.
+    /// One operation (0 a system call by number; 1 and 2 are gone with the two old DMA calls, AC1): the status, `a1` and `a2`.
     fn op(&self, op: u64, nr: u64, a: [u64; 6]) -> Result<(Option<S>, u64, u64), Detail> {
         let mut m = [0u8; 64];
         for (i, w) in [op, nr, a[0], a[1], a[2], a[3], a[4], a[5]]
@@ -18286,7 +19771,7 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
         let mut pending: Vec<u64> = Vec::new();
         let r = (|| {
             ok(
-                sys::job_set_io_limits(dj, MATRIX_IO_PAGES, MATRIX_VECTORS),
+                set_io_limits(dj, MATRIX_IO_PAGES, MATRIX_VECTORS),
                 "the driver's job's I/O limits",
             )?;
             // each device's rings first (mapped by the supervisor and the driver; the rows do not aim at them), so that the page after
@@ -18303,7 +19788,9 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let drv = ok(
                     sys::handle_duplicate(
                         sup,
-                        Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                        DomainRights::IO_MAP.bits()
+                            | DomainRights::IO_UNMAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's domain handle",
                 )?
@@ -18320,7 +19807,10 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let dup = ok(
                     sys::handle_duplicate(
                         buf,
-                        Rights::DMA.0 | Rights::READ.0 | Rights::WRITE.0 | Rights::TRANSFER.0,
+                        VmoRights::DMA.bits()
+                            | Rights::READ.0
+                            | Rights::WRITE.0
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's buffer handle",
                 )?
@@ -18360,7 +19850,10 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let v = ok(
                     sys::handle_duplicate(
                         r,
-                        Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                        Rights::READ.0
+                            | Rights::WRITE.0
+                            | VmoRights::MAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's rings",
                 )?
@@ -18467,13 +19960,19 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
         unmap_here(MBLK_BUF_VA);
         let used = (|| {
             let t0 = sys::clock_get();
-            while (sys::job_info(dj, 12).a1, sys::job_info(dj, 13).a1) != (0, 0)
+            while (
+                sys::job_usage(dj, sys::Reading::IoPages).a1,
+                sys::job_usage(dj, sys::Reading::IoVectors).a1,
+            ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
                 sys::thread_yield();
             }
             ensure_eq!(
-                (sys::job_info(dj, 12).a1, sys::job_info(dj, 13).a1),
+                (
+                    sys::job_usage(dj, sys::Reading::IoPages).a1,
+                    sys::job_usage(dj, sys::Reading::IoVectors).a1
+                ),
                 (0, 0),
                 "the driver's job holds no I/O page or vector afterwards"
             );
@@ -18730,7 +20229,7 @@ fn hostile_dma_at_another_device_bar() -> Outcome {
 /// row chooses a word that is a live identity (the disk writes its sector 0, which begins 0x18110a03, the entropy function random
 /// bytes), so "no hart is interrupted" (the bystander check) is a backstop here, not the oracle.
 fn hostile_dma_at_an_interrupt_file() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
     with_matrix(|m| {
@@ -19001,7 +20500,7 @@ fn hostile_msi_at_another_device_vector() -> Outcome {
 
 /// Message row: the inter-hart identity on every hart's file.
 fn hostile_msi_at_the_inter_hart_identity() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
     with_matrix(|m| {
@@ -19113,7 +20612,7 @@ fn with_claimed_hostile(body: impl FnOnce(u64, &Hostile, u64, &mut Claimed) -> O
             let nodma = ok(
                 sys::handle_duplicate(
                     data,
-                    Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                    Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
                 ),
                 "the buffer without DMA",
             )?
@@ -19121,7 +20620,10 @@ fn with_claimed_hostile(body: impl FnOnce(u64, &Hostile, u64, &mut Claimed) -> O
             let ro = ok(
                 sys::handle_duplicate(
                     data,
-                    Rights::DMA.0 | Rights::READ.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                    VmoRights::DMA.bits()
+                        | Rights::READ.0
+                        | VmoRights::MAP.bits()
+                        | Rights::TRANSFER.0,
                 ),
                 "the buffer without WRITE",
             )?
@@ -19146,7 +20648,7 @@ fn hostile_own_handle_row(
 ) -> Outcome {
     with_claimed_hostile(|_, drv, job, _| {
         let before = (
-            sys::job_info(job, 12).a1,
+            sys::job_usage(job, sys::Reading::IoPages).a1,
             sys::debug_stat(160),
             sys::debug_stat(159),
         );
@@ -19154,7 +20656,7 @@ fn hostile_own_handle_row(
         ensure_eq!(s, Some(want), "the driver cannot {what}");
         ensure_eq!(
             (
-                sys::job_info(job, 12).a1,
+                sys::job_usage(job, sys::Reading::IoPages).a1,
                 sys::debug_stat(160),
                 sys::debug_stat(159)
             ),
@@ -19221,30 +20723,11 @@ fn hostile_cannot_read_or_wait_for_its_faults() -> Outcome {
     })
 }
 
-/// Own-handle row (IOMMU-SPEC 4.8, INVARIANTS D2): the driver learns no physical address by any way it has. The library's two old
-/// calls answer NOT_SUPPORTED without entering the kernel; the retired numbers themselves, issued raw with each of its handles, are
-/// BAD_SYSCALL; the test kernel's physical-address selector (`debug_stat` 164) refuses every handle it holds (none is a debug
-/// resource) and no handle; and it can obtain neither the debug resource nor the root resource.
+/// Own-handle row (IOMMU-SPEC 4.8, INVARIANTS D2): the driver learns no physical address by any way it has. No call returns one (the two old calls are
+/// gone with their numbers, AC1); the test kernel's physical-address selector (`debug_stat` 164) refuses every handle it holds (none is a debug
+/// resource) and no handle; and no number that is not a call gives it the debug resource or the root resource (the three calls that did are gone).
 fn hostile_learns_no_physical_address() -> Outcome {
-    hostile_own_handle_row(
-        "learn its buffer's physical address",
-        S::NotSupported,
-        |d| d.op(1, 0, [d.hs[3], 0, 0, 0, 0, 0]),
-    )?;
-    hostile_own_handle_row("make a DMA VMO by the old call", S::NotSupported, |d| {
-        d.op(2, 0, [d.hs[3], 1, 0, 0, 0, 0])
-    })?;
     with_claimed_hostile(|_, drv, _, _| {
-        for &(name, nr) in rt::abi::syscall::RETIRED {
-            for &h in drv.hs.iter().chain(&[0u64]) {
-                let (s, _, _) = drv.call(nr, [h, 1, 0, 0, 0, 0])?;
-                ensure_eq!(
-                    s,
-                    Some(S::BadSyscall),
-                    "the retired {name} ({nr}) raw, with handle {h}"
-                );
-            }
-        }
         // (a refused call leaves `a1` as it was, the selector: the status is the check)
         for &h in &drv.hs {
             let (s, _, _) = drv.call(rt::abi::syscall::DEBUG_STAT, [h, 164, 0x1_0000, 0, 0, 0])?;
@@ -19256,30 +20739,31 @@ fn hostile_learns_no_physical_address() -> Outcome {
         }
         let (s, _, _) = drv.call(rt::abi::syscall::DEBUG_STAT, [0, 164, 0x1_0000, 0, 0, 0])?;
         ensure_eq!(s, Some(S::BadHandle), "debug_stat 164 with no handle");
-        for (nr, what) in [
-            (rt::abi::syscall::DEBUG_ROOT, "the debug resource"),
-            (rt::abi::syscall::RESOURCE_ROOT, "the root resource"),
-        ] {
-            let (s, a1, _) = drv.call(nr, [0; 6])?;
-            ensure_eq!(
-                (s, a1),
-                (Some(S::AccessDenied), 0),
-                "the driver asks for {what}"
-            );
+        for n in (0..rt::abi::syscall::LIMIT)
+            .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        {
+            for &h in drv.hs.iter().chain(&[0u64]) {
+                let (s, _, _) = drv.call(n, [h, 1, 0, 0, 0, 0])?;
+                ensure_eq!(
+                    s,
+                    Some(S::BadSyscall),
+                    "the driver asks number {n} (no call: no debug resource, no root resource, no physical address) with handle {h}"
+                );
+            }
         }
         Ok(())
     })
 }
 
 /// Limits row (OD166 point 4): the driver maps its buffer until refused. NO_MEMORY exactly at the limit `devmgr` set on its job
-/// (`job_info` 12), and then the mappings are given back with nothing leaked; another driver's job (the entropy function claimed
+/// (the JOB topic's I/O-mapped pages), and then the mappings are given back with nothing leaked; another driver's job (the entropy function claimed
 /// beside it) is not disturbed, before or after.
 fn hostile_maps_until_its_job_refuses() -> Outcome {
     with_claimed_hostile(|_, drv, job, _| {
         let doms = (sys::debug_stat(159), sys::debug_stat(160));
         let (used, limit) = (
-            sys::job_info(job, 12).a1 as u64,
-            sys::job_info(job, 12).a2 as u64,
+            sys::job_usage(job, sys::Reading::IoPages).a1 as u64,
+            sys::job_usage(job, sys::Reading::IoPages).a2 as u64,
         );
         ensure!(
             limit != u64::MAX && limit >= used,
@@ -19302,7 +20786,7 @@ fn hostile_maps_until_its_job_refuses() -> Outcome {
                 "refused exactly at the job's limit"
             );
             ensure_eq!(
-                sys::job_info(job, 12).a1 as u64,
+                sys::job_usage(job, sys::Reading::IoPages).a1 as u64,
                 limit,
                 "the job's usage is at its limit"
             );
@@ -19314,7 +20798,7 @@ fn hostile_maps_until_its_job_refuses() -> Outcome {
         r?;
         ensure_eq!(
             (
-                sys::job_info(job, 12).a1 as u64,
+                sys::job_usage(job, sys::Reading::IoPages).a1 as u64,
                 sys::debug_stat(159),
                 sys::debug_stat(160)
             ),
@@ -19336,13 +20820,13 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
         sys::handle_close(root);
         let dj = dj?;
         let r = (|| {
-            ok(sys::job_set_io_limits(dj, 3, 2), "the parent's limits")?;
+            ok(set_io_limits(dj, 3, 2), "the parent's limits")?;
             let cj = job(dj, u64::MAX, u64::MAX, u64::MAX)?;
             let r = (|| {
                 ensure_eq!(
                     (
-                        sys::job_info(cj, 12).a2 as u64,
-                        sys::job_info(cj, 13).a2 as u64
+                        sys::job_usage(cj, sys::Reading::IoPages).a2 as u64,
+                        sys::job_usage(cj, sys::Reading::IoVectors).a2 as u64
                     ),
                     (3, 2),
                     "the child's effective limits are the parent's"
@@ -19360,7 +20844,9 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                             ok(
                                 sys::handle_duplicate(
                                     sup,
-                                    Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                                    DomainRights::IO_MAP.bits()
+                                        | DomainRights::IO_UNMAP.bits()
+                                        | Rights::TRANSFER.0,
                                 ),
                                 "dup",
                             )?
@@ -19380,7 +20866,11 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                             ensure!(n <= 3, "past the parent's limit");
                         }
                         ensure_eq!(n, 3, "the child maps up to the parent's limit of 3 pages");
-                        ensure_eq!(sys::job_info(dj, 12).a1 as u64, 3, "counted on the parent");
+                        ensure_eq!(
+                            sys::job_usage(dj, sys::Reading::IoPages).a1 as u64,
+                            3,
+                            "counted on the parent"
+                        );
                         let mut irqs = Vec::new();
                         for i in 0..4 {
                             let g = sys::iodomain_grant_vector(sup, i);
@@ -19410,12 +20900,18 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                 r
             })();
             let t0 = sys::clock_get();
-            while (sys::job_info(dj, 12).a1, sys::job_info(dj, 13).a1) != (0, 0)
+            while (
+                sys::job_usage(dj, sys::Reading::IoPages).a1,
+                sys::job_usage(dj, sys::Reading::IoVectors).a1,
+            ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
                 sys::thread_yield();
             }
-            let back = (sys::job_info(dj, 12).a1, sys::job_info(dj, 13).a1);
+            let back = (
+                sys::job_usage(dj, sys::Reading::IoPages).a1,
+                sys::job_usage(dj, sys::Reading::IoVectors).a1,
+            );
             sys::handle_close(cj);
             r?;
             ensure_eq!(back, (0, 0), "the parent's usage comes back");
@@ -19428,7 +20924,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
         .and(vectors_at_baseline(live, ids))
 }
 
-/// Limits row: every driver job `devmgr` claims for has finite limits of both kinds (`job_info` 12 and 13), seen on the jobs the
+/// Limits row: every driver job `devmgr` claims for has finite limits of both kinds (the JOB topic's I/O-mapped pages and 13), seen on the jobs the
 /// suite names in its claims: the block function (`ClaimPci`) and the entropy source (`ClaimPci` of its requester id). (`OpenBlock`,
 /// `ClaimNet` and `ClaimRng` set them through the same `pcicore::claim`, whose host test checks the limits for every class.)
 fn every_driver_job_has_finite_io_limits() -> Outcome {
@@ -19449,12 +20945,12 @@ fn every_driver_job_has_finite_io_limits() -> Outcome {
         ] {
             let b = claim_and_bring_up(mgr, 10 + k as u32, rid, k, &vectors)?;
             let r = (|| {
-                for which in [12u64, 13] {
-                    let i = sys::job_info(b.job, which);
-                    ensure_eq!(st(i), Some(S::Ok), "job_info {which}");
+                for which in [R::IoPages, R::IoVectors] {
+                    let i = sys::job_usage(b.job, which);
+                    ensure_eq!(st(i), Some(S::Ok), "the JOB topic's {which:?}");
                     ensure!(
                         (i.a2 as u64) < 1 << 20 && i.a2 as u64 >= i.a1 as u64,
-                        "{rid:#x}: the driver's job's limit {which} is finite: {} of {:#x}",
+                        "{rid:#x}: the driver's job's limit {which:?} is finite: {} of {:#x}",
                         i.a1,
                         i.a2
                     );
@@ -19720,7 +21216,7 @@ fn futex_wake_counts_and_fifo() -> Outcome {
     let (p, _m) = launch(51 | ((FW.as_ptr() as u64) << 8))?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         100,
         "the other process woke nobody"
     );
@@ -19773,12 +21269,12 @@ fn kill_a_futex_waiter() -> Outcome {
     nap_ticks(30);
     ensure_eq!(st(sys::process_kill(p, 9)), Some(S::Ok), "kill it");
     wait_ended(p, 2000)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, 9, "ended by the kill");
+    ensure_eq!(sys::process_exit_code(p).a1 as i64, 9, "ended by the kill");
     sys::handle_close(p);
     // nothing of it is left (the kernel's own check that no sleeper survives runs at the end)
-    job_settled(j, 0, 0)?;
-    job_settled(j, 1, 0)?;
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Processes, 0)?;
+    job_settled(j, R::Threads, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(mine);
     sys::handle_close(j);
     Ok(())
@@ -19901,7 +21397,7 @@ fn condvar_producer_consumer() -> Outcome {
     for c in [c1, c2] {
         let r = sys::object_wait(c, sig::TERMINATED, sys::clock_get() + 5000);
         ensure_eq!(st(r), Some(S::Ok), "a consumer ends");
-        ensure_eq!(sys::thread_info(c).a1 as i64, 0, "cleanly");
+        ensure_eq!(sys::thread_exit_code(c).a1 as i64, 0, "cleanly");
         sys::handle_close(c);
     }
     ensure_eq!(
@@ -20060,7 +21556,11 @@ fn once_and_semaphore() -> Outcome {
         "the initialiser ran once"
     );
     for t in ts.drain(..) {
-        ensure_eq!(sys::thread_info(t).a1 as i64, 0, "every caller saw it done");
+        ensure_eq!(
+            sys::thread_exit_code(t).a1 as i64,
+            0,
+            "every caller saw it done"
+        );
         sys::handle_close(t);
     }
     // a semaphore: three sleepers, two posts release exactly two (T287, T222: the test waits for the takers instead of a fixed nap, and
@@ -20129,7 +21629,7 @@ fn c_transcript_matches_the_host() -> Outcome {
         }
     }
     wait_ended(p, 30_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
     ensure!(
@@ -20187,7 +21687,7 @@ fn lua_script_matches_the_host_build() -> Outcome {
         }
     }
     wait_ended(p, 60_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
     ensure!(
@@ -20274,7 +21774,7 @@ fn run_lua_upstream(file: &str) -> Outcome {
         }
     }
     wait_ended(p, 600_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
     ensure!(
@@ -20372,7 +21872,7 @@ fn run_basic_golden(image: &[u8], root: &mut Fs, name: &[u8]) -> Result<Vec<u8>,
         }
     }
     wait_ended(p, 60_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
     ensure_eq!(code, 0, "basic --golden exits 0");
@@ -20475,7 +21975,7 @@ fn devmgr_open_at(
 
 fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     use proto::devmgr::Status as D;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     // start the manager, in a job of its own: when it and its driver are gone nothing of theirs is left (no leaked process, thread,
     // page or object)
@@ -20640,11 +22140,15 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     }
     // the last client goes away: the manager ends cleanly
     wait_ended(mgr, 3000)?;
-    ensure_eq!(sys::process_info(mgr).a1 as i64, 0, "the manager exits 0");
+    ensure_eq!(
+        sys::process_exit_code(mgr).a1 as i64,
+        0,
+        "the manager exits 0"
+    );
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
-    job_settled(mj, 1, 0)?;
-    job_settled(mj, 2, 0)?;
+    job_settled(mj, R::Processes, 0)?;
+    job_settled(mj, R::Threads, 0)?;
+    job_settled(mj, R::Pages, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -20782,7 +22286,7 @@ fn blk_bus_master(res: u64) -> Result<bool, Detail> {
 fn pci_devices_are_found_and_claimed() -> Outcome {
     use proto::devmgr as dm;
     use proto::devmgr::Status as D;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let (mine, mgr, mj) = start_devmgr_in_job(res)?;
     // every handle the test may still hold when a check fails is closed on the way out (a claim left open would keep its domain
     // alive into later tests of the same boot)
@@ -20924,14 +22428,14 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
             );
         }
         ensure_eq!(
-            sys::vmo_get_size(bar).a1 as u64,
+            sys::vmo_size(bar).a1 as u64,
             c.bar_bytes,
             "the BAR VMO's size"
         );
         ensure_eq!(
             (
-                sys::job_info(dj, 12).a2 as u64,
-                sys::job_info(dj, 13).a2 as u64
+                sys::job_usage(dj, sys::Reading::IoPages).a2 as u64,
+                sys::job_usage(dj, sys::Reading::IoVectors).a2 as u64
             ),
             (7, 2),
             "the driver's job is limited to its DMA pages and a margin of two, and its MSI-X vectors (one queue: two)"
@@ -20941,7 +22445,10 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
             (sys::iodomain_destroy(dom), "destroy"),
             (sys::iodomain_fault_read(dom), "read faults"),
             (sys::iodomain_grant_vector(dom, 0), "grant a vector"),
-            (sys::handle_duplicate(dom, Rights::IO_MAP.0), "duplicate it"),
+            (
+                sys::handle_duplicate(dom, DomainRights::IO_MAP.bits()),
+                "duplicate it",
+            ),
         ] {
             ensure_eq!(
                 st(r),
@@ -21001,8 +22508,8 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         );
         ensure_eq!(
             (
-                sys::job_info(nj, 12).a2 as u64,
-                sys::job_info(nj, 13).a2 as u64
+                sys::job_usage(nj, sys::Reading::IoPages).a2 as u64,
+                sys::job_usage(nj, sys::Reading::IoVectors).a2 as u64
             ),
             (132, 3),
             "the network driver's job: its 130 DMA pages and the margin of two, and its three vectors"
@@ -21221,7 +22728,7 @@ struct DiskRig {
 impl DiskRig {
     /// `None` without the PCI disks (`OS_DISK=0`).
     fn start(label: &str) -> Result<Option<DiskRig>, Detail> {
-        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         if !pci_disks_present()? {
             return Ok(None);
         }
@@ -21307,9 +22814,9 @@ impl DiskRig {
         sys::handle_close(self.mgr_ch);
         wait_ended(self.mgr, 3000)?;
         sys::handle_close(self.mgr);
-        job_settled(self.mj, 0, 0)?;
-        job_settled(self.mj, 1, 0)?;
-        job_settled(self.mj, 2, 0)?;
+        job_settled(self.mj, R::Processes, 0)?;
+        job_settled(self.mj, R::Threads, 0)?;
+        job_settled(self.mj, R::Pages, 0)?;
         self.guard.0 = 0;
         sys::handle_close(self.mj);
         sys::handle_close(self.res);
@@ -21331,7 +22838,7 @@ fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
             }
             ensure_eq!(
                 st(r),
-                Some(S::ShouldWait),
+                Some(S::Retry),
                 "a pager's page is 'try again' at worst"
             );
             tries += 1;
@@ -21365,7 +22872,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         (0, data.len() as u64),
         "the file at offset 0, its length"
     );
-    let size = sys::vmo_get_size(v).a1 as u64;
+    let size = sys::vmo_size(v).a1 as u64;
     ensure_eq!(size, 6 * 4096, "the VMO is the file's pages");
     ensure_eq!(
         st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
@@ -21475,7 +22982,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     data.resize(8 * 4096, 0);
     data.extend_from_slice(&[7u8; 10]);
     ensure_eq!(
-        sys::vmo_get_size(v).a1 as u64,
+        sys::vmo_size(v).a1 as u64,
         9 * 4096,
         "the VMO follows the file"
     );
@@ -21500,7 +23007,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     data.truncate(4096 + 100);
     ensure_eq!(f.size(), Ok(data.len() as u64), "the file is shorter");
     ensure_eq!(
-        sys::vmo_get_size(v).a1 as u64,
+        sys::vmo_size(v).a1 as u64,
         9 * 4096,
         "its VMO is not: it has children, and a VMO with children does not shrink"
     );
@@ -21533,7 +23040,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         let mut b = [0u8; 1];
         let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
         ensure!(
-            r.status != 0 && st(r) != Some(S::ShouldWait),
+            r.status != 0 && st(r) != Some(S::Retry),
             "a kernel copy of a page past the end of the file fails ({what})"
         );
     }
@@ -21567,7 +23074,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::ShouldWait),
+        r.status != 0 && st(r) != Some(S::Retry),
         "an empty file has no page to read"
     );
     // a directory has no bytes to map; a connection that cannot read is refused
@@ -21638,7 +23145,7 @@ fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
     let (wv, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
-    ensure_eq!(sys::vmo_get_size(wv).a1 as u64, 4 * 4096, "its pages");
+    ensure_eq!(sys::vmo_size(wv).a1 as u64, 4 * 4096, "its pages");
     // a read-only connection's handle maps read-only; a writable one's maps writable
     let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
@@ -21835,7 +23342,7 @@ fn fsd_cache_stays_within_its_limit() -> Outcome {
     let data = fsd_pattern(PAGES * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
-    let base = job_use(fj, 2)?.0;
+    let base = job_use(fj, R::Pages)?.0;
     let mut high = 0;
     for pass in 0..2 {
         for page in 0..PAGES {
@@ -21845,7 +23352,7 @@ fn fsd_cache_stays_within_its_limit() -> Outcome {
                 data[page * 4096..(page + 1) * 4096],
                 "pass {pass} page {page}"
             );
-            high = high.max(job_use(fj, 2)?.0);
+            high = high.max(job_use(fj, R::Pages)?.0);
         }
     }
     ensure!(
@@ -21855,7 +23362,7 @@ fn fsd_cache_stays_within_its_limit() -> Outcome {
     // (the trimming that follows the last request has run by now)
     let until = sys::clock_get() + 1000;
     loop {
-        let now = job_use(fj, 2)?.0;
+        let now = job_use(fj, R::Pages)?.0;
         if now <= base + CAP {
             break;
         }
@@ -21916,7 +23423,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     let mut b = [0u8; 1];
     let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
     ensure!(
-        r.status != 0 && st(r) != Some(S::ShouldWait),
+        r.status != 0 && st(r) != Some(S::Retry),
         "a kernel copy of a page nobody supplied fails"
     );
     m.end();
@@ -21928,7 +23435,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
 }
 
 fn fsd_keeps_files_across_a_restart() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(()); // OS_DISK=0
@@ -22151,7 +23658,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     }
     wait_ended(p2, 5000)?;
     ensure_eq!(
-        sys::process_info(p2).a1 as i64,
+        sys::process_exit_code(p2).a1 as i64,
         0,
         "the server exits 0 once its last client is gone"
     );
@@ -22178,9 +23685,9 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
-    job_settled(mj, 1, 0)?;
-    job_settled(mj, 2, 0)?;
+    job_settled(mj, R::Processes, 0)?;
+    job_settled(mj, R::Threads, 0)?;
+    job_settled(mj, R::Pages, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -22189,7 +23696,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
 
 /// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT).
 fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22243,9 +23750,9 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
-    job_settled(mj, 1, 0)?;
-    job_settled(mj, 2, 0)?;
+    job_settled(mj, R::Processes, 0)?;
+    job_settled(mj, R::Threads, 0)?;
+    job_settled(mj, R::Pages, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -22254,7 +23761,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
 
 /// The same as for memfsd (`launcher_gives_each_program_its_own_account_on_memfsd`), on a volume server.
 fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22276,9 +23783,9 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
-    job_settled(mj, 1, 0)?;
-    job_settled(mj, 2, 0)?;
+    job_settled(mj, R::Processes, 0)?;
+    job_settled(mj, R::Threads, 0)?;
+    job_settled(mj, R::Pages, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -22289,7 +23796,7 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
 /// otherwise ignores it: above the parent's is `BAD_REQUEST`, a payload that is not a limit is `BAD_REQUEST`, and a small limit does not stop
 /// a write.
 fn fsd_validates_the_file_bytes_of_an_account_and_ignores_them() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22355,9 +23862,9 @@ fn fsd_validates_the_file_bytes_of_an_account_and_ignores_them() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
-    job_settled(mj, 1, 0)?;
-    job_settled(mj, 2, 0)?;
+    job_settled(mj, R::Processes, 0)?;
+    job_settled(mj, R::Threads, 0)?;
+    job_settled(mj, R::Pages, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -22413,7 +23920,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
 fn clock_service_reports_the_rtc() -> Outcome {
     use proto::clock::quality;
     use rt::clock::Clock;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
@@ -22783,7 +24290,7 @@ impl Drop for DevmgrStandIn {
 ///   the volume manager has looked at every device and its server has been seen to start, the name is absent (`NOT_FOUND`): with
 ///   the names published at the server's start, as before T122's fix, it is there (stale).
 fn volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         sys::handle_close(res);
         return Ok(());
@@ -22822,7 +24329,7 @@ fn format_second_disk(res: u64, label: &str) -> Result<u64, Detail> {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     made
@@ -22855,7 +24362,7 @@ fn poison_second_disk(res: u64, blocks: u64) -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     done
@@ -22866,7 +24373,7 @@ fn end_volmgr_rig(reg: Fs, si: DevmgrStandIn, mj: u64, guard: &mut KillOnDrop) -
     reg.close();
     drop(si);
     ok(sys::job_kill(mj, -1), "kill the rig")?;
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     Ok(())
@@ -22973,7 +24480,7 @@ fn volmgr_does_not_publish_an_unmountable_volume(res: u64, bi: u64) -> Outcome {
                 if s.opens.get(past).is_some_and(|&n| n > 0) {
                     return true;
                 }
-                before = job_use(mj, 0).map(|(u, _)| u).unwrap_or(0);
+                before = job_use(mj, R::Processes).map(|(u, _)| u).unwrap_or(0);
                 false
             },
         )?;
@@ -22986,7 +24493,7 @@ fn volmgr_does_not_publish_an_unmountable_volume(res: u64, bi: u64) -> Outcome {
         let until = sys::clock_get() + 5000;
         let mut started = false;
         while sys::clock_get() < until {
-            let (now, _) = job_use(mj, 0)?;
+            let (now, _) = job_use(mj, R::Processes)?;
             if now > before {
                 started = true;
             } else if started {
@@ -23050,7 +24557,7 @@ impl Drop for KillProcsOnDrop {
 }
 
 fn volmgr_serves_volumes_by_the_table() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(());
@@ -23066,7 +24573,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         sys::handle_close(mgr_ch);
         wait_ended(mgr, 3000)?;
         sys::handle_close(mgr);
-        job_settled(mj, 0, 0)?;
+        job_settled(mj, R::Processes, 0)?;
         guard.0 = 0;
         sys::handle_close(mj);
     }
@@ -23152,7 +24659,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
     // ---- the machine's services all die and start again: the volume comes back from the disk
     reg.close();
     ok(sys::job_kill(mj, -1), "kill the first rig")?;
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard1.0 = 0;
     sys::handle_close(mj);
     let (mut reg, mj) = start_volmgr_rig(res, bi)?;
@@ -23170,7 +24677,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
     data.close();
     reg.close();
     ok(sys::job_kill(mj, -1), "kill the second rig")?;
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard2.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -23182,7 +24689,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
 /// says how much of the path it consumed and what the target is; `pathres` resolves the target lexically and tries again.
 fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     use rt::fs::Stopped;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(());
@@ -23317,7 +24824,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     sys::handle_close(mgr_ch);
     wait_ended(mgr, 3000)?;
     sys::handle_close(mgr);
-    job_settled(mj, 0, 0)?;
+    job_settled(mj, R::Processes, 0)?;
     guard.0 = 0;
     sys::handle_close(mj);
     sys::handle_close(res);
@@ -23392,7 +24899,7 @@ fn devd_serves_null_and_zero() -> Outcome {
 
 fn system_suspend_is_gated_and_not_supported_without_the_firmware() -> Outcome {
     // PM3: gated like the other root-resource calls; the firmware of the reference machine has no suspend extension, and the call says so and changes nothing
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::system_suspend(0xdead)),
@@ -23431,7 +24938,7 @@ fn system_suspend_is_gated_and_not_supported_without_the_firmware() -> Outcome {
 
 fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
     // PM1: gated like the other root-resource calls; every hart but one goes offline and the last refuses; all come back
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     for f in [
         |r: u64| sys::hart_info(r, 0),
@@ -23523,7 +25030,7 @@ fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
 
 fn system_set_placement_needs_the_resource_and_changes_the_policy() -> Outcome {
     // PM4: the call is gated like the other root-resource calls; the policy in force reads back through debug_stat 125; the default is spread; the scheduler works under both
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::system_set_placement(0xdead, 1)),
@@ -23574,10 +25081,10 @@ extern "C" fn placement_probe(_: usize) -> ! {
 /// learnable. With the root resource, the eight virtio-mmio slots of QEMU `virt` at their fixed addresses (whose DMA the IOMMU does not
 /// see; `kcore/tests/devwin.rs` checks the real tree as a whole), fw-cfg (whose DMA interface
 /// writes guest RAM) and the IOMMU's own registers are refused as device memory, and the slots' interrupt sources are not admitted;
-/// `sys_vmo_phys_addr` and the two-argument `sys_vmo_create_dma` are the library's stubs, which answer NOT_SUPPORTED whatever the
-/// arguments; and their old numbers are not calls of the kernel (BAD_SYSCALL), through the library's raw entry or a bare `ecall`.
+/// no call returns a physical address, and the numbers of the two old calls (`vmo_phys_addr`, `vmo_create_dma`) are free (BAD_SYSCALL), through the
+/// library's raw entry.
 fn no_dma_device_outside_the_iommu() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         for slot in 0..8u64 {
             let pa = 0x1000_1000 + slot * 0x1000;
@@ -23609,49 +25116,23 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
                 "{what}"
             );
         }
-        // the two calls the kernel no longer provides: the library keeps them as stubs (KERNEL-V1-SPEC 3.1) that answer NOT_SUPPORTED
-        // without entering the kernel, whatever the arguments, a real DMA VMO, a plain one and the resource included
-        for name in ["VMO_PHYS_ADDR", "VMO_CREATE_DMA"] {
-            ensure!(
-                rt::library::stub(name) != 0,
-                "the system library has the stub of {name}"
-            );
-        }
+        // the two old calls (`vmo_phys_addr`, the two-argument `vmo_create_dma`) are gone with their numbers (AC1): the library has no function for
+        // either (`the_removed_calls_have_no_symbol`, in `abi-conformance`), and no number that is not a call is answered
         let dma = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA VMO")?.a1 as u64;
         let plain = vmo(1)?;
-        let args = [0, 1, 4, 64, 65, 1024, u64::MAX, res, dma, plain];
-        for &a in &args {
-            let r = sys::vmo_phys_addr(a);
-            ensure_eq!(
-                (st(r), r.a1, r.a2),
-                (Some(S::NotSupported), 0, 0),
-                "sys_vmo_phys_addr({a:#x})"
-            );
-            for &b in &args {
-                let r = sys::vmo_create_dma(a, b);
-                ensure_eq!(
-                    (st(r), r.a1, r.a2),
-                    (Some(S::NotSupported), 0, 0),
-                    "sys_vmo_create_dma({a:#x}, {b:#x})"
-                );
-            }
-        }
-        // and their numbers are not calls: through the library's raw entry and a bare `ecall` alike
-        for &(name, n) in rt::abi::syscall::RETIRED {
+        for n in (0..rt::abi::syscall::LIMIT)
+            .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        {
             for a in [
                 [0usize; 6],
                 [res as usize, 1, 0, 0, 0, 0],
                 [dma as usize, 0, 0, 0, 0, 0],
+                [plain as usize, 1, 0, 0, 0, 0],
             ] {
                 ensure_eq!(
                     st(rt::library::raw(n, a)),
                     Some(S::BadSyscall),
-                    "{name} ({n}) through sys_raw"
-                );
-                ensure_eq!(
-                    st(rt::syscall(n, a)),
-                    Some(S::BadSyscall),
-                    "{name} ({n}) by ecall"
+                    "number {n} through sys_raw"
                 );
             }
         }
@@ -23664,7 +25145,7 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
 }
 
 fn device_caps_need_the_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     let plain = vmo(1)?;
     // no resource, no device objects (the RTC's page is a window of every machine here)
@@ -23739,7 +25220,7 @@ fn device_caps_need_the_resource() -> Outcome {
         "a plausible length: {dlen}"
     );
     ensure_eq!(
-        sys::vmo_get_size(dvmo).a1,
+        sys::vmo_size(dvmo).a1,
         dlen.div_ceil(4096) * 4096,
         "sized in whole pages"
     );
@@ -23814,6 +25295,18 @@ fn device_caps_need_the_resource() -> Outcome {
         let r = ok(sys::vmo_create_physical(res, pa, 4096), what)?;
         sys::handle_close(r.a1 as u64);
     }
+    // KW1 (AC7): a range inside a window but over `MAX_PHYSICAL_PAGES` is TOO_BIG (its page index would be built in one call); the limit itself is fine
+    let cap = rt::abi::limits::MAX_PHYSICAL_PAGES;
+    ensure_eq!(
+        st(sys::vmo_create_physical(res, 0x4000_0000, (cap + 1) * 4096)),
+        Some(S::TooBig),
+        "a range of the 32-bit window over the page limit"
+    );
+    let r = ok(
+        sys::vmo_create_physical(res, 0x4000_0000, cap * 4096),
+        "a range of the 32-bit window at the page limit",
+    )?;
+    sys::handle_close(r.a1 as u64);
     // a good one, the RTC page (the first entry of the table the kernel built from the tree); the kernel will not copy through it
     let dev = ok(
         sys::vmo_create_physical(res, 0x10_1000, 4096),
@@ -23854,17 +25347,6 @@ fn device_caps_need_the_resource() -> Outcome {
     );
     ensure_eq!(st(sys::process_unmap(me, 0x400_0000)), Some(S::Ok), "unmap");
     sys::handle_close(me);
-    // D2 (IOMMU-SPEC 4.8): no physical address, for device memory, a plain VMO or a DMA VMO, with or without the DMA right
-    ensure_eq!(
-        st(sys::vmo_phys_addr(dev)),
-        Some(S::NotSupported),
-        "device memory has no address to learn"
-    );
-    ensure_eq!(
-        st(sys::vmo_phys_addr(plain)),
-        Some(S::NotSupported),
-        "a plain VMO has no address to learn"
-    );
     // DMA (`vmo_create_dma_in`): limits, charging, zeroed
     ensure_eq!(
         st(sys::vmo_create_dma_in(res, 0, 0)),
@@ -23872,20 +25354,14 @@ fn device_caps_need_the_resource() -> Outcome {
         "zero pages"
     );
     let root = root_job()?;
-    let before = job_use(root, 2)?.0;
+    let before = job_use(root, R::Pages)?.0;
     let dma = ok(sys::vmo_create_dma_in(res, 4, 0), "a DMA VMO")?.a1 as u64;
-    let after = job_use(root, 2)?.0;
+    let after = job_use(root, R::Pages)?.0;
     ensure_eq!(
         after - before,
         4,
         "the pages are charged to the creator's job at creation"
     );
-    ensure_eq!(
-        st(sys::vmo_phys_addr(dma)),
-        Some(S::NotSupported),
-        "a DMA VMO with the DMA right has no address to learn"
-    );
-    ensure_eq!(job_use(root, 2)?.0, after, "asking costs nothing");
     // zeroed, readable and writable through the normal calls
     let mut buf = [0xffu8; 16];
     ensure_eq!(
@@ -23897,7 +25373,7 @@ fn device_caps_need_the_resource() -> Outcome {
     // closing every handle gives the pages back (T308: when the close returns; the root job's count also moves with the rest of the system,
     // which has no event)
     sys::handle_close(dma);
-    usage_settles(root, 2, before, 1000)?;
+    usage_settles(root, R::Pages, before, 1000)?;
     sys::handle_close(dev);
     for h in [res, weak, ev, plain, root] {
         sys::handle_close(h);
@@ -23910,7 +25386,7 @@ fn a_child_has_no_device_authority() -> Outcome {
     let (p, _mine) = launch(50)?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         15,
         "the child was refused every device call (bit 3: the PCI host's windows and a domain, IOMMU8)"
     );
@@ -23923,7 +25399,7 @@ fn a_child_has_no_device_authority() -> Outcome {
 /// with the line still high fires again at once (the kernel re-pends it: `fault-aia-no-repend` must fail here), the acknowledgement
 /// unmasks it (`fault-aia-no-unmask` must fail here), and closing the object frees the source.
 fn interrupt_object_fires_and_masks() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     // argument checks that hold on every machine
     ensure_eq!(
         st(sys::interrupt_create(res, 0)),
@@ -24165,7 +25641,7 @@ fn rtc_object(res: u64) -> Result<Option<u64>, Detail> {
 /// Run `body` with the RTC mapped and a root resource handle, and undo both on every way out. Ok without running it when the machine
 /// has no RTC window.
 fn with_rtc(body: impl FnOnce(u64) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = match rtc_map(res) {
         Ok(true) => {
             let r = body(res);
@@ -24758,7 +26234,7 @@ fn with_functions(
     second: Option<(u64, u32, PciAt)>,
     body: impl FnOnce(u64, &PciFn, Option<&PciFn>, u64) -> Outcome,
 ) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         let (dma, pa) = pattern_frame(res)?;
         let r = (|| {
@@ -25038,7 +26514,7 @@ fn pci_disks_present() -> Result<bool, Detail> {
 
 /// The vendor id the function at `slot` of bus 0 answers with (0xffff: no function there).
 fn pci_slot_vendor(slot: u64) -> Result<u16, Detail> {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let cfg = sys::vmo_create_physical(res, PCI_ECAM + (slot << 15), 4096);
     sys::handle_close(res);
     let cfg = ok(cfg, "the function's configuration page")?.a1 as u64;
@@ -25249,7 +26725,10 @@ fn with_blk_domain(body: impl FnOnce(&PciFn, u64, u64, u64, u64) -> Outcome) -> 
         .a1 as u64;
         let r = (|| {
             let drv = ok(
-                sys::handle_duplicate(sup, Rights::IO_MAP.0 | Rights::IO_UNMAP.0),
+                sys::handle_duplicate(
+                    sup,
+                    DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits(),
+                ),
                 "the driver's duplicate",
             )?
             .a1 as u64;
@@ -25397,7 +26876,10 @@ fn with_domain(body: impl FnOnce(u64, &PciFn, &Domain, u64) -> Outcome) -> Outco
         .a1 as u64;
         let r = (|| {
             let drv = ok(
-                sys::handle_duplicate(sup, Rights::IO_MAP.0 | Rights::IO_UNMAP.0),
+                sys::handle_duplicate(
+                    sup,
+                    DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits(),
+                ),
                 "the driver's duplicate",
             )?
             .a1 as u64;
@@ -25448,6 +26930,37 @@ fn the_frame_ledger_balances_with_a_live_iommu_domain() -> Outcome {
     Ok(())
 }
 
+/// `vmo_create_dma_in` of 1024 pages takes and zeroes its frames `RANGE_STEP` (64) at a time, and `iodomain_map` and `iodomain_unmap` of them enter and
+/// clear the device's translations in steps of 64 pages, a preemption point between two (OD168, KW1).
+fn iodomain_map_takes_windows_in_slices() -> Outcome {
+    const PAGES: u64 = 1024;
+    with_domain(|res, _, d, _| {
+        let r = sys::vmo_create_dma_in(res, PAGES, 0);
+        let made = windows_of_last_call();
+        let buf = ok(r, "a DMA VMO of 1024 pages")?.a1 as u64;
+        let outcome = (|| -> Outcome {
+            let r = sys::iodomain_map(d.drv, buf, 0, PAGES, 1);
+            let mapped = windows_of_last_call();
+            let io = ok(r, "map it for the device to read")?.a1 as u64;
+            let r = sys::iodomain_unmap(d.drv, io, PAGES);
+            let unmapped = windows_of_last_call();
+            ensure_eq!(st(r), Some(S::Ok), "unmap it");
+            // (all three read before any is judged: each is its own path, and a failure names every one that fell short)
+            let verdicts = [
+                at_least_between_slices("vmo_create_dma_in", made, PAGES, 64),
+                at_least_between_slices("iodomain_map", mapped, PAGES, 64),
+                at_least_between_slices("iodomain_unmap", unmapped, PAGES, 64),
+            ];
+            verdicts
+                .into_iter()
+                .collect::<Result<Vec<()>, Detail>>()
+                .map(|_| ())
+        })();
+        sys::handle_close(buf);
+        outcome
+    })
+}
+
 /// IOMMU-SPEC 4.1 to 4.3, 3.3 and IO3/IO4: through the driver's duplicate (IO_MAP and IO_UNMAP only), the device reaches what was
 /// mapped, at the addresses the kernel chose, with the access granted, and nothing else; a hundred more mappings show that no table of
 /// 64 bounds a domain.
@@ -25462,7 +26975,7 @@ fn iodomain_maps_exactly_what_was_granted() -> Outcome {
                 wr64(RO_VA + 8 * i, pattern_word(i));
             }
             let ro_handle = ok(
-                sys::handle_duplicate(ro, Rights::READ.0 | Rights::DMA.0),
+                sys::handle_duplicate(ro, Rights::READ.0 | VmoRights::DMA.bits()),
                 "a read-only DMA handle",
             )?
             .a1 as u64;
@@ -25708,7 +27221,9 @@ fn iodomain_outlives_its_makers() -> Outcome {
                 let drv = ok(
                     sys::handle_duplicate(
                         sup,
-                        Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                        DomainRights::IO_MAP.bits()
+                            | DomainRights::IO_UNMAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's duplicate",
                 )?
@@ -25881,7 +27396,7 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                 "create: a device id past the tree's"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(iojob, 0, 0)),
+                st(set_io_limits(iojob, 0, 0)),
                 Some(S::Ok),
                 "the domain's job maps nothing"
             );
@@ -25894,7 +27409,10 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                 );
                 let buf = ok(sys::vmo_create_dma_in(res, 1, 0), "a buffer")?.a1 as u64;
                 let no_map = ok(
-                    sys::handle_duplicate(d, Rights::IO_UNMAP.0 | Rights::IO_DESTROY.0),
+                    sys::handle_duplicate(
+                        d,
+                        DomainRights::IO_UNMAP.bits() | DomainRights::IO_DESTROY.bits(),
+                    ),
                     "no IO_MAP",
                 )?
                 .a1 as u64;
@@ -25950,8 +27468,11 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                     Some(S::InvalidArgs),
                     "unmap: no such mapping"
                 );
-                let no_unmap =
-                    ok(sys::handle_duplicate(d, Rights::IO_MAP.0), "no IO_UNMAP")?.a1 as u64;
+                let no_unmap = ok(
+                    sys::handle_duplicate(d, DomainRights::IO_MAP.bits()),
+                    "no IO_UNMAP",
+                )?
+                .a1 as u64;
                 ensure_eq!(
                     st(sys::iodomain_unmap(no_unmap, 0, 1)),
                     Some(S::AccessDenied),
@@ -26015,17 +27536,17 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
         .a1 as u64;
         let r2 = (|| {
             ensure_eq!(
-                st(sys::job_set_io_limits(BAD, 1, 1)),
+                st(set_io_limits(BAD, 1, 1)),
                 Some(S::BadHandle),
                 "set_io_limits: no job"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(ev, 1, 1)),
+                st(set_io_limits(ev, 1, 1)),
                 Some(S::WrongType),
                 "set_io_limits: an event"
             );
             ensure_eq!(
-                st(sys::job_set_io_limits(no_limits, 1, 1)),
+                st(set_io_limits(no_limits, 1, 1)),
                 Some(S::AccessDenied),
                 "set_io_limits: no SET_LIMITS"
             );
@@ -26300,7 +27821,7 @@ fn vector_moves_off_an_offline_hart(
     address: u64,
     here: u64,
 ) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     let mut r = Ok(());
     for hart in 1..harts {
@@ -26859,7 +28380,7 @@ fn blk_vectors() -> virtio::VectorMap {
 /// Run `body` with `devmgr` started (its service channel) and the root resource; the manager ends when the channel closes, which
 /// releases every claim, and the test waits for that.
 fn with_devmgr(body: impl FnOnce(u64, u64) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let (mine, mgr, mj) = start_devmgr_in_job(res)?;
     let r = body(res, mine);
     sys::handle_close(mine);
@@ -27261,7 +28782,7 @@ fn pci_driver_cannot_forge_through_devmgr() -> Outcome {
                     "read the domain's faults",
                 ),
                 (
-                    sys::handle_duplicate(x.dom(), Rights::IO_MAP.0),
+                    sys::handle_duplicate(x.dom(), DomainRights::IO_MAP.bits()),
                     "duplicate the domain",
                 ),
                 (
@@ -27560,12 +29081,35 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
 }
 
 fn root_job() -> Result<u64, Detail> {
-    Ok(ok(sys::job_root(), "job_root")?.a1 as u64)
+    Ok(ok(rt::roots::job(), "the root job")?.a1 as u64)
 }
 
 /// A job with these limits; its kernel bytes are the derived default (the page limit times 512).
 fn job(parent: u64, procs: u64, threads: u64, pages: u64) -> Result<u64, Detail> {
     job_kb(parent, procs, threads, pages, rt::sys::KERNEL_BYTES_DERIVED)
+}
+
+/// The limits `job` gives, as the record's first version (AC3), for the calls below that replace a job's limits and set one more field of the record.
+const OPEN_LIMITS: rt::sys::Limits = [
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    rt::sys::KERNEL_BYTES_DERIVED,
+    u64::MAX,
+];
+
+/// A job's region quota (PL8), the region field of its limits record (AC3: the call `job_set_region_limit` is gone): the limits `job` gives, with this one.
+fn set_region_limit(j: u64, n: u64) -> rt::Ret {
+    sys::job_set_limits_with(j, &sys::JobLimits::new(OPEN_LIMITS).with_regions(n))
+}
+
+/// A job's limits on I/O-mapped pages and interrupt vectors (IOMMU-SPEC 5.3), the I/O fields of its limits record (AC3: the call `job_set_io_limits` is gone):
+/// the limits `job` gives, with these.
+fn set_io_limits(j: u64, pages: u64, vectors: u64) -> rt::Ret {
+    sys::job_set_limits_with(j, &sys::JobLimits::new(OPEN_LIMITS).with_io(pages, vectors))
 }
 
 /// `job` with a kernel-bytes limit of its own (OD213 (8), T254: kernel stacks, page tables and records are kernel bytes, not pages).
@@ -27595,31 +29139,31 @@ fn job_kb(
     .a1 as u64)
 }
 
-/// (used, limit) of a job's resource: 0 processes, 1 threads, 2 pages, 8 kernel bytes.
-fn job_use(j: u64, which: u64) -> Result<(u64, u64), Detail> {
-    let r = ok(sys::job_info(j, which), "job_info")?;
+/// (used, limit) of a job's resource: a reading of the JOB topic (AC5).
+fn job_use(j: u64, which: R) -> Result<(u64, u64), Detail> {
+    let r = ok(sys::job_usage(j, which), "the JOB topic")?;
     Ok((r.a1 as u64, r.a2 as u64))
 }
 
 /// A job's usage of `which` is `want`, read once (T308: the caller has waited for the event after which the credit is done: a process's
 /// TERMINATED, the job's NO_PROCESSES (`job_settled`), or the return of the call that gave it back).
-fn job_is(j: u64, which: u64, want: u64) -> Outcome {
+fn job_is(j: u64, which: R, want: u64) -> Outcome {
     let (used, _) = job_use(j, which)?;
     ensure!(
         used == want,
-        "job usage {which} is {used}, wanted {want}, read after the event its credit follows"
+        "job usage {which:?} is {used}, wanted {want}, read after the event its credit follows"
     );
     Ok(())
 }
 
 /// `job_is` once the job's NO_PROCESSES has risen (T308): every process in it and below it is gone and its teardown's credits are done.
-fn job_settled(j: u64, which: u64, want: u64) -> Outcome {
+fn job_settled(j: u64, which: R, want: u64) -> Outcome {
     job_quiet(j)?;
     job_is(j, which, want)
 }
 
 /// `job_settled` with a timeout of the caller's (a cleanup that goes on whatever it finds).
-fn job_settled_within(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
+fn job_settled_within(j: u64, which: R, want: u64, ticks: u64) -> Outcome {
     job_quiet_within(j, ticks)?;
     job_is(j, which, want)
 }
@@ -27630,7 +29174,7 @@ fn job_settled_within(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
 /// waited for the event its own credit follows first, where there is one.
 /// Wait (up to `ticks`) until a job's usage of `which` has not moved over five readings: the root job's count after the teardowns of earlier tests'
 /// processes, which have no event to wait for (`usage_settles`).
-fn usage_quiet(j: u64, which: u64, ticks: u64) -> Outcome {
+fn usage_quiet(j: u64, which: R, ticks: u64) -> Outcome {
     let until = sys::clock_get() + ticks;
     let mut last = job_use(j, which)?.0;
     let mut same = 0;
@@ -27645,13 +29189,13 @@ fn usage_quiet(j: u64, which: u64, ticks: u64) -> Outcome {
         }
         ensure!(
             sys::clock_get() < until,
-            "job usage {which} did not stop moving (at {now})"
+            "job usage {which:?} did not stop moving (at {now})"
         );
     }
     Ok(())
 }
 
-fn usage_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
+fn usage_settles(j: u64, which: R, want: u64, ticks: u64) -> Outcome {
     let until = sys::clock_get() + ticks;
     loop {
         let (used, _) = job_use(j, which)?;
@@ -27660,7 +29204,7 @@ fn usage_settles(j: u64, which: u64, want: u64, ticks: u64) -> Outcome {
         }
         ensure!(
             sys::clock_get() < until,
-            "job usage {which} stayed at {used}, wanted {want}"
+            "job usage {which:?} stayed at {used}, wanted {want}"
         );
         rt::io::nap(2);
     }
@@ -27855,7 +29399,7 @@ fn rt_pauses_said() -> alloc::string::String {
 
 /// The probe's worst and second-worst lateness (microseconds) at `prio` with a hog on every hart.
 fn worst_lateness_us(prio: u32) -> Result<(u64, u64), Detail> {
-    let harts = job_use(root_job()?, 7)?.0;
+    let harts = job_use(root_job()?, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     RT_PROBE_PRIO.store(prio, Ordering::SeqCst);
     RT_WORST_LATE_US.store(u64::MAX, Ordering::SeqCst);
@@ -27929,7 +29473,7 @@ static PI_RESULT_A: AtomicU64 = AtomicU64::new(u64::MAX);
 static PI_RESULT_B: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn pi_my_tid() -> u32 {
-    sys::thread_get_sched(0).a2 as u32
+    sys::thread_sched(0).a2 as u32
 }
 
 /// Lock as a program does: the fast path, then the kernel. The status (0: owned).
@@ -27956,7 +29500,7 @@ fn pi_unlock(w: &AtomicU32) -> i64 {
 /// The boots that start the thread ids near 2^32 (`ff=tid:...`, the counters' fast-forward) give every thread an id that does not fit in the lock
 /// word's 30 bits: a PI futex is NOT_SUPPORTED there, and that is what is tested instead (SYSCALLS.md, T216).
 fn pi_ids_do_not_fit() -> Option<Outcome> {
-    if sys::thread_get_sched(0).a2 as u64 <= 0x3fff_ffff {
+    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
         return None;
     }
     let p = PI_WORD.as_ptr();
@@ -28102,7 +29646,7 @@ fn donation_run(client_prio: u32) -> Result<(u64, u64, u32), Detail> {
         a.store(0, Ordering::SeqCst);
     }
     CD_STATUS.store(u64::MAX, Ordering::SeqCst);
-    let harts = job_use(root_job()?, 7)?.0;
+    let harts = job_use(root_job()?, R::Processors)?.0;
     ok(
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
@@ -28189,7 +29733,7 @@ fn pi_futex_bounds_inversion() -> Outcome {
         return r;
     }
     pi_reset();
-    let harts = job_use(root_job()?, 7)?.0;
+    let harts = job_use(root_job()?, R::Processors)?.0;
     ok(
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
@@ -28213,12 +29757,12 @@ fn pi_futex_bounds_inversion() -> Outcome {
     let high = new_thread(pi_high_waiter, 0)?;
     // the owner is boosted by the waiter; a change of its own base priority meanwhile (to the same value, even) must not drop the boost
     nap_ticks(20);
-    let eff_before = (sys::thread_get_sched(low).a1 >> 16) & 0xff;
+    let eff_before = (sys::thread_sched(low).a1 >> 16) & 0xff;
     ok(
         sys::thread_set_sched(low, 6, 0),
         "the owner's base priority changes while it is boosted",
     )?;
-    let eff_after = (sys::thread_get_sched(low).a1 >> 16) & 0xff;
+    let eff_after = (sys::thread_sched(low).a1 >> 16) & 0xff;
     // (the owner has been running on the waiter's priority under the hogs: it made progress, and the waiter is still waiting)
     nap_ticks(50);
     let progress_while_boosted = PI_PROGRESS.load(Ordering::SeqCst);
@@ -28483,7 +30027,7 @@ fn pi_futex_argument_errors() -> Outcome {
 /// a thread there (this one, at 31) keeps getting the CPU, and the real-time time the job is billed per window stays at its budget.
 fn a_runaway_rt_thread_does_not_hang_the_system() -> Outcome {
     let root = root_job()?;
-    let harts = job_use(root, 7)?.0;
+    let harts = job_use(root, R::Processors)?.0;
     RT_STOP.store(0, Ordering::SeqCst);
     let mut hogs = Vec::new();
     for _ in 0..harts {
@@ -28506,7 +30050,7 @@ fn a_runaway_rt_thread_does_not_hang_the_system() -> Outcome {
     let watch = PauseWatch::start(20_000); // (T284: every hart keeps a deadline near, so a pause of the host is seen on each)
     while naps_done < 30 && sys::clock_get() < until {
         nap_ticks(10); // the hogs hold every hart: this sleep needs a hart to wake on
-        let used = job_use(root, 9)?.0;
+        let used = job_use(root, R::RtTime)?.0;
         // T284: the scheduler bills a thread by the clock, so a hart the host did not run for 20 ms bills its hog 20 ms it never
         // ran (the host-stall injector shows it: 254 ms billed in one window with one stall of 20 to 30 ms on all four harts). What
         // the pause detector saw in this budget window (since its start on the same clock) is allowed for, hart by hart; a
@@ -28636,9 +30180,9 @@ fn cpu_time_is_counted_per_thread_and_process() -> Outcome {
     );
     // errors: an unknown selector, a handle that is no thread
     ensure_eq!(
-        st(sys::thread_info_which(spin, 2)),
+        st(sys::object_get_info_raw(spin, rt::abi::info::TOPICS, 0, 0)),
         Some(S::InvalidArgs),
-        "an unknown selector"
+        "an unknown topic"
     );
     ensure_eq!(
         st(sys::thread_cpu_ns(me_p)),
@@ -28659,19 +30203,19 @@ fn spin_ms(ms: u64) {
     }
 }
 
-/// SCHED-SMP-SPEC 4.5 and 4.10 (task 8): the CPU time a job's threads run is counted (`job_info` 10, the job and the jobs below it), and
-/// the part of it run at a real-time **base** priority is counted again in the window's figure (`job_info` 9), against the job's budget.
-fn job_info_counts_the_cpu_time_its_threads_run() -> Outcome {
+/// SCHED-SMP-SPEC 4.5 and 4.10 (task 8): the CPU time a job's threads run is counted (the JOB topic's CPU time, the job and the jobs below it), and
+/// the part of it run at a real-time **base** priority is counted again in the window's figure (the JOB topic's real-time time), against the job's budget.
+fn job_cpu_time_is_counted_with_its_threads() -> Outcome {
     let root = root_job()?;
-    let (_, budget) = job_use(root, 9)?;
+    let (_, budget) = job_use(root, R::RtTime)?;
     ensure_eq!(
         budget,
         100_000_000,
         "the root job's budget is the whole window"
     );
-    let before = job_use(root, 10)?.0;
+    let before = job_use(root, R::CpuTime)?.0;
     spin_ms(30);
-    let after = job_use(root, 10)?.0;
+    let after = job_use(root, R::CpuTime)?.0;
     ensure!(
         after >= before + 25_000_000,
         "30 ms of spinning added only {} ns to the job's CPU time",
@@ -28683,7 +30227,7 @@ fn job_info_counts_the_cpu_time_its_threads_run() -> Outcome {
     let mut best = 0;
     for _ in 0..4 {
         spin_ms(30);
-        best = best.max(job_use(root, 9)?.0);
+        best = best.max(job_use(root, R::RtTime)?.0);
     }
     ok(sys::thread_set_sched(0, 10, 0), "back to the normal band")?;
     ensure!(
@@ -28691,9 +30235,9 @@ fn job_info_counts_the_cpu_time_its_threads_run() -> Outcome {
         "the real-time figure never passed 25 ms with 120 ms of real-time spinning in 100 ms windows (best {best} ns)"
     );
     // a normal thread adds no real-time time: the figure stops growing when the window is the same and we run at priority 10
-    let (a, _) = job_use(root, 9)?;
+    let (a, _) = job_use(root, R::RtTime)?;
     spin_ms(10);
-    let (b, _) = job_use(root, 9)?;
+    let (b, _) = job_use(root, R::RtTime)?;
     ensure!(
         b <= a + 5_000_000 || b < a,
         "10 ms of normal-band spinning added {} ns of real-time time",
@@ -28724,19 +30268,9 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_create on an event"
     );
     ensure_eq!(
-        st(sys::job_info(ev, 0)),
+        st(sys::job_usage(ev, sys::Reading::Processes)),
         Some(S::WrongType),
-        "job_info on an event"
-    );
-    ensure_eq!(
-        st(sys::job_set_region_limit(ev, 5)),
-        Some(S::WrongType),
-        "job_set_region_limit on an event"
-    );
-    ensure_eq!(
-        st(sys::job_set_region_limit(0, 5)),
-        Some(S::BadHandle),
-        "job_set_region_limit on handle 0"
+        "the JOB topic on an event"
     );
     ensure_eq!(
         st(sys::job_create(
@@ -28757,28 +30291,28 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "job_create on a closed handle"
     );
     ensure_eq!(
-        st(sys::job_info(root, 16)),
+        st(sys::object_get_info_raw(root, rt::abi::info::TOPICS, 0, 0)),
         Some(S::InvalidArgs),
-        "an unknown resource"
+        "an unknown topic"
     );
     // 7 is the processors (UV6): at least one, the same number twice, and the same for every job
-    let (cpus, cpus_limit) = job_use(root, 7)?;
+    let (cpus, cpus_limit) = job_use(root, R::Processors)?;
     ensure!(
         cpus >= 1 && cpus == cpus_limit,
-        "job_info 7 gives the online harts twice"
+        "the JOB topic gives the online harts twice"
     );
     ensure!(cpus <= 8, "a plausible number of harts");
     let child = job(root, 1, 1, 1)?;
     ensure_eq!(
-        job_use(child, 7)?,
+        job_use(child, R::Processors)?,
         (cpus, cpus),
         "every job sees the same processors"
     );
     sys::handle_close(child);
     ensure_eq!(
-        st(sys::job_info(root, 16)),
+        st(sys::object_get_info_raw(root, u64::MAX, 0, 0)),
         Some(S::InvalidArgs),
-        "the resource after the last"
+        "the largest topic"
     );
     // each operation needs its own right
     let only = |r: Rights| -> Result<u64, Detail> {
@@ -28786,14 +30320,14 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     };
     let inspect = only(Rights::INSPECT)?;
     let manage = only(Rights::MANAGE)?;
-    let kill = only(Rights::KILL)?;
+    let kill = only(JobRights::KILL.rights())?;
     ensure_eq!(
-        st(sys::job_info(inspect, 0)),
+        st(sys::job_usage(inspect, sys::Reading::Processes)),
         Some(S::Ok),
         "inspect may inspect"
     );
     ensure_eq!(
-        st(sys::job_info(manage, 0)),
+        st(sys::job_usage(manage, sys::Reading::Processes)),
         Some(S::AccessDenied),
         "manage may not inspect"
     );
@@ -28814,11 +30348,6 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         "kill may not set limits"
     );
     ensure_eq!(
-        st(sys::job_set_region_limit(manage, 5)),
-        Some(S::AccessDenied),
-        "manage may not set the region limit"
-    );
-    ensure_eq!(
         st(sys::job_set_limits(
             manage,
             &[1, 1, 1, u64::MAX, u64::MAX, u64::MAX, 0, u64::MAX]
@@ -28826,7 +30355,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
     );
-    let setter = only(Rights::SET_LIMITS)?;
+    let setter = only(JobRights::SET_LIMITS.rights())?;
     ensure_eq!(
         st(sys::job_set_limits(
             setter,
@@ -28873,15 +30402,15 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         Some(S::AccessDenied),
         "no widening"
     );
-    // job_root is for the kernel's first process only: a child is refused, and so is a
-    // child's attempt to name a job it was not given (variant 31 checks bits 0 and 1)
+    // a child holds no root job (there is no call that makes one, AC1), and a child's attempt to name a job it was not given is refused
+    // (variant 31 checks bits 0 and 1)
     let j = job(root, 1, u64::MAX, u64::MAX)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 31, j)?;
     wait_ended(p, 500)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         7,
-        "the child's three refusals (job_root, a made-up job, a second process)"
+        "the child's three refusals (no root job, a made-up job, a second process)"
     );
     for h in [root, ev, inspect, manage, kill, setter, j, p] {
         sys::handle_close(h);
@@ -28895,20 +30424,20 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
     // of earlier tests that are still being torn down, and one whose teardown finished during this test made the root's count one lower
     // than it was at the start, "got 5, want 6", once under a planted pause)
     let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let (base, _) = job_use(parent, 0)?;
+    let (base, _) = job_use(parent, R::Processes)?;
     let j = job(parent, 4, u64::MAX, u64::MAX)?;
     // the child is one process of the four and makes the other three, then is refused
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 32, j)?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         3,
         "processes the bomb managed to make"
     );
     // everything it made dies with it (never started: closing their last handles ends them)
-    job_settled(j, 0, 0)?;
+    job_settled(j, R::Processes, 0)?;
     ensure_eq!(
-        job_use(parent, 0)?.0,
+        job_use(parent, R::Processes)?.0,
         base,
         "the parent job's count is back where it was"
     );
@@ -28953,10 +30482,14 @@ fn job_limits_stop_a_process_bomb_and_usage_comes_back() -> Outcome {
         ),
         "lower",
     )?;
-    ensure_eq!(job_use(j, 0)?, (2, 1), "usage above a lowered limit stays");
+    ensure_eq!(
+        job_use(j, R::Processes)?,
+        (2, 1),
+        "usage above a lowered limit stays"
+    );
     sys::handle_close(a);
     sys::handle_close(b);
-    job_settled(j, 0, 0)?;
+    job_settled(j, R::Processes, 0)?;
     ok(sys::process_create_in(j), "room again once usage fell")?;
     sys::handle_close(p);
     sys::handle_close(j);
@@ -28972,11 +30505,11 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 33, j)?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         3,
         "one extra thread allowed, the next refused"
     );
-    job_settled(j, 1, 0)?;
+    job_settled(j, R::Threads, 0)?;
     // with one thread allowed, a second running process cannot be started
     ok(
         sys::job_set_limits(
@@ -29003,8 +30536,8 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
     ok(sys::process_kill(q, -1), "end the spinner")?;
     wait_ended(q, 500)?;
     // (T308: the refused launch closed its never-started process, so the job's NO_PROCESSES rises)
-    job_settled(j, 1, 0)?;
-    job_is(j, 0, 0)?;
+    job_settled(j, R::Threads, 0)?;
+    job_is(j, R::Processes, 0)?;
     for h in [p, q, j, root] {
         sys::handle_close(h);
     }
@@ -29012,9 +30545,16 @@ fn job_limits_stop_a_thread_bomb() -> Outcome {
 }
 
 /// The job resources a teardown credits, in the order of `JOB_READING`: processes, threads, pages, objects, ipc bytes, kernel bytes.
-const JOB_READING: [u64; 6] = [0, 1, 2, 4, 5, 8];
+const JOB_READING: [R; 6] = [
+    R::Processes,
+    R::Threads,
+    R::Pages,
+    R::Objects,
+    R::IpcBytes,
+    R::KernelBytes,
+];
 
-/// One reading of every resource of `JOB_READING` (each `job_info` applies the credits of destroyed objects first: T308).
+/// One reading of every resource of `JOB_READING` (each reading of the JOB topic applies the credits of destroyed objects first: T308).
 fn job_reading(j: u64) -> Result<[u64; 6], Detail> {
     let mut r = [0u64; 6];
     for (slot, which) in r.iter_mut().zip(JOB_READING) {
@@ -29049,7 +30589,7 @@ fn child_holds_everything(p: u64, mine: u64) -> Outcome {
         20_000,
         "the child is ready",
     )?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     ensure!(
         r.a1 as u32 & sig::READABLE != 0,
         "the child ended before it held everything (exit code {code})"
@@ -29118,7 +30658,11 @@ fn a_jobs_no_processes_signal_rises_when_its_last_descendants_credit_is_done() -
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 141, jc)?;
     child_holds_everything(p, mine)?;
     ensure!(!quiet(j) && !quiet(jc), "a running child keeps both down");
-    ensure_eq!(job_use(jc, 0)?.0, 2, "the child and the process it made");
+    ensure_eq!(
+        job_use(jc, R::Processes)?.0,
+        2,
+        "the child and the process it made"
+    );
     let (q, mq) = launch_image_in(IMAGE.load(Ordering::Relaxed), 108, j)?;
     ok(sys::process_suspend(q), "stop the second child")?;
     wait_signal(q, sig::STOPPED, 20_000, "the second child stopped")?;
@@ -29196,7 +30740,11 @@ fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome 
             n >= LEAST,
             "only {n} links (process creation refused with {refused:?})"
         );
-        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain's processes");
+        ensure_eq!(
+            job_use(j, R::Processes)?.0,
+            n as u64,
+            "the chain's processes"
+        );
         Ok(())
     })();
     if let Err(d) = built {
@@ -29232,7 +30780,11 @@ fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome 
             ensure_eq!(r, Some(S::Ok), "move the next link into the channel");
             moved = i + 1;
         }
-        ensure_eq!(job_use(j, 0)?.0, n as u64, "the chain still lives");
+        ensure_eq!(
+            job_use(j, R::Processes)?.0,
+            n as u64,
+            "the chain still lives"
+        );
         Ok(())
     })();
     for &ch in &channels {
@@ -29245,8 +30797,8 @@ fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome 
     }
     let gone = linked.and_then(|_| {
         job_quiet(j)?;
-        job_is(j, 0, 0)?;
-        job_is(j, 2, 0)
+        job_is(j, R::Processes, 0)?;
+        job_is(j, R::Pages, 0)
     });
     sys::handle_close(j);
     sys::handle_close(root);
@@ -29262,7 +30814,7 @@ fn proc_create_in(job: u64) -> Result<u64, Detail> {
 fn child_footprint() -> Result<u64, Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
     image_footprint(&bytes)
 }
@@ -29299,9 +30851,9 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
         d
     })?;
     wait_ended(p, 30_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     ensure!(
@@ -29357,7 +30909,7 @@ fn prot_none_is_a_guard_page() -> Outcome {
         0x560_0000 + 7 * 4096,
         "at the guard page it stored to"
     );
-    let pages = job_use(j, 2)?.0;
+    let pages = job_use(j, R::Pages)?.0;
     ensure!(
         pages <= child_footprint()? + 16,
         "the 4096-page guard range cost the job no page ({pages} pages charged)"
@@ -29368,11 +30920,15 @@ fn prot_none_is_a_guard_page() -> Outcome {
         "KILL"
     );
     wait_ended(p, 500)?;
-    ensure_eq!(sys::process_info(p).a1 as i64, -1001, "a page fault's code");
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        -1001,
+        "a page fault's code"
+    );
     for h in [th, eh, ch.get(), p] {
         sys::handle_close(h);
     }
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     // our own: the handler commits, gives access and retries
@@ -29421,7 +30977,7 @@ fn prot_none_is_a_guard_page() -> Outcome {
         0,
         "the thread goes on and ends"
     );
-    ensure_eq!(sys::thread_info(t).a1, 43, "its store went through");
+    ensure_eq!(sys::thread_exit_code(t).a1, 43, "its store went through");
     // SAFETY: the page is readable now and was written by the retried store.
     ensure_eq!(
         unsafe { core::ptr::read_volatile(at as *const u32) },
@@ -29464,7 +31020,7 @@ fn prot_none_is_a_guard_page() -> Outcome {
         "the reader goes on and ends"
     );
     ensure_eq!(
-        sys::thread_info(t).a1,
+        sys::thread_exit_code(t).a1,
         0x6a6a,
         "it read the value the page kept"
     );
@@ -29482,7 +31038,7 @@ fn prot_none_is_a_guard_page() -> Outcome {
 fn map_fixed_replace_is_atomic() -> Outcome {
     let (p, _m) = launch(142)?;
     wait_ended(p, 60_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     ensure_eq!(
         code,
@@ -29511,9 +31067,9 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
         d
     })?;
     wait_ended(p, 30_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     ensure!(
@@ -29561,13 +31117,13 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         d
     })?;
     wait_ended(p, 60_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
-    job_settled(j, 0, 0)?;
-    job_is(j, 1, 0)?;
-    job_is(j, 2, 0)?;
-    job_is(j, 8, 0)?;
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Threads, 0)?;
+    job_is(j, R::Pages, 0)?;
+    job_is(j, R::KernelBytes, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     ensure!(
@@ -29652,11 +31208,11 @@ fn ctest_fork_via_launcher(which: &[u8], processes: u16) -> Result<(i64, Vec<u8>
     let proc = proc.ok_or_else(|| msg_at(line!()))?;
     let got = read_to_end(out_mine)?;
     wait_ended(proc, 60_000)?;
-    let code = sys::process_info(proc).a1 as i64;
+    let code = sys::process_exit_code(proc).a1 as i64;
     sys::handle_close(proc);
     sys::handle_close(out_mine);
-    job_settled(programs, 0, 0)?;
-    job_is(programs, 2, 0)?;
+    job_settled(programs, R::Processes, 0)?;
+    job_is(programs, R::Pages, 0)?;
     sys::handle_close(programs);
     Ok((code, got))
 }
@@ -29787,11 +31343,11 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
         }
     }
     wait_ended(p, 120_000)?;
-    let code = sys::process_info(p).a1 as i64;
+    let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     sys::handle_close(out_mine);
-    job_settled(j, 0, 0)?;
-    job_is(j, 2, 0)?;
+    job_settled(j, R::Processes, 0)?;
+    job_is(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     // (the sources are fetched by `make fetch-third-party`; without them `ctest pts` says so and exits 99, which is no pass)
@@ -29848,7 +31404,7 @@ extern "C" fn split_stack_probe(me: u64, _tid: u64) -> ! {
 fn a_split_thread_stack_is_freed() -> Outcome {
     let me = me()?;
     let root = root_job()?;
-    let base = job_use(root, 2)?.0;
+    let base = job_use(root, R::Pages)?.0;
     for s in &SPLIT_STACK {
         s.store(0, Ordering::SeqCst);
     }
@@ -29863,7 +31419,7 @@ fn a_split_thread_stack_is_freed() -> Outcome {
         0,
         "the thread ended"
     );
-    ensure_eq!(sys::thread_info(h).a1 as i64, 5, "its exit code");
+    ensure_eq!(sys::thread_exit_code(h).a1 as i64, 5, "its exit code");
     sys::handle_close(h);
     let (lo, len) = (
         SPLIT_STACK[0].load(Ordering::SeqCst),
@@ -29895,7 +31451,7 @@ fn a_split_thread_stack_is_freed() -> Outcome {
         "nothing of the split stack [{lo:#x}, +{len:#x}) is mapped after the thread ended"
     );
     // (T308: the root job's count moves with the rest of the system; it settles back)
-    usage_settles(root, 2, base, 1000)?;
+    usage_settles(root, R::Pages, base, 1000)?;
     sys::handle_close(root);
     Ok(())
 }
@@ -29908,13 +31464,13 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
     let j = job_kb(root, u64::MAX, u64::MAX, child_footprint()? + 80, 1 << 20)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 30, j)?;
     wait_ended(p, 3000)?;
-    let got = sys::process_info(p).a1 as i64;
+    let got = sys::process_exit_code(p).a1 as i64;
     ensure!(
         (1..=80).contains(&got),
         "the hog got {got} pages of its 80 (and was told no)"
     );
     // all of it is given back when the child is gone
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     // (the root job's own page count is not stable: this program's heap and stack grow too)
     sys::handle_close(p);
     sys::handle_close(j);
@@ -29924,20 +31480,21 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
 
 /// MM5: a confined program that makes objects and handles until the job refuses cannot hold much kernel memory the job was not charged
 /// for. The child (crash mode 99) makes events and duplicates a handle until a call says no, then waits; the kernel heap bytes it holds
-/// (the heap leak oracle, `debug_stat` 109, before against after) may exceed what its job was charged (`job_info` 8) by at most 64 KiB.
+/// (the heap leak oracle, `debug_stat` 109, before against after) may exceed what its job was charged (the JOB topic's kernel bytes) by at most 64 KiB.
 fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
-    // 128 pages, and 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for
-    // the child's objects beyond them
-    let j = job_kb(root, u64::MAX, u64::MAX, 128, 192 * 1024)?;
+    // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // objects beyond them
+    let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 99, j)?;
     // wait until its kernel-byte use stops growing
     let (mut last, mut steady) = (0u64, 0);
     for _ in 0..300 {
         nap(10)?;
-        let used = job_use(j, 8)?.0;
+        let used = job_use(j, R::KernelBytes)?.0;
         steady = if used == last && used > 0 {
             steady + 1
         } else {
@@ -29948,7 +31505,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
             break;
         }
     }
-    let (used, limit) = job_use(j, 8)?;
+    let (used, limit) = job_use(j, R::KernelBytes)?;
     ensure_eq!(
         limit,
         192 * 1024,
@@ -29972,7 +31529,7 @@ fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     wait_ended(p, 3000)?;
     sys::handle_close(p);
     // everything the child had comes back
-    job_settled(j, 8, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -30041,8 +31598,8 @@ fn the_frame_ledger_balances_while_memory_is_held_and_after_it_is_given_back() -
     for h in [v1, v2] {
         sys::handle_close(h);
     }
-    job_settled(j1, 2, 0)?;
-    job_settled(j3, 8, 0)?;
+    job_settled(j1, R::Pages, 0)?;
+    job_settled(j3, R::KernelBytes, 0)?;
     audit("everything given back")?;
     for h in [j1, j2, j3, root] {
         sys::handle_close(h);
@@ -30097,7 +31654,7 @@ fn the_frame_ledger_is_exact_while_processes_are_torn_down() -> Outcome {
     }
     r?;
     for &j in &jobs {
-        job_settled(j, 2, 0)?;
+        job_settled(j, R::Pages, 0)?;
         sys::handle_close(j);
     }
     ensure_eq!(sys::debug_stat(230), 0, "the audit after they are gone");
@@ -30134,7 +31691,7 @@ fn heap_settles() -> Outcome {
 /// T294 (OD187): the kernel memory a record holds is charged to its job, record by record. For each kind of record (threads, VMOs, mappings,
 /// processes: crash modes 104 to 107), a child in a job with 64 KiB of kernel bytes beyond its launch makes them until a call says no; the kernel
 /// heap it then holds (the heap leak oracle, `debug_stat` 109, before against after) may exceed what the job was charged in kernel bytes that are
-/// heap (`job_info` 8, less the frames of kernel stacks and page tables, which are kernel bytes but not heap: `debug_stat` 232, T254) by at most
+/// heap (the JOB topic's kernel bytes, less the frames of kernel stacks and page tables, which are kernel bytes but not heap: `debug_stat` 232, T254) by at most
 /// 24 KiB, beyond what a child that does nothing holds (the launch itself). A kind whose records are not charged (the constants of `kcore::job`)
 /// holds far more than that, since the child makes as many as its kernel bytes allow.
 fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
@@ -30162,7 +31719,7 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         let (mut last, mut steady) = ((0u64, 0u64), 0);
         for _ in 0..300 {
             nap(10)?;
-            let now = (job_use(j, 8)?.0, job_use(j, 2)?.0);
+            let now = (job_use(j, R::KernelBytes)?.0, job_use(j, R::Pages)?.0);
             steady = if now == last && now.0 > 0 {
                 steady + 1
             } else {
@@ -30183,7 +31740,7 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         ensure!(
             !ended,
             "{what}: the child ended on its own (exit code {})",
-            sys::process_info(p).a1 as i64
+            sys::process_exit_code(p).a1 as i64
         );
         let paid = kb - frames * 4096;
         if mode == 108 {
@@ -30208,8 +31765,8 @@ fn kernel_records_are_charged_for_what_they_hold() -> Outcome {
         sys::process_kill(p, 1);
         wait_ended(p, 3000)?;
         sys::handle_close(p);
-        job_settled(j, 8, 0)?;
-        job_settled(j, 2, 0)?;
+        job_settled(j, R::KernelBytes, 0)?;
+        job_settled(j, R::Pages, 0)?;
         sys::handle_close(j);
     }
     sys::handle_close(root);
@@ -30230,14 +31787,18 @@ fn processes_that_never_started_end_without_a_sweep_each() -> Outcome {
     for _ in 0..N {
         made.push(proc_create_in(j)?);
     }
-    ensure_eq!(job_use(j, 0)?.0, N as u64, "the processes are charged");
+    ensure_eq!(
+        job_use(j, R::Processes)?.0,
+        N as u64,
+        "the processes are charged"
+    );
     let before = sys::debug_stat(231);
     for p in made {
         sys::handle_close(p);
     }
-    job_settled(j, 0, 0)?;
-    job_settled(j, 8, 0)?;
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Processes, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
+    job_settled(j, R::Pages, 0)?;
     let sweeps = sys::debug_stat(231).wrapping_sub(before);
     ensure!(
         sweeps <= 8,
@@ -30261,26 +31822,34 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
         Some(S::Quota),
         "a VMO of 8 pages in a six-page job"
     );
-    ensure_eq!(job_use(j, 2)?.0, 0, "a refused create charges nothing");
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        0,
+        "a refused create charges nothing"
+    );
     // a RESERVE VMO is charged what is committed
     let v = ok(
         sys::vmo_create_flags(8, j, rt::abi::vmo_flags::RESERVE),
         "a RESERVE VMO of 8 pages in a six-page job",
     )?
     .a1 as u64;
-    ensure_eq!(job_use(j, 2)?.0, 0, "creation charges nothing");
+    ensure_eq!(job_use(j, R::Pages)?.0, 0, "creation charges nothing");
     ensure_eq!(
         st(sys::vmo_commit(v, 0, 4 * 4096)),
         Some(S::Ok),
         "commit four pages"
     );
-    ensure_eq!(job_use(j, 2)?.0, 4, "charged now");
+    ensure_eq!(job_use(j, R::Pages)?.0, 4, "charged now");
     ensure_eq!(
         st(sys::vmo_commit(v, 4 * 4096, 4 * 4096)),
         Some(S::Quota),
         "four more pages would pass the six-page limit (all or nothing)"
     );
-    ensure_eq!(job_use(j, 2)?.0, 4, "a refused commit changes nothing");
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        4,
+        "a refused commit changes nothing"
+    );
     ensure_eq!(
         st(sys::vmo_commit(v, 100, 4096)),
         Some(S::InvalidArgs),
@@ -30293,7 +31862,10 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     );
     // a recipient without COMMIT cannot commit, and cannot spend the creator's quota
     let weak = ok(
-        sys::handle_duplicate(v, (Rights::VMO.0 & !Rights::COMMIT.0) & !Rights::SAME.0),
+        sys::handle_duplicate(
+            v,
+            (Rights::VMO.0 & !VmoRights::COMMIT.bits()) & !Rights::SAME.0,
+        ),
         "a duplicate without COMMIT",
     )?
     .a1 as u64;
@@ -30316,7 +31888,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
         "WRITE commits an ordinary VMO"
     );
     let plain_r = ok(
-        sys::handle_duplicate(plain, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(plain, Rights::READ.0 | VmoRights::MAP.bits()),
         "a duplicate without WRITE",
     )?
     .a1 as u64;
@@ -30328,7 +31900,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     ensure_eq!(
         st(sys::handle_duplicate(
             plain,
-            Rights::WRITE.0 | Rights::COMMIT.0
+            Rights::WRITE.0 | VmoRights::COMMIT.bits()
         )),
         Some(S::AccessDenied),
         "an ordinary VMO's handle has no COMMIT"
@@ -30372,14 +31944,14 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     unsafe { core::ptr::write_volatile(base as *mut u8, 7) };
     unsafe { core::ptr::write_volatile((base + 3 * 4096) as *mut u8, 7) };
     ensure_eq!(
-        job_use(j, 2)?.0,
+        job_use(j, R::Pages)?.0,
         4,
         "touching committed pages costs nothing"
     );
     sys::process_unmap(me, base);
     sys::handle_close(weak);
     sys::handle_close(v);
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -30411,17 +31983,19 @@ fn cloned_handles_keep_their_values() -> Outcome {
     ensure_eq!(
         st(sys::process_clone_handles(me, weak)),
         Some(S::AccessDenied),
-        "the target needs MANAGE"
+        "the target needs START"
     );
     ensure_eq!(
         st(sys::process_clone_handles(weak, t)),
         Some(S::AccessDenied),
-        "the source needs MANAGE"
+        "the source needs CLONE_FROM"
     );
+    // (the self handle has no START, and the right is checked before the state: AC2. A table that is not empty is refused with BAD_STATE below,
+    // through a handle that has START: the second clone of `t`)
     ensure_eq!(
         st(sys::process_clone_handles(me, me)),
-        Some(S::BadState),
-        "a process whose table is not empty takes no clone"
+        Some(S::AccessDenied),
+        "the self handle has no START, so it is no target"
     );
     // a process of another job is refused
     let root = root_job()?;
@@ -30506,7 +32080,7 @@ fn cloned_handles_keep_their_values() -> Outcome {
 fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values() -> Outcome {
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
-    let size = ok(sys::vmo_get_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
     let t = proc_create()?;
@@ -30550,7 +32124,7 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     ensure!(r.a1 as u32 & (1 << 24) != 0, "the user bit is up");
     wait_ended(t, 2000)?;
     ensure_eq!(
-        sys::process_info(t).a1 as i64,
+        sys::process_exit_code(t).a1 as i64,
         0,
         "the clone ended with code 0: its own handle value for the event worked"
     );
@@ -30584,8 +32158,11 @@ fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
         Some(S::Ok),
         "fill it"
     );
-    let ro = weaker(v, Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0)?;
-    let used = job_use(j, 2)?.0;
+    let ro = weaker(
+        v,
+        Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+    )?;
+    let used = job_use(j, R::Pages)?.0;
     ensure_eq!(used, 2, "the stranger job paid for its VMO");
     let flags = rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE;
     let child = ok(
@@ -30594,7 +32171,7 @@ fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
     )?
     .a1 as u64;
     ensure_eq!(
-        job_use(j, 2)?.0,
+        job_use(j, R::Pages)?.0,
         used,
         "the child is charged to the caller, not to the source's job"
     );
@@ -30624,7 +32201,11 @@ fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
         0x5a,
         "a write to the child never reaches its parent"
     );
-    ensure_eq!(job_use(j, 2)?.0, used, "and costs the stranger job nothing");
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        used,
+        "and costs the stranger job nothing"
+    );
     // a stranger may map the read-only VMO itself (OD234)
     let at = next_fixed(0x10_0000)?;
     ensure_eq!(
@@ -30637,7 +32218,7 @@ fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
     sys::handle_close(child);
     sys::handle_close(ro);
     sys::handle_close(v);
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -30659,8 +32240,8 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
         ensure!(got < 100, "the parent's limit never applied");
     }
     ensure_eq!(got, 8, "pages a child could commit under an 8-page parent");
-    ensure_eq!(job_use(parent, 2)?.0, 8, "the parent sees them");
-    ensure_eq!(job_use(a, 2)?.0, 8, "and so does the child");
+    ensure_eq!(job_use(parent, R::Pages)?.0, 8, "the parent sees them");
+    ensure_eq!(job_use(a, R::Pages)?.0, 8, "and so does the child");
     // the sibling shares the same 8 pages: none left
     let other = ok(sys::vmo_create_flags(4, b, reserve), "a VMO in b")?.a1 as u64;
     ensure_eq!(
@@ -30668,10 +32249,10 @@ fn a_child_job_cannot_exceed_its_parent_or_borrow_from_a_sibling() -> Outcome {
         Some(S::Quota),
         "no pages left for the sibling"
     );
-    ensure_eq!(job_use(b, 2)?.0, 0, "a refused page is not charged");
+    ensure_eq!(job_use(b, R::Pages)?.0, 0, "a refused page is not charged");
     // closing the VMO frees its pages for the sibling
     sys::handle_close(big);
-    job_settled(a, 2, 0)?;
+    job_settled(a, R::Pages, 0)?;
     ok(
         sys::vmo_commit(other, 0, 4096),
         "the sibling after the first VMO went",
@@ -30718,14 +32299,22 @@ fn job_kill_ends_every_process_below_and_forbids_more() -> Outcome {
     let (p3, _m3) = launch_image_in(image, 16, low)?; // blocked in a wait
     let outside = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (p4, _m4) = launch_image_in(image, 15, outside)?;
-    ensure_eq!(job_use(top, 0)?.0, 3, "three processes at or below top");
+    ensure_eq!(
+        job_use(top, R::Processes)?.0,
+        3,
+        "three processes at or below top"
+    );
     ok(sys::job_kill(top, -9), "kill top")?;
     for p in [p1, p2, p3] {
         wait_ended(p, 500)?;
-        ensure_eq!(sys::process_info(p).a1 as i64, -9, "the code job_kill gave");
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            -9,
+            "the code job_kill gave"
+        );
     }
     ensure_eq!(
-        st(sys::process_info(p4)),
+        st(sys::process_exit_code(p4)),
         Some(S::BadState),
         "a process in another job is untouched"
     );
@@ -30740,7 +32329,7 @@ fn job_kill_ends_every_process_below_and_forbids_more() -> Outcome {
         Some(S::Quota),
         "none below it either"
     );
-    job_settled(top, 0, 0)?;
+    job_settled(top, R::Processes, 0)?;
     ok(sys::process_kill(p4, -1), "end the bystander")?;
     wait_ended(p4, 500)?;
     for h in [p1, p2, p3, p4, top, low, outside, root] {
@@ -30769,9 +32358,9 @@ fn jobs_do_not_leak() -> Outcome {
             sys::handle_close(h);
         }
     }
-    job_settled(top, 0, 0)?;
-    job_is(top, 2, 0)?;
-    job_is(top, 3, 0)?;
+    job_settled(top, R::Processes, 0)?;
+    job_is(top, R::Pages, 0)?;
+    job_is(top, R::Jobs, 0)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -30784,7 +32373,7 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     const LEAF: u64 = kcore::pagemap::LEAF_BYTES;
     let root = root_job()?;
     let j = job(root, 4, 4, 64)?;
-    let (before, _) = job_use(j, 8)?;
+    let (before, _) = job_use(j, R::KernelBytes)?;
     let reserve = rt::abi::vmo_flags::RESERVE;
     let v = ok(
         sys::vmo_create_flags(64 * 40, j, reserve),
@@ -30792,7 +32381,7 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     )?
     .a1 as u64;
     // (the VMO's own object body and handle are kernel bytes too: the leaves are what moves from here)
-    let (base, _) = job_use(j, 8)?;
+    let (base, _) = job_use(j, R::KernelBytes)?;
     for k in 0..8u64 {
         ok(
             sys::vmo_commit(v, k * 64 * 4096, 4096),
@@ -30802,15 +32391,23 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
     // (another page of a leaf that exists costs a page, and no kernel bytes)
     ok(sys::vmo_commit(v, 4096, 4096), "same leaf")?;
     ok(sys::vmo_write(v, 4096, b"y".as_ptr(), 1), "write it")?;
-    ensure_eq!(job_use(j, 8)?.0, base + 8 * LEAF, "eight leaves charged");
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        base + 8 * LEAF,
+        "eight leaves charged"
+    );
     // half the VMO gone: its leaves with it
     ok(
         sys::vmo_decommit(v, 0, 4 * 64 * 4096),
         "decommit four leaves",
     )?;
-    ensure_eq!(job_use(j, 8)?.0, base + 4 * LEAF, "four leaves credited");
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        base + 4 * LEAF,
+        "four leaves credited"
+    );
     sys::handle_close(v);
-    job_settled(j, 8, before)?;
+    job_settled(j, R::KernelBytes, before)?;
     // a job with room for the VMO (its object and its record, T294, what the first one cost) but not a leaf besides
     let tiny = job_kb(root, 1, 1, 2, (base - before) + LEAF - 1)?;
     let t = ok(
@@ -30818,11 +32415,11 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
         "a RESERVE VMO in a tiny job",
     )?
     .a1 as u64;
-    let tb = job_use(tiny, 8)?.0;
+    let tb = job_use(tiny, R::KernelBytes)?.0;
     let r = sys::vmo_commit(t, 0, 4096);
     ensure_eq!(st(r), Some(S::Quota), "no room for the leaf");
-    ensure_eq!(job_use(tiny, 8)?.0, tb, "nothing was charged");
-    ensure_eq!(job_use(tiny, 2)?.0, 0, "no page either");
+    ensure_eq!(job_use(tiny, R::KernelBytes)?.0, tb, "nothing was charged");
+    ensure_eq!(job_use(tiny, R::Pages)?.0, 0, "no page either");
     for h in [t, tiny, j, root] {
         sys::handle_close(h);
     }
@@ -30834,7 +32431,7 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
 /// then NO_MEMORY), and odd sizes. Each is zeroed; every page comes back (what was taken can be taken again, as one object, after the
 /// last close), and the kernel's final audit says nothing leaked.
 fn dma_runs_are_allocated_and_freed_repeatedly() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         let total = sys::debug_stat(124);
         ensure!(total >= 256, "a DMA backstop of {total} pages");
@@ -30955,10 +32552,10 @@ fn a_refused_process_start_changes_nothing_and_can_be_retried() -> Outcome {
         sys::process_start(p, 0x1_0000, 0x1_0000 + 4096, theirs, 0),
         "the retry",
     )?;
-    ensure_eq!(job_use(j, 1)?.0, 1, "one thread running");
+    ensure_eq!(job_use(j, R::Threads)?.0, 1, "one thread running");
     ok(sys::process_kill(p, -3), "end it")?;
     wait_ended(p, 500)?;
-    job_settled(j, 1, 0)?;
+    job_settled(j, R::Threads, 0)?;
     for h in [mine, seg, p, j, root] {
         sys::handle_close(h);
     }
@@ -30982,7 +32579,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     // which the reads below wait out. A thread made in a stopped process is charged when it is made and runs no user code (SYSCALLS.md,
     // `process_suspend`), which is all this test needs of it.
     ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop the child");
-    let read = || -> Result<(u64, u64), Detail> { Ok((job_use(j, 8)?.0, job_use(j, 2)?.0)) };
+    let read = || -> Result<(u64, u64), Detail> {
+        Ok((job_use(j, R::KernelBytes)?.0, job_use(j, R::Pages)?.0))
+    };
     let mut now = read()?;
     for _ in 0..50 {
         nap(5)?;
@@ -30995,7 +32594,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let (used, pages) = now;
     let used0 = used;
     // what a thread costs its job: its record and its kernel stack's frames (`kcore::job::THREAD_RECORD_BYTES`, `KSTACK_BYTES`)
-    let cost = kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES;
+    // (and its object body, AC4: charged to the thread's job)
+    let cost =
+        kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES + kcore::ipc::OBJECT_BYTES;
     let limits = |kb: u64| {
         [
             u64::MAX,
@@ -31022,10 +32623,10 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     );
     // (nothing is charged: with the caller's stack already mapped the only charge is the thread's, all or nothing, and the stopped child
     // charges nothing more: T238)
-    let after = job_use(j, 8)?.0;
+    let after = job_use(j, R::KernelBytes)?.0;
     ensure_eq!(after, used, "a refused thread charges nothing");
     ensure_eq!(
-        job_use(j, 1)?.0,
+        job_use(j, R::Threads)?.0,
         1,
         "and no thread slot either (the main thread only)"
     );
@@ -31042,27 +32643,27 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
             format_args!(
                 "the thread now fits: status {} (use was {used} before the refusal, {after} after, and is {} now; limit {})",
                 r.status,
-                job_use(j, 8)?.0,
+                job_use(j, R::KernelBytes)?.0,
                 used + cost
             ),
         );
         return Err(d);
     }
     let t = r.a1 as u64;
-    let got = job_use(j, 8)?.0;
-    if got != used + cost || job_use(j, 2)?.0 != pages {
+    let got = job_use(j, R::KernelBytes)?.0;
+    if got != used + cost || job_use(j, R::Pages)?.0 != pages {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
             &mut d,
             format_args!(
                 "the stack's frames and the record are charged in kernel bytes, and no page: got {got}, want {} (before the refusal {used0}, after {after}; pages {pages} then, {} now); thread signals {:#x}, info status {}, cpu_ns {}, process signals {:#x}, use now {}",
                 used + cost,
-                job_use(j, 2)?.0,
+                job_use(j, R::Pages)?.0,
                 sys::object_signals(t).a1,
-                sys::thread_info(t).status,
+                sys::thread_exit_code(t).status,
                 sys::thread_cpu_ns(t).a1,
                 sys::object_signals(p).a1,
-                job_use(j, 2)?.0
+                job_use(j, R::Pages)?.0
             ),
         );
         return Err(d);
@@ -31071,14 +32672,14 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let k = sys::process_kill(p, 3);
     if k.status != 0 {
         // (T270: BAD_STATE once, before the child was stopped here: say whether it had ended by itself and how)
-        let info = sys::process_info(p);
-        let ti = sys::thread_info(t);
+        let info = sys::process_exit_code(p);
+        let ti = sys::thread_exit_code(t);
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(
             &mut d,
             format_args!(
-                "kill: status {}, want 0; process_info status {} a1 (exit code) {} a2 {:#x}; process signals {:#x}; thread signals {:#x}, \
-                 thread_info status {} a1 {:#x} a2 {:#x}; kernel bytes {} threads {}",
+                "kill: status {}, want 0; PROCESS topic status {} a1 (exit code) {} a2 {:#x}; process signals {:#x}; thread signals {:#x}, \
+                 THREAD topic status {} a1 {:#x} a2 {:#x}; kernel bytes {} threads {}",
                 k.status,
                 info.status,
                 info.a1 as i64,
@@ -31088,8 +32689,8 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
                 ti.status,
                 ti.a1,
                 ti.a2,
-                job_use(j, 8)?.0,
-                job_use(j, 1)?.0
+                job_use(j, R::KernelBytes)?.0,
+                job_use(j, R::Threads)?.0
             ),
         );
         return Err(d);
@@ -31097,9 +32698,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     wait_ended(p, 1000)?;
     sys::handle_close(t);
     sys::handle_close(p);
-    job_settled(j, 8, 0)?;
-    job_settled(j, 2, 0)?;
-    job_settled(j, 1, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
+    job_settled(j, R::Pages, 0)?;
+    job_settled(j, R::Threads, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -31129,11 +32730,11 @@ fn a_process_ending_with_spawned_threads_leaks_nothing() -> Outcome {
             ok(sys::process_kill(p, 9), "kill it")?;
         }
         wait_ended(p, 3000)?;
-        let code = sys::process_info(p).a1 as i64;
+        let code = sys::process_exit_code(p).a1 as i64;
         let want = [0, -1001, 9][mode as usize];
         ensure_eq!(code, want, "exit code, mode {mode}");
-        job_settled(j, 2, 0)?;
-        job_settled(j, 1, 0)?;
+        job_settled(j, R::Pages, 0)?;
+        job_settled(j, R::Threads, 0)?;
         sys::handle_close(p);
         sys::handle_close(m);
         sys::handle_close(j);
@@ -31263,7 +32864,11 @@ fn thread_spawn_starts_with_the_documented_state() -> Outcome {
     let (h, tid) = (r.a1 as u64, r.a2 as u64);
     let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
     ensure_eq!(w.status, 0, "the probe ended");
-    ensure_eq!(sys::thread_info(h).a1 as i64, 3, "the probe's exit code");
+    ensure_eq!(
+        sys::thread_exit_code(h).a1 as i64,
+        3,
+        "the probe's exit code"
+    );
     sys::handle_close(h);
     let regs: Vec<u64> = SPAWN_REGS
         .iter()
@@ -31301,7 +32906,7 @@ fn thread_spawn_starts_with_the_documented_state() -> Outcome {
     ensure!(h != 0 && tid != 0, "a handle and a tid");
     let w = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 1000);
     ensure_eq!(w.status, 0, "the thread ended");
-    ensure_eq!(sys::thread_info(h).a1 as i64, 3, "its exit code");
+    ensure_eq!(sys::thread_exit_code(h).a1 as i64, 3, "its exit code");
     ensure_eq!(
         SPAWN_SEEN[0].load(Ordering::SeqCst),
         0xfeed,
@@ -31425,7 +33030,7 @@ fn thread_spawn_into_another_process_provisions_the_stack_there() -> Outcome {
     ok(sys::thread_resume(h), "resume it")?;
     wait_ended(p, 3000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         42,
         "the new thread ran the child's code on its kernel stack and ended the child"
     );
@@ -31539,12 +33144,286 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
     Ok(())
 }
 
+/// AC3, P6 (SYSCALLS.md "Versioned records"): `job_create`, `job_set_limits`, `thread_spawn` and `process_start` take their record as `(ptr, size)`. A shorter
+/// record than the kernel's is zero-extended and works, a longer one works with a zero tail and is NOT_SUPPORTED with any byte of it set, a size below the
+/// first version or above 4096 and a bad pointer are INVALID_ARGS, and a refusal changes nothing. One case per call, in the machine.
+fn versioned_records_accept_short_and_refuse_unknown_tails() -> Outcome {
+    use rt::abi::job_limits as jl;
+    // `words` as little-endian bytes, padded with zeros (or cut) to `size`
+    fn bytes(words: &[u64], size: usize) -> Vec<u8> {
+        let mut v: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        v.resize(size.max(v.len()), 0);
+        v.truncate(size);
+        v
+    }
+    let max_regions = rt::abi::limits::MAX_REGIONS as u64;
+    let none = u64::MAX;
+
+    // ---- job_create and job_set_limits: the limits record (64 bytes the first version, 96 the whole)
+    let root = root_job()?;
+    let first = [none, none, none, none, none, none, 0, none];
+    let with = |set: u64, regions: u64, pages: u64, vectors: u64| -> Vec<u64> {
+        let mut w = first.to_vec();
+        w.extend([set, regions, pages, vectors]);
+        w
+    };
+    let all = with(jl::SET_KNOWN, 33, 5, 3);
+    let create = |b: &[u8], size: usize| sys::job_create_record(root, b.as_ptr() as usize, size);
+    let limits_of = |j: u64| -> (u64, u64, u64) {
+        (
+            sys::job_usage(j, sys::Reading::Regions).a2 as u64,
+            sys::job_usage(j, sys::Reading::IoPages).a2 as u64,
+            sys::job_usage(j, sys::Reading::IoVectors).a2 as u64,
+        )
+    };
+    // the first version: a short record, zero-extended, sets none of the three
+    // (the typed wrapper sends the first version, 64 bytes)
+    let j = ok(
+        sys::job_create(root, &first),
+        "job_create, the first version",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        limits_of(j),
+        (max_regions, none, none),
+        "a short record sets no region or I/O limit"
+    );
+    // the whole record sets all three, and the job reports them
+    let whole = bytes(&all, jl::BYTES);
+    let k = ok(create(&whole, jl::BYTES), "job_create, the whole record")?.a1 as u64;
+    ensure_eq!(limits_of(k), (33, 5, 3), "the folded limits");
+    // (a mask that sets one, a value of zero: zero is a limit, not "none")
+    let zero = bytes(&with(jl::IO_PAGES, 0, 0, 0), jl::BYTES);
+    let z = ok(create(&zero, jl::BYTES), "a limit of zero")?.a1 as u64;
+    ensure_eq!(
+        limits_of(z),
+        (max_regions, 0, none),
+        "zero I/O pages is a limit"
+    );
+    // the region limit is enforced: a process of a job with a limit of one region holds one mapping
+    let one = bytes(&with(jl::REGIONS, 1, 0, 0), jl::BYTES);
+    let q = ok(create(&one, jl::BYTES), "a job with one region")?.a1 as u64;
+    let p = proc_create_in(q)?;
+    let (v1, v2) = (vmo(1)?, vmo(1)?);
+    let r = (|| -> Outcome {
+        ensure_eq!(
+            st(sys::process_map(p, v1, 0x1_0000, 0, 4096, PF_R)),
+            Some(S::Ok),
+            "the one region"
+        );
+        ensure_eq!(
+            sys::process_map(p, v2, 0x2_0000, 0, 4096, PF_R).status,
+            -15, // (QUOTA)
+            "a second is over the limit of the job made with it"
+        );
+        Ok(())
+    })();
+    for h in [p, v1, v2, q, z] {
+        sys::handle_close(h);
+    }
+    r?;
+    // longer than the kernel's record: a zero tail works, a set byte is NOT_SUPPORTED, wherever it is
+    let long = bytes(&all, 200);
+    let l = ok(
+        create(&long, 200),
+        "job_create, a longer record with a zero tail",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        limits_of(l),
+        (33, 5, 3),
+        "a longer record is read as far as the kernel knows it"
+    );
+    sys::handle_close(l);
+    for (size, at) in [(jl::BYTES + 1, jl::BYTES), (200, 199), (4096, 4095)] {
+        let mut b = bytes(&all, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(create(&b, size)),
+            Some(S::NotSupported),
+            "job_create: byte {at} of {size} set"
+        );
+        ensure_eq!(
+            st(sys::job_set_limits_record(k, b.as_ptr() as usize, size)),
+            Some(S::NotSupported),
+            "job_set_limits: byte {at} of {size} set"
+        );
+    }
+    // the sizes and the pointer and the mask
+    for size in [0, jl::MIN_BYTES - 1, 4097, 1 << 20] {
+        ensure_eq!(
+            st(create(&whole, size)),
+            Some(S::InvalidArgs),
+            "job_create: size {size}"
+        );
+        ensure_eq!(
+            st(sys::job_set_limits_record(k, whole.as_ptr() as usize, size)),
+            Some(S::InvalidArgs),
+            "job_set_limits: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::job_create_record(root, 8, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_create: a bad pointer"
+    );
+    ensure_eq!(
+        st(sys::job_set_limits_record(k, 8, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_set_limits: a bad pointer"
+    );
+    let odd = bytes(&with(jl::SET_KNOWN | 8, 1, 1, 1), jl::BYTES);
+    ensure_eq!(
+        st(create(&odd, jl::BYTES)),
+        Some(S::InvalidArgs),
+        "job_create: a set bit nobody knows"
+    );
+    ensure_eq!(
+        st(sys::job_set_limits_record(
+            k,
+            odd.as_ptr() as usize,
+            jl::BYTES
+        )),
+        Some(S::InvalidArgs),
+        "job_set_limits: a set bit nobody knows"
+    );
+    ensure_eq!(limits_of(k), (33, 5, 3), "the refusals changed nothing");
+    // job_set_limits replaces what the job has: the first version clears the three, the whole record sets them
+    ok(
+        sys::job_set_limits(k, &first),
+        "job_set_limits, the first version",
+    )?;
+    ensure_eq!(
+        limits_of(k),
+        (max_regions, none, none),
+        "a short record clears them"
+    );
+    ok(
+        sys::job_set_limits_record(k, whole.as_ptr() as usize, jl::BYTES),
+        "job_set_limits, the whole record",
+    )?;
+    ensure_eq!(
+        limits_of(k),
+        (33, 5, 3),
+        "and the whole record sets them again"
+    );
+    for h in [j, k, root] {
+        sys::handle_close(h);
+    }
+
+    // ---- thread_spawn: the record is 56 bytes, its only version
+    let me = me()?;
+    let good = spawn_rec(spawn_probe);
+    let words = [
+        good.entry,
+        good.arg,
+        good.tp,
+        good.stack_bytes,
+        good.guard_bytes,
+        u64::from(good.priority) | u64::from(good.flags) << 32,
+        good.sp,
+    ];
+    let spawn = |b: &[u8], size: usize| sys::thread_spawn_record(me, b.as_ptr() as usize, size);
+    for size in [56, 57, 64, 4096] {
+        let b = bytes(&words, size);
+        // (56 through the typed wrapper, which sends `size_of::<SpawnArgs>()`)
+        let r = if size == 56 {
+            ok(sys::thread_spawn(me, &good), "thread_spawn: the known size")?
+        } else {
+            ok(
+                spawn(&b, size),
+                "thread_spawn: a longer record with a zero tail",
+            )?
+        };
+        sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 1000);
+        sys::handle_close(r.a1 as u64);
+    }
+    for (size, at) in [(57, 56), (64, 63), (4096, 4095)] {
+        let mut b = bytes(&words, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(spawn(&b, size)),
+            Some(S::NotSupported),
+            "thread_spawn: byte {at} of {size} set"
+        );
+    }
+    for size in [0, 55, 4097, 1 << 20] {
+        ensure_eq!(
+            st(spawn(&bytes(&words, 56), size)),
+            Some(S::InvalidArgs),
+            "thread_spawn: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::thread_spawn_record(me, 8, 56)),
+        Some(S::InvalidArgs),
+        "thread_spawn: a bad pointer"
+    );
+
+    // ---- process_start: the record is 40 bytes (entry, sp, bootstrap, arg, features), its only version
+    let code = vmo(1)?;
+    let stack = vmo(1)?;
+    let (mine, theirs) = channel()?;
+    let q = proc_create()?;
+    ok(
+        sys::process_map(q, code, 0x2_0000, 0, 4096, PF_R | PF_X),
+        "map some code",
+    )?;
+    ok(
+        sys::process_map(q, stack, 0x4_0000, 0, 4096, PF_R | PF_W),
+        "and a stack",
+    )?;
+    let rec = [0x2_0000, 0x4_1000, theirs, 0, 0];
+    let start = |b: &[u8], size: usize| sys::process_start_record(q, b.as_ptr() as usize, size);
+    for size in [0, 39, 4097, 1 << 20] {
+        ensure_eq!(
+            st(start(&bytes(&rec, 40), size)),
+            Some(S::InvalidArgs),
+            "process_start: size {size}"
+        );
+    }
+    ensure_eq!(
+        st(sys::process_start_record(q, 8, 40)),
+        Some(S::InvalidArgs),
+        "process_start: a bad pointer"
+    );
+    for (size, at) in [(41, 40), (64, 63), (4096, 4095)] {
+        let mut b = bytes(&rec, size);
+        b[at] = 1;
+        ensure_eq!(
+            st(start(&b, size)),
+            Some(S::NotSupported),
+            "process_start: byte {at} of {size} set"
+        );
+    }
+    ensure_eq!(
+        sys::handle_duplicate(theirs, Rights::SAME.0).status,
+        0,
+        "the refusals left the bootstrap end with us"
+    );
+    // a longer record with a zero tail starts the process (its code is zeros: it ends at once with an illegal instruction)
+    let b = bytes(&rec, 64);
+    ok(
+        start(&b, 64),
+        "process_start: a longer record with a zero tail",
+    )?;
+    wait_ended(q, 2000)?;
+    for h in [q, mine, code, stack] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn thread_spawn_error_cases() -> Outcome {
     let me = me()?;
     let go = |p: u64, rec: &rt::SpawnArgs| st(sys::thread_spawn(p, rec));
     let good = spawn_rec(spawn_probe);
     ensure_eq!(
-        st(rt::syscall(abi_nr_spawn(), [me as usize, 8, 0, 0, 0, 0])),
+        st(sys::thread_spawn_record(
+            me,
+            8,
+            core::mem::size_of::<rt::SpawnArgs>()
+        )),
         Some(S::InvalidArgs),
         "a bad args pointer"
     );
@@ -31573,7 +33452,7 @@ fn thread_spawn_error_cases() -> Outcome {
     );
     let nothing = rt::SpawnArgs { entry: 0, ..good };
     ensure_eq!(go(me, &nothing), Some(S::InvalidArgs), "entry 0");
-    let cases: [(&str, rt::SpawnArgs); 8] = [
+    let cases: [(&str, rt::SpawnArgs); 7] = [
         (
             "stack bytes over 64 MiB",
             rt::SpawnArgs {
@@ -31596,13 +33475,6 @@ fn thread_spawn_error_cases() -> Outcome {
             },
         ),
         ("a reserved flag", rt::SpawnArgs { flags: 16, ..good }),
-        (
-            "the reserved word",
-            rt::SpawnArgs {
-                reserved: 1,
-                ..good
-            },
-        ),
         (
             "priority 64",
             rt::SpawnArgs {
@@ -31644,10 +33516,6 @@ fn thread_spawn_error_cases() -> Outcome {
     sys::object_wait(r.a1 as u64, sig::TERMINATED, sys::clock_get() + 1000);
     sys::handle_close(r.a1 as u64);
     Ok(())
-}
-
-fn abi_nr_spawn() -> usize {
-    rt::abi::syscall::THREAD_SPAWN
 }
 
 /// T160 (KT9, T177), T297: the machine has no more commit to promise while a process starts threads, and every start is refused with
@@ -31812,8 +33680,8 @@ fn threads_until_the_commit_runs_out_get_no_memory() -> Outcome {
     // them took minutes, T290; the bound is generous for one hart)
     let ended = wait_ended(p, 30_000)
         .and_then(|()| wait_ended(p2, 3000))
-        .and_then(|()| job_settled(j, 1, 0))
-        .and_then(|()| job_settled(j, 2, 0));
+        .and_then(|()| job_settled(j, R::Threads, 0))
+        .and_then(|()| job_settled(j, R::Pages, 0));
     for h in [p, m, p2, mine2, j, root] {
         sys::handle_close(h);
     }
@@ -32003,7 +33871,7 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
         Ok(())
     })();
     let after = checks
-        .and_then(|()| job_settled(j, 2, 0))
+        .and_then(|()| job_settled(j, R::Pages, 0))
         .and_then(|()| -> Outcome {
             // (the heap's charge is its frames, and every commit can be backed: L7 and L4 among the rest)
             ensure_eq!(sys::debug_stat(230), 0, "the audit once everything is back");
@@ -32030,7 +33898,7 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
 fn thread_spawn_gives_every_stack_back() -> Outcome {
     let root = root_job()?;
     let me = me()?;
-    let base = job_use(root, 2)?.0;
+    let base = job_use(root, R::Pages)?.0;
     for round in 0..200u32 {
         let rec = spawn_rec(spawn_probe);
         let r = ok(sys::thread_spawn(me, &rec), "thread_spawn")?;
@@ -32046,7 +33914,7 @@ fn thread_spawn_gives_every_stack_back() -> Outcome {
         ok(sys::thread_spawn(me, &rec), "a detached thread")?;
     }
     // (T308: a detached thread has no handle to wait on, and the root job's count moves with the rest of the system: neither has an event)
-    usage_settles(root, 2, base, 1000)?;
+    usage_settles(root, R::Pages, base, 1000)?;
     sys::handle_close(root);
     Ok(())
 }
@@ -32150,7 +34018,7 @@ fn two_thousand_threads_live() -> Outcome {
 fn ten_thousand_threads_leak_nothing() -> Outcome {
     let root = root_job()?;
     let me = me()?;
-    let base = job_use(root, 2)?.0;
+    let base = job_use(root, R::Pages)?.0;
     let rec = spawn_rec(spawn_probe);
     for round in 0..10_000u32 {
         let r = sys::thread_spawn(me, &rec);
@@ -32168,7 +34036,7 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
     }
     // (T308: each thread's stack was credited at its TERMINATED, waited for above; the root job's count also moves with the rest of the system,
     // which has no event)
-    usage_settles(root, 2, base, 1000)?;
+    usage_settles(root, R::Pages, base, 1000)?;
     sys::handle_close(root);
     Ok(())
 }
@@ -32289,26 +34157,30 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     // 24 pages of kernel bytes: the process, the VMO, and a score of scattered mappings at most
     let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, 24 * TABLE)?;
     let p = proc_create_in(j)?;
-    let (base, _) = job_use(j, 8)?;
+    let (base, _) = job_use(j, R::KernelBytes)?;
     ensure!(
         base >= TABLE,
         "the process's root table is charged in kernel bytes ({base})"
     );
     let v = ok(sys::vmo_create_in(1, j), "a VMO")?.a1 as u64;
-    let pages = job_use(j, 2)?.0;
+    let pages = job_use(j, R::Pages)?.0;
     let record = kcore::job::REGION_RECORD_BYTES;
     let mut mapped = 0u64;
     // (T297: the tables are charged exactly, when the region is mapped: the first mapping in an empty space builds the level-1 and the level-0 table,
     // each one after it in another 2 MiB of the same gigabyte builds a level-0 table)
-    let mut seen = job_use(j, 8)?.0;
+    let mut seen = job_use(j, R::KernelBytes)?.0;
     loop {
         let r = sys::process_map(p, v, 0x1_0000_0000 + mapped * 0x20_0000, 0, 4096, PF_R);
         if r.status != 0 {
             ensure_eq!(st(r), Some(S::Quota), "the mapping that did not fit");
-            ensure_eq!(job_use(j, 8)?.0, seen, "a refused mapping charges nothing");
+            ensure_eq!(
+                job_use(j, R::KernelBytes)?.0,
+                seen,
+                "a refused mapping charges nothing"
+            );
             break;
         }
-        let now = job_use(j, 8)?.0;
+        let now = job_use(j, R::KernelBytes)?.0;
         ensure_eq!(
             now - seen,
             if mapped == 0 { 2 * TABLE } else { TABLE } + record,
@@ -32322,11 +34194,15 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
         (1..24).contains(&mapped),
         "{mapped} scattered mappings fit in 24 pages of kernel bytes"
     );
-    ensure_eq!(job_use(j, 2)?.0, pages, "and the job's pages did not move");
-    let (used, _) = job_use(j, 8)?;
+    ensure_eq!(
+        job_use(j, R::Pages)?.0,
+        pages,
+        "and the job's pages did not move"
+    );
+    let (used, _) = job_use(j, R::KernelBytes)?;
     // unmapping gives the charge back
     ok(sys::process_unmap(p, 0x1_0000_0000), "unmap the first")?;
-    let (after, _) = job_use(j, 8)?;
+    let (after, _) = job_use(j, R::KernelBytes)?;
     ensure!(
         after < used,
         "unmapping credited its tables ({used} -> {after})"
@@ -32337,8 +34213,8 @@ fn page_tables_are_charged_to_the_job() -> Outcome {
     )?;
     sys::handle_close(p); // never started: gone at once, everything it was charged is credited
     sys::handle_close(v);
-    job_settled(j, 8, 0)?;
-    job_settled(j, 2, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
+    job_settled(j, R::Pages, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -32366,7 +34242,7 @@ fn a_job_limits_how_many_jobs_may_exist_below_it() -> Outcome {
     let a = job(top, u64::MAX, u64::MAX, u64::MAX)?;
     let b = job(a, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild counts against top too
     let c = job(top, u64::MAX, u64::MAX, u64::MAX)?;
-    ensure_eq!(job_use(top, 3)?, (3, 3), "three jobs below top");
+    ensure_eq!(job_use(top, R::Jobs)?, (3, 3), "three jobs below top");
     ensure_eq!(
         st(sys::job_create(
             a,
@@ -32411,12 +34287,12 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     let (p, _m) = launch_image_in(image, 35, j)?;
     wait_ended(p, 2000)?;
     ensure_eq!(
-        sys::process_info(p).a1 as i64,
+        sys::process_exit_code(p).a1 as i64,
         10,
         "events the object bomb made"
     );
     sys::handle_close(p); // (the process object lives while we hold a handle to it)
-    job_settled(j, 4, 0)?;
+    job_settled(j, R::Objects, 0)?;
     // bytes: a 40 KiB queue budget; the hog gets about that much in and is then refused
     ok(
         sys::job_set_limits(
@@ -32436,7 +34312,7 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     )?;
     let (p, _m) = launch_image_in(image, 34, j)?;
     wait_ended(p, 3000)?;
-    let kib = sys::process_info(p).a1 as i64;
+    let kib = sys::process_exit_code(p).a1 as i64;
     ensure!(
         (30..=40).contains(&kib),
         "the hog queued {kib} KiB of a 40 KiB budget"
@@ -32453,8 +34329,8 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     sys::handle_close(b);
     // everything the child held comes back when it is gone
     sys::handle_close(p);
-    job_settled(j, 5, 0)?;
-    job_settled(j, 4, 0)?;
+    job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
     Ok(())
@@ -32490,7 +34366,7 @@ fn job_create_sees_the_credit_of_a_job_closed_just_before() -> Outcome {
         sys::handle_close(v);
         sys::handle_close(c);
     }
-    job_settled(top, 3, 0)?;
+    job_settled(top, R::Jobs, 0)?;
     sys::handle_close(top);
     sys::handle_close(root);
     Ok(())
@@ -32821,7 +34697,7 @@ fn pairs_once(kind: &str, pairs: usize, rounds: u32) -> Result<(u64, [u64; 4]), 
 fn bench_pair_scaling(k: u32) -> Result<u64, Detail> {
     let mut last = 0;
     // (SC2: the full run also measures one pair per hart at 8, 16 and 32 harts, where the machine has them; a boot with fewer harts measures 1, 2 and 4 as before)
-    let harts = job_use(root_job()?, 7)?.0 as usize;
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
     for pairs in [1, 2, 4, 8, 16, 32] {
         if pairs > 4 && (k < 10 || pairs > harts) {
             continue;
@@ -32993,6 +34869,12 @@ fn instruction_counts_report() -> Outcome {
 
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // AC1: the kernel hands the suite the root job, the root resource and a debug resource as the first message on its bootstrap channel (no call
+    // makes them). The debug resource is what `println!` prints with, so nothing is printed before this.
+    match rt::startup::read() {
+        Ok(env) => rt::roots::take_from(&env),
+        Err(_) => return rt::startup::EXIT_NO_STARTUP,
+    }
     let mut failed = 0;
     let tests: &[Test] = &[
         (
@@ -33117,6 +34999,14 @@ pub fn app_main() -> i32 {
         (
             "counters_refuse_at_their_end",
             counters_refuse_at_their_end,
+        ),
+        (
+            "the_kernel_started_process_gets_its_roots_in_its_startup_message",
+            the_kernel_started_process_gets_its_roots_in_its_startup_message,
+        ),
+        (
+            "a_launched_program_holds_no_root",
+            a_launched_program_holds_no_root,
         ),
         (
             "debug_calls_need_a_debug_resource",
@@ -33372,6 +35262,10 @@ pub fn app_main() -> i32 {
             iodomain_maps_exactly_what_was_granted,
         ),
         (
+            "iodomain_map_takes_windows_in_slices",
+            iodomain_map_takes_windows_in_slices,
+        ),
+        (
             "the_frame_ledger_balances_with_a_live_iommu_domain",
             the_frame_ledger_balances_with_a_live_iommu_domain,
         ),
@@ -33518,12 +35412,20 @@ pub fn app_main() -> i32 {
             "kill_needs_the_kill_right_and_nothing_else",
             kill_needs_the_kill_right_and_nothing_else,
         ),
+        (
+            "rights_are_generic_or_of_the_kind",
+            rights_are_generic_or_of_the_kind,
+        ),
         ("fetch_the_hello_image", fetch_the_hello_image),
         (
             "fetch_the_conformance_image",
             fetch_the_conformance_image,
         ),
         ("abi_conformance_passes", abi_conformance_passes),
+        (
+            "programs_are_refused_unless_their_abi_fits",
+            programs_are_refused_unless_their_abi_fits,
+        ),
         ("fetch_the_fuzzer_image", fetch_the_fuzzer_image),
         ("the_guest_fuzzer_leaves_nothing_behind", the_guest_fuzzer_leaves_nothing_behind),
         (
@@ -33573,6 +35475,10 @@ pub fn app_main() -> i32 {
         (
             "many_launcher_spawns_do_not_leak",
             many_launcher_spawns_do_not_leak,
+        ),
+        (
+            "the_launcher_refuses_a_program_built_for_another_abi",
+            the_launcher_refuses_a_program_built_for_another_abi,
         ),
         ("memfsd_serves_the_boot_image", memfsd_serves_the_boot_image),
         (
@@ -33702,10 +35608,6 @@ pub fn app_main() -> i32 {
             syscalls_stay_fast_with_many_live_processes,
         ),
         (
-            "object_info_names_objects_and_peers",
-            object_info_names_objects_and_peers,
-        ),
-        (
             "a_process_id_is_its_objects_koid",
             a_process_id_is_its_objects_koid,
         ),
@@ -33726,17 +35628,10 @@ pub fn app_main() -> i32 {
             job_syscalls_check_handles_rights_and_arguments,
         ),
         (
-            "cpu_time_is_counted_per_thread_and_process",
-            cpu_time_is_counted_per_thread_and_process,
-        ),
-        (
             "a_runaway_rt_thread_does_not_hang_the_system",
             a_runaway_rt_thread_does_not_hang_the_system,
         ),
-        (
-            "job_info_counts_the_cpu_time_its_threads_run",
-            job_info_counts_the_cpu_time_its_threads_run,
-        ),
+        ("object_get_info_topics", object_get_info_topics),
         (
             "a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not",
             a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not,
@@ -33776,6 +35671,54 @@ pub fn app_main() -> i32 {
         (
             "a_close_that_frees_a_chain_takes_interrupts_between_its_slices",
             a_close_that_frees_a_chain_takes_interrupts_between_its_slices,
+        ),
+        (
+            "vmo_decommit_takes_windows_in_slices",
+            vmo_decommit_takes_windows_in_slices,
+        ),
+        (
+            "process_map_takes_windows_in_slices",
+            process_map_takes_windows_in_slices,
+        ),
+        (
+            "process_map_replace_takes_windows_in_slices",
+            process_map_replace_takes_windows_in_slices,
+        ),
+        (
+            "process_protect_takes_windows_in_slices",
+            process_protect_takes_windows_in_slices,
+        ),
+        (
+            "process_unmap_takes_windows_in_slices",
+            process_unmap_takes_windows_in_slices,
+        ),
+        (
+            "vmo_create_takes_windows_in_slices",
+            vmo_create_takes_windows_in_slices,
+        ),
+        (
+            "channel_write_takes_windows_in_slices",
+            channel_write_takes_windows_in_slices,
+        ),
+        (
+            "channel_read_takes_windows_in_slices",
+            channel_read_takes_windows_in_slices,
+        ),
+        (
+            "handle_close_takes_windows_in_slices",
+            handle_close_takes_windows_in_slices,
+        ),
+        (
+            "process_kill_takes_windows_in_slices",
+            process_kill_takes_windows_in_slices,
+        ),
+        (
+            "process_resume_takes_windows_in_slices",
+            process_resume_takes_windows_in_slices,
+        ),
+        (
+            "job_kill_takes_windows_in_slices",
+            job_kill_takes_windows_in_slices,
         ),
         (
             "a_decommit_under_way_refuses_the_calls_that_would_race_it",
@@ -34240,6 +36183,10 @@ pub fn app_main() -> i32 {
         ("the_stack_arena_is_the_kernels", the_stack_arena_is_the_kernels),
         ("thread_spawn_error_cases", thread_spawn_error_cases),
         (
+            "versioned_records_accept_short_and_refuse_unknown_tails",
+            versioned_records_accept_short_and_refuse_unknown_tails,
+        ),
+        (
             "thread_spawn_gives_every_stack_back",
             thread_spawn_gives_every_stack_back,
         ),
@@ -34271,6 +36218,14 @@ pub fn app_main() -> i32 {
         (
             "a_job_limits_how_many_jobs_may_exist_below_it",
             a_job_limits_how_many_jobs_may_exist_below_it,
+        ),
+        (
+            "every_creating_call_names_its_payer",
+            every_creating_call_names_its_payer,
+        ),
+        (
+            "a_job_policy_denies_a_kind_to_the_job_and_below",
+            a_job_policy_denies_a_kind_to_the_job_and_below,
         ),
         (
             "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back",

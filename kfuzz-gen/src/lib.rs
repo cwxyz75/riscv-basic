@@ -222,8 +222,8 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_SHUTDOWN,
     nr::EVENT_CREATE,
     nr::EVENT_SIGNAL,
-    nr::OBJECT_INFO,
     nr::OBJECT_SIGNALS,
+    nr::OBJECT_GET_INFO,
     nr::PORT_CREATE,
     nr::PORT_BIND,
     nr::PORT_REARM,
@@ -231,12 +231,9 @@ pub const CALLS: &[usize] = &[
     nr::VMO_CREATE,
     nr::VMO_READ,
     nr::VMO_WRITE,
-    nr::VMO_GET_SIZE,
     nr::VMO_COMMIT,
     nr::JOB_CREATE,
     nr::JOB_SET_LIMITS,
-    nr::JOB_INFO,
-    nr::JOB_SET_IO_LIMITS,
     nr::RESOURCE_SWAP,
     nr::VMO_CREATE_DMA_IN,
     nr::IODOMAIN_CREATE,
@@ -256,8 +253,8 @@ fn wants(n: usize) -> Option<Kind> {
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND => Kind::Port,
-        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_GET_SIZE | nr::VMO_COMMIT => Kind::Vmo,
-        nr::JOB_CREATE | nr::JOB_SET_LIMITS | nr::JOB_INFO | nr::JOB_SET_IO_LIMITS => Kind::Job,
+        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_COMMIT => Kind::Vmo,
+        nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
         nr::IODOMAIN_MAP
         | nr::IODOMAIN_UNMAP
@@ -368,7 +365,7 @@ impl Gen {
         // set-limits on a job and a permanent shutdown are rarer than the calls that make things happen
         let n = if matches!(
             n,
-            nr::SOCKET_SHUTDOWN | nr::JOB_SET_LIMITS | nr::JOB_SET_IO_LIMITS | nr::IODOMAIN_DESTROY
+            nr::SOCKET_SHUTDOWN | nr::JOB_SET_LIMITS | nr::IODOMAIN_DESTROY
         ) && self.below(4) != 0
         {
             nr::SOCKET_WRITE
@@ -378,7 +375,7 @@ impl Gen {
         let handle = match wants(n) {
             Some(k) => {
                 let mut hs = m.of(k);
-                if matches!(n, nr::JOB_SET_LIMITS | nr::JOB_SET_IO_LIMITS) {
+                if n == nr::JOB_SET_LIMITS {
                     hs.retain(|&h| Some(h) != m.pinned); // never the root's limits
                 }
                 match self.pick(&hs) {
@@ -404,6 +401,13 @@ impl Gen {
             pokes: Vec::new(),
         };
         match n {
+            // (AC5: a topic of any kind, now and then one past the last; a buffer of any size up to past the largest record, or none)
+            nr::OBJECT_GET_INFO => {
+                c.args[1] = self.below(abi::info::TOPICS + 1);
+                let size = self.below(abi::info::MAX_BYTES as u64 + 16);
+                c.args[2] = self.ptr(size);
+                c.args[3] = size;
+            }
             nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE => {
                 // the same rights, or (four times in ten) a random subset of the assigned ones
                 c.args[1] = if self.below(10) < 4 {
@@ -429,6 +433,11 @@ impl Gen {
                 let flags = u64::from(self.below(4) == 0);
                 c.args = [pages * 4096, job, flags, 0, 0, 0];
             }
+            // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
+            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE | nr::PORT_CREATE => {
+                c.args = [self.job(m), 0, 0, 0, 0, 0]
+            }
+            nr::RESOURCE_SWAP => c.args[1] = self.job(m),
             nr::CHANNEL_WRITE => {
                 let len = self.size(64);
                 let body = self.ptr(len.max(1));
@@ -526,20 +535,27 @@ impl Gen {
                 ]
             }
             nr::JOB_CREATE | nr::JOB_SET_LIMITS => {
-                // (the eight words of `abi::JOB_LIMITS_WORDS`: the seventh is the kernel-bytes limit, 0 its derived default, T254, the eighth the large-pages limit, T318)
-                let at = self.ptr(abi::JOB_LIMITS_WORDS as u64 * 8);
-                let words: [u64; abi::JOB_LIMITS_WORDS] = core::array::from_fn(|_| self.limit());
+                // (the record of `abi::job_limits`, AC3, AC4: eight words of limits, of which the seventh is the kernel-bytes limit, 0 its derived default, T254, and the
+                // eighth the large-pages limit, T318; then the mask of which of the region limit and the two I/O limits the next three words set; the size is
+                // usually the whole record, sometimes the first version's and sometimes between the versions, so a short record is met as often as a full one)
+                let at = self.ptr(abi::job_limits::BYTES as u64);
+                let mut words: [u64; abi::job_limits::WORDS] =
+                    core::array::from_fn(|_| self.limit());
+                words[8] = self.below(8);
+                // (the creation policy, AC4: usually none, now and then one kind, so that a denied create and a refused clear are met without the fuzzer's own jobs going mute)
+                words[abi::job_limits::DENY_WORD] = if self.below(8) == 0 {
+                    1 << self.below(12)
+                } else {
+                    0
+                };
                 let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                c.args = [handle, at, 0, 0, 0, 0];
+                let size = match self.below(10) {
+                    0 => abi::job_limits::MIN_BYTES,
+                    1 => abi::job_limits::MIN_BYTES + 8 * (1 + self.below(3)) as usize,
+                    _ => abi::job_limits::BYTES,
+                };
+                c.args = [handle, at, size as u64, 0, 0, 0];
                 c.pokes.push((at, raw));
-            }
-            // (12 and 13: the I/O-mapped pages and the vectors, IOMMU6; 14 the large pages, 15 NONPAGED, T323)
-            nr::JOB_INFO => {
-                c.args[1] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15][self.below(12) as usize]
-            }
-            nr::JOB_SET_IO_LIMITS => {
-                c.args[1] = self.limit();
-                c.args[2] = self.limit();
             }
             // (IOMMU6: device ids the host's tree has, now and then one past them; small DMA VMOs, now and then more than a step)
             nr::IODOMAIN_CREATE => {

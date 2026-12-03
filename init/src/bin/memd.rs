@@ -19,7 +19,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
-use rt::abi::rights::Rights;
+use rt::abi::rights::{JobRights, Rights};
 use rt::abi::signals;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -161,7 +161,7 @@ impl Memd {
     fn prune_marks(&mut self) {
         let mut j = 0;
         while j < self.marks.len() {
-            let r = sys::job_info(self.marks[j].job, 2);
+            let r = sys::job_usage(self.marks[j].job, sys::Reading::Pages);
             if r.status != 0 || r.a2 == 0 {
                 let m = self.marks.remove(j);
                 sys::handle_close(m.job);
@@ -176,7 +176,7 @@ impl Memd {
             .iter()
             .map(|m| Job {
                 koid: m.koid,
-                pages: sys::job_info(m.job, 2).a1 as u64,
+                pages: sys::job_usage(m.job, sys::Reading::Pages).a1 as u64,
                 marked: true,
             })
             .collect()
@@ -293,7 +293,7 @@ impl Memd {
         }
         let d = d.a1 as u64;
         // (a handle to anything but a job fails here)
-        if sys::job_info(d, 0).status != 0 {
+        if sys::job_usage(d, sys::Reading::Processes).status != 0 {
             sys::handle_close(d);
             return None;
         }
@@ -301,7 +301,7 @@ impl Memd {
     }
 
     fn add_mark(&mut self, job: u64, scope: Option<u32>) -> bool {
-        let koid = sys::object_info(job).a1 as u64;
+        let koid = sys::koids(job).a1 as u64;
         if self.marks.iter().any(|m| m.koid == koid) {
             sys::handle_close(job);
             return true;
@@ -319,7 +319,7 @@ impl Memd {
     fn stat_for(&self, scope: Option<u32>) -> Stat {
         let (committed, limit) = match scope.and_then(|s| self.scope_index(s)) {
             Some(i) => {
-                let r = sys::job_info(self.scopes[i].job, 2);
+                let r = sys::job_usage(self.scopes[i].job, sys::Reading::Pages);
                 (r.a1 as u64, r.a2 as u64)
             }
             None => (0, u64::MAX),
@@ -480,7 +480,7 @@ impl Service for Memd {
         let word = |p: &[u8]| -> Option<u64> { Some(u64::from_le_bytes(p.try_into().ok()?)) };
         match req.op {
             pm::OP_MARK => {
-                let st = match Self::narrow_job(hs[0], Rights::INSPECT.0 | Rights::KILL.0) {
+                let st = match Self::narrow_job(hs[0], Rights::INSPECT.0 | JobRights::KILL.bits()) {
                     Some(j) if self.add_mark(j, None) => pm::status::OK,
                     Some(_) => pm::status::NO_ROOM,
                     None => pm::status::BAD_HANDLE,
@@ -669,7 +669,7 @@ impl Memd {
         if offered {
             // an offer is honoured only if `init`'s manifest policy says so: otherwise the handle is closed unread
             let off = if self.honor_offers {
-                Self::narrow_job(hs[2], Rights::INSPECT.0 | Rights::KILL.0)
+                Self::narrow_job(hs[2], Rights::INSPECT.0 | JobRights::KILL.bits())
             } else {
                 sys::handle_close(hs[2]);
                 None

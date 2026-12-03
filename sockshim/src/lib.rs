@@ -62,7 +62,7 @@ pub fn errno_of_status(s: i32) -> i32 {
     }
 }
 
-/// A kernel status from a socket or channel call to an `errno` (SHOULD_WAIT is `EAGAIN`; NO_MEMORY and QUOTA are `ENOBUFS`).
+/// A kernel status from a socket or channel call to an `errno` (SHOULD_WAIT and RETRY are `EAGAIN`; NO_MEMORY and QUOTA are `ENOBUFS`).
 pub fn errno_of_kernel(s: i32) -> i32 {
     match s {
         -1 | -2 => EBADF,    // BAD_HANDLE, WRONG_TYPE
@@ -70,6 +70,7 @@ pub fn errno_of_kernel(s: i32) -> i32 {
         -4 => EINVAL,        // INVALID_ARGS
         -5 | -15 => ENOBUFS, // NO_MEMORY, QUOTA (OD188: the job's queued-data limit)
         -6 => EAGAIN,        // SHOULD_WAIT
+        -16 => EAGAIN,       // RETRY (AC6: nothing changed, call again)
         -7 => EPIPE,         // PEER_CLOSED
         -9 => EMSGSIZE,      // TOO_BIG
         -10 => EPIPE,        // BAD_STATE (a write after our own shutdown)

@@ -713,3 +713,86 @@ Q6 (COMMIT is opt-in through RESERVE: the handle `vmo_create` returns carries CO
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-02, answering Q-PXM-DIRTYBIT with "I am fine with the engineer's rec"); an agent may not amend a spec without it.**
 
 The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's reserved dirty-tracking extension say a page becomes dirty through the fault the hardware's Svade rule raises for a leaf with D clear. That parenthesis is replaced by: **the store page fault on a leaf with W clear.** A clean page of a pager's VMO is mapped read-only; the first store faults, and the kernel marks the page dirty and maps it writable; a `vmo_write` and the kernel's own copies mark it dirty too. A writeback begin write-protects the mappings again. The hardware D bit is not read. The observable states (clean at supply, dirty after a store or `vmo_write`, in transit during writeback) are unchanged.
+
+## Amendment 2026-12-03: the additive rule binds from the freeze; the API design principles; the two stubs are gone (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", and, for the additive rule and the stubs, "we can reuse numbers or just overhaul the ABI however we wish; this is an experimental OS with zero users, no compelling reason to preserve the ABI at this time"); an agent may not amend a spec without it.**
+
+1. **Section 3.1 (the library is additive).** "A function is never removed or changed; a call the kernel no longer provides stays as a stub that returns
+   NOT_SUPPORTED" applies **only from the FZ1 freeze**. Until then a call changes in place with an ABI-version bump (one bump per change), a removed call
+   leaves no stub and no retired entry, and call numbers may be reused and the table renumbered.
+2. **The two stubs are gone.** The 2026-11-25 amendment's item that keeps `vmo_create_dma` and `vmo_phys_addr` "in the library as stubs that return
+   NOT_SUPPORTED" is superseded: neither has a library function, and their numbers (45 and 46) are free. No call returns a physical address (INVARIANTS D2).
+3. **Section 3, the contract's end state: the API design principles.** The contract is held to ten rules (`docs/reference/SYSCALLS.md`, "Design principles",
+   states each with the invariant or check that enforces it):
+   - **P1** The contract is the system library: programs call `sys_*` functions and never enter the kernel otherwise; call numbers are private.
+   - **P2** Authority only through handles, never by identity: no call consults who the caller is, a path or ambient state to grant access; `process_self`
+     names only the caller itself; the root job, the root resource and the debug resource arrive as handles in the startup message of the processes the
+     kernel starts.
+   - **P3** Rights only shrink, and are generic (bits 0 to 15, one meaning for every kind) or per-kind (bits 16 to 30, checked only after the kind).
+   - **P4** One call shape: `<object>_<verb>(handle, ...)`, the first argument the object acted on and the proof of authority (for a creating call, the object
+     it is made from or in); the handle checks in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; a call does everything it says or changes nothing; the
+     calls on no object (`futex_*`, `thread_yield`, `process_exit`, `clock_get`, `abi_version`) are the named exceptions.
+   - **P5** Every creating call names the job it charges (0: the caller's own), and a job may forbid whole kinds of object to itself and below.
+   - **P6** Records that may grow are versioned `(ptr, size)` records: shorter is zero-extended, an unknown non-zero tail is NOT_SUPPORTED.
+   - **P7** One introspection call, `object_get_info`, with topics per kind and one rights rule: INSPECT, except the basic topic.
+   - **P8** Bounded work per call: every call finishes in bounded work between preemption points or is restartable at defined points; RETRY is the one
+     restart status and SHOULD_WAIT means only "would block".
+   - **P9** One readiness mechanism: an object's signal word, waited on with `object_wait` or a port; the only other blocking calls are the futex calls and
+     `channel_call`.
+   - **P10** Versioned by major and minor, a minor additive: a program runs only on the same major and a kernel minor at least the one it was built against.
+
+## Amendment 2026-12-03: the ABI version is a major and a minor; the data page holds both (abi-coherence AC1b; OD256) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: "Let's add it to AC1" for the major/minor pair and the ELF note, covered by the approval of section 3.1's amendment, and "Yes, approve both" for the two page-description amendments below); an agent may not make or change an amendment to this document without such approval.**
+
+1. **Section 3.1, "`sys_abi_version()` returns a number that only grows."** is replaced by the major/minor rule: the ABI version is a pair. A program runs only if its
+   major **equals** the kernel's and the kernel's minor is **at least** the minor the program was built against. A minor bump is strictly additive (new calls, new
+   `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits); anything that changes or removes something is a major bump. A program carries the
+   pair it was built against in an ELF note (`.note.sysabi`, owner `SYSABI`, type 1, a descriptor of two little-endian `u32`, the major and the minor), and the kernel's loader,
+   the userspace launcher (`rt::spawn`) and the runtime's start-up refuse a program whose pair does not fit, and a program with no note. `sys_abi_version()` returns the major in
+   `a1` and the minor in `a2`. The system library carries no note: it is not a program.
+2. **Section 3.1, line "one read-only data page (ABI version, ...)":** the page holds the ABI **major and minor**.
+3. **The amendment of 2026-11-23 (AB7), "the page holds nine words (`libsys::page`): the ABI version, ...":** the page holds **ten** words: it gains a word, the ABI minor, beside
+   the ABI major (the word that was "the ABI version"), appended after the others (the layout belongs to the major).
+
+## Amendment of 2026-12-03 (abi-coherence AC2, OD257): process MANAGE is split into per-kind process rights
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: the rights layout of bits 0 to 15 generic and 16 to 30 per kind, and the split of process MANAGE, T5, OD159).** Rights are two ranges (bits 0 to 15 generic, 16 to 30 per kind: SYSCALLS.md "Rights"), and **`MANAGE` is no longer a process right.** A process handle's rights are START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM (bits 16 to 22), with the generic DUPLICATE, TRANSFER, INSPECT and WAIT. The handle `process_self` returns has DUPLICATE, INSPECT, WAIT, MAP_INTO, THREADS, EXCEPTION and CLONE_FROM (not TRANSFER, KILL, SUSPEND or START).
+
+1. **Section 3.5, `process_clone_region`:** "MANAGE on both" becomes **CLONE_FROM on the source and MAP_INTO on the target**.
+2. **Section 3.5, `process_map`, `process_unmap`, `process_protect`:** MAP_INTO on the process (they took MANAGE). `process_start`: START. `thread_spawn`: THREADS. `process_kill`: KILL. `process_suspend` and `process_resume`: SUSPEND (they took KILL).
+3. **Section 3.6, `process_exception_channel`:** "MANAGE" becomes **EXCEPTION on the process**. `job_exception_channel` is unchanged (MANAGE on the job).
+4. **The amendment of 2026-12-01, the `process_clone_handles` row:** "MANAGE on both processes" becomes **CLONE_FROM on the source and START on the target** (the handles are installed into a process still being built).
+5. The rights are checked after the kind (WRONG_TYPE before ACCESS_DENIED), and `handle_duplicate` and `handle_replace` refuse a per-kind bit that is not of the object's kind (ACCESS_DENIED).
+
+## Amendment of 2026-12-03 (abi-coherence AC3, OD258): `sys_job_set_io_limits` and `sys_job_set_region_limit` are fields of the job limits record
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved").** The list of the amendment of 2026-11-25 that names `sys_job_set_io_limits` (line ~600) no longer includes it: **there is no such call.** The job's limits on I/O-mapped pages and on interrupt vectors, and its limit on the regions of one address space (`job_set_region_limit`, also gone), are **fields of the limits record** that `sys_job_create` and `sys_job_set_limits` take as a versioned `(ptr, size)` record (SYSCALLS.md, "Versioned records"). A call's record is versioned from this date: a shorter record is zero-extended, a longer one with a zero tail is accepted, and a size below the first version or above 4096 is INVALID_ARGS, a non-zero byte past the known record NOT_SUPPORTED.
+
+## Amendment 2026-12-03: every creating call names the job it charges (abi-coherence AC4, OD259) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 3.5, the `pager_create() -> pager, channel` row,** becomes **`pager_create(job) -> pager, channel`**: the pager and its request channel are charged to the named job (0: the caller's own), as every creating call.
+2. **Section 4.4 (line ~303, "`pager_create()` returns ...")** reads "`pager_create(job)` returns ..." likewise, and `pager_create_vmo` gains the `job` argument, which is charged for the VMO.
+3. Every other call that creates an object takes the same `job` argument (SYSCALLS.md, "ABI"), and a job may deny whole kinds of object to itself and the jobs below it (SYSCALLS.md, "Creation policies").
+
+## Amendment 2026-12-03: one introspection call, `object_get_info` (abi-coherence AC5; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+1. **Section 3.4 (Time), "CPU time is readable for a thread, a process and a job (`thread_info`, `process_info` and `job_info` selectors), in
+   nanoseconds"** reads: CPU time is readable for a thread, a process and a job through `object_get_info(handle, topic, buffer, size)`, the
+   topics THREAD, PROCESS and JOB (each record's `cpu_ns`; handle 0 names the calling thread for THREAD), in nanoseconds. `thread_info`,
+   `process_info` and `job_info` are gone (no stub; their numbers are free), with `object_info`, `vmo_get_size` and `thread_get_sched`, whose
+   readings are the topics HANDLE_BASIC, VMO and THREAD (SYSCALLS.md, `object_get_info`).
+2. **The amendment of 2026-11-25 (line ~602), "two `job_info` selectors"**, reads: two fields each of the JOB topic of `object_get_info` (the
+   I/O-mapped pages and the interrupt vectors, usage and effective limit).
+
+## Amendment 2026-12-03: the status RETRY and the rule KW1, bounded work between preemption points (abi-coherence AC6 and AC7; OD261) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved": "KERNEL-V1-SPEC: the status RETRY and the rule KW1, recorded as the contract"); an agent may not amend a spec without it.**
+
+1. **A new status, RETRY (-16): "nothing changed; call again now"**, recorded as the amendment of 2026-11-29 recorded QUOTA. A call that meets a conflict another bounded call will end (a decommit or a shrink of the VMO under way, a replacement under way on the range, a VMO that is the source of a supply in motion, a bounded number of restarts used up by the caller's own threads, a page of a pager's VMO that the kernel has waited for before the call returns) changes nothing and answers RETRY. **SHOULD_WAIT means only "would block"** (an empty channel or socket, a full queue, a futex word that differs, an empty fault ring). Every syscall's error list in `docs/reference/SYSCALLS.md` names which of the two each refusal is.
+2. **The rule KW1** (INVARIANTS): every syscall does a bounded amount of work between two preemption points (an interrupts window inside the call, or the return to user mode), bounded by a kernel constant, not by an argument. Work proportional to an argument (a length, a count, a subtree, a table) is either capped by a documented limit that keeps it under the constant, or done in slices with a preemption point between slices. A slice that a concurrent call can invalidate either restarts inside the kernel a bounded number of times or returns RETRY with nothing changed. A blocking call blocks only at its documented points. `docs/reference/SYSCALLS.md` gives every call its work class (constant, capped, sliced or blocking) and the checks that hold it; the wall-clock bound remains SCHED-SMP-SPEC's B1 (the longest interrupts-off section).

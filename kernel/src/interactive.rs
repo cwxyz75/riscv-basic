@@ -80,6 +80,7 @@ fn bridge_main(_: usize) {
 }
 
 /// Run the interactive system to the end of `init`; returns the kernel-side checks.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot thread's start of `init`)
 pub fn run() -> crate::report::Report {
     let mut tests: Vec<(String, Outcome)> = Vec::new();
     let threads_before = thread::thread_count();
@@ -91,6 +92,10 @@ pub fn run() -> crate::report::Report {
             user::kernel_socket_pair().map_err(|e| format!("socket: {e:?}"))?;
         let image =
             user::ktable_readonly_vmo(user::BOOT_IMAGE).map_err(|e| format!("image: {e:?}"))?;
+        // (AC1: the root job, the root resource and a debug resource are handles in `init`'s startup message: no call makes them)
+        let roots = user::Roots::make().map_err(|e| format!("roots: {e:?}"))?;
+        let mut roles: Vec<(Role, u32)> = alloc::vec![(Role::BootImage, 0), (Role::Serial, 1)];
+        roles.extend(user::Roots::roles(2));
         let msg = Startup {
             args: if cfg!(feature = "repl") {
                 alloc::vec![b"init".to_vec(), b"repl".to_vec()]
@@ -102,13 +107,15 @@ pub fn run() -> crate::report::Report {
             },
             env: Vec::new(),
             namespace: Vec::new(),
-            roles: alloc::vec![(Role::BootImage, 0), (Role::Serial, 1)],
+            roles,
         }
         .encode()
         .map_err(|e| format!("startup: {e:?}"))?;
-        if let Err(e) = end.write_handles(&msg, &[image, user_sock]) {
+        let [job, resource, debug] = roots.handles();
+        if let Err(e) = end.write_handles(&msg, &[image, user_sock, job, resource, debug]) {
             user::ktable_close(image);
             user::ktable_close(user_sock);
+            roots.discard();
             return Err(format!("startup write: {e:?}"));
         }
         end.close();

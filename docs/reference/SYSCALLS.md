@@ -27,8 +27,36 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
-- A number no call has returns `BAD_SYSCALL` (only through `sys_raw`). That includes the retired numbers `abi::syscall::RETIRED` lists (IOMMU12: 45, the
-  old `vmo_create_dma`, and 46, `vmo_phys_addr`): no number is ever reused for another call.
+- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 18.0 since AC6: the major continues the count the single number had, so the version never goes back).
+  - **The rule.** A program runs only if its major **equals** the kernel's major **and** the kernel's minor is **at least** the minor the program was built against
+    (`abi::version::compatible(built, running)`). The build minor is conservative: the minor the program was built against, not the lowest it needs.
+  - **A minor bump is strictly additive:** new calls, new `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits. **Anything that changes or removes
+    something is a major bump** (and resets the minor to 0). Before the freeze (FZ1) every breaking PR bumps the major, so minors matter only after it.
+  - **The kernel's pair** is in the data page (word `ABI_VERSION` the major, the new last word the minor: the page's layout belongs to the major) and `sys_abi_version` returns it: `a1` the major, `a2` the minor, two
+    registers and no packing, computed in user mode with no trap.
+  - **A program carries the pair it was built against in an ELF note.** Section `.note.sysabi`, a standard note (`PT_NOTE`, read-only, in the program's read-only segment): the owner `"SYSABI\0"` (`abi::version::NOTE_OWNER`, a vendor-style name
+    as Linux's `.note.ABI-tag` uses "GNU"; the OS has no name yet), type 1, the descriptor two little-endian `u32`, the major then the minor, 4-byte aligned (28 bytes in all). `rt` emits it once, from the constants
+    (`#[used]` and `#[link_section]`), so every program linked with `rt` carries it; a program with its own `_start` (`abi-conformance`) emits it itself; both linker scripts (`init/link.ld`, `init/link-pie.ld`) collect it
+    into the `PT_NOTE`. The system library is not a program and has none. `kcore::elf::abi_note(bytes)` reads it: it wants exactly one note with this owner and type and an eight-byte descriptor in the `PT_NOTE` segments, each
+    segment inside the file and each note (name, descriptor and the padding to 4 after each) inside its segment, all by checked arithmetic, and it never panics on any input (INVARIANTS M7); it is separate from `elf::parse`,
+    so loading the system library asks for none.
+  - **The refusals.** A program with **no** note, a malformed one, or a pair that does not fit is refused at every path that makes a process from an ELF: the kernel's loader (`user::start`: `LoadError::Abi`, before
+    anything is allocated), `rt::spawn` (`spawn`, `spawn_exact`, `spawn_in`, `spawn_in_exact`: `SpawnError::AbiMismatch`, before any process is created, and `map_image` for a caller that builds the process itself;
+    so `init`, the launcher, the shell's spawn service and thereby `posix_spawn`, `execve` and `vfork`, `devmgr`, `netsup` and the suite all check). The launcher's reply carries it as the file-protocol status
+    `ABI_MISMATCH` (-118, `FILE-STATUS.md`), and libc maps it to `ENOEXEC`. `fork` clones a process and loads no ELF, so it has no check. **There is no new syscall status:** no syscall takes an ELF (the kernel parses one only
+    at boot, OS-ARCHITECTURE 9), so the refusal is a loader error and a launcher reply code. `rt`'s start-up checks too, the second line for a launcher that skipped the first: `rt_start` compares `sys_abi_version()` with the
+    pair compiled into the program by the same predicate, and on a mismatch ends the program with exit code `rt::EXIT_ABI_MISMATCH` (-3003) before `app_main` runs (it prints `##PANIC user program: built for ABI M.m, the kernel is M.m`
+    only if the program already holds a debug resource, which comes with its startup message, so usually it says nothing and the exit code is the signal). Tests: `abi::version`'s host tests, `kcore/tests/elf_note.rs`,
+    `programs_are_refused_unless_their_abi_fits` (suite), `a_program_built_for_another_abi_is_not_started` (kernel boot), `abi-conformance`, and the build check (`kernel/build.rs` fails a build in which any embedded program
+    lacks the note with exactly the pair of `abi::version`).
+- **Every call that makes an object names the job it charges** (AC4, P5, OD259): a job handle with MANAGE, or 0 for the caller's own job. **Where it stands in the argument list:** the **last argument**, unless the call's
+  established order puts it elsewhere: `vmo_create(bytes, job, flags)` and `vmo_create_child(vmo, offset, bytes, job, flags)` keep `job` before `flags` (the established shape, and a flags word is the last
+  argument of a call that has one); the channel, socket, event, port and pager calls, which have no other argument, take it first. The exceptions that need no argument: `thread_spawn` charges the object's container
+  (the target process's job), `job_create` its parent, `process_start` the first thread's process's job, the exception channels and `iodomain_grant_vector`'s interrupt the job of the object they belong to.
+  The checks come in the order of P4 (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED) with `job` after the handles that come before it in the argument list, then the entry's own order; a **creation policy**
+  ("Creation policies" under `job_create`) that denies the kind is ACCESS_DENIED **at the point of charge**: after the handle checks and the call's own argument checks (INVALID_ARGS, NOT_SUPPORTED, BAD_STATE and the like, so a malformed call is refused as malformed whether or not the kind is denied), and before the first charge or effect, so nothing is charged and nothing made. Each entry that has such checks says where the policy comes; where it says nothing, the policy is the last refusal before the charge.
+- A number no call has returns `BAD_SYSCALL` (only through `sys_raw`). Numbers are private to the build (P1) and may be reused or the table renumbered
+  (owner, 2026-12-03: the ABI is not frozen until FZ1): a call that goes is deleted, with no stub and no retired entry.
 
 ### Status codes
 
@@ -41,7 +69,8 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 | INVALID_ARGS | -4 | an argument is malformed (bad pointer, bad flag, duplicate handle in a list, ...) |
 | NO_MEMORY | -5 | the machine has no memory to give: the kernel cannot allocate (no frame, no room for its bookkeeping), or a system-wide backstop is reached (the object cap, the queued-data budget, the process, thread and job counts, the DMA backstop) |
 | QUOTA | -15 | the caller's job, or a job above it, is at one of its limits (pages, kernel bytes, objects, threads, processes, jobs, queued IPC bytes, regions), or this process's handle table is full (OD188); since T294 also because the kernel's record of what is made is charged as kernel bytes with it: `thread_spawn` 4096 bytes (`kcore::job::THREAD_RECORD_BYTES`), `process_create` 2048 (`PROCESS_RECORD_BYTES`), a VMO object 3712 (`VMO_RECORD_BYTES`; since T305 B it pays for the VMO's family too, as a VMO made is a family made), and each region of an address space 408 (`REGION_RECORD_BYTES`, T297, OD201: `process_map`, `process_clone_region`, a thread's stack, the library `process_start` maps, and the splits `process_unmap` and `process_protect` make, given back when the region goes), beside the object body and the handle; and since T254 because a thread's kernel stack (`abi::layout::KSTACK_BYTES`, four frames) and every page-table frame (4096 bytes each, the root at `process_create` and the tables a mapping needs) are kernel bytes too. Every kernel-bytes charge is what the kernel's allocator takes for the request (its size class, 16 bytes to 2 KiB, or its whole run of frames: `kcore::job::charged_bytes`, T254), and the record figures are held by host tests that build the records with a counting allocator. So a job whose kernel-byte allowance (its own limit, or 512 bytes per page of its page limit: `job_set_limits`) is spent refuses `thread_spawn`, `process_create`, `process_map` and `vmo_create` with QUOTA though it has pages left, and a job whose pages are spent can still make threads and map. The caller can free its own memory or ask for a larger limit; with NO_MEMORY it can only back off and retry |
-| SHOULD_WAIT | -6 | the operation would block and was asked not to (e.g. reading an empty channel) |
+| SHOULD_WAIT | -6 | the operation would block and was asked not to: an empty channel or socket, a full queue or buffer, a futex word that differs, an empty fault ring. **Only** "would block" (AC6, OD261): a conflict that ends by itself is RETRY |
+| RETRY | -16 | nothing changed; call again now (AC6, KW1, OD261): a `vmo_decommit` or shrink of the VMO under way, a REPLACE under way on the range, a VMO that is the source of a `pager_supply` in motion, a large mapping restarted eight times or a REPLACE's clearing nine times by the caller's own siblings, or a page of a pager's VMO the call needed, which the kernel has waited for before returning ("Copying from and to user memory"). A loop that calls again on RETRY ends: the conflict is another call that is itself bounded (KW1) |
 | PEER_CLOSED | -7 | the other end is gone |
 | BUFFER_TOO_SMALL | -8 | the caller's buffer cannot hold the result (sizes are returned) |
 | TOO_BIG | -9 | a message or list is over a limit |
@@ -53,8 +82,14 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 
 ### Rights
 
-A right is a bit in a handle's rights mask. A handle can hold any subset of the rights
-its object kind defines; rights can only be removed, never added (INVARIANTS H3).
+A right is a bit in a handle's rights mask. A handle can hold any subset of the rights its object kind defines; rights can only be removed, never added
+(INVARIANTS H3). The 32 bits are in three ranges (AC2, OD257, P3): **bits 0 to 15 are generic** (the same meaning for every kind of object), **bits 16
+to 30 are per kind** (their meaning is given by the object's kind, and two kinds may use the same bit for different things), and bit 31 is `SAME`, which
+is no right. The kernel tests a per-kind right only after it has checked the handle's kind (WRONG_TYPE comes before ACCESS_DENIED), and the library's
+constants are typed (`abi::rights::VmoRights::COMMIT`, `ProcessRights::THREADS`, `JobRights::SET_LIMITS`, `DomainRights::IO_MAP`), so a right of one kind
+cannot be named where another kind's handle is looked up.
+
+**The generic rights** (bits 0 to 15; bits 4, 5 and 10 to 15 are free):
 
 | Right | Bit | Allows |
 |---|---|---|
@@ -62,52 +97,119 @@ its object kind defines; rights can only be removed, never added (INVARIANTS H3)
 | TRANSFER | 1 | sending this handle through a channel |
 | READ | 2 | reading (channel messages, VMO contents) |
 | WRITE | 3 | writing |
-| EXECUTE | 4 | mapping executable (VMO) |
-| MAP | 5 | mapping into an address space (VMO) |
 | SIGNAL | 6 | changing user signals (event) |
 | WAIT | 7 | waiting on the object |
-| MANAGE | 8 | controlling a process or thread (map, start, create threads) |
-| INSPECT | 9 | reading its properties |
-| KILL | 10 | ending a process with `process_kill` (so a service can be given the power to stop a job without being able to map memory into it or add threads) |
-| SET_LIMITS | 11 | changing a job's limits (`job_set_limits`); separate from MANAGE so that making things inside a job does not allow lifting its limits |
-| DMA | 12 | on a VMO: it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (`vmo_phys_addr` is a library stub since IOMMU12) |
-| COMMIT | 13 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
-| IO_MAP | 14 | on a device domain: `iodomain_map` |
-| IO_UNMAP | 15 | on a device domain: `iodomain_unmap` |
-| IO_GRANT | 16 | on a device domain: `iodomain_grant_vector` (IOMMU7) |
-| IO_DESTROY | 17 | on a device domain: `iodomain_destroy` |
-| RESIZE | 18 | on a VMO: `vmo_set_size` and `vmo_decommit` (with WRITE; T326, OD241). The handle `vmo_create` returns has it; the handle a file server gives for a file's VMO (`GetVmo`) never does, so a client cannot change the size or the committed pages of the server's file; a DMA or device VMO's handle has none (its frames are fixed; their `vmo_decommit` is ACCESS_DENIED before it could be NOT_SUPPORTED) |
+| MANAGE | 8 | the control right of the kinds that have one: thread, job (create children, processes and VMOs in it), port, pager, interrupt, resource, exception. **Not a process right** (T5, OD159, AC2): every process call has a right of its own below |
+| INSPECT | 9 | reading its properties (a VMO, a process, a thread, a job, a device domain's faults; `object_get_info` topics, AC5) |
 
-A device-domain handle from `iodomain_create` carries IO_MAP, IO_UNMAP, IO_GRANT, IO_DESTROY, DUPLICATE, TRANSFER, WAIT and INSPECT
-(the supervisor's); the driver is given a duplicate with IO_MAP and IO_UNMAP only (IOMMU-SPEC 4.1), which cannot be duplicated again.
+**The per-kind rights** (bits 16 to 30; a bit not in the kind's list is not valid for it, and `handle_duplicate` or `handle_replace` asking for it is
+ACCESS_DENIED, as for any right the source lacks):
+
+| Kind | Right | Bit | Allows |
+|---|---|---|---|
+| VMO | EXECUTE | 16 | mapping executable (`process_map` with X) |
+| VMO | MAP | 17 | mapping into an address space (`process_map`) |
+| VMO | RESIZE | 18 | `vmo_set_size` and `vmo_decommit` (with WRITE; T326, OD241). The handle `vmo_create` returns has it; the handle a file server gives for a file's VMO (`GetVmo`) never does, so a client cannot change the size or the committed pages of the server's file; a DMA or device VMO's handle has none (its frames are fixed; their `vmo_decommit` is ACCESS_DENIED before it could be NOT_SUPPORTED) |
+| VMO | COMMIT | 19 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
+| VMO | DMA | 20 | it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (IOMMU12, AC1) |
+| process | START | 16 | `process_start`, and the target of `process_clone_handles` (handles are installed into a process that has not started) |
+| process | MAP_INTO | 17 | changing the process's address space from outside: `process_map`, `process_unmap`, `process_protect`, and the target of `process_clone_region` |
+| process | THREADS | 18 | `thread_spawn` into the process |
+| process | KILL | 19 | `process_kill` (so a service can be given the power to end a process without being able to map memory into it or add threads) |
+| process | SUSPEND | 20 | `process_suspend` and `process_resume` (it was KILL's before AC2: the right to end a process is no longer the right to stop it) |
+| process | EXCEPTION | 21 | `process_exception_channel` |
+| process | CLONE_FROM | 22 | the source of `process_clone_region` and `process_clone_handles`: the holder may have a copy of the process's regions and of its handles |
+| job | KILL | 16 | `job_kill` |
+| job | SET_LIMITS | 17 | `job_set_limits` (which carries the region and I/O limits), `job_set_sched`, the job of `job_set_nonpaged` and the scope job of `swap_attach`; apart from MANAGE so that making things inside a job does not allow lifting its limits |
+| device domain | IO_MAP | 16 | `iodomain_map` |
+| device domain | IO_UNMAP | 17 | `iodomain_unmap` |
+| device domain | IO_GRANT | 18 | `iodomain_grant_vector` (IOMMU7) |
+| device domain | IO_DESTROY | 19 | `iodomain_destroy` |
+
+Every other kind (channel, socket, event, port, pager, thread, exception, interrupt, resource, debug, pressure) has no per-kind right: it holds only
+generic rights, and any bit of the per-kind range is ACCESS_DENIED for it.
+
+**The default sets** (what the call that makes the object gives): a VMO, DUPLICATE, TRANSFER, READ, WRITE, INSPECT, EXECUTE, MAP and RESIZE (and COMMIT for
+a RESERVE VMO, DMA for a DMA VMO); a process (`process_create`, `process_start`'s parent), DUPLICATE, TRANSFER, INSPECT, WAIT and every process right, and
+no MANAGE; the handle `process_self` returns, DUPLICATE, INSPECT, WAIT, MAP_INTO, THREADS, EXCEPTION and CLONE_FROM (not TRANSFER, KILL, SUSPEND or START);
+a job, DUPLICATE, TRANSFER, MANAGE, INSPECT, WAIT, KILL and SET_LIMITS. A device-domain handle from `iodomain_create` carries IO_MAP, IO_UNMAP, IO_GRANT,
+IO_DESTROY, DUPLICATE, TRANSFER, WAIT and INSPECT (the supervisor's); the driver is given a duplicate with IO_MAP and IO_UNMAP only (IOMMU-SPEC 4.1),
+which cannot be duplicated again.
+
+**INSPECT in the defaults (AC2, with AC5's topics in mind).** INSPECT is in the default rights of every kind that `object_get_info` (AC5) gives a topic besides
+the basic one: VMO (new: a file server's `GetVmo` handle may keep it or drop it, as the server chooses), process, thread and job (they had it). Channel,
+socket, event and port have no topic of their own, so they have none (the basic topic needs no right).
 
 `SAME_RIGHTS` (bit 31) is not a right: as the `rights` argument of `handle_duplicate` or
 `handle_replace` it means "the same as the source handle".
 
-### Signals
+### Versioned records
 
-Each waitable object has a 32-bit signal word. Bits 0 to 7 are set by the kernel; bits
-24 to 31 are *user signals* that only the holder of an event handle with SIGNAL can
-change.
+A call whose argument is a record that may grow takes it as **`(ptr, size)`**, with `size` in a register of its own (Linux's `clone3` and `openat2`; AC3, P6). The calls
+that do: `job_create` and `job_set_limits` (the limits record), `thread_spawn` (the spawn record) and `process_start` (the start record). The calls that stay
+register-only are those whose arguments are a few scalars with a meaning of their own (`job_set_sched`, whose three values clamp, `process_map`, the `pager_*`
+calls) and `channel_call`, whose fixed 56-byte record is on a measured hot path (`bench/counts.tsv`).
 
-| Signal | Bit | Raised when |
-|---|---|---|
-| READABLE | 0 | a channel has a queued message |
-| WRITABLE | 1 | a channel's peer exists and its queue has room (fewer than `MAX_QUEUED_MSGS` messages and `MAX_QUEUED_BYTES` queued) |
-| PEER_CLOSED | 2 | the other end of a channel is gone |
-| TERMINATED | 3 | a process or a thread has ended |
-| INTERRUPT | 5 | an interrupt object's source fired and has not been acknowledged |
-| WRITE_CLOSED | 4 | the peer socket end called `socket_shutdown`: no data beyond what is queued will arrive |
-| DEVICE_FAULT | 6 | a device domain has a fault record waiting in its ring (IOMMU-SPEC 7.4); cleared by the `iodomain_fault_read` that empties it |
-| PRESSURE_NORMAL, PRESSURE_LOW, PRESSURE_CRITICAL | 9, 10, 11 | a memory-pressure object's level (T320, OD236 (4)): **exactly one** of the three is set, the level the machine's free memory is at (see `memory_pressure_create`); signal bits are per object kind |
-| NO_PROCESSES | 8 | a job (and every job below it) has no process, and the teardown of every one that was there has credited what it was charged (a level: it falls when a process is made in the job or below it; T308, OD214) |
-| USER_0 .. USER_7 | 24..31 | set and cleared by `event_signal` |
+- **A record has versions.** The first version is the smallest record a call accepts (`min`); each later version adds fields at the end. The kernel knows the record
+  up to its current size (`known`).
+- **The kernel copies `size` bytes and reads them as `known`:** the first `min(size, known)` bytes are the caller's and every field past them reads as zero. **Every
+  field added later is defined so that zero is the behaviour from before it existed** (a flag mask that is zero sets nothing, a limit that is zero in a field with a mask of
+  its own means "not set", a handle field that is zero is "none"), so an older program's shorter record keeps working.
+- **Errors, in the order the kernel finds them:** `size` below `min` or above **4096**: INVALID_ARGS, before the pointer is looked at. A bad pointer anywhere in the `size`
+  bytes (not mapped, not readable, outside the user half): the status of the copy (INVALID_ARGS; NO_MEMORY, QUOTA and RETRY as "Copying from and to user memory"
+  gives them, OD161). **A non-zero byte at or past `known`** (a field a newer program set that this kernel cannot honour): NOT_SUPPORTED. A longer record whose extra bytes are
+  all zero is accepted.
+- **The whole record is copied and checked before any effect.** There is no partial success: an error changes nothing. The handle checks keep the order of P4
+  (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED); where the record comes among the other checks is stated in each entry (`process_start` reads the record after the process handle,
+  because the record names the bootstrap handle, which is checked after it).
+- **One helper does it** for every call: `kcore::usercopy::read_versioned(ptr, size, min, known)` (`forbid(unsafe_code)`, `kcore/tests/usercopy_versioned.rs`), so the rules above are in one place and the
+  tests of the helper are the tests of the convention. A change to a record is a minor ABI bump when it only adds a field and a major bump otherwise (P10).
+
+## Design principles
+
+Ten rules every call of this reference follows (owner-requested, AC1, 2026-12-03; KERNEL-V1-SPEC section 3, amendment of the same date, names them as the
+contract's end state). Read them before adding or changing a call. Each has the invariant or check that holds it and a **status line**: "holds", or "brought
+into line by ACn" (the epic `abi-coherence`, `work/AC0.md`); the ticket that brings a principle into line sets its line to "holds" in its own PR, so this
+section always says what is true now.
+
+- **P1 The contract is the system library.** Programs call the `sys_*` functions and never enter the kernel otherwise; call numbers are private to a build
+  and may change. Enforced by: INVARIANTS ABI1, OD128, the library's build check, `abi-conformance`. Status: holds.
+- **P2 Authority only through handles, never by identity.** No call consults who the caller is, a path or ambient state to grant access; `process_self` names
+  only the caller itself and grants nothing over anything else. The root job, the root resource and the debug resource are not returned by any call: the
+  kernel sends them as handles in the startup message of the processes it starts (`init`, and the test harness's programs), and everything else holds
+  only what one of those gave it. Enforced by: INVARIANTS H5 and J3, `the_kernel_started_process_gets_its_roots_in_its_startup_message`,
+  `a_launched_program_holds_no_root`, `abi-conformance` (the library has no `sys_job_root`, `sys_resource_root` or `sys_debug_root`). Status: holds (AC1).
+- **P3 Rights only shrink, and are generic or per-kind.** Bits 0 to 15 mean the same for every kind of object; bits 16 to 30 mean something per kind and are
+  checked only after the kind (the typed per-kind constants and the kind-first lookups); bit 31 is SAME. Enforced by: INVARIANTS H3, `kcore/tests/rights_kinds.rs`,
+  `ksys/tests/rights_table.rs`, `rights_are_generic_or_of_the_kind`. Status: holds (AC2).
+- **P4 One call shape.** A call is `<object>_<verb>(handle, ...)`: the first argument is the object acted on and the proof of authority (for a creating call,
+  the object it is made from or in). The handle checks come in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; every other check's place is stated in the
+  entry. A call does everything it says or changes nothing. The calls on no object are the named exceptions: `futex_*`, `thread_yield`, `process_exit`,
+  `clock_get`, `abi_version`. Enforced by: `syscall-tests.tsv`, `abi-conformance`, INVARIANTS M6, OD161. Status: holds (AC4 states the position of the `job` argument of a creating call: "ABI" above).
+- **P5 Every creating call names the job it charges** (0: the caller's own), and a job may forbid whole kinds of object to itself and everything below it.
+  Enforced by: INVARIANTS J1, J5 and J10, `kcore/tests/job_policy.rs`, `every_creating_call_names_its_payer_and_a_denied_kind_charges_nothing` (`ksys/tests/create_calls.rs`), `every_creating_call_names_its_payer` and `a_job_policy_denies_a_kind_to_the_job_and_below` (suite). Status: holds (AC4).
+- **P6 Records that may grow are versioned `(ptr, size)` records**: a shorter record is zero-extended, a non-zero tail the kernel does not know is
+  NOT_SUPPORTED, a size below the minimum or above 4096 is INVALID_ARGS. Enforced by: `kcore/tests/usercopy_versioned.rs` and the `ksys` tests of each converted call, `versioned_records_accept_short_and_refuse_unknown_tails` (suite), `abi-conformance`. Status: holds (AC3).
+- **P7 One introspection call.** `object_get_info(handle, topic, ...)` with topics per kind and one rights rule: INSPECT, except the basic topic, which needs
+  no right. Enforced by: INVARIANTS H8, `ksys/tests/info_calls.rs` (every kind and topic), `object_get_info_topics` (suite), `abi-conformance` (the loop over
+  kinds and topics; the library has none of the six calls it replaced) and `syscall-tests.tsv`. Status: holds (AC5).
+- **P8 Bounded work per call.** Every call finishes in bounded work between preemption points, or is restartable at defined points. RETRY is the one restart
+  status ("nothing changed, call again now"); SHOULD_WAIT means only "would block". Enforced by: KW1, `scripts/check_docs.py` (`check_work_classes`: a work
+  class for every call), the preemption-point count in the suite (`debug_stat` 300, one `<call>_takes_windows_in_slices` test per sliced class). Status:
+  holds (AC6, AC7).
+- **P9 One readiness mechanism.** An object's readiness is its signal word, waited on with `object_wait` or a port. The only other blocking calls are the
+  futex calls (a memory word, not an object) and `channel_call` (a request and its reply). Enforced by: INVARIANTS C3, C3b and PK1. Status: holds.
+- **P10 Versioned by major and minor; a minor is additive.** A program runs only on the same major and a kernel whose minor is at least the one it was built
+  against; it carries the pair in an ELF note, and the loaders refuse a mismatch or a missing note. Until the freeze every breaking change bumps the major.
+  Enforced by: `abi::version::compatible`'s host test (every combination around the boundaries), the build check (`kernel/build.rs`: every program carries the note with this build's pair),
+  `kcore/tests/elf_note.rs`, and the suite's `programs_are_refused_unless_their_abi_fits`. Status: holds.
 
 ## Limits
 
 A process holds as many handles as its job's object quota and memory allow (up to 2^24 - 1; there is no fixed `MAX_HANDLES`); `MAX_MSG_BYTES`
 65536 and `MAX_MSG_HANDLES` 64 per message; `MAX_QUEUED_MSGS` 128 and
-`MAX_QUEUED_BYTES` 256 KiB per channel endpoint; `MAX_REGIONS` 16384 regions per address space as the hard backstop, which a job's region quota (`job_set_region_limit`) lowers;
+`MAX_QUEUED_BYTES` 256 KiB per channel endpoint; `CLONE_HANDLE_SLOTS` 65,536 slots of a source table `process_clone_handles` copies, `MAX_PHYSICAL_PAGES`
+16,384 pages of one `vmo_create_physical` and `MAX_PAGER_RANGE_PAGES` 16,384 pages of one pager range call (KW1, AC7: each is walked in one section); `MAX_REGIONS` 16384 regions per address space as the hard backstop, which a job's region quota (a field of the limits record: `job_create`, `job_set_limits`) lowers;
 there is no per-process thread constant (the job's thread level and the system-wide user-thread backstop bound the threads). The system-wide **backstops** are derived from the RAM the machine has (PL8, KERNEL-V1-SPEC 2.5) and are
 never below the figures these constants had (16384 objects, 2 MiB of queued IPC bytes, 64 processes, 4096 user threads, 1024 DMA pages):
 kernel objects alive at once, RAM / 4096 (creating more is NO_MEMORY); queued channel and socket data (message bytes, headers, queued
@@ -151,141 +253,172 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 
 ## The functions: arguments and results
 
-`sys_<call>(a0..a5)`: results `a0` = status, `a1`, `a2` = values. The calls below the table that are not in it (`clock_get` and `abi_version` are computed in user mode, no kernel entry) are in the library all the same.
+`sys_<call>(a0..a5)`: results `a0` = status, `a1`, `a2` = values. The calls below the table that are not in it (`clock_get` and `abi_version` are computed in user mode, no kernel entry, and `port_wait` is the library's wrapper of `port_wait_many`) are in the library all the same: they have no kernel number.
 
 **The kernel's own shapes of `clock_get` and `port_wait` are gone** (OD158 (3), T313): `sys_clock_get` reads the clock from the data page with no kernel
 entry (the library's build refuses one with an `ecall`), and `sys_port_wait` is a wrapper that makes one `port_wait_many` call for a record of one and
-returns its key and observed signals (the errors are `port_wait_many`'s; on an error both values are 0). The two numbers stay in the table, so the library keeps its symbols, but the
-kernel answers either one BAD_SYSCALL, as it does any number it does not know (`debug_stat` 131 counts the refusals of these two numbers).
+returns its key and observed signals (the errors are `port_wait_many`'s; on an error both values are 0). The two have no number in `abi::syscall::TABLE` (AC1): the library exports them as functions of its own, as it does `sys_abi_version`, and the
+kernel answers every number it does not know BAD_SYSCALL (`debug_stat` 131 counts those refusals, so a library clock that trapped would move it).
 
-**The data page** (the library's read-only page, `libsys::page`): the ABI version, the clock's conversion (`time_mult`, `time_shift`, `time_base`), the
+**The data page** (the library's read-only page, `libsys::page`): the ABI major (word 0) and minor (word 9, the last), the clock's conversion (`time_mult`, `time_shift`, `time_base`), the
 page size, the cache-block sizes and `harts_online`. The block sizes are the device tree's `riscv,cbom-block-size` and `riscv,cboz-block-size`, which every
 hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is live: the kernel stores it each time a hart goes offline or comes back
 (`hart_set_online`), one aligned word, so a reader sees the old count or the new one (INVARIANTS HT1). Tests: `the_system_library_is_in_every_process`
 (the block sizes against what one `cbo.zero` clears), `hart_calls_need_the_resource_and_take_harts_offline_and_back` (the word at each step),
 `the_library_clock_makes_no_kernel_entry`.
 
-| Call | Arguments | Results |
-|---|---|---|
-| channel_call | `a0` channel, `a1` args pointer | `a1` nbytes, `a2` nhandles |
-| channel_create |  | `a1`, `a2` the two handles |
-| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL) |
-| channel_read_txid | `a0` channel, `a1` txid, `a2` bytes buf, `a3` max_bytes, `a4` handles buf, `a5` max_handles | `a1`, `a2` as 22 |
-| channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  |
-| clock_get |  | `a1` nanoseconds since boot (computed by the library; the kernel answers the number BAD_SYSCALL) |
-| debug_root |  | `a1` handle |
-| debug_stat | `a0` debug (INSPECT), `a1` which, `a2`/`a3` for some selectors | `a1` the kernel counter or the selector's answer |
-| debug_write | `a0` debug (WRITE), `a1` ptr, `a2` len |  |
-| event_create |  | `a1` handle |
-| event_signal | `a0` event, `a1` clear, `a2` set |  |
-| exception_resume | `a0` exception (MANAGE), `a1` how |  |
-| futex_lock_pi | `a0` address, `a1` deadline |  |
-| futex_unlock_pi | `a0` address |  |
-| futex_wait | `a0` address, `a1` expected, `a2` deadline |  |
-| futex_wake | `a0` address, `a1` count | `a1` woken |
-| handle_close | `a0` handle |  |
-| handle_duplicate | `a0` handle, `a1` rights | `a1` new handle |
-| handle_replace | `a0` handle, `a1` rights | `a1` new handle |
-| hart_info | `a0` resource, `a1` hart index | `a1` state |
-| hart_set_online | `a0` resource, `a1` hart index, `a2` 1 online or 0 offline |  |
-| interrupt_ack | `a0` interrupt | `a1` claims so far |
-| interrupt_create | `a0` resource, `a1` source | `a1` handle |
-| job_create | `a0` parent job, `a1` pointer to the limits | `a1` handle |
-| job_exception_channel | `a0` job (MANAGE) | `a1` channel |
-| job_info | `a0` job, `a1` which (0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 scheduling limits, 7 processors, 8 kernel bytes, 9 real-time time, 10 CPU time, 11 regions per address space, 15 NONPAGED: `a1` the job is, `a2` it has the flag of its own) | `a1` used, `a2` limit (for 11: the regions one address space of the job's processes may hold, effective, in both; for 6: `max_prio`, `rt_budget` ns; for 7: the number of online harts in both) |
-| job_kill | `a0` job, `a1` exit code |  |
-| job_root |  | `a1` handle |
-| job_set_limits | `a0` job, `a1` pointer to the limits |  |
-| job_set_region_limit | `a0` job, `a1` the most regions one address space of its processes may hold |  |
-| job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
-| memory_pressure_create | `a0` resource (MANAGE) | `a1` handle |
-| resource_swap | `a0` root resource (MANAGE) | `a1` handle |
-| job_set_nonpaged | `a0` swap resource (MANAGE), `a1` job (SET_LIMITS) |  |
-| swap_attach | `a0` swap resource (MANAGE), `a1` pager (MANAGE), `a2` window VMO (READ, WRITE), `a3` window pages, `a4` slots, `a5` scope job or 0 |  |
-| swap_done | `a0` pager (MANAGE), `a1` window index, `a2` status |  |
-| object_info | `a0` handle | `a1` koid, `a2` peer koid |
-| object_signals | `a0` handle | `a1` the signal word |
-| object_wait | `a0` handle, `a1` mask, `a2` deadline | `a1` observed signals |
-| pager_create |  | `a1` pager, `a2` the user end of its request channel |
-| pager_create_vmo | `a0` pager (MANAGE), `a1` key, `a2` bytes, `a3` flags (RESIZABLE or 0) | `a1` VMO |
-| pager_fail | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` status |  |
-| pager_query_dirty | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` buffer, `a5` entries | `a1` actual, `a2` avail |
-| pager_supply | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` source VMO (WRITE), `a5` source offset |  |
-| pager_writeback_begin | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length | `a1` pages in transit |
-| pager_writeback_done | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length | `a1` pages made clean |
-| port_bind | `a0` port, `a1` object, `a2` mask, `a3` key, `a4` flags |  |
-| port_create |  | `a1` handle |
-| port_rearm | `a0` port, `a1` key |  |
-| port_unbind | `a0` port, `a1` key |  |
-| port_wait | `a0` port, `a1` deadline | `a1` key, `a2` observed (a library wrapper of `port_wait_many`; the kernel answers the number BAD_SYSCALL) |
-| port_wait_many | `a0` port, `a1` buffer, `a2` capacity, `a3` deadline | `a1` count |
-| process_clone_region | `a0` source process, `a1` target process, `a2` vaddr, `a3` mode |  |
-| process_clone_handles | `a0` source process, `a1` target process |  |
-| process_create |  | `a1` handle |
-| process_exception_channel | `a0` process (MANAGE) | `a1` channel |
-| process_exit | `a0` code | does not return |
-| process_info | `a0` process, `a1` which (0 exit code, 1 CPU time) | `a1` exit code, or CPU nanoseconds |
-| process_kill | `a0` process, `a1` code |  |
-| process_map | `a0` process, `a1` vmo, `a2` vaddr (0 with ANYWHERE), `a3` vmo_offset, `a4` length, `a5` flags (R 1, W 2, X 4, ANYWHERE 8) | `a1` the address, for ANYWHERE |
-| process_map_info | `a0` process, `a1` vaddr, `a2` buffer | `a1` the next region's base, or 0 |
-| process_protect | `a0` process, `a1` vaddr, `a2` length, `a3` flags |  |
-| process_resume | `a0` process |  |
-| process_self |  | `a1` handle |
-| process_start | `a0` process, `a1` entry, `a2` sp, `a3` bootstrap channel (0 with NO_BOOTSTRAP), `a4` arg, `a5` features |  |
-| process_suspend | `a0` process |  |
-| process_unmap | `a0` process, `a1` vaddr, `a2` length |  |
-| resource_dtb | `a0` resource | `a1` handle, `a2` length |
-| resource_root |  | `a1` handle |
-| socket_create |  | `a1`, `a2` the two handles |
-| socket_read | `a0` socket, `a1` buffer, `a2` max | `a1` read |
-| socket_write | `a0` socket, `a1` bytes, `a2` length | `a1` written |
-| system_set_placement | `a0` resource, `a1` policy |  |
-| system_suspend | `a0` resource |  |
-| thread_exit | `a0` code | does not return |
-| thread_get_sched | `a0` thread (0: the caller) | `a1` packed priorities, `a2` tid |
-| thread_info | `a0` thread (0: the caller, for `which` 1), `a1` which (0 exit code, 1 CPU time) | `a1` exit code, or CPU nanoseconds |
-| thread_interrupt | `a0` thread (MANAGE) |  |
-| thread_read_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  |
-| thread_resume | `a0` thread (MANAGE) |  |
-| thread_set_sched | `a0` thread (0: the caller), `a1` priority 1-63, `a2` flags |  |
-| thread_suspend | `a0` thread (MANAGE) |  |
-| thread_write_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  |
-| thread_yield |  |  |
-| vmo_commit | `a0` vmo, `a1` offset, `a2` length |  |
-| vmo_create | `a0` bytes, `a1` job (0: the caller's), `a2` flags | `a1` handle |
-| vmo_create_child | `a0` vmo, `a1` offset, `a2` bytes, `a3` job (0: the caller's), `a4` flags | `a1` handle |
-| vmo_create_dma_in | `a0` resource, `a1` pages, `a2` job (0: the caller's) | `a1` handle |
-| iodomain_create | `a0` resource, `a1` device id, `a2` job (0: the caller's) | `a1` handle |
-| iodomain_map | `a0` domain, `a1` vmo, `a2` vmo offset, `a3` pages, `a4` access (1 READ, 2 WRITE) | `a1` I/O address |
-| iodomain_unmap | `a0` domain, `a1` I/O address, `a2` pages |  |
-| iodomain_destroy | `a0` domain |  |
-| iodomain_fault_read | `a0` domain | `a1` cause \| direction << 16 \| dropped << 32, `a2` I/O address |
-| iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) |
-| interrupt_deliver_here | `a0` interrupt |  |
-| job_set_io_limits | `a0` job, `a1` I/O-mapped pages, `a2` vectors |  |
-| vmo_create_physical | `a0` resource, `a1` physical address, `a2` bytes | `a1` handle |
-| vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  |
-| vmo_get_size | `a0` vmo | `a1` bytes |
-| vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| vmo_set_size | `a0` vmo, `a1` bytes |  |
-| vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (10), read from the data page |
+| Call | Arguments | Results | Work (KW1) |
+|---|---|---|---|
+| channel_call | `a0` channel, `a1` args pointer | `a1` nbytes, `a2` nhandles | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES) + sliced(bytes, 16384) + blocking(the reply, a page a pager owes) |
+| channel_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
+| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| channel_read_txid | `a0` channel, `a1` txid, `a2` bytes buf, `a3` max_bytes, `a4` handles buf, `a5` max_handles | `a1`, `a2` as 22 | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| clock_get |  | `a1` nanoseconds since boot (computed by the library; the kernel answers the number BAD_SYSCALL) | const |
+| debug_stat | `a0` debug (INSPECT), `a1` which, `a2`/`a3` for some selectors | `a1` the kernel counter or the selector's answer | capped(objects, frames, processes, user threads) + sliced(readings, 1) |
+| debug_write | `a0` debug (WRITE), `a1` ptr, `a2` len |  | capped(4096 bytes) + blocking(a page a pager owes) |
+| event_create | `a0` job (0: the caller's) | `a1` handle | capped(objects) + sliced(objects, 256) |
+| event_signal | `a0` event, `a1` clear, `a2` set |  | capped(user threads, queued bytes) |
+| exception_resume | `a0` exception (MANAGE), `a1` how |  | capped(jobs, objects) + sliced(threads, 16) |
+| futex_lock_pi | `a0` address, `a1` deadline |  | capped(user threads) + blocking(the lock, a page a pager owes) |
+| futex_unlock_pi | `a0` address |  | capped(user threads) + blocking(a page a pager owes) |
+| futex_wait | `a0` address, `a1` expected, `a2` deadline |  | capped(user threads) + blocking(the word, a page a pager owes) |
+| futex_wake | `a0` address, `a1` count | `a1` woken | capped(user threads) |
+| handle_close | `a0` handle |  | sliced(references, 256) + capped(objects, queued bytes) |
+| handle_duplicate | `a0` handle, `a1` rights | `a1` new handle | const |
+| handle_replace | `a0` handle, `a1` rights | `a1` new handle | capped(queued bytes) |
+| hart_info | `a0` resource, `a1` hart index | `a1` state | const |
+| hart_set_online | `a0` resource, `a1` hart index, `a2` 1 online or 0 offline |  | capped(user threads, IMSIC identities) + blocking(the hart's drain) |
+| interrupt_ack | `a0` interrupt | `a1` claims so far | capped(IMSIC identities) + blocking(the IOMMU's fence) |
+| interrupt_create | `a0` resource, `a1` source, `a2` job (0: the caller's) | `a1` handle | capped(objects, IMSIC identities) + sliced(objects, 256) |
+| job_create | `a0` parent job (MANAGE; the job charged), `a1` pointer to the limits record, `a2` its size in bytes (64 to 4096) | `a1` handle | capped(jobs, objects) |
+| job_exception_channel | `a0` job (MANAGE) | `a1` channel | capped(user threads, jobs) |
+| job_kill | `a0` job, `a1` exit code |  | sliced(processes, 1) + sliced(threads, 16) + sliced(handles, 256) |
+| job_set_limits | `a0` job (SET_LIMITS), `a1` pointer to the limits record, `a2` its size in bytes (64 to 4096) |  | const |
+| job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  | capped(user threads, jobs) |
+| memory_pressure_create | `a0` resource (MANAGE), `a1` job (0: the caller's) | `a1` handle | const |
+| resource_swap | `a0` root resource (MANAGE), `a1` job (0: the caller's) | `a1` handle | const |
+| job_set_nonpaged | `a0` swap resource (MANAGE), `a1` job (SET_LIMITS) |  | const |
+| swap_attach | `a0` swap resource (MANAGE), `a1` pager (MANAGE), `a2` window VMO (READ, WRITE), `a3` window pages, `a4` slots, `a5` scope job or 0 |  | capped(WINDOW_MAX, objects) |
+| swap_done | `a0` pager (MANAGE), `a1` window index, `a2` status |  | capped(WINDOW_MAX, user threads) |
+| object_get_info | `a0` handle (0: the calling thread, THREAD only), `a1` topic, `a2` buffer, `a3` its size in bytes | `a1` actual (bytes written), `a2` avail (the record's size) | capped(user threads, jobs, objects) |
+| object_signals | `a0` handle | `a1` the signal word | capped(queued bytes) |
+| object_wait | `a0` handle, `a1` mask, `a2` deadline | `a1` observed signals | capped(queued bytes) + blocking(the signals) |
+| pager_create | `a0` job (0: the caller's) | `a1` pager, `a2` the user end of its request channel | const |
+| pager_create_vmo | `a0` pager (MANAGE), `a1` key, `a2` bytes, `a3` flags (RESIZABLE or 0), `a4` job (0: the caller's) | `a1` VMO | const |
+| pager_fail | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` status |  | capped(MAX_PAGER_RANGE_PAGES, user threads) |
+| pager_query_dirty | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` buffer, `a5` entries | `a1` actual, `a2` avail | capped(MAX_PAGER_RANGE_PAGES, MAX_DIRTY_RANGES) + blocking(a page a pager owes) |
+| pager_supply | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length, `a4` source VMO (WRITE), `a5` source offset |  | capped(MAX_PAGER_RANGE_PAGES, processes, regions) |
+| pager_writeback_begin | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length | `a1` pages in transit | capped(MAX_PAGER_RANGE_PAGES, processes, regions) |
+| pager_writeback_done | `a0` pager (MANAGE), `a1` VMO, `a2` offset, `a3` length | `a1` pages made clean | capped(MAX_PAGER_RANGE_PAGES) |
+| port_bind | `a0` port, `a1` object, `a2` mask, `a3` key, `a4` flags |  | capped(queued bytes, objects) |
+| port_create | `a0` job (0: the caller's) | `a1` handle | capped(objects) + sliced(objects, 256) |
+| port_rearm | `a0` port, `a1` key |  | capped(queued bytes) |
+| port_unbind | `a0` port, `a1` key |  | capped(queued bytes) |
+| port_wait | `a0` port, `a1` deadline | `a1` key, `a2` observed (a library wrapper of `port_wait_many`; the kernel answers the number BAD_SYSCALL) | capped(queued bytes) + blocking(the port) |
+| port_wait_many | `a0` port, `a1` buffer, `a2` capacity, `a3` deadline | `a1` count | capped(PORT_PACKETS_MAX, queued bytes) + blocking(the port, a page a pager owes) |
+| process_clone_region | `a0` source process (CLONE_FROM), `a1` target process (MAP_INTO), `a2` vaddr, `a3` mode |  | sliced(pages, 32768) + capped(regions, frames, processes, FAMILY_MAX_VMOS) |
+| process_clone_handles | `a0` source process (CLONE_FROM), `a1` target process (START) |  | capped(CLONE_HANDLE_SLOTS) |
+| process_create |  | `a1` handle | capped(processes, jobs, objects) |
+| process_exception_channel | `a0` process (EXCEPTION) | `a1` channel | capped(user threads, jobs) |
+| process_exit | `a0` code | does not return | sliced(threads, 16) + sliced(handles, 256) + sliced(pages, 64) |
+| process_kill | `a0` process (KILL), `a1` code |  | sliced(handles, 256) + sliced(pages, 64) + sliced(threads, 16) |
+| process_map | `a0` process (MAP_INTO), `a1` vmo (MAP, READ; WRITE, EXECUTE), `a2` vaddr (0 with ANYWHERE), `a3` vmo_offset, `a4` length, `a5` flags (R 1, W 2, X 4, ANYWHERE 8) | `a1` the address, for ANYWHERE | sliced(pages, 32768) + sliced(entries, 2048) + capped(regions, frames, REPLACE_MAX_OLD) |
+| process_map_info | `a0` process, `a1` vaddr, `a2` buffer | `a1` the next region's base, or 0 | const |
+| process_protect | `a0` process (MAP_INTO), `a1` vaddr, `a2` length, `a3` flags |  | sliced(entries, 2048) + capped(regions) |
+| process_resume | `a0` process (SUSPEND) |  | sliced(threads, 16) |
+| process_self |  | `a1` handle | const |
+| process_start | `a0` process (START), `a1` pointer to the start record (`entry`, `sp`, `bootstrap` channel (0 with NO_BOOTSTRAP), `arg`, `features`), `a2` its size in bytes (40 to 4096) |  | capped(processes, jobs) |
+| process_suspend | `a0` process (SUSPEND) |  | capped(harts) |
+| process_unmap | `a0` process (MAP_INTO), `a1` vaddr, `a2` length |  | sliced(entries, 2048) + sliced(pages, 32768) + capped(regions) |
+| resource_dtb | `a0` resource, `a1` job (0: the caller's) | `a1` handle, `a2` length | capped(MAX_DTB_BYTES) |
+| socket_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
+| socket_read | `a0` socket, `a1` buffer, `a2` max | `a1` read | capped(SOCKET_BUFFER) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| socket_shutdown | `a0` socket |  | capped(user threads, queued bytes) |
+| socket_write | `a0` socket, `a1` bytes, `a2` length | `a1` written | capped(SOCKET_BUFFER, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| system_set_placement | `a0` resource, `a1` policy |  | const |
+| system_suspend | `a0` resource |  | const |
+| thread_exit | `a0` code | does not return | capped(MAX_STACK, user threads) + sliced(handles, 256) + sliced(pages, 64) |
+| thread_interrupt | `a0` thread (MANAGE) |  | const |
+| thread_read_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  | capped(the register file) |
+| thread_resume | `a0` thread (MANAGE) |  | const |
+| thread_set_sched | `a0` thread (0: the caller), `a1` priority 1-63, `a2` flags |  | capped(user threads) |
+| thread_spawn | `a0` process (THREADS), `a1` pointer to the spawn record, `a2` its size in bytes (56 to 4096) | `a1` handle (0 if detached), `a2` tid | capped(regions, user threads, processes, jobs) |
+| thread_suspend | `a0` thread (MANAGE) |  | const |
+| thread_write_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  | capped(the register file) |
+| thread_yield |  |  | const |
+| vmo_commit | `a0` vmo, `a1` offset, `a2` length |  | capped(MAX_COMMIT_PAGES) + blocking(a page a pager owes) |
+| vmo_create | `a0` bytes, `a1` job (0: the caller's), `a2` flags | `a1` handle | capped(objects) + sliced(blocks, 1) |
+| vmo_create_child | `a0` vmo, `a1` offset, `a2` bytes, `a3` job (0: the caller's), `a4` flags | `a1` handle | capped(frames, processes, regions, FAMILY_MAX_VMOS) |
+| vmo_create_dma_in | `a0` resource, `a1` pages, `a2` job (0: the caller's) | `a1` handle | capped(DMA pages) + sliced(pages, 64) |
+| iodomain_create | `a0` resource, `a1` device id, `a2` job (0: the caller's) | `a1` handle | sliced(records, 64) + blocking(the IOMMU's fence) |
+| iodomain_map | `a0` domain, `a1` vmo, `a2` vmo offset, `a3` pages, `a4` access (1 READ, 2 WRITE) | `a1` I/O address | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
+| iodomain_unmap | `a0` domain, `a1` I/O address, `a2` pages |  | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
+| iodomain_destroy | `a0` domain |  | capped(vectors) + sliced(pages, 64) + blocking(the IOMMU's fence) |
+| iodomain_fault_read | `a0` domain | `a1` cause \| direction << 16 \| dropped << 32, `a2` I/O address | const |
+| iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) | blocking(the IOMMU's fence) |
+| interrupt_deliver_here | `a0` interrupt |  | blocking(the IOMMU's fence) |
+| vmo_create_physical | `a0` resource, `a1` physical address, `a2` bytes, `a3` job (0: the caller's) | `a1` handle | capped(MAX_PHYSICAL_PAGES) |
+| vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) |
+| vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  | capped(MAX_MSG_BYTES) + blocking(a page a pager owes) |
+| vmo_set_size | `a0` vmo, `a1` bytes |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) |
+| vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  | capped(MAX_MSG_BYTES) + blocking(a page a pager owes) |
+| abi_version | | `a1` the ABI major (18), `a2` the ABI minor (0), read from the data page | const |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
-### Execution model of a syscall (S3b)
+### Execution model of a syscall (KW1)
 
-A syscall runs with interrupts off on the calling thread's kernel stack, so the timer never
-preempts it. It is atomic with respect to every other thread **except at its documented
-blocking and wake-up points**: `object_wait`, `channel_call` and the wake-up that follows any
-call that can change a signal may switch to another thread in the middle of the call (the
-kernel never keeps a reference to shared state across such a point). That keeps S3b simple and is *not* a promise for later: S5 (SMP) replaces
-it with locks, and long syscalls (a 64 KiB message copy, the object sweep) are a latency
-cost the real-time band will feel. The kernel does not touch the user's `sp`, `gp` or `tp`
-(it has its own stack and uses no thread pointer); S5 must reload `gp`/`tp` on entry.
-Handles are full 64-bit registers (a value that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks,
-`txid`) must fit in 32 bits: a value with higher bits set is ACCESS_DENIED (rights) or INVALID_ARGS (a signal mask or `txid`), never
-silently truncated.
+A syscall runs on the calling thread's kernel stack with interrupts off. Its work is a series of **critical sections**, each under the locks it needs (the
+object lock, an address space's lock, the memory locks: INVARIANTS, the lock order), with **no lock held between two of them**. The end of an outermost
+section commits the wakes it made and is a switch point for a switch a wake asked for (X7), but it takes no interrupt: it is not a preemption point.
+
+**Preemption points.** There are two: `irq::window()` (T206: between two sections, with no lock held, interrupts are taken for a moment; a trap taken
+there only records `need_resched`, and the window's own switch point makes the switch, X7) and the return to user mode. `debug_stat` 300 reads how many
+windows the calling thread's last call passed (AC6).
+
+**KW1 (INVARIANTS, AC6, OD261): every call does a bounded amount of work between two preemption points, bounded by a kernel constant, not by an
+argument.** A kernel constant is a fixed limit (an `abi::limits` constant or a kernel one, such as `MAX_MSG_BYTES`, `RANGE_STEP` or `TABLE_CHUNK_PAGES`)
+or a system-wide figure the boot fixes from the machine and no caller chooses: the backstops of "Limits" (objects, user threads, processes, jobs,
+queued bytes, regions per address space), the jobs a tree may hold (`MAX_JOBS`), the harts, the IMSIC identities, and the machine's frames (a walk of
+what a VMO's index **holds**, or of what is **mapped**, is bounded by the frames there are, never by the length an argument names). Work proportional to
+an argument (a length, a count, a range) is capped by a documented limit that keeps it under the constant, or done in slices with a preemption point
+between slices. A slice that a concurrent call can invalidate either restarts inside the kernel a bounded number of times (a large mapping eight times,
+a REPLACE's clearing nine) or returns **RETRY** with nothing changed. A blocking call blocks only at its documented points.
+
+**The work column** of the table above gives every call its class, made of these forms joined by ` + ` (`scripts/check_docs.py`, `check_work_classes`,
+refuses a call of `abi::syscall::TABLE` without one, or a class of another form):
+
+- `const`: constant work;
+- `capped(<limit>)`: bounded by the named limits (a capped argument, or a backstop the call walks at most once: `capped(user threads)` is a walk of at
+  most every live thread, one section);
+- `sliced(<unit>, <N>)`: a preemption point after every `N` units at most (`sliced(pages, 64)`: a batch of 64 pages a section);
+- `blocking(<points>)`: the places the call may sleep (a wait on signals, a futex word, a reply, a page a pager owes, an IOMMU fence); the time asleep
+  is not work.
+
+**Checked by** one suite test per sliced class, `<call>_takes_windows_in_slices` (a call with a large argument, and at least `units / N - 1` windows
+read with `debug_stat` 300; each mutation-checked by removing its path's window): `vmo_decommit`, `process_map`, `process_map` with REPLACE,
+`process_protect`, `process_unmap`, `vmo_create` (LARGE), `channel_write`, `channel_read`, `handle_close`, `process_kill`, `process_resume`, `job_kill`
+and `iodomain_map` (with `vmo_create_dma_in` and `iodomain_unmap`). The wall-clock bound is B1's, held by the owner's latency-trace soak
+(`make os-latency`), not by these counts. A capped call whose cap is an argument limit has a `ksys` test that the cap's error comes before any effect
+(`process_clone_handles`, `vmo_create_physical`, the pager range calls, `port_bind`'s system-wide budget).
+
+**Loops that go round again.** Two loops of a call can go round for as long as other threads keep winning, with a preemption point every pass: a read
+whose claimed message (or bytes) another reader took reads again (OD161), and the payment of the releases a close left owed (`release_step`) pays the
+registry's whole owed list, which other closes add to. Each pass is bounded, and each pass the call loses is another call's progress (a message taken, a
+release paid), as in a lock-free retry; neither returns RETRY, since nothing about the call itself is in the way.
+
+**A kill's wakes.** A kill (and a resume) marks the process in one section, then wakes its threads 16 at a time with a preemption point between batches
+(KW1): a thread that sleeps between two batches sees the mark first, so none is missed, but the killer's own priority decides how soon the last batch
+is woken (`process_kill`, `job_kill`).
+
+**What stays atomic on purpose.** Some walks bounded by a backstop are one section because slicing them would let another thread see a half-made
+state an invariant forbids: `job_set_sched`'s clamp of every thread of the job and below it (PR1: no thread is above its job's maximum at any moment),
+the reachability sweep's start and a teardown's final section (SW1), the commit of the wakes a section made (C3b, W1').
+
+The kernel does not touch the user's `sp`, `gp` or `tp` (it has its own stack and uses no thread pointer). Handles are full 64-bit registers (a value
+that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks, `txid`) must fit in 32 bits: a value with higher bits
+set is ACCESS_DENIED (rights) or INVALID_ARGS (a signal mask or `txid`), never silently truncated.
 
 ### Copying from and to user memory
 
@@ -298,7 +431,7 @@ touches memory, whatever the pointer. A call that fails on a pointer changes not
 
 What a copy reports when the walk cannot make a page available (OD161; `kcore::usercopy::fault_status`, checked against this table by
 `kcore/tests/usercopy_status.rs`). A bad address reports the status the caller would have met touching the memory itself; NO_MEMORY is only
-real exhaustion of the machine, QUOTA only a job at its limit (OD188); SHOULD_WAIT only a page a pager owes (see `pager_create_vmo`):
+real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY only a page a pager owed, which the kernel has waited for before the call returns (see `pager_create_vmo`; AC6):
 
 | What the walk found | Status |
 |---|---|
@@ -308,7 +441,7 @@ real exhaustion of the machine, QUOTA only a job at its limit (OD188); SHOULD_WA
 | `MapFailed`: the page table refused the mapping for a reason other than memory | INVALID_ARGS |
 | `NoMemory`: no frame for a commit or a copy-on-write copy, or for a page-table frame (committed memory always has its frame: OD192, so only a kernel allocation outside the commit, or a test machine below its commit limit, meets this) | NO_MEMORY |
 | `Quota`: the job of the VMO (or a job above it) is at its page or kernel-byte limit (OD188) | QUOTA |
-| `NeedPager`: a page of a pager's VMO that nobody has supplied | SHOULD_WAIT |
+| `NeedPager`: a page of a pager's VMO that nobody has supplied (the kernel waits for it before the call returns) | RETRY |
 | `Uncommitted`: a page of a RESERVE VMO that `vmo_commit` has not committed (OD192) | INVALID_ARGS |
 
 **Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
@@ -328,6 +461,11 @@ were by a thread that had been woken without being satisfied (a *spurious wake*)
 were woken; 3 device interrupts taken on the AIA, 4 how many of those on a hart other than the boot hart, 5 how many on a hart they were not aimed at (always 0). 6 the `time` counter (10 MHz on QEMU `virt`: the benchmarks' clock), 7 whether the kernel command line has `bench=full` (1) or not (0), 13 which part of the suite the kernel line asks for (0 all, 1 `shard=a`, 2 `shard=b`; the smoke tier runs the two as parallel boots, OD121). 15 the host ports of the harness's test fixtures for this boot (`hostports=<tcp>,<dns>,<http>` on the kernel line, T195), packed as `tcp | dns << 16 | http << 32`, or 0 when the line names none (`kcore::testlog::host_ports`). Any other index reads 0. The counters only grow. They exist to measure the wake path
 (roadmap slice W): today a bystander blocked on an unrelated object is woken and goes back to sleep after
 nearly every syscall.
+
+`which` 300 (AC6, KW1): the `irq::window()` passes (preemption points) of the calling thread's **last system call before this one**: the count is the
+thread's own, reset as each call enters and kept as it ends, and carried across a switch, so another thread's calls and a move to another hart do not
+change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
+`<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
 `which` 140 to 144 (IOMMU4, IOMMU-SPEC 8): 140 the device messages taken on an interrupt identity with no route (always 0: IO12; the kernel
 prints the first one), 141 the free identities of every hart's IMSIC file together, 142 the highest identity a device message has been taken on,
@@ -412,17 +550,13 @@ check wants 146 and 149 at zero.
 
 ### debug_write(debug, ptr, len) -> status
 
-Sends bytes to the serial console. Rights: WRITE on a **debug resource** handle (HD4: the process the kernel starts gets one from `debug_root`, and hands a duplicate on in its startup message (`Role::Debug`) to the trusted services it starts; the launcher does not pass one to the programs it starts for clients. A program without one is refused (BAD_HANDLE, WRONG_TYPE for another kind, ACCESS_DENIED without WRITE) and prints nothing, so it can no longer forge a `##TEST` line; real processes have a console channel). Output is shown a line at a time: every call is flushed when it ends (a call that does not finish with a newline gets one), lines are cut at 512 bytes, and non-printable bytes are shown as `.`. A line that starts with `##` is prefixed `user: ` unless it is a well-formed `##TEST name PASS|FAIL` result (which the boot-time suite uses), so user code cannot forge the kernel's verdict lines.
+Sends bytes to the serial console. Rights: WRITE on a **debug resource** handle (HD4: the kernel gives `init` and its test harness one in their startup message (`Role::Debug`, AC1: no call makes one), and `init` hands a duplicate on in the startup message (`Role::Debug`) to the trusted services it starts; the launcher does not pass one to the programs it starts for clients. A program without one is refused (BAD_HANDLE, WRONG_TYPE for another kind, ACCESS_DENIED without WRITE) and prints nothing, so it can no longer forge a `##TEST` line; real processes have a console channel). Output is shown a line at a time: every call is flushed when it ends (a call that does not finish with a newline gets one), lines are cut at 512 bytes, and non-printable bytes are shown as `.`. A line that starts with `##` is prefixed `user: ` unless it is a well-formed `##TEST name PASS|FAIL` result (which the boot-time suite uses), so user code cannot forge the kernel's verdict lines.
 Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG (len over 4096); INVALID_ARGS (bad pointer). Tests: `debug_calls_need_a_debug_resource`, `debug_write_pointer_rules`.
 
-### debug_root() -> debug
-
-The debug resource (HD4): a new object of kind debug, with a handle carrying DUPLICATE, TRANSFER, WRITE and INSPECT. Only a privileged process (the one the kernel starts) may ask: ACCESS_DENIED otherwise; NO_MEMORY; QUOTA (the handle table, the job's objects). Test: `the_root_handles_are_for_privileged_processes_only` (`ksys/tests/proc_calls.rs`), `debug_calls_need_a_debug_resource`.
-
-### memory_pressure_create(resource) -> status, pressure
+### memory_pressure_create(resource, job) -> status, pressure
 
 A **memory-pressure object** (T320, KERNEL-V1-SPEC 3.5, 3.6 and 4.7 as amended 2026-12-01, OD236 (4): NT's memory resource notification, whose precedent
-OD239 keeps for the memory subsystem). `resource` is a root resource handle with MANAGE (the holder of the root resource's line); the handle returned carries
+OD239 keeps for the memory subsystem). `resource` is a root resource handle with MANAGE (the holder of the root resource's line); `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). the handle returned carries
 **WAIT, DUPLICATE and TRANSFER** and nothing else (it cannot signal, inspect or manage anything: the level is the kernel's). The object has one signal word:
 **exactly one** of `PRESSURE_NORMAL` (bit 9), `PRESSURE_LOW` (10), `PRESSURE_CRITICAL` (11), the level the machine's free memory is at. It is a *level*, never
 an edge: a waiter that wants to be told of a change waits for the levels other than the one it saw (`object_wait` returns the observed word), and a level that
@@ -437,16 +571,16 @@ reaches the mark and a quarter of it more, CRITICAL likewise (at least one page 
 credit and change of the limit (`Jobs`, under the lock the change holds) and the leaf allocator at every change of its free count: one store, and no lock beyond the
 ones those paths already hold (INVARIANTS LN1). The object's signals follow at the **next wake commit** (`commit_wake`, after every call and wherever a signal can
 change), which takes only the object lock and reads the cell: a change moves every object once, and a level that came and went between two commits is not seen. A
-new object starts at the level the other objects show (the cell's `shown` word, set by the commit), so the next commit's comparison is exact. `debug_stat` 280 to 286 read the level, its four marks, the available memory and the number of changes. **Reclaim of a pager's clean pages (T321, OD251, INVARIANTS PG3).** The kernel drops clean pages of pagers' VMOs (not dirty, not in transit, not LARGE) to give the machine its memory back, NT's standby list: every mapping of a page is removed and every hart drops it before the frame is freed, the pager VMO's job is credited, and the next touch of the page asks the pager as for a page that was never supplied (`vmo_decommit`'s path for a pager's VMO, V4 not applying). A mapped page is **aged** first: the accessed flag of its leaves is cleared (a downgrade, one shootdown for each space that changed), a later use takes a page fault that only sets the flag again (nothing is fetched or mapped; the page counts as used), and a page whose flag is set when the sweep comes to take it stays. **When:** a `vmo_create` (not LARGE), `vmo_commit`, `vmo_create_child` or `vmo_set_size` that the machine refuses (NO_MEMORY; QUOTA never reclaims) runs one reclaim pass, sized from the request less the memory available, bounded at 4096 pages, and **is tried once more** if the pass dropped a page, so a machine whose memory is held by cache does not answer NO_MEMORY while the cache could have been given back; a page fault that found no memory does the same; and an idle hart takes a batch (up to 16 leaves of a page index looked at, eight pages wanted, a run of up to 64 pages dropped at a time) while the pressure level is LOW or worse, and **backs off** when a batch dropped nothing (the pages were aged or are in use): no idle hart takes another until 20 ms have passed, the wait doubling with each such batch up to a second, and a batch that drops a page clears it; a refused commit's pass is never delayed by it. A drop makes the VMO busy while it runs (as `vmo_decommit` does, but with no caller: it is not preempted in the middle), so a `pager_supply`, `vmo_create_child` or `process_map` that meets it answers SHOULD_WAIT for that moment. **Pinned frames and NONPAGED jobs are never victims** (T323, OD253, INVARIANTS PIN1 and PIN3): the sweep skips every VMO charged to a NONPAGED job (`job_set_nonpaged`), and the drop's take step keeps a page whose frame is pinned. **A page out on swap** (T323, T324: the page index holds "out on swap at slot n" in place of a frame, `kcore::pagemap`) is committed and is not a frame, so an access never maps or reads a zero page in its place: it is a page of a pager, the **swap area**'s (`swap_attach`), that nobody has supplied. A page fault or a kernel copy through a user pointer, and `vmo_read`, `vmo_write` and `vmo_commit` of it, post the same need a pager's VMO does (`NeedPager`: SHOULD_WAIT, the call tried again by the kernel once the page is back) and wait for the read-back; if the area is gone (its swap service died) the page's read fails like a page whose pager has died (PEER_CLOSED for a read or a write through `vmo_read` and `vmo_write`, a fatal fault for a mapping), and nothing else fails. A decommit of it gives the page back as zeros with its charge and its slot. `debug_stat` 287 to 291 read, since boot, the pages dropped, the refaults of aged pages (the Svade fault above), the pages aged, the reclaim passes begun and the victims kept for a flag set. `debug_stat` 292 to 299 (T324) read, since boot, the pages written out to swap and acknowledged, the pages read back, the write-outs given up (the page was used, written or moved while it was written, or the write failed), the reads that failed, the slots in use (the pages on swap and the writes in flight), the pages on swap by a count of every page index, the writes in flight, and J6's swap identity (the slots in use less the pages on swap and the writes in flight: 0 **at rest**, and off by the pages in motion in a reading made while pages move).
-The kernel only reports: there is no killer, and what is done about LOW and CRITICAL is a user service's, `memd` (T322, OD252, INVARIANTS MD1): it holds the one pressure object, sends a trim notice to the pagers that registered with it (`fsd` trims its page cache to what the notice allows) at LOW and CRITICAL, and at CRITICAL, after a grace time, ends one **marked** job (`job_kill`) and waits for the level to leave CRITICAL (or a settle time) before the next. Nothing is marked unless `init`'s manifest says so (`oom=kill:programs`). `free` and `/proc/meminfo` show a session's commit (`job_info` 2), its cache (what its pagers reported) and swap (0 until T325).
+new object starts at the level the other objects show (the cell's `shown` word, set by the commit), so the next commit's comparison is exact. `debug_stat` 280 to 286 read the level, its four marks, the available memory and the number of changes. **Reclaim of a pager's clean pages (T321, OD251, INVARIANTS PG3).** The kernel drops clean pages of pagers' VMOs (not dirty, not in transit, not LARGE) to give the machine its memory back, NT's standby list: every mapping of a page is removed and every hart drops it before the frame is freed, the pager VMO's job is credited, and the next touch of the page asks the pager as for a page that was never supplied (`vmo_decommit`'s path for a pager's VMO, V4 not applying). A mapped page is **aged** first: the accessed flag of its leaves is cleared (a downgrade, one shootdown for each space that changed), a later use takes a page fault that only sets the flag again (nothing is fetched or mapped; the page counts as used), and a page whose flag is set when the sweep comes to take it stays. **When:** a `vmo_create` (not LARGE), `vmo_commit`, `vmo_create_child` or `vmo_set_size` that the machine refuses (NO_MEMORY; QUOTA never reclaims) runs one reclaim pass, sized from the request less the memory available, bounded at 4096 pages, and **is tried once more** if the pass dropped a page, so a machine whose memory is held by cache does not answer NO_MEMORY while the cache could have been given back; a page fault that found no memory does the same; and an idle hart takes a batch (up to 16 leaves of a page index looked at, eight pages wanted, a run of up to 64 pages dropped at a time) while the pressure level is LOW or worse, and **backs off** when a batch dropped nothing (the pages were aged or are in use): no idle hart takes another until 20 ms have passed, the wait doubling with each such batch up to a second, and a batch that drops a page clears it; a refused commit's pass is never delayed by it. A drop makes the VMO busy while it runs (as `vmo_decommit` does, but with no caller: it is not preempted in the middle), so a `pager_supply`, `vmo_create_child` or `process_map` that meets it answers RETRY for that moment. **Pinned frames and NONPAGED jobs are never victims** (T323, OD253, INVARIANTS PIN1 and PIN3): the sweep skips every VMO charged to a NONPAGED job (`job_set_nonpaged`), and the drop's take step keeps a page whose frame is pinned. **A page out on swap** (T323, T324: the page index holds "out on swap at slot n" in place of a frame, `kcore::pagemap`) is committed and is not a frame, so an access never maps or reads a zero page in its place: it is a page of a pager, the **swap area**'s (`swap_attach`), that nobody has supplied. A page fault or a kernel copy through a user pointer, and `vmo_read`, `vmo_write` and `vmo_commit` of it, post the same need a pager's VMO does (`NeedPager`: RETRY once the kernel has waited for the page to be back) and wait for the read-back; if the area is gone (its swap service died) the page's read fails like a page whose pager has died (PEER_CLOSED for a read or a write through `vmo_read` and `vmo_write`, a fatal fault for a mapping), and nothing else fails. A decommit of it gives the page back as zeros with its charge and its slot. `debug_stat` 287 to 291 read, since boot, the pages dropped, the refaults of aged pages (the Svade fault above), the pages aged, the reclaim passes begun and the victims kept for a flag set. `debug_stat` 292 to 299 (T324) read, since boot, the pages written out to swap and acknowledged, the pages read back, the write-outs given up (the page was used, written or moved while it was written, or the write failed), the reads that failed, the slots in use (the pages on swap and the writes in flight), the pages on swap by a count of every page index, the writes in flight, and J6's swap identity (the slots in use less the pages on swap and the writes in flight: 0 **at rest**, and off by the pages in motion in a reading made while pages move).
+The kernel only reports: there is no killer, and what is done about LOW and CRITICAL is a user service's, `memd` (T322, OD252, INVARIANTS MD1): it holds the one pressure object, sends a trim notice to the pagers that registered with it (`fsd` trims its page cache to what the notice allows) at LOW and CRITICAL, and at CRITICAL, after a grace time, ends one **marked** job (`job_kill`) and waits for the level to leave CRITICAL (or a settle time) before the next. Nothing is marked unless `init`'s manifest says so (`oom=kill:programs`). `free` and `/proc/meminfo` show a session's commit (the JOB topic's `pages_used`), its cache (what its pagers reported) and swap (0 until T325).
 
-Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource); ACCESS_DENIED (no MANAGE); QUOTA (the job's objects or the handle table); NO_MEMORY (the registry
+Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource; then `job`); ACCESS_DENIED (no MANAGE; then `job` without MANAGE, or a creation policy that denies pressure objects); QUOTA (the named job's objects or the handle table); NO_MEMORY (the registry
 or the table is out of room). A refused call changes nothing. Tests: `pressure_rises_and_falls_with_the_commit`, `pressure_needs_the_resource`
 (`init`), `memory_pressure_create_needs_the_resource_and_the_object_shows_the_level` (`ksys/tests/proc_calls.rs`), `kcore/tests/pressure_model.rs`.
 
-### resource_swap(resource) -> status, swap
+### resource_swap(resource, job) -> status, swap
 
-The **swap resource** (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01, OD253): a new object of kind swap, derived from the root resource the way a narrower grant is derived from a wider one, so that the right to mark a job NONPAGED (`job_set_nonpaged`) and to be the swap service is not the whole of the root resource. `resource` is a root resource handle with MANAGE; the handle returned carries the resource rights (DUPLICATE, TRANSFER, MANAGE). The swap resource derives nothing and is no root resource: `resource_swap`, `memory_pressure_create` and every other call that wants the root resource refuse it as WRONG_TYPE. Any number may be made (each is an ordinary object of the caller's job and counts against its object limit). Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource, the swap resource included); ACCESS_DENIED (no MANAGE); QUOTA (the job's objects or the handle table); NO_MEMORY. A refused call changes nothing. Tests: `a_nonpaged_job_needs_the_swap_resource` (`init`), `resource_swap_needs_the_root_resource_and_makes_a_narrower_one` (`ksys/tests/proc_calls.rs`).
+The **swap resource** (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01, OD253): a new object of kind swap, derived from the root resource the way a narrower grant is derived from a wider one, so that the right to mark a job NONPAGED (`job_set_nonpaged`) and to be the swap service is not the whole of the root resource. `resource` is a root resource handle with MANAGE; `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). The handle returned carries the resource rights (DUPLICATE, TRANSFER, MANAGE). The swap resource derives nothing and is no root resource: `resource_swap`, `memory_pressure_create` and every other call that wants the root resource refuse it as WRONG_TYPE. Any number may be made (each is an ordinary object of the named job and counts against its object limit; a creation policy has no bit for a resource, so none denies it). Errors, in order: BAD_HANDLE; WRONG_TYPE (not the root resource, the swap resource included; then `job`); ACCESS_DENIED (no MANAGE; then `job` without MANAGE); QUOTA (the job's objects or the handle table); NO_MEMORY. A refused call changes nothing. Tests: `a_nonpaged_job_needs_the_swap_resource` (`init`), `resource_swap_needs_the_root_resource_and_makes_a_narrower_one` (`ksys/tests/proc_calls.rs`).
 
 ### process_exit(code) -> does not return
 
@@ -462,13 +596,44 @@ library `rt` offers millisecond conveniences, `clock_get()` and deadlines in ms,
 
 ## Waiting, calling and the bootstrap handle (S3c-1)
 
-### object_info(handle) -> status, koid, peer_koid
+### object_get_info(handle, topic, buffer, size) -> status, actual, avail
 
-The identity of the object a handle names (`koid`: unique among live objects, never reused) and
-of its peer (`peer_koid`; 0 for an object with no peer, or whose peer is gone). No right is
-needed. It lets a server see that two handles it holds are the two ends of one channel (a client
-can hand a server both ends of a channel it made, so that neither end ever sees PEER_CLOSED).
-Errors: BAD_HANDLE. Tests: `object_info_names_objects_and_peers`.
+The one introspection call (AC5, P7, OD260; Zircon's `zx_object_get_info`): what the kernel knows of the object a handle names, as the record of a
+**topic**. Each record is a list of little-endian 64-bit words (`abi::info`, one struct per topic). The kernel builds the record whole, then writes its
+first `min(size, record)` bytes at `buffer`; `actual` (`a1`) is the bytes written and `avail` (`a2`) the record's size. **A shorter buffer gets a
+prefix**: the convention of the versioned input records ("Versioned records", AC3) in the other direction, so a program built against an older, shorter
+record reads the fields it knows, and a topic's record only grows at its end (a minor bump: new fields, new topics). A size of 0 writes nothing and never
+looks at the pointer: it asks for `avail`. Reading charges nothing (J1).
+
+**Rights: HANDLE_BASIC needs no right; every other topic needs INSPECT** (INVARIANTS H8). INSPECT is in the default rights of every kind that has a topic
+of its own (AC2). **Handle 0 names the calling thread, for the THREAD topic only** (no right: the caller's own; libc's `CLOCK_THREAD_CPUTIME_ID`); for
+any other topic 0 is no handle (BAD_HANDLE), as everywhere (H5).
+
+The topics (`abi::info`; the word order is the record's):
+
+| Topic | Kind | Record (words, in order) | Bytes |
+|---|---|---|---|
+| HANDLE_BASIC (0) | any | `koid` (the object's kernel id: unique among live objects, never reused); `peer_koid` (the other end of a channel or socket; 0 for an object with no peer, or whose peer is gone); `kind` (`abi::info::kind`: 1 channel, 2 event, 3 VMO, 4 process, 5 thread, 6 exception, 7 pager, 8 socket, 9 port, 10 job, 11 interrupt, 12 resource, 13 device domain, 14 debug, 15 pressure, 16 swap); `rights` (the handle's) | 32 |
+| VMO (1) | VMO | `size` (bytes, whole pages); `flags` (the `vmo_create` flags it has: RESIZABLE 1, RESERVE 2, LARGE 4); `committed_pages` (the pages committed in the VMO itself, not those a child sees through an ancestor: a count the store keeps, so reading it walks nothing) | 24 |
+| PROCESS (2) | process | `state` (`abi::info::state`: 0 NEW, made and not started; 1 RUNNING; 2 SUSPENDED, stopped by `process_suspend`; 3 ENDED, TERMINATED); `exit_code` (sign-extended, `-1000 - kind` after a fault; 0 until ENDED); `cpu_ns` (the CPU nanoseconds its threads have run, the ended ones and the live ones; the total once it has ended) | 24 |
+| THREAD (3) | thread | `state` (1 RUNNING, 2 SUSPENDED by `thread_suspend`, 3 ENDED); `exit_code` (sign-extended; 0 until ENDED; a fault ends the process, and the thread's code is the process's); `cpu_ns` (works while it runs; the total once it has ended); `tid` (the kernel thread id, what a PI futex word holds); `base_priority`, `effective_priority` (the base raised by what is donated to it, L23) and `sched_flags` (`thread_set_sched`'s; bit 0 round robin), each 0 once it has ended | 56 |
+| JOB (4) | job | for each of processes, threads, pages, jobs (below it, at any depth), objects, IPC bytes, kernel bytes and large pages, the usage (the job and everything below it) then the limit (the job's own; for kernel bytes the one in force, its own or the derived default; `u64::MAX` none): 16 words; then `max_prio`, `rt_budget` (ns per 100 ms window) and `cpu_weight` (`job_set_sched`); `processors` (the online harts: there is no affinity, UV6); `rt_used` (the nanoseconds its own threads ran at a real-time base priority in the current 100 ms window, SCHED-SMP-SPEC 4.5; the windows are aligned to multiples of 100 ms since boot); `cpu_ns` (the nanoseconds run by the threads of the job and of the jobs below it since each was created; the root job also holds the kernel's own threads; a job that has been freed is no longer counted); `regions_limit` (the regions one address space of its processes may hold: effective, at most `MAX_REGIONS`, PL8); `io_pages_used`, `io_pages_limit`, `io_vectors_used`, `io_vectors_limit` (the I/O-mapped pages and the interrupt vectors of the device domains of the job and of those below it, and the effective limit, the smallest along the ancestors, IOMMU-SPEC 5.3); `nonpaged` (1 if it or an ancestor has the NONPAGED flag, T323) and `nonpaged_own` (1 if the flag is its own); `deny_own` and `deny_effective` (the creation policy, `abi::deny`, AC4: its own mask, and its own OR every ancestor's) | 248 |
+
+**The JOB topic settles first:** the credits of objects destroyed since the last charge are applied before it is read (`settle`, T308), so a reading taken
+after the event a credit follows (a process's TERMINATED, a job's NO_PROCESSES, the return of the call that closed the last handle) is exact; and the
+calling hart's running time is charged before any CPU figure is read (THREAD, PROCESS and JOB), so the caller's own time is up to date. Gathering it is
+bounded: the ledger's counters, walks of the job's ancestors (the depth of the tree), and one pass over the live jobs for the subtree's CPU time (AC6
+names it).
+
+Errors, in order: BAD_HANDLE (the handle; 0 for any topic but THREAD); INVALID_ARGS (a topic the kernel does not know: `topic` at or above
+`abi::info::TOPICS`); WRONG_TYPE (a topic of another kind: VMO, PROCESS, THREAD or JOB on a handle of another kind; HANDLE_BASIC fits every kind);
+ACCESS_DENIED (no INSPECT, for every topic but HANDLE_BASIC); NO_MEMORY (the PROCESS topic, or THREAD on a handle: no memory for the kernel's list of the live
+threads' times); then the copy: a bad pointer anywhere in the `actual` bytes is INVALID_ARGS with **nothing written** (every page is checked before the first
+byte is written), and a copy that cannot make a page available reports the status of "Copying from and to user memory" (OD161). The record is built
+before the copy, and a refused call writes nothing. Tests: `ksys/tests/info_calls.rs` (every kind and topic: the fields against the object's state,
+the rights, WRONG_TYPE, an unknown topic, every prefix, a bad pointer, handle 0; mutation-checked), `ksys/tests/allocfail.rs` (`object_get_info`),
+`object_get_info_topics` (suite; the koids of HANDLE_BASIC, the CPU time of THREAD and PROCESS and the JOB topic's real-time and CPU figures moved
+there from the tests of the calls it replaced), `abi-conformance` (the same checks for each kind and topic).
 
 ### object_wait(handle, mask, deadline) -> status, observed
 
@@ -542,9 +707,9 @@ A **VMO** (memory object) is a lazily committed run of pages (1 page up to the u
 limits are the job's page quota and the memory there is, not a constant), zero until written, that can be read and written by handle and mapped into
 processes. Rights: DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP. A **process** object
 is a handle to an address space, a handle table and (once started) a thread. Rights:
-DUPLICATE, TRANSFER, MANAGE (map, start, create threads), KILL, INSPECT (exit code), WAIT. A process raises
+DUPLICATE, TRANSFER, INSPECT (exit code), WAIT and the process rights (START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION, CLONE_FROM; no MANAGE, AC2). A process raises
 the signal **TERMINATED** (bit 3) when it has ended: after its last thread has gone, its handles are closed (and what they alone held is released), its memory
-is freed and its job has been credited for all of it (T308), so a reading of the job (`job_info`) taken once TERMINATED is seen is exact, but
+is freed and its job has been credited for all of it (T308), so a reading of the job (the JOB topic of `object_get_info`) taken once TERMINATED is seen is exact, but
 for the process object itself (its object count and kernel bytes), which a handle to it keeps until that handle is closed. **Closing the last handle to a process
 kills it** (so a creator that drops its handle cannot leave an unmanageable process behind);
 closing the last handle to a VMO frees it once nothing maps it.
@@ -552,8 +717,8 @@ closing the last handle to a VMO frees it once nothing maps it.
 ### vmo_create(bytes, job, flags) -> status, handle
 
 New zero-filled VMO, **charged to a job for its whole size when it is made** (OD192, T297): `job` is
-a job handle with MANAGE, or 0 for the caller's own job. The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 780 bytes, its 64 slots at their size class and its share of the index's chunks), and the machine's commit is charged the kernel heap's frames for those leaves (OD228: `kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, kept by the heap as headroom only a build of a promised leaf takes; a commit with no room for them is NO_MEMORY), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); bit 2 `LARGE` makes a **large-page VMO** (T318, OD235 (6), NT's `MEM_LARGE_PAGES`; ABI version 8; see below); any other bit is INVALID_ARGS. The handle carries the VMO rights (DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP, RESIZE; a LARGE VMO's handle has no RESIZE), and **COMMIT only for a RESERVE VMO** (OD213 (6), T307: RESERVE is the opt-in, since committing an ordinary VMO spends nobody's quota; the right to charge a job by committing is the RESERVE creator's, to narrow away before handing the VMO on). The size is in bytes, rounded up to whole pages (`vmo_get_size` returns the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
-above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. **LARGE** (T318): `bytes` must be a whole number of 2 MiB blocks (`abi::vmo_flags::LARGE_BLOCK_BYTES`) and LARGE comes alone (not with RESIZABLE or RESERVE): INVALID_ARGS otherwise. Every block is committed **at the call**, as 512 physically contiguous frames aligned to 2 MiB taken from the allocator, zeroed and entered in the VMO's index (the call takes them a block at a time, with the locks let go between blocks, so it is not an atomic step for the machine, but the VMO is not reachable until it is whole); the VMO is charged whole as an ordinary one is (its pages, its index leaves) and its pages are also counted as the job's **large pages** (`job_info` 14), which the job and every ancestor may hold only up to their `large_pages` limit (the eighth word of the limits record: `u64::MAX` none of its own, 0 none allowed; the grant NT makes with `SeLockMemoryPrivilege`): QUOTA when that limit is spent; NO_MEMORY when the allocator has no aligned block (large pages need contiguous memory, and a machine that has run a while may have none: NT's `MEM_LARGE_PAGES` fails the same way), with every block taken so far given back and nothing charged. A LARGE VMO is never reclaimed or swapped, has no child (`vmo_create_child` refuses it), is never resized or decommitted (it is not RESIZABLE and its handle has no RESIZE: `vmo_set_size` and `vmo_decommit` refuse it, see their entries), and is not a pager's, device or DMA VMO. A mapping of it uses 2 MiB leaves (`process_map`, below). The machine's commit limit is its RAM less the kernel's own reserve, which is outside the ledger: since T255 (OD216) the kernel's heap, the IOMMU's frames and the kernel-stack slots are charged against the commit as the kernel's own, and the reserve is only what the commit cannot cover (the stack window's page tables, the harts' frame caches and the class-N reserve the heap draws on for what must not fail, OD223, sized from the harts and the user-thread backstop: `debug_stat` 236 and 240), so a user's commit can be refused (NO_MEMORY) by the kernel's own use, and the kernel's heap by the users'. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`; LARGE: `kcore/tests/large_vmo.rs`, `vmo_create_large_rows` and `a_jobs_large_page_limit_is_the_eighth_word` (`ksys/tests/vmo_calls.rs`), `a_large_vmo_maps_with_no_level_zero_tables`, `a_large_vmo_refuses_children_and_partial_protect` and `a_jobs_large_page_limit_refuses_one_more` in `init`.
+a job handle with MANAGE, or 0 for the caller's own job (a creation policy that denies VMOs there is ACCESS_DENIED, after the handle checks). The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 780 bytes, its 64 slots at their size class and its share of the index's chunks), and the machine's commit is charged the kernel heap's frames for those leaves (OD228: `kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, kept by the heap as headroom only a build of a promised leaf takes; a commit with no room for them is NO_MEMORY), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); bit 2 `LARGE` makes a **large-page VMO** (T318, OD235 (6), NT's `MEM_LARGE_PAGES`; ABI version 8; see below); any other bit is INVALID_ARGS. The handle carries the VMO rights (DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP, RESIZE; a LARGE VMO's handle has no RESIZE), and **COMMIT only for a RESERVE VMO** (OD213 (6), T307: RESERVE is the opt-in, since committing an ordinary VMO spends nobody's quota; the right to charge a job by committing is the RESERVE creator's, to narrow away before handing the VMO on). The size is in bytes, rounded up to whole pages (the VMO topic of `object_get_info` reports the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
+above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`: no MANAGE, or a creation policy that denies VMOs there or above it); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. **LARGE** (T318): `bytes` must be a whole number of 2 MiB blocks (`abi::vmo_flags::LARGE_BLOCK_BYTES`) and LARGE comes alone (not with RESIZABLE or RESERVE): INVALID_ARGS otherwise. Every block is committed **at the call**, as 512 physically contiguous frames aligned to 2 MiB taken from the allocator, zeroed and entered in the VMO's index (the call takes them a block at a time, with the locks let go between blocks, so it is not an atomic step for the machine, but the VMO is not reachable until it is whole); the VMO is charged whole as an ordinary one is (its pages, its index leaves) and its pages are also counted as the job's **large pages** (the JOB topic's `large_pages_used`), which the job and every ancestor may hold only up to their `large_pages` limit (the eighth word of the limits record: `u64::MAX` none of its own, 0 none allowed; the grant NT makes with `SeLockMemoryPrivilege`): QUOTA when that limit is spent; NO_MEMORY when the allocator has no aligned block (large pages need contiguous memory, and a machine that has run a while may have none: NT's `MEM_LARGE_PAGES` fails the same way), with every block taken so far given back and nothing charged. A LARGE VMO is never reclaimed or swapped, has no child (`vmo_create_child` refuses it), is never resized or decommitted (it is not RESIZABLE and its handle has no RESIZE: `vmo_set_size` and `vmo_decommit` refuse it, see their entries), and is not a pager's, device or DMA VMO. A mapping of it uses 2 MiB leaves (`process_map`, below). The machine's commit limit is its RAM less the kernel's own reserve, which is outside the ledger: since T255 (OD216) the kernel's heap, the IOMMU's frames and the kernel-stack slots are charged against the commit as the kernel's own, and the reserve is only what the commit cannot cover (the stack window's page tables, the harts' frame caches and the class-N reserve the heap draws on for what must not fail, OD223, sized from the harts and the user-thread backstop: `debug_stat` 236 and 240), so a user's commit can be refused (NO_MEMORY) by the kernel's own use, and the kernel's heap by the users'. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`; LARGE: `kcore/tests/large_vmo.rs`, `vmo_create_large_rows` and `a_jobs_large_page_limit_is_the_eighth_word` (`ksys/tests/vmo_calls.rs`), `a_large_vmo_maps_with_no_level_zero_tables`, `a_large_vmo_refuses_children_and_partial_protect` and `a_jobs_large_page_limit_refuses_one_more` in `init`.
 
 ### vmo_read(vmo, offset, buffer, length) / vmo_write(vmo, offset, buffer, length) -> status
 
@@ -566,27 +731,27 @@ refusal part-way (for want of frames, of memory for the page index, or of the jo
 gives back every frame and leaf this call took, so the VMO, the free frames and the job ledger are exactly as before; a page of a family member
 that is only inherited and that no other member sees is taken over from the hidden node (no frame) only after everything that can fail has been
 done. A page of a RESERVE VMO that was never committed (`vmo_create`) and a page a pager owes (below) are found before anything is done. A
-read-only child (`vmo_create_child`) cannot be written (ACCESS_DENIED). **A page of a pager's VMO that nobody has supplied** (MM9): the kernel asks the pager, waits with no lock held until the page is supplied (or the pager fails or dies, or the thread is killed or interrupted), and the call then returns SHOULD_WAIT (the page is there now: call again) or, when the pager failed it, the pager's status. The same holds for a user pointer into such a page, in every call that copies from or to user memory (`channel_call` waits for a page of its reply buffer inside the call, so the request is never sent twice). A call that was interrupted (`thread_interrupt`) during that wait reports the interruption as any blocking call does and takes the flag; a **fault** ignores `thread_interrupt` and leaves the flag for the next blocking call.
+read-only child (`vmo_create_child`) cannot be written (ACCESS_DENIED). **A page of a pager's VMO that nobody has supplied** (MM9): the kernel asks the pager, waits with no lock held until the page is supplied (or the pager fails or dies, or the thread is killed or interrupted), and the call then returns RETRY (the page is there now: nothing changed, call again; AC6) or, when the pager failed it, the pager's status. The same holds for a user pointer into such a page, in every call that copies from or to user memory (`channel_call` waits for a page of its reply buffer inside the call, so the request is never sent twice). A call that was interrupted (`thread_interrupt`) during that wait reports the interruption as any blocking call does and takes the flag; a **fault** ignores `thread_interrupt` and leaves the flag for the next blocking call.
 
 ### vmo_decommit(vmo, offset, length) -> status
 
-**A pinned page is kept** (T323, OD253, INVARIANTS PIN1): a page whose frame is pinned (`iodomain_map` pins what a device may reach) is not given back by a decommit, whatever the VMO, and stays committed and charged: the call takes the rest of the range, credits nothing for the kept page, and answers **BAD_STATE** (as for a pager's page that is kept, T317), and the page's mappings are taken down with the range and come back at the next touch. A **shrink** (`vmo_set_size`) takes a pinned page past the new end out of the VMO all the same, and the frame stays allocated through the pin's own reference until `iodomain_unmap`. Give back the pages `[offset, offset + length)` of a VMO (MM6): every mapping of them, in every address space, goes and every hart that ran an address space that mapped them drops its translations (the shootdown goes to the harts in the changed spaces' `ran_on`, TLB2) **before** any frame is freed, then the VMO drops its references and the frames return to the allocator. **An ordinary VMO keeps its charge** (OD192: it was paid for when it was made, and the pages are taken again, uncharged, by the next touch); **a RESERVE VMO gives back the charge with the frames**, and a touch of the range afterwards is a fault until `vmo_commit` commits it again. The range reads as zeros afterwards, through a mapping (an ordinary VMO's page faults in again as a fresh zero page; a member of a family with a parent maps the shared zero frame for a read) and through `vmo_read`. Pages that were never committed cost nothing. Rights: WRITE and RESIZE (T326, OD241: a writable handle without RESIZE, a file server's, is ACCESS_DENIED). `offset` and `length` must be page aligned and `length` not 0 (INVALID_ARGS), the range inside the VMO (INVALID_ARGS). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; NOT_SUPPORTED (a device, DMA or LARGE VMO: their frames are fixed, T318); INVALID_ARGS; BAD_STATE (a process of another job than the VMO's has a mapping that covers part of the range: V1, INVARIANTS: such a process holds its mapping on the promise that touching it never fails on the VMO's job; nothing changes; a decommit of a pager's VMO is not refused for this, OD234: the pager serves the next touch, and nor is a shrink of one, T317); and, for a pager's VMO, **a page that is dirty or in transit is kept** (the pager's only copy: INVARIANTS PG2): the clean pages of the range go as above and the call then answers BAD_STATE, so the pager writes the pages back and decommits again); SHOULD_WAIT (another `vmo_decommit` or shrink of the VMO is under way: nothing changes, try again). **The range goes in batches of 64 pages** (T207): each batch is unmapped everywhere, shot down and freed under the locks, and the call lets other threads run between two batches; the VMO is *busy* meanwhile, so a second decommit or shrink, a child, a supply and a mapping of it by a stranger's job are refused with SHOULD_WAIT. A fault inside the range after the batch that covered it brings a fresh page that stays; a fault ahead of the batches is taken away with the rest. A batch that needs a hole finds the leaf for it already paid (a child pays for its whole index when it is made), so a decommit of an ordinary VMO or of a child charges nothing and the only refusal left is NO_MEMORY for the kernel's own bookkeeping (the batches before it are done: the call may be repeated). For a member of a family (MM8) a page inside the window it inherits becomes an explicit hole: it reads zeros whatever its parent shows now or later, and a read maps the shared zero frame, uncharged; the hole's slot (8 bytes) is kernel bookkeeping not charged to the job, as the page index of any VMO is. Outside that window the pages simply go. The mappings stay (the regions keep their length); only the pages go. A decommit that finds nothing mapped anywhere costs no shootdown. Tests: `vmo_decommit_and_resize_from_user_mode`, `kcore/tests/vmo_ops_model.rs`.
+**A pinned page is kept** (T323, OD253, INVARIANTS PIN1): a page whose frame is pinned (`iodomain_map` pins what a device may reach) is not given back by a decommit, whatever the VMO, and stays committed and charged: the call takes the rest of the range, credits nothing for the kept page, and answers **BAD_STATE** (as for a pager's page that is kept, T317), and the page's mappings are taken down with the range and come back at the next touch. A **shrink** (`vmo_set_size`) takes a pinned page past the new end out of the VMO all the same, and the frame stays allocated through the pin's own reference until `iodomain_unmap`. Give back the pages `[offset, offset + length)` of a VMO (MM6): every mapping of them, in every address space, goes and every hart that ran an address space that mapped them drops its translations (the shootdown goes to the harts in the changed spaces' `ran_on`, TLB2) **before** any frame is freed, then the VMO drops its references and the frames return to the allocator. **An ordinary VMO keeps its charge** (OD192: it was paid for when it was made, and the pages are taken again, uncharged, by the next touch); **a RESERVE VMO gives back the charge with the frames**, and a touch of the range afterwards is a fault until `vmo_commit` commits it again. The range reads as zeros afterwards, through a mapping (an ordinary VMO's page faults in again as a fresh zero page; a member of a family with a parent maps the shared zero frame for a read) and through `vmo_read`. Pages that were never committed cost nothing. Rights: WRITE and RESIZE (T326, OD241: a writable handle without RESIZE, a file server's, is ACCESS_DENIED). `offset` and `length` must be page aligned and `length` not 0 (INVALID_ARGS), the range inside the VMO (INVALID_ARGS). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; NOT_SUPPORTED (a device, DMA or LARGE VMO: their frames are fixed, T318); INVALID_ARGS; BAD_STATE (a process of another job than the VMO's has a mapping that covers part of the range: V1, INVARIANTS: such a process holds its mapping on the promise that touching it never fails on the VMO's job; nothing changes; a decommit of a pager's VMO is not refused for this, OD234: the pager serves the next touch, and nor is a shrink of one, T317); and, for a pager's VMO, **a page that is dirty or in transit is kept** (the pager's only copy: INVARIANTS PG2): the clean pages of the range go as above and the call then answers BAD_STATE, so the pager writes the pages back and decommits again); RETRY (another `vmo_decommit` or shrink of the VMO is under way: nothing changes, call again). **The range goes in batches of 64 pages** (T207): each batch is unmapped everywhere, shot down and freed under the locks, and the call lets other threads run between two batches; the VMO is *busy* meanwhile, so a second decommit or shrink, a child, a supply and a mapping of it by a stranger's job are refused with RETRY. A fault inside the range after the batch that covered it brings a fresh page that stays; a fault ahead of the batches is taken away with the rest. A batch that needs a hole finds the leaf for it already paid (a child pays for its whole index when it is made), so a decommit of an ordinary VMO or of a child charges nothing and the only refusal left is NO_MEMORY for the kernel's own bookkeeping (the batches before it are done: the call may be repeated). For a member of a family (MM8) a page inside the window it inherits becomes an explicit hole: it reads zeros whatever its parent shows now or later, and a read maps the shared zero frame, uncharged; the hole's slot (8 bytes) is kernel bookkeeping not charged to the job, as the page index of any VMO is. Outside that window the pages simply go. The mappings stay (the regions keep their length); only the pages go. A decommit that finds nothing mapped anywhere costs no shootdown. Tests: `vmo_decommit_and_resize_from_user_mode`, `kcore/tests/vmo_ops_model.rs`.
 
 ### vmo_set_size(vmo, bytes) -> status
 
-Change the size of a VMO made with `RESIZABLE` (MM6); `bytes` must be a whole number of pages, not 0, and at most `abi::user::TOP` bytes (INVALID_ARGS). Growing an ordinary VMO **charges the gain** (the new pages and their index leaves, QUOTA or NO_MEMORY at the call with the size as it was) and commits nothing; growing a RESERVE VMO charges nothing. Shrinking credits the pages and leaves past the new end (to the charge of an ordinary VMO, to the committed pages of a RESERVE one) and decommits the pages past the new end exactly as `vmo_decommit` does (mappings and translations first, then the frames) and the size follows; a mapping that reaches past the new end keeps its length, and **touching its part past the end is a page fault that ends the process** (the address is in no backed region). Rights: WRITE and RESIZE (T326, OD241). **A VMO with children may grow** (a child's window is fixed when it is made, so a growth gives it nothing new to see) **and may not shrink** (a child may still read the pages that would go: BAD_STATE, nothing changes); NT too extends a file whose views are open and refuses to truncate it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no WRITE or no RESIZE, or the VMO was not made RESIZABLE: every device and DMA VMO is not, and is refused here, before the size is looked at); INVALID_ARGS; BAD_STATE (a shrink, when a process of another job than the VMO's maps part of the tail: as for `vmo_decommit`, except that a **pager's VMO is not refused for it** (OD248, T317: the stranger's touch past the new end is a fault; the waits for the pages that went end with a PAGER fault); or a shrink of a VMO that has children, MM8); SHOULD_WAIT (the VMO is busy, see `vmo_decommit`); QUOTA, NO_MEMORY (a growth the job or the machine cannot pay; a shrink whose VMO would promise more index than it does now, for the leaves past the end it built, that the machine cannot back, OD230, at the call with nothing changed; for a shrink, the locks for a later batch could not be made: the size is the old one again, the pages already taken stay gone, and a repeat finishes the shrink). Growing never fails on a mapping. Sizes are whole pages until the byte-sized VMOs of MM6's full text (docs/records/done.md, T207). Tests: `vmo_decommit_and_resize_from_user_mode`, `touching_past_a_shrunk_vmo_ends_the_process_cleanly`.
+Change the size of a VMO made with `RESIZABLE` (MM6); `bytes` must be a whole number of pages, not 0, and at most `abi::user::TOP` bytes (INVALID_ARGS). Growing an ordinary VMO **charges the gain** (the new pages and their index leaves, QUOTA or NO_MEMORY at the call with the size as it was) and commits nothing; growing a RESERVE VMO charges nothing. Shrinking credits the pages and leaves past the new end (to the charge of an ordinary VMO, to the committed pages of a RESERVE one) and decommits the pages past the new end exactly as `vmo_decommit` does (mappings and translations first, then the frames) and the size follows; a mapping that reaches past the new end keeps its length, and **touching its part past the end is a page fault that ends the process** (the address is in no backed region). Rights: WRITE and RESIZE (T326, OD241). **A VMO with children may grow** (a child's window is fixed when it is made, so a growth gives it nothing new to see) **and may not shrink** (a child may still read the pages that would go: BAD_STATE, nothing changes); NT too extends a file whose views are open and refuses to truncate it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no WRITE or no RESIZE, or the VMO was not made RESIZABLE: every device and DMA VMO is not, and is refused here, before the size is looked at); INVALID_ARGS; BAD_STATE (a shrink, when a process of another job than the VMO's maps part of the tail: as for `vmo_decommit`, except that a **pager's VMO is not refused for it** (OD248, T317: the stranger's touch past the new end is a fault; the waits for the pages that went end with a PAGER fault); or a shrink of a VMO that has children, MM8); RETRY (the VMO is busy, see `vmo_decommit`); QUOTA, NO_MEMORY (a growth the job or the machine cannot pay; a shrink whose VMO would promise more index than it does now, for the leaves past the end it built, that the machine cannot back, OD230, at the call with nothing changed; for a shrink, the locks for a later batch could not be made: the size is the old one again, the pages already taken stay gone, and a repeat finishes the shrink). Growing never fails on a mapping. Sizes are whole pages until the byte-sized VMOs of MM6's full text (docs/records/done.md, T207). Tests: `vmo_decommit_and_resize_from_user_mode`, `touching_past_a_shrunk_vmo_ends_the_process_cleanly`.
 
 ### vmo_create_child(vmo, offset, bytes, job, flags) -> status, handle
 
-Make a copy-on-write child of the bytes `[offset, offset + bytes)` of a VMO (MM8, KERNEL-V1-SPEC 4.3). **A writable child is charged its whole size when it is made** (OD192: its pages and its index leaves, so the copy a write makes later takes a frame already paid for), and a SNAPSHOT also pays for the frames the hidden node it makes holds (the source's committed pages, charged exactly: `INVARIANTS` COW2; they are credited as the node gives them up). A job that cannot pay is refused at the call with QUOTA, or the machine with NO_MEMORY, and nothing changes. **A child made from a handle without WRITE is read-only** (OD213 (9), T307; NT charges no commit for a read-only view): its handle carries the VMO rights without WRITE, COMMIT and RESIZE, so no handle to it can write, commit, decommit or resize it or map it writable (the kernel refuses those for it as well: a write fault through any mapping of it is a denied access, and a read of a page it sees no frame for maps the shared zero frame), and it is charged nothing for its size and no index leaves, only its record with its handle's object (kernel bytes); a SNAPSHOT made from such a handle still charges the hidden node it makes for the frames that node takes over (COW2), and a hidden node merged into a read-only child brings the charge for its frames with them, so it is charged exactly the frames it holds (a SNAPSHOT of it in turn moves them, and that charge, to the new node). A child of a read-only child is read-only too. `flags` is exactly one of `child_flags::SNAPSHOT` (1) or `PRIVATE` (2); **`PRIVATE` may carry `child_flags::WRITABLE` (4)** (OD235 Q2 (a), T315): the child of a source handle with READ only is then writable (the VMO rights, RESIZE only if the source had it, the whole size charged at the call as for any writable child, OD192) and its writes are copies of its own that never reach its parent (COW1); without the flag a child of a handle without WRITE is read-only as above, and `WRITABLE` with `SNAPSHOT` is INVALID_ARGS. Rights: READ on the source; the new handle carries the full VMO rights, or, from a source handle without WRITE, all but WRITE and COMMIT; **RESIZE only if the source handle had it** (T326, OD241: a client's private copy of a file made from a file server's handle cannot be resized or decommitted by a handle that never had the right) and never on a read-only child. `job` is a job handle with MANAGE, or 0 for the caller's own. **SNAPSHOT**: afterwards the source and the child each see the source's contents as they were, and each one's later writes are private to the writer. The child is charged to the source's job (`job` must be it: ACCESS_DENIED otherwise), so a page never changes payer (COW2). The source's committed pages move to a hidden node that both hang under (or, when the source holds nothing of its own since the last SNAPSHOT, the child hangs under the node that is already there: a `fork` that clones every region of one VMO makes one node); every writable translation of the source is made read-only and dropped from every hart's TLB before the call returns (COW1); the first write to a page the writer only inherits copies it into the writer (charged to the writer's job), or takes the frame over when no other node can see it. When a leaf goes and a hidden node is left with one child, the node is merged into it. **PRIVATE**: the child sees the source's pages, including later changes to pages it has not written (a page nobody has committed reads as zeros through the shared zero frame, read-only, and a later write by the source shows); the child's writes copy into the child and are charged to its job; the source never sees them. Allowed across jobs. No chain of children, counted from the deepest descendant of the source, is more than 64 links (BAD_STATE). `offset` and `bytes` must be page aligned and `bytes` not 0 (INVALID_ARGS), the range inside the source (INVALID_ARGS). Errors, in order: INVALID_ARGS (flags, alignment, zero length); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (READ; MANAGE on the job; a SNAPSHOT into another job); BAD_STATE (**a SNAPSHOT while a process of another job than the VMO's maps the source**: V1, such a process holds its mapping on the promise that a write never charges the VMO's job, and a SNAPSHOT would turn its next write into a copy); then NOT_SUPPORTED (a device, DMA or LARGE VMO, T318; a SNAPSHOT of a pager's VMO, MM9), INVALID_ARGS (the range), BAD_STATE (too deep), QUOTA (the job's pages, kernel bytes or objects, or the handle table); NO_MEMORY (the object cap, or no memory: the source is not touched until the handle exists). A source that is written between two SNAPSHOTs while the earlier children live adds a hidden node each time, so one written VMO can have about 64 live SNAPSHOT children before the next is BAD_STATE (the spec's depth limit; children of an unwritten source share one node). Nothing changes on an error. Everything that holds a page of a family (the member's own mappings, the mappings of everything below it, in every address space) is kept coherent: a copy, or a page that becomes visible where a read had mapped the shared zero frame, drops the stale translations of every address space and every hart before the thread that caused it runs on. `vmo_write` and `vmo_commit` work on members; `vmo_decommit` of a member's range inside the window it inherits leaves an explicit hole (zeros whatever the parent shows, no frame, no charge); `vmo_set_size` of a VMO with children is refused (BAD_STATE) for a shrink and works for a growth (T326; a grown member reads zeros for the new pages). Tests: `copy_on_write_children_from_user_mode` (with its negative control, the `fault-skip-cow-protect` kernel), `kcore/tests/vmofamily_model.rs` (random trees against a reference, through `vmo_read`/`vmo_write` and two address spaces, with protect cycles, decommit and resize; mutation-checked), `kcore/tests/vmofamily_concurrency.rs` (shuttle), `ksys/tests/proc_calls.rs`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
+Make a copy-on-write child of the bytes `[offset, offset + bytes)` of a VMO (MM8, KERNEL-V1-SPEC 4.3). **A writable child is charged its whole size when it is made** (OD192: its pages and its index leaves, so the copy a write makes later takes a frame already paid for), and a SNAPSHOT also pays for the frames the hidden node it makes holds (the source's committed pages, charged exactly: `INVARIANTS` COW2; they are credited as the node gives them up). A job that cannot pay is refused at the call with QUOTA, or the machine with NO_MEMORY, and nothing changes. **A child made from a handle without WRITE is read-only** (OD213 (9), T307; NT charges no commit for a read-only view): its handle carries the VMO rights without WRITE, COMMIT and RESIZE, so no handle to it can write, commit, decommit or resize it or map it writable (the kernel refuses those for it as well: a write fault through any mapping of it is a denied access, and a read of a page it sees no frame for maps the shared zero frame), and it is charged nothing for its size and no index leaves, only its record with its handle's object (kernel bytes); a SNAPSHOT made from such a handle still charges the hidden node it makes for the frames that node takes over (COW2), and a hidden node merged into a read-only child brings the charge for its frames with them, so it is charged exactly the frames it holds (a SNAPSHOT of it in turn moves them, and that charge, to the new node). A child of a read-only child is read-only too. `flags` is exactly one of `child_flags::SNAPSHOT` (1) or `PRIVATE` (2); **`PRIVATE` may carry `child_flags::WRITABLE` (4)** (OD235 Q2 (a), T315): the child of a source handle with READ only is then writable (the VMO rights, RESIZE only if the source had it, the whole size charged at the call as for any writable child, OD192) and its writes are copies of its own that never reach its parent (COW1); without the flag a child of a handle without WRITE is read-only as above, and `WRITABLE` with `SNAPSHOT` is INVALID_ARGS. Rights: READ on the source; the new handle carries the full VMO rights, or, from a source handle without WRITE, all but WRITE and COMMIT; **RESIZE only if the source handle had it** (T326, OD241: a client's private copy of a file made from a file server's handle cannot be resized or decommitted by a handle that never had the right) and never on a read-only child. `job` is a job handle with MANAGE, or 0 for the caller's own. **SNAPSHOT**: afterwards the source and the child each see the source's contents as they were, and each one's later writes are private to the writer. The child is charged to the source's job (`job` must be it: ACCESS_DENIED otherwise), so a page never changes payer (COW2). The source's committed pages move to a hidden node that both hang under (or, when the source holds nothing of its own since the last SNAPSHOT, the child hangs under the node that is already there: a `fork` that clones every region of one VMO makes one node); every writable translation of the source is made read-only and dropped from every hart's TLB before the call returns (COW1); the first write to a page the writer only inherits copies it into the writer (charged to the writer's job), or takes the frame over when no other node can see it. When a leaf goes and a hidden node is left with one child, the node is merged into it. **PRIVATE**: the child sees the source's pages, including later changes to pages it has not written (a page nobody has committed reads as zeros through the shared zero frame, read-only, and a later write by the source shows); the child's writes copy into the child and are charged to its job; the source never sees them. Allowed across jobs. No chain of children, counted from the deepest descendant of the source, is more than 64 links (BAD_STATE). `offset` and `bytes` must be page aligned and `bytes` not 0 (INVALID_ARGS), the range inside the source (INVALID_ARGS). Errors, in order: INVALID_ARGS (flags, alignment, zero length); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (READ; MANAGE on the job; a SNAPSHOT into another job); BAD_STATE (**a SNAPSHOT while a process of another job than the VMO's maps the source**: V1, such a process holds its mapping on the promise that a write never charges the VMO's job, and a SNAPSHOT would turn its next write into a copy); then NOT_SUPPORTED (a device, DMA or LARGE VMO, T318; a SNAPSHOT of a pager's VMO, MM9), INVALID_ARGS (the range), BAD_STATE (too deep), then ACCESS_DENIED for a creation policy of the job that denies VMOs, then QUOTA (the job's pages, kernel bytes or objects, or the handle table); NO_MEMORY (the object cap, or no memory: the source is not touched until the handle exists). A source that is written between two SNAPSHOTs while the earlier children live adds a hidden node each time, so one written VMO can have about 64 live SNAPSHOT children before the next is BAD_STATE (the spec's depth limit; children of an unwritten source share one node). Nothing changes on an error. Everything that holds a page of a family (the member's own mappings, the mappings of everything below it, in every address space) is kept coherent: a copy, or a page that becomes visible where a read had mapped the shared zero frame, drops the stale translations of every address space and every hart before the thread that caused it runs on. `vmo_write` and `vmo_commit` work on members; `vmo_decommit` of a member's range inside the window it inherits leaves an explicit hole (zeros whatever the parent shows, no frame, no charge); `vmo_set_size` of a VMO with children is refused (BAD_STATE) for a shrink and works for a growth (T326; a grown member reads zeros for the new pages). Tests: `copy_on_write_children_from_user_mode` (with its negative control, the `fault-skip-cow-protect` kernel), `kcore/tests/vmofamily_model.rs` (random trees against a reference, through `vmo_read`/`vmo_write` and two address spaces, with protect cycles, decommit and resize; mutation-checked), `kcore/tests/vmofamily_concurrency.rs` (shuttle), `ksys/tests/proc_calls.rs`. **RETRY** (T207, AC6): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, call again.
 
 ### process_clone_region(source, target, vaddr, mode) -> status
 
-Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: MANAGE on both processes (and so authority over everything either maps: a holder of MANAGE on two processes can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); BAD_STATE (either process has ended; a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`: a pager's VMO and a read-only child are not refused for that, OD234); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); QUOTA (the target's job is at its region limit, pages or kernel bytes); NO_MEMORY (no memory). The page tables are charged to the target's job as for `process_map`. A SNAPSHOT is charged its whole size to the target's job as `vmo_create_child` charges a child (QUOTA or NO_MEMORY at the call). Nothing changes on an error. A region of the stack arena is cloned like any other (a `fork` child needs the stack of the thread that forked at its address), and the clone is the target's from then on, freed with the process (`process_unmap` refuses it, as every region of the arena; OD157 (1) refuses the calls that map or unmap there by address, not this copy). Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
+Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: CLONE_FROM on the source and MAP_INTO on the target (and so authority over everything either maps: a holder of CLONE_FROM on one process and MAP_INTO on another can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the rights); BAD_STATE (either process has ended or been killed: liveness is checked before the arguments, so an ended process is BAD_STATE whatever `vaddr` names); INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); QUOTA (the target's job is at its region limit; the system's region backstop is NO_MEMORY); ACCESS_DENIED (a SNAPSHOT of a VMO that is not charged to the target's job); BAD_STATE (a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`: a pager's VMO and a read-only child are not refused for that, OD234); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); QUOTA (the target's job is at its page or kernel-byte limit); NO_MEMORY (no memory). The page tables are charged to the target's job as for `process_map`. A SNAPSHOT is charged its whole size to the target's job as `vmo_create_child` charges a child (QUOTA or NO_MEMORY at the call). Nothing changes on an error. A region of the stack arena is cloned like any other (a `fork` child needs the stack of the thread that forked at its address), and the clone is the target's from then on, freed with the process (`process_unmap` refuses it, as every region of the arena; OD157 (1) refuses the calls that map or unmap there by address, not this copy). Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **RETRY** (T207, AC6): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, call again.
 
 ### process_clone_handles(source, target) -> status
 
-Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. MANAGE on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: MANAGE on both processes. The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (MANAGE; another job); BAD_STATE (either process has ended; the target's table has held a handle); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: it is started with `process_start`'s NO_BOOTSTRAP bit (OD238), and `process_start` without the bit is BAD_STATE for it. Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
+Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. CLONE_FROM on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: CLONE_FROM on the source and START on the target (the target's table is empty: it is being set up for `process_start`). The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (CLONE_FROM on the source, START on the target; another job); BAD_STATE (either process has ended; the target's table has held a handle); TOO_BIG (the source's table has more than `abi::limits::CLONE_HANDLE_SLOTS`, 65,536, slots, free ones included: the copy walks every slot in one section, KW1, AC7); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: it is started with `process_start`'s NO_BOOTSTRAP bit (OD238), and `process_start` without the bit is BAD_STATE for it. Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
 
 ### vmo_commit(vmo, offset, length) -> status
 
@@ -601,55 +766,51 @@ handles never have it (ACCESS_DENIED: a commit would put zeros where a pager's d
 already paid for. The right is checked against the VMO's kind first, before the arguments. `offset` and `length` must be page
 aligned (INVALID_ARGS), inside the VMO (INVALID_ARGS) and at most 1024 pages (TOO_BIG). Pages that fit neither
 the job's room (QUOTA) nor the free frames (NO_MEMORY) are refused up front, nothing changed. A VMO that is the source of a `pager_supply`
-under way is SHOULD_WAIT, nothing changed (T305 B: the supply moves its frames a batch at a time, between two families' sections; try again).
-Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no COMMIT, or no WRITE for an ordinary VMO; a read-only child); INVALID_ARGS; TOO_BIG; QUOTA; NO_MEMORY; SHOULD_WAIT. Tests: `ksys/tests/vmo_calls.rs` (`only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_write`), `vmo_commit_charges_up_front_and_foreign_maps_need_it`.
+under way is RETRY, nothing changed (T305 B: the supply moves its frames a batch at a time, between two families' sections; call again).
+Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no COMMIT, or no WRITE for an ordinary VMO; a read-only child); INVALID_ARGS; TOO_BIG; QUOTA; NO_MEMORY; RETRY (the supply above, or a page of a pager's VMO, waited for). Tests: `ksys/tests/vmo_calls.rs` (`only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_write`), `vmo_commit_charges_up_front_and_foreign_maps_need_it`.
 
-### pager_create() -> status, pager, channel
+### pager_create(job) -> status, pager, channel
 
-(MM9, KERNEL-V1-SPEC 4.4.) A **pager** is the authority to back VMOs with a user-mode server. The call returns a pager handle (DUPLICATE, TRANSFER, MANAGE) and the user end of a channel on which the kernel writes **page requests**, each `abi::pager::REQUEST_BYTES` (40) bytes of five little-endian words: the VMO's key, the byte offset, the byte length (one page, 4096, for a READ; the first dirty run's length for a WRITEBACK), the kind (`abi::pager::READ` = 1: supply this page; `abi::pager::WRITEBACK` = 2: the VMO has dirty pages, see `pager_query_dirty`), and 0. The kernel keeps the other end of the channel; the messages are charged to the caller's job like any channel's. A page is requested **once** however many threads wait for it; a request that finds the channel full stays pending (and its waiters waiting) and is written when there is room (retried every 10 ms by the waiters). A pager whose channel has no reader left is dead (checked when the user end's last handle goes, and at every new wait): every wait for its pages fails (PEER_CLOSED). The pager object ends with its last handle (its waits fail, the kernel's end of the channel is closed). Errors: QUOTA (the caller's handle table, the job's object limit); NO_MEMORY (the object cap).
+(MM9, KERNEL-V1-SPEC 4.4.) A **pager** is the authority to back VMOs with a user-mode server. The call returns a pager handle (DUPLICATE, TRANSFER, MANAGE) and the user end of a channel on which the kernel writes **page requests**, each `abi::pager::REQUEST_BYTES` (40) bytes of five little-endian words: the VMO's key, the byte offset, the byte length (one page, 4096, for a READ; the first dirty run's length for a WRITEBACK), the kind (`abi::pager::READ` = 1: supply this page; `abi::pager::WRITEBACK` = 2: the VMO has dirty pages, see `pager_query_dirty`), and 0. The kernel keeps the other end of the channel; the pager and the channel are charged to the job `job` names (a job handle with MANAGE, or 0 for the caller's own, AC4), and the messages with them like any channel's. The job's creation policy must allow both pagers and channels: ACCESS_DENIED for either denied, after the handle checks (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no MANAGE) and with nothing made. A page is requested **once** however many threads wait for it; a request that finds the channel full stays pending (and its waiters waiting) and is written when there is room (retried every 10 ms by the waiters). A pager whose channel has no reader left is dead (checked when the user end's last handle goes, and at every new wait): every wait for its pages fails (PEER_CLOSED). The pager object ends with its last handle (its waits fail, the kernel's end of the channel is closed). Errors: QUOTA (the caller's handle table, the job's object limit); NO_MEMORY (the object cap).
 
-### pager_create_vmo(pager, key, bytes, flags) -> status, handle
+### pager_create_vmo(pager, key, bytes, flags, job) -> status, handle
 
-A VMO of `bytes` bytes (page aligned, not 0, at most `abi::user::TOP`) whose pages the pager supplies: none is committed, and a touch of a page nobody has supplied (a fault in a mapping, a `vmo_read`, a `vmo_write`, a kernel copy to or from a mapping) **asks the pager and waits**; the VMO reads as zeros nowhere. The handle has every VMO right (RESIZE included) but COMMIT (a commit would put zeros where the pager's data belongs). The VMO is charged to the caller's job as its pages arrive; `key` is the number the requests for it carry (the pager's own name for the file or object). It can be mapped, read, written, decommitted (its pages are asked for again), and given PRIVATE children (a child asks the parent's pager for the pages it inherits; its own writes copy as for any PRIVATE child); a SNAPSHOT of it is NOT_SUPPORTED. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE on the pager); INVALID_ARGS (`bytes`, `flags`); QUOTA; NO_MEMORY.
+A VMO of `bytes` bytes (page aligned, not 0, at most `abi::user::TOP`) whose pages the pager supplies: none is committed, and a touch of a page nobody has supplied (a fault in a mapping, a `vmo_read`, a `vmo_write`, a kernel copy to or from a mapping) **asks the pager and waits**; the VMO reads as zeros nowhere. The handle has every VMO right (RESIZE included) but COMMIT (a commit would put zeros where the pager's data belongs). The VMO is charged to the job `job` names (a job handle with MANAGE, or 0 for the caller's own: AC4, P5) as its pages arrive, and its object body when it is made; `key` is the number the requests for it carry (the pager's own name for the file or object). It can be mapped, read, written, decommitted (its pages are asked for again), and given PRIVATE children (a child asks the parent's pager for the pages it inherits; its own writes copy as for any PRIVATE child); a SNAPSHOT of it is NOT_SUPPORTED. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE on the pager, then MANAGE on the job); INVALID_ARGS (`bytes`, `flags`); BAD_STATE (a swap area's pager); ACCESS_DENIED again for a creation policy that denies VMOs, after those; QUOTA; NO_MEMORY. The pager handle is checked before `job`.
 
 **`flags`** is `abi::vmo_flags::RESIZABLE` or 0 (OD248, T317; any other bit is INVALID_ARGS). A pager's VMO made without it is not resizable, so `vmo_set_size` on it is ACCESS_DENIED (T316). **A resizable pager's VMO** (the file server's, whose size is its file's) is grown and shrunk by `vmo_set_size` with the handle's RESIZE: a growth adds absent pages (asked for on the first touch), and a shrink drops the pages past the new end **whatever their state, dirty ones too** (the file lost them), ends the waits for them (a faulting thread takes a PAGER exception with INVALID_ARGS, a kernel copy returns it) and, unlike an ordinary VMO's, is not refused for a mapping of another job's process (V4's pager exemption: that process's touch past the end is a fault, as a file's mapping past its end is). A shrink of a VMO with children is BAD_STATE as for any VMO.
 
 ### pager_supply(pager, vmo, offset, length, source, source_offset) -> status
 
-Give pages to a pager's VMO and wake the threads waiting for them. The pages **move**: the frames of `source` (an anonymous VMO of the caller's, with WRITE, with no parent, no children and no pager, whose pages in the range are all committed and **mapped by no one**) become the pager VMO's pages at `offset`, nothing is copied, and the pager VMO's job is **charged for them page by page** as they arrive (OD192: a pager VMO is charged nothing when it is made, and a supply the job cannot pay is QUOTA at the call, or NO_MEMORY for the machine, with the pages that did move staying moved; the pager then calls `pager_fail`); the source keeps what it was charged (an ordinary VMO's charge stays with it, a RESERVE source's follows its committed pages). The source's mappings of the range are removed first, in every address space, with the TLBs of every hart (refused, BAD_STATE, when a process of another job than the source's maps the range: V4). A destination page that is already there is left as it is (and the source keeps its page). `offset`, `length` and `source_offset` are page aligned (INVALID_ARGS), `length` not 0, both ranges inside their VMOs. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE on the pager; WRITE on the source; a VMO of another pager); INVALID_ARGS (alignment, ranges, a VMO that is not a pager's, source and destination the same); BAD_STATE (a source page that is not committed or is still held by a mapping elsewhere; a stranger's mapping); QUOTA (the destination's job has no room); NO_MEMORY (no memory for the destination's index): the pages that did move stay moved and their waiters wake). Tests: `ksys/tests/pager_calls.rs`, `kcore/tests/pager_vmo.rs`, `a_pager_serves_a_vmo_to_a_reader_in_another_process`, `pager_calls_check_their_arguments`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
+Give pages to a pager's VMO and wake the threads waiting for them. The pages **move**: the frames of `source` (an anonymous VMO of the caller's, with WRITE, with no parent, no children and no pager, whose pages in the range are all committed and **mapped by no one**) become the pager VMO's pages at `offset`, nothing is copied, and the pager VMO's job is **charged for them page by page** as they arrive (OD192: a pager VMO is charged nothing when it is made, and a supply the job cannot pay is QUOTA at the call, or NO_MEMORY for the machine, with the pages that did move staying moved; the pager then calls `pager_fail`); the source keeps what it was charged (an ordinary VMO's charge stays with it, a RESERVE source's follows its committed pages). The source's mappings of the range are removed first, in every address space, with the TLBs of every hart (refused, BAD_STATE, when a process of another job than the source's maps the range: V4). A destination page that is already there is left as it is (and the source keeps its page). `offset`, `length` and `source_offset` are page aligned (INVALID_ARGS), `length` not 0, both ranges inside their VMOs. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE on the pager; a VMO of another pager); INVALID_ARGS (alignment and range of the destination, a VMO that is not a pager's); TOO_BIG (more than `abi::limits::MAX_PAGER_RANGE_PAGES`, 16,384 pages: the call works over its range in one section, KW1, AC7; checked before the source is looked at); then the source: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (WRITE); INVALID_ARGS (its range, source and destination the same); BAD_STATE (a source page that is not committed or is still held by a mapping elsewhere; a stranger's mapping); QUOTA (the destination's job has no room); NO_MEMORY (no memory for the destination's index): the pages that did move stay moved and their waiters wake). Tests: `ksys/tests/pager_calls.rs`, `kcore/tests/pager_vmo.rs`, `a_pager_serves_a_vmo_to_a_reader_in_another_process`, `pager_calls_check_their_arguments`. **RETRY** (T207, AC6): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, call again.
 
 ### pager_fail(pager, vmo, offset, length, status) -> status
 
-The pager cannot supply these pages: the threads waiting for them fail with `status` (a negative status code other than OK, SHOULD_WAIT and INTERRUPTED: INVALID_ARGS otherwise). A thread that was **faulting** takes a PAGER exception (`abi::arch::fault::PAGER`, the status as its cause, then the channels of EX2; with no handler the process ends with `-1000 - 6`); a kernel copy returns the status. A page that was failed is asked for again the next time a thread needs it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's, `status`). Tests: `a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry`.
+The pager cannot supply these pages: the threads waiting for them fail with `status` (a negative status code other than OK, SHOULD_WAIT, RETRY and INTERRUPTED: INVALID_ARGS otherwise). A thread that was **faulting** takes a PAGER exception (`abi::arch::fault::PAGER`, the status as its cause, then the channels of EX2; with no handler the process ends with `-1000 - 6`); a kernel copy returns the status. A page that was failed is asked for again the next time a thread needs it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's); TOO_BIG (more than `abi::limits::MAX_PAGER_RANGE_PAGES`, 16,384 pages, KW1, AC7); INVALID_ARGS (`status`). Tests: `a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry`.
 
 ### pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> status, actual, avail
 
-(T317, OD249; the shape is Zircon's `zx_pager_query_dirty_ranges`.) A page of a pager's VMO is **clean** when it is supplied. A store through a mapping, or a `vmo_write`, makes it **dirty**. `pager_writeback_begin` puts a dirty page **in transit** and `pager_writeback_done` makes the pages still in transit clean; a page stored to in between is dirty again and `done` leaves it so. The call writes the runs of **dirty** pages (a page in transit is not dirty) of `[offset, offset + length)` to `buffer`, as pairs of little-endian words (byte offset, byte length), ascending and maximal, at most `entries` pairs (and 256): `a1` is how many pairs were written, `a2` how many there are in all (ask again with a narrower window for the rest). `buffer` must be writable memory of the caller's for `16 * min(entries, 256)` bytes (checked first: nothing changes on a refusal; `entries` 0 needs none). A query of the **whole VMO** is the pager looking: the next page to go dirty is announced again (below). `offset` and `length` are page aligned, `length` not 0, inside the VMO. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's, a buffer that is not the caller's writable memory); NO_MEMORY.
+(T317, OD249; the shape is Zircon's `zx_pager_query_dirty_ranges`.) A page of a pager's VMO is **clean** when it is supplied. A store through a mapping, or a `vmo_write`, makes it **dirty**. `pager_writeback_begin` puts a dirty page **in transit** and `pager_writeback_done` makes the pages still in transit clean; a page stored to in between is dirty again and `done` leaves it so. The call writes the runs of **dirty** pages (a page in transit is not dirty) of `[offset, offset + length)` to `buffer`, as pairs of little-endian words (byte offset, byte length), ascending and maximal, at most `entries` pairs (and 256): `a1` is how many pairs were written, `a2` how many there are in all (ask again with a narrower window for the rest). `buffer` must be writable memory of the caller's for `16 * min(entries, 256)` bytes (checked after the range and its size, before the query: nothing changes on a refusal; `entries` 0 needs none). A query whose window **reaches the VMO's end** (the whole VMO, or the last piece of a look in pieces, since a range is at most `MAX_PAGER_RANGE_PAGES`) is the pager looking: the next page to go dirty is announced again (below). `offset` and `length` are page aligned, `length` not 0, inside the VMO. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's); TOO_BIG (more than `abi::limits::MAX_PAGER_RANGE_PAGES`, 16,384 pages: the call works over its range in one section, KW1, AC7); INVALID_ARGS (a buffer that is not the caller's writable memory); NO_MEMORY.
 
-**The notice.** When a page of a pager's VMO goes dirty and the pager has not been told since it last asked (a whole-VMO query), the kernel writes a request of kind `abi::pager::WRITEBACK` on the pager's channel: the VMO's key, the byte offset and length of its first dirty run, 2, 0. It is a hint, sent once and never queued: a channel that is full or closed loses it and the next page to go dirty sends another, so a pager also asks on its own interval (fsd's commit interval) and on `msync` and `fsync`.
+**The notice.** When a page of a pager's VMO goes dirty and the pager has not been told since it last asked (a query that reached the VMO's end), the kernel writes a request of kind `abi::pager::WRITEBACK` on the pager's channel: the VMO's key, the byte offset and length of its first dirty run, 2, 0. It is a hint, sent once and never queued: a channel that is full or closed loses it and the next page to go dirty sends another, so a pager also asks on its own interval (fsd's commit interval) and on `msync` and `fsync`.
 
 ### pager_writeback_begin(pager, vmo, offset, length) -> status, pages
 
-(T317, OD249; Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`.) Every dirty page of the window is in transit, and the pager may read the VMO and write the pages out. **Every mapping of those pages loses its write permission in every address space, and every hart that ran such a space drops its cached translations, before the call returns** (TLB2, one downgrade shootdown for the call: OD233): a store that the pager's read would not see faults, and makes the page dirty again. `a1` is how many pages went in transit. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's); NO_MEMORY. Tests: `ksys/tests/pager_calls.rs`, `pager_calls_check_their_arguments`.
+(T317, OD249; Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`.) Every dirty page of the window is in transit, and the pager may read the VMO and write the pages out. **Every mapping of those pages loses its write permission in every address space, and every hart that ran such a space drops its cached translations, before the call returns** (TLB2, one downgrade shootdown for the call: OD233): a store that the pager's read would not see faults, and makes the page dirty again. `a1` is how many pages went in transit. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's); TOO_BIG (more than `abi::limits::MAX_PAGER_RANGE_PAGES`, 16,384 pages: the call works over its range in one section, KW1, AC7); NO_MEMORY. Tests: `ksys/tests/pager_calls.rs` (`the_range_calls_refuse_a_range_over_their_limit_before_any_effect`), `pager_calls_check_their_arguments`.
 
 ### pager_writeback_done(pager, vmo, offset, length) -> status, pages
 
-(T317.) Every page of the window still in transit is clean; a page stored to since the begin is dirty and stays so. `a1` is how many became clean. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's). Tests: `ksys/tests/pager_calls.rs`, `pager_calls_check_their_arguments`.
+(T317.) Every page of the window still in transit is clean; a page stored to since the begin is dirty and stays so. `a1` is how many became clean. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; a VMO of another pager); INVALID_ARGS (alignment, range, a VMO that is not a pager's); TOO_BIG (more than `abi::limits::MAX_PAGER_RANGE_PAGES`, 16,384 pages, KW1, AC7). Tests: `ksys/tests/pager_calls.rs`, `pager_calls_check_their_arguments`.
 
 **A decommit of a pager's VMO takes the clean pages only**: a dirty page or one in transit is kept (the file server's only copy), and the call answers BAD_STATE after taking the rest; the pager writes the pages back and decommits again. **PG1** (INVARIANTS): a thread waiting for a pager holds no kernel lock and can always be killed; a reader killed while it waits leaves nothing behind (`killing_a_reader_waiting_for_a_pager_leaks_nothing`), a pager that dies fails every waiter (`a_pager_that_dies_fails_the_reader_with_a_pager_fault`).
-
-### vmo_get_size(vmo) -> status, bytes
-
-The size in bytes. Errors: BAD_HANDLE; WRONG_TYPE.
 
 ### Device capabilities (S6a; S6-SPEC.md section 3)
 
 The **root resource** is an object whose handle (rights DUPLICATE, TRANSFER, MANAGE) is the
-authority to mint device memory and DMA buffers. `resource_root()` returns one, **only to the
-process the kernel started** (as `job_root`: ACCESS_DENIED to everyone else); the holder passes
-it on deliberately. A process without it cannot reach device memory.
+authority to mint device memory and DMA buffers. **No call returns one** (P2, AC1): the kernel makes a root resource for each program it starts itself and sends it in that
+program's startup message (`Role::Resource`: `init`, the only one in the interactive boot, and the test harness's `suite` and `crash` starts); the holder passes it on deliberately, as a
+duplicate in another program's startup message. A process without it cannot reach device memory.
 
-### vmo_create_physical(resource, pa, bytes) -> status, handle
+### vmo_create_physical(resource, pa, bytes, job) -> status, handle
 
 A VMO over device memory (MMIO). `resource` needs MANAGE. The range must be page aligned,
 non-empty, a whole number of pages and inside one *device window*: the kernel builds the windows at boot from the device tree (`kcore::devwin`) and the rule fails closed. A node
@@ -665,14 +826,7 @@ window), is INVALID_ARGS. Rights: READ, WRITE, MAP, DUPLICATE, TRANSFER (never E
 DMA). The frames are not in the frame database: they are never freed, zeroed or charged as pages,
 and `vmo_read`/`vmo_write` on it are NOT_SUPPORTED. **The kernel never copies through device
 memory**: a syscall buffer pointer that lands in an MMIO mapping is INVALID_ARGS. Errors, in
-order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS; QUOTA (handle table or the job's object limit); NO_MEMORY (the object cap).
-
-### vmo_create_dma(resource, pages) -> status, handle (library stub)
-
-Not a system call since IOMMU12 (IOMMU-SPEC 4.7): the libsys symbol and `rt::sys::vmo_create_dma` stay, and answer NOT_SUPPORTED with
-both values 0 without entering the kernel, whatever the arguments. Its old number (45) is retired and answers BAD_SYSCALL. A contiguous
-buffer at a known physical address was only for devices outside the IOMMU, and none is reachable: DMA buffers come from
-`vmo_create_dma_in` and are reached by devices only through `iodomain_map`.
+order: BAD_HANDLE; WRONG_TYPE (the resource, then `job`); ACCESS_DENIED (the resource without MANAGE, then `job` without MANAGE); INVALID_ARGS (the window); TOO_BIG (more than `abi::limits::MAX_PHYSICAL_PAGES`, 16,384 pages: the VMO's page index is built in the call, a page at a time, KW1, AC7); ACCESS_DENIED again for a creation policy of the named job that denies VMOs (after the window check); QUOTA (handle table or the named job's object limit); NO_MEMORY (the object cap). `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5).
 
 ### vmo_create_dma_in(resource, pages, job) -> status, handle
 
@@ -681,21 +835,19 @@ handle with MANAGE, or 0 for the caller's job: it is charged the pages (and the 
 ordinary allocator, **not promised contiguous**, with no per-object page limit; the VMO is pinned, committed and zeroed at creation and
 fixed (no decommit, resize, copy-on-write child or pager). The frames are taken and zeroed `RANGE_STEP` (64) at a time under the frame
 lock only, while no handle names the VMO (amendment 2026-11-26, OD168). Limits: the job's pages; the system DMA backstop (RAM / 16).
-Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (`resource`, `job`: the kinds rank across both handles); INVALID_ARGS (`pages`
+Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (`resource`, `job`: the kinds rank across both handles; a creation policy of the named job that denies VMOs); INVALID_ARGS (`pages`
 is 0 or past the backstop); QUOTA (the job's pages or kernel bytes); NO_MEMORY (the backstop's room, the frames). The handle has the VMO
 rights without EXECUTE, plus DMA.
 
-### vmo_phys_addr(vmo) -> status, address (library stub)
+(No call tells user mode a physical address (INVARIANTS D2): devices see I/O addresses from `iodomain_map`. The two old calls, `vmo_phys_addr` and the
+two-argument `vmo_create_dma`, are gone with their numbers (AC1, IOMMU-SPEC 4.8): a buffer at a known physical address was only for devices outside
+the IOMMU, and none is reachable.)
 
-Not a system call since IOMMU12: the libsys symbol and `rt::sys::vmo_phys_addr` stay, and answer NOT_SUPPORTED with address 0 without
-entering the kernel, whatever the handle. Its old number (46) is retired and answers BAD_SYSCALL. No call tells user mode a physical
-address (INVARIANTS D2); devices see I/O addresses from `iodomain_map`.
-
-### resource_dtb(resource) -> status, handle, length
+### resource_dtb(resource, job) -> status, handle, length
 
 A read-only VMO (rights READ, MAP, DUPLICATE, TRANSFER) holding a copy of the device tree OpenSBI
-handed to the kernel; `length` is its size in bytes. `resource` needs MANAGE. NOT_SUPPORTED if the
-kernel found no tree (or one over `MAX_DTB_BYTES`, 256 KiB); QUOTA if the caller's job is out of
+handed to the kernel; `length` is its size in bytes. `resource` needs MANAGE. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`resource` without MANAGE, or `job` without MANAGE or a job that denies VMOs); NOT_SUPPORTED if the
+kernel found no tree (or one over `MAX_DTB_BYTES`, 256 KiB); QUOTA if the named job is out of
 pages; NO_MEMORY if the kernel has no memory for the scrubbed copy it makes first. The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
 
 ### system_set_placement(resource, policy) -> status
@@ -704,7 +856,7 @@ Chooses how a wake picks a hart (PM4, KERNEL-V1-SPEC 5.6): `policy` 0 is **sprea
 running the lowest priority) and 1 is **pack** (the lowest-indexed online hart running something below the thread, so load consolidates and the other harts stay idle; when
 every hart is busy, spread's rule). Threads already placed stay where they are; the next wake uses the new rule; what a hart pulls is the same under both, so the scheduler's
 guarantee (no hart runs a lower priority than a thread waiting for it) holds under both. `resource` needs MANAGE. Errors: BAD_HANDLE; WRONG_TYPE (not a resource);
-ACCESS_DENIED (no MANAGE); INVALID_ARGS (any other `policy`). `debug_stat` 125 reads the policy in force, and 126 whether the firmware has the system-suspend extension (1) or not (0). `debug_stat` 127 says 1 on a kernel built with the round-robin class (the suite's priority controls skip themselves there) and 0 otherwise. `debug_stat` 128 says 1 when the kernel was booted with `aslr=off` (test builds: every random placement is the first fit). `debug_stat` 129 is the kernel image's slide in 2 MiB pages and 130 the direct map's move in GiB (HD3). `debug_stat` 132 prints the scheduler's state and the unfinished processes to the console as `##SCHED` lines in a debug build (for a test that timed out or failed; 0 in a release build). `debug_stat` 203 says 1 on a kernel built with `fault-alloc` (the allocation-failure sweep, KT9: 200 arms the calling thread so its `a2`-th kernel heap allocation fails once, 201 disarms and says whether it failed, 202 counts, 204 the VMOs that exist, 206 the registry's live objects, 205 runs a whole reachability sweep; only that build answers them). `debug_stat` 209 to 212 sum over every hart the reschedule IPIs received, the retentive suspends, the `wfi` idles and the idle nanoseconds (T213: the pair benchmarks print their rates per thousand round trips), and 213 says which idle policy the boot asked for (0 normal, 1 `idle=nosuspend`: never the firmware's suspend, 2 `idle=spin`: never halt; controls that separate the emulator's halt cost from the kernel's). `debug_stat` 230 audits the frame ledger (T294, INVARIANTS J6): it takes one reading under the object lock, the memory locks and the kernel table's lock (the processes on their way out count, so it is exact), compares the frames the database has handed out with the frames the VMOs, tables, stacks, heap and IOMMU hold, and the root job's page usage with the books of what was charged, and answers 0 when they agree, else 1 (a frame with no owner), 2 (a page no VMO explains), 3 (a process's tables beyond what it was charged), 5 (committed memory that could not be backed) or 6 (a kernel frame jobs pay for that no kernel stack or page table explains, T254), printing the reading to the console. `debug_stat` 232 is the number of frames of kernel stacks and page tables the jobs pay for in kernel bytes (T254), so a test that weighs the kernel heap against a job's kernel bytes can take out what is frames. `debug_stat` 241, 242 and 243 (T304; test kernels and the release-suite kernel count, a plain release kernel answers 0) are the takes of `VMO` (any family's, or `VMOSTORE`, since T305 B), `JOBS` and `FRAME` on the calling hart since boot, as `(hart << 56) | takes`, so a test can count the memory-lock takes a stretch of its own calls cost and see that it stayed on one hart (INVARIANTS LN1: the calls on handles take none; the creating calls take `JOBS` alone). `debug_stat` 247 to 249 (T305 B, KERNEL-V1-SPEC 4.3) are the VMO families: 247 the times since boot a hart found a family's lock taken, over every family; 248 the same for the family of the caller's VMO handle `a2` alone, since that family was made (all ones when `a2` is not a VMO's handle); 249 the families alive; 250 the families' cells on the kernel heap (a dead family's cell goes with the last pin on it, so at rest 250 equals 249). `debug_stat` 233 to 240 (T255, T271 PR B) are the kernel's own charge against the commit: the times frames became tight, the heap's charges an allocation made itself that the commit refused (OD227), the heap's headroom top-ups it cut short (OD225), the kernel's reserve, its charge for the heap in frames, the heap's ordinary charged headroom in frames (the part not kept for promised index leaves), the frames the heap holds (slabs and runs) and the class-N reserve in frames (OD223); 251 and 252 (T271) are the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no slab could serve; 253 and 254 the frames the heap has drawn from the class-N reserve now and at most since boot; 255 the largest heap request since boot in bytes, 256 the runs of frames asked for of order `a2` since boot, and 257 the bytes the early-boot arena used (T271 PR B); 258 the heap's headroom kept for promised index leaves in frames, 259 the bytes of index promised to VMOs and not yet built (OD228); 260 the bytes promised to the leaves promised builds have built since boot, 261 the heap's frames those builds took, 262 those of them not paid from the promise (an ordinary take or a draw of the class-N reserve: zero in a correct kernel), and 263 the frames the heap keeps for promises above their sum (`PROMISE_SLACK`, OD229). `debug_stat` 270 (T261 PR 2) takes a process handle of the caller in `a2` and answers the process id the kernel holds that process under, provided its record names that very object (all ones for anything else): the suite compares it with `object_info`'s koid of the handle (a process id is its object's koid). `debug_stat` 271 to 274 (T261 PR 3, OD158 (1), TLB2) read the caller's own address space's `ran_on`: 271 the harts that have run it (a bit per hart index; sticky while the process lives, a hart's bit leaves it when the hart goes offline, KERNEL-V1-SPEC 5.3), 272 the harts fenced in all by the flushes made for this space (an unmap, protect, decommit, replace step or quiet fault of it, and, since T312, the copy-log sync, a SNAPSHOT's write-protect and a pager's range clear each flush the space on its own account; a teardown's space is out of its cell and is not counted), 273 the harts the last of those reached (a bit per index: the set at the time less the harts offline and the hart that made the change), and 274 the harts that are online now (the same bits); a test reads them around one call to see that the shootdown reaches the harts the space ran on and not the others. `debug_stat` 275 to 279 (T312, OD158 (1), SCHED-SMP-SPEC 3.10) read the flush steps made for the caller's own address space: 275 the flushes by range (one per range and ASID: an unmap of one page under one ASID is one), 276 the flushes of a whole ASID (a change of more than 64 pages or 4 ranges, or of ranges times ASIDs above 8, or a freed page table), 277 the flushes of the whole TLB (the space held more ASIDs than its set keeps), 278 the pages the ranges named in all, and 279 the ASIDs the space may be cached under now (normally one; two after its tag was refreshed, until every hart that ran it has flushed since). A step clears at most 64 entries, so each flush of an unmap of 100 pages names 64 and then 36. `debug_stat` 231 is the number of the last reachability sweep begun (test kernels; a release kernel answers 0), so a test can say how many sweeps a stretch of teardowns ran. `debug_stat` 131 is how many calls of the old numbers of `clock_get` and `port_wait` the kernel has refused since boot (T313: the system library computes the clock in user mode, so a program's reads do not count; other unknown numbers are not counted).
+ACCESS_DENIED (no MANAGE); INVALID_ARGS (any other `policy`). `debug_stat` 125 reads the policy in force, and 126 whether the firmware has the system-suspend extension (1) or not (0). `debug_stat` 127 says 1 on a kernel built with the round-robin class (the suite's priority controls skip themselves there) and 0 otherwise. `debug_stat` 128 says 1 when the kernel was booted with `aslr=off` (test builds: every random placement is the first fit). `debug_stat` 129 is the kernel image's slide in 2 MiB pages and 130 the direct map's move in GiB (HD3). `debug_stat` 132 prints the scheduler's state and the unfinished processes to the console as `##SCHED` lines in a debug build (for a test that timed out or failed; 0 in a release build). `debug_stat` 203 says 1 on a kernel built with `fault-alloc` (the allocation-failure sweep, KT9: 200 arms the calling thread so its `a2`-th kernel heap allocation fails once, 201 disarms and says whether it failed, 202 counts, 204 the VMOs that exist, 206 the registry's live objects, 205 runs a whole reachability sweep; only that build answers them). `debug_stat` 209 to 212 sum over every hart the reschedule IPIs received, the retentive suspends, the `wfi` idles and the idle nanoseconds (T213: the pair benchmarks print their rates per thousand round trips), and 213 says which idle policy the boot asked for (0 normal, 1 `idle=nosuspend`: never the firmware's suspend, 2 `idle=spin`: never halt; controls that separate the emulator's halt cost from the kernel's). `debug_stat` 230 audits the frame ledger (T294, INVARIANTS J6): it takes one reading under the object lock, the memory locks and the kernel table's lock (the processes on their way out count, so it is exact), compares the frames the database has handed out with the frames the VMOs, tables, stacks, heap and IOMMU hold, and the root job's page usage with the books of what was charged, and answers 0 when they agree, else 1 (a frame with no owner), 2 (a page no VMO explains), 3 (a process's tables beyond what it was charged), 5 (committed memory that could not be backed) or 6 (a kernel frame jobs pay for that no kernel stack or page table explains, T254), printing the reading to the console. `debug_stat` 232 is the number of frames of kernel stacks and page tables the jobs pay for in kernel bytes (T254), so a test that weighs the kernel heap against a job's kernel bytes can take out what is frames. `debug_stat` 241, 242 and 243 (T304; test kernels and the release-suite kernel count, a plain release kernel answers 0) are the takes of `VMO` (any family's, or `VMOSTORE`, since T305 B), `JOBS` and `FRAME` on the calling hart since boot, as `(hart << 56) | takes`, so a test can count the memory-lock takes a stretch of its own calls cost and see that it stayed on one hart (INVARIANTS LN1: the calls on handles take none; the creating calls take `JOBS` alone). `debug_stat` 247 to 249 (T305 B, KERNEL-V1-SPEC 4.3) are the VMO families: 247 the times since boot a hart found a family's lock taken, over every family; 248 the same for the family of the caller's VMO handle `a2` alone, since that family was made (all ones when `a2` is not a VMO's handle); 249 the families alive; 250 the families' cells on the kernel heap (a dead family's cell goes with the last pin on it, so at rest 250 equals 249). `debug_stat` 233 to 240 (T255, T271 PR B) are the kernel's own charge against the commit: the times frames became tight, the heap's charges an allocation made itself that the commit refused (OD227), the heap's headroom top-ups it cut short (OD225), the kernel's reserve, its charge for the heap in frames, the heap's ordinary charged headroom in frames (the part not kept for promised index leaves), the frames the heap holds (slabs and runs) and the class-N reserve in frames (OD223); 251 and 252 (T271) are the slab refills served inline from the frame caches and the leaf allocator, and the small allocations no slab could serve; 253 and 254 the frames the heap has drawn from the class-N reserve now and at most since boot; 255 the largest heap request since boot in bytes, 256 the runs of frames asked for of order `a2` since boot, and 257 the bytes the early-boot arena used (T271 PR B); 258 the heap's headroom kept for promised index leaves in frames, 259 the bytes of index promised to VMOs and not yet built (OD228); 260 the bytes promised to the leaves promised builds have built since boot, 261 the heap's frames those builds took, 262 those of them not paid from the promise (an ordinary take or a draw of the class-N reserve: zero in a correct kernel), and 263 the frames the heap keeps for promises above their sum (`PROMISE_SLACK`, OD229). `debug_stat` 270 (T261 PR 2) takes a process handle of the caller in `a2` and answers the process id the kernel holds that process under, provided its record names that very object (all ones for anything else): the suite compares it with the koid `object_get_info`'s HANDLE_BASIC reports for the handle (a process id is its object's koid). `debug_stat` 271 to 274 (T261 PR 3, OD158 (1), TLB2) read the caller's own address space's `ran_on`: 271 the harts that have run it (a bit per hart index; sticky while the process lives, a hart's bit leaves it when the hart goes offline, KERNEL-V1-SPEC 5.3), 272 the harts fenced in all by the flushes made for this space (an unmap, protect, decommit, replace step or quiet fault of it, and, since T312, the copy-log sync, a SNAPSHOT's write-protect and a pager's range clear each flush the space on its own account; a teardown's space is out of its cell and is not counted), 273 the harts the last of those reached (a bit per index: the set at the time less the harts offline and the hart that made the change), and 274 the harts that are online now (the same bits); a test reads them around one call to see that the shootdown reaches the harts the space ran on and not the others. `debug_stat` 275 to 279 (T312, OD158 (1), SCHED-SMP-SPEC 3.10) read the flush steps made for the caller's own address space: 275 the flushes by range (one per range and ASID: an unmap of one page under one ASID is one), 276 the flushes of a whole ASID (a change of more than 64 pages or 4 ranges, or of ranges times ASIDs above 8, or a freed page table), 277 the flushes of the whole TLB (the space held more ASIDs than its set keeps), 278 the pages the ranges named in all, and 279 the ASIDs the space may be cached under now (normally one; two after its tag was refreshed, until every hart that ran it has flushed since). A step clears at most 64 entries, so each flush of an unmap of 100 pages names 64 and then 36. `debug_stat` 231 is the number of the last reachability sweep begun (test kernels; a release kernel answers 0), so a test can say how many sweeps a stretch of teardowns ran. `debug_stat` 131 is how many calls of the old numbers of `clock_get` and `port_wait` the kernel has refused since boot (T313: the system library computes the clock in user mode, so a program's reads do not count; other unknown numbers are not counted).
 
 ### hart_set_online(resource, index, online) -> status
 
@@ -742,7 +894,7 @@ WRONG_TYPE, then ACCESS_DENIED.
 
 A domain for `device_id`, attached at once (the device leaves the empty directory or the quarantine). `resource`: the root resource
 with MANAGE. `job`: a job handle with MANAGE, or 0 for the caller's: it pays for everything the domain holds (IOMMU-SPEC 5.3) and the
-domain holds a use of it until its record is freed. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (either handle);
+domain holds a use of it until its record is freed; the domain's object is charged to it, as every object is (AC4). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (either handle; a creation policy of the named job that denies device domains);
 INVALID_ARGS (`device_id` is not an id the tree's `iommu-map` covers); BAD_STATE (a live domain exists for the id, including one whose
 destruction has not completed); QUOTA (the job's kernel bytes or objects, the handle table); NO_MEMORY (the machine's commit: the domain's root and
 MSI table are the job's kernel frames, 4096 bytes each with a frame of commit, and the directory pages the device's context may need are the kernel's
@@ -790,7 +942,7 @@ fewest routes (if that hart does not open it within the fence bound, an identity
 INSPECT, MANAGE: the rights of an interrupt object; it names no identity, file or address and cannot grant or revoke) and the address
 to program into MSI-X table entry `index`, `IO_BASE + index * 4096`; the data word is always `abi::iodomain::MSI_DATA` (1), so it
 is a constant of the ABI rather than a returned value. The pair works only for this device through this domain. The call returns once
-the entry's fence has completed. Charged to the domain's job: one vector (`job_set_io_limits`, hierarchical) and the file's 512 bytes
+the entry's fence has completed. Charged to the domain's job (the job `iodomain_create` was given; its interrupt object too, and a creation policy that denies interrupts makes the call ACCESS_DENIED with nothing granted): one vector (the job's vector limit, a field of the limits record, hierarchical) and the file's 512 bytes
 of kernel memory, given back when the vector's identities are all free again. Needs IO_GRANT (the supervisor's handle; a driver's
 duplicate with IO_MAP and IO_UNMAP cannot). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`index` 256 or
 more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free
@@ -833,17 +985,17 @@ how many. Another process sleeping on the same address number is not touched. `c
 nobody. INVALID_ARGS if `address` is not 4-aligned or outside user memory; NO_MEMORY if the kernel has no room for the list of those it would wake (nobody was woken: retry). (The address need not be
 mapped: nobody can be sleeping on an address the sleeper could not read.)
 
-### interrupt_create(resource, source) -> status, handle
+### interrupt_create(resource, source, job) -> status, handle
 
 An interrupt object for AIA source `source`: one of the sources the admitted devices of the device tree name in `interrupts` (`kcore::aiatree`: on
 QEMU `virt` the RTC, 11, alone: the virtio-mmio slots and their sources 1 to 8 are not admitted since IOMMU12), up to the APLIC's `riscv,num-sources`; every
 other source, the console's included, is refused (the kernel never keeps for itself a source an admitted device names). The kernel delivers the source to an interrupt
 identity it chooses in the calling hart's IMSIC file (IOMMU-SPEC 8.1: identities are per hart, 0 is invalid and 1 the inter-hart interrupt; any
-other identity up to `riscv,num-ids` may be used). `resource` needs MANAGE. Rights: DUPLICATE, TRANSFER, WAIT,
+other identity up to `riscv,num-ids` may be used). `resource` needs MANAGE. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). The object is charged to that job. Rights: DUPLICATE, TRANSFER, WAIT,
 INSPECT, MANAGE (acknowledge). The source is delivered (as an MSI to the IMSIC) to **the hart that called `interrupt_create`** (or, when that hart is going offline,
 to the online hart with the fewest routes), and is masked when the object is destroyed. When it fires the kernel takes the message, **masks the source** and raises INTERRUPT; waiters wake. `interrupt_ack` moves the source to the hart that acknowledges, so delivery follows the driver thread. A source may also be pending from before the object
 existed (a device that raised its line while nobody listened): **drivers must tolerate a spurious
-interrupt** right after `interrupt_create` and check their device's own status. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED;
+interrupt** right after `interrupt_create` and check their device's own status. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the resource without MANAGE, then the job: without MANAGE, or a creation policy that denies interrupts);
 INVALID_ARGS (source 0, not a source of an admitted device, or past 32 bits); BAD_STATE (a live object already owns the source); NO_MEMORY (also when
 the calling hart's file has no free interrupt identity, or the IMSIC does not list the calling hart: nothing changed).
 
@@ -876,23 +1028,23 @@ IO8, its file disabled so that it sends nothing); NO_MEMORY (the calling hart's 
 
 A new, empty, not yet started process: an address space with nothing mapped and an empty handle
 table, charged to a job (S4.5): `job` is a job handle with MANAGE, or 0 for the caller's own
-job. Errors: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`); QUOTA (the job or an ancestor is
-at its process, page or kernel-byte limit, or the handle table is full); NO_MEMORY (`MAX_PROCESSES` reached, or no memory, or the koids have run out: CNT1). The new process's **id** is the koid of its process object (KERNEL-V1-SPEC 3.3), so the koid `object_info` reports for the returned handle is the id the kernel keeps the process under; the kernel's own loader gives the process it starts the same (a process object the kernel holds, not a handle of the program's), and no id is ever issued twice.
+job. Errors: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` without MANAGE; then a creation policy of the job or one above it that denies processes); QUOTA (the job or an ancestor is
+at its process, page or kernel-byte limit, or the handle table is full); NO_MEMORY (`MAX_PROCESSES` reached, or no memory, or the koids have run out: CNT1). The new process's **id** is the koid of its process object (KERNEL-V1-SPEC 3.3), so the koid HANDLE_BASIC (`object_get_info`) reports for the returned handle is the id the kernel keeps the process under; the kernel's own loader gives the process it starts the same (a process object the kernel holds, not a handle of the program's), and no id is ever issued twice.
 
 ### process_self() -> status, handle
 
-A handle to the calling process, with MANAGE, INSPECT, WAIT and DUPLICATE (not TRANSFER, not KILL: a process ends itself with `process_exit`). For a process the kernel's loader started the handle names the process's own object (its koid is the process's id); for a process another created it is a separate view object, since the creator's handle is the one whose closing ends the process.
+A handle to the calling process, with MAP_INTO, THREADS, EXCEPTION, CLONE_FROM, INSPECT, WAIT and DUPLICATE (not TRANSFER, KILL, SUSPEND or START: a process ends itself with `process_exit`; AC2). For a process the kernel's loader started the handle names the process's own object (its koid is the process's id); for a process another created it is a separate view object, since the creator's handle is the one whose closing ends the process. **The view object is the one creating call with no `job` argument and no creation policy** (AC4): it is a handle to a process that exists, not a new kind of resource, and it is charged to the caller's own job.
 
 ### process_map(process, vmo, vaddr, vmo_offset, length, flags) -> status
 
-Map `length` bytes of `vmo` starting at byte `vmo_offset` into `process` at `vaddr`, with **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again. A mapping (or clone) of more than 128 MiB builds its page tables a slice at a time with the locks let go between (T297, OD201): a sibling that keeps unmapping, or mapping into, the range meanwhile can make it start again, and after eight restarts it is SHOULD_WAIT too (nothing changes, try again).
+Map `length` bytes of `vmo` starting at byte `vmo_offset` into `process` at `vaddr`, with **RETRY** (T207, AC6): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, call again. A mapping (or clone) of more than 128 MiB builds its page tables a slice at a time with the locks let go between (T297, OD201): a sibling that keeps unmapping, or mapping into, the range meanwhile can make it start again, and after eight restarts it is RETRY too (nothing changes, call again).
 permissions `flags` (R = 1, W = 2, X = 4; write or execute implies read; W and X together is
 INVALID_ARGS, INVARIANTS M2). **No permission bits** (T306, NT's `PAGE_NOACCESS`) map a guard range: the region is there (it costs its record and
 remembers its ceiling, so `process_protect` can raise it) but none of its pages is ever translated, and any access to it is a page fault, an exception
 to the process's handler, never a commit (so a RESERVE VMO mapped this way costs nothing until it is committed and given access). Pages are committed on first touch, **except** that a VMO charged to a job that is
 neither the caller's nor the target process's must already be committed over the mapped range (BAD_STATE
 otherwise; slice V, INVARIANTS V1): a process cannot be killed, or a stranger charged, by memory it was handed.
-Rights: MANAGE on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W, EXECUTE if X.
+Rights: MAP_INTO on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W, EXECUTE if X.
 Errors, in order: BAD_HANDLE (process, then vmo); WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the
 process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 and bit 9 (512) are named for mechanisms this kernel does not have; nothing is mapped); INVALID_ARGS (`vaddr`, `vmo_offset` or `length` not page aligned or
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
@@ -910,13 +1062,13 @@ the TLB of every hart that ran the space flushed after each (its `ran_on`, TLB2)
 clearing start again; the swap itself is one locked section, after which the old mappings' VMO references are given back (a VMO whose last
 reference that was frees its frames then, after the shootdown). The page tables of a large replacement are built in slices first, as for any
 mapping. Over a range with nothing mapped it is an ordinary fixed mapping. The swap is made only of the mappings this call marked when it began:
-**SHOULD_WAIT** besides the cases above: part of the range is being unmapped or replaced by another call when this one begins; a sibling mapped
+**RETRY** besides the cases above: part of the range is being unmapped or replaced by another call when this one begins; a sibling mapped
 into a hole of the range while the old translations were cleared (the call's end finds a mapping it did not mark, and puts everything back); or the
 clearing would start a ninth time (siblings faulted old pages back in during eight passes in a row). In every case nothing changes and the call
 may be made again: it is a bounded refusal that only the program's own threads, contending for the range, can cause (the C library tries again a
 bounded number of times, then reports `EAGAIN`). **TOO_BIG**: the range holds more than 64 mappings (`REPLACE_MAX_OLD`: the swap removes them in
 one locked section, X4); nothing changes, and the range may be replaced in parts (the C library's `MAP_FIXED` halves it). The errors come in
-`process_map`'s order, with SHOULD_WAIT and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY, except for a mapping of more than
+`process_map`'s order, with RETRY and TOO_BIG after INVALID_ARGS and before QUOTA and NO_MEMORY, except for a mapping of more than
 128 MiB: its page tables are built in slices before the replacement begins, so their QUOTA or NO_MEMORY comes first (and such a range that is
 TOO_BIG builds and gives back its tables before the refusal). The old
 mappings' VMO pages stay with their VMOs (a VMO still mapped elsewhere, or with a handle open, keeps them): giving them back is `vmo_decommit`'s,
@@ -942,16 +1094,16 @@ follows for a shared one (cloned SHARE). Tests: `kcore/tests/large_vmo.rs`, `kco
 
 ### process_unmap(process, vaddr, length) -> status
 
-With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped; or the range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks, T318); SHOULD_WAIT (part
-of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, try again; checked before any split); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
+With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MAP_INTO. Errors: BAD_HANDLE; WRONG_TYPE;
+ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped; or the range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks, T318); RETRY (part
+of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, call again; checked before any split); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
 
 ### process_protect(process, vaddr, length, flags) -> status
 
 Change the permissions of `[vaddr, vaddr + length)` to `flags` (R = 1, W = 2, X = 4; write or execute implies read; MM7). No permission bits
 (T306) take every access away: the range's translations go (with the shootdown of any downgrade) and its pages stay with the VMO, so a later protect
-that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
-SHOULD_WAIT (part of the range is being replaced by a `process_map` with REPLACE, T306: try again; checked after the range and the flags, before
+that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MAP_INTO. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MAP_INTO; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
+RETRY (part of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, call again; checked after the range and the flags, before
 any split); INVALID_ARGS also for a range that cuts a mapping of a LARGE VMO inside a 2 MiB block (T318); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory). Nothing changes on an error. Tests:
 `process_protect_*` in `init`, `kcore/tests/region_ops_model.rs`, `ksys/tests/proc_calls.rs`.
 
@@ -959,47 +1111,40 @@ any split); INVALID_ARGS also for a range that cuts a mapping of a LARGE VMO ins
 
 Describe the mapping that contains `vaddr`, or the first one above it (MM7): six 64-bit words are written to `buffer` in the caller's memory: base, length in bytes, permissions (0 for a guard range mapped or protected with none, T306), the permissions it may be raised to (bit 0 read, bit 1 write, bit 2 execute), the VMO's id, and the byte offset into the VMO. `a1` is the base of the next mapping above this one, or 0. With no mapping at or above `vaddr` the record is all zeros and `a1` is 0. Rights: INSPECT on `process`. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE; INVALID_ARGS (a bad buffer). Tests: `process_protect_*` in `init`.
 
-### process_start(process, entry, sp, bootstrap, arg, features) -> status
+### process_start(process, args, size) -> status
 
-Start the process's first thread at `entry` with stack pointer `sp`, `a0 = arg` and `a2` the base of the system library, which the kernel maps into the process before it starts (AB7; every thread of the process starts with that base in `a2`). The
+`args` is a versioned `(ptr, size)` record ("Versioned records", AC3): five little-endian `u64`, 40 bytes in all, `abi::start_record::BYTES`, its first and only version: `entry`, `sp`, `bootstrap`, `arg`, `features`. Start the process's first thread at `entry` with stack pointer `sp`, `a0 = arg` and `a2` the base of the system library, which the kernel maps into the process before it starts (AB7; every thread of the process starts with that base in `a2`). The
 channel endpoint `bootstrap` leaves the caller's table and becomes the new process's handle 1
-(the bootstrap channel). Rights: MANAGE on `process`; TRANSFER on `bootstrap`. The process must
+(the bootstrap channel). Rights: START on `process`; TRANSFER on `bootstrap`. The process must
 not have been started or ended, `entry` must lie in a mapping that is executable, `sp` must be
 16-byte aligned and in the user half (what is mapped below it is the caller's business).
-**`features` (HD5, the sixth argument, a 64-bit word) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
+**`features` (HD5, the last word of the record) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
 with the bit set, `bootstrap` must be 0, no bootstrap channel is made, no handle is inserted into the new process's table and nothing leaves the caller's; the
 process starts with the handles its table holds (the clone's, after `process_clone_handles`: the same values as in the parent, and no handle 1 unless the parent
 had one) or none (an empty table is accepted too). Without the bit, the call is as above, and a process whose table has ever held a handle is BAD_STATE
-(handle 1 must be the bootstrap channel). The rights are MANAGE on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
-bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. The ABI version is 7 since the bit.
-Errors, in order: BAD_HANDLE (process, then bootstrap unless NO_BOOTSTRAP); WRONG_TYPE (not a process / not a
-channel); ACCESS_DENIED; INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
-is at its thread, page, kernel-byte, object or region limit: a process covered by an exception channel pays its first thread's exception room here, see the exception calls); NO_MEMORY (the system already has `MAX_USER_THREADS` threads, or no memory for that room; the refusal comes before anything changes).
-On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`,
+(handle 1 must be the bootstrap channel). The rights are START on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
+bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. Errors, in order: BAD_HANDLE (the process); WRONG_TYPE (not a process); ACCESS_DENIED (no START); then the record: INVALID_ARGS (`size` below 40 or above 4096, or a bad pointer), NOT_SUPPORTED (a non-zero byte past the 40: a longer record with a zero tail is read); then the bootstrap handle the record names, unless NO_BOOTSTRAP: BAD_HANDLE, WRONG_TYPE (not a
+channel), ACCESS_DENIED (no TRANSFER); INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); ACCESS_DENIED (a creation policy of the process's job, or one above it, that denies threads: the first thread is one; the process stays Created and the caller keeps its bootstrap handle); QUOTA (the process's job or an ancestor
+is at its thread, page, kernel-byte, object or region limit: a process covered by an exception channel pays its first thread's exception room here, see the exception calls); NO_MEMORY (the system already has `MAX_USER_THREADS` threads, or no memory for that room; the refusal comes before anything changes). **NO_MEMORY may come before the INVALID_ARGS of `entry` and `sp`**: the thread backstop and the first thread's record and room are reserved before those are read, so that a refusal changes nothing (as `thread_spawn`, OD184); under exhaustion a call that also has such an argument error may report NO_MEMORY instead.
+On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`, `the_start_record_is_a_versioned_ptr_size_record` (`ksys/tests/start_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite),
 `a_refused_process_start_changes_nothing_and_can_be_retried`, `reserved_abi_space_is_refused`; NO_BOOTSTRAP: `no_bootstrap_*` and `a_refused_no_bootstrap_start_changes_nothing` in `ksys/tests/start_calls.rs`, the `process_start_no_bootstrap` scenario of `ksys/tests/allocfail.rs`, and in QEMU `a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values`.
 
 ### process_kill(process, code) -> status
 
 End the process with exit code `code` (as if it had called `process_exit(code)`): its threads
 stop, its handle table is closed, its address space is torn down, TERMINATED is raised.
-Rights: KILL (MANAGE alone is not enough). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (already ended).
+Rights: KILL (nothing else opens it). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (already ended).
 A thread blocked in a wait is woken to die. A kill is never refused for want of memory and allocates nothing (T257): the threads of a started process are woken in batches from an array, and the teardown of one that never started has its sweep's room from `process_create` (`ksys/tests/allocfail.rs` `kill_unstarted`). Tests: `process_kill_*`.
 
 ### process_suspend(process) / process_resume(process) -> status
 
-Stop every thread of the process, or let them go on (SIG2, OD123). Rights: KILL (the right to end a process is the right
-to stop it; MANAGE alone is not enough). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the process ended, or was killed and is ending).
+Stop every thread of the process, or let them go on (SIG2, OD123). Rights: SUSPEND (it was KILL before AC2: ending and stopping are separate rights). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the process ended, or was killed and is ending).
 Both are idempotent (stopping a stopped process, or resuming one that runs, is OK), and a process may stop itself: its
 calling thread parks as the call returns. A stopped thread **parks at its next return to user mode**, the point where a
 kill takes effect: a thread running on another hart is kicked and parks at once, a thread blocked in a call stays blocked and
 parks when the call returns (its timeout still runs, its signals still arrive), and a thread created in a stopped process
 runs no user code until the process is resumed. A kill ends a stopped process as usual. The process's other state (handles,
-memory, channels) is untouched and servers keep answering it. While stopped, the process object has the signal `STOPPED` (bit 6; waitable, cleared by `process_resume`; a process that ended has TERMINATED only), so a parent can wait for a stop. `process_info` still answers BAD_STATE. Tests: `process_suspend_*`.
-
-### process_info(process, which) -> status, value
-
-`which` 0 (the default): the exit code of an ended process (`-1000 - kind` after a fault). `which` 1 (AB6): the CPU nanoseconds the process's threads have run, the ended ones and the live ones (works while it runs; a process that has ended gives its total). Rights: INSPECT.
-Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (`which` 0, not ended yet); INVALID_ARGS (`which`); NO_MEMORY (`which` 1: no memory for the kernel's list of the live threads' times).
+memory, channels) is untouched and servers keep answering it. While stopped, the process object has the signal `STOPPED` (bit 6; waitable, cleared by `process_resume`; a process that ended has TERMINATED only), so a parent can wait for a stop. The PROCESS topic of `object_get_info` says SUSPENDED, and its exit code is 0 until it has ended. Tests: `process_suspend_*`.
 
 ## Jobs and limits (S4.5, OD56-OD58)
 
@@ -1011,19 +1156,19 @@ processes created), **ipc bytes** (data queued in the channels and sockets its p
 created), **kernel bytes** (the kernel memory its records, kernel stacks and page tables hold, below) and **large pages** (the pages of LARGE VMOs it
 holds, T318)
 (`u64::MAX` means no limit; a kernel-bytes limit of 0 is the derived default, an eighth of the page limit in bytes; a large-pages limit of 0 allows none). The limits travel as
-eight little-endian `u64`s (`abi::JOB_LIMITS_WORDS`) in user memory, in this order: processes, threads, pages, jobs, objects, ipc bytes,
-kernel bytes, large pages. A charge is applied to the job and **every ancestor**, so a job can never use more than
+the words of a versioned limits record (`abi::job_limits`, "Versioned records") in user memory, in this order: processes, threads, pages, jobs, objects, ipc bytes,
+kernel bytes, large pages (the first eight words, 64 bytes, the first version), then `set`, the region limit, the I/O-mapped-pages limit and the interrupt-vector limit (96 bytes in all; below). A charge is applied to the job and **every ancestor**, so a job can never use more than
 any ancestor allows, whatever its own limits say. Every process belongs to the job it was created
 in; the kernel's first process (`init`) is in the root job.
 
-The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it; set limits),
-KILL (`job_kill`), INSPECT (`job_info`) and WAIT (T308). A job object has one signal, **NO_PROCESSES** (bit 8), as NT's job object reports an
-active process count of zero: it is up exactly while the job and every job below it have no process (its `job_info` process count is 0), and it
+The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it), the per-kind KILL and SET_LIMITS (set limits),
+KILL (`job_kill`), INSPECT (the JOB topic of `object_get_info`) and WAIT (T308). A job object has one signal, **NO_PROCESSES** (bit 8), as NT's job object reports an
+active process count of zero: it is up exactly while the job and every job below it have no process (its JOB topic's `processes_used` is 0), and it
 rises only after the teardown of the last one has credited what that process was charged, so one reading of the job after it is exact; a stopped
 process is a process. It falls when a process is made in the job or below it (`process_create`). A new job, and a job object made for a job with no
 process, has it at once. **No program can name a job it was not given**: there
-is no call that returns the caller's own job, and `job_root` is for the process the kernel
-started. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
+is no call that returns the caller's own job and none that returns the root job: the kernel sends the root job in the startup message of the
+process it starts (`init`, AC1), and a program holds only the jobs it was given. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
 
 What is charged: a process from `process_create` to its teardown; a thread from the moment it is
 created (`process_start` or `thread_spawn`) until it ends, with its kernel stack as kernel bytes that take the machine's commit (T254); a
@@ -1042,25 +1187,37 @@ socket write takes only as many bytes as the job has room for. A port's bindings
 port's job. A job
 record lives while any process, VMO, job object or child job holds it.
 
-### job_create(parent, limits) -> status, handle
+### job_create(parent, limits, size) -> status, handle
 
-A child of `parent` (MANAGE) with the limits at `a1`: eight little-endian words (`abi::JOB_LIMITS_WORDS`, 64 bytes; ABI version 8, T318; seven words and version 2 before, T254): processes, threads,
-pages, jobs, objects, queued IPC bytes, kernel bytes (OD213 (8)) and large pages (the pages of LARGE VMOs the job and below it may hold: 0 none), each `u64::MAX` for no limit of its own. The kernel-bytes word 0 is the derived default:
-an eighth of the page limit in bytes (512 bytes a page), and no limit when the page limit is none; any other value is the job's own kernel-bytes limit, whatever
-its page limit. Errors, in order: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; INVALID_ARGS (the limits cannot be read: a bad pointer); QUOTA (the parent or an ancestor is at its limit on jobs or objects); NO_MEMORY (object cap, 256 jobs exist). The handle carries every job right.
+A child of `parent` (MANAGE) with the limits record of `size` bytes at `limits`, a versioned `(ptr, size)` record ("Versioned records", AC3). **The record** is little-endian `u64` words, `abi::job_limits`: the first
+version is words 0 to 7 (`MIN_BYTES`, 64): processes, threads, pages, jobs, objects, queued IPC bytes, kernel bytes (OD213 (8)) and large pages (the pages of LARGE VMOs the job and below it
+may hold: 0 none), each `u64::MAX` for no limit of its own. The kernel-bytes word 0 is the derived default: an eighth of the page limit in bytes (512 bytes a page), and no limit when the page
+limit is none; any other value is the job's own kernel-bytes limit, whatever its page limit. Words 8 to 11 and **word 12 (`BYTES`, 104 in all)** fold in the two calls that set one more limit each (`job_set_region_limit`
+and `job_set_io_limits`, deleted: their numbers are free): **word 8 is `set`**, a mask of which of the next three words the record sets (`REGIONS` 1, `IO_PAGES` 2, `IO_VECTORS` 4; any other bit
+is INVALID_ARGS), **word 9 the region limit** (PL8: the most regions one address space of a process of the job may hold), **word 10 the limit on I/O-mapped pages** and **word 11 the limit on interrupt vectors**
+(IOMMU-SPEC 5.3); **word 12 is the creation policy** (`abi::job_limits::DENY_WORD`, below). A field whose bit is clear is no limit of the job's own, whatever its word says, and so is every field a shorter record does not reach (the words read as zero, and zero
+in `set` sets nothing: the rule of "Versioned records", chosen over a sentinel because 0 is a limit a job may be given, no I/O at all, and the encoding must keep zero as "as before"). The smallest value
+set on the job and its ancestors applies to all three, and the hard backstop `MAX_REGIONS` caps the region limit; usage of the I/O limits is counted on every ancestor (J1). The sizes and the tail are
+"Versioned records": INVALID_ARGS below 64 or above 4096 or for a bad pointer, NOT_SUPPORTED for a non-zero byte past the 104. **The new job is charged to `parent`** (the job the call names: its object count and body, and its job count; the caller's own job pays nothing, AC4, P5); there is no `job` argument beside it, and 0 is no parent (BAD_HANDLE). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (`parent` without MANAGE, or a creation policy of `parent` or above it that denies jobs); INVALID_ARGS (`size`,
+the pointer, `set` or an unknown bit of the policy word); NOT_SUPPORTED (a non-zero tail); QUOTA (the parent or an ancestor is at its limit on jobs or objects); NO_MEMORY (object cap, 256 jobs exist, or no memory for the record). The handle carries
+every job right.
 
-### job_set_limits(job, limits) -> status
+**Creation policies** (AC4, P5, OD259). The limits record's word 12 is a mask of the kinds of object the job **may not make**, `abi::deny` (PROCESS 1, JOB 2, THREAD 4, VMO 8, CHANNEL 16, SOCKET 32, EVENT 64, PORT 128, PAGER 256, INTERRUPT 512, DEVICE_DOMAIN 1024, PRESSURE 2048; any other bit is INVALID_ARGS). The mask binds the job and every job below it: a creating call that names a job (or the caller's own, 0) makes an object of a denied kind only if no job from the named one up to the root denies it, else it is ACCESS_DENIED, after the handle checks and the call's own argument checks, at the point of charge and before any charge or effect (so nothing is charged and nothing made). A job's mask is its own and the denial is the union along the path to the root; a descendant may deny more and never fewer. `job_set_limits` may **add** bits and never clear one (a record that would clear a bit, including a shorter record that reads as 0, is ACCESS_DENIED, the one status for a refusal of authority; the mask is as it was). A kind with no bit is not deniable: `resource_swap` (a derived grant, no resource of its own) and the calls that make no object. The kind a call makes is the kind it is charged as: `thread_spawn` and `process_start` (the first thread) make a THREAD in the target process's job; `process_create` a PROCESS; the exception channels and a pager's channel a CHANNEL (a pager also needs PAGER); `iodomain_grant_vector` an INTERRUPT; `vmo_create_dma_in`, `resource_dtb`, `vmo_create_child`, `vmo_create_physical` and the pager VMOs a VMO. The stack VMO of a `thread_spawn` and the SNAPSHOT of `process_clone_region` make a VMO with no handle and no object of its own, inside a call whose own kind (THREAD, or none) is the one checked: a VMO denial does not stop them. Tests: `kcore/tests/job_policy.rs` (a model of the mask against a plain reference), `every_creating_call_names_its_payer_and_a_denied_kind_charges_nothing` and `a_thread_is_denied_by_its_process_s_job_and_charges_nothing` (`ksys/tests/create_calls.rs`), `the_creation_policy_is_the_thirteenth_word_and_only_grows` (`ksys/tests/job_calls.rs`), `a_job_policy_denies_a_kind_to_the_job_and_below` (suite).
+
+Tests: `the_limits_record_is_a_versioned_ptr_size_record` and `the_region_limit_is_a_quota_that_children_inherit` (`ksys/tests/job_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite).
+
+### job_set_limits(job, limits, size) -> status
 
 Needs SET_LIMITS (MANAGE is not enough: a holder of MANAGE can make children, processes and VMOs in
-the job but cannot lift its limits). The limits at `a1` are the eight words of `job_create` (the seventh, kernel bytes, 0 for the derived default; the eighth, large pages). Usage above
+the job but cannot lift its limits). The limits record at `limits` of `size` bytes is the one of `job_create`, and **replaces every limit the job has of its own**: the eight limits, the region limit and the two I/O limits
+(a field the record does not set is cleared, so a first-version record clears the three), **except the creation policy, which only grows**: the record's word 12 must contain every bit the job's mask has ("Creation policies" under `job_create`), else the call is ACCESS_DENIED and changes nothing. Usage above
 a new limit is not undone; later charges fail
-until usage is back under it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (the limits at `a1` cannot be
-read). The rights are checked before the pointer is touched.
+until usage is back under it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the job without SET_LIMITS, or a record that would clear a bit of the policy); INVALID_ARGS (`size`, the pointer, `set` or an unknown policy bit);
+NOT_SUPPORTED (a non-zero tail). The rights are checked before the record is touched, and a refused call changes nothing.
 
 ### job_set_nonpaged(swap, job) -> status
 
-Mark a job **NONPAGED** (T323, OD253; NT's locked working set and Zircon's pinned VMOs, for a whole job): every page of every VMO charged to the job, or to a job below it, is **never chosen** by reclaim or by swap-out (INVARIANTS PIN3), so the services that must not wait on memory they themselves provide (the swap service, the block driver, the device manager) cannot be paged away from under the code that pages for them. `swap` is a swap resource handle with MANAGE (`resource_swap`: the root resource is WRONG_TYPE, the grant is its own and narrower); `job` is a job handle with SET_LIMITS (the flag restricts what the kernel may do with the job's memory, as a limit does). The flag is the job's own and is **never cleared** (there is no call that clears it: a family reclaim found with nothing it may take has left the reclaim list, and nothing would put it back); a job is NONPAGED while it or any ancestor has it set, so a child made before or after the call is covered. Setting it again changes nothing, and pages already taken are not undone. `job_info` 15 reads it (`a1` 1 if the job is NONPAGED, `a2` 1 if it has the flag of its own). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the swap resource without MANAGE, or the job without SET_LIMITS); the swap handle is checked first. A refused call changes nothing. Tests: `a_nonpaged_job_needs_the_swap_resource` (`init`), `ksys/tests/nonpaged_calls.rs`, `a_nonpaged_jobs_pages_are_never_dropped` (`ksys/tests/reclaim_calls.rs`).
+Mark a job **NONPAGED** (T323, OD253; NT's locked working set and Zircon's pinned VMOs, for a whole job): every page of every VMO charged to the job, or to a job below it, is **never chosen** by reclaim or by swap-out (INVARIANTS PIN3), so the services that must not wait on memory they themselves provide (the swap service, the block driver, the device manager) cannot be paged away from under the code that pages for them. `swap` is a swap resource handle with MANAGE (`resource_swap`: the root resource is WRONG_TYPE, the grant is its own and narrower); `job` is a job handle with SET_LIMITS (the flag restricts what the kernel may do with the job's memory, as a limit does). The flag is the job's own and is **never cleared** (there is no call that clears it: a family reclaim found with nothing it may take has left the reclaim list, and nothing would put it back); a job is NONPAGED while it or any ancestor has it set, so a child made before or after the call is covered. Setting it again changes nothing, and pages already taken are not undone. The JOB topic reads it (`nonpaged` 1 if the job is NONPAGED, `nonpaged_own` 1 if it has the flag of its own). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the swap resource without MANAGE, or the job without SET_LIMITS); the swap handle is checked first. A refused call changes nothing. Tests: `a_nonpaged_job_needs_the_swap_resource` (`init`), `ksys/tests/nonpaged_calls.rs`, `a_nonpaged_jobs_pages_are_never_dropped` (`ksys/tests/reclaim_calls.rs`).
 
 ### swap_attach(swap, pager, window, window_pages, slots, scope) -> status
 
@@ -1085,7 +1242,7 @@ its translation), copies it into a window page and writes a request on the pager
 page's index, the area-local slot, 4096 and 0. The service does the I/O against the window (`vmo_read` of it for a WRITE, `vmo_write` into it for a READ)
 and answers with `swap_done`. The frame is freed **only when a WRITE is acknowledged with status 0 and the page was not used, written or moved meanwhile**
 (a store's fault, a snapshot, a decommit and a kill each end the transit: the write is given up and the slot freed; a mapping or a pin on the frame keeps it, too); a failed write keeps the page. The pin the write-out takes on the frame is held until the page is copied into the window.
-A `pager_supply` whose source page is on swap reads it back first (SHOULD_WAIT, the kernel waits and the call goes again) and one whose page is in transit ends the transit. A page
+A `pager_supply` whose source page is on swap reads it back first (RETRY once the kernel has waited for the read) and one whose page is in transit ends the transit. A page
 fault on a page on swap takes a window page, sends a READ and waits (no lock is held across the wait, PG1); readers of the same page join. A caller that needs
 a frame and finds none (a commit, a fault, a kernel copy of `vmo_read` or `vmo_write`) runs a sweep pass and waits for the room a write frees: the calls that
 commit (`vmo_create`, `vmo_commit`, `vmo_create_child`, `vmo_set_size`, `vmo_read`, `vmo_write`) retry after it only when the machine lacked frames (the commit room was there) and the faults always, a bounded number of times (a killed or
@@ -1103,31 +1260,14 @@ any other status code `pager_fail` accepts for a failure (a failed WRITE keeps t
 `pager_fail` does). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the pager is not an area); INVALID_ARGS (`status` is not a status code, or one `pager_fail` refuses (the "try again" and "stopped by the caller" codes),
 or `index` names a window page with no request that has been sent: a second answer is refused and changes nothing).
 
-### job_set_region_limit(job, limit) -> status
+### The JOB topic: what a job reads
 
-The most regions one address space of a process of `job` may hold (PL8; the quota that replaced the per-process constant). Needs SET_LIMITS. The smallest value set on the job and
-its ancestors applies, and the hard backstop `MAX_REGIONS` caps it; a new job has none of its own. A call that would add a region beyond it (`process_map`, a `process_unmap` or
-`process_protect` that splits a region, `thread_spawn`'s stack, `process_clone`) is QUOTA; a space already above a lowered limit keeps its regions, can unmap, and can add none.
-Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
+A job's usage, limits and accounts are read with `object_get_info(job, JOB, ...)` (AC5; the topic's fields are listed under `object_get_info`); the
+two figures below need more words than the field list gives them.
 
-### job_set_io_limits(job, io_pages, vectors) -> status
+**Kernel bytes (`kernel_bytes_used`)** are charged for object bodies (every call that creates an object: `channel_create`, `event_create`, `socket_create`, `port_create`, `vmo_create`, `thread_spawn`, `process_create`, `job_create`, ... returns QUOTA when the job or an ancestor would pass its kernel-byte limit) and for the growth of a process's handle table (charged when the call that grew it returns: a job that cannot pay leaves the table unable to grow, so the calls that insert a handle return QUOTA, while closing and reusing handles still work; the table stays unable to grow until the next call the process makes after its job has room again, so the first insert after room returns can still be refused once) and for a thread's floating-point and vector register state, charged at the thread's first use of the unit; and (T254) for the frames of the job's kernel stacks (a thread's, `abi::layout::KSTACK_BYTES`, from `thread_spawn` or `process_start` to its end) and page tables (4096 bytes each: the root from `process_create`, the tables a mapping needs from the call that maps it, `process_map`, `process_clone_region`, `thread_spawn`'s stack, the library `process_start` maps, to their release), which also take the machine's commit like pages (refused with NO_MEMORY when it is spent). Each charge is the allocator's size for it (`kcore::job::charged_bytes`: the size class, or the run of frames). A job at its limit that makes a thread use floating point or vector instructions for the first time ends the process with the illegal-instruction exit code: the instruction faults like any illegal one (a program built for RVA23 whose start-up code is vectorised dies this way in a job whose kernel-byte limit is too small to run a single thread's register state).
 
-The job's own limits on I/O-mapped pages (pages mapped into device domains whose job this is, one per page per mapping) and on interrupt
-vectors (charged from IOMMU7 on); `u64::MAX` for none of its own (IOMMU-SPEC 5.3). Needs SET_LIMITS. The smallest value set on the job
-and its ancestors applies, and usage is counted on every ancestor; there is no default. A limit below the usage is not an error: later
-charges fail with QUOTA. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
-
-### job_info(job, which) -> status, used, limit
-
-Needs INSPECT. The credits of objects destroyed since the last charge are applied first (`settle`, T308), so a reading taken after the event a credit
-follows (a process's TERMINATED, a job's NO_PROCESSES, the return of the call that closed the last handle) is exact. `which`: 0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 the job's scheduling limits (`a1` its `max_prio`, `a2` its `rt_budget` in ns per 100 ms window; see `job_set_sched`), 7 the processors its threads may run on (UV6; the number of online harts, in `a1` and `a2`: there is no CPU affinity yet), 9 the real-time CPU time (SCHED-SMP-SPEC 4.5, task 8): `a1` the nanoseconds the job's own threads have run **at a real-time base priority** in the current 100 ms window (the windows are aligned to multiples of 100 ms since boot; the figure restarts at zero with each), `a2` the job's `rt_budget` (enforced: a job that has used it has its real-time threads demoted to priority 31, round robin, until the window ends), 10 the CPU time (`a1`: the nanoseconds run by the threads of the job and of the jobs below it since each was created; the root job also holds the kernel's own threads, which are charged to it; a job that has been freed is no longer counted; `a2` 0), 8 kernel memory in bytes (MM5: the memory the kernel holds because of the job's programs, other than pages they map, with their kernel stacks and page tables since T254; its limit is the job's own (`job_create`'s seventh word) or by default an eighth of the job's page limit in bytes, none without one), 14 the pages of LARGE VMOs (T318; the limit is the job's own, `job_create`'s eighth word, with `u64::MAX` for none; an ancestor's smaller limit binds the job all the same); `used` counts the job and everything
-below it. `which` 12 and 13 (IOMMU6): the I/O-mapped pages and the interrupt vectors of the device domains of the job and of those
-below it, and the effective limit (the smallest along the ancestors; `u64::MAX` for none). `which` 15 (T323): `a1` 1 if the job is NONPAGED (it or an ancestor has the flag, `job_set_nonpaged`), `a2` 1 if it has the flag of its own. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED;
-INVALID_ARGS (`which`).
-
-**Kernel bytes (`which` 8)** are charged for object bodies (every call that creates an object: `channel_create`, `event_create`, `socket_create`, `port_create`, `vmo_create`, `thread_spawn`, `process_create`, `job_create`, ... returns QUOTA when the job or an ancestor would pass its kernel-byte limit) and for the growth of a process's handle table (charged when the call that grew it returns: a job that cannot pay leaves the table unable to grow, so the calls that insert a handle return QUOTA, while closing and reusing handles still work; the table stays unable to grow until the next call the process makes after its job has room again, so the first insert after room returns can still be refused once) and for a thread's floating-point and vector register state, charged at the thread's first use of the unit; and (T254) for the frames of the job's kernel stacks (a thread's, `abi::layout::KSTACK_BYTES`, from `thread_spawn` or `process_start` to its end) and page tables (4096 bytes each: the root from `process_create`, the tables a mapping needs from the call that maps it, `process_map`, `process_clone_region`, `thread_spawn`'s stack, the library `process_start` maps, to their release), which also take the machine's commit like pages (refused with NO_MEMORY when it is spent). Each charge is the allocator's size for it (`kcore::job::charged_bytes`: the size class, or the run of frames). A job at its limit that makes a thread use floating point or vector instructions for the first time ends the process with the illegal-instruction exit code: the instruction faults like any illegal one (a program built for RVA23 whose start-up code is vectorised dies this way in a job whose kernel-byte limit is too small to run a single thread's register state).
-
-**Pages (`which` 2) count what the job has committed** (OD192, T297): the whole size of each ordinary VMO, the committed pages of each RESERVE VMO and of each pager VMO, the frames a hidden node of a copy-on-write family holds, and the user stacks (VMOs too). Kernel stacks and page tables are kernel bytes (`which` 8), not pages (T254). There is no prepaid pool: a fault takes a page already paid for and never charges, so `used` is exactly what the job's memory is charged.
+**Pages (`pages_used`) count what the job has committed** (OD192, T297): the whole size of each ordinary VMO, the committed pages of each RESERVE VMO and of each pager VMO, the frames a hidden node of a copy-on-write family holds, and the user stacks (VMOs too). Kernel stacks and page tables are kernel bytes (`kernel_bytes_used`), not pages (T254). There is no prepaid pool: a fault takes a page already paid for and never charges, so `used` is exactly what the job's memory is charged.
 
 ### job_set_sched(job, max_prio, rt_budget_ns, cpu_weight) -> status
 
@@ -1149,22 +1289,11 @@ handle. ACCESS_DENIED if `priority` exceeds the thread's job's `max_prio`. A new
 priority clamped to its job's maximum; the first thread of a process starts at 10, clamped. Errors: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_STATE (the thread has ended; a thread is registered by its spawner before the handle is returned, `ksys::thread_registered_by_spawner` (T177 PR 3a), so one that has not run yet is found).
 
-### thread_get_sched(thread) -> status, sched, tid
-
-`sched` packs the base priority (bits 0 to 7), the flags (8 to 15) and the effective priority (16 to 23: the base raised by what is
-donated to the thread, L23); `tid` is the kernel thread id. `thread` 0 names the caller. Needs INSPECT on a handle. Errors:
-BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE.
-
 ### job_kill(job, code) -> status
 
 Needs KILL. Sets the job's process and thread limits to 0 (nothing new may start in it or below
 it) and ends every process in the job and its descendants with exit code `code`, as `process_kill`
 does (a caller inside the job ends too, last). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
-
-### job_root() -> status, handle
-
-A handle with every job right to the root job. Only a process started by the kernel may ask
-(`init`); everything else gets ACCESS_DENIED. Tests: `job_*` in `init`.
 
 ## Threads (S3c-2b)
 
@@ -1185,12 +1314,6 @@ that was killed before it ever ran never runs user code.
 ### thread_exit(code) -> does not return
 
 End the calling thread (see above). Its thread object is TERMINATED with exit code `code`.
-
-### thread_info(thread, which) -> status, value
-
-`which` 1 (AB6) is the CPU nanoseconds the thread has run (works while it runs, and gives the total once it has ended; handle 0 names the calling thread and needs no right); INVALID_ARGS for any `which` above 1. `which` 0, the default: the exit code of an ended thread (`-1000 - kind` is *not* used: a fault ends the process
-and the thread's code is the same as the process's). Rights: INSPECT. Errors: BAD_HANDLE;
-WRONG_TYPE; ACCESS_DENIED; BAD_STATE (not ended yet); NO_MEMORY (`which` 1 on a handle: no memory for the kernel's note of the time).
 
 Since L20 a syscall does not hold the big lock (the object lock, class OBJ) across the call: it runs with interrupts off and takes
 interrupts only at its `irq::window()` points (T206), takes the object lock (`irq::without`) for each section that touches shared
@@ -1218,9 +1341,9 @@ Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT. Signals: READABLE (own buffer no
 WRITABLE (peer exists and its buffer has free space), PEER_CLOSED (the peer endpoint is gone;
 READABLE stays set while bytes remain, so a reader drains them and then sees the end).
 
-### socket_create() -> status, handle0, handle1
+### socket_create(job) -> status, handle0, handle1
 
-QUOTA if the handle table has no room for two handles or the job is at its object or kernel-byte limit; NO_MEMORY if the object cap is reached or there is no memory.
+`job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` not a job handle with MANAGE, or a job whose creation policy denies sockets, to it or above it); QUOTA (the handle table has no room for two handles, or the named job is at its object or kernel-byte limit); NO_MEMORY (the object cap is reached or there is no memory). Nothing is made and nothing charged on an error. Tests: `every_creating_call_names_its_payer_and_a_denied_kind_charges_nothing` (`ksys/tests/create_calls.rs`), `every_creating_call_names_its_payer` and `a_job_policy_denies_a_kind_to_the_job_and_below` (suite).
 
 ### socket_write(socket, bytes, length) -> status, written
 
@@ -1242,7 +1365,7 @@ Remove up to `max` bytes from the own buffer into `buffer`. Rights: READ. `max` 
 `SOCKET_BUFFER`. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG; then, if
 `max` > 0 and the buffer is empty: PEER_CLOSED (the peer is gone: end of stream) or
 SHOULD_WAIT; INVALID_ARGS (the destination is not writable user memory; nothing is removed); NO_MEMORY (no memory to
-commit a page of the destination, or for the kernel's copy of a read of 1 KiB or more; nothing is removed); SHOULD_WAIT (a page of the destination in a pager's VMO, see `pager_create_vmo`).
+commit a page of the destination, or for the kernel's copy of a read of 1 KiB or more; nothing is removed); RETRY (a page of the destination in a pager's VMO, waited for: see `pager_create_vmo`).
 The bytes are removed only after they have been copied (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
 every byte queued, and a stream is never reordered.
 `max` 0 is OK with `read` 0.
@@ -1266,7 +1389,9 @@ signal READABLE is set while any binding is ready, so a port can be waited on wi
 exactly while `signals(object) & mask != 0`, and reporting it consumes nothing; a binding made with `ONESHOT` is *disarmed* when `port_wait` reports it and stays quiet, whatever the level, until `port_rearm`. A binding
 holds no reference: when the object is destroyed the binding disappears.
 
-### port_create() -> status, handle
+### port_create(job) -> status, handle
+
+`job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` without MANAGE, or ports denied by a creation policy); QUOTA (the handle table, or the named job's object or kernel-byte limit); NO_MEMORY. Nothing is made and nothing charged on an error. Tests: as `socket_create`.
 
 ### port_bind(port, object, mask, key, flags) -> status
 
@@ -1274,7 +1399,7 @@ Watch `object` for `mask`; report it under `key` (chosen by the caller, unique w
 port). Rights: MANAGE on `port`, WAIT on `object`. `mask` must be non-empty and within the
 waitable signals. Errors, in order: BAD_HANDLE (port, then object); WRONG_TYPE (`port` is not
 a port); ACCESS_DENIED; INVALID_ARGS (bad mask; `object` is a port; `key` already bound);
-QUOTA (no room in the port's job queued-data limit) or NO_MEMORY (no room in the system-wide budget): a binding costs 32 bytes of each; there is no fixed count. `flags` is `0` or `ONESHOT` (`abi::port_flags`, 1); any other bit is INVALID_ARGS (checked with the mask). **The binding ends when the handle it was made through is closed, replaced or sent away** (L21c; a binding made through another handle to the same object stays), and when its object dies.
+QUOTA (no room in the port's job queued-data limit) or NO_MEMORY (no room in the system-wide budget, checked first): a binding costs 32 bytes of each; there is no fixed count, but the system-wide budget (a backstop, "Limits") bounds the bindings of every port, which `port_wait_many` and every wake of a bound object look at (KW1, AC7: before AC7 the system-wide budget was not checked here). `flags` is `0` or `ONESHOT` (`abi::port_flags`, 1); any other bit is INVALID_ARGS (checked with the mask). **The binding ends when the handle it was made through is closed, replaced or sent away** (L21c; a binding made through another handle to the same object stays), and when its object dies.
 
 ### port_rearm(port, key) -> status
 
@@ -1357,10 +1482,10 @@ A channel is a pair of endpoints. A message is up to MAX_MSG_BYTES bytes and up 
 MAX_MSG_HANDLES handles, delivered in order to the *other* endpoint's queue. The
 first 4 bytes of a message are by convention a transaction id (`channel_call`).
 
-### channel_create() -> status, handle0, handle1
+### channel_create(job) -> status, handle0, handle1
 
 Creates a connected pair. Both handles have DUPLICATE, TRANSFER, READ, WRITE, SIGNAL
-and WAIT. Errors: QUOTA (fewer than two free slots, or the job at its object or kernel-byte limit); NO_MEMORY (`MAX_OBJECTS` reached, or no memory); nothing created.
+and WAIT. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5). Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` without MANAGE, or channels denied by a creation policy); QUOTA (fewer than two free slots, or the named job at its object or kernel-byte limit); NO_MEMORY (`MAX_OBJECTS` reached, or no memory); nothing created and nothing charged.
 Tests: `channel_basics`, `channel_model`.
 
 ### channel_write(channel, bytes, nbytes, handles, nhandles) -> status
@@ -1429,10 +1554,10 @@ hook is.
 
 ## Events
 
-### event_create() -> status, handle
+### event_create(job) -> status, handle
 
-An object with 8 user signals. Rights: DUPLICATE, TRANSFER, SIGNAL, WAIT.
-Errors: QUOTA (table full, or the job at its object or kernel-byte limit); NO_MEMORY (`MAX_OBJECTS` reached, or no memory). Tests: `event_basics`.
+An object with 8 user signals. Rights: DUPLICATE, TRANSFER, SIGNAL, WAIT. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits the object is charged to (AC4, P5).
+Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job` without MANAGE, or events denied by a creation policy); QUOTA (table full, or the named job at its object or kernel-byte limit); NO_MEMORY (`MAX_OBJECTS` reached, or no memory). Tests: `event_basics`.
 
 ### event_signal(event, clear_mask, set_mask) -> status
 
@@ -1469,21 +1594,21 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | object_wait (wait on a signal with a deadline) | specified (S3c-1) |
 | port_create, port_bind, port_unbind, port_wait | specified (S3c-3) |
 | debug_write, process_exit, thread_yield, clock_get, object_signals | specified (S3b numbers above); implemented in S3b |
-| vmo_create, vmo_read, vmo_write, vmo_get_size | specified (S3c-2a) |
+| vmo_create, vmo_read, vmo_write | specified (S3c-2a) |
 | vmo_set_size, vmo_create_child | specified and implemented (MM6, MM8) |
 | process_clone_region | specified and implemented (MM8) |
 | process_clone_handles | specified and implemented (T315, OD235 Q5 (b)) |
 | process_map, process_unmap, process_protect, process_map_info | specified (S3c-2a, MM7) |
-| process_create, process_self, process_start, process_kill, process_info | specified (S3c-2a) |
+| process_create, process_self, process_start, process_kill | specified (S3c-2a) |
 | process_suspend, process_resume | specified and implemented (SIG2) |
-| thread_spawn, thread_exit, thread_info | specified (S3c-2b) |
-| job_create, job_set_limits, job_info, job_kill, job_root | specified and implemented (S4.5) |
+| thread_spawn, thread_exit | specified (S3c-2b); `thread_spawn` takes a versioned record (AC3) |
+| job_create, job_set_limits, job_kill | specified and implemented (S4.5) |
+| object_get_info | specified and implemented (AC5): replaces `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched` |
 | socket_create, socket_write, socket_read | specified (S3c-3) |
 | socket_shutdown | specified and implemented (tidy-up, T17) |
-| vmo_create_physical, resource_root | specified and implemented (S6a) |
-| vmo_create_dma, vmo_phys_addr | retired (IOMMU12): library stubs answering NOT_SUPPORTED, numbers 45 and 46 answer BAD_SYSCALL |
+| vmo_create_physical | specified and implemented (S6a) |
 | interrupt_create, interrupt_ack | specified and implemented (S6a-2) |
-| vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read, job_set_io_limits | specified and implemented (IOMMU6) |
+| vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read | specified and implemented (IOMMU6) |
 | iodomain_grant_vector, interrupt_deliver_here | specified and implemented (IOMMU7) |
 | resource_dtb | specified and implemented (S6c) |
 | memory_pressure_create | specified and implemented (T320, OD236 (4)) |
@@ -1513,9 +1638,9 @@ them. A call is atomic with respect to other threads only where its entry says s
 destination buffer of a read while the read is copying, the read fails with INVALID_ARGS and the message or bytes stay queued (OD161: a read
 takes nothing until its copy has succeeded)."
 
-### thread_spawn(process, args) -> status, handle, tid
+### thread_spawn(process, args, size) -> status, handle, tid
 
-Create and start a thread in a running process, with its stack. `args` points to a 64-byte record (little endian):
+Create and start a thread in a running process, with its stack. `args` and `size` are a versioned `(ptr, size)` record ("Versioned records", AC3), 56 bytes in its first and only version, `abi::spawn::ARGS_BYTES` (the reserved word at offset 56 is gone; a longer record is read with a zero tail), little endian:
 
 | offset | field |
 |---|---|
@@ -1527,15 +1652,14 @@ Create and start a thread in a running process, with its stack. `args` points to
 | 40 | `u32` priority (0: the creator's base priority, clamped to the new thread's job) |
 | 44 | `u32` flags: bit 0 round robin; bit 1 detached (no handle is returned); bit 2 caller stack (use offset 48, provision nothing); bit 3 SUSPENDED (EX1: the thread exists, with its registers as below, but does not run until `thread_resume`; with detached it is INVALID_ARGS, since nothing could resume it) |
 | 48 | `u64` stack pointer (caller stack only; otherwise 0) |
-| 56 | `u64` reserved, 0 |
 
 The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `a2` the base of the
 process's system library (AB7), `tp` as given, every other general register zero (`thread_spawn_starts_with_the_documented_state` reads all 31
 at the first instruction). A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
-job as it is touched, and is unmapped and freed when the thread has ended. Rights: MANAGE on `process`. Errors, in
-order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no MANAGE; or the priority asked is
+job as it is touched, and is unmapped and freed when the thread has ended. Rights: THREADS on `process`. Errors, in
+order: INVALID_ARGS (`size` below 56 or above 4096, or a bad `args` pointer); NOT_SUPPORTED (a non-zero byte past the 56); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no THREADS; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
-range; reserved bits or fields set; a caller stack pointer not 16-aligned or outside user memory); QUOTA (a job
+range; reserved flag bits set; a caller stack pointer not 16-aligned or outside user memory); ACCESS_DENIED (a creation policy of the target process's job, or one above it, that denies threads; after the argument checks, before anything is charged); QUOTA (a job
 limit: threads, pages, regions, objects, kernel bytes, which include the new thread's exception room when its process is covered by an exception channel, see the exception calls; the caller's handle table); NO_MEMORY (the system backstop; no room in the stack arena; no memory).
 **NO_MEMORY may come first** (OD184, owner 2026-11-29): the kernel reserves the new thread's kernel stack and checks the thread-id headroom before it reads `args` or looks at the handle, so that a refusal changes nothing; under exhaustion a call that also has an argument or handle error may report NO_MEMORY instead. The order above holds among the other errors.
 On error nothing changes. Locks: legacy until task 19.
@@ -1552,7 +1676,7 @@ whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) 
 caller's table for as long as nobody closes it, so the joinable threads a process can hold are bounded by its handle table: at most
 `kcore::handle::MAX_SLOTS` (2^24 - 1) handles, less the ones it holds for anything else, and in practice by its job's kernel bytes, which pay
 for the table's growth (detached threads take no handle; the job's thread limit and the system backstop bound all threads). This is the design
-(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`,
+(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`, `the_spawn_record_is_a_versioned_ptr_size_record` (`ksys/tests/spawn_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite),
 `two_thousand_threads_live`, `ten_thousand_threads_leak_nothing`, `find_gap_agrees_with_a_scan` (host).
 
 ### thread_set_sched(thread, priority, flags) -> status
@@ -1561,12 +1685,6 @@ Set a thread's base priority (1 to 63) and flags (bit 0: round robin within its 
 `thread` 0 names the caller. Rights: MANAGE on the handle (none for 0). Errors: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED (no MANAGE; or `priority` above the thread's job's `max_prio`); INVALID_ARGS (priority 0 or above 63,
 reserved flags); BAD_STATE (the thread has ended). The effective priority may be higher while other threads donate.
-
-### thread_get_sched(thread) -> status, sched, tid
-
-`sched` packs the base priority (bits 0-7), the flags (bits 8-15) and the effective priority (bits 16-23): a syscall
-returns two values besides the status. Rights: INSPECT (none for 0, the caller). Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED.
 
 ### thread_suspend(thread) / thread_resume(thread) -> status
 
@@ -1578,7 +1696,7 @@ ACCESS_DENIED.
 
 ### process_exception_channel(process) -> channel, job_exception_channel(job) -> channel, exception_resume(exception, how) -> status
 
-(EX2, KERNEL-V1-SPEC 3.6.) A fault the kernel cannot resolve (a page fault it refuses, an illegal instruction, a breakpoint, a misaligned or refused access: `abi::arch::fault`) no longer ends the process at once if someone has asked to handle it. `process_exception_channel` and `job_exception_channel` (MANAGE on the process or job) return the user end of a new channel; the kernel keeps the other. A second call while the first channel's user end is open is BAD_STATE; one whose user end has closed replaces it. When a thread takes such a fault the kernel **stops the thread** (it is in the exception state: stopped, SUSPENDED raised, `thread_read_state` and `thread_write_state` allowed) and offers the exception to the process's channel; if there is none, its user end is closed, or the write fails (no room, the job's object limit), to the process's job's channel, then each ancestor job's. With none, the process ends as it always did with `-1000 - kind`. The message is 40 bytes (five little-endian words: kind, tid, pc, address, cause, where cause is the architecture's raw cause: on RISC-V 12, 13 or 15 for a page fault on a fetch, a load or a store) with two handles: the thread (INSPECT, MANAGE, WAIT, as `thread_spawn` gives) and the **exception** object (TRANSFER, MANAGE). `exception_resume(exception, how)` (MANAGE) says what becomes of the thread: RETRY (1) returns it to user mode from its state, which the handler may have rewritten (the SIGSEGV pattern: fix the page with `process_protect`, then RETRY), NEXT (2) offers it to the next level, KILL (3) ends the process with the usual code. An exception is resolved once (BAD_STATE after), and a process that has ended discards its exceptions (BAD_STATE). **Closing the last handle to an exception is NEXT.** Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`how`; for `exception_resume`); BAD_STATE (an exception already resolved, or one that is no longer the thread's current one, or a process that has ended; for the channel calls a second open channel or an ended process); QUOTA (the caller's table, the target's job's object or kernel-byte limit: see the room below); NO_MEMORY (no memory). **A fault is delivered with nothing allocated and nothing charged but the message's queued bytes** (OD155 (4), T257): every thread a channel covers (the process's own threads, or every thread of every process in the job and below it) holds an **exception room**, paid when it becomes covered and deepened when another level covers it: for each level that covers it one exception object (charged to the thread's job as any object is, its count and its body) and the room for one message (its 40 bytes and its two handle entries, `ksys::exception::SLOT_BYTES` of kernel bytes), and once a kernel reference to the thread's object and the room's record (`ksys::exception::ROOM_BYTES`), and the channel's user end keeps room for a full queue of 128 messages (kernel bytes charged to the target's job with the channel, credited when that end goes). So the channel calls report QUOTA or NO_MEMORY, with nothing changed, when a thread already covered cannot be given its room, and `thread_spawn` and `process_start` do the same for a thread created in a covered process. A room is given back when its thread ends (not when the channel closes: a later channel covers the thread with it again). A delivery uses one level of the room, so a NEXT finds the next level's with nothing allocated and is never refused for want of memory; what was used is made whole again when that exception is resolved or its last handle goes, **best effort**: if that refill is refused (the job at its limit, say, while the handlers still hold the earlier exceptions), a later fault uses what is left, and a thread with nothing left (and none to be had) has its fault taken by no level, so its process ends as with no handler. A full queue or a job at its IPC-bytes limit at the receiving end is a level that does not take it too. `exception_resume` allocates nothing but that best-effort refill and is never refused for want of memory. The thread is stopped *for the exception*: `thread_resume` does not release it (BAD_STATE: its suspend count is 0) and only the exception's resolution does; a `thread_suspend` on top keeps it stopped after a RETRY until it is resumed too. The thread handle in the message carries a reference of its own: closing it never destroys the thread's object. **A handler that takes an exception itself**, in the thread that reads the channel, is not special: the message waits and nobody reads it; the supervisor's job-level channel is the remedy. The kernel's end of a job's channel is released when its user end is closed (at that handle close or at that process's end), and a process's own with the process; a later call after the user end closed makes a new one. `fault::PAGER` is produced by a pager failure (MM9, `pager_fail` or a pager that died): the cause is the pager's status. Tests: `a_handler_thread_can_make_a_faulting_store_succeed_and_retry`, `a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction`, `next_reaches_the_job_channel_and_closing_the_handle_is_next`, `a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped`, `a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit` (a room made by `process_start`), `ksys/tests/exception_calls.rs` (`next_reaches_the_next_level_while_the_job_is_at_its_object_limit`), `ksys/tests/allocfail.rs` (`exception_delivered`, `exception_delivered_to_the_job`, `exception_resume_retry`, `exception_resume_next`, `exception_resume_next_to_the_job`, `exception_gone`, `thread_spawn_covered`).
+(EX2, KERNEL-V1-SPEC 3.6.) A fault the kernel cannot resolve (a page fault it refuses, an illegal instruction, a breakpoint, a misaligned or refused access: `abi::arch::fault`) no longer ends the process at once if someone has asked to handle it. `process_exception_channel` (EXCEPTION on the process) and `job_exception_channel` (MANAGE on the job) return the user end of a new channel; the kernel keeps the other. A second call while the first channel's user end is open is BAD_STATE; one whose user end has closed replaces it. When a thread takes such a fault the kernel **stops the thread** (it is in the exception state: stopped, SUSPENDED raised, `thread_read_state` and `thread_write_state` allowed) and offers the exception to the process's channel; if there is none, its user end is closed, or the write fails (no room, the job's object limit), to the process's job's channel, then each ancestor job's. With none, the process ends as it always did with `-1000 - kind`. The message is 40 bytes (five little-endian words: kind, tid, pc, address, cause, where cause is the architecture's raw cause: on RISC-V 12, 13 or 15 for a page fault on a fetch, a load or a store) with two handles: the thread (INSPECT, MANAGE, WAIT, as `thread_spawn` gives) and the **exception** object (TRANSFER, MANAGE). `exception_resume(exception, how)` (MANAGE) says what becomes of the thread (`abi::exception::`): `exception::RETRY` (1) returns it to user mode from its state, which the handler may have rewritten (the SIGSEGV pattern: fix the page with `process_protect`, then `exception::RETRY`), NEXT (2) offers it to the next level, KILL (3) ends the process with the usual code. An exception is resolved once (BAD_STATE after), and a process that has ended discards its exceptions (BAD_STATE). **Closing the last handle to an exception is NEXT.** Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`how`; for `exception_resume`); BAD_STATE (an exception already resolved, or one that is no longer the thread's current one, or a process that has ended; for the channel calls a second open channel or an ended process); QUOTA (the caller's table, the target's job's object or kernel-byte limit: see the room below); NO_MEMORY (no memory). **A fault is delivered with nothing allocated and nothing charged but the message's queued bytes** (OD155 (4), T257): every thread a channel covers (the process's own threads, or every thread of every process in the job and below it) holds an **exception room**, paid when it becomes covered and deepened when another level covers it: for each level that covers it one exception object (charged to the thread's job as any object is, its count and its body; the job's creation policy must allow channels, else the call is ACCESS_DENIED with nothing changed, AC4) and the room for one message (its 40 bytes and its two handle entries, `ksys::exception::SLOT_BYTES` of kernel bytes), and once a kernel reference to the thread's object and the room's record (`ksys::exception::ROOM_BYTES`), and the channel's user end keeps room for a full queue of 128 messages (kernel bytes charged to the target's job with the channel, credited when that end goes). So the channel calls report QUOTA or NO_MEMORY, with nothing changed, when a thread already covered cannot be given its room, and `thread_spawn` and `process_start` do the same for a thread created in a covered process. A room is given back when its thread ends (not when the channel closes: a later channel covers the thread with it again). A delivery uses one level of the room, so a NEXT finds the next level's with nothing allocated and is never refused for want of memory; what was used is made whole again when that exception is resolved or its last handle goes, **best effort**: if that refill is refused (the job at its limit, say, while the handlers still hold the earlier exceptions), a later fault uses what is left, and a thread with nothing left (and none to be had) has its fault taken by no level, so its process ends as with no handler. A full queue or a job at its IPC-bytes limit at the receiving end is a level that does not take it too. `exception_resume` allocates nothing but that best-effort refill and is never refused for want of memory. The thread is stopped *for the exception*: `thread_resume` does not release it (BAD_STATE: its suspend count is 0) and only the exception's resolution does; a `thread_suspend` on top keeps it stopped after an `exception::RETRY` until it is resumed too. The thread handle in the message carries a reference of its own: closing it never destroys the thread's object. **A handler that takes an exception itself**, in the thread that reads the channel, is not special: the message waits and nobody reads it; the supervisor's job-level channel is the remedy. The kernel's end of a job's channel is released when its user end is closed (at that handle close or at that process's end), and a process's own with the process; a later call after the user end closed makes a new one. `fault::PAGER` is produced by a pager failure (MM9, `pager_fail` or a pager that died): the cause is the pager's status. Tests: `a_handler_thread_can_make_a_faulting_store_succeed_and_retry`, `a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction`, `next_reaches_the_job_channel_and_closing_the_handle_is_next`, `a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped`, `a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit` (a room made by `process_start`), `ksys/tests/exception_calls.rs` (`next_reaches_the_next_level_while_the_job_is_at_its_object_limit`), `ksys/tests/allocfail.rs` (`exception_delivered`, `exception_delivered_to_the_job`, `exception_resume_retry`, `exception_resume_next`, `exception_resume_next_to_the_job`, `exception_gone`, `thread_spawn_covered`).
 
 ### thread_read_state(thread, kind, buffer, length) -> status, thread_write_state(thread, kind, buffer, length) -> status
 
@@ -1595,8 +1713,8 @@ WRONG_TYPE; ACCESS_DENIED; BAD_STATE (ended). Every blocking call lists INTERRUP
 Set a job's scheduling limits. Rights: SET_LIMITS. `max_prio` 1 to 63 (0 is INVALID_ARGS, OD185) and `rt_budget_ns` (per 100 ms window) must not
 exceed the parent job's; `cpu_weight` 1 to 65536 (reserved for the fair class; stored). Lowering `max_prio` lowers the
 base priority of every thread in the job and its descendants that is above it. Errors: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED (no SET_LIMITS; or a value above the parent's); INVALID_ARGS. `job_info` gains selectors 6 (`max_prio`),
-7 (RT time used this window, budget), 8 (CPU nanoseconds used by the job's subtree, 0).
+ACCESS_DENIED (no SET_LIMITS; or a value above the parent's); INVALID_ARGS. `object_get_info`'s JOB topic reads them back (`max_prio`, `rt_budget`, `cpu_weight`), with `rt_used` (RT time used this window) and
+`cpu_ns` (CPU nanoseconds used by the job's subtree).
 
 ### futex_lock_pi(address, deadline) -> status
 
@@ -1604,20 +1722,20 @@ The word at `address` holds 0 (free) or the owner's tid in bits 0-29, with bit 3
 kernel and bit 30 if an owner died holding it. A thread takes a free lock in user mode by compare-and-swap from 0 to
 its tid and releases an uncontended one by compare-and-swap back to 0; it calls the kernel only when either fails.
 `futex_lock_pi` returns OK when the caller owns the lock; while it waits, the owner runs at least at the caller's
-effective priority. A deadline of 0 polls (TIMED_OUT if it would wait). **Built (L23).** The tid is the kernel thread id (`thread_get_sched` with thread 0 names the caller's); a thread whose tid does not fit in 30 bits cannot use PI futexes (NOT_SUPPORTED). A waiter that gives up leaves the `WAITERS` bit set; the next unlock finds no queue and writes 0. Errors: INVALID_ARGS (as `futex_wait`); BAD_STATE (the word names no live thread of this process, and the kernel then poisons it; the lock is poisoned; the caller owns it already; or waiting would close a cycle of waiting threads: a deadlock; a waiter whose owner dies holding it, with the word poisoned, gets this too); NOT_SUPPORTED (the caller's tid does not fit); NO_MEMORY (the kernel could not make the room its queue needs, which it does before it touches the word or the donation graph: nothing changed, as for `futex_wait`; try again); TIMED_OUT; INTERRUPTED.
-(A chain of waiters deeper than 8 is BAD_STATE too, and a lock word in a page of a pager's VMO that is not there is SHOULD_WAIT: try again.)
+effective priority. A deadline of 0 polls (TIMED_OUT if it would wait). **Built (L23).** The tid is the kernel thread id (`object_get_info`'s THREAD topic with handle 0 names the caller's); a thread whose tid does not fit in 30 bits cannot use PI futexes (NOT_SUPPORTED). A waiter that gives up leaves the `WAITERS` bit set; the next unlock finds no queue and writes 0. Errors: INVALID_ARGS (as `futex_wait`); BAD_STATE (the word names no live thread of this process, and the kernel then poisons it; the lock is poisoned; the caller owns it already; or waiting would close a cycle of waiting threads: a deadlock; a waiter whose owner dies holding it, with the word poisoned, gets this too); NOT_SUPPORTED (the caller's tid does not fit); NO_MEMORY (the kernel could not make the room its queue needs, which it does before it touches the word or the donation graph: nothing changed, as for `futex_wait`; try again); TIMED_OUT; INTERRUPTED.
+(A chain of waiters deeper than 8 is BAD_STATE too, and a lock word in a page of a pager's VMO that is not there is RETRY, once the kernel has waited for it: call again.)
 
 ### futex_unlock_pi(address) -> status
 
 Hands the lock to the waiter with the best effective priority at that moment (first come among equals) or frees it. Errors:
-INVALID_ARGS; ACCESS_DENIED (the caller does not own it, or the word is poisoned); NOT_SUPPORTED (the caller's tid does not fit in 30 bits); SHOULD_WAIT (a pager's page); BAD_STATE (the caller's process is gone). `futex_wait` and `futex_wake` gain a flags argument whose
+INVALID_ARGS; ACCESS_DENIED (the caller does not own it, or the word is poisoned); NOT_SUPPORTED (the caller's tid does not fit in 30 bits); RETRY (a pager's page, waited for); BAD_STATE (the caller's process is gone). `futex_wait` and `futex_wake` gain a flags argument whose
 bit 0 (shared key) is reserved: NOT_SUPPORTED.
 
 ### channel_call, priority (L22, built)
 
 The caller lends its effective priority to the thread that reads its request, until the call ends for any reason (the
 reply, a timeout, a kill, an interrupt, the peer closing) or that thread ends. A request left queued by a call that
-timed out lends nothing when it is read later. `thread_get_sched` shows the reader's raised effective priority.
+timed out lends nothing when it is read later. The THREAD topic of `object_get_info` shows the reader's raised effective priority.
 
 ## Planned changes (KERNEL-V1-SPEC.md, OD126 to OD141)
 
@@ -1643,14 +1761,15 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 11 (11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version as a pair, now 18.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (18 since the status RETRY (-16) took SHOULD_WAIT's "try again" meanings and every call's work is bounded between preemption points (KW1: `process_clone_handles`, `vmo_create_physical` and the pager range calls have limits, `port_bind` checks the system-wide budget), AC6 and AC7, OD261; 17 since the one introspection call `object_get_info` replaced `object_info`, `vmo_get_size`, `process_info`, `thread_info`, `job_info` and `thread_get_sched`, AC5, OD260; 16 since every creating call names the job it charges (`job`, 0 the caller's own, the last argument) and a job has a creation-policy mask, a field of the limits record that makes it 13 words, AC4; 15 since the records of `job_create`, `job_set_limits`, `thread_spawn` and `process_start` are versioned `(ptr, size)` records, the region and I/O limits are fields of the limits record and `job_set_region_limit` and `job_set_io_limits` are gone, AC3; 14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213
-  (6), and which needs no number of its own). The version changes only when a call is added
-  or a limit is raised, never when something is removed or made stricter.
-- **Additive only.** A released function keeps its name, its argument registers and its results. A call is added as a new function; a changed one is a new function
-  beside the old. A capability that is taken away stays as a function that returns `NOT_SUPPORTED`.
+  (6), and which needs no number of its own). Until the freeze every PR that changes the ABI bumps the major, once (a program built for another major is refused at load, so a breaking change must say so); from the freeze a change that only adds is a minor bump (AC1b).
+- **Additive only, from the freeze (FZ1).** From the freeze a released function keeps its name, its argument registers and its results; a call is added as a
+  new function, a changed one is a new function beside the old, and a capability that is taken away stays as a function that returns `NOT_SUPPORTED`
+  (KERNEL-V1-SPEC 3.1). Until then (owner, 2026-12-03) a call changes in place, a removed call is deleted with no stub, and numbers may be reused; each PR that
+  changes the ABI bumps the version once.
 - **Features are probed by calling.** A program asks whether the kernel does something by making the call and reading the status (`NOT_SUPPORTED`, `BAD_SYSCALL`
   from `sys_raw`), not by comparing versions.
 - The list of the released symbols is `libsys/symbols-v1.txt`; `cargo test -p libsys` fails when one of them is missing from the built library.

@@ -29,6 +29,7 @@ fn job(jobs: &mut kcore::job::Jobs, pages: u64) -> JobId {
             ipc_bytes: 1 << 20,
             kernel_bytes: 0,
             large_pages: kcore::job::UNLIMITED,
+            ..Limits::UNLIMITED
         },
     )
     .unwrap()

@@ -80,7 +80,7 @@ pub enum Resource {
 }
 
 /// The two device resources of IOMMU-SPEC 5.3 (OD166 point 4), kept apart from `Resource` and `Limits` because they are set by a call of
-/// their own (`job_set_io_limits`) and have no default: a job on which none is set, and none of whose ancestors has one, is unlimited (as
+/// their own (`Limits::io_pages` and `io_vectors`, AC3) and have no default: a job on which none is set, and none of whose ancestors has one, is unlimited (as
 /// the region limit). Usage is counted on the job and every ancestor (J1), and the smallest limit along the ancestors applies, so a child
 /// inherits its parent's cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl IoResource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub processes: u64,
     pub threads: u64,
@@ -115,6 +115,39 @@ pub struct Limits {
     pub kernel_bytes: u64,
     /// The pages of LARGE VMOs the job may hold (T318): 0 none, [`UNLIMITED`] no limit of its own (the smallest along the ancestors applies).
     pub large_pages: u64,
+    /// The most regions one address space of a process of the job may hold (PL8; AC3: a field of the limits record, it was `job_set_region_limit`):
+    /// [`UNLIMITED`] none of its own (the smallest along the ancestors applies, and `MAX_REGIONS` caps it).
+    pub regions: u64,
+    /// The job's own limit on I/O-mapped pages (IOMMU-SPEC 5.3; AC3: it was `job_set_io_limits`): [`UNLIMITED`] none of its own.
+    pub io_pages: u64,
+    /// The job's own limit on interrupt vectors (IOMMU-SPEC 5.3): [`UNLIMITED`] none of its own.
+    pub io_vectors: u64,
+    /// The kinds of object the job and every job below it may not create (AC4, `abi::deny`): the job's own mask. The effective mask of a job is its own OR every
+    /// ancestor's ([`Jobs::effective_deny`]); [`Jobs::set_limits`] may add bits and never clears one ([`JobError::Widened`]).
+    pub deny: u64,
+}
+
+/// Hand-written (a derive over twelve fields builds a frame past KT13's 1 KiB): the fields as one list, in declaration order.
+impl core::fmt::Debug for Limits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Limits")?;
+        f.debug_list()
+            .entries([
+                self.processes,
+                self.threads,
+                self.pages,
+                self.jobs,
+                self.objects,
+                self.ipc_bytes,
+                self.kernel_bytes,
+                self.large_pages,
+                self.regions,
+                self.io_pages,
+                self.io_vectors,
+                self.deny,
+            ])
+            .finish()
+    }
 }
 
 /// `Limits::kernel_bytes` for "the default": an eighth of the page limit, in bytes.
@@ -131,7 +164,19 @@ impl Limits {
         ipc_bytes: UNLIMITED,
         kernel_bytes: KERNEL_BYTES_DERIVED,
         large_pages: UNLIMITED,
+        regions: UNLIMITED,
+        io_pages: UNLIMITED,
+        io_vectors: UNLIMITED,
+        deny: 0,
     };
+
+    /// The own limit on a device resource (IOMMU-SPEC 5.3).
+    const fn io(&self, r: IoResource) -> u64 {
+        match r {
+            IoResource::MappedPages => self.io_pages,
+            IoResource::Vectors => self.io_vectors,
+        }
+    }
 
     fn get(&self, r: Resource) -> u64 {
         match r {
@@ -253,6 +298,10 @@ pub enum JobError {
     /// The charge is within every job's limit but would take the machine's committed pages past its commit limit (RAM less the kernel's
     /// reserve, OD192): the machine has no memory to give.
     NoCommit,
+    /// The job's effective creation-policy mask (its own OR every ancestor's) has the kind of the object being made (AC4): ACCESS_DENIED, nothing charged or made.
+    Denied,
+    /// `set_limits` would clear a bit of the job's own creation-policy mask (AC4): a widening, as rights never grow back: ACCESS_DENIED, nothing changed.
+    Widened,
 }
 
 impl JobError {
@@ -263,6 +312,7 @@ impl JobError {
             JobError::Exceeded => abi::status::Status::Quota,
             JobError::TooManyJobs | JobError::NoCommit => abi::status::Status::NoMemory,
             JobError::NoSuchJob => abi::status::Status::BadState,
+            JobError::Denied | JobError::Widened => abi::status::Status::AccessDenied,
         }
     }
 }
@@ -305,12 +355,8 @@ struct Rec {
     parent: Option<JobId>,
     limits: Limits,
     sched: SchedLimits,
-    /// Most regions one address space of this job's processes may hold (PL8: the per-job quota that replaces a constant; the effective value is the
-    /// smallest along the ancestors; `UNLIMITED` is the hard backstop only).
-    regions: u64,
-    /// The job's own limits on the two device resources (IOMMU-SPEC 5.3), by `IoResource`: `UNLIMITED` unless set. Hierarchical like `regions`: the smallest
-    /// along the ancestors applies, and a charge is checked against every one of them.
-    io_limit: [u64; IO_RESOURCES],
+    // (the job's own limit on the regions of an address space, PL8, and on the two device resources, IOMMU-SPEC 5.3, are `limits.regions`, `limits.io_pages` and
+    // `limits.io_vectors`: `UNLIMITED` unless set; hierarchical, the smallest along the ancestors applies)
     /// Usage of the two device resources by this job and everything below it (J1: counted on every ancestor).
     io_used: [u64; IO_RESOURCES],
     usage: Usage,
@@ -456,8 +502,6 @@ impl Jobs {
             parent: None,
             limits: Limits::UNLIMITED,
             sched: SchedLimits::ROOT,
-            regions: UNLIMITED,
-            io_limit: [UNLIMITED; IO_RESOURCES],
             io_used: [0; IO_RESOURCES],
             usage: Usage::default(),
             uses: 1,
@@ -893,8 +937,6 @@ impl Jobs {
             parent: Some(parent),
             limits,
             sched: inherited,
-            regions: UNLIMITED,
-            io_limit: [UNLIMITED; IO_RESOURCES],
             io_used: [0; IO_RESOURCES],
             usage: Usage::default(),
             uses: 1,
@@ -987,7 +1029,7 @@ impl Jobs {
         let mut lim = UNLIMITED;
         while let Some(c) = cur {
             match self.rec(c) {
-                Some(r) => lim = lim.min(r.regions),
+                Some(r) => lim = lim.min(r.limits.regions),
                 None => break,
             }
             cur = self.parent(c);
@@ -1022,9 +1064,10 @@ impl Jobs {
         Ok(())
     }
 
-    /// Set the job's own limit on regions per address space (see `region_limit`).
+    /// Set the job's own limit on regions per address space (see `region_limit`; the calls set it through `Limits::regions`, AC3).
     pub fn set_region_limit(&mut self, id: JobId, regions: u64) -> Result<(), JobError> {
-        self.rec_mut(id).ok_or(JobError::NoSuchJob)?.regions = regions;
+        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
+        rec.limits.regions = regions;
         Ok(())
     }
 
@@ -1067,9 +1110,46 @@ impl Jobs {
 
     /// Change a job's limits. Usage above a new limit is not an error: later charges fail until
     /// usage is back under it.
+    ///
+    /// The record replaces every limit the job has of its own, the region limit and the two I/O limits with the rest (AC3): a field the record did
+    /// not set is [`UNLIMITED`], so a shorter record clears them.
     pub fn set_limits(&mut self, id: JobId, limits: Limits) -> Result<(), JobError> {
-        self.rec_mut(id).ok_or(JobError::NoSuchJob)?.limits = limits;
+        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
+        // (AC4: the creation-policy mask only grows; the whole call is refused, nothing changes)
+        if rec.limits.deny & !limits.deny != 0 {
+            return Err(JobError::Widened);
+        }
+        rec.limits = limits;
         Ok(())
+    }
+
+    /// The creation-policy mask that applies to `id` (AC4): its own `Limits::deny` OR every ancestor's, so a kind a job denies is denied to every job below it
+    /// (J5: a child never has more than its parent allows). 0 for a job that does not exist.
+    pub fn effective_deny(&self, id: JobId) -> u64 {
+        let mut cur = Some(id);
+        let mut mask = 0;
+        while let Some(c) = cur {
+            match self.rec(c) {
+                Some(r) => mask |= r.limits.deny,
+                None => break,
+            }
+            cur = self.parent(c);
+        }
+        mask
+    }
+
+    /// May a call that charges `job` make an object of `kind` (a bit of `abi::deny`)? [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has it
+    /// (AC4). It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes nothing. A job that does not exist is
+    /// [`JobError::NoSuchJob`].
+    pub fn admit(&self, job: JobId, kind: u64) -> Result<(), JobError> {
+        if !self.exists(job) {
+            return Err(JobError::NoSuchJob);
+        }
+        if self.effective_deny(job) & kind != 0 {
+            Err(JobError::Denied)
+        } else {
+            Ok(())
+        }
     }
 
     /// Charge `n` of `r` to `id` and every ancestor; all or nothing.
@@ -1188,7 +1268,7 @@ impl Jobs {
         room
     }
 
-    /// Set the job's own limits on I/O-mapped pages and on interrupt vectors (`job_set_io_limits`, IOMMU-SPEC 5.3; `UNLIMITED` for none).
+    /// Set the job's own limits on I/O-mapped pages and on interrupt vectors (IOMMU-SPEC 5.3; `UNLIMITED` for none; the calls set them through `Limits`, AC3, and this is for the host tests).
     /// Usage above a new limit is not an error: later charges fail until usage is back under it.
     pub fn set_io_limits(
         &mut self,
@@ -1196,7 +1276,9 @@ impl Jobs {
         io_pages: u64,
         vectors: u64,
     ) -> Result<(), JobError> {
-        self.rec_mut(id).ok_or(JobError::NoSuchJob)?.io_limit = [io_pages, vectors];
+        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
+        rec.limits.io_pages = io_pages;
+        rec.limits.io_vectors = vectors;
         Ok(())
     }
 
@@ -1207,7 +1289,7 @@ impl Jobs {
         let mut lim = UNLIMITED;
         while let Some(c) = cur {
             let Some(rec) = self.rec(c) else { break };
-            lim = lim.min(rec.io_limit[r.index()]);
+            lim = lim.min(rec.limits.io(r));
             cur = rec.parent;
         }
         lim
@@ -1216,7 +1298,7 @@ impl Jobs {
     /// The job's own limit on `r` as set (not inherited).
     #[allow(clippy::indexing_slicing)] // INVARIANT: IoResource::index() < IO_RESOURCES
     pub fn io_own_limit(&self, id: JobId, r: IoResource) -> Option<u64> {
-        Some(self.rec(id)?.io_limit[r.index()])
+        Some(self.rec(id)?.limits.io(r))
     }
 
     /// What the job and everything below it use of `r`.
@@ -1237,7 +1319,7 @@ impl Jobs {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let rec = self.rec(c).ok_or(JobError::NoSuchJob)?;
-            let limit = rec.io_limit[i];
+            let limit = rec.limits.io(r);
             if limit != UNLIMITED && rec.io_used[i].saturating_add(n) > limit {
                 return Err(JobError::Exceeded);
             }

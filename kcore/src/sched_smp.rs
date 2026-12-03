@@ -1220,7 +1220,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
     }
 
-    /// Charge hart `h`'s running thread up to the clock source's now (no-op without a source): a reader of the accounts (`job_info`)
+    /// Charge hart `h`'s running thread up to the clock source's now (no-op without a source): a reader of the accounts (`object_get_info`'s JOB topic)
     /// calls this first, because a tickless hart with one runnable thread has no event that would.
     pub fn charge_now(&self, h: usize) {
         if let Some(f) = self.clock {

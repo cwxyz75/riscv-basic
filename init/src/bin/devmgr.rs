@@ -52,7 +52,7 @@
 //!    smaller than its class needs; bus mastering stays off; and refuse (`Busy`) a function already claimed, or a driver job that
 //!    already holds a claim (one function per job);
 //! 2. reset the device (10.4: it may have been left running; loud if it does not complete), set **finite limits of both kinds** on
-//!    the driver's job (`job_set_io_limits`: the pages of the class's DMA VMOs with a small margin, and exactly the class's vectors;
+//!    the driver's job (the I/O limits of the job's limits record: the pages of the class's DMA VMOs with a small margin, and exactly the class's vectors;
 //!    hierarchical, so a job the driver makes is bound by them), then `iodomain_create` for the function's requester id, naming
 //!    that job;
 //! 3. create the driver's DMA VMOs (`vmo_create_dma_in`, charged to the driver's job);
@@ -84,7 +84,7 @@ use alloc::vec::Vec;
 use proto::bootimg;
 use proto::devmgr::{self, Status};
 use proto::startup::{Role, Startup};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::service::{self, Core, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -113,7 +113,7 @@ fn read_dtb(res: u64, me: u64) -> Option<Vec<u8>> {
 }
 
 fn blkd_image(bi: u64) -> Option<Vec<u8>> {
-    let total = sys::vmo_get_size(bi).a1;
+    let total = sys::vmo_size(bi).a1;
     let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
     let entries = bootimg::parse_prefix(&prefix, total).ok()?;
     let e = entries.iter().find(|e| e.name == b"bin/blkd")?;
@@ -245,13 +245,14 @@ enum Claimant {
 
 impl Claimant {
     fn domain_rights(self) -> Rights {
-        let driver = Rights::IO_MAP
-            .union(Rights::IO_UNMAP)
+        let driver = DomainRights::IO_MAP
+            .rights()
+            .union(DomainRights::IO_UNMAP.rights())
             .union(Rights::TRANSFER);
         match self {
             Claimant::Driver => driver,
             Claimant::Supervisor => driver
-                .union(Rights::IO_DESTROY)
+                .union(DomainRights::IO_DESTROY.rights())
                 .union(Rights::WAIT)
                 .union(Rights::INSPECT)
                 .union(Rights::DUPLICATE),
@@ -286,7 +287,14 @@ struct SysKernel {
 
 impl pcicore::claim::Kernel for SysKernel {
     fn set_io_limits(&mut self, pages: u64, vectors: u64) -> bool {
-        sys::job_set_io_limits(self.job, pages, vectors).status == 0
+        // (the record replaces ALL of the job's own limits (the claim sets the driver job's limits; the job is the claimant's own, which could set them itself, and
+        // the ancestors' limits still bound it): the claimed driver job is made for the driver and is documented to carry no limits of its own)
+        sys::job_set_limits_with(
+            self.job,
+            &sys::JobLimits::new(sys::NO_LIMITS).with_io(pages, vectors),
+        )
+        .status
+            == 0
     }
     fn domain_create(&mut self) -> Option<u64> {
         let r = sys::iodomain_create(self.res, u64::from(self.rid), self.job);
@@ -842,7 +850,7 @@ impl Service for DevMgr {
                 if d.status == 0 {
                     sys::handle_close(d.a1 as u64);
                 }
-                sys::job_info(j, 12).status == 0 && d.status == 0
+                sys::job_usage(j, sys::Reading::IoPages).status == 0 && d.status == 0
             };
             if hs.is_empty() || hs.len() > 2 || (hs.len() == 2 && !job_ok(hs[1])) {
                 for &h in hs {
@@ -974,7 +982,10 @@ impl Service for DevMgr {
                     // read-only: the claimant can map and read the time, nothing else
                     let d = sys::handle_duplicate(
                         vmo,
-                        Rights::READ.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                        Rights::READ.0
+                            | VmoRights::MAP.bits()
+                            | Rights::TRANSFER.0
+                            | Rights::INSPECT.0,
                     );
                     if d.status != 0 {
                         return self.reply(key, txid, Status::Failed, None);
@@ -1083,7 +1094,7 @@ impl DevMgr {
                 .get(usize::from(index))
                 .ok_or(Status::NoDevice)?;
             if what == ByClass::ReclaimNet {
-                let koid = sys::object_info(job);
+                let koid = sys::koids(job);
                 let held = pci.devs.get(i).and_then(|d| d.claim.as_ref());
                 if koid.status != 0
                     || !held.is_some_and(|c| {
@@ -1144,8 +1155,8 @@ impl DevMgr {
         if d.claim.is_some() {
             return Err(Status::Busy);
         }
-        // one function per driver job: its limits are this function's (`job_set_io_limits` replaces them)
-        let job_koid = sys::object_info(job);
+        // one function per driver job: its limits are this function's (`job_set_limits` replaces them)
+        let job_koid = sys::koids(job);
         if job_koid.status != 0 {
             return Err(Status::BadRequest);
         }

@@ -3,6 +3,7 @@
 mod common;
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_MSGS};
 use abi::rights::Rights;
+use abi::rights::{ProcessRights, VmoRights};
 use abi::signals;
 use abi::status::Status;
 use abi::Handle;
@@ -1254,7 +1255,7 @@ fn process_and_vmo_handles_check_type_and_rights() {
     let v = vmo_object_create(&mut reg, &mut t, 9).unwrap();
     let (p, pobj) = process_object_create(&mut reg, &mut t, 3, true).unwrap();
     let e = event_create(&mut reg, &mut t).unwrap();
-    assert_eq!(vmo_of(&reg, &t, v, Rights::MAP), Ok(9));
+    assert_eq!(vmo_of(&reg, &t, v, VmoRights::MAP), Ok(9));
     assert_eq!(vmo_of(&reg, &t, p, Rights::NONE), Err(Status::WrongType));
     assert_eq!(
         vmo_of(&reg, &t, Handle(77), Rights::NONE),
@@ -1268,7 +1269,7 @@ fn process_and_vmo_handles_check_type_and_rights() {
         Err(Status::AccessDenied)
     );
     assert_eq!(
-        process_of(&reg, &t, p, Rights::MANAGE).map(|(_, pid, term, code)| (pid, term, code)),
+        process_of(&reg, &t, p, ProcessRights::START).map(|(_, pid, term, code)| (pid, term, code)),
         Ok((3, false, 0))
     );
     assert_eq!(

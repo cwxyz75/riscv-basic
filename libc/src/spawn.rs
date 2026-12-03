@@ -180,7 +180,9 @@ fn status_errno(st: i32) -> c_int {
         s if s == ps::NOT_FOUND => 2,
         s if s == ps::QUOTA => 11,
         s if s == ps::BAD_REQUEST => 22,
-        -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
+        s if s == ps::ABI_MISMATCH => 8, // ENOEXEC: built for another ABI than this kernel's, or no ABI note (AC1b)
+        -5 | -15 => 12,                  // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
+        -16 => 11,                       // EAGAIN: RETRY from the kernel, nothing changed (AC6)
         _ => 5,
     }
 }
@@ -365,7 +367,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
         }
     }
     if sig == 19 || sig == 18 {
-        // a child this process holds a handle to is stopped or continued directly (the handle carries KILL)
+        // a child this process holds a handle to is stopped or continued directly (the handle carries SUSPEND)
         let h = CHILDREN
             .lock()
             .iter()
@@ -601,7 +603,7 @@ unsafe fn exec_with(
                 crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true),
                 crate::sig::Wait::Ready(_)
             ) {}
-            let code = sys::process_info(h).a1 as i64 as i32;
+            let code = sys::process_exit_code(h).a1 as i64 as i32;
             sys::handle_close(h);
             crate::compat::_exit(code)
         }
@@ -804,7 +806,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
                 let code = match c.done {
                     Some(code) => code,
                     None => {
-                        let code = sys::process_info(c.h).a1 as i64 as i32;
+                        let code = sys::process_exit_code(c.h).a1 as i64 as i32;
                         sys::handle_close(c.h);
                         code
                     }

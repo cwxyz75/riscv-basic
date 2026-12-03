@@ -369,7 +369,7 @@ impl Drv {
                     Some((_, msg::Msg::Detach)) => return Err(0),
                     _ => return Err(self.violation("an unexpected control message")),
                 },
-                Some(Sys::ShouldWait) => return Ok(()),
+                Some(Sys::ShouldWait) | Some(Sys::Retry) => return Ok(()),
                 _ => return Err(EXIT_CTL),
             }
         }
@@ -444,7 +444,7 @@ struct Mapped {
 
 /// The pages of a VMO, if it is a whole number of them.
 fn pages_of(vmo: u64) -> Option<u64> {
-    let r = sys::vmo_get_size(vmo);
+    let r = sys::vmo_size(vmo);
     let bytes = r.a1 as u64;
     (r.status() == Some(Sys::Ok) && bytes > 0 && bytes.is_multiple_of(PAGE)).then_some(bytes / PAGE)
 }

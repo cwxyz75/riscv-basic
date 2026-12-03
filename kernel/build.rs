@@ -105,6 +105,18 @@ fn main() {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());
         let bytes = std::fs::read(&src).unwrap_or_default();
+        // AC1b (P10): a program that lost its ABI note, or carries another pair than this build's, fails the build (a missing program is an empty
+        // entry, so that a bare `cargo clippy` still builds). The loaders refuse such a program at run time; this is the same check made before any boot.
+        if !bytes.is_empty() {
+            let want = (abi::version::MAJOR, abi::version::MINOR);
+            match kcore::elf::abi_note(&bytes) {
+                Ok(pair) if pair == want => {}
+                other => panic!(
+                    "{}: the ABI note is {other:?}, want Ok({want:?}): every program must carry `.note.sysabi` with the pair of `abi::version` (rt emits it; a program with its own `_start` must emit it itself)",
+                    src.display()
+                ),
+            }
+        }
         if name != "suite" && name != "abi_conformance" && name != "kfuzz" {
             image_files.push((format!("bin/{name}").into_bytes(), bytes.clone()));
         }

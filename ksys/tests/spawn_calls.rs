@@ -46,7 +46,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -118,7 +117,7 @@ fn world() -> W {
 }
 
 impl W {
-    fn record(&mut self, w: [u64; 8]) {
+    fn record(&mut self, w: [u64; 7]) {
         let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = self.us.procs.get_mut(&1).unwrap();
         kcore::usercopy::copy_to_user_in(
@@ -129,19 +128,19 @@ impl W {
         )
         .unwrap();
     }
-    /// A record: entry, arg, tp, stack bytes, guard bytes, prio | flags << 32, caller sp, reserved.
-    fn spawn(&mut self, rec: [u64; 8]) -> Result<ksys::Spawn, Status> {
+    /// A record: entry, arg, tp, stack bytes, guard bytes, prio | flags << 32, caller sp (56 bytes, `abi::spawn::ARGS_BYTES`).
+    fn spawn(&mut self, rec: [u64; 7]) -> Result<ksys::Spawn, Status> {
         self.record(rec);
         ksys::thread_spawn(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             1,
             10,
-            [self.ph, REC, 0, 0, 0, 0],
+            [self.ph, REC, 56, 0, 0, 0],
         )
     }
-    fn plain(&self) -> [u64; 8] {
-        [CODE, 7, 0x1234, 0, 0, 0, 0, 0]
+    fn plain(&self) -> [u64; 7] {
+        [CODE, 7, 0x1234, 0, 0, 0, 0]
     }
     fn pages_used(&self, job: JobId) -> u64 {
         self.jobs.usage(job).unwrap().get(Resource::Pages)
@@ -229,7 +228,7 @@ fn the_error_rows_in_order() {
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
-            [0x999, 0x10, 0, 0, 0, 0]
+            [0x999, 0x10, 56, 0, 0, 0]
         ),
         Err(Status::InvalidArgs)
     );
@@ -239,7 +238,7 @@ fn the_error_rows_in_order() {
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
-            [0x999, REC, 0, 0, 0, 0]
+            [0x999, REC, 56, 0, 0, 0]
         ),
         Err(Status::BadHandle)
     );
@@ -257,7 +256,7 @@ fn the_error_rows_in_order() {
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             10,
-            [weak.0, REC, 0, 0, 0, 0]
+            [weak.0, REC, 56, 0, 0, 0]
         ),
         Err(Status::AccessDenied)
     );
@@ -285,7 +284,6 @@ fn the_error_rows_in_order() {
     w.us.procs.get_mut(&2).unwrap().killed = None;
     for (name, mutate) in [
         ("entry not executable", (0usize, CODE + 0x10_000)),
-        ("reserved", (7, 1)),
         ("priority over 63", (5, 64)),
         ("unknown flag", (5, 16u64 << 32)),
         ("stack too big", (3, sp::MAX_STACK + 1)),
@@ -340,7 +338,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         (0, 0, 0),
         "the thread charge and the table charge both went back"
     );
-    // the caller's job has no room for the thread's object
+    // the target process's job has no room for the thread's object (AC4: the thread's object is charged to the job of the process it belongs to, not the caller's)
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     let none = w
         .jobs
@@ -352,13 +350,14 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
             },
         )
         .unwrap();
-    w.us.procs.get_mut(&1).unwrap().job = none;
+    w.us.procs.get_mut(&2).unwrap().job = none;
     assert_eq!(w.spawn(w.plain()), Err(Status::Quota));
-    w.us.procs.get_mut(&1).unwrap().job = JobId::ROOT;
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     assert_eq!(
         (w.threads_charged(JobId::ROOT), w.pages_used(JobId::ROOT)),
         (threads, pages)
     );
+    assert_eq!(w.threads_charged(none), 0, "the thread's charge went back");
     assert_eq!(w.us.procs[&2].threads_alive, 0);
     assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
     // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
@@ -397,7 +396,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             creator,
-            [w.ph, REC, 0, 0, 0, 0],
+            [w.ph, REC, 56, 0, 0, 0],
         )
         .unwrap()
         .prio
@@ -689,7 +688,9 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         "the pages are the user stack's, and no more: not the kernel stack, not the tables"
     );
 
-    let snapshot = |w: &W, j: JobId| {
+    let snapshot = |w: &mut W, j: JobId| {
+        // (AC4: the thread's object is charged to the process's job, so the credit of the one a refused spawn made and closed is applied here, as the next charge or reading would)
+        ipc::settle(&mut w.us.objs, &mut w.jobs);
         (
             w.jobs.usage(j).unwrap(),
             w.jobs.kernel_frames(),
@@ -739,22 +740,26 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
         )
         .unwrap();
     w.us.procs.get_mut(&2).unwrap().job = short;
-    let before = snapshot(&w, short);
+    let before = snapshot(&mut w, short);
     assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::Quota));
-    assert_eq!(snapshot(&w, short), before, "a QUOTA spawn changed nothing");
+    assert_eq!(
+        snapshot(&mut w, short),
+        before,
+        "a QUOTA spawn changed nothing"
+    );
 
     // the machine's commit one frame short of the spawn: NO_MEMORY, and nothing changed
     let mut w = world();
     w.record(r);
     let open = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.us.procs.get_mut(&2).unwrap().job = open;
-    let before = snapshot(&w, open);
+    let before = snapshot(&mut w, open);
     let committed = w.jobs.committed();
     let pages = pages + grant;
     w.jobs.set_commit_limit(committed + frames + pages - 1);
     assert_eq!(w.spawn(w.plain()).map(|_| ()), Err(Status::NoMemory));
     assert_eq!(
-        snapshot(&w, open),
+        snapshot(&mut w, open),
         before,
         "a NO_MEMORY spawn changed nothing"
     );
@@ -902,4 +907,109 @@ fn stacks_of_random_sizes_and_guards_at_random_hints_keep_every_guard() {
             assert_guards_hold(&w, &format!("round {round}, stack {i}"));
         }
     }
+}
+
+/// AC3 (SYSCALLS.md "Versioned records"): `thread_spawn`'s record is a `(ptr, size)` record whose first and only version is `abi::spawn::ARGS_BYTES` (56)
+/// bytes: a shorter size is INVALID_ARGS, so is a size over 4096 or a bad pointer, a longer record is accepted with a zero tail and refused with
+/// NOT_SUPPORTED when any byte past the 56 is set, a record may cross a page boundary, and every refusal changes nothing.
+#[test]
+fn the_spawn_record_is_a_versioned_ptr_size_record() {
+    let mut w = world();
+    // a second page after the record's, so that a record can cross the boundary
+    let more = w.vmos.create(&mut w.jobs, 1);
+    w.us.procs
+        .get_mut(&1)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .map_region(&mut w.vmos, REC + 4096, 1, more, 0, Perms::RW.user())
+        .unwrap();
+    let bytes = |w: &W, n: usize| -> Vec<u8> {
+        let mut v: Vec<u8> = w.plain().iter().flat_map(|x| x.to_le_bytes()).collect();
+        v.resize(n.max(56), 0);
+        v.truncate(n);
+        v
+    };
+    let put = |w: &mut W, at: u64, data: &[u8]| {
+        let p = w.us.procs.get_mut(&1).unwrap();
+        kcore::usercopy::copy_to_user_in(
+            p.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            at,
+            data,
+        )
+        .unwrap();
+    };
+    let call = |w: &mut W, at: u64, size: u64| -> Result<ksys::Spawn, Status> {
+        ksys::thread_spawn(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            10,
+            [w.ph, at, size, 0, 0, 0],
+        )
+    };
+    let threads = |w: &W| w.threads_charged(JobId::ROOT);
+    let b = bytes(&w, 4096);
+    put(&mut w, REC, &b);
+    let before = threads(&w);
+    // below the first version, above the largest record: INVALID_ARGS before the pointer is read
+    for size in [0, 1, 8, 55, 4097, 1 << 20, u64::MAX] {
+        assert_eq!(
+            call(&mut w, REC, size).err(),
+            Some(Status::InvalidArgs),
+            "size {size}"
+        );
+        assert_eq!(
+            call(&mut w, 0, size).err(),
+            Some(Status::InvalidArgs),
+            "size {size}, no pointer"
+        );
+    }
+    // a bad pointer, and a record that runs off the end of the mapping
+    for at in [0, 0x10, REC - 8, REC + 2 * 4096 - 8] {
+        assert_eq!(
+            call(&mut w, at, 56).err(),
+            Some(Status::InvalidArgs),
+            "pointer {at:#x}"
+        );
+    }
+    assert_eq!(
+        call(&mut w, REC + 2 * 4096 - 64, 128).err(),
+        Some(Status::InvalidArgs),
+        "a zero tail past the end"
+    );
+    // a byte set past the 56, wherever it is
+    for (size, at) in [
+        (57, 56),
+        (64, 56),
+        (64, 63),
+        (200, 199),
+        (4096, 4095),
+        (4096, 100),
+    ] {
+        let mut r = bytes(&w, size);
+        r[at] = 1;
+        put(&mut w, REC, &r);
+        assert_eq!(
+            call(&mut w, REC, size as u64).err(),
+            Some(Status::NotSupported),
+            "size {size}, byte {at}"
+        );
+    }
+    assert_eq!(threads(&w), before, "the refusals charged no thread");
+    // exactly the record, and longer with a zero tail
+    for size in [56usize, 57, 64, 200, 4096] {
+        let r = bytes(&w, size);
+        put(&mut w, REC, &r);
+        assert!(call(&mut w, REC, size as u64).is_ok(), "size {size}");
+    }
+    // across a page boundary
+    let r = bytes(&w, 56);
+    put(&mut w, REC + 4096 - 24, &r);
+    assert!(
+        call(&mut w, REC + 4096 - 24, 56).is_ok(),
+        "a record across a page boundary"
+    );
+    assert_eq!(threads(&w), before + 6);
 }

@@ -1,6 +1,7 @@
 //! The VMO calls on the host (TS3b): the error rows of SYSCALLS.md, over the kernel's real VMO table and address-space code.
 use abi::limits::{MAX_COMMIT_PAGES, MAX_MSG_BYTES};
 use abi::rights::Rights;
+use abi::rights::VmoRights;
 use abi::status::Status;
 use abi::syscall as nr;
 use kcore::job::{JobId, Limits};
@@ -22,7 +23,7 @@ fn vmo_create_rows() {
         Status::InvalidArgs
     );
     let v = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0, Some(4 * 4096));
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(4 * 4096));
     // a job argument that is not a job handle
     assert_eq!(
         w.err(nr::VMO_CREATE, [4096, 0x999, 0, 0, 0, 0]),
@@ -66,10 +67,7 @@ fn vmo_create_is_charged_to_the_job_and_a_failure_frees_the_vmo() {
 fn vmo_size_read_write_rows() {
     let mut w = world();
     let v = w.ok(nr::VMO_CREATE, [2 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(
-        w.err(nr::VMO_GET_SIZE, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
+    assert_eq!(w.vmo_record(0x999).unwrap_err(), Status::BadHandle);
     w.poke(BASE, b"vmo data");
     w.ok(nr::VMO_WRITE, [v, 4090, BASE, 8, 0, 0]);
     w.ok(nr::VMO_READ, [v, 4090, BASE + 0x100, 8, 0, 0]);
@@ -116,10 +114,7 @@ fn vmo_size_read_write_rows() {
         w.err(nr::VMO_READ, [ch, 0, BASE, 1, 0, 0]),
         Status::WrongType
     );
-    assert_eq!(
-        w.err(nr::VMO_GET_SIZE, [ch, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
+    assert_eq!(w.vmo_record(ch).unwrap_err(), Status::WrongType);
 }
 
 #[test]
@@ -156,7 +151,7 @@ fn vmo_commit_rows() {
         Status::TooBig
     );
     // (an ordinary VMO is committed with WRITE, OD213 (6): a handle without it cannot)
-    let no_write = w.narrow(v, Rights(Rights::READ.0 | Rights::MAP.0));
+    let no_write = w.narrow(v, Rights(Rights::READ.0 | VmoRights::MAP.bits()));
     assert_eq!(
         w.err(nr::VMO_COMMIT, [no_write, 0, 4096, 0, 0, 0]),
         Status::AccessDenied
@@ -197,18 +192,7 @@ fn physical_creation_needs_the_resource_and_the_retired_calls_are_gone() {
         w.err(nr::VMO_CREATE_PHYSICAL, [v, 0x1000_0000, 4096, 0, 0, 0]),
         Status::WrongType
     );
-    // IOMMU12 (IOMMU-SPEC 4.8): the two-argument `vmo_create_dma` and `vmo_phys_addr` are not calls of the kernel any more: no layer
-    // of the syscall code takes their old numbers (the kernel's dispatch answers BAD_SYSCALL for a number nothing takes), whatever the
-    // arguments, a real VMO or resource handle included
-    for &(name, n) in nr::RETIRED {
-        for a in [
-            [v, 1, 0, 0, 0, 0],
-            [0x999, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0],
-        ] {
-            assert!(w.call(n, a).is_none(), "{name} ({n}) is still a call");
-        }
-    }
+    // (AC1: the two-argument `vmo_create_dma` and `vmo_phys_addr` are gone with their numbers, which are free: `abi`'s table has neither)
     let _ = SAME;
 }
 
@@ -217,12 +201,12 @@ fn vmo_create_takes_bytes_and_rounds_up_to_pages() {
     let mut w = world();
     let v = w.ok(nr::VMO_CREATE, [1, 0, 0, 0, 0, 0]).0.unwrap();
     assert_eq!(
-        w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0,
+        Some(w.vmo_record(v).unwrap().size),
         Some(4096),
         "one byte is a page"
     );
     let v = w.ok(nr::VMO_CREATE, [4097, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0, Some(8192));
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(8192));
     let top = abi::user::TOP;
     assert!(w.ok(nr::VMO_CREATE, [top, 0, 0, 0, 0, 0]).0.is_some());
     assert_eq!(
@@ -243,10 +227,10 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
     let plain = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
     assert_eq!(rights_of(&w, plain), Rights::VMO);
     assert!(
-        rights_of(&w, plain).contains(Rights::RESIZE),
+        rights_of(&w, plain).contains(VmoRights::RESIZE.rights()),
         "T326: the creator's handle can resize and decommit"
     );
-    assert!(!rights_of(&w, plain).contains(Rights::COMMIT));
+    assert!(!rights_of(&w, plain).contains(VmoRights::COMMIT.rights()));
     let reserve = w
         .ok(
             nr::VMO_CREATE,
@@ -256,26 +240,33 @@ fn only_a_reserve_vmo_handle_has_commit_and_an_ordinary_vmo_is_committed_with_wr
         .unwrap();
     assert_eq!(
         rights_of(&w, reserve),
-        Rights(Rights::VMO.0 | Rights::COMMIT.0),
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits()),
         "a RESERVE VMO's handle has COMMIT"
     );
     // an ordinary VMO: WRITE is enough, COMMIT is not asked for
     let write_only = w.narrow(plain, Rights::WRITE);
     w.ok(nr::VMO_COMMIT, [write_only, 0, 4096, 0, 0, 0]);
     // a RESERVE VMO: WRITE is not enough; COMMIT alone is
-    let reserve_write = w.narrow(reserve, Rights(Rights::VMO.0 & !Rights::COMMIT.0));
+    let reserve_write = w.narrow(reserve, Rights(Rights::VMO.0 & !VmoRights::COMMIT.bits()));
     assert_eq!(
         w.err(nr::VMO_COMMIT, [reserve_write, 0, 4096, 0, 0, 0]),
         Status::AccessDenied,
         "no COMMIT, no commit of a RESERVE VMO (its job would pay)"
     );
-    let commit_only = w.narrow(reserve, Rights::COMMIT);
+    let commit_only = w.narrow(reserve, VmoRights::COMMIT.rights());
     w.ok(nr::VMO_COMMIT, [commit_only, 0, 4096, 0, 0, 0]);
     // a duplicate keeps no more than its source had: COMMIT is never gained
     assert_eq!(
         w.call(
             nr::HANDLE_DUPLICATE,
-            [plain, (Rights::VMO.0 | Rights::COMMIT.0) as u64, 0, 0, 0, 0]
+            [
+                plain,
+                (Rights::VMO.0 | VmoRights::COMMIT.bits()) as u64,
+                0,
+                0,
+                0,
+                0
+            ]
         )
         .unwrap()
         .unwrap_err()
@@ -319,10 +310,7 @@ fn vmo_create_large_rows() {
         .ok(nr::VMO_CREATE, [2 * block, 0, large, 0, 0, 0])
         .0
         .unwrap();
-    assert_eq!(
-        w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0,
-        Some(2 * block)
-    );
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(2 * block));
     assert_eq!(
         free - w.mm.db.free_count(),
         1024,
@@ -341,12 +329,12 @@ fn vmo_create_large_rows() {
         .get(abi::Handle(v))
         .unwrap()
         .rights
-        .contains(Rights::RESIZE));
+        .contains(VmoRights::RESIZE.rights()));
     // reads see zeros, writes are kept
     w.ok(nr::VMO_WRITE, [v, block + 8, BASE, 3, 0, 0]);
 }
 
-/// T318: a job's large-page limit (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA and frees nothing, and
+/// T318: a job's large-page limit (the eighth word of the limits record, the JOB topic's large pages) refuses a block past it with QUOTA and frees nothing, and
 /// the pages come back with the VMO.
 #[test]
 fn a_jobs_large_page_limit_is_the_eighth_word() {

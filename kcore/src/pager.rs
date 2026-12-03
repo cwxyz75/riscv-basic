@@ -324,7 +324,7 @@ impl NeedSlots {
     }
 
     /// Thread `tid`'s need is `need` (it replaces the thread's earlier one). With every slot taken by other threads the slot the thread's number
-    /// selects is overwritten: that thread's call answers SHOULD_WAIT and its caller tries again, which is what a lost need has always meant.
+    /// selects is overwritten: that thread's call answers RETRY and its caller calls again, which is what a lost need has always meant.
     pub fn put(&mut self, tid: Tid, need: crate::aspace::PagerNeed) {
         let at = self
             .slots

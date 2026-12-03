@@ -38,7 +38,8 @@ def doc_pairs():
         # the error sentences: from "Errors" to the end of the paragraph
         for para in re.split(r"\n\n", body):
             for m in re.finditer(r"[Ee]rrors?[^\n]*(?:\n(?!\n)[^\n]*)*", para):
-                for st in re.findall(r"\b([A-Z][A-Z_]+[A-Z])\b", m.group(0)):
+                # (a constant named by its module, `exception::RETRY`, is not a status: the resume mode shares the status's name, AC6)
+                for st in re.findall(r"(?<!::)\b([A-Z][A-Z_]+[A-Z])\b", m.group(0)):
                     if st in names:
                         for c in calls:
                             pairs.append((c, st))
@@ -59,7 +60,8 @@ def test_bodies():
 
 def covers(body, call, status):
     c = camel(status)
-    return f"sys::{call}(" in body and re.search(rf"\b(?:S|Status)::{c}\b", body) is not None
+    # (`sys::<call>_in(`: the library wrapper that names the job, AC4; it is the same call)
+    return (f"sys::{call}(" in body or f"sys::{call}_in(" in body) and re.search(rf"\b(?:S|Status)::{c}\b", body) is not None
 
 
 def best_test(bodies, registered, call, status):
@@ -104,7 +106,7 @@ def main():
         elif t not in reg:
             problems.append(f"syscall-tests.tsv: {c} {s} names {t}, which is not a registered test of the suite")
         elif not covers(bodies.get(t, ""), c, s):
-            problems.append(f"syscall-tests.tsv: {t} does not call sys::{c} and mention {s}")
+            problems.append(f"syscall-tests.tsv: {t} does not call sys::{c} (or its `_in` form) and mention {s}")
     untested = sum(1 for t in rows.values() if t == "UNTESTED")
     if "--quiet" not in sys.argv:
         print(f"syscall errors: {len(pairs)} pairs, {len(pairs) - untested} with a test, {untested} untested (T-item: see work/)")

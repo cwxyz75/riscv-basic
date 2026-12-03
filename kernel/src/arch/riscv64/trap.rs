@@ -639,7 +639,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
     }
 }
 
-/// T206: an interrupt taken inside `irq::window()` of a syscall, on the user thread's kernel stack above its ecall frame. It never switches, never takes the
+/// T206: an interrupt taken inside `irq::window()` of a syscall (or of a teardown its thread makes on its way out; never on a page fault's path, KW1), on the user thread's kernel stack above its ecall frame. It never switches, never takes the
 /// heap's service and never touches the FP unit (a kernel frame); it records what the interrupt asked for in `need_resched` and returns with interrupts off
 /// (SPIE cleared), so the window sees exactly this trap and then makes the switch itself at its own depth.
 /// Interrupts taken inside a syscall's window since boot (T206: a guest test reads it with `debug_stat(214)`).

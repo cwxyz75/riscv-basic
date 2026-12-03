@@ -499,7 +499,7 @@ ATOMICS = {
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
     "kernel/src/ledger.rs": (20, "the kernel's reserve below the commit limit, set once by the audit's `init` and read by `debug_stat` 236 (T255); the frame ledger audit (T294): the baseline of frames boot left that no term counts and the flag that it is taken, the debug check's teardown count, and the table of processes on their way out (a pid, a table root, a charge, the region records it paid and whether its tables are being freed in slices for each, T297, written under the object lock or the memory locks and read by the audit under both)"),
-    "kernel/src/percpu.rs": (115, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the promised build's reserve-draw flag of OD228: set and read by its own hart only, under HEAP with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only, and T311's open family, fault mark and promised-build depth of a memory section: set and read by its own hart only, with the family's lock held and interrupts off)"),
+    "kernel/src/percpu.rs": (119, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the promised build's reserve-draw flag of OD228: set and read by its own hart only, under HEAP with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only, and T311's open family, fault mark and promised-build depth of a memory section: set and read by its own hart only, with the family's lock held and interrupts off, and the running thread's preemption-point counts of AC6 (KW1, `debug_stat` 300): set and read by its own hart only, with interrupts off, carried on the thread's stack across a switch)"),
     "klock/src/owner.rs": (3, "`OwnerCell`'s mirror of the value (T255, FC1): written only by the owner hart after its closure, read by any hart as a hint (a frame cache's length, which the leak oracle and the frame ledger read)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
@@ -575,7 +575,7 @@ TRANSIENT = {
     "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
     "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
-    "kernel/src/user_tests.rs": (1, "the corrupt-program test's copy of the suite's image"),
+    "kernel/src/user_tests.rs": (2, "the corrupt-program test's copy of the suite's image, and the ABI-note test's copies of the crash image"),
 }
 
 
@@ -713,6 +713,61 @@ def check_stack_allows():
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import stack_allows
     return ["KT13: " + p for p in stack_allows.problems()]
+
+
+WORK_FORM = re.compile(r"^(?:const|capped\([^()]+\)|sliced\([a-z][a-z ]*, \d+\)|blocking\([^()]+\))$")
+
+
+def work_classes(abi_src, syscalls_md):
+    """KW1 (AC6, OD261): every call of `abi::syscall::TABLE` has a work class in SYSCALLS.md's function table (the Work column), and every class is
+    made only of the forms `const`, `capped(<limit>)`, `sliced(<unit>, <N>)` and `blocking(<points>)`, joined by ` + `. Returns the problems."""
+    body = abi_src[abi_src.index("syscalls! {"):]
+    body = body[:body.index("\n    }\n")]
+    calls = {n.lower() for n in re.findall(r"^\s+([A-Z][A-Z0-9_]*) = \d+,", body, re.M)}
+    head = "| Call | Arguments | Results | Work (KW1) |"
+    if head not in syscalls_md:
+        return [f"SYSCALLS.md: the function table has no Work column (`{head}`): KW1's work classes (AC6)"]
+    at = syscalls_md.index(head)
+    rows = syscalls_md[at:syscalls_md.index("\n\n", at)].split("\n")[2:]
+    out, classes = [], {}
+    for row in rows:
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
+        if len(cells) != 4:
+            out.append(f"SYSCALLS.md: a function table row without four cells: {row[:60]!r}")
+            continue
+        name, work = cells[0], cells[3]
+        classes[name] = work
+        if not work:
+            out.append(f"SYSCALLS.md: `{name}` has no work class (KW1)")
+            continue
+        for part in work.split(" + "):
+            if not WORK_FORM.match(part):
+                out.append(f"SYSCALLS.md: `{name}`'s work class `{part}` is not const, capped(<limit>), sliced(<unit>, <N>) or blocking(<points>) (KW1)")
+    for c in sorted(calls - classes.keys()):
+        out.append(f"SYSCALLS.md: `{c}` (abi::syscall::TABLE) has no row with a work class in the function table (KW1)")
+    return out
+
+
+def check_work_classes():
+    return work_classes(read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md"))
+
+
+def work_classes_self_test():
+    """Planted faults: a call with no class, a call missing from the table, and a class of no known form are refused; the real files pass."""
+    abi_src, md = read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md")
+    assert work_classes(abi_src, md) == [], f"the real files: {work_classes(abi_src, md)}"
+    row = next(l for l in md.splitlines() if l.startswith("| vmo_decommit |"))
+    cells = re.split(r"(?<!\\)\|", row)
+    no_class = md.replace(row, "|".join(cells[:-2] + [" ", ""]))
+    found = work_classes(abi_src, no_class)
+    assert any("`vmo_decommit` has no work class" in f for f in found), f"not refused: a call with no class: {found}"
+    missing = md.replace(row + "\n", "")
+    found = work_classes(abi_src, missing)
+    assert any("`vmo_decommit` (abi::syscall::TABLE) has no row" in f for f in found), f"not refused: a call missing: {found}"
+    odd = md.replace(row, "|".join(cells[:-2] + [" bounded(pages) ", ""]))
+    found = work_classes(abi_src, odd)
+    assert any("`bounded(pages)` is not" in f for f in found), f"not refused: a class of no known form: {found}"
+    return 3
 
 
 def check_syscall_tests():
@@ -862,7 +917,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -877,5 +932,7 @@ if __name__ == "__main__":
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import stack_allows
         stack_allows.self_test()
+        planted = work_classes_self_test()
+        print(f"check_work_classes self-test passed ({planted} planted faults refused)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

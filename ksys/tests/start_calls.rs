@@ -16,6 +16,8 @@ mod common;
 use common::FakeMem;
 
 const CODE: u64 = 0x40_0000;
+/// The caller's page for the `process_start` record (AC3: the arguments travel in a `(ptr, size)` record).
+const REC: u64 = BASE + 0x30_000;
 
 fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
     Process {
@@ -44,7 +46,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -86,6 +87,22 @@ fn world() -> W {
         .held_mut()
         .map_region(&mut vmos, CODE + 0x10_000, 1, data, 0, Perms::RW.user())
         .unwrap();
+    // the caller's page for the record, committed now so that no test's measurements see it
+    let recv = vmos.create(&mut jobs, 1);
+    us.procs
+        .get_mut(&1)
+        .unwrap()
+        .aspace
+        .held_mut()
+        .map_region(&mut vmos, REC, 1, recv, 0, Perms::RW.user())
+        .unwrap();
+    kcore::usercopy::copy_to_user_in(
+        us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+        &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
+        REC,
+        &[0u8; 64],
+    )
+    .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut us.objs,
@@ -138,6 +155,18 @@ impl W {
         .unwrap();
         a.0
     }
+    /// Write the record (`entry`, `sp`, `bootstrap`, `arg`, `features`) and give the call's arguments: `[process, record, size]`.
+    fn args(&mut self, ph: u64, rec: [u64; 5]) -> [u64; 6] {
+        let bytes: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        kcore::usercopy::copy_to_user_in(
+            self.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            REC,
+            &bytes,
+        )
+        .unwrap();
+        [ph, REC, abi::start_record::BYTES as u64, 0, 0, 0]
+    }
     fn start(
         &mut self,
         ph: u64,
@@ -157,12 +186,13 @@ impl W {
         arg: u64,
         features: u64,
     ) -> Result<(usize, u8), Status> {
+        let a = self.args(ph, [entry, sp, bh, arg, features]);
         ksys::process_start(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
             1,
-            [ph, entry, sp, bh, arg, features],
+            a,
         )
         .map(|s| (s.token, s.prio))
     }
@@ -532,6 +562,36 @@ fn every_refusal_changes_nothing() {
     w.start(w.ph, CODE, SP, bh, 0).unwrap();
 }
 
+/// AC4 (P5): the first thread is a thread of the process's job: a job whose creation policy denies threads (itself or above it) refuses the start with
+/// ACCESS_DENIED, and the process is as it was (the end is still the caller's, and the retry in a job that allows them succeeds).
+#[test]
+fn a_job_that_denies_threads_refuses_the_start_and_changes_nothing() {
+    let mut w = world();
+    let bh = w.channel();
+    let denying = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                deny: abi::deny::THREAD,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let below = w.jobs.create(denying, Limits::UNLIMITED).unwrap();
+    for j in [denying, below] {
+        w.us.procs.get_mut(&2).unwrap().job = j;
+        let held = w.us.procs[&1].handles.len();
+        assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::AccessDenied));
+        assert_eq!(w.threads(j), 0, "no thread was charged");
+        assert_eq!(w.us.procs[&2].state, ProcState::Created);
+        assert_eq!(w.us.procs[&1].handles.len(), held, "the end stayed");
+        assert!(w.us.starts.is_empty());
+    }
+    w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    w.start(w.ph, CODE, SP, bh, 0).unwrap();
+}
+
 /// AB7: a stand-in for the kernel's mapper of the system library: it maps a text and a data segment for real (`ksys::lib_map`, the code the kernel's
 /// mapper is made of), so the records and tables the mapping charges, and what a failure gives back, are tested here (T297).
 struct FakeLib {
@@ -631,12 +691,13 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let before = w.held(JobId::ROOT);
     let frames0 = w.jobs.kernel_frames();
     let mut lib = fake_lib!(w, segs, None);
+    let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
     let token = ksys::process_start(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
-        [w.ph, CODE, SP, bh, 0, 0],
+        a,
     )
     .unwrap()
     .token;
@@ -686,12 +747,13 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let before = w.held(JobId::ROOT);
     let mut lib = fake_lib!(w, segs, Some(Status::NoMemory));
+    let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
     let r = ksys::process_start(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
-        [w.ph, CODE, SP, bh, 0, 0],
+        a,
     );
     assert_eq!(r.err(), Some(Status::NoMemory));
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
@@ -737,12 +799,13 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
     let segs = lib_segs(&mut w.vmos, &mut w.jobs);
     let before = w.held(tight);
     let mut lib = fake_lib!(w, segs, None);
+    let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
     let r = ksys::process_start(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
-        [w.ph, CODE, SP, bh, 0, 0],
+        a,
     );
     assert_eq!(r.err(), Some(Status::Quota));
     assert_eq!((lib.maps, lib.unmaps), (0, 0));
@@ -797,12 +860,13 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
         .unwrap();
     let before = w.held(JobId::ROOT);
     let mut lib = fake_lib!(w, segs, None);
+    let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
     let r = ksys::process_start(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
         1,
-        [w.ph, CODE, SP, bh, 0, 0],
+        a,
     );
     assert!(r.is_err());
     assert_eq!(
@@ -810,4 +874,144 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
         before,
         "no record, table or frame of the library is left, and the squatter's own are as they were"
     );
+}
+
+/// AC3 (SYSCALLS.md "Versioned records"): `process_start`'s record (`abi::start_record`: entry, sp, bootstrap, arg, features) is a `(ptr, size)` record
+/// whose first and only version is 40 bytes: the process handle is checked first (BAD_HANDLE before a bad record), then the record (a shorter size, a size
+/// over 4096 or a bad pointer is INVALID_ARGS, a set byte past the 40 NOT_SUPPORTED), then the bootstrap handle the record names; a longer record with a
+/// zero tail is accepted, a record may cross a page boundary, and every refusal changes nothing (the process is still Created and the caller keeps the end).
+#[test]
+fn the_start_record_is_a_versioned_ptr_size_record() {
+    // a second page after the record's page, in a world of its own, so that a record can cross the boundary
+    fn world2() -> W {
+        let mut w = world();
+        let more = w.vmos.create(&mut w.jobs, 1);
+        w.us.procs
+            .get_mut(&1)
+            .unwrap()
+            .aspace
+            .held_mut()
+            .map_region(&mut w.vmos, REC + 4096, 1, more, 0, Perms::RW.user())
+            .unwrap();
+        w
+    }
+    // the record's bytes: the five words, padded with zeros to `size` bytes
+    fn bytes(words: [u64; 5], size: usize) -> Vec<u8> {
+        let mut v: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        v.resize(size.max(40), 0);
+        v.truncate(size);
+        v
+    }
+    fn put(w: &mut W, at: u64, data: &[u8]) {
+        kcore::usercopy::copy_to_user_in(
+            w.us.procs.get_mut(&1).unwrap().aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            at,
+            data,
+        )
+        .unwrap();
+    }
+    fn call(w: &mut W, ph: u64, at: u64, size: u64) -> Result<(usize, u8), Status> {
+        ksys::process_start(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            &mut ksys::NoMap,
+            1,
+            [ph, at, size, 0, 0, 0],
+        )
+        .map(|s| (s.token, s.prio))
+    }
+    // the refusals, in one world: nothing changes
+    let mut w = world2();
+    let bh = w.channel();
+    let words = [CODE, SP, bh, 7, 0];
+    put(&mut w, REC, &bytes(words, 4096));
+    let ph = w.ph;
+    for size in [0, 1, 8, 39, 4097, 1 << 20, u64::MAX] {
+        assert_eq!(
+            call(&mut w, ph, REC, size),
+            Err(Status::InvalidArgs),
+            "size {size}"
+        );
+        assert_eq!(
+            call(&mut w, ph, 0, size),
+            Err(Status::InvalidArgs),
+            "size {size}, no pointer"
+        );
+        // the process handle comes first
+        assert_eq!(
+            call(&mut w, 0x999, REC, size),
+            Err(Status::BadHandle),
+            "size {size}, a bad process handle"
+        );
+    }
+    for at in [0, 0x10, REC - 8, REC + 2 * 4096 - 8] {
+        assert_eq!(
+            call(&mut w, ph, at, 40),
+            Err(Status::InvalidArgs),
+            "pointer {at:#x}"
+        );
+    }
+    assert_eq!(
+        call(&mut w, ph, REC + 2 * 4096 - 64, 128),
+        Err(Status::InvalidArgs),
+        "a zero tail past the end"
+    );
+    for (size, at) in [
+        (41, 40),
+        (48, 40),
+        (48, 47),
+        (200, 199),
+        (4096, 4095),
+        (4096, 100),
+    ] {
+        let mut r = bytes(words, size);
+        r[at] = 1;
+        put(&mut w, REC, &r);
+        assert_eq!(
+            call(&mut w, ph, REC, size as u64),
+            Err(Status::NotSupported),
+            "size {size}, byte {at}"
+        );
+    }
+    // the record comes before the bootstrap handle it names
+    put(&mut w, REC, &bytes([CODE, SP, 0x999, 0, 0], 40));
+    assert_eq!(call(&mut w, ph, REC, 39), Err(Status::InvalidArgs));
+    assert_eq!(
+        call(&mut w, ph, REC, 40),
+        Err(Status::BadHandle),
+        "the bootstrap handle the record names"
+    );
+    assert_eq!(w.us.procs[&2].state, ProcState::Created, "nothing started");
+    assert!(
+        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        "the caller still holds the end"
+    );
+    assert_eq!(w.threads(JobId::ROOT), 0);
+    // the successes, each in a world of its own (a process starts once): exactly the record, longer with a zero tail, across a page boundary
+    for (size, at) in [
+        (40usize, REC),
+        (41, REC),
+        (64, REC),
+        (200, REC),
+        (4096, REC),
+        (40, REC + 4096 - 16),
+    ] {
+        let mut w = world2();
+        let bh = w.channel();
+        put(&mut w, at, &bytes([CODE, SP, bh, 99, 0], size));
+        let ph = w.ph;
+        call(&mut w, ph, at, size as u64)
+            .unwrap_or_else(|e| panic!("size {size} at {at:#x}: {e:?}"));
+        let t = &w.us.procs[&2];
+        assert_eq!(
+            (t.state, t.entry, t.arg, t.start_sp),
+            (ProcState::Running, CODE, 99, SP),
+            "size {size}"
+        );
+        assert!(
+            t.handles.get(abi::BOOTSTRAP_HANDLE).is_ok(),
+            "the end the record names is handle 1"
+        );
+    }
 }

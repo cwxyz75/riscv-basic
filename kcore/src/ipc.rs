@@ -8,7 +8,7 @@ use crate::object::{ObjId, Object, Registry};
 use abi::limits::{
     MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
 };
-use abi::rights::Rights;
+use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
 use abi::Handle;
@@ -73,7 +73,7 @@ pub struct ProcessObj {
     pub stopped: bool,
     pub exit_code: i32,
     /// CPU nanoseconds run by the threads that have ended (the live ones are read from the scheduler when asked); the whole figure once
-    /// the process is over (`process_info` 1, AB6).
+    /// the process is over (the PROCESS topic's CPU time, AB6).
     pub cpu_ns: u64,
     /// Destroying this object (the last handle closing) kills a still-running process. False
     /// for processes the kernel itself started: their `process_self` handles are only views.
@@ -92,7 +92,7 @@ pub struct ThreadObj {
     /// Stopped by `thread_suspend` (EX1): raises SUSPENDED.
     pub suspended: bool,
     pub exit_code: i32,
-    /// CPU nanoseconds the thread ran, final once it has ended (`thread_info` 1, AB6).
+    /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
 }
 
@@ -242,7 +242,44 @@ pub enum KObj {
     Swap,
 }
 
+impl KObj {
+    /// The object's kind as the ABI numbers it (`abi::info::kind`, `object_get_info`'s HANDLE_BASIC, AC5). Every variant is named: a new kind is given
+    /// its number here, deliberately.
+    pub fn kind_code(&self) -> u64 {
+        use abi::info::kind;
+        match self {
+            KObj::Channel(_) => kind::CHANNEL,
+            KObj::Event(_) => kind::EVENT,
+            KObj::Vmo(_) => kind::VMO,
+            KObj::Process(_) => kind::PROCESS,
+            KObj::Thread(_) => kind::THREAD,
+            KObj::Exception(_) => kind::EXCEPTION,
+            KObj::Pager(_) => kind::PAGER,
+            KObj::Socket(_) => kind::SOCKET,
+            KObj::Port(_) => kind::PORT,
+            KObj::Job(_) => kind::JOB,
+            KObj::Interrupt(_) => kind::INTERRUPT,
+            KObj::Resource => kind::RESOURCE,
+            KObj::IoDomain(_) => kind::DEVICE_DOMAIN,
+            KObj::Debug => kind::DEBUG,
+            KObj::Pressure(_) => kind::PRESSURE,
+            KObj::Swap => kind::SWAP,
+        }
+    }
+}
+
 impl Object for KObj {
+    fn kind_rights_mask(&self) -> u32 {
+        use abi::rights::{DomainRights, JobRights, ProcessRights, VmoRights};
+        match self {
+            KObj::Vmo(_) => VmoRights::MASK.bits(),
+            KObj::Process(_) => ProcessRights::MASK.bits(),
+            KObj::Job(_) => JobRights::MASK.bits(),
+            KObj::IoDomain(_) => DomainRights::MASK.bits(),
+            _ => 0,
+        }
+    }
+
     fn track_key(&self) -> Option<u64> {
         match self {
             KObj::Job(j) => Some(u64::from(j.id.index())),
@@ -1853,6 +1890,14 @@ fn bind_add(
     if p.bindings.iter().any(|b| b.key == key) {
         return Err(Status::InvalidArgs);
     }
+    // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
+    // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
+    if reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap() {
+        return Err(Status::NoMemory);
+    }
+    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
+        return Err(Status::BadHandle);
+    };
     p.bindings.try_reserve(1).map_err(|_| Status::NoMemory)?;
     reg.bound_reserve().map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would
@@ -2387,8 +2432,9 @@ pub fn iodomain_of(
     reg: &Kobjs,
     table: &HandleTable,
     h: Handle,
-    need: Rights,
+    need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::IoDomain(d)) => {
@@ -2549,7 +2595,13 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
 }
 
 /// The job behind a job handle that carries `need`.
-pub fn job_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<JobId, Status> {
+pub fn job_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    need: impl Into<Need<kind::Job>>,
+) -> Result<JobId, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Job(j)) => {
@@ -2561,6 +2613,16 @@ pub fn job_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Resu
         }
         Some(_) => Err(Status::WrongType),
         None => Err(Status::BadHandle),
+    }
+}
+
+/// The job a creating call charges (AC4, SYSCALLS.md P5): 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
+/// ACCESS_DENIED, in that order, as `job_of` gives them). A job handle is how a program names a job (J3): 0 names only the caller's own.
+pub fn payer_of(reg: &Kobjs, table: &HandleTable, own: JobId, value: u64) -> Result<JobId, Status> {
+    if value == 0 {
+        Ok(own)
+    } else {
+        job_of(reg, table, Handle(value), Rights::MANAGE)
     }
 }
 
@@ -2599,7 +2661,13 @@ pub fn pager_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Re
 }
 
 /// The VMO store id behind a VMO handle that carries `need`.
-pub fn vmo_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<u64, Status> {
+pub fn vmo_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    need: impl Into<Need<kind::Vmo>>,
+) -> Result<u64, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Vmo(id)) => {
@@ -2706,8 +2774,9 @@ pub fn process_of(
     reg: &Kobjs,
     table: &HandleTable,
     h: Handle,
-    need: Rights,
+    need: impl Into<Need<kind::Process>>,
 ) -> Result<(ObjId, u64, bool, i32), Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Process(p)) => {
@@ -2898,7 +2967,7 @@ pub fn thread_of(
     }
 }
 
-/// What `thread_info` 1 needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
+/// What the THREAD topic's CPU time needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
 pub fn thread_cpu_info(
     reg: &Kobjs,
     table: &HandleTable,
@@ -2919,7 +2988,7 @@ pub fn thread_cpu_info(
     }
 }
 
-/// What `process_info` 1 needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
+/// What the PROCESS topic's CPU time needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
 pub fn process_cpu_info(
     reg: &Kobjs,
     table: &HandleTable,

@@ -25,7 +25,7 @@ use ish::host::{
 use proto::console::{self as ctl, Control};
 use proto::file::{flags, rights};
 use proto::startup::{Role, Startup};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{ProcessRights, Rights};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::fs::Fs;
@@ -402,6 +402,10 @@ fn close_all(hs: &[u64]) {
     }
 }
 
+/// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
+const ABI_MISMATCH_MSG: &str =
+    "program was built for another ABI than this system's, or has no ABI note";
+
 fn host_err(e: i32) -> HostError {
     if e == proto::file::status::NOT_FOUND {
         HostError::NotFound
@@ -545,7 +549,7 @@ impl Os {
 
     /// The programs of the foreground job that do not handle SIGINT: what the console server may end on Ctrl-C.
     fn register_foreground(&mut self) -> bool {
-        let job_rights = Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0;
+        let job_rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
         let hs: Vec<u64> = self
             .fg_pids
             .iter()
@@ -627,7 +631,7 @@ impl Os {
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => self.inbuf.extend_from_slice(&buf[..r.a1]),
-                Some(Status::ShouldWait) => {}
+                Some(Status::ShouldWait) | Some(Status::Retry) => {}
                 _ => return,
             }
         }
@@ -668,7 +672,7 @@ impl Os {
                 }
                 continue;
             }
-            if r.status() != Some(Status::ShouldWait)
+            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry))
                 || sys::object_wait(self.ctl, signals::READABLE | signals::PEER_CLOSED, deadline)
                     .status
                     != 0
@@ -724,7 +728,7 @@ impl Os {
                     }
                 }
             }
-            if r.status() != Some(Status::ShouldWait) {
+            if !matches!(r.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
                 return false;
             }
             let w = sys::object_wait(
@@ -835,7 +839,7 @@ impl Os {
     /// A program has ended: its exit code, its handle closed and its `/tmp` removed.
     fn reap(&mut self, pid: u32, h: u64) -> i32 {
         let code = if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
-            sys::process_info(h).a1 as i64 as i32
+            sys::process_exit_code(h).a1 as i64 as i32
         } else {
             -1
         };
@@ -924,7 +928,7 @@ impl Os {
                     sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
                 match r.status() {
                     Some(Status::Ok) => {}
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         // the program closed it, or sent what does not fit: no more requests from it
                         keep = false;
@@ -1218,6 +1222,10 @@ impl Os {
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
                     HostError::Other(ref m) if m.starts_with("quota") => proto::file::status::QUOTA,
+                    // (the launcher refused a program built for another ABI: the requester's `posix_spawn` says ENOEXEC, AC1b)
+                    HostError::Other(ref m) if m.starts_with(ABI_MISMATCH_MSG) => {
+                        proto::file::status::ABI_MISMATCH
+                    }
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1239,7 +1247,11 @@ impl Os {
                 }
                 let give = dup(
                     ph,
-                    Rights::WAIT.0 | Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0,
+                    Rights::WAIT.0
+                        | Rights::INSPECT.0
+                        | ProcessRights::KILL.bits()
+                        | ProcessRights::SUSPEND.bits()
+                        | Rights::TRANSFER.0,
                 );
                 match give {
                     Some(g) => reply(0, id, Some(g)),
@@ -1382,7 +1394,7 @@ impl Os {
                     Some(Status::Ok) if r.a1 > 0 => {
                         self.pumps_out[i].buf.extend_from_slice(&buf[..r.a1])
                     }
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         ended = true;
                         break;
@@ -1405,7 +1417,7 @@ impl Os {
                 let r = sys::socket_write(p.wr, p.data[p.pos..].as_ptr(), p.data.len() - p.pos);
                 match r.status() {
                     Some(Status::Ok) if r.a1 > 0 => p.pos += r.a1,
-                    Some(Status::ShouldWait) => break,
+                    Some(Status::ShouldWait) | Some(Status::Retry) => break,
                     _ => {
                         done = true; // the program stopped reading
                         break;
@@ -1977,6 +1989,9 @@ impl Os {
                     b.close();
                 }
                 close_all(&forward);
+                if e == proto::file::status::ABI_MISMATCH {
+                    return Err(HostError::Other(String::from(ABI_MISMATCH_MSG)));
+                }
                 Err(HostError::Other(format!("could not start ({e})")))
             }
         }
@@ -2145,7 +2160,7 @@ impl Host for Os {
             let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) => return Ok(r.a1),
-                Some(Status::ShouldWait) => {
+                Some(Status::ShouldWait) | Some(Status::Retry) => {
                     self.serve_wait(h, signals::READABLE | signals::PEER_CLOSED)
                 }
                 _ => return Ok(0), // the end of the stream
@@ -2171,7 +2186,7 @@ impl Host for Os {
                 let r = sys::socket_read(*h, buf.as_mut_ptr(), buf.len());
                 match r.status() {
                     Some(Status::Ok) => return Ok((i, r.a1)),
-                    Some(Status::ShouldWait) => {}
+                    Some(Status::ShouldWait) | Some(Status::Retry) => {}
                     _ => return Ok((i, 0)), // PEER_CLOSED: the end of that stream
                 }
             }
@@ -2215,7 +2230,7 @@ impl Host for Os {
             let r = sys::socket_write(h, bytes[at..].as_ptr(), bytes.len() - at);
             match r.status() {
                 Some(Status::Ok) => at += r.a1,
-                Some(Status::ShouldWait) => {
+                Some(Status::ShouldWait) | Some(Status::Retry) => {
                     self.serve_wait(h, signals::WRITABLE | signals::PEER_CLOSED)
                 }
                 Some(Status::PeerClosed) => return Err(HostError::Closed),
@@ -2392,14 +2407,14 @@ impl Host for Os {
                     Some(ctl::Event::Hangup) => return TermIn::Gone,
                     _ => {}
                 }
-            } else if c.status() != Some(Status::ShouldWait) {
+            } else if !matches!(c.status(), Some(Status::ShouldWait) | Some(Status::Retry)) {
                 return TermIn::Gone; // the console server closed the channel
             }
             let mut buf = [0u8; 256];
             let r = sys::socket_read(self.tty, buf.as_mut_ptr(), buf.len());
             match r.status() {
                 Some(Status::Ok) if r.a1 > 0 => return TermIn::Bytes(buf[..r.a1].to_vec()),
-                Some(Status::Ok) | Some(Status::ShouldWait) => {}
+                Some(Status::Ok) | Some(Status::ShouldWait) | Some(Status::Retry) => {}
                 _ => return TermIn::Gone,
             }
         }

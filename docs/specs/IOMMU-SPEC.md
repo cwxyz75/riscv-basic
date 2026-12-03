@@ -1179,3 +1179,65 @@ machine that can do that contradicts section 1 and D2 however few programs can r
 3. **Checks that aimed a device at a frame's physical address** (`iodomain_maps_exactly_what_was_granted`, the hostile-driver
    matrix) aim the hand-driven virtio-pci function there instead, and show the refusal by the fault record and the intact
    memory, not by a read-back at the physical address.
+
+## Amendment 2026-12-03: the two stubs of 4.8 are gone (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 4.8 (lines ~345 to 351).** "Two functions are such stubs" and "never reused" are superseded: `vmo_phys_addr` and the two-argument
+   `vmo_create_dma` have no library function and no kernel number, and their numbers (45 and 46) are free for any call. No call returns a physical address
+   (D2, IOMMU12); `vmo_create_dma_in` is the only call that makes a DMA VMO.
+2. **Line ~1001** (the stubs as a decision of IOMMU12) is superseded the same way.
+
+## Amendment 2026-12-03: the two device limits are fields of the job limits record (abi-coherence AC3; OD258) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 5.3 (lines ~399 to 404).** `job_set_io_limits(job, io_pages, vectors)` is gone (no stub; its number is free). The job's limit on **I/O-mapped pages** and its limit on **interrupt vectors** are
+   **fields of the job limits record** that `job_create` and `job_set_limits` take (SYSCALLS.md, "Versioned records" and `job_create`): a mask `set` says which of the fields the record sets, so that a
+   limit of zero is expressible and a shorter record sets neither. The limits stay hierarchical and have no default: the smallest value set on the job and its ancestors applies, usage is counted on
+   the job and on every ancestor, and a job on which none is set and none of whose ancestors has one is unlimited. `job_info` reads usage and limit of each as before. "As `job_set_region_limit`" in
+   the same passage reads "as the region limit", which is the third field of the same record (`job_set_region_limit` is gone too). The errors of setting them are those of `job_create` and `job_set_limits`.
+
+## Amendment 2026-12-03: the job's device readings are fields of `object_get_info`'s JOB topic (abi-coherence AC5; OD260) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+**Section 5.3 (line ~400), "`job_info` reads usage and limit of each with two new selectors"**, reads: the JOB topic of `object_get_info(job,
+JOB, buffer, size)` reads the usage and the effective limit of each (`io_pages_used`, `io_pages_limit`, `io_vectors_used`, `io_vectors_limit`;
+needs INSPECT). `job_info` is gone (no stub; its number is free; SYSCALLS.md, `object_get_info`).
+
+## Amendment 2026-12-03: the claim names no removed call, the job readings and the test row are current, and a job limit is QUOTA (abi-coherence sweep; OD188, OD255, OD258, OD260, Q-AC5-SPECS) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, the mismatch of NO_MEMORY and QUOTA among them, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+1. **Section 9, the claim, step 2 (line ~688), "finite limits on I/O-mapped pages and on interrupt vectors (`job_set_io_limits`, 5.3)"**: the
+   parenthetical alone is replaced, and reads "(words 10 and 11 of the job limits record, marked by the bits `IO_PAGES` and `IO_VECTORS` of its
+   `set` word, set at `job_create` or with `job_set_limits`, 5.3)". `job_set_io_limits` is gone (the AC3 amendment above).
+2. **The AC3 amendment above (line ~1199), "`job_info` reads usage and limit of each as before"**, reads "the JOB topic of `object_get_info`
+   reads the usage and the effective limit of each (`io_pages_used`, `io_pages_limit`, `io_vectors_used`, `io_vectors_limit`)", as the AC5
+   amendment above says for section 5.3. `job_info` is gone.
+3. **Section 13's table (line ~904), the row "No DMA device outside the IOMMU; no physical address", "(which also sees `sys_vmo_phys_addr` and
+   the two-argument `sys_vmo_create_dma` return NOT_SUPPORTED)"**, reads "(which also sees every number that is not a call, the two old ones
+   among them, answered BAD_SYSCALL through `sys_raw`)", and the library's lack of either function is checked by `abi-conformance`. The two calls
+   are gone with their numbers (the AC1 amendment above).
+4. **A job at one of its limits is QUOTA, not NO_MEMORY.** KERNEL-V1-SPEC's amendment of 2026-11-29 (OD188) split the two: a call refused because
+   the named job, or a job above it, is at a limit fails with QUOTA, and a call refused because the machine has nothing to give (RAM, the commit, a
+   system-wide backstop, a free interrupt identity, a free I/O range) fails with NO_MEMORY. The code does this for every call of this document
+   (SYSCALLS.md gives each list), and this document's lists still said NO_MEMORY for both. So:
+   - **4.2, `iodomain_create` (line ~263), "NO_MEMORY (the job's kernel bytes or objects, the object backstop, the handle table, table frames, no
+     soft-context id)"** reads "QUOTA (the job's kernel bytes or objects, the handle table); NO_MEMORY (the machine's commit for the domain's
+     tables, the object backstop, table frames, no soft-context id, a fence that did not complete)".
+   - **4.3, `iodomain_map` (line ~279), "NO_MEMORY (the job's limit on I/O-mapped pages, its kernel bytes for the mapping's record or for table
+     frames, or no free I/O range of that length)"** reads "QUOTA (the job's limit on I/O-mapped pages, its kernel bytes for the mapping's record
+     or the tables); NO_MEMORY (the machine's commit cannot back the tables, no free I/O range of that length, a fence that did not complete)".
+   - **4.7, `vmo_create_dma_in` (line ~339), "NO_MEMORY"** at the end of the list reads "QUOTA (the job's pages or kernel bytes); NO_MEMORY (the
+     backstop's room, the frames)".
+   - **5.3 (line ~400), "Exhaustion is NO_MEMORY."** reads "Exhaustion is QUOTA."
+   - **8.3, `iodomain_grant_vector` (line ~592), "NO_MEMORY (the job's vector limit, its kernel bytes, no free identity on any online hart, the
+     handle table)"** reads "QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free identity on any online hart, a
+     fence that did not complete, the machine's commit for the frame of a new interrupt file)".
+   - **Section 13's table (line ~906), "each end in NO_MEMORY at the limits its supervisor set"** reads "each end in QUOTA at the limits its
+     supervisor set".
+
+   Section 6.4's "NO_MEMORY to a map" (line ~472), for a fence that did not complete, stands: that is the machine, not a limit.

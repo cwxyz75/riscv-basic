@@ -2,14 +2,14 @@
 //! and what the machine does (spawning the kernel thread) left to the caller, which gets back a [`Spawn`].
 
 use crate::UserState;
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobError, JobId, Jobs, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
-use kcore::usercopy::copy_from_user_in;
+use kcore::usercopy::read_versioned_in;
 use kcore::vmofam::MemAccess;
 
 /// Frames in a kernel stack.
@@ -148,7 +148,7 @@ pub fn new_start(
     token
 }
 
-/// `thread_spawn(process, args) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3): create and start a thread, with a stack the kernel maps in
+/// `thread_spawn(process, args, size) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3): create and start a thread, with a stack the kernel maps in
 /// the process's stack arena (freed when the thread ends) unless the caller brings its own. `handle` is 0 for a detached thread. The caller
 /// spawns the kernel thread `token` names at `prio` and returns the handle and the tid. Each step is a frame of its own (KT13).
 #[inline(never)]
@@ -171,6 +171,10 @@ fn spawn_rest<M: PhysMem>(
     me: u64,
     args: &SpawnArgs,
 ) -> Result<Spawn, Status> {
+    // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made)
+    mem.jobs()
+        .admit(args.tjob, abi::deny::THREAD)
+        .map_err(crate::job_status)?;
     // (KT9: every allocation the registration needs is made here, before anything is charged or changed: the thread's record, its start, its
     // place in the process, and its register image)
     let image = new_image()?;
@@ -282,23 +286,33 @@ pub(crate) fn fill_image(
     }
 }
 
-/// The 64-byte spawn record at `ptr` (in the caller's memory), as its eight words (into `w`). A bad pointer is the call's first error.
+/// The spawn record of `size` bytes at `ptr` (in the caller's memory; a versioned `(ptr, size)` record, AC3: `abi::spawn::ARGS_BYTES` is its first and only
+/// version, so a shorter one is INVALID_ARGS and a longer one is NOT_SUPPORTED unless its tail is zero), as its seven words (into `w`). A bad pointer or size
+/// is the call's first error.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
 )]
-// INVARIANT: the record is copied in whole (64 bytes) and read at word indices below 8, so the slices are inside it and `try_into` of eight bytes cannot fail
+// INVARIANT: `read_versioned_in` returns exactly ARGS_BYTES (56) bytes, read at word indices below 7, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
 fn spawn_record<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    ptr: u64,
-    w: &mut [u64; 8],
+    (ptr, size): (u64, u64),
+    w: &mut [u64; 7],
 ) -> Result<(), Status> {
+    const _: () = assert!(abi::spawn::ARGS_BYTES == 7 * 8);
     let c = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let raw = copy_from_user_in(c.aspace.held_mut(), mem, ptr, abi::spawn::ARGS_BYTES)?;
+    let raw = read_versioned_in(
+        c.aspace.held_mut(),
+        mem,
+        ptr,
+        size,
+        abi::spawn::ARGS_BYTES,
+        abi::spawn::ARGS_BYTES,
+    )?;
     for (i, x) in w.iter_mut().enumerate() {
         *x = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     }
@@ -317,8 +331,8 @@ fn spawn_args<M: PhysMem>(
     creator_prio: u8,
     a: &[u64; 6],
 ) -> Result<SpawnArgs, Status> {
-    let mut w = [0u64; 8];
-    spawn_record(us, mem, me, a[1], &mut w)?;
+    let mut w = [0u64; 7];
+    spawn_record(us, mem, me, (a[1], a[2]), &mut w)?;
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
     let tpid = spawn_target(us, me, a[0])?;
@@ -350,7 +364,7 @@ fn spawn_checks(
     us: &UserState,
     jobs: &Jobs,
     tpid: u64,
-    w: &[u64; 8],
+    w: &[u64; 7],
 ) -> Result<(JobId, StackLens, Option<u64>), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
     spawn_valid(target, jobs, w)?;
@@ -362,11 +376,12 @@ fn spawn_checks(
     Ok((target.job, lens, place))
 }
 
-/// The process `thread_spawn`'s handle `h` names (MANAGE).
+/// The process `thread_spawn`'s handle `h` names (THREADS).
 #[inline(never)]
 fn spawn_target(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let (_, tpid, _, _) = ipc::process_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    let (_, tpid, _, _) =
+        ipc::process_of(&us.objs, &caller.handles, Handle(h), ProcessRights::THREADS)?;
     Ok(tpid)
 }
 
@@ -374,12 +389,12 @@ fn spawn_target(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
 /// ACCESS_DENIED, not clamped: the program asked for it), the target's state, then the entry, the sizes, the stack pointer and the flags.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: none: comparisons only
 #[inline(never)]
-fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 8]) -> Result<(), Status> {
+fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 7]) -> Result<(), Status> {
     use abi::spawn as sp;
     let (entry, stack_bytes, guard_bytes) = (w[0], w[3], w[4]);
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
-    let (caller_sp, reserved) = (w[6], w[7]);
+    let caller_sp = w[6];
     let max = jobs.sched(target.job).map_or(10, |j| j.max_prio);
     if (1..=63).contains(&prio_req) && prio_req as u8 > max {
         return Err(Status::AccessDenied);
@@ -407,7 +422,6 @@ fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 8]) -> Result<(),
     if !entry_ok
         || !sizes_ok
         || !sp_ok
-        || reserved != 0
         || prio_req > 63
         || flags & !(sp::ROUND_ROBIN | sp::DETACHED | sp::CALLER_STACK | sp::SUSPENDED) != 0
         // (a suspended thread nobody holds a handle to could never be resumed)
@@ -509,7 +523,8 @@ fn spawn_object(
     }
     let UserState { objs, procs, .. } = us;
     let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let job = caller.job;
+    // (AC4: the thread's object is charged to the job the thread is, the target process's, not the caller's)
+    let job = args.tjob;
     match ipc::thread_object_create_in(
         objs,
         &mut caller.handles,
@@ -733,7 +748,7 @@ fn spawn_start(
     token
 }
 
-/// `process_start(process, entry, sp, channel, arg, features)` (SYSCALLS.md): move the bootstrap channel end into a Created process as its handle 1 and register
+/// `process_start(process, args, size)` (SYSCALLS.md; the record is `abi::start_record`: `entry`, `sp`, `bootstrap`, `arg`, `features`): move the bootstrap channel end into a Created process as its handle 1 and register
 /// its first thread (with NO_BOOTSTRAP, OD238: no channel moves and nothing is inserted). The caller spawns the kernel thread `token` names at `prio`. On any error nothing has changed. Each step is a frame of its own
 /// (KT13).
 #[inline(never)]
@@ -744,12 +759,32 @@ pub fn process_start<M: PhysMem>(
     me: u64,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
-    let a = &a;
-    let tpid = start_target(us, me, a)?;
+    // the process handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the record (a versioned `(ptr, size)` record, AC3: it carries the bootstrap
+    // handle), then everything else; the rest of the call sees the arguments as the registers once held them, `[process, entry, sp, bootstrap, arg, features]`
+    let tpid = start_process(us, me, a[0])?;
+    let a = &start_record(us, mem, me, (a[0], a[1], a[2]))?;
+    start_target(us, me, a, tpid)?;
+    start_checked(us, mem, map, (me, tpid), a)
+}
+
+/// `process_start` once the handle, the record and the target are checked: the first thread's pieces, the charge and the rest. A frame of its own
+/// (KT13).
+#[inline(never)]
+fn start_checked<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    (me, tpid): (u64, u64),
+    a: &[u64; 6],
+) -> Result<Spawn, Status> {
     // (KT9: the first thread's record, start and register image are made before anything changes)
     let image = new_image()?;
     us.reserve_thread(tpid)?;
     let tjob = start_entry(us, tpid, a)?;
+    // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
+    mem.jobs()
+        .admit(tjob, abi::deny::THREAD)
+        .map_err(crate::job_status)?;
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
     charge_thread(mem.jobs(), tjob).map_err(crate::job_status)?;
@@ -815,37 +850,61 @@ fn start_lib_and_commit<M: PhysMem>(
     Ok(lib)
 }
 
-/// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
-/// word (HD5: the named mechanisms are not there, NOT_SUPPORTED; anything else is not a feature, INVALID_ARGS), the target's state (Created),
-/// and the thread backstop. The target. A frame of its own (KT13).
+/// `process_start`'s process handle: a process with START (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED). The target. A frame of its own (KT13).
 #[inline(never)]
-fn start_target(us: &UserState, me: u64, a: &[u64; 6]) -> Result<u64, Status> {
-    let ph = Handle(a[0]);
+fn start_process(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
+    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
+    let (_, tpid, _, _) =
+        ipc::process_of(&us.objs, &caller.handles, Handle(h), ProcessRights::START)?;
+    Ok(tpid)
+}
+
+/// `process_start`'s record (AC3): `size` bytes at `ptr` (`abi::start_record::BYTES` is the first and only version), as the six arguments the rest of the call
+/// reads: `[process, entry, sp, bootstrap, arg, features]`.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+// INVARIANT: `read_versioned_in` returns exactly `start_record::BYTES` (40) bytes, read at word indices below 5, so the slices are inside it and `try_into` of eight bytes cannot fail
+#[inline(never)]
+fn start_record<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    (process, ptr, size): (u64, u64, u64),
+) -> Result<[u64; 6], Status> {
+    const _: () = assert!(abi::start_record::BYTES == 5 * 8);
+    let c = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    let raw = read_versioned_in(
+        c.aspace.held_mut(),
+        mem,
+        ptr,
+        size,
+        abi::start_record::BYTES,
+        abi::start_record::BYTES,
+    )?;
+    let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    Ok([process, w(0), w(1), w(2), w(3), w(4)])
+}
+
+/// `process_start`'s checks before anything is made, after the process handle and the record: the bootstrap channel (a channel with TRANSFER; with NO_BOOTSTRAP
+/// there is none), the reserved `features` word (HD5: the named mechanisms are not there, NOT_SUPPORTED; anything else is not a feature, INVALID_ARGS), the
+/// target's state (Created), and the thread backstop. A frame of its own (KT13).
+#[inline(never)]
+fn start_target(us: &UserState, me: u64, a: &[u64; 6], tpid: u64) -> Result<(), Status> {
     let features = a[5];
-    // (NO_BOOTSTRAP, OD238: there is no bootstrap channel, so the argument names none and is looked at only after the process and the features)
+    // (NO_BOOTSTRAP, OD238: there is no bootstrap channel, so the argument names none and is looked at only after the features)
     let no_bootstrap = features & abi::start_features::NO_BOOTSTRAP != 0;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pe = caller.handles.get(ph)?;
-    let bootstrap = if no_bootstrap {
-        None
-    } else {
-        Some(caller.handles.get(Handle(a[3]))?)
-    };
-    let tpid = match us.objs.get(pe.obj) {
-        Some(ipc::KObj::Process(p)) => p.pid,
-        _ => return Err(Status::WrongType),
-    };
-    if let Some(be) = &bootstrap {
+    if !no_bootstrap {
+        let be = caller.handles.get(Handle(a[3]))?;
         if !matches!(us.objs.get(be.obj), Some(ipc::KObj::Channel(_))) {
             return Err(Status::WrongType);
         }
-    }
-    if !pe.rights.contains(Rights::MANAGE)
-        || bootstrap
-            .as_ref()
-            .is_some_and(|be| !be.rights.contains(Rights::TRANSFER))
-    {
-        return Err(Status::AccessDenied);
+        if !be.rights.contains(Rights::TRANSFER) {
+            return Err(Status::AccessDenied);
+        }
     }
     if features & !abi::start_features::KNOWN != 0 {
         return Err(Status::InvalidArgs);
@@ -856,8 +915,7 @@ fn start_target(us: &UserState, me: u64, a: &[u64; 6]) -> Result<u64, Status> {
     if no_bootstrap && a[3] != 0 {
         return Err(Status::InvalidArgs);
     }
-    start_ready(us, tpid, no_bootstrap)?;
-    Ok(tpid)
+    start_ready(us, tpid, no_bootstrap)
 }
 
 /// `process_start`'s target is Created and not ending, its handle table never held a handle unless the start has no bootstrap (the bootstrap channel

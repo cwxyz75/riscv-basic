@@ -343,6 +343,7 @@ fn mutated_images_never_panic_and_accepted_ones_are_safe_to_map() {
                 }
             }
         }
+        let _ = abi_note(&b); // (AC1b: the note reader never panics on these either)
         if let Ok(img) = parse(&b) {
             for (i, s) in img.segments.iter().enumerate() {
                 assert!(
@@ -675,6 +676,7 @@ fn mutated_static_pies_never_panic_and_accepted_ones_are_safe_to_relocate() {
                 }
             }
         }
+        let _ = abi_note(&b); // (AC1b)
         if let Ok(img) = parse(&b) {
             if img.pie {
                 assert!(img.span <= MAX_PIE_SPAN + 4096, "seed {seed}: span");

@@ -22,6 +22,8 @@
 extern crate alloc;
 
 mod create;
+mod info;
+pub use info::{info_record, object_get_info_in, InfoCtx, SchedReading};
 pub mod iodomain;
 mod job;
 mod lifecycle;
@@ -41,13 +43,13 @@ pub use lifecycle::{
     thread_set_sched_target, thread_target,
 };
 pub use proc::{
-    call_holds_no_space, cow_sync, lib_map, lib_unmap, place_anywhere, proc_call,
-    proc_call_prebuilt, process_protect_begin, process_protect_end, process_protect_step,
-    process_replace_abort, process_replace_begin, process_replace_end, process_replace_step,
-    process_unmap_begin, process_unmap_end, process_unmap_end_step, process_unmap_step,
-    put_process, tables_current, tables_prepare, tables_step, tables_undo_step, vmo_range_begin,
-    vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange,
-    LibSeg, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
+    call_holds_caller_space_only, call_holds_no_space, cow_sync, lib_map, lib_unmap,
+    place_anywhere, proc_call, proc_call_prebuilt, process_protect_begin, process_protect_end,
+    process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
+    process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
+    process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
+    vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
+    LibRange, LibSeg, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
     RangeCall, ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, REPLACE_RESTARTS,
     TABLE_CHUNK_PAGES,
 };
@@ -108,16 +110,11 @@ pub struct ObjCtx<'a> {
     pub faults: Faults,
 }
 
-/// The calls that touch the job ledger and no memory (T304): [`ObjCtx`] plus the ledger, and the readings `job_info` gives. The kernel runs them
+/// The calls that touch the job ledger and no memory (T304): [`ObjCtx`] plus the ledger. The kernel runs them
 /// holding `JOBS` alone (`ledger_call`), not `VMO` or `FRAME`, and without the caller's address space: nothing here can copy user memory.
 pub struct JobCtx<'a> {
     pub o: ObjCtx<'a>,
     pub jobs: &'a mut Jobs,
-    /// The processors that are online (`job_info` 7).
-    pub harts_online: u64,
-    /// What each job's threads have run and the clock it is read against (`job_info` 9 and 10).
-    pub job_sched: &'a kcore::jobsched::JobSchedTable,
-    pub clock: fn() -> u64,
 }
 
 /// One calling process, as these calls see it: its handles and address space, and the kernel state the calls act on. User memory
@@ -132,11 +129,8 @@ pub struct Ctx<'a, M: PhysMem> {
     /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
     pub mem: &'a mut dyn MemAccess<M>,
     pub faults: Faults,
-    /// The processors that are online (`job_info` 7).
-    pub harts_online: u64,
-    /// What each job's threads have run (SCHED-SMP-SPEC 4.10; `job_info` 9 and 10) and the clock it is read against (nanoseconds since boot).
+    /// Each job's scheduling slot (SCHED-SMP-SPEC 4.10): `job_create` resets the new job's and syncs the budgets.
     pub job_sched: &'a kcore::jobsched::JobSchedTable,
-    pub clock: fn() -> u64,
     /// The device windows a physical VMO may name (page-aligned `(start, end)` byte ranges, built from the device tree at boot: PL5).
     pub windows: &'a [(u64, u64)],
     /// Set when the caller copies a big `channel_read` or `socket_read` message out after it let the object lock go (T215): the call leaves the message in
@@ -211,7 +205,7 @@ pub(crate) fn handle_list(args: &[u8]) -> Result<Vec<Handle>, Status> {
 }
 
 /// The calls on handles, events, sockets and ports that touch no memory and no ledger (T304): `handle_close`, `handle_duplicate`,
-/// `handle_replace`, `event_signal`, `socket_shutdown`, `object_info`, `object_signals`. `None`: `n` is not one of them (the caller tries
+/// `handle_replace`, `event_signal`, `socket_shutdown`, `object_signals`. `None`: `n` is not one of them (the caller tries
 /// [`ledger_call_of`], then the calls over memory). The width of 32-bit arguments is checked by the caller with [`wide_argument_error`].
 pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
     let a = &a;
@@ -219,9 +213,7 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_CLOSE => ipc_handle_close(a, c),
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
-        nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_INFO | nr::OBJECT_SIGNALS => {
-            ipc_simple(n, a, c)
-        }
+        nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
         _ => return None,
     })
 }
@@ -235,7 +227,7 @@ pub enum LedgerCall {
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took the object lock (T215).
     StagedWrite { channel: bool, st: Staged },
-    /// `job_info`, `job_set_region_limit`, `job_set_io_limits`, `job_set_nonpaged` (the syscall number): the ledger read or set, no user memory.
+    /// `job_set_nonpaged` (the syscall number): the ledger set, no user memory.
     Job(usize),
 }
 
@@ -250,10 +242,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
-        (
-            nr::JOB_INFO | nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS | nr::JOB_SET_NONPAGED,
-            _,
-        ) => Some(LedgerCall::Job(n)),
+        (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
         _ => None,
     }
 }
@@ -262,7 +251,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
 pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let a = &a;
     match call {
-        LedgerCall::Create(n) => ipc_create(n, c),
+        LedgerCall::Create(n) => ipc_create(n, a, c),
         LedgerCall::Port(n) => ipc_port(n, a, c),
         LedgerCall::StagedWrite { channel: true, st } => {
             status_reply(channel_write_staged(a, c, st).map(|()| (None, None)))
@@ -323,12 +312,25 @@ fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     Ok((Some(nh.0), None))
 }
 
-/// The calls that make objects: a channel or a socket (two handles), a port or an event (one), charged to the caller's job.
+/// The calls that make objects: a channel or a socket (two handles), a port or an event (one), charged to the job `a[0]` names (0: the caller's own, AC4):
+/// the job handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job's creation policy (ACCESS_DENIED), then the charge (QUOTA).
 #[inline(never)]
-fn ipc_create(n: usize, c: &mut JobCtx<'_>) -> Reply {
+fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
+    let kind = match n {
+        nr::CHANNEL_CREATE => abi::deny::CHANNEL,
+        nr::SOCKET_CREATE => abi::deny::SOCKET,
+        nr::PORT_CREATE => abi::deny::PORT,
+        nr::EVENT_CREATE => abi::deny::EVENT,
+        // (not reached: `ledger_call_of` decodes only these as `Create`)
+        _ => return fail(Status::BadSyscall),
+    };
+    let payer = match payer_admit(c.o.objs, c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
+        Ok(j) => j,
+        Err(e) => return fail(e),
+    };
     let mut quota = ipc::Quota {
         jobs: c.jobs,
-        job: Some(c.o.job),
+        job: Some(payer),
     };
     let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
     let r =
@@ -340,13 +342,24 @@ fn ipc_create(n: usize, c: &mut JobCtx<'_>) -> Reply {
             nr::PORT_CREATE => {
                 ipc::port_create_in(objs, handles, &mut quota).map(|p| (Some(p.0), None))
             }
-            nr::EVENT_CREATE => {
-                ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None))
-            }
-            // (not reached: `ledger_call_of` decodes only these as `Create`)
-            _ => Err(Status::BadSyscall),
+            _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with
+/// MANAGE or 0 for `own`, the caller's job (`ipc::payer_of`: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job's effective mask (`Jobs::admit`: ACCESS_DENIED).
+/// Nothing is charged, reserved or made: it is the first of a call's charge checks. Every creating call asks it for its payer.
+pub fn payer_admit(
+    objs: &Kobjs,
+    handles: &HandleTable,
+    own: JobId,
+    jobs: &Jobs,
+    (value, kind): (u64, u64),
+) -> Result<JobId, Status> {
+    let job = ipc::payer_of(objs, handles, own, value)?;
+    jobs.admit(job, kind).map_err(job_status)?;
+    Ok(job)
 }
 
 /// A reply whose failure carries only its status (the frames of the calls stay small with a 4-byte error inside: KT13).
@@ -453,7 +466,7 @@ fn defer_socket_read(
     Ok((Some(n as u64), None))
 }
 
-/// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, and an object's info and signals.
+/// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, and an object's signals.
 #[inline(never)]
 fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     let (objs, handles) = (&mut *c.objs, &mut *c.handles);
@@ -463,9 +476,6 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
             .map_err(|e| (e, None, None)),
         nr::EVENT_SIGNAL => ipc::event_signal(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)
             .map(|_| (None, None))
-            .map_err(|e| (e, None, None)),
-        nr::OBJECT_INFO => ipc::object_info(objs, handles, h(a, 0))
-            .map(|(k, peer)| (Some(k), Some(peer)))
             .map_err(|e| (e, None, None)),
         nr::OBJECT_SIGNALS => ipc::signals_of(objs, handles, h(a, 0))
             .map(|s| (Some(u64::from(s)), None))
