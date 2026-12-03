@@ -2,7 +2,7 @@
 //! and what the machine does (spawning the kernel thread) left to the caller, which gets back a [`Spawn`].
 
 use crate::UserState;
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Quota};
@@ -362,11 +362,12 @@ fn spawn_checks(
     Ok((target.job, lens, place))
 }
 
-/// The process `thread_spawn`'s handle `h` names (MANAGE).
+/// The process `thread_spawn`'s handle `h` names (THREADS).
 #[inline(never)]
 fn spawn_target(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let (_, tpid, _, _) = ipc::process_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    let (_, tpid, _, _) =
+        ipc::process_of(&us.objs, &caller.handles, Handle(h), ProcessRights::THREADS)?;
     Ok(tpid)
 }
 
@@ -815,7 +816,7 @@ fn start_lib_and_commit<M: PhysMem>(
     Ok(lib)
 }
 
-/// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
+/// `process_start`'s checks before anything is made: the two handles (a process with START, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
 /// word (HD5: the named mechanisms are not there, NOT_SUPPORTED; anything else is not a feature, INVALID_ARGS), the target's state (Created),
 /// and the thread backstop. The target. A frame of its own (KT13).
 #[inline(never)]
@@ -840,7 +841,7 @@ fn start_target(us: &UserState, me: u64, a: &[u64; 6]) -> Result<u64, Status> {
             return Err(Status::WrongType);
         }
     }
-    if !pe.rights.contains(Rights::MANAGE)
+    if !pe.rights.has(ProcessRights::START)
         || bootstrap
             .as_ref()
             .is_some_and(|be| !be.rights.contains(Rights::TRANSFER))

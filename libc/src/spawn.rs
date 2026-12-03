@@ -366,7 +366,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
         }
     }
     if sig == 19 || sig == 18 {
-        // a child this process holds a handle to is stopped or continued directly (the handle carries KILL)
+        // a child this process holds a handle to is stopped or continued directly (the handle carries SUSPEND)
         let h = CHILDREN
             .lock()
             .iter()

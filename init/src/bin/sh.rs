@@ -25,7 +25,7 @@ use ish::host::{
 use proto::console::{self as ctl, Control};
 use proto::file::{flags, rights};
 use proto::startup::{Role, Startup};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{ProcessRights, Rights};
 use rt::abi::signals;
 use rt::abi::status::Status;
 use rt::fs::Fs;
@@ -549,7 +549,7 @@ impl Os {
 
     /// The programs of the foreground job that do not handle SIGINT: what the console server may end on Ctrl-C.
     fn register_foreground(&mut self) -> bool {
-        let job_rights = Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0;
+        let job_rights = ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0;
         let hs: Vec<u64> = self
             .fg_pids
             .iter()
@@ -1247,7 +1247,11 @@ impl Os {
                 }
                 let give = dup(
                     ph,
-                    Rights::WAIT.0 | Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0,
+                    Rights::WAIT.0
+                        | Rights::INSPECT.0
+                        | ProcessRights::KILL.bits()
+                        | ProcessRights::SUSPEND.bits()
+                        | Rights::TRANSFER.0,
                 );
                 match give {
                     Some(g) => reply(0, id, Some(g)),

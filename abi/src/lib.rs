@@ -95,48 +95,218 @@ impl Handle {
 }
 
 /// Rights carried by a handle (SYSCALLS.md, "Rights"). Rights only ever shrink.
+///
+/// The 32 bits are in three ranges (AC2, P3, OD257): bits 0 to 15 are **generic** (the same meaning for every kind of object), bits 16 to 30 are **per kind**
+/// (the meaning is given by the object's kind, and two kinds use the same bit for different things), and bit 31 is [`Rights::SAME`], which is no right.
+/// The generic rights are constants of [`Rights`]; the per-kind rights are typed constants of the kind's own type ([`VmoRights`], [`ProcessRights`],
+/// [`JobRights`], [`DomainRights`]), so that a right of one kind cannot be named where another kind's handle is looked up (`Need<K>`).
 pub mod rights {
+    use core::marker::PhantomData;
+
+    /// The generic range: bits 0 to 15.
+    pub const GENERIC_MASK: u32 = 0xffff;
+    /// The per-kind range: bits 16 to 30.
+    pub const KIND_MASK: u32 = 0x7fff_0000;
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Rights(pub u32);
 
+    /// Markers for the kinds that have per-kind rights.
+    pub mod kind {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Vmo {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Process {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Job {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Domain {}
+    }
+
+    /// A set of per-kind rights (bits 16 to 30) of the kind `K`. Only the constants of the kind's own `impl` make one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct KindRights<K>(u32, PhantomData<K>);
+
+    pub type VmoRights = KindRights<kind::Vmo>;
+    pub type ProcessRights = KindRights<kind::Process>;
+    pub type JobRights = KindRights<kind::Job>;
+    pub type DomainRights = KindRights<kind::Domain>;
+
+    impl<K> KindRights<K> {
+        const fn bit(n: u32) -> KindRights<K> {
+            KindRights(1u32.wrapping_shl(16u32.wrapping_add(n)), PhantomData)
+        }
+        pub const NONE: KindRights<K> = KindRights(0, PhantomData);
+        pub const fn bits(self) -> u32 {
+            self.0
+        }
+        /// As a plain rights word (for a handle's default rights, an argument of `handle_duplicate`, and so on).
+        pub const fn rights(self) -> Rights {
+            Rights(self.0)
+        }
+        pub const fn union(self, other: KindRights<K>) -> KindRights<K> {
+            KindRights(self.0 | other.0, PhantomData)
+        }
+    }
+
+    impl VmoRights {
+        /// Map the VMO executable (`process_map` with `PF_X`).
+        pub const EXECUTE: VmoRights = Self::bit(0);
+        /// Map the VMO into an address space (`process_map`).
+        pub const MAP: VmoRights = Self::bit(1);
+        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
+        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
+        /// file behind its back. A duplicate has it only if its source had it.
+        pub const RESIZE: VmoRights = Self::bit(2);
+        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a holder with this right spends the
+        /// creator's quota (slice V). Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing
+        /// the VMO to someone else. An ordinary VMO, charged whole when it was made, is committed with WRITE.
+        pub const COMMIT: VmoRights = Self::bit(3);
+        /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It does not lead to a physical address:
+        /// no call returns one (IOMMU-SPEC 4.8, IOMMU12).
+        pub const DMA: VmoRights = Self::bit(4);
+        /// Every VMO right.
+        pub const MASK: VmoRights = Self::EXECUTE
+            .union(Self::MAP)
+            .union(Self::RESIZE)
+            .union(Self::COMMIT)
+            .union(Self::DMA);
+    }
+
+    impl ProcessRights {
+        /// `process_start`, and the target of `process_clone_handles` (the handles are installed into a process that has not started).
+        pub const START: ProcessRights = Self::bit(0);
+        /// Change the process's address space from outside: `process_map`, `process_unmap`, `process_protect`, and the target of `process_clone_region`.
+        pub const MAP_INTO: ProcessRights = Self::bit(1);
+        /// Add threads to the process (`thread_spawn`).
+        pub const THREADS: ProcessRights = Self::bit(2);
+        /// End the process (`process_kill`).
+        pub const KILL: ProcessRights = Self::bit(3);
+        /// Stop and continue the process (`process_suspend`, `process_resume`).
+        pub const SUSPEND: ProcessRights = Self::bit(4);
+        /// Handle the process's faults (`process_exception_channel`).
+        pub const EXCEPTION: ProcessRights = Self::bit(5);
+        /// The source of `process_clone_region` and `process_clone_handles`: the right to take a copy of the process's regions and handles. It is as strong as control of the process: a SHARE maps the source's own VMOs (writable ones too) into the target, and the handles copied are the source's.
+        pub const CLONE_FROM: ProcessRights = Self::bit(6);
+        /// Every process right.
+        pub const MASK: ProcessRights = Self::START
+            .union(Self::MAP_INTO)
+            .union(Self::THREADS)
+            .union(Self::KILL)
+            .union(Self::SUSPEND)
+            .union(Self::EXCEPTION)
+            .union(Self::CLONE_FROM);
+    }
+
+    impl JobRights {
+        /// End everything in the job (`job_kill`).
+        pub const KILL: JobRights = Self::bit(0);
+        /// Change a job's limits (`job_set_limits` and the calls that fold into it). Apart from MANAGE so that a program can be given the power to make
+        /// things inside a job without the power to lift the job's limits.
+        pub const SET_LIMITS: JobRights = Self::bit(1);
+        /// Every job right.
+        pub const MASK: JobRights = Self::KILL.union(Self::SET_LIMITS);
+    }
+
+    impl DomainRights {
+        /// Map a DMA VMO into the domain (`iodomain_map`, IOMMU-SPEC 4.1).
+        pub const IO_MAP: DomainRights = Self::bit(0);
+        /// Remove a mapping of the domain (`iodomain_unmap`).
+        pub const IO_UNMAP: DomainRights = Self::bit(1);
+        /// Grant an interrupt vector of the domain (`iodomain_grant_vector`, IOMMU7).
+        pub const IO_GRANT: DomainRights = Self::bit(2);
+        /// Destroy the domain (`iodomain_destroy`).
+        pub const IO_DESTROY: DomainRights = Self::bit(3);
+        /// Every device-domain right.
+        pub const MASK: DomainRights = Self::IO_MAP
+            .union(Self::IO_UNMAP)
+            .union(Self::IO_GRANT)
+            .union(Self::IO_DESTROY);
+    }
+
+    /// What a lookup of a handle of kind `K` requires: generic rights, and rights of `K`. A rights word with per-kind bits in it (that of another kind,
+    /// say) becomes a need no handle can meet, so a right of the wrong kind is refused and never silently dropped.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Need<K>(Rights, PhantomData<K>);
+
+    impl<K> Need<K> {
+        pub const fn rights(self) -> Rights {
+            self.0
+        }
+    }
+
+    impl<K> From<Rights> for Need<K> {
+        fn from(r: Rights) -> Need<K> {
+            if r.0 & KIND_MASK != 0 {
+                // (no handle holds all fifteen per-kind bits: the largest kind has seven)
+                Need(Rights(r.0 | KIND_MASK), PhantomData)
+            } else {
+                Need(r, PhantomData)
+            }
+        }
+    }
+
+    impl<K> From<KindRights<K>> for Need<K> {
+        fn from(r: KindRights<K>) -> Need<K> {
+            Need(Rights(r.0), PhantomData)
+        }
+    }
+
+    impl<K> core::ops::BitOr<Rights> for KindRights<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: Rights) -> Need<K> {
+            Need::from(o).or(Need::from(self))
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for Rights {
+        type Output = Need<K>;
+        fn bitor(self, o: KindRights<K>) -> Need<K> {
+            o | self
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for KindRights<K> {
+        type Output = KindRights<K>;
+        fn bitor(self, o: KindRights<K>) -> KindRights<K> {
+            self.union(o)
+        }
+    }
+
+    impl<K> core::ops::BitOr<KindRights<K>> for Need<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: KindRights<K>) -> Need<K> {
+            self.or(Need::from(o))
+        }
+    }
+
+    impl<K> core::ops::BitOr<Rights> for Need<K> {
+        type Output = Need<K>;
+        fn bitor(self, o: Rights) -> Need<K> {
+            self.or(Need::from(o))
+        }
+    }
+
+    impl<K> Need<K> {
+        const fn or(self, o: Need<K>) -> Need<K> {
+            Need(Rights(self.0 .0 | o.0 .0), PhantomData)
+        }
+    }
+
     impl Rights {
         pub const NONE: Rights = Rights(0);
+        // ---- the generic range, bits 0 to 15 ----
         pub const DUPLICATE: Rights = Rights(1 << 0);
         pub const TRANSFER: Rights = Rights(1 << 1);
         pub const READ: Rights = Rights(1 << 2);
         pub const WRITE: Rights = Rights(1 << 3);
-        pub const EXECUTE: Rights = Rights(1 << 4);
-        pub const MAP: Rights = Rights(1 << 5);
         pub const SIGNAL: Rights = Rights(1 << 6);
         pub const WAIT: Rights = Rights(1 << 7);
+        /// The generic control right of the kinds that have one (thread, job, port, pager, interrupt, resource, exception). Not a process right (AC2, T5).
         pub const MANAGE: Rights = Rights(1 << 8);
         pub const INSPECT: Rights = Rights(1 << 9);
-        pub const KILL: Rights = Rights(1 << 10);
-        /// Change a job's limits (a job handle only). Apart from MANAGE so that a program can be
-        /// given the power to make things inside a job without the power to lift the job's limits.
-        pub const SET_LIMITS: Rights = Rights(1 << 11);
-        /// Every assigned right bit.
-        pub const ALL: Rights = Rights(0x7_ffff);
-        /// The VMO may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1; a DMA VMO handle only). It no longer leads to a
-        /// physical address: no call returns one (IOMMU-SPEC 4.8, IOMMU12).
-        pub const DMA: Rights = Rights(1 << 12);
-        /// Commit a RESERVE VMO's pages now (`vmo_commit`): the pages are charged to the VMO's creating job, so a
-        /// holder with this right spends the creator's quota (slice V). Only the handle `vmo_create` returns for a
-        /// RESERVE VMO has it (OD213 (6)); a creator narrows it away before handing the VMO to someone else. An
-        /// ordinary VMO, charged whole when it was made, is committed with WRITE.
-        pub const COMMIT: Rights = Rights(1 << 13);
-        /// Map a DMA VMO into a device domain (`iodomain_map`; a domain handle only, IOMMU-SPEC 4.1).
-        pub const IO_MAP: Rights = Rights(1 << 14);
-        /// Remove a mapping of a device domain (`iodomain_unmap`).
-        pub const IO_UNMAP: Rights = Rights(1 << 15);
-        /// Grant an interrupt vector of a device domain (`iodomain_grant_vector`, IOMMU7).
-        pub const IO_GRANT: Rights = Rights(1 << 16);
-        /// Destroy a device domain (`iodomain_destroy`).
-        pub const IO_DESTROY: Rights = Rights(1 << 17);
-        /// Change a VMO's size or take its committed pages away (`vmo_set_size`, `vmo_decommit`, with WRITE; T326, OD241). The handle `vmo_create` returns
-        /// has it; the handle a file server gives for a file's VMO never does (S4-SPEC 7), so a client cannot change the size or the pages of the server's
-        /// file behind its back. A duplicate has it only if its source had it.
-        pub const RESIZE: Rights = Rights(1 << 18);
+        /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
+        pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
         pub const SAME: Rights = Rights(1 << 31);
 
@@ -148,22 +318,35 @@ pub mod rights {
                 | Self::SIGNAL.0
                 | Self::WAIT.0,
         );
+        /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::READ.0
                 | Self::WRITE.0
-                | Self::EXECUTE.0
-                | Self::MAP.0
-                | Self::RESIZE.0,
+                | Self::INSPECT.0
+                | VmoRights::EXECUTE.bits()
+                | VmoRights::MAP.bits()
+                | VmoRights::RESIZE.bits(),
         );
+        /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
-                | Self::MANAGE.0
-                | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | ProcessRights::MASK.bits(),
+        );
+        /// A process's own view of itself (`process_self`): its memory, threads and fault channel, and to be a source of a clone; it cannot be sent away,
+        /// and it cannot end, stop or start the process.
+        pub const PROCESS_SELF: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::INSPECT.0
+                | Self::WAIT.0
+                | ProcessRights::MAP_INTO.bits()
+                | ProcessRights::THREADS.bits()
+                | ProcessRights::EXCEPTION.bits()
+                | ProcessRights::CLONE_FROM.bits(),
         );
         pub const SOCKET: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
@@ -179,16 +362,15 @@ pub mod rights {
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
         );
-        /// A job: create children and processes in it, set limits (MANAGE), end everything in it
-        /// (KILL), read usage (MANAGE), wait for its processes to be gone (WAIT: `NO_PROCESSES`, T308).
+        /// A job: create children and processes in it (MANAGE), set limits (SET_LIMITS), end everything in it (KILL), read usage (INSPECT), wait for its
+        /// processes to be gone (WAIT: `NO_PROCESSES`, T308).
         pub const JOB: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::MANAGE.0
-                | Self::KILL.0
                 | Self::INSPECT.0
-                | Self::SET_LIMITS.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | JobRights::MASK.bits(),
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
         pub const RESOURCE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
@@ -206,17 +388,15 @@ pub mod rights {
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
-            Self::IO_MAP.0
-                | Self::IO_UNMAP.0
-                | Self::IO_GRANT.0
-                | Self::IO_DESTROY.0
+            DomainRights::MASK.bits()
                 | Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::WAIT.0
                 | Self::INSPECT.0,
         );
         /// What a driver is given (a duplicate of the control handle): map and unmap its own buffers, nothing else.
-        pub const IODOMAIN_DRIVER: Rights = Rights(Self::IO_MAP.0 | Self::IO_UNMAP.0);
+        pub const IODOMAIN_DRIVER: Rights =
+            Rights(DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits());
 
         pub const fn union(self, other: Rights) -> Rights {
             Rights(self.0 | other.0)
@@ -227,14 +407,24 @@ pub mod rights {
             self.0 & other.0 == other.0
         }
 
+        /// Does `self` include the per-kind rights `r`? (For a handle whose kind has been checked.)
+        pub const fn has<K>(self, r: KindRights<K>) -> bool {
+            self.0 & r.0 == r.0
+        }
+
         /// Are all of `self`'s rights also in `other`?
         pub const fn is_subset_of(self, other: Rights) -> bool {
             self.0 & !other.0 == 0
         }
 
-        /// Only assigned bits are set.
+        /// Only assigned bits are set (the generic range and the per-kind range together, whatever the kind).
         pub const fn is_valid(self) -> bool {
             self.0 & !Self::ALL.0 == 0
+        }
+
+        /// Only rights an object whose per-kind rights are `kind_mask` may hold: the generic range, and those bits of the per-kind range.
+        pub const fn is_valid_for(self, kind_mask: u32) -> bool {
+            self.0 & !(GENERIC_MASK | (kind_mask & KIND_MASK)) == 0
         }
     }
 }

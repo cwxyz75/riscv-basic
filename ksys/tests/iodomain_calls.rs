@@ -4,6 +4,7 @@
 //! (the independent half of the oracle: its own walker and caches, which only the invalidation commands drop).
 use abi::iodomain as io;
 use abi::rights::Rights;
+use abi::rights::{DomainRights, JobRights, VmoRights};
 use abi::signals;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -265,20 +266,20 @@ fn iodomain_map_rows() {
     );
     // a BAD_HANDLE VMO beats a WRONG_TYPE domain
     assert_eq!(h.err(m, [v, 0x999, 0, 1, RW, 0]), Status::BadHandle);
-    let no_map = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_MAP.0));
+    let no_map = h.narrow(d, Rights(Rights::IODOMAIN.0 & !DomainRights::IO_MAP.bits()));
     assert_eq!(h.err(m, [no_map, v, 0, 1, RW, 0]), Status::AccessDenied);
     let no_dma = h.narrow(v, Rights(Rights::READ.0 | Rights::WRITE.0));
     assert_eq!(
         h.err(m, [d, no_dma, 0, 1, io::READ, 0]),
         Status::AccessDenied
     );
-    let ro = h.narrow(v, Rights(Rights::READ.0 | Rights::DMA.0));
+    let ro = h.narrow(v, Rights(Rights::READ.0 | VmoRights::DMA.bits()));
     assert_eq!(
         h.err(m, [d, ro, 0, 1, RW, 0]),
         Status::AccessDenied,
         "IO4: wider than the handle"
     );
-    let wo = h.narrow(v, Rights(Rights::WRITE.0 | Rights::DMA.0));
+    let wo = h.narrow(v, Rights(Rights::WRITE.0 | VmoRights::DMA.bits()));
     assert_eq!(
         h.err(m, [d, wo, 0, 1, io::READ, 0]),
         Status::AccessDenied,
@@ -352,7 +353,10 @@ fn iodomain_unmap_rows() {
     let u = nr::IODOMAIN_UNMAP;
     assert_eq!(h.err(u, [0x999, iova, 4, 0, 0, 0]), Status::BadHandle);
     assert_eq!(h.err(u, [v, iova, 4, 0, 0, 0]), Status::WrongType);
-    let no_unmap = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_UNMAP.0));
+    let no_unmap = h.narrow(
+        d,
+        Rights(Rights::IODOMAIN.0 & !DomainRights::IO_UNMAP.bits()),
+    );
     assert_eq!(h.err(u, [no_unmap, iova, 4, 0, 0, 0]), Status::AccessDenied);
     // not exactly a live mapping: a mapping is not split or merged
     for (at, pages) in [
@@ -401,9 +405,9 @@ fn each_domain_right_allows_its_call_alone() {
     let d = h.domain(res, 11);
     let v = h.dma(res, 2);
     let only = |h: &mut Host<'_>, r: Rights| h.narrow(d, r);
-    let map_only = only(&mut h, Rights::IO_MAP);
-    let unmap_only = only(&mut h, Rights::IO_UNMAP);
-    let destroy_only = only(&mut h, Rights::IO_DESTROY);
+    let map_only = only(&mut h, DomainRights::IO_MAP.rights());
+    let unmap_only = only(&mut h, DomainRights::IO_UNMAP.rights());
+    let destroy_only = only(&mut h, DomainRights::IO_DESTROY.rights());
     let inspect_only = only(&mut h, Rights::INSPECT);
     let iova = h.map(map_only, v, 0, 1, RW);
     for x in [unmap_only, destroy_only, inspect_only] {
@@ -625,10 +629,13 @@ fn vmo_create_dma_in_rows() {
     let e = h.w.handles.get(Handle(v)).unwrap();
     assert_eq!(
         e.rights,
-        Rights((Rights::VMO.0 & !(Rights::EXECUTE.0 | Rights::RESIZE.0)) | Rights::DMA.0)
+        Rights(
+            (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
+                | VmoRights::DMA.bits()
+        )
     );
     // (no COMMIT: DMA memory is fixed, committed at creation, and a commit of it is refused, OD213 (6), T307 B)
-    assert!(!e.rights.contains(Rights::COMMIT));
+    assert!(!e.rights.contains(VmoRights::COMMIT.rights()));
     assert_eq!(
         h.err(nr::VMO_COMMIT, [v, 0, 4096, 0, 0, 0]),
         Status::AccessDenied
@@ -653,7 +660,10 @@ fn job_set_io_limits_and_job_info() {
     let s = nr::JOB_SET_IO_LIMITS;
     assert_eq!(h.err(s, [0x999, 1, 1, 0, 0, 0]), Status::BadHandle);
     assert_eq!(h.err(s, [res, 1, 1, 0, 0, 0]), Status::WrongType);
-    let weak = h.narrow(parent, Rights(Rights::JOB.0 & !Rights::SET_LIMITS.0));
+    let weak = h.narrow(
+        parent,
+        Rights(Rights::JOB.0 & !JobRights::SET_LIMITS.bits()),
+    );
     assert_eq!(h.err(s, [weak, 1, 1, 0, 0, 0]), Status::AccessDenied);
     // no default: unlimited until set
     assert_eq!(
@@ -894,7 +904,10 @@ fn iodomain_grant_vector_rows() {
         Status::AccessDenied,
         "a driver's handle cannot grant"
     );
-    let all_but = h.narrow(d, Rights(Rights::IODOMAIN.0 & !Rights::IO_GRANT.0));
+    let all_but = h.narrow(
+        d,
+        Rights(Rights::IODOMAIN.0 & !DomainRights::IO_GRANT.bits()),
+    );
     assert_eq!(h.err(g, [all_but, 0, 0, 0, 0, 0]), Status::AccessDenied);
     for bad in [256, 1 << 16, 1 << 32, u64::MAX] {
         assert_eq!(h.err(g, [d, bad, 0, 0, 0, 0]), Status::InvalidArgs, "{bad}");

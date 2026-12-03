@@ -19,7 +19,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use proto::memd::{self as pm, Act, Job, Level, Reactor, Stat};
 use proto::startup::Role;
-use rt::abi::rights::Rights;
+use rt::abi::rights::{JobRights, Rights};
 use rt::abi::signals;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -480,7 +480,7 @@ impl Service for Memd {
         let word = |p: &[u8]| -> Option<u64> { Some(u64::from_le_bytes(p.try_into().ok()?)) };
         match req.op {
             pm::OP_MARK => {
-                let st = match Self::narrow_job(hs[0], Rights::INSPECT.0 | Rights::KILL.0) {
+                let st = match Self::narrow_job(hs[0], Rights::INSPECT.0 | JobRights::KILL.bits()) {
                     Some(j) if self.add_mark(j, None) => pm::status::OK,
                     Some(_) => pm::status::NO_ROOM,
                     None => pm::status::BAD_HANDLE,
@@ -669,7 +669,7 @@ impl Memd {
         if offered {
             // an offer is honoured only if `init`'s manifest policy says so: otherwise the handle is closed unread
             let off = if self.honor_offers {
-                Self::narrow_job(hs[2], Rights::INSPECT.0 | Rights::KILL.0)
+                Self::narrow_job(hs[2], Rights::INSPECT.0 | JobRights::KILL.bits())
             } else {
                 sys::handle_close(hs[2]);
                 None

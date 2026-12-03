@@ -3,7 +3,7 @@
 //! exception goes and who resolves it, exactly once.
 
 use crate::{Process, UserState};
-use abi::rights::Rights;
+use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
@@ -841,7 +841,7 @@ fn exc_target(
     Ok((existing, job, pid_or_job))
 }
 
-/// The target of an exception channel call (a process or a job, MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
+/// The target of an exception channel call (a process with EXCEPTION or a job with MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
 /// and the process (`Ok`) or the job (`Err`).
 #[allow(clippy::type_complexity)]
 #[inline(never)]
@@ -860,8 +860,12 @@ fn exc_of(
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     match target {
         Target::Process(h) => {
-            let (_, tpid, terminated, _) =
-                ipc::process_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+            let (_, tpid, terminated, _) = ipc::process_of(
+                &us.objs,
+                &caller.handles,
+                Handle(h),
+                ProcessRights::EXCEPTION,
+            )?;
             let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
             if terminated || p.exit_code.is_some() || p.killed.is_some() {
                 return Err(Status::BadState);

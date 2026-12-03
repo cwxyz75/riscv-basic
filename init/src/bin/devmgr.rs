@@ -84,7 +84,7 @@ use alloc::vec::Vec;
 use proto::bootimg;
 use proto::devmgr::{self, Status};
 use proto::startup::{Role, Startup};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{DomainRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::service::{self, Core, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -245,13 +245,14 @@ enum Claimant {
 
 impl Claimant {
     fn domain_rights(self) -> Rights {
-        let driver = Rights::IO_MAP
-            .union(Rights::IO_UNMAP)
+        let driver = DomainRights::IO_MAP
+            .rights()
+            .union(DomainRights::IO_UNMAP.rights())
             .union(Rights::TRANSFER);
         match self {
             Claimant::Driver => driver,
             Claimant::Supervisor => driver
-                .union(Rights::IO_DESTROY)
+                .union(DomainRights::IO_DESTROY.rights())
                 .union(Rights::WAIT)
                 .union(Rights::INSPECT)
                 .union(Rights::DUPLICATE),
@@ -974,7 +975,7 @@ impl Service for DevMgr {
                     // read-only: the claimant can map and read the time, nothing else
                     let d = sys::handle_duplicate(
                         vmo,
-                        Rights::READ.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                        Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
                     );
                     if d.status != 0 {
                         return self.reply(key, txid, Status::Failed, None);

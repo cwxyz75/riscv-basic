@@ -27,7 +27,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
-- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 13.0 since AC1b: the major continues the count the single number had, so the version never goes back).
+- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 14.0 since AC2: the major continues the count the single number had, so the version never goes back).
   - **The rule.** A program runs only if its major **equals** the kernel's major **and** the kernel's minor is **at least** the minor the program was built against
     (`abi::version::compatible(built, running)`). The build minor is conservative: the minor the program was built against, not the lowest it needs.
   - **A minor bump is strictly additive:** new calls, new `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits. **Anything that changes or removes
@@ -75,8 +75,14 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 
 ### Rights
 
-A right is a bit in a handle's rights mask. A handle can hold any subset of the rights
-its object kind defines; rights can only be removed, never added (INVARIANTS H3).
+A right is a bit in a handle's rights mask. A handle can hold any subset of the rights its object kind defines; rights can only be removed, never added
+(INVARIANTS H3). The 32 bits are in three ranges (AC2, OD257, P3): **bits 0 to 15 are generic** (the same meaning for every kind of object), **bits 16
+to 30 are per kind** (their meaning is given by the object's kind, and two kinds may use the same bit for different things), and bit 31 is `SAME`, which
+is no right. The kernel tests a per-kind right only after it has checked the handle's kind (WRONG_TYPE comes before ACCESS_DENIED), and the library's
+constants are typed (`abi::rights::VmoRights::COMMIT`, `ProcessRights::THREADS`, `JobRights::SET_LIMITS`, `DomainRights::IO_MAP`), so a right of one kind
+cannot be named where another kind's handle is looked up.
+
+**The generic rights** (bits 0 to 15; bits 4, 5 and 10 to 15 are free):
 
 | Right | Bit | Allows |
 |---|---|---|
@@ -84,46 +90,51 @@ its object kind defines; rights can only be removed, never added (INVARIANTS H3)
 | TRANSFER | 1 | sending this handle through a channel |
 | READ | 2 | reading (channel messages, VMO contents) |
 | WRITE | 3 | writing |
-| EXECUTE | 4 | mapping executable (VMO) |
-| MAP | 5 | mapping into an address space (VMO) |
 | SIGNAL | 6 | changing user signals (event) |
 | WAIT | 7 | waiting on the object |
-| MANAGE | 8 | controlling a process or thread (map, start, create threads) |
-| INSPECT | 9 | reading its properties |
-| KILL | 10 | ending a process with `process_kill` (so a service can be given the power to stop a job without being able to map memory into it or add threads) |
-| SET_LIMITS | 11 | changing a job's limits (`job_set_limits`); separate from MANAGE so that making things inside a job does not allow lifting its limits |
-| DMA | 12 | on a VMO: it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (IOMMU12, AC1) |
-| COMMIT | 13 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
-| IO_MAP | 14 | on a device domain: `iodomain_map` |
-| IO_UNMAP | 15 | on a device domain: `iodomain_unmap` |
-| IO_GRANT | 16 | on a device domain: `iodomain_grant_vector` (IOMMU7) |
-| IO_DESTROY | 17 | on a device domain: `iodomain_destroy` |
-| RESIZE | 18 | on a VMO: `vmo_set_size` and `vmo_decommit` (with WRITE; T326, OD241). The handle `vmo_create` returns has it; the handle a file server gives for a file's VMO (`GetVmo`) never does, so a client cannot change the size or the committed pages of the server's file; a DMA or device VMO's handle has none (its frames are fixed; their `vmo_decommit` is ACCESS_DENIED before it could be NOT_SUPPORTED) |
+| MANAGE | 8 | the control right of the kinds that have one: thread, job (create children, processes and VMOs in it), port, pager, interrupt, resource, exception. **Not a process right** (T5, OD159, AC2): every process call has a right of its own below |
+| INSPECT | 9 | reading its properties (a VMO, a process, a thread, a job, a device domain's faults; `object_get_info` topics, AC5) |
 
-A device-domain handle from `iodomain_create` carries IO_MAP, IO_UNMAP, IO_GRANT, IO_DESTROY, DUPLICATE, TRANSFER, WAIT and INSPECT
-(the supervisor's); the driver is given a duplicate with IO_MAP and IO_UNMAP only (IOMMU-SPEC 4.1), which cannot be duplicated again.
+**The per-kind rights** (bits 16 to 30; a bit not in the kind's list is not valid for it, and `handle_duplicate` or `handle_replace` asking for it is
+ACCESS_DENIED, as for any right the source lacks):
+
+| Kind | Right | Bit | Allows |
+|---|---|---|---|
+| VMO | EXECUTE | 16 | mapping executable (`process_map` with X) |
+| VMO | MAP | 17 | mapping into an address space (`process_map`) |
+| VMO | RESIZE | 18 | `vmo_set_size` and `vmo_decommit` (with WRITE; T326, OD241). The handle `vmo_create` returns has it; the handle a file server gives for a file's VMO (`GetVmo`) never does, so a client cannot change the size or the committed pages of the server's file; a DMA or device VMO's handle has none (its frames are fixed; their `vmo_decommit` is ACCESS_DENIED before it could be NOT_SUPPORTED) |
+| VMO | COMMIT | 19 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
+| VMO | DMA | 20 | it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (IOMMU12, AC1) |
+| process | START | 16 | `process_start`, and the target of `process_clone_handles` (handles are installed into a process that has not started) |
+| process | MAP_INTO | 17 | changing the process's address space from outside: `process_map`, `process_unmap`, `process_protect`, and the target of `process_clone_region` |
+| process | THREADS | 18 | `thread_spawn` into the process |
+| process | KILL | 19 | `process_kill` (so a service can be given the power to end a process without being able to map memory into it or add threads) |
+| process | SUSPEND | 20 | `process_suspend` and `process_resume` (it was KILL's before AC2: the right to end a process is no longer the right to stop it) |
+| process | EXCEPTION | 21 | `process_exception_channel` |
+| process | CLONE_FROM | 22 | the source of `process_clone_region` and `process_clone_handles`: the holder may have a copy of the process's regions and of its handles |
+| job | KILL | 16 | `job_kill` |
+| job | SET_LIMITS | 17 | `job_set_limits`, `job_set_sched`, `job_set_region_limit`, `job_set_io_limits`, the job of `job_set_nonpaged` and the scope job of `swap_attach`; apart from MANAGE so that making things inside a job does not allow lifting its limits |
+| device domain | IO_MAP | 16 | `iodomain_map` |
+| device domain | IO_UNMAP | 17 | `iodomain_unmap` |
+| device domain | IO_GRANT | 18 | `iodomain_grant_vector` (IOMMU7) |
+| device domain | IO_DESTROY | 19 | `iodomain_destroy` |
+
+Every other kind (channel, socket, event, port, pager, thread, exception, interrupt, resource, debug, pressure) has no per-kind right: it holds only
+generic rights, and any bit of the per-kind range is ACCESS_DENIED for it.
+
+**The default sets** (what the call that makes the object gives): a VMO, DUPLICATE, TRANSFER, READ, WRITE, INSPECT, EXECUTE, MAP and RESIZE (and COMMIT for
+a RESERVE VMO, DMA for a DMA VMO); a process (`process_create`, `process_start`'s parent), DUPLICATE, TRANSFER, INSPECT, WAIT and every process right, and
+no MANAGE; the handle `process_self` returns, DUPLICATE, INSPECT, WAIT, MAP_INTO, THREADS, EXCEPTION and CLONE_FROM (not TRANSFER, KILL, SUSPEND or START);
+a job, DUPLICATE, TRANSFER, MANAGE, INSPECT, WAIT, KILL and SET_LIMITS. A device-domain handle from `iodomain_create` carries IO_MAP, IO_UNMAP, IO_GRANT,
+IO_DESTROY, DUPLICATE, TRANSFER, WAIT and INSPECT (the supervisor's); the driver is given a duplicate with IO_MAP and IO_UNMAP only (IOMMU-SPEC 4.1),
+which cannot be duplicated again.
+
+**INSPECT in the defaults (AC2, with AC5's topics in mind).** INSPECT is in the default rights of every kind that `object_get_info` (AC5) gives a topic besides
+the basic one: VMO (new: a file server's `GetVmo` handle may keep it or drop it, as the server chooses), process, thread and job (they had it). Channel,
+socket, event and port have no topic of their own, so they have none (the basic topic needs no right).
 
 `SAME_RIGHTS` (bit 31) is not a right: as the `rights` argument of `handle_duplicate` or
 `handle_replace` it means "the same as the source handle".
-
-### Signals
-
-Each waitable object has a 32-bit signal word. Bits 0 to 7 are set by the kernel; bits
-24 to 31 are *user signals* that only the holder of an event handle with SIGNAL can
-change.
-
-| Signal | Bit | Raised when |
-|---|---|---|
-| READABLE | 0 | a channel has a queued message |
-| WRITABLE | 1 | a channel's peer exists and its queue has room (fewer than `MAX_QUEUED_MSGS` messages and `MAX_QUEUED_BYTES` queued) |
-| PEER_CLOSED | 2 | the other end of a channel is gone |
-| TERMINATED | 3 | a process or a thread has ended |
-| INTERRUPT | 5 | an interrupt object's source fired and has not been acknowledged |
-| WRITE_CLOSED | 4 | the peer socket end called `socket_shutdown`: no data beyond what is queued will arrive |
-| DEVICE_FAULT | 6 | a device domain has a fault record waiting in its ring (IOMMU-SPEC 7.4); cleared by the `iodomain_fault_read` that empties it |
-| PRESSURE_NORMAL, PRESSURE_LOW, PRESSURE_CRITICAL | 9, 10, 11 | a memory-pressure object's level (T320, OD236 (4)): **exactly one** of the three is set, the level the machine's free memory is at (see `memory_pressure_create`); signal bits are per object kind |
-| NO_PROCESSES | 8 | a job (and every job below it) has no process, and the teardown of every one that was there has credited what it was charged (a level: it falls when a process is made in the job or below it; T308, OD214) |
-| USER_0 .. USER_7 | 24..31 | set and cleared by `event_signal` |
 
 ## Design principles
 
@@ -140,7 +151,8 @@ section always says what is true now.
   only what one of those gave it. Enforced by: INVARIANTS H5 and J3, `the_kernel_started_process_gets_its_roots_in_its_startup_message`,
   `a_launched_program_holds_no_root`, `abi-conformance` (the library has no `sys_job_root`, `sys_resource_root` or `sys_debug_root`). Status: holds (AC1).
 - **P3 Rights only shrink, and are generic or per-kind.** Bits 0 to 15 mean the same for every kind of object; bits 16 to 30 mean something per kind and are
-  checked only after the kind; bit 31 is SAME. Enforced by: INVARIANTS H3. Status: brought into line by AC2 (today a bit's meaning is a mix of the two).
+  checked only after the kind (the typed per-kind constants and the kind-first lookups); bit 31 is SAME. Enforced by: INVARIANTS H3, `kcore/tests/rights_kinds.rs`,
+  `ksys/tests/rights_table.rs`, `rights_are_generic_or_of_the_kind`. Status: holds (AC2).
 - **P4 One call shape.** A call is `<object>_<verb>(handle, ...)`: the first argument is the object acted on and the proof of authority (for a creating call,
   the object it is made from or in). The handle checks come in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; every other check's place is stated in the
   entry. A call does everything it says or changes nothing. The calls on no object are the named exceptions: `futex_*`, `thread_yield`, `process_exit`,
@@ -276,21 +288,21 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | port_unbind | `a0` port, `a1` key |  |
 | port_wait | `a0` port, `a1` deadline | `a1` key, `a2` observed (a library wrapper of `port_wait_many`; the kernel answers the number BAD_SYSCALL) |
 | port_wait_many | `a0` port, `a1` buffer, `a2` capacity, `a3` deadline | `a1` count |
-| process_clone_region | `a0` source process, `a1` target process, `a2` vaddr, `a3` mode |  |
-| process_clone_handles | `a0` source process, `a1` target process |  |
+| process_clone_region | `a0` source process (CLONE_FROM), `a1` target process (MAP_INTO), `a2` vaddr, `a3` mode |  |
+| process_clone_handles | `a0` source process (CLONE_FROM), `a1` target process (START) |  |
 | process_create |  | `a1` handle |
-| process_exception_channel | `a0` process (MANAGE) | `a1` channel |
+| process_exception_channel | `a0` process (EXCEPTION) | `a1` channel |
 | process_exit | `a0` code | does not return |
 | process_info | `a0` process, `a1` which (0 exit code, 1 CPU time) | `a1` exit code, or CPU nanoseconds |
-| process_kill | `a0` process, `a1` code |  |
-| process_map | `a0` process, `a1` vmo, `a2` vaddr (0 with ANYWHERE), `a3` vmo_offset, `a4` length, `a5` flags (R 1, W 2, X 4, ANYWHERE 8) | `a1` the address, for ANYWHERE |
+| process_kill | `a0` process (KILL), `a1` code |  |
+| process_map | `a0` process (MAP_INTO), `a1` vmo (MAP, READ; WRITE, EXECUTE), `a2` vaddr (0 with ANYWHERE), `a3` vmo_offset, `a4` length, `a5` flags (R 1, W 2, X 4, ANYWHERE 8) | `a1` the address, for ANYWHERE |
 | process_map_info | `a0` process, `a1` vaddr, `a2` buffer | `a1` the next region's base, or 0 |
-| process_protect | `a0` process, `a1` vaddr, `a2` length, `a3` flags |  |
-| process_resume | `a0` process |  |
+| process_protect | `a0` process (MAP_INTO), `a1` vaddr, `a2` length, `a3` flags |  |
+| process_resume | `a0` process (SUSPEND) |  |
 | process_self |  | `a1` handle |
-| process_start | `a0` process, `a1` entry, `a2` sp, `a3` bootstrap channel (0 with NO_BOOTSTRAP), `a4` arg, `a5` features |  |
-| process_suspend | `a0` process |  |
-| process_unmap | `a0` process, `a1` vaddr, `a2` length |  |
+| process_start | `a0` process (START), `a1` entry, `a2` sp, `a3` bootstrap channel (0 with NO_BOOTSTRAP), `a4` arg, `a5` features |  |
+| process_suspend | `a0` process (SUSPEND) |  |
+| process_unmap | `a0` process (MAP_INTO), `a1` vaddr, `a2` length |  |
 | resource_dtb | `a0` resource | `a1` handle, `a2` length |
 | socket_create |  | `a1`, `a2` the two handles |
 | socket_read | `a0` socket, `a1` buffer, `a2` max | `a1` read |
@@ -325,7 +337,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI major (13), `a2` the ABI minor (0), read from the data page |
+| abi_version | | `a1` the ABI major (14), `a2` the ABI minor (0), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -594,7 +606,7 @@ A **VMO** (memory object) is a lazily committed run of pages (1 page up to the u
 limits are the job's page quota and the memory there is, not a constant), zero until written, that can be read and written by handle and mapped into
 processes. Rights: DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP. A **process** object
 is a handle to an address space, a handle table and (once started) a thread. Rights:
-DUPLICATE, TRANSFER, MANAGE (map, start, create threads), KILL, INSPECT (exit code), WAIT. A process raises
+DUPLICATE, TRANSFER, INSPECT (exit code), WAIT and the process rights (START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION, CLONE_FROM; no MANAGE, AC2). A process raises
 the signal **TERMINATED** (bit 3) when it has ended: after its last thread has gone, its handles are closed (and what they alone held is released), its memory
 is freed and its job has been credited for all of it (T308), so a reading of the job (`job_info`) taken once TERMINATED is seen is exact, but
 for the process object itself (its object count and kernel bytes), which a handle to it keeps until that handle is closed. **Closing the last handle to a process
@@ -634,11 +646,11 @@ Make a copy-on-write child of the bytes `[offset, offset + bytes)` of a VMO (MM8
 
 ### process_clone_region(source, target, vaddr, mode) -> status
 
-Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: MANAGE on both processes (and so authority over everything either maps: a holder of MANAGE on two processes can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); BAD_STATE (either process has ended; a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`: a pager's VMO and a read-only child are not refused for that, OD234); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); QUOTA (the target's job is at its region limit, pages or kernel bytes); NO_MEMORY (no memory). The page tables are charged to the target's job as for `process_map`. A SNAPSHOT is charged its whole size to the target's job as `vmo_create_child` charges a child (QUOTA or NO_MEMORY at the call). Nothing changes on an error. A region of the stack arena is cloned like any other (a `fork` child needs the stack of the thread that forked at its address), and the clone is the target's from then on, freed with the process (`process_unmap` refuses it, as every region of the arena; OD157 (1) refuses the calls that map or unmap there by address, not this copy). Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
+Map the region of `source` that **starts at** `vaddr` into `target` at the same address with the same permissions and ceiling (MM8); no VMO handle is exposed, so a `fork` shim can loop over `process_map_info` and clone every region. `mode` `clone_mode::SHARE` (1) maps the same VMO; `SNAPSHOT` (2) maps a SNAPSHOT child of the source's VMO range (as `vmo_create_child` does, with its rules), which must be charged to the target's job (ACCESS_DENIED otherwise: a fork child runs in its parent's job). Rights: CLONE_FROM on the source and MAP_INTO on the target (and so authority over everything either maps: a holder of CLONE_FROM on one process and MAP_INTO on another can read and write the source's memory through a SHARE without any VMO handle, as the spec intends). The target must have no mapping in the range. Errors, in order: INVALID_ARGS (mode, alignment); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (no region starts at `vaddr`, the target has a mapping there); BAD_STATE (either process has ended; a SNAPSHOT while a process of another job maps the VMO; too deep; a stranger's VMO that is not committed, as for `process_map`: a pager's VMO and a read-only child are not refused for that, OD234); NOT_SUPPORTED (a SNAPSHOT of a device or DMA region); QUOTA (the target's job is at its region limit, pages or kernel bytes); NO_MEMORY (no memory). The page tables are charged to the target's job as for `process_map`. A SNAPSHOT is charged its whole size to the target's job as `vmo_create_child` charges a child (QUOTA or NO_MEMORY at the call). Nothing changes on an error. A region of the stack arena is cloned like any other (a `fork` child needs the stack of the thread that forked at its address), and the clone is the target's from then on, freed with the process (`process_unmap` refuses it, as every region of the arena; OD157 (1) refuses the calls that map or unmap there by address, not this copy). Tests: `process_clone_region_shares_or_snapshots_a_region_into_another_process`. **SHOULD_WAIT** (T207): a `vmo_decommit` or shrink of the VMO is under way (its pages go in batches, see `vmo_decommit`); nothing changes, try again.
 
 ### process_clone_handles(source, target) -> status
 
-Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. MANAGE on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: MANAGE on both processes. The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (MANAGE; another job); BAD_STATE (either process has ended; the target's table has held a handle); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: it is started with `process_start`'s NO_BOOTSTRAP bit (OD238), and `process_start` without the bit is BAD_STATE for it. Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
+Copy the handle table of `source` into the empty table of `target` (OD235 Q5 (b), T315: what a `fork` shim needs for the child to hold what its parent held, at the same values). **Every handle of `source` that has DUPLICATE** goes to the same slot, with the same generation (so the same 64-bit value) and the same rights in `target`; the other slots stay empty, and a value `source` held without DUPLICATE is spent in `target` (its generation is raised), so no stale value names something else. A handle to the target's own process object (the creator's kill-on-close handle) is not copied, so closing the last outside handle to the target still kills it, and its value is spent in the target; when the source has no handle with DUPLICATE, nothing is installed. CLONE_FROM on a process therefore yields every handle with DUPLICATE it holds, whatever its TRANSFER right. A copy is a reference to the same object (a handle to a process, including the self handle `process_self` returns, names the same process it named in `source`). Rights: CLONE_FROM on the source and START on the target (the target's table is empty: it is being set up for `process_start`). The two processes are in one job (ACCESS_DENIED otherwise). The target's table must never have held a handle, though it holds none now (BAD_STATE: a second clone, and a table that has been used, are refused, so a value is never reused, H2). The growth is charged to the target's job as kernel bytes like any handle growth, all or nothing: QUOTA or NO_MEMORY at the call, and then nothing has changed (no handle was copied, no object has an added reference). Errors, in order: BAD_HANDLE (source, then target); WRONG_TYPE; ACCESS_DENIED (CLONE_FROM on the source, START on the target; another job); BAD_STATE (either process has ended; the target's table has held a handle); QUOTA; NO_MEMORY. Nothing changes on an error. A process whose table holds handles has no bootstrap channel to give: it is started with `process_start`'s NO_BOOTSTRAP bit (OD238), and `process_start` without the bit is BAD_STATE for it. Tests: `process_clone_handles_*` in `ksys/tests/proc_calls.rs` (the values, the refusals in order, the charge, the allocation-failure sweep in `ksys/tests/allocfail.rs`), `kcore/tests/handle_clone.rs`, and in QEMU `cloned_handles_keep_their_values`.
 
 ### vmo_commit(vmo, offset, length) -> status
 
@@ -924,7 +936,7 @@ at its process, page or kernel-byte limit, or the handle table is full); NO_MEMO
 
 ### process_self() -> status, handle
 
-A handle to the calling process, with MANAGE, INSPECT, WAIT and DUPLICATE (not TRANSFER, not KILL: a process ends itself with `process_exit`). For a process the kernel's loader started the handle names the process's own object (its koid is the process's id); for a process another created it is a separate view object, since the creator's handle is the one whose closing ends the process.
+A handle to the calling process, with MAP_INTO, THREADS, EXCEPTION, CLONE_FROM, INSPECT, WAIT and DUPLICATE (not TRANSFER, KILL, SUSPEND or START: a process ends itself with `process_exit`; AC2). For a process the kernel's loader started the handle names the process's own object (its koid is the process's id); for a process another created it is a separate view object, since the creator's handle is the one whose closing ends the process.
 
 ### process_map(process, vmo, vaddr, vmo_offset, length, flags) -> status
 
@@ -935,7 +947,7 @@ remembers its ceiling, so `process_protect` can raise it) but none of its pages 
 to the process's handler, never a commit (so a RESERVE VMO mapped this way costs nothing until it is committed and given access). Pages are committed on first touch, **except** that a VMO charged to a job that is
 neither the caller's nor the target process's must already be committed over the mapped range (BAD_STATE
 otherwise; slice V, INVARIANTS V1): a process cannot be killed, or a stranger charged, by memory it was handed.
-Rights: MANAGE on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W, EXECUTE if X.
+Rights: MAP_INTO on `process`; MAP on `vmo`, plus READ for any mapping, WRITE if W, EXECUTE if X.
 Errors, in order: BAD_HANDLE (process, then vmo); WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the
 process has ended); NOT_SUPPORTED (a reserved flag bit, HD5: `SHADOW_STACK` 256 and bit 9 (512) are named for mechanisms this kernel does not have; nothing is mapped); INVALID_ARGS (`vaddr`, `vmo_offset` or `length` not page aligned or
 `length` 0; unknown flag bits; W with X; the range outside the user half (page zero is never mapped; address 0 is refused unless the flag ANYWHERE is set) or outside the
@@ -985,7 +997,7 @@ follows for a shared one (cloned SHARE). Tests: `kcore/tests/large_vmo.rs`, `kco
 
 ### process_unmap(process, vaddr, length) -> status
 
-With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MANAGE. Errors: BAD_HANDLE; WRONG_TYPE;
+With `length` 0 (the original call): remove the mapping that starts at `vaddr`, whole. (A mapping is the region: two `process_map` calls of the same VMO at adjacent addresses, contiguous offsets and the same permissions are one mapping, so removing it by its start removes both; the range form below addresses pages and does not care.) With a `length` (MM7): remove every page of `[vaddr, vaddr + length)`; holes are fine, and a mapping that reaches past either edge is split there and the rest stays. Every hart drops its translations before a freed frame can be reused (TLB2). Rights: MAP_INTO. Errors: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED; BAD_STATE; INVALID_ARGS (`length` 0: no mapping starts there, or the one that does touches the stack arena; otherwise `vaddr` or `length` not page aligned, the range is not inside the user half, or it touches the stack arena: its regions are the kernel's, OD157 (1), and nothing in it is unmapped; or the range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks, T318); SHOULD_WAIT (part
 of the range is being replaced by a `process_map` with REPLACE, T306: nothing changes, try again; checked before any split); QUOTA (the call needs to split a mapping and the address space is at its job's region limit); NO_MEMORY (the same split at the `MAX_REGIONS` backstop: a range that lands on mapping boundaries needs no split and never fails for this).
 
@@ -993,7 +1005,7 @@ of the range is being replaced by a `process_map` with REPLACE, T306: nothing ch
 
 Change the permissions of `[vaddr, vaddr + length)` to `flags` (R = 1, W = 2, X = 4; write or execute implies read; MM7). No permission bits
 (T306) take every access away: the range's translations go (with the shootdown of any downgrade) and its pages stay with the VMO, so a later protect
-that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MANAGE. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MANAGE; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
+that gives access back finds the contents as they were. The **whole range must be mapped** (mappings that touch count as one), and `flags` must be within what each mapping may be raised to (read; write if the VMO handle that mapped it had WRITE; execute if it had EXECUTE), and never W with X. Mappings are split at the edges, the page-table entries change in place (no frame moves), and neighbours that now agree merge. A permission taken away is dropped by every hart before the call returns; pages that became executable are synchronised for instruction fetch on every hart (PL7). Rights: MAP_INTO. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (MAP_INTO; or `flags` beyond the ceiling of part of the range, checked after the range is known to be mapped); INVALID_ARGS (unknown flag bits or W with X; `vaddr` or `length` not page aligned, `length` 0, or the range not inside the user half; part of the range not mapped); BAD_STATE (the process has ended);
 SHOULD_WAIT (part of the range is being replaced by a `process_map` with REPLACE, T306: try again; checked after the range and the flags, before
 any split); INVALID_ARGS also for a range that cuts a mapping of a LARGE VMO inside a 2 MiB block (T318); QUOTA (the split would pass the job's region limit); NO_MEMORY (the `MAX_REGIONS` backstop, or no memory). Nothing changes on an error. Tests:
 `process_protect_*` in `init`, `kcore/tests/region_ops_model.rs`, `ksys/tests/proc_calls.rs`.
@@ -1006,14 +1018,14 @@ Describe the mapping that contains `vaddr`, or the first one above it (MM7): six
 
 Start the process's first thread at `entry` with stack pointer `sp`, `a0 = arg` and `a2` the base of the system library, which the kernel maps into the process before it starts (AB7; every thread of the process starts with that base in `a2`). The
 channel endpoint `bootstrap` leaves the caller's table and becomes the new process's handle 1
-(the bootstrap channel). Rights: MANAGE on `process`; TRANSFER on `bootstrap`. The process must
+(the bootstrap channel). Rights: START on `process`; TRANSFER on `bootstrap`. The process must
 not have been started or ended, `entry` must lie in a mapping that is executable, `sp` must be
 16-byte aligned and in the user half (what is mapped below it is the caller's business).
 **`features` (HD5, the sixth argument, a 64-bit word) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
 with the bit set, `bootstrap` must be 0, no bootstrap channel is made, no handle is inserted into the new process's table and nothing leaves the caller's; the
 process starts with the handles its table holds (the clone's, after `process_clone_handles`: the same values as in the parent, and no handle 1 unless the parent
 had one) or none (an empty table is accepted too). Without the bit, the call is as above, and a process whose table has ever held a handle is BAD_STATE
-(handle 1 must be the bootstrap channel). The rights are MANAGE on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
+(handle 1 must be the bootstrap channel). The rights are START on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
 bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. The ABI version is 7 since the bit.
 Errors, in order: BAD_HANDLE (process, then bootstrap unless NO_BOOTSTRAP); WRONG_TYPE (not a process / not a
 channel); ACCESS_DENIED; INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
@@ -1025,13 +1037,12 @@ On any error nothing changes (the handle stays with the caller). Tests: `process
 
 End the process with exit code `code` (as if it had called `process_exit(code)`): its threads
 stop, its handle table is closed, its address space is torn down, TERMINATED is raised.
-Rights: KILL (MANAGE alone is not enough). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (already ended).
+Rights: KILL (nothing else opens it). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (already ended).
 A thread blocked in a wait is woken to die. A kill is never refused for want of memory and allocates nothing (T257): the threads of a started process are woken in batches from an array, and the teardown of one that never started has its sweep's room from `process_create` (`ksys/tests/allocfail.rs` `kill_unstarted`). Tests: `process_kill_*`.
 
 ### process_suspend(process) / process_resume(process) -> status
 
-Stop every thread of the process, or let them go on (SIG2, OD123). Rights: KILL (the right to end a process is the right
-to stop it; MANAGE alone is not enough). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the process ended, or was killed and is ending).
+Stop every thread of the process, or let them go on (SIG2, OD123). Rights: SUSPEND (it was KILL before AC2: ending and stopping are separate rights). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the process ended, or was killed and is ending).
 Both are idempotent (stopping a stopped process, or resuming one that runs, is OK), and a process may stop itself: its
 calling thread parks as the call returns. A stopped thread **parks at its next return to user mode**, the point where a
 kill takes effect: a thread running on another hart is kicked and parks at once, a thread blocked in a call stays blocked and
@@ -1059,7 +1070,7 @@ kernel bytes, large pages. A charge is applied to the job and **every ancestor**
 any ancestor allows, whatever its own limits say. Every process belongs to the job it was created
 in; the kernel's first process (`init`) is in the root job.
 
-The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it; set limits),
+The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it), the per-kind KILL and SET_LIMITS (set limits),
 KILL (`job_kill`), INSPECT (`job_info`) and WAIT (T308). A job object has one signal, **NO_PROCESSES** (bit 8), as NT's job object reports an
 active process count of zero: it is up exactly while the job and every job below it have no process (its `job_info` process count is 0), and it
 rises only after the teardown of the last one has credited what that process was charged, so one reading of the job after it is exact; a stopped
@@ -1569,8 +1580,8 @@ Create and start a thread in a running process, with its stack. `args` points to
 The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `a2` the base of the
 process's system library (AB7), `tp` as given, every other general register zero (`thread_spawn_starts_with_the_documented_state` reads all 31
 at the first instruction). A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
-job as it is touched, and is unmapped and freed when the thread has ended. Rights: MANAGE on `process`. Errors, in
-order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no MANAGE; or the priority asked is
+job as it is touched, and is unmapped and freed when the thread has ended. Rights: THREADS on `process`. Errors, in
+order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no THREADS; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
 range; reserved bits or fields set; a caller stack pointer not 16-aligned or outside user memory); QUOTA (a job
 limit: threads, pages, regions, objects, kernel bytes, which include the new thread's exception room when its process is covered by an exception channel, see the exception calls; the caller's handle table); NO_MEMORY (the system backstop; no room in the stack arena; no memory).
@@ -1615,7 +1626,7 @@ ACCESS_DENIED.
 
 ### process_exception_channel(process) -> channel, job_exception_channel(job) -> channel, exception_resume(exception, how) -> status
 
-(EX2, KERNEL-V1-SPEC 3.6.) A fault the kernel cannot resolve (a page fault it refuses, an illegal instruction, a breakpoint, a misaligned or refused access: `abi::arch::fault`) no longer ends the process at once if someone has asked to handle it. `process_exception_channel` and `job_exception_channel` (MANAGE on the process or job) return the user end of a new channel; the kernel keeps the other. A second call while the first channel's user end is open is BAD_STATE; one whose user end has closed replaces it. When a thread takes such a fault the kernel **stops the thread** (it is in the exception state: stopped, SUSPENDED raised, `thread_read_state` and `thread_write_state` allowed) and offers the exception to the process's channel; if there is none, its user end is closed, or the write fails (no room, the job's object limit), to the process's job's channel, then each ancestor job's. With none, the process ends as it always did with `-1000 - kind`. The message is 40 bytes (five little-endian words: kind, tid, pc, address, cause, where cause is the architecture's raw cause: on RISC-V 12, 13 or 15 for a page fault on a fetch, a load or a store) with two handles: the thread (INSPECT, MANAGE, WAIT, as `thread_spawn` gives) and the **exception** object (TRANSFER, MANAGE). `exception_resume(exception, how)` (MANAGE) says what becomes of the thread: RETRY (1) returns it to user mode from its state, which the handler may have rewritten (the SIGSEGV pattern: fix the page with `process_protect`, then RETRY), NEXT (2) offers it to the next level, KILL (3) ends the process with the usual code. An exception is resolved once (BAD_STATE after), and a process that has ended discards its exceptions (BAD_STATE). **Closing the last handle to an exception is NEXT.** Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`how`; for `exception_resume`); BAD_STATE (an exception already resolved, or one that is no longer the thread's current one, or a process that has ended; for the channel calls a second open channel or an ended process); QUOTA (the caller's table, the target's job's object or kernel-byte limit: see the room below); NO_MEMORY (no memory). **A fault is delivered with nothing allocated and nothing charged but the message's queued bytes** (OD155 (4), T257): every thread a channel covers (the process's own threads, or every thread of every process in the job and below it) holds an **exception room**, paid when it becomes covered and deepened when another level covers it: for each level that covers it one exception object (charged to the thread's job as any object is, its count and its body) and the room for one message (its 40 bytes and its two handle entries, `ksys::exception::SLOT_BYTES` of kernel bytes), and once a kernel reference to the thread's object and the room's record (`ksys::exception::ROOM_BYTES`), and the channel's user end keeps room for a full queue of 128 messages (kernel bytes charged to the target's job with the channel, credited when that end goes). So the channel calls report QUOTA or NO_MEMORY, with nothing changed, when a thread already covered cannot be given its room, and `thread_spawn` and `process_start` do the same for a thread created in a covered process. A room is given back when its thread ends (not when the channel closes: a later channel covers the thread with it again). A delivery uses one level of the room, so a NEXT finds the next level's with nothing allocated and is never refused for want of memory; what was used is made whole again when that exception is resolved or its last handle goes, **best effort**: if that refill is refused (the job at its limit, say, while the handlers still hold the earlier exceptions), a later fault uses what is left, and a thread with nothing left (and none to be had) has its fault taken by no level, so its process ends as with no handler. A full queue or a job at its IPC-bytes limit at the receiving end is a level that does not take it too. `exception_resume` allocates nothing but that best-effort refill and is never refused for want of memory. The thread is stopped *for the exception*: `thread_resume` does not release it (BAD_STATE: its suspend count is 0) and only the exception's resolution does; a `thread_suspend` on top keeps it stopped after a RETRY until it is resumed too. The thread handle in the message carries a reference of its own: closing it never destroys the thread's object. **A handler that takes an exception itself**, in the thread that reads the channel, is not special: the message waits and nobody reads it; the supervisor's job-level channel is the remedy. The kernel's end of a job's channel is released when its user end is closed (at that handle close or at that process's end), and a process's own with the process; a later call after the user end closed makes a new one. `fault::PAGER` is produced by a pager failure (MM9, `pager_fail` or a pager that died): the cause is the pager's status. Tests: `a_handler_thread_can_make_a_faulting_store_succeed_and_retry`, `a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction`, `next_reaches_the_job_channel_and_closing_the_handle_is_next`, `a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped`, `a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit` (a room made by `process_start`), `ksys/tests/exception_calls.rs` (`next_reaches_the_next_level_while_the_job_is_at_its_object_limit`), `ksys/tests/allocfail.rs` (`exception_delivered`, `exception_delivered_to_the_job`, `exception_resume_retry`, `exception_resume_next`, `exception_resume_next_to_the_job`, `exception_gone`, `thread_spawn_covered`).
+(EX2, KERNEL-V1-SPEC 3.6.) A fault the kernel cannot resolve (a page fault it refuses, an illegal instruction, a breakpoint, a misaligned or refused access: `abi::arch::fault`) no longer ends the process at once if someone has asked to handle it. `process_exception_channel` (EXCEPTION on the process) and `job_exception_channel` (MANAGE on the job) return the user end of a new channel; the kernel keeps the other. A second call while the first channel's user end is open is BAD_STATE; one whose user end has closed replaces it. When a thread takes such a fault the kernel **stops the thread** (it is in the exception state: stopped, SUSPENDED raised, `thread_read_state` and `thread_write_state` allowed) and offers the exception to the process's channel; if there is none, its user end is closed, or the write fails (no room, the job's object limit), to the process's job's channel, then each ancestor job's. With none, the process ends as it always did with `-1000 - kind`. The message is 40 bytes (five little-endian words: kind, tid, pc, address, cause, where cause is the architecture's raw cause: on RISC-V 12, 13 or 15 for a page fault on a fetch, a load or a store) with two handles: the thread (INSPECT, MANAGE, WAIT, as `thread_spawn` gives) and the **exception** object (TRANSFER, MANAGE). `exception_resume(exception, how)` (MANAGE) says what becomes of the thread: RETRY (1) returns it to user mode from its state, which the handler may have rewritten (the SIGSEGV pattern: fix the page with `process_protect`, then RETRY), NEXT (2) offers it to the next level, KILL (3) ends the process with the usual code. An exception is resolved once (BAD_STATE after), and a process that has ended discards its exceptions (BAD_STATE). **Closing the last handle to an exception is NEXT.** Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`how`; for `exception_resume`); BAD_STATE (an exception already resolved, or one that is no longer the thread's current one, or a process that has ended; for the channel calls a second open channel or an ended process); QUOTA (the caller's table, the target's job's object or kernel-byte limit: see the room below); NO_MEMORY (no memory). **A fault is delivered with nothing allocated and nothing charged but the message's queued bytes** (OD155 (4), T257): every thread a channel covers (the process's own threads, or every thread of every process in the job and below it) holds an **exception room**, paid when it becomes covered and deepened when another level covers it: for each level that covers it one exception object (charged to the thread's job as any object is, its count and its body) and the room for one message (its 40 bytes and its two handle entries, `ksys::exception::SLOT_BYTES` of kernel bytes), and once a kernel reference to the thread's object and the room's record (`ksys::exception::ROOM_BYTES`), and the channel's user end keeps room for a full queue of 128 messages (kernel bytes charged to the target's job with the channel, credited when that end goes). So the channel calls report QUOTA or NO_MEMORY, with nothing changed, when a thread already covered cannot be given its room, and `thread_spawn` and `process_start` do the same for a thread created in a covered process. A room is given back when its thread ends (not when the channel closes: a later channel covers the thread with it again). A delivery uses one level of the room, so a NEXT finds the next level's with nothing allocated and is never refused for want of memory; what was used is made whole again when that exception is resolved or its last handle goes, **best effort**: if that refill is refused (the job at its limit, say, while the handlers still hold the earlier exceptions), a later fault uses what is left, and a thread with nothing left (and none to be had) has its fault taken by no level, so its process ends as with no handler. A full queue or a job at its IPC-bytes limit at the receiving end is a level that does not take it too. `exception_resume` allocates nothing but that best-effort refill and is never refused for want of memory. The thread is stopped *for the exception*: `thread_resume` does not release it (BAD_STATE: its suspend count is 0) and only the exception's resolution does; a `thread_suspend` on top keeps it stopped after a RETRY until it is resumed too. The thread handle in the message carries a reference of its own: closing it never destroys the thread's object. **A handler that takes an exception itself**, in the thread that reads the channel, is not special: the message waits and nobody reads it; the supervisor's job-level channel is the remedy. The kernel's end of a job's channel is released when its user end is closed (at that handle close or at that process's end), and a process's own with the process; a later call after the user end closed makes a new one. `fault::PAGER` is produced by a pager failure (MM9, `pager_fail` or a pager that died): the cause is the pager's status. Tests: `a_handler_thread_can_make_a_faulting_store_succeed_and_retry`, `a_parent_handler_can_kill_a_child_that_took_an_illegal_instruction`, `next_reaches_the_job_channel_and_closing_the_handle_is_next`, `a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped`, `a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit` (a room made by `process_start`), `ksys/tests/exception_calls.rs` (`next_reaches_the_next_level_while_the_job_is_at_its_object_limit`), `ksys/tests/allocfail.rs` (`exception_delivered`, `exception_delivered_to_the_job`, `exception_resume_retry`, `exception_resume_next`, `exception_resume_next_to_the_job`, `exception_gone`, `thread_spawn_covered`).
 
 ### thread_read_state(thread, kind, buffer, length) -> status, thread_write_state(thread, kind, buffer, length) -> status
 
@@ -1680,7 +1691,7 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version as a pair, now 13.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version as a pair, now 14.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213

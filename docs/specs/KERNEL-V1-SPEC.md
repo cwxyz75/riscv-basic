@@ -756,3 +756,12 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 3. **The amendment of 2026-11-23 (AB7), "the page holds nine words (`libsys::page`): the ABI version, ...":** the page holds **ten** words: it gains a word, the ABI minor, beside
    the ABI major (the word that was "the ABI version"), appended after the others (the layout belongs to the major).
 
+## Amendment of 2026-12-03 (abi-coherence AC2, OD257): process MANAGE is split into per-kind process rights
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: the rights layout of bits 0 to 15 generic and 16 to 30 per kind, and the split of process MANAGE, T5, OD159).** Rights are two ranges (bits 0 to 15 generic, 16 to 30 per kind: SYSCALLS.md "Rights"), and **`MANAGE` is no longer a process right.** A process handle's rights are START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM (bits 16 to 22), with the generic DUPLICATE, TRANSFER, INSPECT and WAIT. The handle `process_self` returns has DUPLICATE, INSPECT, WAIT, MAP_INTO, THREADS, EXCEPTION and CLONE_FROM (not TRANSFER, KILL, SUSPEND or START).
+
+1. **Section 3.5, `process_clone_region`:** "MANAGE on both" becomes **CLONE_FROM on the source and MAP_INTO on the target**.
+2. **Section 3.5, `process_map`, `process_unmap`, `process_protect`:** MAP_INTO on the process (they took MANAGE). `process_start`: START. `thread_spawn`: THREADS. `process_kill`: KILL. `process_suspend` and `process_resume`: SUSPEND (they took KILL).
+3. **Section 3.6, `process_exception_channel`:** "MANAGE" becomes **EXCEPTION on the process**. `job_exception_channel` is unchanged (MANAGE on the job).
+4. **The amendment of 2026-12-01, the `process_clone_handles` row:** "MANAGE on both processes" becomes **CLONE_FROM on the source and START on the target** (the handles are installed into a process still being built).
+5. The rights are checked after the kind (WRONG_TYPE before ACCESS_DENIED), and `handle_duplicate` and `handle_replace` refuse a per-kind bit that is not of the object's kind (ACCESS_DENIED).

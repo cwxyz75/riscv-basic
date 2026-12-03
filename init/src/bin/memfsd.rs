@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use memfs::{AttrType, Error, Kind, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
-use rt::abi::rights::Rights;
+use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::status::Status;
 use rt::service::{self, Core, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -33,7 +33,7 @@ const POOL: Limits2 = Limits2 {
 };
 /// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
 const FILE_VMO_RIGHTS: u32 =
-    Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+    Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
 /// The rights of the handle a client gets to a file's VMO from a connection that may write it (Q-PXM Q3): the read-only rights and WRITE, so a
 /// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages) and never RESIZE (T326, OD241: the client cannot take the
 /// file's pages with `vmo_decommit` or change its size with `vmo_set_size`; memfsd does that with its own handle, on `SetSize`).

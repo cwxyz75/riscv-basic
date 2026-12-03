@@ -1,6 +1,7 @@
 //! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_info`, `thread_info`, `process_self`,
 //! over two processes with real address spaces, and the TLB work recorded rather than done.
 use abi::rights::Rights;
+use abi::rights::{JobRights, ProcessRights, VmoRights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::user::{BASE as USER_BASE, TOP};
@@ -349,7 +350,7 @@ fn process_map_rows_in_order() {
             .duplicate(
                 &mut w.objs,
                 abi::Handle(v),
-                Rights(Rights::MAP.0 | Rights::READ.0),
+                Rights(VmoRights::MAP.bits() | Rights::READ.0),
             )
             .unwrap()
             .0
@@ -539,7 +540,7 @@ fn process_and_thread_info_report_the_exit_code_only_when_ended() {
         let p = w.procs.get_mut(&1).unwrap();
 
         p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), Rights::MANAGE)
+            .duplicate(&mut w.objs, abi::Handle(ph), ProcessRights::START.rights())
             .unwrap()
             .0
     };
@@ -649,7 +650,7 @@ fn thread_and_process_info_report_cpu_time() {
     let manage_only = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
-            .duplicate(&mut w.objs, abi::Handle(ph), Rights::MANAGE)
+            .duplicate(&mut w.objs, abi::Handle(ph), ProcessRights::START.rights())
             .unwrap()
             .0
     };
@@ -695,7 +696,13 @@ fn the_call_table_has_no_root_call_and_the_ipc_constructors_give_the_documented_
     }
     let h = w.root_job();
     assert_eq!(
-        ipc::job_of(&w.objs, &w.procs[&1].handles, abi::Handle(h), Rights::JOB).unwrap(),
+        ipc::job_of(
+            &w.objs,
+            &w.procs[&1].handles,
+            abi::Handle(h),
+            JobRights::MASK | Rights::MANAGE
+        )
+        .unwrap(),
         JobId::ROOT
     );
     // HD4: the debug resource, with the rights `debug_write` (WRITE) and `debug_stat` (INSPECT) check
@@ -918,7 +925,8 @@ fn process_self_gives_views_that_cannot_be_sent_away() {
     assert_ne!(h1, h2);
     for h in [h1, h2] {
         let e = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
-        assert!(e.rights.contains(Rights::INSPECT) && e.rights.contains(Rights::MANAGE));
+        assert_eq!(e.rights, Rights::PROCESS_SELF);
+        assert!(!e.rights.has(ProcessRights::KILL) && !e.rights.contains(Rights::MANAGE));
         assert!(
             !e.rights.contains(Rights::TRANSFER),
             "a self handle cannot be sent away"
@@ -1441,7 +1449,7 @@ fn unmap_with_a_length_splits_regions_credits_and_asks_for_the_shootdown() {
 fn protect_changes_rights_in_place_within_the_ceiling_and_pays_for_what_it_must() {
     let (mut w, ph) = world();
     let v = w.vmo(4, JobId::ROOT);
-    let ro = weaker(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0));
+    let ro = weaker(&mut w, v, Rights(Rights::READ.0 | VmoRights::MAP.bits()));
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
     touch(&mut w, 2, VA);
     // a downgrade: write goes, the other harts are told
@@ -1864,7 +1872,8 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
 fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
     let (mut w, ph) = world();
     let (v, id) = w.vmo_and_id(4, JobId::ROOT);
-    let narrow = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+    let narrow =
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let ro_src = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -1893,10 +1902,13 @@ fn a_child_of_a_handle_without_write_is_read_only_and_costs_only_its_record() {
     );
     let r = rights_of(&w, c);
     assert!(
-        !r.contains(Rights::WRITE) && !r.contains(Rights::COMMIT),
+        !r.contains(Rights::WRITE) && !r.contains(VmoRights::COMMIT.rights()),
         "{r:?}"
     );
-    assert!(r.contains(narrow) && r.contains(Rights::EXECUTE), "{r:?}");
+    assert!(
+        r.contains(narrow) && r.contains(VmoRights::EXECUTE.rights()),
+        "{r:?}"
+    );
     // nothing writes it, commits it, takes its pages away, resizes it or maps it writable
     assert_eq!(
         w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]),
@@ -2977,12 +2989,21 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     let (mut w, ph) = world();
     let ph1 = w.handle_to(1);
     let e = event(&mut w);
-    let no_manage = Rights(Rights::PROCESS.0 & !Rights::MANAGE.0);
-    let weak_src = narrow(&mut w, ph1, no_manage).0;
-    let weak_dst = narrow(&mut w, ph, no_manage).0;
+    let weak_src = narrow(
+        &mut w,
+        ph1,
+        Rights(Rights::PROCESS.0 & !ProcessRights::CLONE_FROM.bits()),
+    )
+    .0;
+    let weak_dst = narrow(
+        &mut w,
+        ph,
+        Rights(Rights::PROCESS.0 & !ProcessRights::START.bits()),
+    )
+    .0;
     let nothing_yet =
         |w: &W| assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
-    // BAD_HANDLE for either, WRONG_TYPE for another kind, ACCESS_DENIED without MANAGE: the source is looked at first
+    // BAD_HANDLE for either, WRONG_TYPE for another kind, ACCESS_DENIED without CLONE_FROM (the source) or START (the target): the source is looked at first
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [0xdead, ph, 0, 0, 0, 0]),
         Status::BadHandle
@@ -3232,7 +3253,7 @@ fn a_stranger_maps_a_read_only_child_whose_parent_holds_nothing() {
     let ro = narrow(
         &mut w,
         v,
-        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0),
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
     )
     .0;
     let jh = job_handle(&mut w, owner);
@@ -3266,7 +3287,7 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
         .unwrap();
     let ro_rights =
-        Rights(Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
+        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0);
     let ro = narrow(&mut w, v, ro_rights).0;
     let pages = |w: &W| w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
@@ -3300,7 +3321,10 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
         "the whole size, charged at the call (OD192)"
     );
     // (the source handle, as a file server's, has no RESIZE: the child's has none either, T326)
-    assert_eq!(rights_of(&w, c), Rights(Rights::VMO.0 & !Rights::RESIZE.0));
+    assert_eq!(
+        rights_of(&w, c),
+        Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())
+    );
     w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, 4 * 4096, W | R]);
     assert_eq!(byte(&mut w, 2, VA), 7, "it sees its source's pages");
     put(&mut w, 2, VA, 9);
@@ -3415,18 +3439,26 @@ fn a_target_that_held_a_handle_is_refused_though_its_table_is_empty_now() {
 #[test]
 fn set_size_and_decommit_need_the_resize_right() {
     let (mut w, _) = world();
-    assert!(Rights::VMO.contains(Rights::RESIZE) && Rights::ALL.contains(Rights::RESIZE));
+    assert!(
+        Rights::VMO.contains(VmoRights::RESIZE.rights())
+            && Rights::ALL.contains(VmoRights::RESIZE.rights())
+    );
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
     for reserve in [false, true] {
         let (v, id) = w.vmo_and_id_with(4, JobId::ROOT, reserve);
         w.vmos.set_resizable(id);
         w.vmos.commit(&mut w.mm, &mut w.jobs, id, 0, 4).unwrap();
         assert!(
-            rights_of(&w, v).contains(Rights::RESIZE),
+            rights_of(&w, v).contains(VmoRights::RESIZE.rights()),
             "the creator's handle"
         );
-        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !Rights::RESIZE.0)).0;
-        let resize_only = narrow(&mut w, v, Rights(Rights::RESIZE.0 | Rights::MAP.0)).0;
+        let write_only = narrow(&mut w, v, Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits())).0;
+        let resize_only = narrow(
+            &mut w,
+            v,
+            Rights(VmoRights::RESIZE.bits() | VmoRights::MAP.bits()),
+        )
+        .0;
         for h in [write_only, resize_only] {
             assert_eq!(
                 w.err(nr::VMO_SET_SIZE, [h, 8 * 4096, 0, 0, 0, 0]),
@@ -3455,7 +3487,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     let (mut w, _) = world();
     let (v, _) = w.vmo_and_id(4, JobId::ROOT);
     let rights_of = |w: &W, h: u64| w.procs[&1].handles.get(abi::Handle(h)).unwrap().rights;
-    let no_resize = Rights(Rights::VMO.0 & !Rights::RESIZE.0);
+    let no_resize = Rights(Rights::VMO.0 & !VmoRights::RESIZE.bits());
     let src = narrow(&mut w, v, no_resize).0;
     let (c, _) = w.ok(
         nr::VMO_CREATE_CHILD,
@@ -3463,7 +3495,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     assert_eq!(rights_of(&w, c.unwrap()), no_resize);
     // PRIVATE | WRITABLE from a handle with READ only: writable, and still no RESIZE
-    let read = narrow(&mut w, v, Rights(Rights::READ.0 | Rights::MAP.0)).0;
+    let read = narrow(&mut w, v, Rights(Rights::READ.0 | VmoRights::MAP.bits())).0;
     let (c, _) = w.ok(
         nr::VMO_CREATE_CHILD,
         [
@@ -3477,7 +3509,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     let r = rights_of(&w, c.unwrap());
     assert!(
-        r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        r.contains(Rights::WRITE) && !r.contains(VmoRights::RESIZE.rights()),
         "{r:?}"
     );
     // a read-only child of a handle that has everything: no WRITE, no RESIZE
@@ -3488,7 +3520,7 @@ fn a_childs_handle_has_resize_only_if_its_source_handle_had_it() {
     );
     let r = rights_of(&w, c.unwrap());
     assert!(
-        !r.contains(Rights::WRITE) && !r.contains(Rights::RESIZE),
+        !r.contains(Rights::WRITE) && !r.contains(VmoRights::RESIZE.rights()),
         "{r:?}"
     );
     // and from the full handle: every VMO right, RESIZE among them

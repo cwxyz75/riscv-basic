@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rt::abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
-use rt::abi::rights::Rights;
+use rt::abi::rights::{DomainRights, JobRights, ProcessRights, Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as S;
 use rt::{ensure, ensure_eq, println, report, sys, Detail, Ret};
@@ -2555,7 +2555,7 @@ fn process_map_argument_checks() -> Outcome {
         Some(S::AccessDenied),
         "no MAP right"
     );
-    let ro_map = weaker(v, Rights::READ.0 | Rights::MAP.0)?;
+    let ro_map = weaker(v, Rights::READ.0 | VmoRights::MAP.bits())?;
     ensure_eq!(
         st(sys::process_map(p, ro_map, 0x8_0000, 0, 4096, PF_W)),
         Some(S::AccessDenied),
@@ -2571,11 +2571,11 @@ fn process_map_argument_checks() -> Outcome {
         Some(S::Ok),
         "R with READ|MAP"
     );
-    let no_manage = weaker(p, Rights::WAIT.0)?;
+    let no_map_into = weaker(p, Rights::WAIT.0)?;
     ensure_eq!(
-        st(sys::process_map(no_manage, v, 0x9_0000, 0, 4096, PF_R)),
+        st(sys::process_map(no_map_into, v, 0x9_0000, 0, 4096, PF_R)),
         Some(S::AccessDenied),
-        "no MANAGE"
+        "no MAP_INTO"
     );
     let e = event()?;
     ensure_eq!(
@@ -2620,9 +2620,9 @@ fn process_map_argument_checks() -> Outcome {
         "no mapping starts there"
     );
     ensure_eq!(
-        st(sys::process_unmap(no_manage, 0x1_0000)),
+        st(sys::process_unmap(no_map_into, 0x1_0000)),
         Some(S::AccessDenied),
-        "unmap needs MANAGE"
+        "unmap needs MAP_INTO"
     );
     ensure_eq!(st(sys::process_unmap(p, 0x1_0000)), Some(S::Ok), "unmap");
     ensure_eq!(
@@ -2701,11 +2701,11 @@ fn process_start_argument_checks() -> Outcome {
         Some(S::WrongType),
         "an event as the process"
     );
-    let no_manage = weaker(p, Rights::INSPECT.0)?;
+    let no_start = weaker(p, Rights::INSPECT.0)?;
     ensure_eq!(
-        st(sys::process_start(no_manage, 0x2_0000, 0x4_1000, theirs, 0)),
+        st(sys::process_start(no_start, 0x2_0000, 0x4_1000, theirs, 0)),
         Some(S::AccessDenied),
-        "no MANAGE"
+        "no START"
     );
     ensure!(
         sys::object_signals(theirs).status == 0 && sys::object_signals(mine).status == 0,
@@ -2714,7 +2714,7 @@ fn process_start_argument_checks() -> Outcome {
     // process_kill / process_info argument checks on the same process
     ensure_eq!(st(sys::process_info(p)), Some(S::BadState), "not ended yet");
     ensure_eq!(
-        st(sys::process_info(no_manage)),
+        st(sys::process_info(no_start)),
         Some(S::BadState),
         "INSPECT is enough"
     );
@@ -3989,16 +3989,16 @@ fn a_stopped_process_can_be_killed_and_suspend_needs_the_kill_right() -> Outcome
     ensure_eq!(sys::process_info(p).a1 as i64, -7, "the kill's code");
     // rights, handle types
     let (q, _m) = launch(15)?;
-    let no_kill = weaker(q, Rights::PROCESS.0 & !Rights::KILL.0)?;
+    let no_suspend = weaker(q, Rights::PROCESS.0 & !ProcessRights::SUSPEND.bits())?;
     ensure_eq!(
-        st(sys::process_suspend(no_kill)),
+        st(sys::process_suspend(no_suspend)),
         Some(S::AccessDenied),
-        "suspend needs KILL"
+        "suspend needs SUSPEND (AC2: it was KILL)"
     );
     ensure_eq!(
-        st(sys::process_resume(no_kill)),
+        st(sys::process_resume(no_suspend)),
         Some(S::AccessDenied),
-        "resume needs KILL"
+        "resume needs SUSPEND"
     );
     let ev = event()?;
     ensure_eq!(
@@ -4036,7 +4036,10 @@ fn a_stopped_process_with_parked_threads_is_killed_without_a_resume() -> Outcome
 fn a_process_can_stop_itself() -> Outcome {
     let (p, mine) = launch(72)?;
     let r = (|| -> Outcome {
-        let me_with_kill = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+        let me_with_kill = weaker(
+            p,
+            ProcessRights::SUSPEND.bits() | Rights::WAIT.0 | Rights::TRANSFER.0,
+        )?;
         let sent = st(sys::channel_write(
             mine,
             b"k".as_ptr(),
@@ -4859,7 +4862,10 @@ impl MemdRig {
         if let Some(o) = offered {
             hs.push(dup(
                 o,
-                Rights::INSPECT.0 | Rights::KILL.0 | Rights::TRANSFER.0 | Rights::DUPLICATE.0,
+                Rights::INSPECT.0
+                    | JobRights::KILL.bits()
+                    | Rights::TRANSFER.0
+                    | Rights::DUPLICATE.0,
             )?);
         }
         let txid = self.next_txid();
@@ -6772,7 +6778,7 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         "past the end"
     );
     let weak = ok(
-        sys::handle_duplicate(v, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(v, Rights::READ.0 | VmoRights::MAP.bits()),
         "a duplicate without WRITE",
     )?
     .a1 as u64;
@@ -6788,11 +6794,11 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     );
     // T326 (OD241): WRITE is not enough, the handle needs RESIZE too, and a duplicate cannot gain it
     ensure!(
-        Rights::VMO.contains(Rights::RESIZE),
+        Rights::VMO.has(VmoRights::RESIZE),
         "vmo_create's handle has RESIZE"
     );
     let no_resize = ok(
-        sys::handle_duplicate(v, Rights::VMO.0 & !Rights::RESIZE.0),
+        sys::handle_duplicate(v, Rights::VMO.0 & !VmoRights::RESIZE.bits()),
         "a duplicate without RESIZE",
     )?
     .a1 as u64;
@@ -7052,7 +7058,7 @@ fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
     sys::handle_close(ev);
     // the ceiling: a mapping made through a handle without WRITE can never be made writable
     let ro = ok(
-        sys::handle_duplicate(c, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(c, Rights::READ.0 | VmoRights::MAP.bits()),
         "a read-only handle",
     )?
     .a1 as u64;
@@ -12432,19 +12438,135 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
     Ok(())
 }
 
+/// AC2, P3: rights are generic (bits 0 to 15) or of the object's kind (bits 16 to 30). A bit of another kind is refused, and each process right opens
+/// exactly its own calls: a handle with only that right is refused every other process call and not its own.
+fn rights_are_generic_or_of_the_kind() -> Outcome {
+    // a VMO handle duplicated with a bit of another kind is ACCESS_DENIED (the VMO uses bits 16 to 20: a process's EXCEPTION and CLONE_FROM, bits 21 and
+    // 22, are not its own; its bit 19 is COMMIT, which an ordinary VMO handle does not hold)
+    let v = vmo(1)?;
+    for (name, bit) in [
+        ("a process's EXCEPTION", ProcessRights::EXCEPTION.bits()),
+        ("a process's CLONE_FROM", ProcessRights::CLONE_FROM.bits()),
+        ("a bit no kind uses", 1 << 30),
+        (
+            "COMMIT (an ordinary VMO handle lacks it)",
+            VmoRights::COMMIT.bits(),
+        ),
+        ("MANAGE (no VMO has it)", Rights::MANAGE.0),
+    ] {
+        ensure_eq!(
+            st(sys::handle_duplicate(v, bit)),
+            Some(S::AccessDenied),
+            "a VMO handle cannot be duplicated with {name}"
+        );
+    }
+    // a process handle takes no bit of the VMO's that is not also a process bit, no MANAGE (T5, OD159) and no bit no kind uses
+    let p = proc_create()?;
+    for (name, bit) in [
+        ("MANAGE", Rights::MANAGE.0),
+        ("bit 23", 1 << 23),
+        ("bit 30", 1 << 30),
+    ] {
+        ensure_eq!(
+            st(sys::handle_duplicate(p, bit)),
+            Some(S::AccessDenied),
+            "a process handle cannot be duplicated with {name}"
+        );
+    }
+    // a kind with no per-kind rights (an event) takes none of the per-kind range
+    let e = event()?;
+    for bit in 16..31 {
+        ensure_eq!(
+            st(sys::handle_duplicate(e, 1 << bit)),
+            Some(S::AccessDenied),
+            "an event handle cannot be duplicated with bit {bit}"
+        );
+    }
+    // each process right opens exactly its own call
+    let other = proc_create()?;
+    let pages = vmo(1)?;
+    type Probe = fn(u64, u64, u64) -> Option<S>;
+    let probes: [(&str, u32, Probe); 7] = [
+        ("START", ProcessRights::START.bits(), |h, _, _| {
+            st(sys::process_start_features(
+                h,
+                0x1_0000,
+                0,
+                0,
+                0,
+                rt::abi::start_features::NO_BOOTSTRAP,
+            ))
+        }),
+        ("MAP_INTO", ProcessRights::MAP_INTO.bits(), |h, _, pages| {
+            st(sys::process_map(h, pages, 0x7_0000, 0, 4096, PF_R))
+        }),
+        ("THREADS", ProcessRights::THREADS.bits(), |h, _, _| {
+            st(sys::thread_on_stack(
+                h,
+                0x1_0000,
+                0x20_0000_0000 + 0x4000,
+                0,
+            ))
+        }),
+        ("KILL", ProcessRights::KILL.bits(), |h, _, _| {
+            st(sys::process_kill(h, 3))
+        }),
+        ("SUSPEND", ProcessRights::SUSPEND.bits(), |h, _, _| {
+            st(sys::process_suspend(h))
+        }),
+        ("EXCEPTION", ProcessRights::EXCEPTION.bits(), |h, _, _| {
+            st(sys::process_exception_channel(h))
+        }),
+        (
+            "CLONE_FROM",
+            ProcessRights::CLONE_FROM.bits(),
+            |h, other, _| st(sys::process_clone_handles(h, other)),
+        ),
+    ];
+    for (i, (right_name, right, _)) in probes.iter().enumerate() {
+        let target = proc_create()?;
+        let only = weaker(target, *right)?;
+        // every call but this right's is refused, with nothing changed
+        for (j, (call_name, _, probe)) in probes.iter().enumerate() {
+            if i != j {
+                ensure_eq!(
+                    probe(only, other, pages),
+                    Some(S::AccessDenied),
+                    "{right_name} alone does not allow the {call_name} call"
+                );
+            }
+        }
+        // and its own call is not refused for want of the right
+        let own = (probes[i].2)(only, other, pages);
+        ensure!(
+            own != Some(S::AccessDenied),
+            "{right_name} alone allows its own call (got {own:?})"
+        );
+        sys::handle_close(only);
+        let _ = sys::process_kill(target, 1);
+        sys::handle_close(target);
+    }
+    let _ = sys::process_kill(p, 1);
+    let _ = sys::process_kill(other, 1);
+    Ok(())
+}
+
 // --- The KILL right (S4a) ---------------------------------------------------------------------
 
 fn kill_needs_the_kill_right_and_nothing_else() -> Outcome {
     let (p, _m) = launch(15)?;
-    // MANAGE (and everything but KILL) is not enough to end a process
-    let all_but_kill = weaker(p, Rights::PROCESS.0 & !Rights::KILL.0)?;
+    // everything but KILL is not enough to end a process
+    let all_but_kill = weaker(p, Rights::PROCESS.0 & !ProcessRights::KILL.bits())?;
     ensure_eq!(
         st(sys::process_kill(all_but_kill, 9)),
         Some(S::AccessDenied),
-        "kill needs KILL, not MANAGE"
+        "kill needs KILL"
     );
-    // KILL alone cannot do what MANAGE does: no mapping, no new threads
-    let kill_only = weaker(p, Rights::KILL.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
+    // KILL alone cannot map into the process or add threads to it
+    let kill_only = weaker(
+        p,
+        ProcessRights::KILL.bits() | Rights::WAIT.0 | Rights::TRANSFER.0,
+    )?;
     let v = vmo(1)?;
     ensure_eq!(
         st(sys::process_map(kill_only, v, 0x7_0000, 0, 4096, PF_R)),
@@ -16752,7 +16874,7 @@ fn rights_cannot_be_widened() -> Outcome {
     ensure_eq!(
         st(sys::handle_duplicate(e, 1 << 20)),
         Some(S::AccessDenied),
-        "an unassigned bit"
+        "a bit of another kind (VMO's RESIZE, an event has no per-kind rights)"
     );
     let dup = ok(
         sys::handle_duplicate(e, Rights::SIGNAL.0),
@@ -17052,7 +17174,7 @@ impl BlkRig {
                     (sys::iodomain_fault_read(hs[1]), "read faults"),
                     (sys::iodomain_grant_vector(hs[1], 0), "grant a vector"),
                     (
-                        sys::handle_duplicate(hs[1], Rights::IO_MAP.0),
+                        sys::handle_duplicate(hs[1], DomainRights::IO_MAP.bits()),
                         "duplicate it",
                     ),
                 ] {
@@ -18580,7 +18702,9 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let drv = ok(
                     sys::handle_duplicate(
                         sup,
-                        Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                        DomainRights::IO_MAP.bits()
+                            | DomainRights::IO_UNMAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's domain handle",
                 )?
@@ -18597,7 +18721,10 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let dup = ok(
                     sys::handle_duplicate(
                         buf,
-                        Rights::DMA.0 | Rights::READ.0 | Rights::WRITE.0 | Rights::TRANSFER.0,
+                        VmoRights::DMA.bits()
+                            | Rights::READ.0
+                            | Rights::WRITE.0
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's buffer handle",
                 )?
@@ -18637,7 +18764,10 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
                 let v = ok(
                     sys::handle_duplicate(
                         r,
-                        Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                        Rights::READ.0
+                            | Rights::WRITE.0
+                            | VmoRights::MAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's rings",
                 )?
@@ -19390,7 +19520,7 @@ fn with_claimed_hostile(body: impl FnOnce(u64, &Hostile, u64, &mut Claimed) -> O
             let nodma = ok(
                 sys::handle_duplicate(
                     data,
-                    Rights::READ.0 | Rights::WRITE.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                    Rights::READ.0 | Rights::WRITE.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
                 ),
                 "the buffer without DMA",
             )?
@@ -19398,7 +19528,10 @@ fn with_claimed_hostile(body: impl FnOnce(u64, &Hostile, u64, &mut Claimed) -> O
             let ro = ok(
                 sys::handle_duplicate(
                     data,
-                    Rights::DMA.0 | Rights::READ.0 | Rights::MAP.0 | Rights::TRANSFER.0,
+                    VmoRights::DMA.bits()
+                        | Rights::READ.0
+                        | VmoRights::MAP.bits()
+                        | Rights::TRANSFER.0,
                 ),
                 "the buffer without WRITE",
             )?
@@ -19619,7 +19752,9 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
                             ok(
                                 sys::handle_duplicate(
                                     sup,
-                                    Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                                    DomainRights::IO_MAP.bits()
+                                        | DomainRights::IO_UNMAP.bits()
+                                        | Rights::TRANSFER.0,
                                 ),
                                 "dup",
                             )?
@@ -21200,7 +21335,10 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
             (sys::iodomain_destroy(dom), "destroy"),
             (sys::iodomain_fault_read(dom), "read faults"),
             (sys::iodomain_grant_vector(dom, 0), "grant a vector"),
-            (sys::handle_duplicate(dom, Rights::IO_MAP.0), "duplicate it"),
+            (
+                sys::handle_duplicate(dom, DomainRights::IO_MAP.bits()),
+                "duplicate it",
+            ),
         ] {
             ensure_eq!(
                 st(r),
@@ -25465,7 +25603,10 @@ fn with_blk_domain(body: impl FnOnce(&PciFn, u64, u64, u64, u64) -> Outcome) -> 
         .a1 as u64;
         let r = (|| {
             let drv = ok(
-                sys::handle_duplicate(sup, Rights::IO_MAP.0 | Rights::IO_UNMAP.0),
+                sys::handle_duplicate(
+                    sup,
+                    DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits(),
+                ),
                 "the driver's duplicate",
             )?
             .a1 as u64;
@@ -25613,7 +25754,10 @@ fn with_domain(body: impl FnOnce(u64, &PciFn, &Domain, u64) -> Outcome) -> Outco
         .a1 as u64;
         let r = (|| {
             let drv = ok(
-                sys::handle_duplicate(sup, Rights::IO_MAP.0 | Rights::IO_UNMAP.0),
+                sys::handle_duplicate(
+                    sup,
+                    DomainRights::IO_MAP.bits() | DomainRights::IO_UNMAP.bits(),
+                ),
                 "the driver's duplicate",
             )?
             .a1 as u64;
@@ -25678,7 +25822,7 @@ fn iodomain_maps_exactly_what_was_granted() -> Outcome {
                 wr64(RO_VA + 8 * i, pattern_word(i));
             }
             let ro_handle = ok(
-                sys::handle_duplicate(ro, Rights::READ.0 | Rights::DMA.0),
+                sys::handle_duplicate(ro, Rights::READ.0 | VmoRights::DMA.bits()),
                 "a read-only DMA handle",
             )?
             .a1 as u64;
@@ -25924,7 +26068,9 @@ fn iodomain_outlives_its_makers() -> Outcome {
                 let drv = ok(
                     sys::handle_duplicate(
                         sup,
-                        Rights::IO_MAP.0 | Rights::IO_UNMAP.0 | Rights::TRANSFER.0,
+                        DomainRights::IO_MAP.bits()
+                            | DomainRights::IO_UNMAP.bits()
+                            | Rights::TRANSFER.0,
                     ),
                     "the driver's duplicate",
                 )?
@@ -26110,7 +26256,10 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                 );
                 let buf = ok(sys::vmo_create_dma_in(res, 1, 0), "a buffer")?.a1 as u64;
                 let no_map = ok(
-                    sys::handle_duplicate(d, Rights::IO_UNMAP.0 | Rights::IO_DESTROY.0),
+                    sys::handle_duplicate(
+                        d,
+                        DomainRights::IO_UNMAP.bits() | DomainRights::IO_DESTROY.bits(),
+                    ),
                     "no IO_MAP",
                 )?
                 .a1 as u64;
@@ -26166,8 +26315,11 @@ fn iodomain_calls_check_handles_rights_and_arguments() -> Outcome {
                     Some(S::InvalidArgs),
                     "unmap: no such mapping"
                 );
-                let no_unmap =
-                    ok(sys::handle_duplicate(d, Rights::IO_MAP.0), "no IO_UNMAP")?.a1 as u64;
+                let no_unmap = ok(
+                    sys::handle_duplicate(d, DomainRights::IO_MAP.bits()),
+                    "no IO_UNMAP",
+                )?
+                .a1 as u64;
                 ensure_eq!(
                     st(sys::iodomain_unmap(no_unmap, 0, 1)),
                     Some(S::AccessDenied),
@@ -27477,7 +27629,7 @@ fn pci_driver_cannot_forge_through_devmgr() -> Outcome {
                     "read the domain's faults",
                 ),
                 (
-                    sys::handle_duplicate(x.dom(), Rights::IO_MAP.0),
+                    sys::handle_duplicate(x.dom(), DomainRights::IO_MAP.bits()),
                     "duplicate the domain",
                 ),
                 (
@@ -29002,7 +29154,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
     };
     let inspect = only(Rights::INSPECT)?;
     let manage = only(Rights::MANAGE)?;
-    let kill = only(Rights::KILL)?;
+    let kill = only(JobRights::KILL.rights())?;
     ensure_eq!(
         st(sys::job_info(inspect, 0)),
         Some(S::Ok),
@@ -29042,7 +29194,7 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         Some(S::AccessDenied),
         "MANAGE alone may not lift or change limits (T36)"
     );
-    let setter = only(Rights::SET_LIMITS)?;
+    let setter = only(JobRights::SET_LIMITS.rights())?;
     ensure_eq!(
         st(sys::job_set_limits(
             setter,
@@ -30510,7 +30662,10 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     );
     // a recipient without COMMIT cannot commit, and cannot spend the creator's quota
     let weak = ok(
-        sys::handle_duplicate(v, (Rights::VMO.0 & !Rights::COMMIT.0) & !Rights::SAME.0),
+        sys::handle_duplicate(
+            v,
+            (Rights::VMO.0 & !VmoRights::COMMIT.bits()) & !Rights::SAME.0,
+        ),
         "a duplicate without COMMIT",
     )?
     .a1 as u64;
@@ -30533,7 +30688,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
         "WRITE commits an ordinary VMO"
     );
     let plain_r = ok(
-        sys::handle_duplicate(plain, Rights::READ.0 | Rights::MAP.0),
+        sys::handle_duplicate(plain, Rights::READ.0 | VmoRights::MAP.bits()),
         "a duplicate without WRITE",
     )?
     .a1 as u64;
@@ -30545,7 +30700,7 @@ fn vmo_commit_charges_up_front_and_foreign_maps_need_it() -> Outcome {
     ensure_eq!(
         st(sys::handle_duplicate(
             plain,
-            Rights::WRITE.0 | Rights::COMMIT.0
+            Rights::WRITE.0 | VmoRights::COMMIT.bits()
         )),
         Some(S::AccessDenied),
         "an ordinary VMO's handle has no COMMIT"
@@ -30801,7 +30956,10 @@ fn a_private_writable_child_of_a_read_only_stranger_vmo() -> Outcome {
         Some(S::Ok),
         "fill it"
     );
-    let ro = weaker(v, Rights::READ.0 | Rights::MAP.0 | Rights::DUPLICATE.0)?;
+    let ro = weaker(
+        v,
+        Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+    )?;
     let used = job_use(j, 2)?.0;
     ensure_eq!(used, 2, "the stranger job paid for its VMO");
     let flags = rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE;
@@ -33748,6 +33906,10 @@ pub fn app_main() -> i32 {
         (
             "kill_needs_the_kill_right_and_nothing_else",
             kill_needs_the_kill_right_and_nothing_else,
+        ),
+        (
+            "rights_are_generic_or_of_the_kind",
+            rights_are_generic_or_of_the_kind,
         ),
         ("fetch_the_hello_image", fetch_the_hello_image),
         (

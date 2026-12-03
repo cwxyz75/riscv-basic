@@ -133,7 +133,7 @@ fn a_process_is_made_in_the_created_state_and_charged() {
     let h = w.create(true, [0; 6]).unwrap();
     let e = w.us.procs[&1].handles.get(abi::Handle(h)).unwrap();
     assert!(
-        e.rights.contains(Rights::MANAGE) && e.rights.contains(Rights::KILL),
+        e.rights.contains(Rights::PROCESS),
         "the creator holds the process's authority"
     );
     let pid = *w.us.procs.keys().max().unwrap();

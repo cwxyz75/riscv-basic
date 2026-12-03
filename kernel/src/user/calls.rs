@@ -1239,7 +1239,7 @@ pub(super) fn process_kill(a: [u64; 6]) -> Reply {
 }
 
 /// `process_suspend(process)` and `process_resume(process)` (SIG2): stop or continue every thread of a process. Both need
-/// KILL on the handle (the right to end a process is the right to stop it), are idempotent, and refuse an ended process
+/// SUSPEND on the handle (AC2: it was KILL), are idempotent, and refuse an ended process
 /// (BAD_STATE). A process may stop itself: its calling thread parks as it returns.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {

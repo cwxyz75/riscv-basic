@@ -8,7 +8,7 @@ use crate::object::{ObjId, Object, Registry};
 use abi::limits::{
     MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
 };
-use abi::rights::Rights;
+use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
 use abi::Handle;
@@ -243,6 +243,17 @@ pub enum KObj {
 }
 
 impl Object for KObj {
+    fn kind_rights_mask(&self) -> u32 {
+        use abi::rights::{DomainRights, JobRights, ProcessRights, VmoRights};
+        match self {
+            KObj::Vmo(_) => VmoRights::MASK.bits(),
+            KObj::Process(_) => ProcessRights::MASK.bits(),
+            KObj::Job(_) => JobRights::MASK.bits(),
+            KObj::IoDomain(_) => DomainRights::MASK.bits(),
+            _ => 0,
+        }
+    }
+
     fn track_key(&self) -> Option<u64> {
         match self {
             KObj::Job(j) => Some(u64::from(j.id.index())),
@@ -2387,8 +2398,9 @@ pub fn iodomain_of(
     reg: &Kobjs,
     table: &HandleTable,
     h: Handle,
-    need: Rights,
+    need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::IoDomain(d)) => {
@@ -2549,7 +2561,13 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
 }
 
 /// The job behind a job handle that carries `need`.
-pub fn job_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<JobId, Status> {
+pub fn job_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    need: impl Into<Need<kind::Job>>,
+) -> Result<JobId, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Job(j)) => {
@@ -2599,7 +2617,13 @@ pub fn pager_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Re
 }
 
 /// The VMO store id behind a VMO handle that carries `need`.
-pub fn vmo_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<u64, Status> {
+pub fn vmo_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    need: impl Into<Need<kind::Vmo>>,
+) -> Result<u64, Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Vmo(id)) => {
@@ -2706,8 +2730,9 @@ pub fn process_of(
     reg: &Kobjs,
     table: &HandleTable,
     h: Handle,
-    need: Rights,
+    need: impl Into<Need<kind::Process>>,
 ) -> Result<(ObjId, u64, bool, i32), Status> {
+    let need = need.into().rights();
     let entry = table.get(h)?;
     match reg.get(entry.obj) {
         Some(KObj::Process(p)) => {
