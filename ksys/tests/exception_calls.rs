@@ -70,10 +70,7 @@ fn world() -> W {
     ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, child));
     us.add_thread(5, 2, None).unwrap();
     fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
-        Quota {
-            jobs,
-            job: Some(JobId::ROOT),
-        }
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     let p1 = us.procs.get_mut(&1).unwrap();
     let (ph, _) =
@@ -408,10 +405,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
     // thread 5 of process 2 has an object and a handle of its own in process 2's table (what `thread_spawn` made)
     let (own, tobj) = {
         let p2 = w.us.procs.get_mut(&2).unwrap();
-        let mut q = Quota {
-            jobs: &mut w.jobs,
-            job: Some(JobId::ROOT),
-        };
+        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
         ipc::thread_object_create_in(&mut w.us.objs, &mut p2.handles, 2, &mut q).unwrap()
     };
     w.us.add_thread(5, 2, Some(tobj)).unwrap();

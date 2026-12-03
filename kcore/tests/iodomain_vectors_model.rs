@@ -308,10 +308,7 @@ impl<'m> M<'m> {
             &mut self.objs,
             &mut self.table,
             v,
-            &mut Quota {
-                jobs: &mut self.w.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
         assert!(self.vecs.attach(&mut self.objs, self.w.mem, v, obj));

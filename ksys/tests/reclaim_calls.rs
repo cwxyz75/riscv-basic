@@ -114,10 +114,7 @@ impl W {
             &mut p.handles,
             id,
             rights,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -129,10 +126,7 @@ impl W {
             &mut p.handles,
             pid,
             false,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0

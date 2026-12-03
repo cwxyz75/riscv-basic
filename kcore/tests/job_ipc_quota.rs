@@ -30,17 +30,11 @@ fn world() -> W {
 
 impl W {
     fn channel(&mut self, job: JobId) -> Result<(Handle, Handle), Status> {
-        let mut q = Quota {
-            jobs: &mut self.jobs,
-            job: Some(job),
-        };
+        let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
         ipc::channel_create_in(&mut self.reg, &mut self.table, &mut q)
     }
     fn socket(&mut self, job: JobId) -> Result<(Handle, Handle), Status> {
-        let mut q = Quota {
-            jobs: &mut self.jobs,
-            job: Some(job),
-        };
+        let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
         ipc::socket_create_in(&mut self.reg, &mut self.table, &mut q)
     }
     fn send(&mut self, ch: Handle, n: usize) -> Result<(), Status> {
@@ -277,17 +271,11 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
 
 impl W {
     fn port(&mut self, job: JobId) -> Result<Handle, Status> {
-        let mut q = Quota {
-            jobs: &mut self.jobs,
-            job: Some(job),
-        };
+        let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
         ipc::port_create_in(&mut self.reg, &mut self.table, &mut q)
     }
     fn event(&mut self, job: JobId) -> Result<Handle, Status> {
-        let mut q = Quota {
-            jobs: &mut self.jobs,
-            job: Some(job),
-        };
+        let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
         ipc::event_create_in(&mut self.reg, &mut self.table, &mut q)
     }
 }

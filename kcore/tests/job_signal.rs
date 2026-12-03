@@ -15,10 +15,7 @@ fn job_object(reg: &mut Kobjs, table: &mut HandleTable, jobs: &mut Jobs, id: Job
         table,
         id,
         Rights::JOB,
-        &mut Quota {
-            jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     table.get(h).unwrap().obj
@@ -99,10 +96,7 @@ fn the_list_of_job_objects_follows_their_lives() {
             &mut table,
             j,
             Rights::JOB,
-            &mut Quota {
-                jobs: &mut jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
         handles.push(h);

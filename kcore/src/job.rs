@@ -287,6 +287,38 @@ impl Usage {
     }
 }
 
+/// Who a charge for new objects goes to, and the kinds of object the call makes (T329, AC4): the proof that the job's creation policy admitted them. Made only by
+/// [`Jobs::admit`] (the policy check) or, for the charges no policy covers, [`Payer::unpoliced`]; `ipc::Quota` takes one, so an object is charged to a job only
+/// through a payer that names its kinds, and the charge checks the policy again (`Jobs::policy`) before anything is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Payer {
+    job: JobId,
+    /// (`abi::deny` bits, all below bit 32: eight bytes in all, as the frames of the creating calls are small, KT13)
+    kinds: u32,
+}
+
+// (every kind fits the payer's 32 bits: a kind at bit 32 or above fails the build, not a charge)
+const _: () = assert!(abi::deny::KNOWN <= u32::MAX as u64);
+
+impl Payer {
+    /// A charge to `job` that no creation policy covers (SYSCALLS.md, "Creation policies": a kind with no bit). The uses are listed and held by
+    /// `ksys/tests/create_calls.rs` (`every_unpoliced_charge_is_a_listed_one`): the kernel's own objects (charged to the root), a process's own view
+    /// (`process_self`), the thread object and the exception room the kernel makes for an exception, and the swap resource (`resource_swap`).
+    pub const fn unpoliced(job: JobId) -> Payer {
+        Payer { job, kinds: 0 }
+    }
+
+    /// The job charged.
+    pub const fn job(self) -> JobId {
+        self.job
+    }
+
+    /// The kinds the call makes (bits of `abi::deny`; 0 for an unpoliced charge).
+    pub const fn kinds(self) -> u64 {
+        self.kinds as u64
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobError {
     /// The id names no live job.
@@ -1138,14 +1170,29 @@ impl Jobs {
         mask
     }
 
-    /// May a call that charges `job` make an object of `kind` (a bit of `abi::deny`)? [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has it
-    /// (AC4). It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes nothing. A job that does not exist is
-    /// [`JobError::NoSuchJob`].
-    pub fn admit(&self, job: JobId, kind: u64) -> Result<(), JobError> {
+    /// The payer of a creating call that charges `job` and makes objects of `kinds` (bits of `abi::deny`, never 0: every policed charge names what it makes; 0 is `Denied`),
+    /// if the job's creation policy lets it (AC4, T329): [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has any of the kinds. A [`Payer`] is
+    /// the only way to charge a job for a new object (`ipc::Quota::new`), and the charge asks [`Jobs::policy`] again under the ledger, so a creating call cannot
+    /// charge a job without naming its kind. It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes
+    /// nothing. A job that does not exist is [`JobError::NoSuchJob`].
+    pub fn admit(&self, job: JobId, kinds: u64) -> Result<Payer, JobError> {
+        // (a policed charge names the kinds it makes: an admission of none would be an unpoliced payer no list holds, so it is refused)
+        if kinds == 0 {
+            return Err(JobError::Denied);
+        }
+        self.policy(job, kinds)?;
+        // (a kind past bit 31 is no kind `abi::deny` has: refused as denied, never truncated)
+        let kinds = u32::try_from(kinds).map_err(|_| JobError::Denied)?;
+        Ok(Payer { job, kinds })
+    }
+
+    /// The one creation-policy check (T329): `Ok` when `job` exists and no job from it up to the root denies any of `kinds` (the union of the masks,
+    /// [`Jobs::effective_deny`]). `kinds` 0 (an unpoliced charge, [`Payer::unpoliced`]) asks only that the job exists. Changes nothing.
+    pub fn policy(&self, job: JobId, kinds: u64) -> Result<(), JobError> {
         if !self.exists(job) {
             return Err(JobError::NoSuchJob);
         }
-        if self.effective_deny(job) & kind != 0 {
+        if self.effective_deny(job) & kinds != 0 {
             Err(JobError::Denied)
         } else {
             Ok(())

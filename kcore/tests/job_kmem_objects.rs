@@ -24,10 +24,7 @@ fn object_bodies_are_charged_refused_at_the_derived_limit_and_credited_back() {
     );
     let mut made = vec![];
     loop {
-        let mut q = Quota {
-            jobs: &mut jobs,
-            job: Some(j),
-        };
+        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
         match ipc::channel_create_in(&mut reg, &mut table, &mut q) {
             Ok(pair) => made.push(pair),
             Err(e) => {
@@ -70,10 +67,7 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
     let child = jobs.create(parent, Limits::UNLIMITED).unwrap(); // no limit of its own
     let mut made = vec![];
     loop {
-        let mut q = Quota {
-            jobs: &mut jobs,
-            job: Some(child),
-        };
+        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(child));
         match ipc::channel_create_in(&mut reg, &mut table, &mut q) {
             Ok(pair) => made.push(pair),
             Err(e) => {

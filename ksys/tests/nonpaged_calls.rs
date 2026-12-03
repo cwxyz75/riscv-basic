@@ -12,10 +12,7 @@ use common::*;
 
 /// A handle to the root job with `rights`.
 fn root_job(w: &mut World, rights: Rights) -> u64 {
-    let mut q = Quota {
-        jobs: &mut w.jobs,
-        job: Some(JobId::ROOT),
-    };
+    let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
     ipc::job_object_create(&mut w.objs, &mut w.handles, JobId::ROOT, rights, &mut q)
         .unwrap()
         .0
@@ -23,10 +20,7 @@ fn root_job(w: &mut World, rights: Rights) -> u64 {
 
 /// The swap resource, as `resource_swap` makes it (the kernel call is `proc_call`'s, tested in `proc_calls.rs`).
 fn swap(w: &mut World) -> u64 {
-    let mut q = Quota {
-        jobs: &mut w.jobs,
-        job: Some(JobId::ROOT),
-    };
+    let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
     ipc::swap_object_create_in(&mut w.objs, &mut w.handles, &mut q)
         .unwrap()
         .0
@@ -70,10 +64,7 @@ fn job_set_nonpaged_needs_the_swap_resource_and_a_job() {
         "a job is not a resource"
     );
     let res = {
-        let mut q = Quota {
-            jobs: &mut w.jobs,
-            job: Some(JobId::ROOT),
-        };
+        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
         ipc::resource_object_create_in(&mut w.objs, &mut w.handles, &mut q)
             .unwrap()
             .0

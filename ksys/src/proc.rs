@@ -12,7 +12,7 @@ use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs};
-use kcore::job::{JobId, Jobs};
+use kcore::job::{JobId, Jobs, Payer};
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -2023,8 +2023,9 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
-    let (id, job, writable) =
+    let (id, payer, writable) =
         child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
+    let job = payer.job();
     // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
     // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
     let writable = writable || force_writable;
@@ -2035,7 +2036,7 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     let child = child_prepare(c, id, (offset / 4096, bytes / 4096), job, (mode, writable))?;
     child_publish(
         c,
-        job,
+        payer,
         child,
         (id, offset / 4096, bytes / 4096),
         (mode, writable, a[0]),
@@ -2063,7 +2064,7 @@ fn child_rights(src: Rights, writable: bool) -> Rights {
 #[inline(never)]
 fn child_publish<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
-    job: JobId,
+    payer: kcore::job::Payer,
     child: u64,
     (id, first, pages): (u64, u64, u64),
     (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
@@ -2089,10 +2090,7 @@ fn child_publish<M: PhysMem, X: Machine>(
         &mut caller.handles,
         child,
         rights,
-        &mut ipc::Quota {
-            jobs: f.jobs.ledger(),
-            job: Some(job),
-        },
+        &mut ipc::Quota::new(f.jobs.ledger(), payer),
     ) {
         Ok(h) => h,
         Err(x) => {
@@ -2119,7 +2117,7 @@ fn child_source<M: PhysMem>(
     me: u64,
     (vh, job_handle): (u64, u64),
     mode: kcore::aspace::ChildMode,
-) -> Result<(u64, JobId, bool), Status> {
+) -> Result<(u64, kcore::job::Payer, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
     let writable = caller
@@ -2137,11 +2135,12 @@ fn child_source<M: PhysMem>(
             return Err(Status::BadState);
         }
     }
-    // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names)
-    mem.jobs()
+    // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names, the object through the payer, T329)
+    let payer = mem
+        .jobs()
         .admit(job, abi::deny::VMO)
         .map_err(crate::job_status)?;
-    Ok((id, job, writable))
+    Ok((id, payer, writable))
 }
 
 /// `proc_call`'s `nr::PROCESS_CLONE_REGION` (a frame of its own: KT13).
@@ -2676,7 +2675,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
     // (AC4: the job `a[1]` names pays for the object, and its policy may forbid pressure objects)
-    let job = crate::payer_admit(
+    let payer = crate::payer_admit(
         objs,
         &caller.handles,
         caller.job,
@@ -2688,10 +2687,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
         objs,
         &mut caller.handles,
         level,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
+        &mut ipc::Quota::new(jobs, payer),
     )
     .map(|h| (Some(h.0), None))
 }
@@ -2714,15 +2710,13 @@ fn resource_swap<M: PhysMem, X: Machine>(
     let jobs = mem.jobs();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
-    // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy)
+    // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy: an
+    // unpoliced charge, T329)
     let job = ipc::payer_of(objs, &caller.handles, caller.job, a[1])?;
     ipc::swap_object_create_in(
         objs,
         &mut caller.handles,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
+        &mut ipc::Quota::new(jobs, Payer::unpoliced(job)),
     )
     .map(|h| (Some(h.0), None))
 }
@@ -2782,15 +2776,13 @@ fn self_view(
     first: bool,
 ) -> Result<u64, Status> {
     let job = p.job;
+    // (a view of the caller's own process, which no creating call makes: an unpoliced charge, T329)
     let (h, obj) = ipc::process_object_create_in(
         objs,
         &mut p.handles,
         me,
         false,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
+        &mut ipc::Quota::new(jobs, Payer::unpoliced(job)),
     )?;
     // narrow the default rights: a self handle cannot be sent away (a table whose last free slot is on its last
     // generation refuses the replace: give the new object back)

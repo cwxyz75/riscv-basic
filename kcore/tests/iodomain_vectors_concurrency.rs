@@ -333,10 +333,7 @@ fn setup() -> Setup {
             &mut o.objs,
             &mut o.table,
             v,
-            &mut Quota {
-                jobs: &mut o.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut o.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
         assert!(o.vecs.attach(&mut o.objs, mem, v, obj));

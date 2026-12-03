@@ -1001,6 +1001,58 @@ fn job_denying(parent: u64, deny: u64) -> Result<u64, Detail> {
     .a1 as u64)
 }
 
+/// T329 (SYSCALLS.md QUOTA): a creating call whose named job is at a limit is QUOTA with nothing charged or made. The channel, socket and port calls in a job
+/// allowed no objects (word 4 of the limits record, 0); `resource_dtb` in a job allowed no pages (its VMO's pages are charged first). The calls' NO_MEMORY rows are
+/// `counters_refuse_at_their_end`'s (the end of the koids).
+fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let root = root_job()?;
+    let r = (|| {
+        let mut words = OPEN_LIMITS;
+        words[4] = 0; // (objects)
+        let no_objects = ok(sys::job_create(root, &words), "a job allowed no objects")?.a1 as u64;
+        let no_pages = job(root, u64::MAX, u64::MAX, 0)?;
+        let r = (|| {
+            let before = (objects_of(no_objects)?, objects_of(root)?);
+            for (name, made) in [
+                ("channel_create", sys::channel_create_in(no_objects)),
+                ("socket_create", sys::socket_create_in(no_objects)),
+                ("port_create", sys::port_create_in(no_objects)),
+            ] {
+                ensure_eq!(
+                    st(made),
+                    Some(S::Quota),
+                    "{name} in a job allowed no objects"
+                );
+            }
+            ensure_eq!(
+                (objects_of(no_objects)?, objects_of(root)?),
+                before,
+                "the refused calls charged nothing"
+            );
+            let pages = job_use(no_pages, R::Pages)?.0;
+            let dtb = sys::resource_dtb_in(res, no_pages);
+            ensure_eq!(
+                st(dtb),
+                Some(S::Quota),
+                "resource_dtb in a job allowed no pages"
+            );
+            ensure_eq!(
+                (job_use(no_pages, R::Pages)?.0, objects_of(no_pages)?),
+                (pages, 0),
+                "the refused resource_dtb charged nothing"
+            );
+            Ok(())
+        })();
+        sys::handle_close(no_pages);
+        sys::handle_close(no_objects);
+        r
+    })();
+    sys::handle_close(res);
+    sys::handle_close(root);
+    r
+}
+
 /// AC4 (P5, INVARIANTS J1 and J5): every call that makes an object takes the job it charges, the last argument (0: the caller's own job), and the object count of
 /// that job moves, not another's (read with the JOB topic's objects). The handle errors are the job argument's: BAD_HANDLE for a stale value, WRONG_TYPE for a handle of
 /// another kind, ACCESS_DENIED for a job handle without MANAGE; each leaves every count as it was. Run for each of the calls the machine allows (the device-domain
@@ -3805,6 +3857,19 @@ fn counters_refuse_at_their_end() -> Outcome {
     );
     ensure_eq!(st(sys::process_create()), Some(S::NoMemory), "a process");
     ensure_eq!(st(sys::vmo_create(1)), Some(S::NoMemory), "a VMO");
+    // (T329: every object a creating call makes is refused there: the pairs, a port, and the device tree's VMO, which is given back)
+    ensure_eq!(st(sys::channel_create()), Some(S::NoMemory), "a channel");
+    ensure_eq!(st(sys::socket_create()), Some(S::NoMemory), "a socket");
+    ensure_eq!(st(sys::port_create()), Some(S::NoMemory), "a port");
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let pages = job_use(root, R::Pages)?.0;
+    ensure_eq!(
+        st(sys::resource_dtb(res)),
+        Some(S::NoMemory),
+        "the device tree's VMO"
+    );
+    usage_settles(root, R::Pages, pages, 1000)?; // (the refused resource_dtb gave its pages back)
+    sys::handle_close(res);
     ensure_eq!(
         st(sys::vmo_create_child(
             parent,
@@ -36226,6 +36291,10 @@ pub fn app_main() -> i32 {
         (
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
+        ),
+        (
+            "creating_calls_at_a_job_limit_are_quota",
+            creating_calls_at_a_job_limit_are_quota,
         ),
         (
             "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back",

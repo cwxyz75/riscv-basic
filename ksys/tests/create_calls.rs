@@ -40,10 +40,7 @@ fn world(frames: usize) -> W {
         &mut us.objs,
         &mut creator.handles,
         false,
-        &mut Quota {
-            jobs: &mut jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     assert_eq!(pid, 1);
@@ -112,10 +109,7 @@ impl W {
             &mut p.handles,
             job,
             rights,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -293,10 +287,7 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
     let e = ipc::event_create_in(
         &mut w.us.objs,
         &mut ev.handles,
-        &mut Quota {
-            jobs: &mut w.jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     assert_eq!(w.create(true, [e.0, 0, 0, 0, 0, 0]), Err(Status::WrongType));
@@ -470,6 +461,8 @@ mod payer {
         pager: u64,
         source: u64,
         process2: u64,
+        /// A handle to process 3, in job B, made and not started, with code at `CODE` (for `process_start`).
+        process3: u64,
         /// The device windows `vmo_create_physical` is checked against (`WINDOWS`, or a larger table for a case that needs one).
         pub windows: &'static [(u64, u64)],
     }
@@ -528,15 +521,22 @@ mod payer {
     }
 
     fn q(jobs: &mut Jobs, job: JobId) -> Quota<'_> {
-        Quota {
-            jobs,
-            job: Some(job),
-        }
+        Quota::new(jobs, kcore::job::Payer::unpoliced(job))
     }
 
     impl R {
         /// A machine where job B (a child of the root, as A is) has `deny_b` in its policy and A has `deny_a`.
         pub fn new(deny_a: u64, deny_b: u64) -> R {
+            R::build(deny_a, deny_b, 0)
+        }
+
+        /// A machine where job B is the child of a job P whose policy is `deny_p` (B's own is empty: the denial in force is P's, J10's union), and A is a
+        /// child of the root with nothing denied. P is a child of the root.
+        pub fn below(deny_p: u64) -> R {
+            R::build(0, 0, deny_p)
+        }
+
+        fn build(deny_a: u64, deny_b: u64, deny_p: u64) -> R {
             let mut mm = Mm {
                 db: FrameDb::new(3000, 600),
                 mem: FakeMem::default(),
@@ -548,20 +548,30 @@ mod payer {
                 ..Limits::UNLIMITED
             };
             let a = jobs.create(JobId::ROOT, lim(deny_a)).unwrap();
-            let b = jobs.create(JobId::ROOT, lim(deny_b)).unwrap();
+            let above_b = if deny_p == 0 {
+                JobId::ROOT
+            } else {
+                jobs.create(JobId::ROOT, lim(deny_p)).unwrap()
+            };
+            let b = jobs.create(above_b, lim(deny_b)).unwrap();
             let mut us = UserState::new();
             ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, a, 1));
             ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, b, 2));
+            let mut p3 = process(&mut mm, &kernel, b, 3);
+            p3.state = ProcState::Created;
+            ksys::put_process(&mut us.procs, 3, p3);
             let mut vmos = Vmos::new();
             // (the setup is charged to the root: it is not what the cases measure)
-            let code = vmos.create(&mut jobs, 1);
-            us.procs
-                .get_mut(&2)
-                .unwrap()
-                .aspace
-                .held_mut()
-                .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
-                .unwrap();
+            for pid in [2, 3] {
+                let code = vmos.create(&mut jobs, 1);
+                us.procs
+                    .get_mut(&pid)
+                    .unwrap()
+                    .aspace
+                    .held_mut()
+                    .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+                    .unwrap();
+            }
             let rec = vmos.create(&mut jobs, 1);
             us.procs
                 .get_mut(&1)
@@ -588,6 +598,7 @@ mod payer {
                 pager: 0,
                 source: 0,
                 process2: 0,
+                process3: 0,
                 windows: &WINDOWS,
             };
             r.a_manage = r.job_handle(a, Rights::JOB);
@@ -621,6 +632,16 @@ mod payer {
                 &mut r.us.objs,
                 &mut p.handles,
                 2,
+                false,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+             .0;
+            r.process3 = ipc::process_object_create_in(
+                &mut r.us.objs,
+                &mut p.handles,
+                3,
                 false,
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
@@ -787,7 +808,10 @@ mod payer {
                     };
                     status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
                 }
-                "vmo_create_child" | "memory_pressure_create" | "resource_swap" => {
+                "vmo_create_child"
+                | "memory_pressure_create"
+                | "resource_swap"
+                | "process_self" => {
                     let (n, a) = match name {
                         "vmo_create_child" => (
                             nr::VMO_CREATE_CHILD,
@@ -796,6 +820,7 @@ mod payer {
                         "memory_pressure_create" => {
                             (nr::MEMORY_PRESSURE_CREATE, [self.resource, job, 0, 0, 0, 0])
                         }
+                        "process_self" => (nr::PROCESS_SELF, [0; 6]),
                         _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
                     };
                     let UserState { objs, procs, .. } = &mut self.us;
@@ -840,6 +865,37 @@ mod payer {
                     )
                     .map(|_| ())
                 }
+                "process_start" => {
+                    // (process 3, in B, made and not started; no bootstrap channel, so the record names none)
+                    self.record(&[CODE, 0x10_0000, 0, 0, abi::start_features::NO_BOOTSTRAP]);
+                    ksys::process_start(
+                        &mut self.us,
+                        &mut kcore::vmofam::Single::new(
+                            &mut self.mm,
+                            &mut self.vmos,
+                            &mut self.jobs,
+                        ),
+                        &mut ksys::NoMap,
+                        1,
+                        [self.process3, REC, abi::start_record::BYTES as u64, 0, 0, 0],
+                    )
+                    .map(|_| ())
+                }
+                // (the channel is charged to the job of what it serves: process 2, in B; or the job `job` names)
+                "process_exception_channel" => ksys::exception::exception_channel(
+                    &mut self.us,
+                    &mut self.jobs,
+                    1,
+                    ksys::exception::Target::Process(self.process2),
+                )
+                .map(|_| ()),
+                "job_exception_channel" => ksys::exception::exception_channel(
+                    &mut self.us,
+                    &mut self.jobs,
+                    1,
+                    ksys::exception::Target::Job(job),
+                )
+                .map(|_| ()),
                 other => panic!("no call {other}"),
             }
         }
@@ -1032,4 +1088,404 @@ fn a_physical_vmo_over_its_page_limit_is_too_big_before_any_effect() {
         Err(Status::TooBig)
     );
     assert_eq!(d.physical(0x4000_0000, 4096, 0), Err(Status::AccessDenied));
+}
+
+// ---- T329: the creation policy is carried by the charge; every creating call of the table is refused by a job that denies its kind ------------------------
+//
+// The calls are enumerated from `abi::syscall::TABLE`, so a new call fails `every_creating_call_is_refused_by_a_job_that_denies_its_kind` until it is put in
+// `makes` (a kind, an unpoliced charge, or nothing), and a creating one until a runner here refuses it. The denial is a parent's (J10: the union along the
+// ancestors), and each refusal is ACCESS_DENIED with nothing charged or made.
+
+/// What a call of the table makes.
+#[derive(Clone, Copy, Debug)]
+enum Makes {
+    /// Objects of these kinds (`abi::deny` bits), charged to a job whose policy is asked: run here, on the host machine of `R`.
+    Kind(u64),
+    /// The same, run on the device-domain host (`common::iohost`).
+    IoKind(u64),
+    /// The same, made by the kernel's own code (no host model): the suite's row for the call's ACCESS_DENIED must name a test (`syscall-tests.tsv`).
+    KernelKind(u64),
+    /// An object no creation policy covers (SYSCALLS.md "Creation policies": a kind with no bit), charged through `Payer::unpoliced`.
+    Unpoliced,
+    /// No object.
+    Nothing,
+}
+
+fn makes(call: &str) -> Option<Makes> {
+    use abi::deny as d;
+    use Makes::*;
+    Some(match call {
+        "channel_create" => Kind(d::CHANNEL),
+        "socket_create" => Kind(d::SOCKET),
+        "event_create" => Kind(d::EVENT),
+        "port_create" => Kind(d::PORT),
+        "vmo_create" | "vmo_create_child" | "vmo_create_physical" | "pager_create_vmo" => {
+            Kind(d::VMO)
+        }
+        "process_create" => Kind(d::PROCESS),
+        "job_create" => Kind(d::JOB),
+        "thread_spawn" | "process_start" => Kind(d::THREAD),
+        "pager_create" => Kind(d::PAGER | d::CHANNEL),
+        "memory_pressure_create" => Kind(d::PRESSURE),
+        "process_exception_channel" | "job_exception_channel" => Kind(d::CHANNEL),
+        "vmo_create_dma_in" => IoKind(d::VMO),
+        "iodomain_create" => IoKind(d::DEVICE_DOMAIN),
+        "iodomain_grant_vector" => IoKind(d::INTERRUPT),
+        "interrupt_create" => KernelKind(d::INTERRUPT),
+        "resource_dtb" => KernelKind(d::VMO),
+        // (the swap resource: a derived grant; a process's own view of itself)
+        "resource_swap" | "process_self" => Unpoliced,
+        "debug_write"
+        | "process_exit"
+        | "thread_yield"
+        | "debug_stat"
+        | "handle_close"
+        | "handle_duplicate"
+        | "handle_replace"
+        | "channel_write"
+        | "channel_read"
+        | "channel_read_txid"
+        | "channel_call"
+        | "event_signal"
+        | "object_signals"
+        | "object_wait"
+        | "object_get_info"
+        | "vmo_read"
+        | "vmo_write"
+        | "vmo_commit"
+        | "vmo_decommit"
+        | "vmo_set_size"
+        | "process_map"
+        | "process_unmap"
+        | "process_kill"
+        | "process_suspend"
+        | "process_resume"
+        | "process_protect"
+        | "thread_exit"
+        | "thread_interrupt"
+        | "thread_set_sched"
+        | "process_map_info"
+        | "process_clone_region"
+        | "process_clone_handles"
+        | "thread_suspend"
+        | "thread_resume"
+        | "thread_read_state"
+        | "thread_write_state"
+        | "exception_resume"
+        | "pager_supply"
+        | "pager_fail"
+        | "pager_query_dirty"
+        | "pager_writeback_done"
+        | "pager_writeback_begin"
+        | "socket_write"
+        | "socket_read"
+        | "socket_shutdown"
+        | "port_bind"
+        | "port_unbind"
+        | "port_rearm"
+        | "port_wait_many"
+        | "job_set_limits"
+        | "job_set_sched"
+        | "job_kill"
+        | "futex_wait"
+        | "futex_wake"
+        | "futex_lock_pi"
+        | "futex_unlock_pi"
+        | "swap_attach"
+        | "swap_done"
+        | "job_set_nonpaged"
+        | "system_set_placement"
+        | "hart_set_online"
+        | "hart_info"
+        | "system_suspend"
+        | "interrupt_ack"
+        | "iodomain_map"
+        | "iodomain_unmap"
+        | "iodomain_destroy"
+        | "iodomain_fault_read"
+        | "interrupt_deliver_here" => Nothing,
+        _ => return None,
+    })
+}
+
+/// A call run with a parent's denial: its status, and whether nothing changed.
+type Runner = fn(&str, u64) -> (Result<(), Status>, bool);
+
+/// The kinds in `mask`, one bit each.
+fn bits(mask: u64) -> impl Iterator<Item = u64> {
+    (0..64).map(|i| 1u64 << i).filter(move |b| mask & b != 0)
+}
+
+/// `call` on the machine of `R`, charged to B (the job argument names B; the calls with none charge B through what they act on), where B's parent denies `deny`.
+fn run_below(call: &str, deny: u64) -> (Result<(), Status>, bool) {
+    let mut r = R::below(deny);
+    let before = r.fingerprint();
+    let h = r.b_manage;
+    let got = r.run(call, h);
+    (got, r.fingerprint() == before)
+}
+
+mod io_runner {
+    use super::*;
+    use crate::common::iohost::{Host, IoMem};
+    use crate::common::BASE;
+    use abi::syscall as nr;
+
+    /// A job made by `job_create` under `parent` (a handle), with the whole record and the creation policy `deny`: a MANAGE handle.
+    fn job_under(h: &mut Host<'_>, parent: u64, deny: u64) -> u64 {
+        let mut words = vec![kcore::job::UNLIMITED; 8];
+        words.extend([0, 0, 0, 0, deny]);
+        let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        h.w.poke(BASE, &bytes);
+        h.ok(nr::JOB_CREATE, [parent, BASE, 104, 0, 0, 0])
+            .0
+            .unwrap()
+    }
+
+    /// `call` on the device-domain host, charged to B (a job below P, whose policy is `deny`): the status, and whether nothing changed.
+    pub fn run_below(call: &str, deny: u64) -> (Result<(), Status>, bool) {
+        let mem = IoMem::default();
+        let mut h = Host::new(&mem);
+        let res = h.resource();
+        let root = h.root_job(Rights::JOB);
+        let p = job_under(&mut h, root, deny);
+        let b = job_under(&mut h, p, 0);
+        // (a grant needs a domain of B's: made before the snapshot, while the policy is P's own business)
+        let dom = if call == "iodomain_grant_vector" {
+            h.ok(nr::IODOMAIN_CREATE, [res, 1, b, 0, 0, 0]).0.unwrap()
+        } else {
+            0
+        };
+        h.settle();
+        let jb = h.job_of(b);
+        let snap = |h: &Host<'_>| {
+            (
+                h.w.jobs.usage(JobId::ROOT).unwrap(),
+                h.w.jobs.usage(jb).unwrap(),
+                h.w.objs.live(),
+                h.w.jobs.kernel_frames(),
+            )
+        };
+        let before = snap(&h);
+        let (n, a) = match call {
+            "vmo_create_dma_in" => (nr::VMO_CREATE_DMA_IN, [res, 1, b, 0, 0, 0]),
+            "iodomain_create" => (nr::IODOMAIN_CREATE, [res, 2, b, 0, 0, 0]),
+            "iodomain_grant_vector" => (nr::IODOMAIN_GRANT_VECTOR, [dom, 0, 0, 0, 0, 0]),
+            other => panic!("no device-domain call {other}"),
+        };
+        let got = h.call(n, a).map(|_| ()).map_err(|e| e.0);
+        (got, snap(&h) == before)
+    }
+}
+
+#[test]
+fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
+    let tsv = include_str!("../../docs/reference/syscall-tests.tsv");
+    let mut unknown = Vec::new();
+    let mut creating = 0;
+    for &(name, _) in abi::syscall::TABLE {
+        let call = name.to_ascii_lowercase();
+        let Some(m) = makes(&call) else {
+            unknown.push(call);
+            continue;
+        };
+        let run: Runner = match m {
+            Makes::Kind(_) => run_below,
+            Makes::IoKind(_) => io_runner::run_below,
+            Makes::KernelKind(k) => {
+                // (the kernel's own code: the suite refuses it, and the table of errors says which test)
+                assert!(k & abi::deny::KNOWN == k && k != 0, "{call}: a kind");
+                let row = tsv
+                    .lines()
+                    .find(|l| l.starts_with(&format!("{call}\tACCESS_DENIED\t")))
+                    .unwrap_or_else(|| panic!("{call}: no ACCESS_DENIED row in syscall-tests.tsv"));
+                // (the row's test is the policy's: ACCESS_DENIED is also a job handle without MANAGE)
+                assert!(
+                    row.ends_with("\ta_job_policy_denies_a_kind_to_the_job_and_below"),
+                    "{call}: its ACCESS_DENIED row is not the policy's test: {row}"
+                );
+                creating += 1;
+                continue;
+            }
+            Makes::Unpoliced => {
+                // (no bit stops it: every kind denied above B, and it is made)
+                // (`process_self` is the caller's own view: its job, A, denies every kind)
+                let got = if call == "process_self" {
+                    R::new(abi::deny::KNOWN, 0).run(&call, 0)
+                } else {
+                    run_below(&call, abi::deny::KNOWN).0
+                };
+                assert_eq!(got, Ok(()), "{call}: no policy bit refuses it");
+                continue;
+            }
+            Makes::Nothing => continue,
+        };
+        let kinds = match m {
+            Makes::Kind(k) | Makes::IoKind(k) => k,
+            _ => unreachable!(),
+        };
+        creating += 1;
+        // every kind the call makes, denied by B's parent alone: refused, and nothing charged or made
+        for k in bits(kinds) {
+            let (got, same) = run(&call, k);
+            assert_eq!(
+                got,
+                Err(Status::AccessDenied),
+                "{call}: B's parent denies {k:#x}"
+            );
+            assert!(same, "{call}: the refused create charged or made something");
+        }
+        // every other kind denied: made (the refusal was the kind's; the device-domain host makes B with `job_create` under P, and a grant's domain needs its kind)
+        let setup = match (m, call.as_str()) {
+            (Makes::IoKind(_), "iodomain_grant_vector") => {
+                abi::deny::JOB | abi::deny::DEVICE_DOMAIN
+            }
+            (Makes::IoKind(_), _) => abi::deny::JOB,
+            _ => 0,
+        };
+        let (got, _) = run(&call, abi::deny::KNOWN & !kinds & !setup);
+        assert_eq!(
+            got,
+            Ok(()),
+            "{call}: the other kinds' denial leaves it alone"
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
+    );
+    assert_eq!(creating, 21, "the creating calls");
+}
+
+/// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
+fn code_lines(dirs: &[&str]) -> Vec<(String, Vec<String>)> {
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| root.join(d)).collect();
+    let mut out = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            assert!(out.len() < 2000, "a bound on the walk");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines = text
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or("").to_string())
+                .collect();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, lines));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The files of `files` with lines that `hit` holds for, and how many.
+fn count(files: &[(String, Vec<String>)], hit: impl Fn(&str) -> bool) -> Vec<(String, usize)> {
+    files
+        .iter()
+        .map(|(f, ls)| (f.clone(), ls.iter().filter(|l| hit(l)).count()))
+        .filter(|&(_, n)| n > 0)
+        .collect()
+}
+
+fn listed(want: &[(&str, usize)]) -> Vec<(String, usize)> {
+    want.iter().map(|&(f, n)| (f.to_string(), n)).collect()
+}
+
+/// T329: a charge no policy covers is made only where SYSCALLS.md "Creation policies" says (the kernel's own objects, charged to the root; `process_self`'s
+/// view; the exception room and the thread object the kernel makes for an exception; the swap resource). A new unpoliced payer in the kernel's code (by any
+/// spelling that names `unpoliced`) fails this until it is listed here and there.
+#[test]
+fn every_unpoliced_charge_is_a_listed_one() {
+    let files = code_lines(&["kernel/src", "ksys/src", "kcore/src"]);
+    assert_eq!(
+        count(&files, |l| l.contains("unpoliced")),
+        listed(&[
+            ("kcore/src/job.rs", 1), // (the definition)
+            ("kernel/src/user/kobjects.rs", 4),
+            ("kernel/src/user/loader.rs", 3),
+            ("ksys/src/exception.rs", 2),
+            ("ksys/src/proc.rs", 2),
+        ]),
+        "the unpoliced charges of the kernel's code"
+    );
+}
+
+/// T329: nothing in the syscall layer or the kernel makes or charges an object, a thread or a process around a payer: the object charge is `ipc::Quota`'s
+/// alone (no uncharged quota, no convenience maker, no registry insert, no raw object charge outside kcore's `ipc`), and the thread and process counts are
+/// charged only by `ksys::charge_thread`, `process_create`'s charge (both behind a payer) and the kernel's loader (the first process, the root's).
+#[test]
+fn no_object_thread_or_process_is_charged_around_a_payer() {
+    let files = code_lines(&["kernel/src", "ksys/src"]);
+    let makers = [
+        "Quota::uncharged(",
+        "ipc::channel_create(",
+        "ipc::event_create(",
+        "ipc::socket_create(",
+        "ipc::port_create(",
+        "ipc::vmo_object_create(",
+        "ipc::process_object_create(",
+        "ipc::thread_object_create(",
+        "create_charged(",
+        "create_promised(",
+        "objs.create(",
+        "objs.create_in(",
+    ];
+    assert_eq!(
+        count(&files, |l| makers.iter().any(|m| l.contains(m))),
+        listed(&[]),
+        "an object made around ipc::Quota"
+    );
+    assert_eq!(
+        count(&files, |l| l.contains("charge(")
+            && l.contains("Resource::Objects")),
+        listed(&[]),
+        "an object count charged around ipc::Quota"
+    );
+    assert_eq!(
+        count(&files, |l| l.contains("charge(")
+            && (l.contains("Resource::Threads")
+                || l.contains("Resource::Processes"))),
+        listed(&[
+            ("kernel/src/user/loader.rs", 1),
+            ("ksys/src/create.rs", 1),
+            ("ksys/src/thread.rs", 1),
+        ]),
+        "a thread or process count charged around its payer"
+    );
+}
+
+/// T329: the thread charge asks the policy again: a payer admitted for THREAD before the job (or a job above it) denied threads is refused at the charge,
+/// with nothing charged.
+#[test]
+fn the_thread_charge_asks_the_policy_again() {
+    let mut jobs = kcore::job::Jobs::new();
+    let p = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let j = jobs.create(p, Limits::UNLIMITED).unwrap();
+    let payer = jobs.admit(j, abi::deny::THREAD).unwrap();
+    jobs.set_limits(
+        p,
+        Limits {
+            deny: abi::deny::THREAD,
+            ..Limits::UNLIMITED
+        },
+    )
+    .unwrap();
+    let before = (jobs.usage(j).unwrap(), jobs.kernel_frames());
+    assert_eq!(
+        ksys::charge_thread(&mut jobs, payer),
+        Err(kcore::job::JobError::Denied)
+    );
+    assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
 }

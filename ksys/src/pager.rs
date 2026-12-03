@@ -47,17 +47,16 @@ fn pager_room(
     jobs: &Jobs,
     me: u64,
     value: u64,
-) -> Result<kcore::job::JobId, Status> {
+) -> Result<kcore::job::Payer, Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let job = crate::payer_admit(
+    // (both kinds in one payer: the pager and its channel are charged to it, T329)
+    let payer = crate::payer_admit(
         &us.objs,
         &caller.handles,
         caller.job,
         jobs,
-        (value, abi::deny::PAGER),
+        (value, abi::deny::PAGER | abi::deny::CHANNEL),
     )?;
-    jobs.admit(job, abi::deny::CHANNEL)
-        .map_err(crate::job_status)?;
     if caller.handles.room() < 2 {
         return Err(Status::Quota);
     }
@@ -69,7 +68,7 @@ fn pager_room(
         .map_err(|_| Status::NoMemory)?;
     us.pager_ends.reserve(1).map_err(|_| Status::NoMemory)?;
     us.pagers.reserve_pager().map_err(|_| Status::NoMemory)?;
-    Ok(job)
+    Ok(payer)
 }
 
 /// `pager_create`'s objects: the channel (the caller gets the user end), and the pager's object and handle. A frame of its own (KT13).
@@ -78,7 +77,7 @@ fn pager_make(
     us: &mut UserState,
     jobs: &mut Jobs,
     me: u64,
-    job: kcore::job::JobId,
+    payer: kcore::job::Payer,
 ) -> Result<(u64, u64), Status> {
     let id = us.next_pager;
     let UserState {
@@ -89,10 +88,7 @@ fn pager_make(
         pagers,
         ..
     } = us;
-    let mut q = Quota {
-        jobs,
-        job: Some(job),
-    };
+    let mut q = Quota::new(jobs, payer);
     let (kernel_end, user_end) = ipc::channel_create_in(objs, ktable, &mut q)?;
     let entry = ktable
         .remove_for_transfer(objs, user_end)

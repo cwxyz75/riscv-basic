@@ -8,6 +8,7 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use kcore::ipc;
+use kcore::job::Payer;
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -27,7 +28,7 @@ pub fn vmo_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
 }
 
 /// The job `value` names (0: the caller's own) as the payer of a new VMO, and whether its policy lets it make one (AC4).
-fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<kcore::job::JobId, Status> {
+fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
     crate::payer_admit(
         c.objs,
         c.handles,
@@ -37,18 +38,10 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<kcore::job::JobId
     )
 }
 
-/// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `job`; without them the VMO goes again.
+/// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
 #[inline(never)]
-fn vmo_publish<M: PhysMem>(
-    c: &mut Ctx<'_, M>,
-    id: u64,
-    rights: Rights,
-    job: kcore::job::JobId,
-) -> Reply {
-    let mut quota = ipc::Quota {
-        jobs: c.mem.jobs(),
-        job: Some(job),
-    };
+fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: Payer) -> Reply {
+    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
     match ipc::vmo_object_create_with(c.objs, c.handles, id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
@@ -73,10 +66,11 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         return fail(Status::InvalidArgs);
     }
     let pages = a[0].div_ceil(4096);
-    let job = match payer(c, a[1]) {
+    let payer = match payer(c, a[1]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
+    let job = payer.job();
     let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
     let id = match vmo_create_made(
         c.mem,
@@ -87,10 +81,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Err(e) => return fail(e),
     };
     // (the handle's object is charged to the job the memory is charged to)
-    let mut quota = ipc::Quota {
-        jobs: c.mem.jobs(),
-        job: Some(job),
-    };
+    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
     let rights = if reserve {
         Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
@@ -142,7 +133,7 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let job = match payer(c, a[1]) {
+    let payer = match payer(c, a[1]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
@@ -150,14 +141,11 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    let id = match f.vmos.create_large_in(f.mm, f.jobs, pages, job) {
+    let id = match f.vmos.create_large_in(f.mm, f.jobs, pages, payer.job()) {
         Ok(id) => id,
         Err(e) => return fail(large_status(e)),
     };
-    let mut quota = ipc::Quota {
-        jobs: c.mem.jobs(),
-        job: Some(job),
-    };
+    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
     match ipc::vmo_object_create_with(c.objs, c.handles, id, large_rights(), &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
@@ -174,7 +162,8 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 pub struct LargeMake {
     pub id: u64,
     pub blocks: u64,
-    pub job: kcore::job::JobId,
+    /// The job charged, admitted for a VMO (T329).
+    pub payer: Payer,
 }
 
 /// The first section of a chunked LARGE `vmo_create`: the arguments and the job checked, the VMO made and its charge taken (QUOTA, NO_MEMORY).
@@ -185,7 +174,7 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
 ) -> Result<LargeMake, Status> {
     let pages = large_pages_of(a)?;
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let job = crate::payer_admit(
+    let payer = crate::payer_admit(
         c.objs,
         &caller.handles,
         caller.job,
@@ -196,12 +185,12 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
     f.vmos.reserve_one().map_err(|_| Status::NoMemory)?;
     let id = f
         .vmos
-        .create_large(f.jobs, pages, job)
+        .create_large(f.jobs, pages, payer.job())
         .map_err(large_status)?;
     Ok(LargeMake {
         id,
         blocks: pages / (abi::vmo_flags::LARGE_BLOCK_BYTES / 4096),
-        job,
+        payer,
     })
 }
 
@@ -229,10 +218,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
         vmo_create_large_abort(c.mem, make);
         return fail(Status::BadState);
     };
-    let mut quota = ipc::Quota {
-        jobs: c.mem.jobs(),
-        job: Some(make.job),
-    };
+    let mut quota = ipc::Quota::new(c.mem.jobs(), make.payer);
     match ipc::vmo_object_create_with(
         c.objs,
         &mut caller.handles,
@@ -301,9 +287,10 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if c.mem.jobs().swap_is_area(pager) {
         return fail(Status::BadState);
     }
-    if let Err(e) = c.mem.jobs().admit(job, abi::deny::VMO) {
-        return fail(crate::job_status(e));
-    }
+    let payer = match c.mem.jobs().admit(job, abi::deny::VMO) {
+        Ok(p) => p,
+        Err(e) => return fail(crate::job_status(e)),
+    };
     let f = match c.mem.fresh() {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -317,7 +304,7 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if a[3] & abi::vmo_flags::RESIZABLE != 0 {
         f.vmos.set_resizable(id);
     }
-    vmo_publish(c, id, Rights::PAGER_VMO, job)
+    vmo_publish(c, id, Rights::PAGER_VMO, payer)
 }
 
 /// `vmo_create_physical(resource, pa, bytes, job)`: a VMO over device memory inside one of the device windows (PL5). The VMO's object (it has no pages to
@@ -340,9 +327,10 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if bytes / 4096 > abi::limits::MAX_PHYSICAL_PAGES {
         return fail(Status::TooBig);
     }
-    if let Err(e) = c.mem.jobs().admit(job, abi::deny::VMO) {
-        return fail(crate::job_status(e));
-    }
+    let payer = match c.mem.jobs().admit(job, abi::deny::VMO) {
+        Ok(p) => p,
+        Err(e) => return fail(crate::job_status(e)),
+    };
     let f = match c.mem.fresh() {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -359,7 +347,7 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             | Rights::TRANSFER.0
             | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
     );
-    vmo_publish(c, id, rights, job)
+    vmo_publish(c, id, rights, payer)
 }
 
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).

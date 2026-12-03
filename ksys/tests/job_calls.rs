@@ -11,10 +11,7 @@ use common::*;
 
 /// A handle to the root job with `rights`.
 fn root_handle(w: &mut World, rights: Rights) -> u64 {
-    let mut q = Quota {
-        jobs: &mut w.jobs,
-        job: Some(JobId::ROOT),
-    };
+    let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
 
     ipc::job_object_create(&mut w.objs, &mut w.handles, JobId::ROOT, rights, &mut q)
         .unwrap()
@@ -133,10 +130,7 @@ fn job_create_failure_leaks_no_job() {
         &mut w.handles,
         tiny,
         Rights::JOB,
-        &mut Quota {
-            jobs: &mut w.jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap()
     .0;

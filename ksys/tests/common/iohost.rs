@@ -503,10 +503,7 @@ impl<'m> Host<'m> {
         ipc::resource_object_create_in(
             &mut w.objs,
             &mut w.handles,
-            &mut Quota {
-                jobs: &mut w.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -518,10 +515,7 @@ impl<'m> Host<'m> {
             &mut w.handles,
             JobId::ROOT,
             rights,
-            &mut Quota {
-                jobs: &mut w.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0

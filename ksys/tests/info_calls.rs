@@ -131,10 +131,7 @@ fn world() -> W {
 
 impl W {
     fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
-        Quota {
-            jobs,
-            job: Some(JobId::ROOT),
-        }
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     fn handles(&mut self) -> &mut HandleTable {
         &mut self.procs.get_mut(&1).unwrap().handles

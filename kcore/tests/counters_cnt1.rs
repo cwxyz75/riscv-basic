@@ -134,10 +134,7 @@ fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
     let mut reg = Kobjs::new();
     let mut t = HandleTable::new(64);
     let mut jobs = Jobs::new();
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: None,
-    };
+    let mut q = Quota::uncharged(&mut jobs);
     reg.fast_forward_koid(u64::MAX - 3); // (koids MAX - 3, MAX - 2 and MAX - 1 are left)
     assert_eq!(reg.admit(3), Ok(()));
     assert_eq!(

@@ -138,10 +138,7 @@ fn world_with(frames: usize) -> (W, u64) {
 
 impl W {
     fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
-        Quota {
-            jobs,
-            job: Some(JobId::ROOT),
-        }
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     /// A handle in process 1 to process `pid`, with all the rights a creator has.
     fn handle_to(&mut self, pid: u64) -> u64 {
