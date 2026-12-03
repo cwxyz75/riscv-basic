@@ -39,7 +39,7 @@ the harness checks that each shard reported exactly its own tests.
 | Shard | Holds | Machine |
 |---|---|---|
 | `a` | everything not in `b` | no network device |
-| `b` | the `net_*` tests, the C sockets test, the three heaviest stress tests and their prerequisite | network |
+| `b` | the `net_*` tests, the C sockets test, the three heaviest stress tests, the two swap tests (`committed_memory_beyond_ram_survives_on_swap`, `a_fork_child_on_swap_sees_its_snapshot`: about a minute each, they fill the machine; moved from `a` on 2026-12-03 when smoke a took 8:50 and b 5 minutes) and their prerequisite | network |
 | `k` | the Kernel tests only (`init/ktests.txt`: a test that needs no network or console service; the IOMMU tests among them start `devmgr`, and the block rig `blkd` on the PCI disks) and the kernel's own self-tests | the two PCI disks, no network |
 
 A test that starts children carries its prerequisite along into its shard. `os_boot_test.py --selftest-k` proves the
@@ -50,7 +50,7 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 | `make os-boot-test-smoke-a`, `-b` | one shard of the whole suite at four harts (`os-boot-test-smoke`: both, one after the other) |
 | `make os-ktest-small` | the kernel-only boot at one and two harts, without the tests marked `slow` |
 | `make os-ktest-4` | the kernel-only boot at four harts, every Kernel test |
-| `make os-ktest-release` | the kernel-only boot of the optimised build at four harts |
+| `make os-ktest-release` | the kernel-only boot of the optimised build at four harts (CI: the job `kernel (ktest release)`; `os-ktest-release-content` is its own job, `kernel (ktest release content)`, since the two in one job took over 10 minutes, 2026-12-03) |
 | `scripts/check_ecall.py DIR [--self-test]` | AB7: no embedded user program has an `ecall` instruction (every call goes through `libsys`); only `crash` is exempt (its AB8 test makes a call from outside the library on purpose); run by `os-ktest-release-content` |
 | `cargo test -p libsys` | AB7: builds `libsys.so` and checks it (no relocations, a symbol per call in `abi::syscall::TABLE`, the data page's segment); the same check runs in the kernel's build script |
 | `scripts/kaslr_check.py ELF` | HD3: ten boots of the kernel (each stopped at its `kaslr:` line) show at least six slides and four direct-map bases, and `kaslr=off` one layout; run by `os-ktest-small` |

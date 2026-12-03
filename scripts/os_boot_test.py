@@ -940,7 +940,7 @@ def wait_streaming(proc, started, last_out, chunks):
 
 
 # The smoke tier runs the suite as two boots that CI starts as parallel jobs (OS_SHARD=a | b; TESTING.md, OD121): the guest
-# runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test) and the three heaviest stress tests
+# runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test) and the three heaviest stress tests and the two swap tests
 # (the same rule is in init/src/bin/suite.rs). Without OS_SHARD the whole suite runs, as the soak tier does.
 SHARD = os.environ.get("OS_SHARD", "")
 if SHARD not in ("", "a", "b", "e", "k", "x"):
@@ -1024,7 +1024,8 @@ def is_system_test(name):
     return name.startswith("lua_upstream_") or (name in SUITE_TESTS and name not in KERNEL_TESTS)
 
 
-SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exhaust_the_kernel", "cycles_do_not_grow_memory"]
+SHARD_B_STRESS = ["ten_thousand_threads_leak_nothing", "a_thread_hog_cannot_exhaust_the_kernel", "cycles_do_not_grow_memory",
+                  "committed_memory_beyond_ram_survives_on_swap", "a_fork_child_on_swap_sees_its_snapshot"]
 
 
 def is_shard_b_test(name):
