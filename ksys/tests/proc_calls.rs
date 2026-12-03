@@ -682,6 +682,57 @@ fn the_root_handles_are_for_privileged_processes_only() {
     );
 }
 
+/// T323 (OD253): `resource_swap` derives the swap resource from the root resource (MANAGE): no handle is BAD_HANDLE, another kind (the debug resource, a
+/// process) WRONG_TYPE, a root resource without MANAGE ACCESS_DENIED, and nothing is made by a refusal. The swap resource is a different object kind from the
+/// root resource (the root resource cannot stand in for it, `nonpaged_calls.rs`), carries the resource rights (DUPLICATE, TRANSFER, MANAGE) and can itself
+/// make nothing: it is not the root resource, so `resource_swap` and `memory_pressure_create` refuse it as WRONG_TYPE.
+#[test]
+fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
+    let (mut w, ph) = world();
+    let objects = w.objs.live();
+    assert_eq!(
+        w.err(nr::RESOURCE_SWAP, [0x999, 0, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::RESOURCE_SWAP, [ph, 0, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    w.procs.get_mut(&1).unwrap().privileged = true;
+    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let weak = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(&mut w.objs, abi::Handle(root), Rights::DUPLICATE)
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        w.err(nr::RESOURCE_SWAP, [weak, 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.objs.live(),
+        objects + 1,
+        "the refusals made nothing (the root resource is the one new object)"
+    );
+    let before = w.objs.live();
+    let sw = w.ok(nr::RESOURCE_SWAP, [root, 0, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(w.objs.live(), before + 1);
+    let entry = w.procs[&1].handles.get(abi::Handle(sw)).unwrap();
+    assert_eq!(entry.rights, Rights::RESOURCE);
+    assert!(matches!(w.objs.get(entry.obj), Some(ipc::KObj::Swap)));
+    // the swap resource is not the root resource
+    assert_eq!(
+        w.err(nr::RESOURCE_SWAP, [sw, 0, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+    assert_eq!(
+        w.err(nr::MEMORY_PRESSURE_CREATE, [sw, 0, 0, 0, 0, 0]),
+        Status::WrongType
+    );
+}
+
 /// T320 (OD236 (4)): `memory_pressure_create` needs the root resource (MANAGE) and nothing else; the object it makes carries WAIT, DUPLICATE and
 /// TRANSFER only, shows the level the ledger is at when it is made, and follows the level at the commit (`sync_pressure_signals`), one touch per
 /// change.

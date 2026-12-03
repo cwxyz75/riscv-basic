@@ -330,39 +330,49 @@ fn wait<E: IoEnv>(e: &mut E, w: &mut Waiter) -> bool {
 }
 
 /// Frames `mark` reads per hold of the memory locks: half a `RANGE_STEP`, so its buffer fits the frame's stack budget (KT13).
-#[cfg(debug_assertions)]
 const MARK_STEP: u64 = RANGE_STEP / 2;
 
-/// Mark (or unmark) the frames of `pages` pages of `vmo` from `first` as named by a device mapping (debug builds: the frame database's
-/// `dec` asserts that a marked frame is never freed, IO3), `MARK_STEP` frames per hold of the memory locks.
-#[allow(unused_variables)]
+/// Pin (or unpin) the frames of `pages` pages of `vmo` from `first` as named by a device mapping, `MARK_STEP` frames per hold of the memory locks
+/// (T323: a device reaches these frames until its mapping's removal is fenced, so they are **pinned** for as long: reclaim never takes one, and
+/// whatever else happens to the VMO the frame stays allocated, `kcore::frame`'s pins). In debug builds the frames are also marked as named by a
+/// device mapping, which the frame database's `dec` asserts is never freed (IO3): the mark stays the check, the pin is the rule.
 fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
-    #[cfg(debug_assertions)]
-    {
-        let mut done = 0u64;
-        while done < pages {
-            let n = (pages.saturating_sub(done)).min(MARK_STEP);
-            e.mem(|m, _| {
-                let f = m.fam(vmo);
-                let (mm, vmos) = (f.mm, f.vmos);
-                let mut buf = [0 as Pfn; MARK_STEP as usize];
-                let Some(out) = buf.get_mut(..usize::try_from(n).unwrap_or(0)) else {
-                    return;
-                };
-                if vmos.io_frames(vmo, first.saturating_add(done), out) {
-                    for &pfn in out.iter() {
-                        if on {
-                            mm.db.io_mark(pfn);
-                        } else {
-                            mm.db.io_unmark(pfn);
-                        }
+    let mut done = 0u64;
+    while done < pages {
+        let n = (pages.saturating_sub(done)).min(MARK_STEP);
+        e.mem(|m, _| {
+            let f = m.fam(vmo);
+            let (mm, vmos) = (f.mm, f.vmos);
+            let mut buf = [0 as Pfn; MARK_STEP as usize];
+            let Some(out) = buf.get_mut(..usize::try_from(n).unwrap_or(0)) else {
+                return;
+            };
+            if vmos.io_frames(vmo, first.saturating_add(done), out) {
+                for &pfn in out.iter() {
+                    if on {
+                        // (a pin fails only for a free frame, which a DMA VMO's never is while it is mapped, or at 2^32 references of one frame, which the
+                        // quotas on objects and mappings keep out of reach (M3): there is nothing to undo for the caller)
+                        let pinned = mm.db.pin(pfn);
+                        debug_assert!(pinned.is_ok(), "a DMA VMO's frame is allocated");
+                        #[cfg(debug_assertions)]
+                        mm.db.io_mark(pfn);
+                    } else {
+                        #[cfg(debug_assertions)]
+                        mm.db.io_unmark(pfn);
+                        // (the VMO's hold, dropped after this, keeps the frame: the pin's reference is never the last)
+                        let unpinned = mm.db.unpin(pfn);
+                        debug_assert_eq!(
+                            unpinned,
+                            Ok(false),
+                            "a DMA VMO's frame outlives its mapping"
+                        );
                     }
                 }
-            });
-            done = done.saturating_add(n);
-            if done < pages {
-                e.relax(); // (between steps, with no lock held: OD168)
             }
+        });
+        done = done.saturating_add(n);
+        if done < pages {
+            e.relax(); // (between steps, with no lock held: OD168)
         }
     }
 }
@@ -738,7 +748,7 @@ fn map_in<E: IoEnv>(
     } else {
         Access::Read
     };
-    // the hold is taken: the frames are marked before any leaf names them (debug builds), and the record is made with no lock held
+    // the hold is taken: the frames are pinned before any leaf names them (and marked, in debug builds), and the record is made with no lock held
     mark(e, vmo, first, pages, true);
     let Some(rec) = Record::new(vmo, first, pages, acc) else {
         undo_hold(e, (vmo, first, pages), charge);

@@ -150,7 +150,7 @@ impl W {
         let want = self
             .expected_pick(self.hand)
             .or_else(|| self.expected_pick(0));
-        let pick = self.vmos.reclaim_scan();
+        let pick = self.vmos.reclaim_scan(&mut |_| false);
         let Some((aged, run, next)) = want else {
             assert!(
                 pick.is_none(),
@@ -222,7 +222,7 @@ impl W {
             let mut out = [0u64; 64];
             let st = self
                 .vmos
-                .range_step(&mut self.jobs, self.pv, &mut out)
+                .range_step(&mut self.jobs, self.pv, &mut out, &|_| false)
                 .unwrap();
             self.a
                 .unmap_vmo_pages(&mut self.mm, self.pv, st.lo, st.next - st.lo);

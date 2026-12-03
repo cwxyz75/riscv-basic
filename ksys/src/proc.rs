@@ -291,7 +291,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
-        VmoError::HasChildren | VmoError::Unclean => Status::BadState,
+        VmoError::HasChildren | VmoError::Unclean | VmoError::Swapped => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::Busy => Status::ShouldWait,
@@ -462,10 +462,11 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
     b: &mut RangeBatch,
 ) -> Result<(), Status> {
     let f = c.mem.fam(call.id);
-    let (vmos, jobs) = (f.vmos, f.jobs);
+    let (vmos, jobs, mm) = (f.vmos, f.jobs, &*f.mm);
     b.clear();
+    // (T323: a page whose frame is pinned stays: the pin is another's claim on it)
     let st = vmos
-        .range_step(jobs, call.id, &mut b.frames)
+        .range_step(jobs, call.id, &mut b.frames, &|p| mm.db.is_pinned(p))
         .map_err(range_status)?;
     (b.lo, b.next, b.n, b.done, b.err) = (st.lo, st.next, st.n, st.done, st.err);
     b.bound = vmos.max_mapper(call.id);
@@ -1692,6 +1693,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::RESOURCE_ROOT => resource_root(c),
         nr::DEBUG_ROOT => debug_root(c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
+        nr::RESOURCE_SWAP => resource_swap(a, c),
         nr::JOB_ROOT => job_root(c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
@@ -1716,6 +1718,7 @@ pub fn call_holds_no_space(n: usize) -> bool {
             | nr::RESOURCE_ROOT
             | nr::DEBUG_ROOT
             | nr::MEMORY_PRESSURE_CREATE
+            | nr::RESOURCE_SWAP
             | nr::PROCESS_CLONE_HANDLES
             | nr::PROCESS_INFO
             | nr::THREAD_INFO
@@ -2824,6 +2827,36 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
         objs,
         &mut caller.handles,
         level,
+        &mut ipc::Quota {
+            jobs,
+            job: Some(job),
+        },
+    )
+    .map(|h| (Some(h.0), None))
+}
+
+/// `proc_call`'s `nr::RESOURCE_SWAP` (T323, OD253; a frame of its own: KT13): the swap resource, a child of the root resource, for a holder of the root resource
+/// (MANAGE): the handle carries `Rights::RESOURCE`. BAD_HANDLE, WRONG_TYPE (not the root resource), ACCESS_DENIED (no MANAGE) from the handle; QUOTA or
+/// NO_MEMORY as any object's creation; nothing changes on an error.
+#[inline(never)]
+fn resource_swap<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let PCtx {
+        objs,
+        procs,
+        me,
+        mem,
+        ..
+    } = c;
+    let jobs = mem.jobs();
+    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
+    ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
+    let job = caller.job;
+    ipc::swap_object_create_in(
+        objs,
+        &mut caller.handles,
         &mut ipc::Quota {
             jobs,
             job: Some(job),

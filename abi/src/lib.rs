@@ -594,6 +594,11 @@ pub mod syscall {
         DEBUG_ROOT = 114,
         /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
         MEMORY_PRESSURE_CREATE = 89,
+        /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
+        /// job's NONPAGED flag, and later to register a swap area; needs the root resource with MANAGE.
+        RESOURCE_SWAP = 86,
+        /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `a0` the swap resource (MANAGE), `a1` a job handle with SET_LIMITS.
+        JOB_SET_NONPAGED = 87,
         /// Choose how a wake picks a hart (PM4): `a0` the root resource (MANAGE), `a1` the policy, 0 spread or 1 pack.
         SYSTEM_SET_PLACEMENT = 115,
         /// Take a hart out of the scheduler or bring it back (PM1): `a0` the root resource (MANAGE), `a1` the hart's index, `a2` 1 online or 0 offline.

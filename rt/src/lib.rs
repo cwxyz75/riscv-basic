@@ -525,6 +525,14 @@ pub mod sys {
     pub fn resource_root() -> Ret {
         syscall(RESOURCE_ROOT, [0; 6])
     }
+    /// `resource_swap(resource)`: the swap resource, derived from the root resource (MANAGE) (T323, OD253).
+    pub fn resource_swap(resource: u64) -> Ret {
+        syscall(RESOURCE_SWAP, [resource as usize, 0, 0, 0, 0, 0])
+    }
+    /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `swap` is the swap resource, `job` a job handle with SET_LIMITS.
+    pub fn job_set_nonpaged(swap: u64, job: u64) -> Ret {
+        syscall(JOB_SET_NONPAGED, [swap as usize, job as usize, 0, 0, 0, 0])
+    }
     pub fn vmo_create_physical(resource: u64, pa: u64, bytes: u64) -> Ret {
         syscall(
             VMO_CREATE_PHYSICAL,

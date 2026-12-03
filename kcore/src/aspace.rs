@@ -96,6 +96,10 @@ pub enum FaultError {
     NeedPager(PagerNeed),
     /// The page is of a RESERVE VMO and has not been committed (`vmo_commit`): a program bug, not an exhausted machine (OD192 point 3). Ends the process.
     Uncommitted,
+    /// The page is out on swap (T323, KERNEL-V1-SPEC 4.3 as amended 2026-12-01) and is not read back by this fault: with no swap pager to answer for the
+    /// slot (none attached, or it has died) the access fails as a pager's death fails one (4.4's shape), never as a zero page and never by taking a
+    /// frame for the page: the slot is the page's only copy. A kernel copy reports INVALID_ARGS; a thread's access ends the process.
+    Swapped,
 }
 
 /// A page of a pager's VMO that nobody has supplied (MM9): which pager to ask, the VMO it made (the root of the family the access went through)
@@ -362,6 +366,9 @@ pub enum VmoError {
     ReadOnly,
     /// A decommit of a pager's VMO kept pages that are dirty or in transit (T317); the clean ones went: BAD_STATE.
     Unclean,
+    /// The page is out on swap (T323): an access the kernel makes for the caller (`vmo_read`, `vmo_write`, `vmo_commit`) cannot go on without a frame for
+    /// it, and the slot is the page's only copy, so nothing is made in its place and nothing reads as zeros: BAD_STATE.
+    Swapped,
 }
 
 /// A chain of children is at most this deep (KERNEL-V1-SPEC 4.3).
@@ -374,6 +381,8 @@ enum Hit {
     Frame(Pfn, bool),
     /// An explicit hole: the page reads as zeros.
     Zero,
+    /// The page is out on swap (T323): it exists, has no frame, and is not zero.
+    Swapped,
 }
 
 /// How a child sees its source (`Vmos::child_prepare`).
@@ -648,6 +657,16 @@ impl Vmo {
         page: u64,
         raw: Option<Pfn>,
     ) -> Result<(), abi::status::Status> {
+        self.put_entry(jobs, page, raw.map_or(Entry::Hole, Entry::Frame))
+    }
+
+    /// `put` for any entry: a frame, a hole or (T323) a swap slot, which a merge moves with its page (a slot is a page's only copy).
+    fn put_entry(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        page: u64,
+        entry: Entry,
+    ) -> Result<(), abi::status::Status> {
         let new_leaf = self.index_charged() && !self.committed.has_leaf(page);
         let charge = new_leaf && self.committed.leaf_count() as u64 >= self.leaf_floor;
         if charge {
@@ -655,9 +674,10 @@ impl Vmo {
                 .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
                 .map_err(|e| e.status())?;
         }
-        let insert = |m: &mut PageMap| match raw {
-            Some(pfn) => m.insert(page, pfn),
-            None => m.insert_hole(page),
+        let insert = |m: &mut PageMap| match entry {
+            Entry::Frame(pfn) => m.insert(page, pfn),
+            Entry::Swap(slot) => m.insert_swap(page, slot),
+            _ => m.insert_hole(page),
         };
         // (a leaf below the floor was paid for when the node was made: the heap's frames for it are the promise's, OD228)
         let r = if new_leaf && !charge {
@@ -729,15 +749,26 @@ impl Vmo {
         mut at: u64,
         stop: u64,
         out: &mut [Pfn],
-    ) -> (u64, usize, Option<VmoError>) {
+        pinned: Option<&dyn Fn(Pfn) -> bool>,
+    ) -> (u64, usize, Option<VmoError>, u64) {
+        let (lo, mut kept) = (at, 0u64);
         let stop = stop.min(at.saturating_add(out.len() as u64));
         let mut n = 0usize;
         while at < stop {
+            // (T323: a decommit does not take a page whose frame is pinned: the page stays where it is, its mappings go and come back at the next touch)
+            if pinned.is_some_and(|p| self.committed.get(at).is_some_and(p)) {
+                self.kept = true;
+                // (the page is still committed: the step's credit must not count it, so its bit goes in the mask the caller clears from what was shown)
+                kept |= 1u64.checked_shl(at.saturating_sub(lo) as u32).unwrap_or(0);
+                at = at.saturating_add(1);
+                continue;
+            }
             if self.committed.entry(at) == Entry::None {
                 if let Err(e) = self.put(jobs, at, None) {
-                    return (at, n, Some(VmoError::from_status(e)));
+                    return (at, n, Some(VmoError::from_status(e)), kept);
                 }
             }
+
             if let Some(pfn) = self.committed.make_hole(at) {
                 if let Some(slot) = out.get_mut(n) {
                     *slot = pfn;
@@ -746,7 +777,7 @@ impl Vmo {
             }
             at = at.saturating_add(1);
         }
-        (at, n, None)
+        (at, n, None, kept)
     }
 
     /// A step of `Vmos::range_step` outside the window the VMO inherits: the entries from `at` on (up to `end`, `RANGE_SPAN` pages and
@@ -759,17 +790,19 @@ impl Vmo {
         end: u64,
         out: &mut [Pfn],
         keep_unclean: bool,
-    ) -> (u64, usize) {
+        pinned: Option<&dyn Fn(Pfn) -> bool>,
+    ) -> (u64, usize, u64) {
         let mut n = 0usize;
+        let mut swaps = 0u64;
         let mut entries = 0usize;
         // (a step covers at most `RANGE_SPAN` pages: the scan of the mappings' page tables in part B is bounded by it, and so is what B clears)
         let limit = end.min(at.saturating_add(RANGE_SPAN));
         while at < limit && entries < out.len() {
             let Some((pg, _)) = self.committed.next_entry_at_or_after(at) else {
-                return (limit, n);
+                return (limit, n, swaps);
             };
             if pg >= limit {
-                return (limit, n);
+                return (limit, n, swaps);
             }
             // (T317: a decommit does not drop a page nobody has written back; it stays, its mappings go and come back at the next touch)
             if keep_unclean
@@ -782,16 +815,30 @@ impl Vmo {
                 at = pg.saturating_add(1);
                 continue;
             }
-            if let Entry::Frame(pfn) = self.clear_page(jobs, pg) {
-                if let Some(slot) = out.get_mut(n) {
-                    *slot = pfn;
-                    n = n.saturating_add(1);
+            // (T323: nor a page whose frame is pinned: the pin is another's claim on the page where it is; it counts as used, so that the sweep does not
+            // pick it again at once, only to have its mappings taken down for nothing)
+            if pinned.is_some_and(|p| self.committed.get(pg).is_some_and(p)) {
+                self.committed.touch(pg);
+                self.kept = true;
+                at = pg.saturating_add(1);
+                continue;
+            }
+            match self.clear_page(jobs, pg) {
+                Entry::Frame(pfn) => {
+                    if let Some(slot) = out.get_mut(n) {
+                        *slot = pfn;
+                        n = n.saturating_add(1);
+                    }
                 }
+                // (a page out on swap goes with its slot, which is dropped here: T324 gives it back to its pager; the page was committed, so it is
+                // credited like a frame that went, by the count this returns)
+                Entry::Swap(_) => swaps = swaps.saturating_add(1),
+                _ => {}
             }
             entries = entries.saturating_add(1);
             at = pg.saturating_add(1);
         }
-        (at, n)
+        (at, n, swaps)
     }
 
     /// A new frame at `page` (`Vmos::page_make`), in the index. The page is paid for already (the whole size of an ordinary VMO is charged when it is made,
@@ -1467,13 +1514,17 @@ impl Vmos {
                 .saturating_mul(crate::pagemap::LEAF_BYTES),
         );
         jobs.ledger().release(job);
-        committed.drain_pfns(|pfn| {
-            let dropped = mm.db.dec(pfn);
-            debug_assert!(
-                dropped.is_ok(),
-                "a committed page holds the VMO's reference"
-            );
-        });
+        committed.drain_entries(
+            |pfn| {
+                let dropped = mm.db.dec(pfn);
+                debug_assert!(
+                    dropped.is_ok(),
+                    "a committed page holds the VMO's reference"
+                );
+            },
+            // (T324: the swap pager is told here to free the slot of a page that goes with its VMO; nothing writes a slot before then)
+            |_slot| {},
+        );
     }
 
     /// The page index of the VMO in slot `i` (whose id `end_slot` ended); the rest of the VMO is dropped where it is (no copy of it in a frame:
@@ -2279,6 +2330,7 @@ impl Vmos {
             match v.committed.entry(page) {
                 Entry::Frame(pfn) => return Some(Hit::Frame(pfn, own)),
                 Entry::Hole => return Some(Hit::Zero),
+                Entry::Swap(_) => return Some(Hit::Swapped),
                 Entry::None => {}
             }
             let link = v.parent?;
@@ -2343,6 +2395,50 @@ impl Vmos {
         self.need.take()
     }
 
+    /// The frame VMO `id` itself holds for `page` (not one an ancestor shows): what a holder that pins a page (the write-out path, T324) takes the pin on, under
+    /// the family's lock, so the page and its pin cannot part. `None` when the VMO is gone or has no frame there.
+    pub fn own_frame(&self, id: u64, page: u64) -> Option<Pfn> {
+        self.vmo(id)?.committed.get(page)
+    }
+
+    /// The page's frame goes out to swap slot `slot` (T323): its entry becomes the slot (the VMO's charge for the page stays: a page out on swap is still
+    /// committed) and the frame is returned for the caller to free once the write is acknowledged and every translation of it has been shot down (the
+    /// swap-out path of T324, under the family's lock). `None`, and nothing changed, when the VMO or the page's own frame is not there, the frame is **pinned**
+    /// (`pinned`: a pinned frame is never written out, PIN1), the page is dirty or in transit (a pager's page goes by its writeback), or the slot number
+    /// is not one the index can hold. Never allocates.
+    pub fn swap_out_page(
+        &mut self,
+        id: u64,
+        page: u64,
+        slot: u64,
+        pinned: &dyn Fn(Pfn) -> bool,
+    ) -> Option<Pfn> {
+        let v = Self::vmo_in(&mut self.slots, id)?;
+        // (only the pages of a plain VMO's own index: a DMA VMO's frames are fixed, a LARGE VMO's block goes whole, and a VMO in the middle of a
+        // decommit, a supply or a copy is not stable)
+        if v.kind != VmoKind::Plain || v.large || v.busy.is_some() || v.supplying {
+            return None;
+        }
+        let pfn = v.committed.get(page)?;
+        if pinned(pfn)
+            || matches!(
+                v.committed.state(page),
+                Some(PageState::Dirty | PageState::Transit)
+            )
+        {
+            return None;
+        }
+        v.committed.swap_out(page, slot)
+    }
+
+    /// The page out on swap at a slot comes back in a frame (T323): the slot it held is returned (the caller frees it). `None`, and nothing changed, when
+    /// the page is not out on swap.
+    pub fn swap_in_page(&mut self, id: u64, page: u64, pfn: Pfn) -> Option<u64> {
+        Self::vmo_in(&mut self.slots, id)?
+            .committed
+            .swap_in(page, pfn)
+    }
+
     /// The state of `page` of the pager's VMO `id` (T317): `None` when the VMO is not a pager's, or the page has no frame.
     pub fn page_state(&self, id: u64, page: u64) -> Option<PageState> {
         let v = self.vmo(id).filter(|v| v.pager.is_some())?;
@@ -2377,7 +2473,7 @@ impl Vmos {
                 return;
             }
             match v.committed.entry(page) {
-                Entry::Frame(_) | Entry::Hole => return,
+                Entry::Frame(_) | Entry::Hole | Entry::Swap(_) => return,
                 Entry::None => {}
             }
             let Some(link) = v.parent else {
@@ -2415,7 +2511,9 @@ impl Vmos {
     /// child or a node that is not a pager's. `None` when the sweep has been round the family and found no clean page (nothing is due then).
     /// **Nothing is dropped here**: the caller drops the run with the decommit's steps (`range_begin` and on), which skip a page that went dirty
     /// meanwhile.
-    pub fn reclaim_scan(&mut self) -> Option<ReclaimPick> {
+    ///
+    /// `nonpaged` says whether a job is NONPAGED (T323, `Jobs::is_nonpaged`): no page of a VMO charged to one is ever chosen.
+    pub fn reclaim_scan(&mut self, nonpaged: &mut dyn FnMut(JobId) -> bool) -> Option<ReclaimPick> {
         let n = self.slots.len();
         let (mut i, mut page) = (self.rc_slot, self.rc_page);
         for _ in 0..=n {
@@ -2426,7 +2524,7 @@ impl Vmos {
             let eligible = self.slots.get(i).and_then(|s| {
                 s.vmo
                     .as_ref()
-                    .filter(|v| Self::reclaimable(v))
+                    .filter(|v| Self::reclaimable(v) && !nonpaged(v.job))
                     .map(|_| s.gen)
             });
             if let Some(gen) = eligible {
@@ -2810,7 +2908,10 @@ impl Vmos {
         let (mut taken, mut done) = (0u64, 0u64);
         for (i, &pfn) in frames.iter().enumerate() {
             let page = dpage + i as u64;
-            if self.vmo(dst).is_some_and(|v| v.committed.contains(page)) {
+            // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
+            if self.vmo(dst).is_some_and(|v| {
+                v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
+            }) {
                 done += 1; // (already supplied: the waiter is served as well, and the source keeps its page)
                 continue;
             }
@@ -3055,7 +3156,10 @@ impl Vmos {
         // (and one page for each frame it takes over from the source)
         let hidden_frames = match mode {
             ChildMode::Snapshot if !reuse => {
-                self.vmo(source).map_or(0, |v| v.committed.len() as u64)
+                // (a page out on swap is still committed: the node is charged for it as for a frame)
+                self.vmo(source).map_or(0, |v| {
+                    (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64)
+                })
             }
             _ => 0,
         };
@@ -3349,7 +3453,7 @@ impl Vmos {
         let Some(v) = self.vmo(source) else {
             return 0;
         };
-        let held = v.committed.len() as u64;
+        let held = (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64);
         if held > paid {
             // (the node's frames are all charged: the shortfall now, which fits unless the job's limit was reached since the prepare)
             let extra = held.saturating_sub(paid);
@@ -3450,7 +3554,8 @@ impl Vmos {
     ) -> bool {
         let q = pg.checked_sub(off_c).filter(|&q| q < c_inherit);
         let mut transferred = false;
-        // (a frame the child cannot see goes back; the charge stays where it was: nobody was charged for the hidden node's pages but their owners)
+        // (a frame the child cannot see goes back; the charge stays where it was: nobody was charged for the hidden node's pages but their owners. A swap slot
+        // that goes the same way is dropped with the page: T324 gives it back to its pager at this place, `Vmos::swap_out_page`'s counterpart)
         let drop_frame = |mm: &mut Mm<M>, _jobs: &mut dyn JobsAt| {
             if let Entry::Frame(pfn) = entry {
                 mm.db.dec(pfn).ok();
@@ -3466,7 +3571,7 @@ impl Vmos {
                     drop_frame(mm, jobs);
                 } else {
                     let moved = match entry {
-                        Entry::Frame(pfn) => cvm.put(jobs, q, Some(pfn)),
+                        Entry::Frame(_) | Entry::Swap(_) => cvm.put_entry(jobs, q, entry),
                         _ => cvm.put(jobs, q, None),
                     };
                     if moved.is_err() {
@@ -3474,7 +3579,9 @@ impl Vmos {
                     }
                     // (a frame that moves into a hidden node takes its page with it: that node is charged for the frames it holds; so is a
                     // read-only child, which paid nothing for its size, OD213 (9))
-                    if (cvm.hidden || cvm.read_only) && matches!(entry, Entry::Frame(_)) {
+                    if (cvm.hidden || cvm.read_only)
+                        && matches!(entry, Entry::Frame(_) | Entry::Swap(_))
+                    {
                         cvm.charge = cvm.charge.saturating_add(1);
                         transferred = true;
                     }
@@ -3484,7 +3591,8 @@ impl Vmos {
         }
         if let Some(pvm) = Self::vmo_in(&mut self.slots, p) {
             pvm.clear_page(jobs, pg);
-            if matches!(entry, Entry::Frame(_)) {
+            // (a page out on swap is still committed: its charge moves like a frame's)
+            if matches!(entry, Entry::Frame(_) | Entry::Swap(_)) {
                 // (the frame is the child's now, or gone: the hidden node's page for it goes back, or passes to a hidden child with it)
                 pvm.charge = pvm.charge.saturating_sub(1);
                 if !transferred {
@@ -3954,13 +4062,18 @@ impl Vmos {
             let Some((pg, _)) = d.committed.next_entry_at_or_after(0) else {
                 break;
             };
-            if let Entry::Frame(pfn) = d.committed.clear(pg) {
-                let dropped = mm.db.dec(pfn);
-                debug_assert!(
-                    dropped.is_ok(),
-                    "a committed page holds the VMO's reference"
-                );
-                freed += 1;
+            match d.committed.clear(pg) {
+                Entry::Frame(pfn) => {
+                    let dropped = mm.db.dec(pfn);
+                    debug_assert!(
+                        dropped.is_ok(),
+                        "a committed page holds the VMO's reference"
+                    );
+                    freed += 1;
+                }
+                // (T324: the swap pager is told here to free the slot; nothing writes one before then)
+                Entry::Swap(_) => {}
+                _ => {}
             }
             n += 1;
         }
@@ -4088,12 +4201,17 @@ impl Vmos {
         if len > 0 {
             let mut page = offset / PAGE_SIZE;
             while page * PAGE_SIZE < end {
-                if self.lookup_hit(id, page).is_none() {
-                    if let Some(need) = self.pager_need(id, page) {
-                        self.need = Some(need);
-                        self.flag(&PAGER_NEED_PENDING, true);
-                        return Err(VmoError::NeedPager);
+                match self.lookup_hit(id, page) {
+                    // (T323) out on swap: nothing reads it back for this copy, and it is not zeros either
+                    Some(Hit::Swapped) => return Err(VmoError::Swapped),
+                    None => {
+                        if let Some(need) = self.pager_need(id, page) {
+                            self.need = Some(need);
+                            self.flag(&PAGER_NEED_PENDING, true);
+                            return Err(VmoError::NeedPager);
+                        }
                     }
+                    _ => {}
                 }
                 page += 1;
             }
@@ -4267,6 +4385,7 @@ impl Vmos {
                 .is_some_and(|v| v.committed.entry(page) == Entry::Hole);
             self.write_page(mm, jobs, id, page).map_err(|e| match e {
                 FaultError::Quota => VmoError::Quota,
+                FaultError::Swapped => VmoError::Swapped,
                 _ => VmoError::NoMemory,
             })?;
             done.push((page, was_hole));
@@ -4342,6 +4461,8 @@ impl Vmos {
                     continue;
                 }
                 Some(Hit::Frame(..)) => {}
+                // (T323) out on swap: the slot is the page's only copy, and a RESERVE VMO's page that is out on swap was committed
+                Some(Hit::Swapped) => return Err(VmoError::Swapped),
                 // (OD192 point 3) a RESERVE page nobody committed is not there to be written
                 _ if reserve => return Err(VmoError::NotCommitted),
                 // (MM9) a page nobody has, in a family with a pager: asked for, not zero
@@ -4435,6 +4556,7 @@ impl Vmos {
                     return Err(match e {
                         FaultError::NeedPager(_) => VmoError::NeedPager,
                         FaultError::Quota => VmoError::Quota,
+                        FaultError::Swapped => VmoError::Swapped,
                         _ => VmoError::NoMemory,
                     });
                 }
@@ -4489,7 +4611,7 @@ impl Vmos {
         // (a RESERVE VMO: the pages nobody shows a frame for are the ones committed now; one that is inherited is committed already)
         let fresh = if vmo.reserve {
             (first..end)
-                .filter(|&p| !matches!(self.lookup_hit(id, p), Some(Hit::Frame(..))))
+                .filter(|&p| !matches!(self.lookup_hit(id, p), Some(Hit::Frame(..) | Hit::Swapped)))
                 .count() as u64
         } else {
             0
@@ -4557,9 +4679,14 @@ impl Vmos {
             return true;
         }
         if vmo.reserve && vmo.parent.is_some() {
-            return (first..end).all(|p| matches!(self.lookup_hit(id, p), Some(Hit::Frame(..))));
+            return (first..end)
+                .all(|p| matches!(self.lookup_hit(id, p), Some(Hit::Frame(..) | Hit::Swapped)));
         }
-        vmo.committed.count_frames_in(first, end) == pages
+        // (a page out on swap is committed: it is charged and its slot is its copy, T323)
+        vmo.committed
+            .count_frames_in(first, end)
+            .saturating_add(vmo.committed.count_swapped_in(first, end))
+            == pages
         // (leaves, not pages: a 2 GiB VMO costs what it holds)
     }
 
@@ -4799,6 +4926,7 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         out: &mut [Pfn],
+        pinned: &dyn Fn(Pfn) -> bool,
     ) -> Result<RangeStep, VmoError> {
         // (at most 64 pages a step: the mask below says which of them a RESERVE VMO had committed)
         let out_len = out.len().min(64);
@@ -4816,13 +4944,13 @@ impl Vmos {
         let (shown, was) = self.step_view(
             id,
             (lo, end, inherit),
-            (reserve && windowed, out_len as u64),
+            (reserve && windowed, out_len as u64, reserve && !windowed),
         );
         let (at, n, err) = self.step_take_credit(
             jobs,
             id,
             (lo, end, inherit),
-            (windowed, out),
+            (windowed, out, pinned),
             (reserve, shown, was),
         )?;
         let done = err.is_none() && at >= end;
@@ -4844,19 +4972,21 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         at: (u64, u64, u64),
-        how: (bool, &mut [Pfn]),
+        how: (bool, &mut [Pfn], &dyn Fn(Pfn) -> bool),
         credit: (bool, u64, Option<u64>),
     ) -> Result<(u64, usize, Option<VmoError>), VmoError> {
         let (lo, windowed) = (at.0, how.0);
-        let (next, n, err, tracked) = self.step_take(jobs, id, at, how)?;
+        let (next, n, err, tracked, kept) = self.step_take(jobs, id, at, how)?;
         if tracked {
             let (reserve, shown, was) = credit;
-            self.credit_step(
-                jobs,
-                id,
-                (lo, next, n as u64),
-                (reserve, windowed, shown, was),
-            );
+            // (pages the step kept because their frames are pinned are still committed: nothing is given back for them)
+            // (outside the window `kept` counts the swap slots the step cleared: each was a committed page that goes, as a frame does)
+            let (gone, shown) = if windowed {
+                (n as u64, shown & !kept)
+            } else {
+                ((n as u64).saturating_add(kept), shown)
+            };
+            self.credit_step(jobs, id, (lo, next, gone), (reserve, windowed, shown, was));
         }
         Ok((next, n, err))
     }
@@ -4868,33 +4998,78 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         at: (u64, u64, u64),
-        how: (bool, &mut [Pfn]),
-    ) -> Result<(u64, usize, Option<VmoError>, bool), VmoError> {
-        let ((lo, end, inherit), (windowed, out)) = (at, how);
+        how: (bool, &mut [Pfn], &dyn Fn(Pfn) -> bool),
+    ) -> Result<(u64, usize, Option<VmoError>, bool, u64), VmoError> {
+        let ((lo, end, inherit), (windowed, out, pinned)) = (at, how);
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-        let (at, n, err) = if windowed {
-            v.hole_step(jobs, lo, end.min(inherit), out)
+        // (a decommit, not a shrink, keeps the pages whose frames are pinned, T323; a shrink takes them: the pin holds the frame, not the page)
+        let pinned = v.restore.is_none().then_some(pinned);
+        let (at, n, err, kept) = if windowed {
+            v.hole_step(jobs, lo, end.min(inherit), out, pinned)
         } else {
             // (a pager's VMO that is decommitted, not shrunk, keeps the pages that are not written back, T317)
             let keep = v.pager.is_some() && v.restore.is_none();
-            let (at, n) = v.clear_step(jobs, lo, end, out, keep);
-            (at, n, None)
+            let (at, n, swaps) = v.clear_step(jobs, lo, end, out, keep, pinned);
+            (at, n, None, swaps)
         };
         v.busy = Some((at, end));
-        Ok((at, n, err, v.tracked()))
+        Ok((at, n, err, v.tracked(), kept))
     }
 
     /// What a step of VMO `id` must see before it changes anything: the mask of the pages of the window that show a frame (when `masked`), and the window
     /// a shrink has cut (`restore`). `at` is (the cursor, the end of the range, the window the VMO inherits now).
     #[inline(never)]
-    fn step_view(&self, id: u64, at: (u64, u64, u64), mask: (bool, u64)) -> (u64, Option<u64>) {
+    fn step_view(
+        &self,
+        id: u64,
+        at: (u64, u64, u64),
+        mask: (bool, u64, bool),
+    ) -> (u64, Option<u64>) {
         let (lo, end, inherit) = at;
+        let was = self.vmo(id).and_then(|v| v.restore).map(|(_, i)| i);
         let shown = if mask.0 {
             self.shown_mask(id, lo, end.min(inherit).min(lo.saturating_add(mask.1)))
+        } else if let (true, Some(w)) = (mask.2, was) {
+            // (outside the window of a shrunk RESERVE VMO: the pages the step is about to clear that hold a frame of the VMO's own and also show one of an ancestor's
+            // are one charged page each, which `credit_step` would count twice, once as the VMO's own and once as inherited: their number goes in `shown`)
+            self.shadowing_own(id, lo, end, mask.1, w)
         } else {
             0
         };
-        (shown, self.vmo(id).and_then(|v| v.restore).map(|(_, i)| i))
+        (shown, was)
+    }
+
+    /// How many of the first `entries` index entries of VMO `id` from `lo` (below `end`, within one step's span) are a frame or a swap slot of its own on a
+    /// page below `was` that an ancestor shows a frame for too (the entries `clear_step` clears next).
+    #[inline(never)]
+    fn shadowing_own(&self, id: u64, lo: u64, end: u64, entries: u64, was: u64) -> u64 {
+        let Some(v) = self.vmo(id) else { return 0 };
+        let Some(link) = v.parent else { return 0 };
+        let limit = end.min(lo.saturating_add(RANGE_SPAN));
+        let (mut at, mut seen, mut n) = (lo, 0u64, 0u64);
+        while at < limit && seen < entries {
+            let Some((pg, e)) = v.committed.next_entry_at_or_after(at) else {
+                break;
+            };
+            if pg >= limit {
+                break;
+            }
+            seen = seen.saturating_add(1);
+            at = pg.saturating_add(1);
+            let own = matches!(e, Entry::Frame(_) | Entry::Swap(_));
+            if own && pg < was {
+                let up = pg.checked_add(link.offset);
+                if up.is_some_and(|u| {
+                    matches!(
+                        self.lookup_hit_inh(link.id, u, None),
+                        Some(Hit::Frame(..) | Hit::Swapped)
+                    )
+                }) {
+                    n = n.saturating_add(1);
+                }
+            }
+        }
+        n
     }
 
     /// The charge a step of a RESERVE or pager VMO gives back: one page for each page it had committed (`shown`: the mask of the window, `was`: the
@@ -4915,7 +5090,10 @@ impl Vmos {
         };
         if reserve && !windowed {
             if let Some(w) = was {
-                gave = gave.saturating_add(self.inherited_shown(id, lo, at.min(w), w));
+                // (`shown` is the number of pages counted in both: see `step_view`)
+                gave = gave
+                    .saturating_add(self.inherited_shown(id, lo, at.min(w), w))
+                    .saturating_sub(shown);
             }
         }
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
@@ -4928,10 +5106,14 @@ impl Vmos {
     fn inherited_shown(&self, id: u64, lo: u64, stop: u64, was: u64) -> u64 {
         (lo..stop)
             .filter(|&pg| {
-                matches!(
-                    self.lookup_hit_inh(id, pg, Some(was)),
-                    Some(Hit::Frame(_, false))
-                )
+                match self.lookup_hit_inh(id, pg, Some(was)) {
+                    Some(Hit::Frame(_, false)) => true,
+                    // (an ancestor's page that is out on swap: the VMO's own entry is not the slot)
+                    Some(Hit::Swapped) => self
+                        .vmo(id)
+                        .is_some_and(|v| !matches!(v.committed.entry(pg), Entry::Swap(_))),
+                    _ => false,
+                }
             })
             .count() as u64
     }
@@ -4941,7 +5123,7 @@ impl Vmos {
     fn shown_mask(&self, id: u64, lo: u64, stop: u64) -> u64 {
         let mut shown = 0u64;
         for (bit, pg) in (lo..stop).enumerate() {
-            if matches!(self.lookup_hit(id, pg), Some(Hit::Frame(..))) {
+            if matches!(self.lookup_hit(id, pg), Some(Hit::Frame(..) | Hit::Swapped)) {
                 shown |= 1u64.checked_shl(bit as u32).unwrap_or(0);
             }
         }
@@ -5066,16 +5248,31 @@ impl Vmos {
         let mut freed = 0u64;
         let mut batch = [0 as Pfn; RANGE_STEP];
         loop {
-            let st = self.range_step(jobs, id, &mut batch)?;
-            let got = batch.get(..st.n).unwrap_or(&[]);
-            self.range_free(mm, got);
-            freed = freed.saturating_add(st.n as u64);
-            if let Some(e) = st.err {
-                return Err(e);
-            }
-            if st.done {
+            let (n, done) = self.range_step_free(mm, jobs, id, &mut batch)?;
+            freed = freed.saturating_add(n as u64);
+            if done {
                 return Ok(freed);
             }
+        }
+    }
+
+    /// One step of `range_steps` and the freeing of what it took, in a frame of its own (KT13: the batch is the caller's, so this frame holds the step's
+    /// result and the pin predicate, not a second buffer): how many frames went, and whether the run is done. A step that failed after taking some still
+    /// frees what it took.
+    #[inline(never)]
+    fn range_step_free<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        batch: &mut [Pfn; RANGE_STEP],
+    ) -> Result<(usize, bool), VmoError> {
+        let st = self.range_step(jobs, id, batch, &|p| mm.db.is_pinned(p))?;
+        let got = batch.get(..st.n).unwrap_or(&[]);
+        self.range_free(mm, got);
+        match st.err {
+            Some(e) => Err(e),
+            None => Ok((st.n, st.done)),
         }
     }
 
@@ -5160,6 +5357,10 @@ impl Vmos {
                 return Ok(PageFound::Done(pfn, own));
             }
         }
+        // (T323) out on swap: never a zero page in its place, and no frame of its own made for it
+        if matches!(hit, Some(Hit::Swapped)) {
+            return Err(FaultError::Swapped);
+        }
         // (OD192 point 3) a page of a RESERVE VMO that has not been committed is not there to be touched: only `vmo_commit` makes one
         if reserve && !commit && !matches!(hit, Some(Hit::Frame(..))) {
             return Err(FaultError::Uncommitted);
@@ -5172,7 +5373,7 @@ impl Vmos {
         }
         // (a hole, or nothing in a VMO that inherits: a read maps the shared zero frame and commits nothing, so that a later change by the
         // parent is seen)
-        if !write && (inherits || hit == Some(Hit::Zero)) {
+        if !write && (inherits || matches!(hit, Some(Hit::Zero))) {
             return self.zero_frame(mm).map(|z| PageFound::Done(z, false));
         }
         // No other node can see the inherited frame: take it over (nothing is allocated or charged; the writer's job already pays for it
@@ -5232,6 +5433,7 @@ impl Vmos {
         }
         Some(match self.lookup_hit(id, page) {
             Some(Hit::Frame(pfn, own)) => Ok((pfn, own)),
+            Some(Hit::Swapped) => Err(FaultError::Swapped),
             None if self.pager_need(id, page).is_some() => match self.post_need(id, page) {
                 Some(need) => Err(FaultError::NeedPager(need)),
                 None => self.zero_frame(mm).map(|z| (z, false)),

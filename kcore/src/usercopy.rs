@@ -72,6 +72,8 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::NeedPager(_) => Status::ShouldWait,
         // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
         FaultError::Uncommitted => Status::InvalidArgs,
+        // (T323) the page is out on swap and nothing here reads it back: the caller's own access would fail (a PAGER failure, 4.4's shape)
+        FaultError::Swapped => Status::InvalidArgs,
     }
 }
 

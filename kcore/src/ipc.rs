@@ -237,6 +237,9 @@ pub enum KObj {
     Debug,
     /// A memory-pressure object (T320): the level signals of the machine's free memory.
     Pressure(PressureObj),
+    /// The swap resource (T323, S6-SPEC amendment 2026-12-01): a child of the root resource, the authority to set a job's NONPAGED flag (and, with the swap
+    /// areas, to register one). Derived from the root resource with `resource_swap`; held by the swap pager and the service that attaches swap areas only.
+    Swap,
 }
 
 impl Object for KObj {
@@ -1311,7 +1314,12 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             crate::pressure::Level::Low => signals::PRESSURE_LOW,
             crate::pressure::Level::Critical => signals::PRESSURE_CRITICAL,
         },
-        KObj::Vmo(_) | KObj::Resource | KObj::Debug | KObj::Exception(_) | KObj::Pager(_) => 0,
+        KObj::Vmo(_)
+        | KObj::Resource
+        | KObj::Debug
+        | KObj::Swap
+        | KObj::Exception(_)
+        | KObj::Pager(_) => 0,
         KObj::Interrupt(i) => {
             if i.fired {
                 signals::INTERRUPT
@@ -2158,6 +2166,39 @@ pub fn resource_object_create_in(
     Ok(table
         .insert(reg, obj, Rights::RESOURCE)
         .expect("room was checked"))
+}
+
+/// The swap resource object, with a handle carrying `Rights::RESOURCE` (T323): derived from the root resource by `resource_swap` (the caller has checked the
+/// root resource with `resource_of`).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn swap_object_create_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    create_room(reg, table, 1)?;
+    q.objects(reg, 1)?;
+    let obj = reg.create_charged(KObj::Swap, q.job);
+    Ok(table
+        .insert(reg, obj, Rights::RESOURCE)
+        .expect("room was checked"))
+}
+
+/// Check that `h` is a swap resource handle with MANAGE (the right to set a job's NONPAGED flag). A root resource is not one: BAD_HANDLE for a handle that
+/// is not there, WRONG_TYPE for any other object (the root resource included: the swap resource is its own, narrower, grant), ACCESS_DENIED without MANAGE.
+pub fn swap_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+    let entry = table.get(h)?;
+    match reg.get(entry.obj) {
+        Some(KObj::Swap) => {
+            if entry.rights.contains(Rights::MANAGE) {
+                Ok(())
+            } else {
+                Err(Status::AccessDenied)
+            }
+        }
+        Some(_) => Err(Status::WrongType),
+        None => Err(Status::BadHandle),
+    }
 }
 
 /// The debug resource object, with a handle carrying `Rights::DEBUG` (HD4).

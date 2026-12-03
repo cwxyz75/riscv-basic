@@ -305,6 +305,23 @@ pub fn start_stack(
         return Err(38);
     }
     let memfsd_job = memfsd_job.a1 as u64;
+    // NONPAGED jobs (T323, OD253): the services that page for the others (the device manager, and the block drivers it starts under `drivers` below)
+    // are never paged themselves. `init`'s line holds the root resource, so only it derives the swap resource; it is made for one mark and closed.
+    let mark_nonpaged = |job: u64| {
+        let swap = sys::resource_swap(powers.resource);
+        if swap.status != 0 {
+            sys::debug_write(b"sessiond: no swap resource: a service job is not NONPAGED\n");
+            return;
+        }
+        let swap = swap.a1 as u64;
+        let marked = sys::job_set_nonpaged(swap, job);
+        sys::handle_close(swap);
+        if marked.status != 0 {
+            sys::debug_write(b"sessiond: could not mark a service job NONPAGED\n");
+        }
+    };
+    // the device manager's own job under the session's (made with the volumes, below): no limits of its own, and NONPAGED (the session's other programs are not)
+    let devmgr_job = core::cell::Cell::new(None::<u64>);
     let start_env = |name: &[u8],
                      roles: Vec<(Role, u32)>,
                      handles: &[u64],
@@ -330,6 +347,8 @@ pub fn start_stack(
         // (the services of a user's session are quiet and its shell is the user's: none holds a debug resource, HD4)
         let job = if name == b"memfsd" {
             memfsd_job
+        } else if let (b"devmgr", Some(j)) = (name, devmgr_job.get()) {
+            j
         } else {
             session
         };
@@ -556,6 +575,12 @@ pub fn start_stack(
             return None;
         }
         let drivers = drivers.a1 as u64;
+        mark_nonpaged(drivers);
+        let dj = sys::job_create(session, &sys::NO_LIMITS);
+        if dj.status == 0 {
+            mark_nonpaged(dj.a1 as u64);
+            devmgr_job.set(Some(dj.a1 as u64));
+        }
         let for_mgr = sys::handle_duplicate(drivers, Rights::MANAGE.0 | Rights::TRANSFER.0);
         sys::handle_close(drivers);
         if for_mgr.status != 0 {
@@ -624,6 +649,10 @@ pub fn start_stack(
             .ok()?;
         Some((reg, sh_reg))
     })();
+    // (devmgr holds its job now, if it started; ours is not needed)
+    if let Some(j) = devmgr_job.take() {
+        sys::handle_close(j);
+    }
     // (the registry holds the scope's listener now, or there is no registry: this one is not needed)
     if let Some((listener, _)) = &scope {
         pending.0.retain(|h| h != listener);
