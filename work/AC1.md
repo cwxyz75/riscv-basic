@@ -46,7 +46,7 @@ already says `init` *receives* the root handles.
 5. **`process_self` stays** (Q4 (a)): self-reference conveys no authority beyond the caller itself. H5 says so.
 6. **Docs, in place.**
    - SYSCALLS.md: the three entries and their table rows go. The device-capabilities paragraph says where the root resource comes from.
-     The ABI version text is fixed (line 272 says 10, line 1646 says 11) and bumped.
+     The ABI version text is fixed (line 272 says 10, line 1646 says 11) and bumped. The major/minor pair is AC1b, the next PR.
    - INVARIANTS: H5 becomes "no syscall consults identity, a path or ambient state to grant access; `process_self` names the
      caller's own process and grants nothing over anything else". J3 loses the `job_root` clause.
    - `syscall-tests.tsv` regenerated (`scripts/syscall_tests.py --write`); `abi_conformance.rs` updated.
@@ -79,6 +79,9 @@ already says `init` *receives* the root handles.
      - **P9 One readiness mechanism.** An object's readiness is its signal word, waited on with `object_wait` or a port. The only
        other blocking calls are the futex calls (a memory word, not an object) and `channel_call` (a request and its reply).
        (C3, C3b, PK1; holds.)
+     - **P10 Versioned by major.minor; a minor is additive.** A program runs only on the same major and a kernel minor at least the
+       one it was built against. It carries the pair in an ELF note, and the loaders refuse a mismatch. (AC1b; status "brought into
+       line by AC1b".)
 8. **Decision log.** An OD entry: the roots by startup message, and the owner's ABI rule of 2026-12-03 (no stubs, numbers may be reused).
 
 **Acceptance, written first.**
@@ -102,9 +105,9 @@ already says `init` *receives* the root handles.
     item (line ~604, "kept in the library as stubs that return NOT_SUPPORTED"); IOMMU-SPEC 4.8 (lines ~345-351, "Two functions are
     such stubs", "never reused") and line ~1001; the S6-SPEC 2026-11-25 amendment (line ~199); NET-SPEC line ~790
     ("`vmo_phys_addr` is a stub").
-  - KERNEL-V1-SPEC section 3: the API design principles P1 to P9 (item 7 (b)), as the contract's end state.
+  - KERNEL-V1-SPEC section 3: the API design principles P1 to P10 (item 7 (b)), as the contract's end state.
 - The SYSCALLS.md section "Design principles" (item 7 (a)) exists, with each principle's status line.
 - KERNEL-V1-SPEC 3.8 ("a debug resource that only the kernel-started process holds") stays true as written; no change.
 
 **Risk.** The boot path of every kernel-started program changes; a missed `crash` case shows up as a red kernel-only boot.
-That is why this PR gets a checkpoint smoke by hand after it merges into the epic. Invariants: H1, H3, H5, J3, HD4. No lock is added.
+The checkpoint smoke by hand after AC1b covers it (the bisect finds which of the two, if it is red). Invariants: H1, H3, H5, J3, HD4. No lock is added.

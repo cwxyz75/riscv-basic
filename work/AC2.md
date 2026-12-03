@@ -7,7 +7,7 @@ horizon: near
 complexity: H
 change_risk: M
 epic: abi-coherence
-blocked_by: [AC1]
+blocked_by: [AC1b]
 refs: [AC0, OD159, T263, H3, OS-ARCHITECTURE, KERNEL-V1-SPEC, S4-SPEC, SCHED-SMP-SPEC, IOMMU-SPEC, S6-SPEC, docs/prompts/abi-coherence.md]
 ---
 

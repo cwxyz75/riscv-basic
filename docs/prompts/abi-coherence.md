@@ -46,6 +46,11 @@ check against. This epic writes each rule down and makes the code follow it, bef
 - **Restart status (Q8 (a)).** RETRY (-16) means "nothing changed, call again now"; SHOULD_WAIT means only "would block" (AC6).
 - **Enforcement (Q9 (a)).** A work class for every call, checked by `check_docs.py`. One suite test per sliced class counts the
   preemption points (a new `debug_stat` selector) and is mutation-checked. The latency-trace soak stays the owner's (AC6).
+- **The ABI version pair (owner, 2026-12-03, "Let's add it to AC1").**
+  - A program runs only on the exact major and a kernel minor at least its built minor. A minor is additive; anything else is a major.
+  - The pair is in an ELF note from one constant. The kernel's loader, `rt::spawn` and `rt_start` refuse a mismatch or a missing note.
+  - Planned as **AC1b**, AC1's second PR. Together they would be about 2000 lines mixing start-up authority with untrusted ELF
+    parsing.
 - **The planner's assumptions were accepted:**
   - the roots travel in the kernel's `rt` startup message;
   - one ABI bump per PR;
@@ -58,20 +63,21 @@ check against. This epic writes each rule down and makes the code follow it, bef
 ## Order, branches and pull requests
 
 `epic/abi-coherence` is cut from `main`. Each child is a feature branch cut from the epic, with its own PR into the epic, squash-merged
-on the feature gate. The order is linear: AC1, AC2, AC3, AC4, AC5, AC6, AC7. Every child touches `abi/`, `rt::sys`, the suite,
+on the feature gate. The order is linear: AC1, AC1b, AC2, AC3, AC4, AC5, AC6, AC7. Every child touches `abi/`, `rt::sys`, the suite,
 `abi_conformance.rs`, `syscall-tests.tsv` and SYSCALLS.md, so they do not run side by side.
 
-**Checkpoint smokes**, started by the manager by hand (`gh workflow run ci.yml --ref epic/abi-coherence`) after **AC1** (the boot
-path of every kernel-started program), **AC2** (the renumbered rights) and **AC4** (every create path's charge). Wait for each
+**Checkpoint smokes**, started by the manager by hand (`gh workflow run ci.yml --ref epic/abi-coherence`) after **AC1b** (the boot
+path of every kernel-started program, AC1, and every program's load, AC1b), **AC2** (the renumbered rights) and **AC4** (every create path's charge). Wait for each
 before the next child.
 
-The epic closes on its green smoke (TESTING rule 7). The manager runs `work.py done` for AC1 to AC7 and AC0 in the closing
+The epic closes on its green smoke (TESTING rule 7). The manager runs `work.py done` for AC1, AC1b, AC2 to AC7 and AC0 in the closing
 commit, then the epic merges into `main` with a merge commit.
 
 ## Rules every child follows
 
 - **The ABI version moves once per PR**, in `abi`, the data page and SYSCALLS.md's two mentions (AC1 fixes their drift: one
-  said 10, the other 11).
+  said 10, the other 11). From AC1b it is a major/minor pair from one constant (`abi::version`), carried by every program in an ELF
+  note. Before the freeze every breaking PR bumps the **major**; a minor bump is strictly additive.
 - **The contract docs change with the code, in place:** SYSCALLS.md, INVARIANTS.md, `syscall-tests.tsv` (regenerate with
   `scripts/syscall_tests.py --write`; every error listed has a test, or `UNTESTED` is a finding to fix) and `abi_conformance.rs`.
 - **One OD entry per child**, in `docs/records/decisions.md`, recording the owner's answer it builds and the engineer's choices
@@ -80,7 +86,7 @@ commit, then the epic merges into `main` with a merge commit.
 - **Spec amendments:** every amendment the children carry is owner-approved (2026-12-03, "All approved"). Each child names
   its amendments as acceptance items and appends them, dated, at the end of the spec, never in the body. Never edit `docs/specs/`
   otherwise.
-- **The design principles** (P1 to P9, AC1): SYSCALLS.md "Design principles" and the KERNEL-V1-SPEC section 3 amendment. Read
+- **The design principles** (P1 to P10, AC1; P10 is AC1b's): SYSCALLS.md "Design principles" and the KERNEL-V1-SPEC section 3 amendment. Read
   them before any change. Each child sets its principle's status line to "holds" in its own PR.
 - **Where tests go** (TESTING rule 8): logic on the host (`kcore`, `ksys`), syscall behaviour in the suite and `abi-conformance`,
   nothing new in QEMU beyond the suite tests the children name. Each new test gets a mutation check once, by hand.
