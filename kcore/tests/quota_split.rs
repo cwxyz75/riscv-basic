@@ -104,10 +104,7 @@ fn objects_the_job_limit_is_quota_and_the_object_cap_no_memory() {
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.objects = 2);
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: Some(j),
-    };
+    let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
     ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap();
     assert_eq!(
         ipc::channel_create_in(&mut reg, &mut table, &mut q).err(),
@@ -120,10 +117,7 @@ fn objects_the_job_limit_is_quota_and_the_object_cap_no_memory() {
     // the machine side: a job with no limit meets the kernel's object cap
     let live = reg.live();
     reg.set_caps(live + 1, 1 << 20);
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: None,
-    };
+    let mut q = Quota::uncharged(&mut jobs);
     ipc::event_create_in(&mut reg, &mut table, &mut q).unwrap();
     assert_eq!(
         ipc::event_create_in(&mut reg, &mut table, &mut q).err(),
@@ -140,10 +134,7 @@ fn kernel_bytes_a_job_without_room_is_quota() {
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.pages = 0);
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: Some(j),
-    };
+    let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
     assert_eq!(
         ipc::event_create_in(&mut reg, &mut table, &mut q).err(),
         Some(Status::Quota)
@@ -158,10 +149,7 @@ fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.ipc_bytes = 100);
     let (a, _b) = {
-        let mut q = Quota {
-            jobs: &mut jobs,
-            job: Some(j),
-        };
+        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
         ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap()
     };
     let send = |reg: &mut Kobjs, table: &mut HandleTable, jobs: &mut Jobs, n: usize| {
@@ -175,10 +163,7 @@ fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
     // the machine side: the system-wide budget is spent while the job has room
     let free_job = job_with(&mut jobs, |_| {});
     let (c, _d) = {
-        let mut q = Quota {
-            jobs: &mut jobs,
-            job: Some(free_job),
-        };
+        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(free_job));
         ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap()
     };
     reg.set_caps(1 << 20, 1);
@@ -194,10 +179,7 @@ fn handles_a_full_table_is_quota() {
     let mut reg = Kobjs::new();
     let mut table = HandleTable::new(2);
     let mut jobs = Jobs::new();
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: None,
-    };
+    let mut q = Quota::uncharged(&mut jobs);
     ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap();
     for e in [
         ipc::channel_create_in(&mut reg, &mut table, &mut q).err(),

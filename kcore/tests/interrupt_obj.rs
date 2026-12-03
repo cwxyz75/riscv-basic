@@ -13,10 +13,7 @@ fn world() -> (Kobjs, HandleTable) {
 
 fn make(reg: &mut Kobjs, t: &mut HandleTable, irq: u32) -> (abi::Handle, kcore::object::ObjId) {
     let mut jobs = Jobs::new();
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: None,
-    };
+    let mut q = Quota::uncharged(&mut jobs);
     interrupt_object_create_in(reg, t, irq, &mut q).unwrap()
 }
 
@@ -89,9 +86,6 @@ fn rights_and_types_are_checked() {
 
 fn resource_object(reg: &mut Kobjs, t: &mut HandleTable) -> abi::Handle {
     let mut jobs = Jobs::new();
-    let mut q = Quota {
-        jobs: &mut jobs,
-        job: None,
-    };
+    let mut q = Quota::uncharged(&mut jobs);
     resource_object_create_in(reg, t, &mut q).unwrap()
 }

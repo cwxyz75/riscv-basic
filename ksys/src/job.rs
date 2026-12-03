@@ -92,21 +92,26 @@ fn job_create<M: PhysMem>(
     let limits = read_limits(c, a[1], a[2])?;
     // (AC4: the new job and its object are charged to the parent, the job the call names; the parent's policy says whether it may have a child: ACCESS_DENIED
     // with nothing charged or made)
-    c.mem
+    let payer = c
+        .mem
         .jobs()
         .admit(parent, abi::deny::JOB)
         .map_err(job_status)?;
-    job_make(c, parent, limits)
+    job_make(c, payer, limits)
 }
 
 /// `job_create` once its limits are read: the job, its scheduling slot, and its object and the caller's handle. A frame of its own (KT13).
 #[inline(never)]
 fn job_make<M: PhysMem>(
     c: &mut Ctx<'_, M>,
-    parent: kcore::job::JobId,
+    payer: kcore::job::Payer,
     limits: Limits,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let id = c.mem.jobs().create(parent, limits).map_err(job_status)?;
+    let id = c
+        .mem
+        .jobs()
+        .create(payer.job(), limits)
+        .map_err(job_status)?;
     c.job_sched.reset(id.index()); // (the slot may have been used before)
     c.job_sched.sync_budgets(c.mem.jobs());
     match ipc::job_object_create(
@@ -114,10 +119,7 @@ fn job_make<M: PhysMem>(
         c.handles,
         id,
         Rights::JOB,
-        &mut ipc::Quota {
-            jobs: c.mem.jobs(),
-            job: Some(parent),
-        },
+        &mut ipc::Quota::new(c.mem.jobs(), payer),
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(x) => {

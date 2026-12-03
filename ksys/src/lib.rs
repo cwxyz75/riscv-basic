@@ -82,7 +82,7 @@ use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, ReadError};
-use kcore::job::{JobId, Jobs};
+use kcore::job::{JobId, Jobs, Payer};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -328,10 +328,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
-    let mut quota = ipc::Quota {
-        jobs: c.jobs,
-        job: Some(payer),
-    };
+    let mut quota = ipc::Quota::new(c.jobs, payer);
     let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
     let r =
         match n {
@@ -349,17 +346,17 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
 
 /// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with
 /// MANAGE or 0 for `own`, the caller's job (`ipc::payer_of`: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the job's effective mask (`Jobs::admit`: ACCESS_DENIED).
-/// Nothing is charged, reserved or made: it is the first of a call's charge checks. Every creating call asks it for its payer.
+/// Nothing is charged, reserved or made: it is the first of a call's charge checks. The [`Payer`] it returns is what the call's charges take (`ipc::Quota::new`,
+/// T329), so a creating call cannot charge without it.
 pub fn payer_admit(
     objs: &Kobjs,
     handles: &HandleTable,
     own: JobId,
     jobs: &Jobs,
     (value, kind): (u64, u64),
-) -> Result<JobId, Status> {
+) -> Result<Payer, Status> {
     let job = ipc::payer_of(objs, handles, own, value)?;
-    jobs.admit(job, kind).map_err(job_status)?;
-    Ok(job)
+    jobs.admit(job, kind).map_err(job_status)
 }
 
 /// A reply whose failure carries only its status (the frames of the calls stay small with a 4-byte error inside: KT13).

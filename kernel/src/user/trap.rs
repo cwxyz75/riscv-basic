@@ -2094,14 +2094,16 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
     else {
         return fail(Status::NotSupported);
     };
-    if let Err(e) = kmem::jobs().jobs().admit(job, abi::deny::VMO) {
-        return fail(ksys::job_status(e));
-    }
+    // (AC4: the job's creation policy, before anything is charged; the VMO's object takes the payer it gives, T329)
+    let payer = match kmem::jobs().jobs().admit(job, abi::deny::VMO) {
+        Ok(p) => p,
+        Err(e) => return fail(ksys::job_status(e)),
+    };
     let id = match dtb_vmo(blob, job) {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    match dtb_object(objs, p, id, job) {
+    match dtb_object(objs, p, id, payer) {
         Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
         Err(e) => fail(e),
     }
@@ -2114,7 +2116,7 @@ fn dtb_object(
     objs: &mut ipc::Kobjs,
     p: &mut ksys::Process,
     id: u64,
-    job: JobId,
+    payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     let rights = Rights(
         Rights::READ.0
@@ -2129,10 +2131,7 @@ fn dtb_object(
         &mut p.handles,
         id,
         rights,
-        &mut ipc::Quota {
-            jobs: mem.jobs(),
-            job: Some(job),
-        },
+        &mut ipc::Quota::new(mem.jobs(), payer),
     );
     if made.is_err() {
         let f = mem.fam(id);
@@ -2188,7 +2187,7 @@ fn interrupt_create_call(
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let (irq, job) = match interrupt_create_check(objs, irq_objs, p, a) {
+    let (irq, payer) = match interrupt_create_check(objs, irq_objs, p, a) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -2197,7 +2196,7 @@ fn interrupt_create_call(
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
     }
-    match with_quota(job, |q| {
+    match with_quota(payer, |q| {
         ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
     }) {
         Ok((hd, obj)) => {
@@ -2224,7 +2223,7 @@ fn interrupt_create_check(
     irq_objs: &[Option<kcore::object::ObjId>],
     p: &ksys::Process,
     a: [u64; 6],
-) -> Result<(u64, JobId), Status> {
+) -> Result<(u64, kcore::job::Payer), Status> {
     ipc::resource_of(objs, &p.handles, Handle(a[0]))?;
     let job = ipc::payer_of(objs, &p.handles, p.job, a[2])?;
     let irq = a[1];
@@ -2239,12 +2238,12 @@ fn interrupt_create_check(
     if owned {
         return Err(Status::BadState);
     }
-    // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before the identity is taken or anything is made)
-    kmem::jobs()
+    // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before the identity is taken or anything is made; the object takes the payer, T329)
+    let payer = kmem::jobs()
         .jobs()
         .admit(job, abi::deny::INTERRUPT)
         .map_err(ksys::job_status)?;
-    Ok((irq, job))
+    Ok((irq, payer))
 }
 
 /// `interrupt_deliver_here(interrupt)` for a wired source: its identity moves to this hart's file (IOMMU-SPEC 8.5; a vector's is the

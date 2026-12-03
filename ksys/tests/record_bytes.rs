@@ -163,10 +163,7 @@ fn a_threads_record_pays_for_what_it_holds() {
         &mut p.handles,
         2,
         false,
-        &mut Quota {
-            jobs: &mut jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     let bytes: Vec<u8> = [CODE, 7, 0x1234, 0, 0, 0, 0, 0]

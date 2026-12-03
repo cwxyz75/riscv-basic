@@ -25,10 +25,7 @@ fn one_of_each(k: &mut Kit) -> Vec<(&'static str, Handle)> {
     let mut out = Vec::new();
     macro_rules! q {
         () => {
-            &mut Quota {
-                jobs: &mut *jobs,
-                job: None,
-            }
+            &mut Quota::uncharged(&mut *jobs)
         };
     }
     let (a, _) = ipc::channel_create_in(reg, t, q!()).unwrap();

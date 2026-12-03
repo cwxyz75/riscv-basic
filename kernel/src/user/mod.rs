@@ -53,15 +53,12 @@ pub static ABI_CONFORMANCE_ELF: &[u8] =
 pub static KFUZZ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfuzz.elf"));
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 
-/// Run `f` with the quota to charge new objects to: `job` (the creating process's, or the root's for the kernel's own objects), over the ledger
-/// with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
+/// Run `f` with the quota to charge new objects to: `payer` (the creating call's, admitted by its job's policy, or an unpoliced payer of the root for the
+/// kernel's own objects), over the ledger with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
 #[track_caller]
-fn with_quota<R>(job: JobId, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
+fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
     let mut held = kmem::jobs();
-    f(&mut ipc::Quota {
-        jobs: held.jobs(),
-        job: Some(job),
-    })
+    f(&mut ipc::Quota::new(held.jobs(), payer))
 }
 
 static mut USER: Option<UserState> = None;

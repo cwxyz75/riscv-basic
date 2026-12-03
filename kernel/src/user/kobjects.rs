@@ -83,10 +83,7 @@ impl KernelEnd {
                 &mut s.objs,
                 &mut s.ktable,
                 id,
-                &mut ipc::Quota {
-                    jobs: jobs_g.jobs(),
-                    job: Some(JobId::ROOT),
-                },
+                &mut ipc::Quota::new(jobs_g.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
             ) {
                 Ok(h) => h,
                 Err(e) => {
@@ -193,7 +190,7 @@ impl Drop for KernelSocket {
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub fn kernel_socket_pair() -> Result<(KernelSocket, Handle), Status> {
     any_state(|s| {
-        let (kernel, user) = with_quota(JobId::ROOT, |q| {
+        let (kernel, user) = with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
             ipc::socket_create_in(&mut s.objs, &mut s.ktable, q)
         })?;
         Ok((KernelSocket { handle: kernel }, user))
@@ -217,10 +214,10 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
             &mut s.objs,
             &mut s.ktable,
             id,
-            &mut ipc::Quota {
-                jobs: kmem::jobs().jobs(),
-                job: Some(JobId::ROOT),
-            },
+            &mut ipc::Quota::new(
+                kmem::jobs().jobs(),
+                kcore::job::Payer::unpoliced(JobId::ROOT),
+            ),
         );
         let h = match made {
             Ok(h) => h,
@@ -301,11 +298,8 @@ impl Roots {
     pub fn make() -> Result<Roots, Status> {
         locked_state(|s| {
             let mut jobs_g = kmem::jobs();
-            let mut q = ipc::Quota {
-                jobs: jobs_g.jobs(),
-                job: Some(JobId::ROOT),
-            };
-            q.jobs.retain(JobId::ROOT);
+            let mut q = ipc::Quota::new(jobs_g.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT));
+            q.jobs().retain(JobId::ROOT);
             let job = match ipc::job_object_create(
                 &mut s.objs,
                 &mut s.ktable,
@@ -315,7 +309,7 @@ impl Roots {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    q.jobs.release(JobId::ROOT);
+                    q.jobs().release(JobId::ROOT);
                     return Err(e);
                 }
             };

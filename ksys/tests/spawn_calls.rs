@@ -101,10 +101,7 @@ fn world() -> W {
         &mut p.handles,
         2,
         false,
-        &mut Quota {
-            jobs: &mut jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     W {
@@ -591,7 +588,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
             jobs.set_limits(who, limited(used + cost - 1, u64::MAX))
                 .unwrap();
             assert_eq!(
-                ksys::charge_thread(&mut jobs, j),
+                ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)),
                 Err(kcore::job::JobError::Exceeded),
                 "round {round}: one byte short (parent: {on_parent})"
             );
@@ -604,7 +601,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         }
         // no thread slot left: nothing else is charged either
         jobs.set_limits(j, limited(u64::MAX, threads)).unwrap();
-        assert!(ksys::charge_thread(&mut jobs, j).is_err());
+        assert!(ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)).is_err());
         assert_eq!(
             state(&jobs, j, parent),
             before,
@@ -615,7 +612,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         let committed = jobs.committed();
         jobs.set_commit_limit(committed + ksys::KSTACK_PAGES - 1);
         assert_eq!(
-            ksys::charge_thread(&mut jobs, j),
+            ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)),
             Err(kcore::job::JobError::NoCommit),
             "round {round}: the commit refuses the stack"
         );
@@ -628,7 +625,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
         // exactly the room: it fits, and takes all of it, in kernel bytes and no pages
         jobs.set_limits(j, limited(bytes + cost, threads + 1))
             .unwrap();
-        ksys::charge_thread(&mut jobs, j).unwrap();
+        ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)).unwrap();
         let (u, p, frames, _): (Usage, Usage, u64, u64) = state(&jobs, j, parent);
         assert_eq!(
             (u.pages, u.threads, u.get(Resource::KernelBytes)),
@@ -646,7 +643,7 @@ fn a_thread_costs_exactly_its_kernel_stack_and_one_slot_all_or_nothing() {
             "round {round}: the stack is the machine's kernel frames"
         );
         assert!(
-            ksys::charge_thread(&mut jobs, j).is_err(),
+            ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)).is_err(),
             "round {round}: the job is full"
         );
         ksys::credit_thread(&mut jobs, j);
@@ -788,7 +785,7 @@ fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
         )
         .unwrap();
     assert!(
-        ksys::charge_thread(&mut jobs, j).is_err(),
+        ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)).is_err(),
         "not room for the record"
     );
     let u = jobs.usage(j).unwrap();
@@ -803,7 +800,7 @@ fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
         "nothing moved"
     );
     jobs.set_limits(j, Limits::UNLIMITED).unwrap();
-    ksys::charge_thread(&mut jobs, j).unwrap();
+    ksys::charge_thread(&mut jobs, kcore::job::Payer::unpoliced(j)).unwrap();
     assert_eq!(
         jobs.usage(j).unwrap().get(Resource::KernelBytes),
         THREAD_RECORD_BYTES + stack

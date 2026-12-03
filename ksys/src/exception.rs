@@ -11,7 +11,7 @@ use kcore::chunkvec::ChunkVec;
 use kcore::fbox::FBox;
 use kcore::handle::Entry;
 use kcore::ipc::{self, ExcLevel, ExceptionObj, KObj, Quota};
-use kcore::job::{JobId, Jobs, Resource};
+use kcore::job::{JobId, Jobs, Payer, Resource};
 use kcore::object::ObjId;
 use kcore::sched::Tid;
 
@@ -237,29 +237,15 @@ fn levels(us: &UserState, jobs: &Jobs, pid: u64, adding: Option<Result<u64, JobI
 }
 
 /// Charge one object (its count and its body) to `job`, with its room promised: all or nothing (QUOTA, NO_MEMORY). The charge holds a use of the job,
-/// as a charged object does.
+/// as a charged object does. It pays for the exception object (and the thread object) the kernel makes when a thread faults, which no creating call
+/// makes: an unpoliced charge (T329, SYSCALLS.md "Creation policies").
 fn pay_object(objs: &mut ipc::Kobjs, jobs: &mut Jobs, job: JobId) -> Result<(), Status> {
-    ipc::settle(objs, jobs);
-    objs.promise()?;
-    if let Err(e) = jobs.charge(job, Resource::Objects, 1) {
-        objs.unpromise();
-        return Err(e.status());
-    }
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, ipc::OBJECT_BYTES) {
-        jobs.credit(job, Resource::Objects, 1);
-        objs.unpromise();
-        return Err(e.status());
-    }
-    jobs.retain(job);
-    Ok(())
+    Quota::new(jobs, Payer::unpoliced(job)).pay_promised(objs)
 }
 
 /// Give back what `pay_object` took.
 fn unpay_object(objs: &mut ipc::Kobjs, jobs: &mut Jobs, job: JobId) {
-    objs.unpromise();
-    jobs.credit(job, Resource::Objects, 1);
-    jobs.credit(job, Resource::KernelBytes, ipc::OBJECT_BYTES);
-    jobs.release(job);
+    ipc::unpay_promised(objs, jobs, job);
 }
 
 /// Make the room of a thread of process `pid` (see `ExcRoom`), as deep as the levels that cover it now, with a thread object to make when it is
@@ -518,10 +504,7 @@ fn refill_handle(
                 objs,
                 ktable,
                 t.pid,
-                &mut Quota {
-                    jobs,
-                    job: Some(room.job),
-                },
+                &mut Quota::new(jobs, Payer::unpoliced(room.job)),
             ) {
                 ipc::thread_set_tid(objs, o, tid);
                 room.th = Some(h);
@@ -795,12 +778,14 @@ pub fn exception_channel(
     target: Target,
 ) -> Result<u64, Status> {
     let (existing, job, pid_or_job) = exc_target(us, me, target)?;
-    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone)
-    jobs.admit(job, abi::deny::CHANNEL)
+    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone; the channel is charged to the
+    // payer it gives, T329)
+    let payer = jobs
+        .admit(job, abi::deny::CHANNEL)
         .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
     let made = cover(us, jobs, pid_or_job)?;
-    exc_make(us, jobs, me, (existing, job, pid_or_job))
+    exc_make(us, jobs, me, (existing, payer, pid_or_job))
         .inspect_err(|_| uncover(us, jobs, made.iter()))
 }
 
@@ -890,11 +875,7 @@ fn exc_make(
     us: &mut UserState,
     jobs: &mut Jobs,
     me: u64,
-    (existing, job, pid_or_job): (
-        Option<Handle>,
-        kcore::job::JobId,
-        Result<u64, kcore::job::JobId>,
-    ),
+    (existing, payer, pid_or_job): (Option<Handle>, Payer, Result<u64, kcore::job::JobId>),
 ) -> Result<u64, Status> {
     let UserState {
         objs,
@@ -903,7 +884,7 @@ fn exc_make(
         job_exc,
         ..
     } = us;
-    let (kernel_end, user_end) = exc_pair(objs, ktable, jobs, job)?;
+    let (kernel_end, user_end) = exc_pair(objs, ktable, jobs, payer)?;
     let entry = ktable
         .remove_for_transfer(objs, user_end)
         .map_err(|_| Status::BadState)?;
@@ -942,19 +923,11 @@ fn exc_pair(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
     jobs: &mut Jobs,
-    job: JobId,
+    payer: Payer,
 ) -> Result<(Handle, Handle), Status> {
-    // (AC4: the channel is charged to the job of the object it belongs to, and that job's creation policy may forbid channels: ACCESS_DENIED, nothing made)
-    jobs.admit(job, abi::deny::CHANNEL)
-        .map_err(crate::job_status)?;
-    let (kernel_end, user_end) = ipc::channel_create_in(
-        objs,
-        ktable,
-        &mut Quota {
-            jobs,
-            job: Some(job),
-        },
-    )?;
+    // (AC4: the channel is charged to the job of the object it belongs to, through the payer its CHANNEL policy admitted: the charge asks it again, T329)
+    let (kernel_end, user_end) =
+        ipc::channel_create_in(objs, ktable, &mut Quota::new(jobs, payer))?;
     if let Err(e) = ipc::channel_reserve_queue(objs, ktable, user_end, jobs) {
         let _ = ktable.close(objs, kernel_end);
         let _ = ktable.close(objs, user_end);

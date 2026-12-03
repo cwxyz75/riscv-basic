@@ -152,10 +152,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                     &mut s.objs,
                     &mut s.ktable,
                     false,
-                    &mut ipc::Quota {
-                        jobs: mem.jobs(),
-                        job: Some(JobId::ROOT),
-                    },
+                    &mut ipc::Quota::new(mem.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
                 )
                 .ok()
             })
@@ -211,10 +208,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
             &mut s.objs,
             &mut s.ktable,
-            &mut ipc::Quota {
-                jobs: mem.jobs(),
-                job: Some(JobId::ROOT),
-            },
+            &mut ipc::Quota::new(mem.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
         ) else {
             // (the process will not start: the kernel's hold on its object goes, and the object with it)
             if let Some(obj) = process.obj {
@@ -264,8 +258,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (the table's root, a frame of kernel memory: its tables were charged as they were built)
     // (the root job has no limits, so only the boot commit could refuse these, on a machine with almost no RAM: it would leave init's stack
     // and table uncharged and the credits at its end would not balance, so the boot stops there, saying why)
-    let charged =
-        jobs.charge_frames(JobId::ROOT, 1).is_ok() && charge_thread(jobs, JobId::ROOT).is_ok();
+    let charged = jobs.charge_frames(JobId::ROOT, 1).is_ok()
+        && charge_thread(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)).is_ok();
     assert!(
         charged,
         "boot: the commit has no room for the first process's root table and kernel stack"

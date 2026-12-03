@@ -6,7 +6,7 @@ use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Quota};
-use kcore::job::{JobError, JobId, Jobs, Resource, THREAD_RECORD_BYTES};
+use kcore::job::{JobError, JobId, Jobs, Payer, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::usercopy::read_versioned_in;
@@ -86,8 +86,12 @@ pub fn total_threads(us: &UserState) -> usize {
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
 /// machine's commit (`Jobs::charge_frames`), and its records as kernel bytes (`THREAD_RECORD_BYTES`), billed to the job that owns the thread for
-/// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's.
-pub fn charge_thread(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
+/// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's. The
+/// charge takes the [`Payer`] the THREAD policy admitted (T329) and asks the policy again first (`Denied`, ACCESS_DENIED, nothing charged), so a thread is
+/// never charged to a job that denies threads.
+pub fn charge_thread(jobs: &mut Jobs, payer: Payer) -> Result<(), JobError> {
+    let job = payer.job();
+    jobs.policy(job, payer.kinds())?;
     jobs.charge(job, Resource::Threads, 1)?;
     if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
         jobs.credit(job, Resource::Threads, 1);
@@ -171,16 +175,18 @@ fn spawn_rest<M: PhysMem>(
     me: u64,
     args: &SpawnArgs,
 ) -> Result<Spawn, Status> {
-    // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made)
-    mem.jobs()
+    // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made; the payer it gives is
+    // what the thread's charges take, T329)
+    let payer = mem
+        .jobs()
         .admit(args.tjob, abi::deny::THREAD)
         .map_err(crate::job_status)?;
     // (KT9: every allocation the registration needs is made here, before anything is charged or changed: the thread's record, its start, its
     // place in the process, and its register image)
     let image = new_image()?;
     us.reserve_thread(args.tpid)?;
-    charge_thread(mem.jobs(), args.tjob).map_err(crate::job_status)?;
-    let made = spawn_object(us, mem.jobs(), me, args)?;
+    charge_thread(mem.jobs(), payer).map_err(crate::job_status)?;
+    let made = spawn_object(us, mem.jobs(), (me, payer), args)?;
     spawn_tail(us, mem, (me, args), made, image)
 }
 
@@ -515,7 +521,7 @@ fn guarded_end_over(target: &crate::Process, start: u64, end: u64) -> Option<u64
 fn spawn_object(
     us: &mut UserState,
     jobs: &mut Jobs,
-    me: u64,
+    (me, payer): (u64, Payer),
     args: &SpawnArgs,
 ) -> Result<Option<(Handle, ObjId)>, Status> {
     if args.flags & abi::spawn::DETACHED != 0 {
@@ -524,15 +530,11 @@ fn spawn_object(
     let UserState { objs, procs, .. } = us;
     let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
     // (AC4: the thread's object is charged to the job the thread is, the target process's, not the caller's)
-    let job = args.tjob;
     match ipc::thread_object_create_in(
         objs,
         &mut caller.handles,
         args.tpid,
-        &mut Quota {
-            jobs,
-            job: Some(job),
-        },
+        &mut Quota::new(jobs, payer),
     ) {
         Ok(x) => Ok(Some(x)),
         Err(e) => {
@@ -782,12 +784,13 @@ fn start_checked<M: PhysMem>(
     us.reserve_thread(tpid)?;
     let tjob = start_entry(us, tpid, a)?;
     // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
-    mem.jobs()
+    let payer = mem
+        .jobs()
         .admit(tjob, abi::deny::THREAD)
         .map_err(crate::job_status)?;
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
-    charge_thread(mem.jobs(), tjob).map_err(crate::job_status)?;
+    charge_thread(mem.jobs(), payer).map_err(crate::job_status)?;
     // (the room for the first thread's exceptions, when a channel covers the process already: T257)
     let room = match spawn_room(us, mem.jobs(), tpid, true) {
         Ok(r) => r,

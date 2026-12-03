@@ -86,10 +86,7 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
     }
     // a handle to the root job, to give the job calls something to act on (the generator never closes it or sets limits on it)
     let jh = {
-        let mut q = Quota {
-            jobs: &mut io.w.jobs,
-            job: Some(JobId::ROOT),
-        };
+        let mut q = Quota::new(&mut io.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
 
         ipc::job_object_create(
             &mut io.w.objs,

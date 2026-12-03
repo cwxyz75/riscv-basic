@@ -134,10 +134,7 @@ impl PW {
             &mut p.handles,
             pid,
             false,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
         let d = p.handles.duplicate(&mut self.us.objs, h, rights).unwrap();
@@ -154,10 +151,7 @@ impl PW {
             &mut p.handles,
             id,
             rights,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -170,10 +164,7 @@ impl PW {
             &mut p.handles,
             JobId::ROOT,
             rights,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -503,10 +494,7 @@ fn vmo_rows() -> Vec<Row> {
                 &mut p.handles,
                 id,
                 r,
-                &mut Quota {
-                    jobs: &mut w.jobs,
-                    job: Some(JobId::ROOT),
-                },
+                &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
             )
             .unwrap();
             let (_, rights) =
@@ -591,10 +579,7 @@ fn job_rows() -> Vec<Row> {
             let sw = ipc::swap_object_create_in(
                 &mut w.objs,
                 &mut w.handles,
-                &mut Quota {
-                    jobs: &mut w.jobs,
-                    job: Some(JobId::ROOT),
-                },
+                &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
             )
             .unwrap()
             .0;

@@ -241,10 +241,7 @@ fn scenarios() -> Vec<Scenario> {
                 use kcore::ipc::Quota;
                 use kcore::job::JobId;
                 let jh = {
-                    let mut q = Quota {
-                        jobs: &mut w.jobs,
-                        job: Some(JobId::ROOT),
-                    };
+                    let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
 
                     kcore::ipc::job_object_create(
                         &mut w.objs,
@@ -663,10 +660,7 @@ fn pworld() -> PW {
 
 impl PW {
     fn quota(jobs: &mut kcore::job::Jobs) -> kcore::ipc::Quota<'_> {
-        kcore::ipc::Quota {
-            jobs,
-            job: Some(kcore::job::JobId::ROOT),
-        }
+        kcore::ipc::Quota::new(jobs, kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT))
     }
     /// A handle in process 1 to process 2, and one to a fresh VMO of `pages` pages.
     fn handles(&mut self, pages: u64) -> (u64, u64) {
@@ -963,10 +957,10 @@ fn uworld(created: bool) -> UW {
         &mut p.handles,
         2,
         false,
-        &mut kcore::ipc::Quota {
-            jobs: &mut jobs,
-            job: Some(kcore::job::JobId::ROOT),
-        },
+        &mut kcore::ipc::Quota::new(
+            &mut jobs,
+            kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+        ),
     )
     .unwrap();
     if created {
@@ -1345,10 +1339,10 @@ fn uscenarios() -> Vec<UScenario> {
             setup: |w| {
                 let h = {
                     let p1 = w.us.procs.get_mut(&1).unwrap();
-                    let mut q = kcore::ipc::Quota {
-                        jobs: &mut w.jobs,
-                        job: Some(kcore::job::JobId::ROOT),
-                    };
+                    let mut q = kcore::ipc::Quota::new(
+                        &mut w.jobs,
+                        kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+                    );
                     let (h, obj) = kcore::ipc::thread_object_create_in(
                         &mut w.us.objs,
                         &mut p1.handles,
@@ -1587,10 +1581,7 @@ fn pager_setup(w: &mut UW) {
             &mut p.handles,
             v,
             rights,
-            &mut kcore::ipc::Quota {
-                jobs: &mut w.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut kcore::ipc::Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -1641,10 +1632,10 @@ fn exception_channel_on(w: &mut UW, job: bool) -> u64 {
             &mut p.handles,
             kcore::job::JobId::ROOT,
             abi::rights::Rights::JOB,
-            &mut kcore::ipc::Quota {
-                jobs: &mut w.jobs,
-                job: Some(kcore::job::JobId::ROOT),
-            },
+            &mut kcore::ipc::Quota::new(
+                &mut w.jobs,
+                kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+            ),
         )
         .unwrap();
         ksys::exception::Target::Job(h.0)

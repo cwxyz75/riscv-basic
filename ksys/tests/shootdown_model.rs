@@ -211,10 +211,7 @@ fn world(skip_remote: bool) -> (World, u64) {
         &mut p.handles,
         2,
         false,
-        &mut Quota {
-            jobs: &mut w.jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     (w, h.0)
@@ -231,10 +228,7 @@ impl World {
             &mut self.objs,
             &mut p.handles,
             id,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0
@@ -619,10 +613,7 @@ impl World {
             &mut self.objs,
             &mut p.handles,
             id,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap()
         .0;

@@ -109,10 +109,7 @@ fn world() -> W {
         &mut p.handles,
         2,
         false,
-        &mut Quota {
-            jobs: &mut jobs,
-            job: Some(JobId::ROOT),
-        },
+        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
     us.procs.get_mut(&2).unwrap().state = ProcState::Created;
@@ -147,10 +144,7 @@ impl W {
         let (a, _b) = ipc::channel_create_in(
             &mut self.us.objs,
             &mut p.handles,
-            &mut Quota {
-                jobs: &mut self.jobs,
-                job: Some(JobId::ROOT),
-            },
+            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
         a.0

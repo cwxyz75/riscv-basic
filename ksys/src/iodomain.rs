@@ -23,7 +23,7 @@ use kcore::iodomain::{
 };
 use kcore::iovec::{Harts, MoveError, Moved, RState, Vectors};
 use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
-use kcore::job::{JobId, Jobs, Own};
+use kcore::job::{JobId, Jobs, Own, Payer};
 use kcore::msiid::MsiIds;
 use kcore::pagetable::PhysMem;
 use kcore::vmofam::MemAccess;
@@ -508,7 +508,7 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     // (an old domain of the device whose destruction is still pending is finished first)
     drain_destructions(e);
     let device_ok = e.device_ok(a[1]);
-    let job = e.obj(|o| -> Result<JobId, Status> {
+    let payer = e.obj(|o| -> Result<Payer, Status> {
         let r = ipc::resource_of(o.objs, o.handles, Handle(a[0])).err();
         let j = if a[2] == 0 {
             Ok(o.job)
@@ -522,24 +522,26 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         if !device_ok {
             return Err(Status::InvalidArgs);
         }
-        // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made)
-        o.mem
+        // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made; the domain's object takes the payer, T329)
+        let payer = o
+            .mem
             .jobs()
             .admit(job, abi::deny::DEVICE_DOMAIN)
             .map_err(|e| e.status())?;
         o.mem.jobs().retain(job);
-        Ok(job)
+        Ok(payer)
     });
-    let job = match job.unwrap_or(Err(Status::BadState)) {
+    let payer = match payer.unwrap_or(Err(Status::BadState)) {
         Ok(j) => j,
         Err(s) => return err(s),
     };
-    let r = create_in(e, a, job);
-    release_job(e, job);
+    let r = create_in(e, a, payer);
+    release_job(e, payer.job());
     r
 }
 
-fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
+fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
+    let job = payer.job();
     let Ok(device) = u32::try_from(a[1]) else {
         return err(Status::InvalidArgs);
     };
@@ -585,10 +587,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
             o.handles,
             d.raw(),
             job,
-            &mut Quota {
-                jobs: o.mem.jobs(),
-                job: Some(job),
-            },
+            &mut Quota::new(o.mem.jobs(), payer),
         )
     });
     match made.unwrap_or(Err(Status::BadState)) {
@@ -1005,15 +1004,16 @@ pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
 pub fn vmo_create_dma_in<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     // (the build stays in this one place from its beginning to its end: it is not copied through the steps' frames, KT13)
     let mut slot = None;
-    let job = match e
+    let payer = match e
         .obj(|o| dma_resolve(o, &a, &mut slot))
         .unwrap_or(Err(Status::BadState))
     {
         Ok(j) => j,
         Err(s) => return err(s),
     };
+    let job = payer.job();
     let built = dma_build(e, &mut slot);
-    let r = e.obj(|o| dma_publish(o, &mut slot, built, job));
+    let r = e.obj(|o| dma_publish(o, &mut slot, built, payer));
     // (the caller's process went while the frames were taken: what was built is given back)
     let r = r.unwrap_or_else(|| {
         if let Some(b) = slot.take() {
@@ -1050,15 +1050,15 @@ fn dma_resolve<M: PhysMem>(
     o: IoObj<'_, M>,
     a: &[u64; 6],
     slot: &mut Option<kcore::aspace::DmaBuild>,
-) -> Result<JobId, Status> {
+) -> Result<Payer, Status> {
     let pages = a[1];
     let job = dma_job(o.objs, o.handles, o.job, a)?;
-    // (AC4: the job's creation policy, at the charge, before the build is begun)
-    dma_admit(o.mem.jobs(), job)?;
+    // (AC4: the job's creation policy, at the charge, before the build is begun; the VMO's object takes the payer, T329)
+    let payer = dma_admit(o.mem.jobs(), job)?;
     // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
     dma_start(o.mem, pages, job, slot)?;
     o.mem.jobs().retain(job);
-    Ok(job)
+    Ok(payer)
 }
 
 /// The build of `dma_resolve` begun into `slot`. A frame of its own (KT13).
@@ -1081,7 +1081,7 @@ fn dma_start<M: PhysMem>(
 
 /// The creation policy of `job` for a DMA VMO (AC4). A frame of its own (KT13).
 #[inline(never)]
-fn dma_admit(jobs: &mut kcore::job::Jobs, job: JobId) -> Result<(), Status> {
+fn dma_admit(jobs: &mut kcore::job::Jobs, job: JobId) -> Result<Payer, Status> {
     jobs.admit(job, abi::deny::VMO).map_err(|e| e.status())
 }
 
@@ -1112,7 +1112,7 @@ fn dma_publish<M: PhysMem>(
     o: IoObj<'_, M>,
     slot: &mut Option<kcore::aspace::DmaBuild>,
     built: bool,
-    job: JobId,
+    payer: Payer,
 ) -> Reply {
     let Some(b) = slot.take() else {
         return err(Status::BadState);
@@ -1125,12 +1125,12 @@ fn dma_publish<M: PhysMem>(
     let Ok(id) = f.vmos.dma_finish(f.mm, f.jobs, b) else {
         return err(Status::NoMemory);
     };
-    dma_handle(o, id, job)
+    dma_handle(o, id, payer)
 }
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, job: JobId) -> Reply {
+fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, payer: Payer) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
@@ -1140,10 +1140,7 @@ fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, job: JobId) -> Reply {
         o.handles,
         id,
         rights,
-        &mut Quota {
-            jobs: o.mem.jobs(),
-            job: Some(job),
-        },
+        &mut Quota::new(o.mem.jobs(), payer),
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(s) => {
@@ -1187,7 +1184,7 @@ fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> boo
 pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let index = a[1];
     let begun = e.irq_iommu(
-        |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16, JobId), Status> {
+        |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16, Payer), Status> {
             let (handles, _) = c.caller.ok_or(Status::BadState)?;
             let d = ipc::iodomain_of(c.objs, handles, Handle(a[0]), DomainRights::IO_GRANT)?;
             let k = u16::try_from(index)
@@ -1198,13 +1195,15 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             if d.destroyed || s.vector_state(dom, k) != Some(iod::VectorState::Free) {
                 return Err(Status::BadState);
             }
-            // (AC4: the interrupt this makes is charged to the domain's job, which may forbid interrupts: ACCESS_DENIED, nothing charged)
-            c.jobs
+            // (AC4: the interrupt this makes is charged to the domain's job, which may forbid interrupts: ACCESS_DENIED, nothing charged; the object takes
+            // the payer, T329)
+            let payer = c
+                .jobs
                 .admit(d.job, abi::deny::INTERRUPT)
                 .map_err(|e| e.status())?;
             iod::charge_vector(c.jobs, d.job).map_err(|e| e.status())?;
             match c.vecs.grant_begin(c.ids, c.harts, dom, k, d.job) {
-                Ok(v) => Ok((v, dom, k, d.job)),
+                Ok(v) => Ok((v, dom, k, payer)),
                 Err(_) => {
                     iod::credit_vector(c.jobs, d.job);
                     Err(Status::NoMemory)
@@ -1212,17 +1211,17 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             }
         },
     );
-    let (v, d, k, job) = match begun.unwrap_or(Err(Status::NotSupported)) {
+    let (v, d, k, payer) = match begun.unwrap_or(Err(Status::NotSupported)) {
         Ok(x) => x,
         Err(s) => return err(s),
     };
-    let r = grant_in(e, v, d, k, job);
+    let r = grant_in(e, v, d, k, payer);
     // (a grant that failed gave its route back: its identity is retired and its charge credited before the call returns)
     settle_vectors(e);
     r
 }
 
-fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, job: JobId) -> Reply {
+fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, payer: Payer) -> Reply {
     let cancel = |e: &mut E| {
         let _ = e.irq(|c, _| c.vecs.grant_cancel(c.ids, c.harts, v));
     };
@@ -1270,7 +1269,7 @@ fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, job: JobId) 
         return err(Status::BadState);
     }
     resettle(e);
-    grant_attach(e, v, k, job)
+    grant_attach(e, v, k, payer)
 }
 
 /// The grant's entry, written once its identity is open (bounded): true when the write was tried (`written` says how it went).
@@ -1305,23 +1304,17 @@ fn grant_written<E: IoEnv>(
 }
 
 /// 8.3, the end: the object, and the file armed.
-/// (AC4: the interrupt object is charged to `job`, the domain's, as the vector is)
-fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, job: JobId) -> Reply {
+/// (AC4: the interrupt object is charged to `payer`, the domain's job, as the vector is)
+fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Reply {
     // the object, and the file armed: in one section with the route's state, so a destruction cannot come between
     let made = e.irq_iommu(|c, s, mem, regs, _| -> Result<u64, Status> {
         if c.vecs.state(v) != Some(RState::Live) {
             return Err(Status::BadState);
         }
         let made = match c.caller {
-            Some((handles, _)) => ipc::vector_object_create_in(
-                c.objs,
-                handles,
-                v,
-                &mut Quota {
-                    jobs: c.jobs,
-                    job: Some(job),
-                },
-            ),
+            Some((handles, _)) => {
+                ipc::vector_object_create_in(c.objs, handles, v, &mut Quota::new(c.jobs, payer))
+            }
             None => Err(Status::BadState),
         };
         match made {

@@ -32,7 +32,8 @@ pub fn process_create<M: PhysMem>(
     if us.procs.len() >= us.backstops.processes || !kernel_half_ok {
         return Err(Status::NoMemory);
     }
-    let job = charge_create(us, jobs, me, a[0])?;
+    let payer = charge_create(us, jobs, me, a[0])?;
+    let job = payer.job();
     let Some(table) = PageTable::new_with_kernel_half(mm, kernel) else {
         give_back(jobs, job);
         return Err(Status::NoMemory);
@@ -48,7 +49,7 @@ pub fn process_create<M: PhysMem>(
             return Err(e);
         }
     };
-    let h = publish(us, mm, jobs, (me, job), table, record)?;
+    let h = publish(us, mm, jobs, (me, payer), table, record)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
     ipc::sync_job_signals(&mut us.objs, jobs, job);
     Ok(h)
@@ -62,16 +63,17 @@ fn charge_create(
     jobs: &mut Jobs,
     me: u64,
     a0: u64,
-) -> Result<kcore::job::JobId, Status> {
+) -> Result<kcore::job::Payer, Status> {
     let creator = us.procs.get(&me).ok_or(Status::BadState)?;
-    // (the job handle's checks, then the job's creation policy, AC4; nothing is charged before both)
-    let job = crate::payer_admit(
+    // (the job handle's checks, then the job's creation policy, AC4; nothing is charged before both, and the charges take the payer it gives, T329)
+    let payer = crate::payer_admit(
         &us.objs,
         &creator.handles,
         creator.job,
         jobs,
         (a0, abi::deny::PROCESS),
     )?;
+    let job = payer.job();
     jobs.charge(job, Resource::Processes, 1)
         .map_err(crate::job_status)?;
     // the kernel's record of the process (T294)
@@ -86,7 +88,7 @@ fn charge_create(
         return Err(crate::job_status(e));
     }
     jobs.retain(job);
-    Ok(job)
+    Ok(payer)
 }
 
 /// What `charge_create` charged, given back.
@@ -105,20 +107,18 @@ fn publish<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
     jobs: &mut Jobs,
-    (me, job): (u64, kcore::job::JobId),
+    (me, payer): (u64, kcore::job::Payer),
     table: PageTable,
     mut record: FBox<Process>,
 ) -> Result<u64, Status> {
+    let job = payer.job();
     let UserState { objs, procs, .. } = us;
     let creator = procs.get_mut(&me).ok_or(Status::BadState)?;
     let (handle, obj, pid) = match ipc::process_object_create_own_in(
         objs,
         &mut creator.handles,
         true,
-        &mut Quota {
-            jobs,
-            job: Some(job),
-        },
+        &mut Quota::new(jobs, payer),
     ) {
         Ok(x) => x,
         Err(e) => {
