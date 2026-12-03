@@ -2205,7 +2205,7 @@ fn right_pid(
     Ok(pid)
 }
 
-/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then the processes' state, their job and the
+/// The checks of `process_clone_handles`, in the order of SYSCALLS.md: the two handles (source first), then their job, the processes' state and the
 /// target's table. Returns the two process ids and the target's job.
 #[inline(never)]
 fn clone_handles_check(
@@ -2219,15 +2219,15 @@ fn clone_handles_check(
     let tpid = right_pid(ProcessRights::START, objs, procs, me, a[1])?;
     let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    if source.job != target.job {
+        return Err(Status::AccessDenied);
+    }
     if source.exit_code.is_some()
         || source.killed.is_some()
         || target.exit_code.is_some()
         || target.killed.is_some()
     {
         return Err(Status::BadState);
-    }
-    if source.job != target.job {
-        return Err(Status::AccessDenied);
     }
     let job = target.job;
     // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
