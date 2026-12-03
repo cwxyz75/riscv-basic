@@ -237,6 +237,7 @@ pub const CALLS: &[usize] = &[
     nr::JOB_SET_LIMITS,
     nr::JOB_INFO,
     nr::JOB_SET_IO_LIMITS,
+    nr::RESOURCE_SWAP,
     nr::VMO_CREATE_DMA_IN,
     nr::IODOMAIN_CREATE,
     nr::IODOMAIN_MAP,
@@ -257,7 +258,7 @@ fn wants(n: usize) -> Option<Kind> {
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND => Kind::Port,
         nr::VMO_READ | nr::VMO_WRITE | nr::VMO_GET_SIZE | nr::VMO_COMMIT => Kind::Vmo,
         nr::JOB_CREATE | nr::JOB_SET_LIMITS | nr::JOB_INFO | nr::JOB_SET_IO_LIMITS => Kind::Job,
-        nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE => Kind::Resource,
+        nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
         nr::IODOMAIN_MAP
         | nr::IODOMAIN_UNMAP
         | nr::IODOMAIN_DESTROY
@@ -532,8 +533,10 @@ impl Gen {
                 c.args = [handle, at, 0, 0, 0, 0];
                 c.pokes.push((at, raw));
             }
-            // (12 and 13: the I/O-mapped pages and the vectors, IOMMU6)
-            nr::JOB_INFO => c.args[1] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13][self.below(10) as usize],
+            // (12 and 13: the I/O-mapped pages and the vectors, IOMMU6; 14 the large pages, 15 NONPAGED, T323)
+            nr::JOB_INFO => {
+                c.args[1] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15][self.below(12) as usize]
+            }
             nr::JOB_SET_IO_LIMITS => {
                 c.args[1] = self.limit();
                 c.args[2] = self.limit();

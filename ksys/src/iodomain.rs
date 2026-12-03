@@ -350,6 +350,8 @@ fn mark<E: IoEnv>(e: &mut E, vmo: u64, first: u64, pages: u64, on: bool) {
             if vmos.io_frames(vmo, first.saturating_add(done), out) {
                 for &pfn in out.iter() {
                     if on {
+                        // (a pin fails only for a free frame, which a DMA VMO's never is while it is mapped, or at 2^32 references of one frame, which the
+                        // quotas on objects and mappings keep out of reach (M3): there is nothing to undo for the caller)
                         let pinned = mm.db.pin(pfn);
                         debug_assert!(pinned.is_ok(), "a DMA VMO's frame is allocated");
                         #[cfg(debug_assertions)]

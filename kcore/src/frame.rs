@@ -645,7 +645,20 @@ impl FrameDb {
     /// Drop a pin and its reference (T323); `Ok(true)` if that freed the frame (it was the last reference: the pin was all that kept it). `NotPinned` when
     /// the frame has no pin (the pins must balance), `NotManaged` outside the ranges.
     pub fn unpin(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
-        self.record(pfn)?.unpin_count()?;
+        {
+            // (the pin count goes down under the frame operation like every change of a count; the reference it held goes by `dec`, which takes it itself)
+            let FrameDb {
+                spans,
+                records,
+                source,
+            } = self;
+            let r = record_in(spans, records, pfn)?;
+            let src = source.get_mut();
+            let took = src.op_begin();
+            let result = r.unpin_count();
+            src.op_end(took, 0);
+            result?;
+        }
         self.dec(pfn)
     }
 
