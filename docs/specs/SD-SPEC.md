@@ -100,3 +100,9 @@ UNAVAILABLE. 5. Documents; T15 and T30 narrowed.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-11-29, answering Q-REVIEWLEFT: "5b yes"); an agent may not amend a spec without it.**
 
 Every request of the protocols this document defines follows one rule. A client that stops waiting for a reply (a timeout, a cancelled wait, a closed handle) does not know whether the server acted: the request may or may not have taken effect. Every request that changes state is therefore either idempotent (doing it twice leaves the same state as doing it once) or carries a request id chosen by the client; the server remembers the outcome of a connection's recent request ids, and a retry with an id it remembers returns the first outcome without acting again. Requests that only read are always safe to retry. Each request's description says which of the two it is.
+
+## Amendment 2026-12-03: Q10 is answered: revocation is by proxy (OD264) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
+
+The "deliberately undecided (with Q-OS10)" question of this document's introduction is answered (OD264): capability revocation is by proxy, and passing a service connection on is an ordinary handle transfer; a program that must keep the power to cut a connection off passes a proxy connection, not the service's own. The registry needs no revocation mechanism of its own.

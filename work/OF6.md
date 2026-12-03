@@ -34,7 +34,7 @@ them; a program can set any name; they can be empty. This is stated, in each pla
 2. **In `docs/reference/INVARIANTS.md`:** the invariant NM1 and how it is enforced (the type, the doctest, and that no call in
    `abi` takes a name as a key; `abi-conformance` asserts it: no syscall has a name argument other than `object_set_name`).
 3. **In `docs/reference/SYSCALLS.md`:** the `object_set_name` entry and the NAME topic say it first, before anything else.
-4. **In the spec amendment** (OBJ0's table; the owner approves the text): one dated paragraph in KERNEL-V1-SPEC.
+4. **In the spec:** KERNEL-V1-SPEC's amendment of 2026-12-03 (item 4) says it; already approved and appended (OD266).
 5. In the launcher and libc where they set a name: a comment that the name is a label.
 
 ## Users (small, in this PR)

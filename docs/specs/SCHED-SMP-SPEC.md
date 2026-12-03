@@ -1665,3 +1665,11 @@ thread handle needs INSPECT. The AC5 amendment above did not list the following 
    `object_get_info`'s THREAD topic".
 6. **Section 8.4, the entry `thread_get_sched(thread) -> status, sched, tid` (lines ~1306 to 1310)** is withdrawn. Its reading is the THREAD topic
    of `object_get_info`, with that call's rights (INSPECT on a thread handle, none for handle 0, the caller) and its errors (SYSCALLS.md).
+
+## Amendment 2026-12-03: shared futexes are built; a timer has its own slack (OD151, OD265, OD266) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
+
+1. **Section 5.7 (and OD68's "process-private").** Shared futexes are built. The flag in `futex_wait` and `futex_wake` selects a key of (VMO, byte offset in the VMO) in place of (process, address); the VMO is identified by its koid. A mapping of a copy-on-write (snapshot or private) child refuses the flag, because a write replaces the page and the key would change under a sleeper. Only a process with a writable mapping of the VMO may wake a shared futex (OD151). A flag bit not defined is INVALID_ARGS. This replaces "shared futexes are reserved (NOT_SUPPORTED when set)".
+2. **Section 5.7 gains** `futex_requeue` (wake some waiters, move others to another word, only if the first word still holds the expected value; both words private or both shared), a 32-bit **bitset** on `futex_wait` and `futex_wake` (the plain forms use all ones), and **shared PI futexes**: `futex_lock_pi` and `futex_unlock_pi` take the flag, priority inheritance works across processes, and the owner-died bit is set when the owner thread or process ends holding the word.
+3. **Section 4.11 (timer slack).** A timer object has its own slack, which defaults to the creating thread's, and the coalescing that applies to waits applies to it.

@@ -118,3 +118,9 @@ Touch completeness is the single point of failure: a missed touch becomes a hang
 (mitigations: the completeness test, P1, `wait-audit`). Bugs the storm hides will surface: a lost reschedule poke, a kill
 that wakes nobody (`end_process` calls `request_kill` without a notify). Report order of `port_wait` changes (accepted).
 Estimated size (not measured): about 1,000 to 1,300 lines of code and 1,200 to 1,800 lines of tests, 6 to 7 PRs.
+
+## Amendment 2026-12-03: user packets and first-come reporting on ports (OD265, OD266) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
+
+Sections 2 and 3: a port reports user packets (`port_queue`) and ready bindings in one first-come order, and a poll takes the oldest in O(1) (a per-port list of ready bindings, kept equal to a scan of the bindings, which remains the test oracle). A wait does not allocate for a packet: a packet is made, and charged to the port's job, when it is queued.

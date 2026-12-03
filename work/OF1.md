@@ -8,7 +8,6 @@ complexity: H
 change_risk: M
 epic: object-finish
 refs: [OBJ0, OD265, OS-ARCHITECTURE, SCHED-SMP-SPEC, KERNEL-V1-SPEC, OD131, AC4, AC6, SIG4]
-blocked_by: [Q-OBJ]
 ---
 
 **What.** A kernel object **timer**: the deadline with no thread attached. OS-ARCHITECTURE 5.2 lists "Event / timer" and only the
@@ -60,4 +59,4 @@ new lock class the owner is told before the code is written.
 **Acceptance.** The suite rows, the host model and the shuttle test in OBJ0's table; each new test watched to fail first
 (mutation: expiry that does not clear on set; a count that wraps; a missed destroy on close). SYSCALLS entries for every call with
 errors in order, INVARIANTS rows (a timer's destruction removes it from every queue; KW1 class of each call), `syscall-tests.tsv`,
-`abi-conformance`, the ABI version bumped once. The spec amendment text is written only with the owner's approval (OBJ0's table).
+`abi-conformance`, the ABI version bumped once. The spec amendments are in (OD266: KERNEL-V1-SPEC, SCHED-SMP-SPEC, OS-ARCHITECTURE of 2026-12-03); read them and build what they say.

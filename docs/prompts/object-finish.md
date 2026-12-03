@@ -43,9 +43,13 @@ has and this kernel lacks. This epic builds it before the freeze (FZ1 waits for 
 - **The ABI** may change in place until the freeze (OD255): each PR that changes it bumps the ABI version once (a breaking change a
   major, per SYSCALLS "The ABI version is a pair"); a removed call is deleted, no stub. Every ABI PR updates `abi/`, `rt::sys`,
   `abi_conformance.rs`, `syscall-tests.tsv`, SYSCALLS.md and INVARIANTS in the same PR.
-- **Spec amendments are drafted, not written.** OBJ0 has the table of what each needs. Before a carrying PR, the manager gives the owner
-  the proposed text and asks for approval; nothing under `docs/specs/` is changed without it (CLAUDE.md). Engineers' own choices
-  inside a ticket (names, registers, record layouts) go in an OD entry, as in earlier epics.
+- **The spec amendments are approved and in** (OD266, 2026-12-03: KERNEL-V1-SPEC, SCHED-SMP-SPEC, OS-ARCHITECTURE, W-SPEC, SD-SPEC,
+  USER-VIEW-SPEC). Read them before your child. If one is wrong, silent or in your way, stop and tell the owner; nothing under
+  `docs/specs/` is edited without the owner's permission (CLAUDE.md). Engineers' own choices inside a ticket (names, registers, record
+  layouts) go in an OD entry, as in earlier epics.
+- **Three design answers (OD266):** code written through one mapping and run through another needs an explicit `process_sync_icache`
+  (T208); an ANYWHERE mapping keeps its gap from the main stack only; a channel's WRITABLE reflects the peer's queue only, not its
+  job's quota (OF3).
 - **Tests (TESTING rule 8):** logic on the host (model tests against a reference, loom or shuttle for concurrency, each watched to fail
   and mutation-checked), syscall behaviour in the suite, only what the machine shows in QEMU. Write the acceptance check first.
   The wake paths, the scheduler hook and the futex table are concurrency code: the model and the loom test come before the kernel code.

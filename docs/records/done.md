@@ -283,3 +283,4 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-03 | T220 | ports report ready bindings in rotation, not oldest-ready-first, and a poll still scans the bindings | Folded into OF3 (object-finish): the O(1) oldest-first ready list (OD265) |
 | 2026-12-03 | T74 | Shared futexes are reserved, not built (thread suspend and resume are built, EX1) | Folded into OF4 (object-finish): shared futexes, requeue, bitset, shared PI (OD265) |
 | 2026-12-03 | T244 | rt::start_arg is shared by all threads of a process | Folded into OF5 (object-finish): rt::start_arg per thread (OD265) |
+| 2026-12-03 | Q-OBJ | The object-finish epic: three design questions and the spec amendments, to settle before it starts | Answered by the owner 2026-12-03: D1 explicit icache call, D2 stack-only gap, D3 queue-only WRITABLE; six spec amendments approved and appended (OD266) |

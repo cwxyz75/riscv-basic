@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: object-finish
-refs: [KERNEL-V1-SPEC, OS-ARCHITECTURE, SCHED-SMP-SPEC, OD255, OD265, FZ1, SIG4, TESTING, docs/prompts/object-finish.md]
+refs: [KERNEL-V1-SPEC, OS-ARCHITECTURE, SCHED-SMP-SPEC, OD255, OD265, OD266, FZ1, SIG4, TESTING, docs/prompts/object-finish.md]
 ---
 
 **Purpose.** A review of the object model (2026-12-02/03), made against what Linux, NT, Fuchsia, FreeBSD and QNX do, found the
@@ -55,23 +55,17 @@ The chain is linear because every child touches `abi/`, `rt::sys`, `init/src/bin
    checkpoint smoke after OF4 is green. The closing gate is the epic's pull request into `main` (it runs the epic gate);
    **nobody starts a smoke by hand before opening it** (owner, 2026-12-03).
 2. `SYSCALLS.md`, `INVARIANTS.md` (the new NM1), `syscall-tests.tsv` and `abi-conformance` describe what was built; each ABI
-   change has its OD entry; each owner-approved spec amendment has been appended in its carrying PR.
+   change has its OD entry; the spec amendments are already in.
 3. The manager closes every child and this umbrella in the closing commit (`work.py done`), then updates FZ1's `blocked_by`
    (done in the planning PR: FZ1 waits for OBJ0).
 
-## Spec amendments (planned; **not yet approved**: spec files are the owner's)
+## Spec amendments (approved by the owner 2026-12-03; appended in the planning PR, OD266)
 
-The manager asks the owner for approval of the text before the carrying PR; nothing under `docs/specs/` is written without
-it (CLAUDE.md). The owner's answers (OD265) are the substance; each amendment is dated and appended, never a rewrite.
-
-| Spec, section | Change | Carried by |
-|---|---|---|
-| KERNEL-V1-SPEC 3.5 or 3.6 (a new table) | the timer calls and the CPU clocks | OF1, OF2 |
-| SCHED-SMP-SPEC 4.11 (timer slack) | a timer has its own slack; coalescing applies to it | OF1 |
-| OS-ARCHITECTURE 5.2, 5.3, 5.4 and W-SPEC 2, 3 | the timer object (the table already lists "Event / timer"); user packets on ports; WRITABLE means room for a maximum-size message | OF1, OF3 |
-| SCHED-SMP-SPEC 5.7 and OD68's "private only" | shared futexes keyed by (VMO, offset); requeue; bitset; shared PI | OF4 |
-| KERNEL-V1-SPEC 3.2 or a new subsection | display names: **for usability only; no kernel or OS mechanism may rely on a name** (INVARIANTS NM1) | OF6 |
-| KERNEL-V1-SPEC 3.5 (`process_map_info`) and 4.5 | the record's words; the instruction-cache call | T208 |
+Appended, dated and marked user-approved, before any child starts: KERNEL-V1-SPEC (timers and CPU clocks, `port_queue`, WRITABLE, display
+names and NM1, the mapping record and the ANYWHERE stack gap, the instruction cache), SCHED-SMP-SPEC (shared futexes as OD151
+decided them, requeue, bitset, shared PI, timer slack), OS-ARCHITECTURE (the timer object, ports, WRITABLE, and Q10 answered by proxy),
+W-SPEC (user packets and first-come reporting), SD-SPEC and USER-VIEW-SPEC (Q10 answered). Engineers build what they say. A child
+that finds the amendment wrong or silent stops and tells the owner; it does not edit a spec.
 
 ## Left out on purpose
 

@@ -44,7 +44,7 @@ stands in for; the poll takes the head, the commit reads the list's length. The 
 starves) must be shown to hold for first-come order (a binding that stays ready is re-queued behind the others, as a level trigger
 should be) before the rotation goes.
 
-### 3. WRITABLE means room for a maximum-size message (was T28; `Q-OBJ` D3: the peer's queue only, not its job's quota)
+### 3. WRITABLE means room for a maximum-size message (was T28; OD266 D3: the peer's queue only, not its job's quota)
 
 **Today** a channel's WRITABLE means "room for some message", so a 32 KiB reply to a client whose queue holds 230 KiB is refused with
 SHOULD_WAIT while WRITABLE is set; every service on `rt::service` (memfsd, launcher, devmgr, blkd) holds the reply and **polls on a
