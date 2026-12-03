@@ -34369,7 +34369,7 @@ pub fn app_main() -> i32 {
         "net_tcp_echo_for_the_host",
     ];
     // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
-    // (`net_*` and the C sockets test) and the three heaviest stress tests. `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
+    // (`net_*` and the C sockets test), the three heaviest stress tests and the two swap tests (about a minute each: they fill the machine). `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
     const EXHAUST: &str = "user_memory_is_refused_before_the_kernel_runs_dry";
@@ -34386,6 +34386,8 @@ pub fn app_main() -> i32 {
                 "ten_thousand_threads_leak_nothing",
                 "a_thread_hog_cannot_exhaust_the_kernel",
                 "cycles_do_not_grow_memory",
+                "committed_memory_beyond_ram_survives_on_swap",
+                "a_fork_child_on_swap_sees_its_snapshot",
             ]
             .contains(&n)
     };
