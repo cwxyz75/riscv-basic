@@ -1,0 +1,28 @@
+---
+id: SIG4
+kind: slice
+title: POSIX signals, done properly: a process server's identity, asynchronous delivery, routing, the terminal and job control, timers
+area: signals
+horizon: long
+complexity: H
+change_risk: H
+blocked_by: [Q-UV5]
+refs: [OD263, OD122, OD123, OD137, SIG2, SIG3, T137, T149, T152, T148, S11-PROCSRV, KERNEL-V1-SPEC]
+---
+
+Written 2026-12-03 and **deferred by the owner** ("put it in a ticket and defer; I am firming up the kernel"). It is userland work over the frozen kernel contract: the kernel has no notion of signals (KERNEL-V1-SPEC 3.6) and gets none here. `Q-SIGINT` is answered (OD263: match POSIX). It replaces the unfinished parts of `SIG2`, `SIG3` and `T137` (they list it as `fixed_by`); strike their parts as this lands.
+
+**Where it stands.** Signals today are a subset (OD119, OD122, OD123, OD124): a byte channel the shell brokers to each program, read only where the program waits or calls the library, so a CPU loop is never interrupted; no process groups, sessions or controlling terminal (`kill(0, ...)` is ESRCH, `setsid` fails); no process server, so a pid means something only to the shell that made it; stop and continue, SIGCHLD, SIGPIPE, SA_SIGINFO, `sigtimedwait` and the shell's `jobs`, `fg` and `bg` are built. What is missing is a design, not a list of calls.
+
+**The parts, in order.**
+
+1. **Identity: a process server** (extends `procd`; `S11-PROCSRV`). PIDs, process groups, sessions, the controlling terminal, parent and children, reparenting to init, `waitpid` for any child. Blocked by `Q-UV5`; the recommendation to the owner is **PIDs local to the session** (a pid namespace per session job tree), which fits the per-job namespace direction.
+2. **Asynchronous delivery** (was `SIG3`). A per-process signal thread that holds the process's exception channel and its threads' handles; an asynchronous signal is `thread_interrupt`, `thread_suspend`, `thread_read_state`, a pushed frame, `thread_write_state`, `thread_resume` (KERNEL-V1-SPEC 3.6, all built). Per-thread masks, `pthread_kill`, `sigaltstack`, SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGTRAP handlers from exception messages, `SA_RESTART` and `EINTR` for every blocking call (the futex waits and the file-protocol calls are not interruptible today: T137 (3)), the async-signal-safe list.
+3. **Routing.** `kill` by pid, by `-pgrp`, with 0 and with -1, through the process server, which holds what it needs to deliver and checks the sender by capability and session, not by uid. `sigqueue` with a payload, real-time signals (`SIGRTMIN` to `SIGRTMAX`, queued), `sigwaitinfo`. SIGCHLD from the process object's own signals (TERMINATED, STOPPED), not from inside a wait.
+4. **The terminal and job control** (OD263). INTR, QUIT and SUSP signal the whole foreground group; `tcsetpgrp`, `tcgetpgrp`, SIGHUP to the session leader and foreground group on hangup, SIGTTIN and SIGTTOU for a background group, orphaned process groups (SIGHUP then SIGCONT). The shell is not in the foreground group while a job runs. **The user's escape from a job that ignores everything** (T149 (1)) is the open design point: POSIX keeps SIGQUIT and SIGTSTP catchable, so the escape has to be a separate console key or the shell's own; propose it and have the owner confirm. T152's parts ride here.
+5. **Timers.** `alarm`, `setitimer(ITIMER_REAL)`, `timer_create`, `timer_settime`, `timer_getoverrun` and `SIGEV_SIGNAL` over the kernel timer object, once the kernel epic that builds it has landed (a timer object and port user packets are planned there; this slice does not need them to start, `alarm` works on deadlines today). `ITIMER_PROF`, `ITIMER_VIRTUAL` and SIGXCPU need CPU-time expiry: **sample first** (the signal thread reads `cpu_ns` from the PROCESS and THREAD topics of `object_get_info` at a coarse period) and ask for a kernel CPU-clock timer only if a conformance test needs the precision.
+6. **The oracle.** The Open POSIX Test Suite's signal, `sigaction`, `sigprocmask`, `pthread_kill`, `sigqueue` and timer conformance tests, run as `scripts/posix_tests.py` already runs the `mmap` and `fork` ones (S11-MMAP, S11-FORK), plus host-compiled C programs that print the same transcript on Linux (`libc/tests/c/signals.c` is the model), and a shell test that stops, resumes and interrupts a spinning pipeline at `-smp 2` and `-smp 4`.
+
+**Risk.** The riskiest userland slice so far: libc, the console server, the process server and the shell all change, and delivery into a running thread rewrites its registers. Checkpoints after part 2 with part 1, and after part 4.
+
+**Acceptance.** Every test of part 6 passes or is listed with its reason; `alarm` stops a CPU loop; a SIGSEGV handler that repairs the mapping and returns; Ctrl-C ends a three-process foreground pipeline and not the shell; Ctrl-Z stops it and `fg` resumes it; `kill(-pgrp, ...)` reaches every member.
