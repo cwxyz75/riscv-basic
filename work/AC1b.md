@@ -110,12 +110,10 @@ the minor the program was built against.
 - **Approved spec amendment to append in this PR (owner-approved 2026-12-03, covered by the KERNEL-V1-SPEC 3.1 approval), dated, at the
   end:** 3.1's "`sys_abi_version()` returns a number that only grows" is replaced by the major/minor rule above (exact major,
   kernel minor at least the program's, a minor is additive, the note).
-
-**Spec text not yet approved (listed for the owner).**
-- KERNEL-V1-SPEC 3.1, line ~158: "one read-only data page (ABI version, ...)". This is inside 3.1, so probably covered by its approval; the
-  manager confirms.
-- KERNEL-V1-SPEC, the AB7 amendment of 2026-11-23, line ~553: "the page holds nine words (`libsys::page`): the ABI version, ...". The
-  page gains a word, the minor.
+- **Also approved (owner, 2026-12-03, "Yes, approve both"), appended as dated amendments in this PR:**
+  - KERNEL-V1-SPEC 3.1, line ~158 ("one read-only data page (ABI version, ...)"): the page holds the ABI major and minor.
+  - KERNEL-V1-SPEC, the AB7 amendment of 2026-11-23, line ~553 ("the page holds nine words (`libsys::page`): the ABI version, ..."):
+    the page gains a word, the minor, beside the major.
 
 **Review.** **Fable**, own PR: it parses untrusted input in the kernel and in every launcher. Named review targets:
 - `kcore::elf::abi_note`: bounds, overflow, padding, duplicate notes;

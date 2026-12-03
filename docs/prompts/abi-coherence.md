@@ -50,7 +50,8 @@ check against. This epic writes each rule down and makes the code follow it, bef
   - A program runs only on the exact major and a kernel minor at least its built minor. A minor is additive; anything else is a major.
   - The pair is in an ELF note from one constant. The kernel's loader, `rt::spawn` and `rt_start` refuse a mismatch or a missing note.
   - Planned as **AC1b**, AC1's second PR. Together they would be about 2000 lines mixing start-up authority with untrusted ELF
-    parsing.
+    parsing. Its spec amendments (KERNEL-V1-SPEC 3.1, its line ~158, and the AB7 amendment's page description, ~553) are
+    approved.
 - **The planner's assumptions were accepted:**
   - the roots travel in the kernel's `rt` startup message;
   - one ABI bump per PR;

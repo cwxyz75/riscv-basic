@@ -65,6 +65,7 @@ major/minor pair, and before the freeze every breaking PR bumps the major.
 |---|---|---|
 | KERNEL-V1-SPEC 3.1 | the additive rule applies only from the FZ1 freeze; until then calls change in place with an ABI-version bump | AC1 |
 | KERNEL-V1-SPEC 3.1 (same approval) | "`sys_abi_version()` returns a number that only grows" becomes the major/minor rule | AC1b |
+| KERNEL-V1-SPEC 3.1 (~158) and the AB7 amendment of 2026-11-23 (~553); approved 2026-12-03, "Yes, approve both" | the data page holds the ABI major and minor (a word more) | AC1b |
 | S6-SPEC 3 (lines 38-40) | `resource_root()` is gone; the root resource arrives in `init`'s startup message | AC1 |
 | KERNEL-V1-SPEC, SCHED-SMP-SPEC, IOMMU-SPEC, S6-SPEC, S4-SPEC line 39 | process MANAGE is split into per-kind process rights (T5, OD159), with the `process_self` wording | AC2 |
 | SCHED-SMP-SPEC (`thread_spawn`) | the record becomes a versioned `(ptr, size)` record | AC3 |
