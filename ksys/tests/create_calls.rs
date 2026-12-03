@@ -1425,6 +1425,7 @@ fn every_unpoliced_charge_is_a_listed_one() {
             ("kcore/src/job.rs", 1), // (the definition)
             ("kernel/src/user/kobjects.rs", 4),
             ("kernel/src/user/loader.rs", 3),
+            ("kernel/src/user/timers.rs", 1), // (the boot self-test's timer in the kernel's own table: `probe::make`, charged to the root; `timer_create` itself is policed)
             ("ksys/src/exception.rs", 2),
             ("ksys/src/proc.rs", 2),
         ]),
