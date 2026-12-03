@@ -433,12 +433,51 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
     Ok(())
 }
 
+/// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
+fn need_thief(_: usize) {
+    let _ = crate::irq::without(crate::vmofam::take_need);
+}
+
+/// A pager need is its thread's (smoke 47061581984): a need this thread left is not taken by a call of another, which would wait for a page of a pager it
+/// may itself be; the thread's own call takes it, and the flag that says a need is held stays up until then.
+fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
+    let need = kcore::aspace::PagerNeed {
+        pager: 7,
+        vmo: 8,
+        page: 9,
+    };
+    crate::irq::without(|| crate::vmofam::put_need(need));
+    let t = thread::spawn("need_thief", 20, need_thief, 0);
+    thread::join(t);
+    let flag_after_thief = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    let mine = crate::irq::without(crate::vmofam::take_need);
+    let flag_after_mine = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    if mine != Some(need) {
+        return Err(format!(
+            "another thread's take left this thread's need as {mine:?}"
+        ));
+    }
+    if !flag_after_thief {
+        return Err(
+            "the flag that says a need is held went down with another thread's take".into(),
+        );
+    }
+    if flag_after_mine {
+        return Err("the flag stayed up with no need held".into());
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
     (
         "wfi_returns_with_interrupts_masked",
         wfi_returns_with_interrupts_masked,
     ),
     ("rt_threads_take_the_harts", rt_threads_take_the_harts),
+    (
+        "a_pager_need_is_taken_only_by_its_thread",
+        a_pager_need_is_taken_only_by_its_thread,
+    ),
     (
         "long_idle_suspends_and_a_short_sleeper_does_not",
         long_idle_suspends_and_a_short_sleeper_does_not,
