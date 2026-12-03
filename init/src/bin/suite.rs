@@ -30783,17 +30783,19 @@ fn cloned_handles_keep_their_values() -> Outcome {
     ensure_eq!(
         st(sys::process_clone_handles(me, weak)),
         Some(S::AccessDenied),
-        "the target needs MANAGE"
+        "the target needs START"
     );
     ensure_eq!(
         st(sys::process_clone_handles(weak, t)),
         Some(S::AccessDenied),
-        "the source needs MANAGE"
+        "the source needs CLONE_FROM"
     );
+    // (the self handle has no START, and the right is checked before the state: AC2. A table that is not empty is refused with BAD_STATE below,
+    // through a handle that has START: the second clone of `t`)
     ensure_eq!(
         st(sys::process_clone_handles(me, me)),
-        Some(S::BadState),
-        "a process whose table is not empty takes no clone"
+        Some(S::AccessDenied),
+        "the self handle has no START, so it is no target"
     );
     // a process of another job is refused
     let root = root_job()?;
