@@ -623,7 +623,7 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 
 /// `debug_stat` 271 to 274: see the match below. `debug_stat` 270 (T261 PR 2, OD158 (5)): the process id the kernel keeps the process behind the caller's process handle `a2` under: the key of the
 /// process table whose record names that very object, as the kernel reports it (all ones for a handle that is not a process's, or a process that is gone
-/// or whose record names another object). The suite compares it with `object_info`'s koid of the handle: a process id is the process object's koid
+/// or whose record names another object). The suite compares it with HANDLE_BASIC's koid of the handle: a process id is the process object's koid
 /// (KERNEL-V1-SPEC 3.3). `None` for any other selector. A frame of its own (KT13).
 #[inline(never)]
 fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
@@ -1608,7 +1608,6 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         nr::PROCESS_CREATE
         | nr::JOB_SET_SCHED
         | nr::THREAD_SET_SCHED
-        | nr::THREAD_GET_SCHED
         | nr::JOB_KILL
         | nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
@@ -1626,9 +1625,8 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_KILL
         | nr::PROCESS_SUSPEND
         | nr::PROCESS_RESUME
-        | nr::PROCESS_INFO
         | nr::THREAD_SPAWN
-        | nr::THREAD_INFO
+        | nr::OBJECT_GET_INFO
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
         | nr::PROCESS_EXCEPTION_CHANNEL
@@ -1886,9 +1884,6 @@ fn dispatch_in(
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
     }
-    if n == nr::JOB_INFO {
-        thread::charge_running(); // (`job_info` 9 and 10 read the CPU accounts: the caller's own running time is charged first)
-    }
     let UserState {
         objs,
         procs,
@@ -1988,9 +1983,6 @@ fn ledger_section(
             faults: ksys_faults(),
         },
         jobs: jobs.jobs(),
-        harts_online: crate::smp::online() as u64,
-        job_sched: crate::thread::job_sched(),
-        clock: crate::timer::now_ns,
     };
     ksys::ledger_call(call, a, &mut ctx)
 }
@@ -2016,9 +2008,7 @@ fn ksys_section(
         aspace: as_cell.held_mut(),
         mem: &mut mem,
         faults: ksys_faults(),
-        harts_online: crate::smp::online() as u64,
         job_sched: crate::thread::job_sched(),
-        clock: crate::timer::now_ns,
         windows: crate::kmem::device_windows(),
         defer_out: true,
         deferred: None,
@@ -2093,7 +2083,8 @@ fn dtb_object(
         Rights::READ.0
             | abi::rights::VmoRights::MAP.bits()
             | Rights::DUPLICATE.0
-            | Rights::TRANSFER.0,
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
     );
     let mut mem = crate::vmofam::Session::call();
     let made = ipc::vmo_object_create_with(

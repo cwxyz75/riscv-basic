@@ -602,7 +602,7 @@ unsafe fn exec_with(
                 crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true),
                 crate::sig::Wait::Ready(_)
             ) {}
-            let code = sys::process_info(h).a1 as i64 as i32;
+            let code = sys::process_exit_code(h).a1 as i64 as i32;
             sys::handle_close(h);
             crate::compat::_exit(code)
         }
@@ -805,7 +805,7 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
                 let code = match c.done {
                     Some(code) => code,
                     None => {
-                        let code = sys::process_info(c.h).a1 as i64 as i32;
+                        let code = sys::process_exit_code(c.h).a1 as i64 as i32;
                         sys::handle_close(c.h);
                         code
                     }

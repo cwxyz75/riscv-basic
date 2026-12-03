@@ -839,7 +839,7 @@ impl Os {
     /// A program has ended: its exit code, its handle closed and its `/tmp` removed.
     fn reap(&mut self, pid: u32, h: u64) -> i32 {
         let code = if sys::object_wait(h, signals::TERMINATED, 0).status == 0 {
-            sys::process_info(h).a1 as i64 as i32
+            sys::process_exit_code(h).a1 as i64 as i32
         } else {
             -1
         };

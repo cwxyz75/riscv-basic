@@ -222,8 +222,8 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_SHUTDOWN,
     nr::EVENT_CREATE,
     nr::EVENT_SIGNAL,
-    nr::OBJECT_INFO,
     nr::OBJECT_SIGNALS,
+    nr::OBJECT_GET_INFO,
     nr::PORT_CREATE,
     nr::PORT_BIND,
     nr::PORT_REARM,
@@ -231,11 +231,9 @@ pub const CALLS: &[usize] = &[
     nr::VMO_CREATE,
     nr::VMO_READ,
     nr::VMO_WRITE,
-    nr::VMO_GET_SIZE,
     nr::VMO_COMMIT,
     nr::JOB_CREATE,
     nr::JOB_SET_LIMITS,
-    nr::JOB_INFO,
     nr::RESOURCE_SWAP,
     nr::VMO_CREATE_DMA_IN,
     nr::IODOMAIN_CREATE,
@@ -255,8 +253,8 @@ fn wants(n: usize) -> Option<Kind> {
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND => Kind::Port,
-        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_GET_SIZE | nr::VMO_COMMIT => Kind::Vmo,
-        nr::JOB_CREATE | nr::JOB_SET_LIMITS | nr::JOB_INFO => Kind::Job,
+        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_COMMIT => Kind::Vmo,
+        nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
         nr::IODOMAIN_MAP
         | nr::IODOMAIN_UNMAP
@@ -403,6 +401,13 @@ impl Gen {
             pokes: Vec::new(),
         };
         match n {
+            // (AC5: a topic of any kind, now and then one past the last; a buffer of any size up to past the largest record, or none)
+            nr::OBJECT_GET_INFO => {
+                c.args[1] = self.below(abi::info::TOPICS + 1);
+                let size = self.below(abi::info::MAX_BYTES as u64 + 16);
+                c.args[2] = self.ptr(size);
+                c.args[3] = size;
+            }
             nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE => {
                 // the same rights, or (four times in ten) a random subset of the assigned ones
                 c.args[1] = if self.below(10) < 4 {
@@ -551,10 +556,6 @@ impl Gen {
                 };
                 c.args = [handle, at, size as u64, 0, 0, 0];
                 c.pokes.push((at, raw));
-            }
-            // (12 and 13: the I/O-mapped pages and the vectors, IOMMU6; 14 the large pages, 15 NONPAGED, T323)
-            nr::JOB_INFO => {
-                c.args[1] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15][self.below(12) as usize]
             }
             // (IOMMU6: device ids the host's tree has, now and then one past them; small DMA VMOs, now and then more than a step)
             nr::IODOMAIN_CREATE => {

@@ -237,7 +237,8 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
                     Rights::READ.0
                         | abi::rights::VmoRights::MAP.bits()
                         | Rights::DUPLICATE.0
-                        | Rights::TRANSFER.0,
+                        | Rights::TRANSFER.0
+                        | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
                 ),
             )
             .inspect_err(|_| {

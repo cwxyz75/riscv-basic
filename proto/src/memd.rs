@@ -86,7 +86,7 @@ impl Level {
 
 // ---- the decisions -------------------------------------------------------------------------------------------------------------------
 
-/// A job `memd` knows of: its koid, the pages it has committed (`job_info` 2) and whether `init`'s manifest marked it `oom: kill`.
+/// A job `memd` knows of: its koid, the pages it has committed (the JOB topic's pages) and whether `init`'s manifest marked it `oom: kill`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
     pub koid: u64,

@@ -194,11 +194,34 @@ impl World {
             self.job,
             self.faults,
             &mut self.jobs,
-            &self.job_sched,
             n,
             a,
             staged,
         ) {
+            return (Some(r), None);
+        }
+        if n == nr::OBJECT_GET_INFO {
+            // (AC5: over the process table in the kernel; this world has none, so the topics that read one see no live thread)
+            let procs = ksys::ProcTable::new();
+            let machine = WorldMachine {
+                sched: &self.job_sched,
+            };
+            let r = ksys::object_get_info_in(
+                &a,
+                &mut ksys::InfoCtx {
+                    objs: &mut self.objs,
+                    handles: &self.handles,
+                    procs: &procs,
+                    mem: &mut kcore::vmofam::Single::new(
+                        &mut self.mm,
+                        &mut self.vmos,
+                        &mut self.jobs,
+                    ),
+                    machine: &machine,
+                },
+                &mut self.aspace,
+            )
+            .map_err(|s| (s, None, None));
             return (Some(r), None);
         }
         let mut c = Ctx {
@@ -208,9 +231,7 @@ impl World {
             aspace: &mut self.aspace,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             faults: self.faults,
-            harts_online: 4,
             job_sched: &self.job_sched,
-            clock: || 0,
             windows: &WINDOWS,
             defer_out,
             deferred: None,
@@ -260,6 +281,97 @@ impl World {
     }
 }
 
+/// The machine under `object_get_info` in this world: four harts, and each job's CPU time from the world's scheduling table (at time 0).
+pub struct WorldMachine<'a> {
+    pub sched: &'a kcore::jobsched::JobSchedTable,
+}
+
+impl ksys::Machine for WorldMachine<'_> {
+    fn shootdown_batch(
+        &mut self,
+        _cell: &klock::aslock::AsCell,
+        _batch: &kcore::unmapbatch::UnmapBatch,
+        _remote: bool,
+    ) -> u64 {
+        0
+    }
+    fn harts_online(&self) -> u64 {
+        4
+    }
+    fn job_cpu_ns(&self, job: JobId) -> u64 {
+        self.sched.cpu(job.index())
+    }
+    fn job_rt_used(&self, job: JobId) -> u64 {
+        self.sched.rt_used(job.index(), 0)
+    }
+}
+
+impl World {
+    /// The record `object_get_info(h, topic, ..)` (AC5) copies out, whole: the kernel's own code (`ksys::info_record`), with no process table (the
+    /// topics that read one see no live thread). The copy itself is `info_calls.rs`'s business.
+    pub fn info(&mut self, h: u64, topic: u64) -> Result<Vec<u8>, Status> {
+        let procs = ksys::ProcTable::new();
+        let machine = WorldMachine {
+            sched: &self.job_sched,
+        };
+        let mut rec = [0u8; abi::info::MAX_BYTES];
+        let len = ksys::info_record(
+            abi::Handle(h),
+            topic,
+            &mut ksys::InfoCtx {
+                objs: &mut self.objs,
+                handles: &self.handles,
+                procs: &procs,
+                mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                machine: &machine,
+            },
+            &mut rec,
+        )?;
+        Ok(rec[..len].to_vec())
+    }
+    pub fn job_record(&mut self, h: u64) -> Result<abi::info::JobInfo, Status> {
+        self.info(h, abi::info::JOB)
+            .map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    pub fn vmo_record(&mut self, h: u64) -> Result<abi::info::VmoInfo, Status> {
+        self.info(h, abi::info::VMO)
+            .map(|b| abi::info::VmoInfo::from_bytes(&b))
+    }
+    pub fn basic_record(&mut self, h: u64) -> Result<abi::info::HandleBasic, Status> {
+        self.info(h, abi::info::HANDLE_BASIC)
+            .map(|b| abi::info::HandleBasic::from_bytes(&b))
+    }
+    /// The JOB record of `h` as the pairs the removed `job_info(job, which)` gave (`which` 0 to 15), for the assertions that moved here with it.
+    pub fn job_pair(&mut self, h: u64, which: u64) -> (Option<u64>, Option<u64>) {
+        let r = self.job_record(h).expect("the JOB record");
+        job_pair_of(&r, which)
+    }
+}
+
+/// The pair the removed `job_info(job, which)` gave, read from the JOB record.
+pub fn job_pair_of(r: &abi::info::JobInfo, which: u64) -> (Option<u64>, Option<u64>) {
+    let (u, l) = match which {
+        0 => (r.processes_used, r.processes_limit),
+        1 => (r.threads_used, r.threads_limit),
+        2 => (r.pages_used, r.pages_limit),
+        3 => (r.jobs_used, r.jobs_limit),
+        4 => (r.objects_used, r.objects_limit),
+        5 => (r.ipc_bytes_used, r.ipc_bytes_limit),
+        6 => (r.max_prio, r.rt_budget),
+        7 => (r.processors, r.processors),
+        8 => (r.kernel_bytes_used, r.kernel_bytes_limit),
+        9 => (r.rt_used, r.rt_budget),
+        10 => (r.cpu_ns, 0),
+        11 => (r.regions_limit, r.regions_limit),
+        12 => (r.io_pages_used, r.io_pages_limit),
+        13 => (r.io_vectors_used, r.io_vectors_limit),
+        14 => (r.large_pages_used, r.large_pages_limit),
+        15 => (r.nonpaged, r.nonpaged_own),
+        _ => panic!("no such reading {which}"),
+    };
+    (Some(u), Some(l))
+}
+
 /// The calls that touch no memory, as the kernel runs them (T304): over the handles alone (`ObjCtx`), else over the ledger alone (`JobCtx`). No
 /// `Mm`, no `Vmos` and no address space is in reach here. `None`: not one of them (the call over memory; a staged write is always one).
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +381,6 @@ pub fn narrow_call(
     job: JobId,
     faults: Faults,
     jobs: &mut kcore::job::Jobs,
-    job_sched: &kcore::jobsched::JobSchedTable,
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
@@ -284,13 +395,7 @@ pub fn narrow_call(
         return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    let mut c = JobCtx {
-        o,
-        jobs,
-        harts_online: 4,
-        job_sched,
-        clock: || 0,
-    };
+    let mut c = JobCtx { o, jobs };
     Some(ksys::ledger_call(call, a, &mut c))
 }
 

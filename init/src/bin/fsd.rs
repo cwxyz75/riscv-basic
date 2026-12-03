@@ -66,8 +66,11 @@ const CACHE_FILES: usize = 1024;
 const PAGER_KEY: u64 = 1 << 63;
 /// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
 /// pager's handle has RESIZE and the server keeps its own).
-const FILE_VMO_RIGHTS: u32 =
-    Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+const FILE_VMO_RIGHTS: u32 = Rights::READ.0
+    | VmoRights::MAP.bits()
+    | Rights::DUPLICATE.0
+    | Rights::TRANSFER.0
+    | Rights::INSPECT.0; // (the VMO's size, which a mapper reads: `object_get_info`'s VMO topic, AC5)
 /// The rights of the handle `GetVmo` gives a connection that may write: also WRITE, so a client may map the file shared and writable (T317: the
 /// kernel tracks the stores and `fsd` writes the pages back).
 const FILE_VMO_RIGHTS_RW: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;

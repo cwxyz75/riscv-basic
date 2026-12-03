@@ -1624,3 +1624,20 @@ Section 3.3 and 3.10. A page's place on swap is a slot in its family's page inde
 ## Amendment of 2026-12-03 (abi-coherence AC3, OD258): `thread_spawn`'s record is a versioned `(ptr, size)` record
 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering the abi-coherence epic's questions: Q6 (a), records as `(ptr, size)`, and "All approved" for the spec amendments).** **`thread_spawn`** (section 5, the call's entry, "`args` points to a 64-byte record") becomes **`thread_spawn(process, args, size)`**: `args` and `size` are a versioned record under the convention of SYSCALLS.md, "Versioned records". The record is the entry's fields at offsets 0 to 55 (entry, argument, `tp`, stack bytes, guard bytes, priority and flags, stack pointer), **56 bytes in its first and only version**; the reserved word at offset 56 is gone. A `size` below 56 or above 4096 is INVALID_ARGS, a bad pointer is INVALID_ARGS, a non-zero byte past the 56 is NOT_SUPPORTED, and a longer record with a zero tail is read as the 56. The record is read before the handle (as the entry's error order already says), and a refused call changes nothing.
+
+## Amendment of 2026-12-03 (abi-coherence AC5, OD260): `job_info` and `thread_info` are topics of `object_get_info` — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", AC5's among them); an agent may not amend a spec without it.**
+
+`job_info` and `thread_info` are gone (no stub, their numbers free); a job's and a thread's readings are the JOB and THREAD topics of the one
+introspection call, `object_get_info(handle, topic, buffer, size)` (SYSCALLS.md; KERNEL-V1-SPEC, amendment of the same date). So:
+
+1. **Section 4.9 (line ~815), "readable by `job_info`"**, reads "readable through the JOB topic of `object_get_info`" (its fields `max_prio`,
+   `rt_budget` and `cpu_weight`).
+2. **Section 5.1's table (line ~899), the row Join, "`object_wait(handle, TERMINATED, deadline)` then `thread_info`"**, reads "then the THREAD
+   topic of `object_get_info`" (its `state` ENDED and its `exit_code`).
+3. **Section 5.10 (line ~1019), "three new `job_info` selectors"**, reads "three fields of the JOB topic of `object_get_info`" (`max_prio` and
+   `rt_budget`, `rt_used`, `cpu_ns`).
+4. **Section 8.4, `job_set_sched` (line ~1327), "`job_info` gains selectors 6 (`max_prio`), 7 (RT time used this window, budget), 8 (CPU
+   nanoseconds used by the job's subtree, 0)"**, reads: the JOB topic of `object_get_info` reports them (`max_prio`, `rt_budget`, `cpu_weight`;
+   `rt_used`, the RT time used this window; `cpu_ns`, the CPU nanoseconds used by the job's subtree).

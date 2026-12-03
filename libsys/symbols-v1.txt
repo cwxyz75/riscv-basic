@@ -25,11 +25,10 @@ sys_interrupt_ack
 sys_interrupt_create
 sys_job_create
 sys_job_exception_channel
-sys_job_info
 sys_job_kill
 sys_job_set_limits
 sys_job_set_sched
-sys_object_info
+sys_object_get_info
 sys_object_signals
 sys_object_wait
 sys_pager_create
@@ -50,7 +49,6 @@ sys_process_clone_region
 sys_process_create
 sys_process_exception_channel
 sys_process_exit
-sys_process_info
 sys_process_kill
 sys_process_map
 sys_process_map_info
@@ -69,8 +67,6 @@ sys_socket_write
 sys_system_set_placement
 sys_system_suspend
 sys_thread_exit
-sys_thread_get_sched
-sys_thread_info
 sys_thread_interrupt
 sys_thread_read_state
 sys_thread_resume
@@ -84,7 +80,6 @@ sys_vmo_create
 sys_vmo_create_child
 sys_vmo_create_physical
 sys_vmo_decommit
-sys_vmo_get_size
 sys_vmo_read
 sys_vmo_set_size
 sys_vmo_write

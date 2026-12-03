@@ -261,7 +261,6 @@ fn scenarios() -> Vec<Scenario> {
                 vec![
                     go(w, nr::JOB_CREATE, [jh, BASE, 64, 0, 0, 0]),
                     go(w, nr::JOB_SET_LIMITS, [jh, BASE, 64, 0, 0, 0]),
-                    go(w, nr::JOB_INFO, [jh, 0, 0, 0, 0, 0]),
                 ]
             },
         },
@@ -808,8 +807,36 @@ fn pscenarios() -> Vec<PScenario> {
                 let (ph, v) = w.handles(2);
                 w.call(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, RWX])
                     .unwrap();
-                let _ = go(w, nr::PROCESS_INFO, [ph, 0, 0, 0, 0, 0]);
                 let _ = go(w, nr::PROCESS_MAP_INFO, [ph, BASE_OUT, 4, 0, 0, 0]);
+            },
+        },
+        // (AC5: the record is built in place, and its copy to the caller's own mapped buffer reserves its page list: NO_MEMORY if refused)
+        PScenario {
+            name: "object_get_info",
+            run: |w, go| {
+                let (ph, v) = w.handles(2);
+                let me = {
+                    let p = w.procs.get_mut(&1).unwrap();
+                    kcore::ipc::process_object_create_in(
+                        &mut w.objs,
+                        &mut p.handles,
+                        1,
+                        false,
+                        &mut PW::quota(&mut w.jobs),
+                    )
+                    .unwrap()
+                    .0
+                     .0
+                };
+                w.call(nr::PROCESS_MAP, [me, v, VA, 0, 2 * 4096, RWX])
+                    .unwrap();
+                let _ = go(
+                    w,
+                    nr::OBJECT_GET_INFO,
+                    [ph, abi::info::PROCESS, VA + 4090, 24, 0, 0],
+                );
+                let _ = go(w, nr::OBJECT_GET_INFO, [0, abi::info::THREAD, VA, 56, 0, 0]);
+                let _ = go(w, nr::OBJECT_GET_INFO, [v, abi::info::VMO, VA, 24, 0, 0]);
             },
         },
     ]

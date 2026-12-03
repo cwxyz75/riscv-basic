@@ -23,7 +23,7 @@ fn vmo_create_rows() {
         Status::InvalidArgs
     );
     let v = w.ok(nr::VMO_CREATE, [4 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0, Some(4 * 4096));
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(4 * 4096));
     // a job argument that is not a job handle
     assert_eq!(
         w.err(nr::VMO_CREATE, [4096, 0x999, 0, 0, 0, 0]),
@@ -67,10 +67,7 @@ fn vmo_create_is_charged_to_the_job_and_a_failure_frees_the_vmo() {
 fn vmo_size_read_write_rows() {
     let mut w = world();
     let v = w.ok(nr::VMO_CREATE, [2 * 4096, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(
-        w.err(nr::VMO_GET_SIZE, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
+    assert_eq!(w.vmo_record(0x999).unwrap_err(), Status::BadHandle);
     w.poke(BASE, b"vmo data");
     w.ok(nr::VMO_WRITE, [v, 4090, BASE, 8, 0, 0]);
     w.ok(nr::VMO_READ, [v, 4090, BASE + 0x100, 8, 0, 0]);
@@ -117,10 +114,7 @@ fn vmo_size_read_write_rows() {
         w.err(nr::VMO_READ, [ch, 0, BASE, 1, 0, 0]),
         Status::WrongType
     );
-    assert_eq!(
-        w.err(nr::VMO_GET_SIZE, [ch, 0, 0, 0, 0, 0]),
-        Status::WrongType
-    );
+    assert_eq!(w.vmo_record(ch).unwrap_err(), Status::WrongType);
 }
 
 #[test]
@@ -207,12 +201,12 @@ fn vmo_create_takes_bytes_and_rounds_up_to_pages() {
     let mut w = world();
     let v = w.ok(nr::VMO_CREATE, [1, 0, 0, 0, 0, 0]).0.unwrap();
     assert_eq!(
-        w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0,
+        Some(w.vmo_record(v).unwrap().size),
         Some(4096),
         "one byte is a page"
     );
     let v = w.ok(nr::VMO_CREATE, [4097, 0, 0, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0, Some(8192));
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(8192));
     let top = abi::user::TOP;
     assert!(w.ok(nr::VMO_CREATE, [top, 0, 0, 0, 0, 0]).0.is_some());
     assert_eq!(
@@ -316,10 +310,7 @@ fn vmo_create_large_rows() {
         .ok(nr::VMO_CREATE, [2 * block, 0, large, 0, 0, 0])
         .0
         .unwrap();
-    assert_eq!(
-        w.ok(nr::VMO_GET_SIZE, [v, 0, 0, 0, 0, 0]).0,
-        Some(2 * block)
-    );
+    assert_eq!(Some(w.vmo_record(v).unwrap().size), Some(2 * block));
     assert_eq!(
         free - w.mm.db.free_count(),
         1024,
@@ -343,7 +334,7 @@ fn vmo_create_large_rows() {
     w.ok(nr::VMO_WRITE, [v, block + 8, BASE, 3, 0, 0]);
 }
 
-/// T318: a job's large-page limit (the eighth word of the limits record, `job_info` 14) refuses a block past it with QUOTA and frees nothing, and
+/// T318: a job's large-page limit (the eighth word of the limits record, the JOB topic's large pages) refuses a block past it with QUOTA and frees nothing, and
 /// the pages come back with the VMO.
 #[test]
 fn a_jobs_large_page_limit_is_the_eighth_word() {

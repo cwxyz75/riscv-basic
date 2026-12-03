@@ -1,5 +1,5 @@
 //! Processes and the calls that act across them (TS3b): the process record, and `process_map`, `process_unmap`, `process_self`,
-//! `process_info` and `thread_info` over the process table, with the machine's part (TLB shootdowns) behind
+//! `object_get_info` over the process table, with the machine's part (TLB shootdowns) behind
 //! a small trait.
 
 use crate::Reply;
@@ -56,12 +56,33 @@ pub trait Machine {
     fn skip_cow_protect(&self) -> bool {
         false
     }
-    /// CPU nanoseconds the live thread `tid` has run (AB6: `thread_info` 1 and `process_info` 1); 0 where there is no scheduler.
+    /// CPU nanoseconds the live thread `tid` has run (AB6: `object_get_info`'s THREAD and PROCESS topics, AC5); 0 where there is no scheduler.
     fn thread_cpu_ns(&self, _tid: Tid) -> u64 {
         0
     }
-    /// The same for the calling thread (`thread_info` with handle 0).
+    /// The same for the calling thread (the THREAD topic with handle 0).
     fn current_thread_cpu_ns(&self) -> u64 {
+        0
+    }
+    /// The calling thread's id (the THREAD topic with handle 0); 0 where there is no scheduler.
+    fn current_tid(&self) -> Tid {
+        0
+    }
+    /// The live thread `tid`'s base priority, effective priority and scheduling flags (the THREAD topic); `None` when the scheduler does not
+    /// know it (it has ended) or there is no scheduler.
+    fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
+        None
+    }
+    /// The harts that are online (the JOB topic's `processors`); 1 where there is no machine.
+    fn harts_online(&self) -> u64 {
+        1
+    }
+    /// CPU nanoseconds the threads of job `job` itself have run (SCHED-SMP-SPEC 4.10; the JOB topic sums them over the job's subtree).
+    fn job_cpu_ns(&self, _job: JobId) -> u64 {
+        0
+    }
+    /// Nanoseconds job `job`'s threads have run at a real-time base priority in the current 100 ms window (the JOB topic's `rt_used`).
+    fn job_rt_used(&self, _job: JobId) -> u64 {
         0
     }
     /// Negative control: leave out the shootdown that call number `call` (`VMO_DECOMMIT` or `PROCESS_PROTECT`) owes the other harts before a
@@ -1677,28 +1698,17 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
         nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
-        // `process_info(process, which)`: 0 the exit code of an ended process (BAD_STATE while it runs), 1 the CPU nanoseconds its threads have
-        // run, ended and live (needs INSPECT, works while it runs; AB6)
-        nr::PROCESS_INFO if a[1] == 1 => process_cpu(a, c),
-        nr::PROCESS_INFO if a[1] != 0 => Err(Status::InvalidArgs),
-        nr::PROCESS_INFO => process_info(a, c),
-        // `thread_info(thread, which)`: 0 the exit code of an ended thread, 1 its CPU nanoseconds (works while it runs; AB6)
-        // (handle 0 names the calling thread, as in `thread_set_sched`: it needs no right)
-        nr::THREAD_INFO if a[1] == 1 && a[0] == 0 => {
-            Ok((Some(c.machine.current_thread_cpu_ns()), None))
-        }
-        nr::THREAD_INFO if a[1] == 1 => thread_cpu(a, c),
-        nr::THREAD_INFO if a[1] != 0 => Err(Status::InvalidArgs),
-        nr::THREAD_INFO => thread_info(a, c),
+        // `object_get_info(handle, topic, buffer, size)` (AC5): the record of the topic, a prefix of it copied to the caller
+        nr::OBJECT_GET_INFO => crate::info::object_get_info(a, c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
         nr::RESOURCE_SWAP => resource_swap(a, c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
     };
 
-    // (a call that holds no address space leaves the sync to the kernel's own, which takes every space's lock first: the sync reaches all of them, and
-    // another hart's copy may have set the flag at any moment)
-    if !call_holds_no_space(n) {
+    // (a call that holds no address space, or only the caller's, leaves the sync to the kernel's own, which takes every space's lock first: the sync
+    // reaches all of them, and another hart's copy may have set the flag at any moment)
+    if !call_holds_no_space(n) && !call_holds_caller_space_only(n) {
         cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
     }
     Some(r.map_err(e))
@@ -1714,9 +1724,13 @@ pub fn call_holds_no_space(n: usize) -> bool {
             | nr::MEMORY_PRESSURE_CREATE
             | nr::RESOURCE_SWAP
             | nr::PROCESS_CLONE_HANDLES
-            | nr::PROCESS_INFO
-            | nr::THREAD_INFO
     )
+}
+
+/// The calls of `proc_call` that touch only the caller's own address space (to copy their answer out), so the kernel runs them holding that space's lock
+/// alone (`AsLocks::caller`): `object_get_info` (AC5). Like the calls of [`call_holds_no_space`] they must not run `cow_sync`.
+pub fn call_holds_caller_space_only(n: usize) -> bool {
+    n == nr::OBJECT_GET_INFO
 }
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).
@@ -2637,108 +2651,6 @@ fn map_record(aspace: &AddressSpace, vaddr: u64, bytes: &mut [u8; 48]) -> u64 {
         *out = w.to_le_bytes();
     }
     next
-}
-
-/// `proc_call`'s `nr::PROCESS_INFO if a[1] == 1` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn process_cpu<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        machine,
-        me,
-        ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (pid, terminated, ended) =
-        ipc::process_cpu_info(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    let live = if terminated {
-        0
-    } else {
-        procs.get(&pid).map_or(0, |p| {
-            p.live_tids
-                .iter()
-                .fold(0u64, |s, &t| s.saturating_add(machine.thread_cpu_ns(t)))
-        })
-    };
-    Ok((Some(ended.saturating_add(live)), None))
-}
-
-/// `proc_call`'s `nr::PROCESS_INFO` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn process_info<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs, procs, me, ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (_, _, terminated, code) =
-        ipc::process_of(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if !terminated {
-        return Err(Status::BadState);
-    }
-    Ok((Some(code as i64 as u64), None))
-}
-
-/// `proc_call`'s `nr::THREAD_INFO if a[1] == 1` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn thread_cpu<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        machine,
-        me,
-        ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (obj, pid, terminated, final_ns) =
-        ipc::thread_cpu_info(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if terminated {
-        return Ok((Some(final_ns), None));
-    }
-    let tid = match objs.get(obj) {
-        Some(ipc::KObj::Thread(t)) => t.tid,
-        _ => None,
-    }
-    .filter(|t| procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
-    Ok((Some(tid.map_or(0, |t| machine.thread_cpu_ns(t))), None))
-}
-
-/// `proc_call`'s `nr::THREAD_INFO` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn thread_info<M: PhysMem, X: Machine>(
-    a: &[u64; 6],
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs, procs, me, ..
-    } = c;
-    let me = *me;
-    let caller = procs.get(&me).ok_or(Status::BadState)?;
-    let (terminated, code) = ipc::thread_of(objs, &caller.handles, Handle(a[0]), Rights::INSPECT)?;
-    if !terminated {
-        return Err(Status::BadState);
-    }
-    Ok((Some(code as i64 as u64), None))
 }
 
 /// `proc_call`'s `nr::MEMORY_PRESSURE_CREATE` (T320, OD236 (4); a frame of its own: KT13): a memory-pressure object at the level the machine is at now, for a

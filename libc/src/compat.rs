@@ -889,7 +889,7 @@ fn map_file(
     if !src.off.is_multiple_of(PAGE as u64) {
         return Err(19);
     }
-    let vsz = rt::sys::vmo_get_size(h.0);
+    let vsz = rt::sys::vmo_size(h.0);
     if vsz.status != 0 {
         return Err(19);
     }
@@ -914,7 +914,10 @@ fn map_file(
                 use rt::abi::rights::Rights;
                 let d = rt::sys::handle_duplicate(
                     h.0,
-                    Rights::READ.0 | rt::abi::rights::VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+                    Rights::READ.0
+                        | rt::abi::rights::VmoRights::MAP.bits()
+                        | Rights::DUPLICATE.0
+                        | Rights::INSPECT.0,
                 );
                 if d.status != 0 {
                     return Err(mem_errno(d.status));
@@ -939,13 +942,17 @@ fn map_file(
                 Rights::READ.0
                     | Rights::WRITE.0
                     | rt::abi::rights::VmoRights::MAP.bits()
-                    | Rights::DUPLICATE.0,
+                    | Rights::DUPLICATE.0
+                    | Rights::INSPECT.0,
             )?;
         } else {
             use rt::abi::rights::Rights;
             let d = rt::sys::handle_duplicate(
                 h.0,
-                Rights::READ.0 | rt::abi::rights::VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+                Rights::READ.0
+                    | rt::abi::rights::VmoRights::MAP.bits()
+                    | Rights::DUPLICATE.0
+                    | Rights::INSPECT.0,
             );
             if d.status != 0 {
                 return Err(mem_errno(d.status));
@@ -963,7 +970,10 @@ fn map_file(
             }
             fv = narrow(
                 Own(c.a1 as u64),
-                Rights::READ.0 | rt::abi::rights::VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+                Rights::READ.0
+                    | rt::abi::rights::VmoRights::MAP.bits()
+                    | Rights::DUPLICATE.0
+                    | Rights::INSPECT.0,
             )?;
         }
     }
@@ -1203,7 +1213,8 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
             Rights::READ.0
                 | Rights::WRITE.0
                 | rt::abi::rights::VmoRights::MAP.bits()
-                | Rights::DUPLICATE.0,
+                | Rights::DUPLICATE.0
+                | Rights::INSPECT.0,
         )?;
         let (done, st) = replace(me, child.0, a, 0, b - a, 1);
         if done > 0 {

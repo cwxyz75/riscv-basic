@@ -17,7 +17,6 @@ struct Bare {
     objs: Kobjs,
     handles: HandleTable,
     jobs: Jobs,
-    sched: kcore::jobsched::JobSchedTable,
 }
 
 impl Bare {
@@ -26,7 +25,6 @@ impl Bare {
             objs: Kobjs::new(),
             handles: HandleTable::new(64),
             jobs: Jobs::new(),
-            sched: kcore::jobsched::JobSchedTable::new(),
         }
     }
     fn obj(&mut self, n: usize, a: [u64; 6]) -> Option<Reply> {
@@ -53,9 +51,6 @@ impl Bare {
                     faults: Faults::default(),
                 },
                 jobs: &mut self.jobs,
-                harts_online: 2,
-                job_sched: &self.sched,
-                clock: || 0,
             },
         )
     }
@@ -96,11 +91,6 @@ fn handle_and_event_calls_run_with_no_memory_and_no_ledger() {
         .unwrap()
         .unwrap();
     assert_eq!(s.unwrap() as u32 & set, set);
-    let (koid, _) = b
-        .obj(nr::OBJECT_INFO, [ev, 0, 0, 0, 0, 0])
-        .unwrap()
-        .unwrap();
-    assert_ne!(koid, Some(0));
     let (r, _) = b
         .obj(
             nr::HANDLE_REPLACE,
@@ -153,26 +143,8 @@ fn creating_calls_and_ports_run_over_the_ledger_alone() {
             & signals::READABLE,
         signals::READABLE
     );
-    // job_info reads the ledger alone
-    let root = h_root(&mut b);
-    let (used, _) = b.ledger_n(nr::JOB_INFO, [root, 4, 0, 0, 0, 0]).unwrap();
-    assert_eq!(used, Some(b.objects()));
-}
-
-/// A handle to the root job with INSPECT (what `job_info` needs), made in the registry directly.
-fn h_root(b: &mut Bare) -> u64 {
-    kcore::ipc::job_object_create(
-        &mut b.objs,
-        &mut b.handles,
-        JobId::ROOT,
-        Rights::JOB,
-        &mut kcore::ipc::Quota {
-            jobs: &mut b.jobs,
-            job: None,
-        },
-    )
-    .unwrap()
-    .0
+    // (AC5: the JOB topic of `object_get_info` copies its record out, so it is not a ledger call: `ksys/tests/info_calls.rs`)
+    assert!(ledger_call_of(nr::OBJECT_GET_INFO, None).is_none());
 }
 
 #[test]
@@ -186,7 +158,7 @@ fn calls_that_copy_memory_are_neither_kind() {
         nr::SOCKET_WRITE,
         nr::VMO_CREATE,
         nr::VMO_READ,
-        nr::VMO_GET_SIZE,
+        nr::OBJECT_GET_INFO,
         nr::JOB_CREATE,
         nr::JOB_SET_LIMITS,
         nr::PORT_WAIT_MANY,

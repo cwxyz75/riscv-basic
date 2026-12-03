@@ -32,8 +32,11 @@ const POOL: Limits2 = Limits2 {
     file_bytes: 8 * 1024 * 1024,
 };
 /// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
-const FILE_VMO_RIGHTS: u32 =
-    Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+const FILE_VMO_RIGHTS: u32 = Rights::READ.0
+    | VmoRights::MAP.bits()
+    | Rights::DUPLICATE.0
+    | Rights::TRANSFER.0
+    | Rights::INSPECT.0; // (the VMO's size, which a mapper reads: `object_get_info`'s VMO topic, AC5)
 /// The rights of the handle a client gets to a file's VMO from a connection that may write it (Q-PXM Q3): the read-only rights and WRITE, so a
 /// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages) and never RESIZE (T326, OD241: the client cannot take the
 /// file's pages with `vmo_decommit` or change its size with `vmo_set_size`; memfsd does that with its own handle, on `SetSize`).
@@ -67,7 +70,7 @@ impl Vmos for SysVmos {
     }
 
     fn size(&self, v: &u64) -> usize {
-        sys::vmo_get_size(*v).a1
+        sys::vmo_size(*v).a1
     }
 
     fn set_size(&mut self, v: &u64, bytes: usize) -> Result<(), StoreError> {
@@ -1016,7 +1019,7 @@ pub fn app_main() -> i32 {
         return 3;
     };
     // Only the table is needed to build the tree: read a prefix of the image.
-    let total = rt::sys::vmo_get_size(image_vmo).a1;
+    let total = rt::sys::vmo_size(image_vmo).a1;
     let table_len = total.min(128 * 1024);
     let Some(prefix) = rt::spawn::read_image(image_vmo, 0, table_len as u64) else {
         return 4;

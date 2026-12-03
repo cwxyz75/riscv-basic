@@ -19,7 +19,7 @@ use session::*;
 /// Read the boot image table through the VMO: (header, then entries) as `proto::bootimg::parse`
 /// wants contiguous bytes, so read the whole image (it is small) into the heap.
 fn read_image(vmo: u64) -> Option<Vec<u8>> {
-    let size = rt::sys::vmo_get_size(vmo);
+    let size = rt::sys::vmo_size(vmo);
     if size.status != 0 {
         return None;
     }
@@ -363,7 +363,7 @@ fn run_program(
         sys::handle_close(proc);
         return String::from("run: the program did not finish\r\n");
     }
-    let code = sys::process_info(proc);
+    let code = sys::process_exit_code(proc);
     sys::handle_close(proc);
     out.push_str(&alloc::format!("[exit {}]\r\n", code.a1 as i64));
     out
@@ -525,7 +525,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                             sys::clock_get() + 3000,
                         );
                         let msg = if w.status == 0 {
-                            alloc::format!("job: exit {}\n", sys::process_info(j).a1 as i64)
+                            alloc::format!("job: exit {}\n", sys::process_exit_code(j).a1 as i64)
                         } else {
                             String::from("job: still running\n")
                         };
@@ -671,7 +671,7 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
         sys::clock_get() + 5000,
     );
     let code = if w.status == 0 {
-        sys::process_info(consoled).a1 as i64
+        sys::process_exit_code(consoled).a1 as i64
     } else {
         -1
     };
@@ -776,7 +776,7 @@ fn sessions_test(
             sys::clock_get() + 5000,
         );
         let code = if w.status == 0 {
-            sys::process_info(stack.sh).a1 as i64
+            sys::process_exit_code(stack.sh).a1 as i64
         } else {
             -999
         };
@@ -798,7 +798,7 @@ fn sessions_test(
         l != "spinning"
     });
     let job = sys::handle_duplicate(stack.session, rt::abi::rights::Rights::SAME.0);
-    let running = sys::job_info(job.a1 as u64, 0).a1;
+    let running = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     say(&alloc::format!(
         "job processes while open: {}\r\n",
         if running >= 5 {
@@ -809,13 +809,13 @@ fn sessions_test(
     ));
     stop_stack(stack);
     // (processes are reaped a moment after the kill)
-    let mut left = sys::job_info(job.a1 as u64, 0).a1;
+    let mut left = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     for _ in 0..100 {
         if left == 0 {
             break;
         }
         io::nap(20);
-        left = sys::job_info(job.a1 as u64, 0).a1;
+        left = sys::job_usage(job.a1 as u64, sys::Reading::Processes).a1;
     }
     say(&alloc::format!("job processes after close: {left}\r\n"));
     sys::handle_close(mine);
@@ -1012,7 +1012,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         return 25;
     }
     say("attached: a prompt, and a job running");
-    let before = sys::job_info(job, 0).a1;
+    let before = sys::job_usage(job, sys::Reading::Processes).a1;
 
     // 2. the backend closes: a detach, not a hangup
     sys::handle_close(mine);
@@ -1025,7 +1025,7 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
         } else {
             "runs"
         },
-        if sys::job_info(job, 0).a1 >= before {
+        if sys::job_usage(job, sys::Reading::Processes).a1 >= before {
             "runs"
         } else {
             "lost processes"
@@ -1075,13 +1075,13 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     ));
     sys::handle_close(mine);
     stop_stack(stack);
-    let mut left = sys::job_info(job, 0).a1;
+    let mut left = sys::job_usage(job, sys::Reading::Processes).a1;
     for _ in 0..100 {
         if left == 0 {
             break;
         }
         io::nap(20);
-        left = sys::job_info(job, 0).a1;
+        left = sys::job_usage(job, sys::Reading::Processes).a1;
     }
     say(&alloc::format!("job processes after the hangup: {left}"));
     sys::handle_close(job);
@@ -1174,7 +1174,7 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     use rt::abi::rights::Rights;
     use rt::sys;
     // the table is at the start of the image; the program is read from its extent
-    let total = sys::vmo_get_size(image_vmo);
+    let total = sys::vmo_size(image_vmo);
     if total.status != 0 {
         return 4;
     }
@@ -1257,5 +1257,5 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     if w.status != 0 {
         return 55;
     }
-    sys::process_info(p).a1 as i64 as i32
+    sys::process_exit_code(p).a1 as i64 as i32
 }

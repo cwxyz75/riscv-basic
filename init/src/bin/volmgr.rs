@@ -216,7 +216,7 @@ fn discover(dm: u64, txid: &mut u32, index: u16) -> Discovered {
 }
 
 fn image_file(bi: u64, name: &[u8]) -> Option<Vec<u8>> {
-    let total = sys::vmo_get_size(bi).a1;
+    let total = sys::vmo_size(bi).a1;
     let prefix = rt::spawn::read_image(bi, 0, (total as u64).min(128 * 1024))?;
     let entries = bootimg::parse_prefix(&prefix, total).ok()?;
     let e = entries.iter().find(|e| e.name == name)?;

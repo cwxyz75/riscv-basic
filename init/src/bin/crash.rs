@@ -92,7 +92,7 @@ pub fn app_main() -> i32 {
             let b = rt::BOOTSTRAP;
             let wrong = rt::abi::status::Status::WrongType as i32;
             let ok = w.status == rt::abi::status::Status::BadHandle as i32
-                && rt::sys::job_info(b, 0).status == wrong
+                && rt::sys::job_usage(b, rt::sys::Reading::Processes).status == wrong
                 && rt::sys::resource_dtb(b).status == wrong
                 && rt::syscall(rt::abi::syscall::DEBUG_STAT, [b as usize, 0, 0, 0, 0, 0]).status
                     == wrong;
@@ -197,7 +197,7 @@ pub fn app_main() -> i32 {
             // exits with 6, the last thread's code and so the process's
             let h = spawn(thread_exit_four, 0);
             let r = rt::sys::object_wait(h, rt::abi::signals::TERMINATED, u64::MAX);
-            if r.status != 0 || rt::sys::thread_info(h).a1 != 4 {
+            if r.status != 0 || rt::sys::thread_exit_code(h).a1 != 4 {
                 return 100;
             }
             rt::sys::thread_exit(6);
@@ -410,7 +410,7 @@ pub fn app_main() -> i32 {
             }
         }
         // T294: the kernel memory one kind of record costs. Make threads (104), VMOs (105) or mappings (106) until the job says no, then stay
-        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (`job_info` 8).
+        // alive for the parent to measure what the kernel holds (`debug_stat` 109) against what the job was charged (the JOB topic's kernel bytes).
         104 => {
             extern "C" fn sleeper(_a: u64, _tid: u64) -> ! {
                 static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -870,7 +870,7 @@ pub fn app_main() -> i32 {
             if rt::sys::thread_set_sched(0, 12, 0).status != 0 {
                 return 2;
             }
-            let got = rt::sys::thread_get_sched(0);
+            let got = rt::sys::thread_sched(0);
             if got.status != 0 || got.a1 & 0xff != 12 || (got.a1 >> 16) & 0xff != 12 {
                 return 3;
             }
@@ -886,7 +886,7 @@ pub fn app_main() -> i32 {
             rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
             let mut b = [0u8; 1];
             rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
-            return (rt::sys::thread_get_sched(0).a1 & 0xff) as i32;
+            return (rt::sys::thread_sched(0).a1 & 0xff) as i32;
         }
         // 68: spawn three threads that sleep for ever, then (mode in the high bits) exit, fault or wait to be killed:
         // everything the process held, spawned stacks included, must come back (review 2026-11-15, finding 1).
@@ -2870,7 +2870,7 @@ fn file_mapper() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_get_size(v).a1 as u64;
+    let size = rt::sys::vmo_size(v).a1 as u64;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
     let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
@@ -2963,7 +2963,7 @@ fn swap_backend() -> i32 {
     let mut cell: alloc_free::Cells = alloc_free::Cells::new(slots);
     // (the window is mapped, and the pages are copied with plain loads and stores: a `vmo_read` or `vmo_write` of a page takes a frame of the kernel's heap for its
     // copy, which a machine at its floor of frames may refuse: the service that makes the room must not need any)
-    let size = rt::sys::vmo_get_size(window).a1 as u64;
+    let size = rt::sys::vmo_size(window).a1 as u64;
     let me = rt::sys::process_self().a1 as u64;
     let mapped = rt::sys::process_map_anywhere(me, window, 0, size, 3);
     if mapped.status != 0 {

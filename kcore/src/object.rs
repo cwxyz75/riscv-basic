@@ -511,7 +511,7 @@ impl<T: Object> Registry<T> {
         &self.dirty
     }
 
-    /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_info` reports).
+    /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_get_info`'s HANDLE_BASIC reports).
     pub fn koid(&self, id: ObjId) -> Option<u64> {
         self.slot(id).map(|s| s.koid)
     }

@@ -665,36 +665,18 @@ fn the_io_limits_are_fields_of_the_limits_record_and_job_info_reads_them() {
     );
     assert_eq!(h.set_io_limits(weak, 1, 1), Status::AccessDenied);
     // no default: unlimited until set
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(NONE))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 13, 0, 0, 0, 0]),
-        (Some(0), Some(NONE))
-    );
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(NONE)));
+    assert_eq!(h.w.job_pair(parent, 13), (Some(0), Some(NONE)));
     assert_eq!(h.set_io_limits(parent, 8, 3), Status::Ok);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 13, 0, 0, 0, 0]),
-        (Some(0), Some(3))
-    );
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(8)));
+    assert_eq!(h.w.job_pair(parent, 13), (Some(0), Some(3)));
     // a child inherits the smaller cap and cannot exceed it
     let bytes: Vec<u8> = [NONE; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
     h.w.poke(BASE, &bytes);
     let child = h.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
     assert_eq!(h.set_io_limits(child, 100, NONE), Status::Ok);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(0), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 13, 0, 0, 0, 0]),
-        (Some(0), Some(3))
-    );
+    assert_eq!(h.w.job_pair(child, 12), (Some(0), Some(8)));
+    assert_eq!(h.w.job_pair(child, 13), (Some(0), Some(3)));
     let d = h
         .ok(nr::IODOMAIN_CREATE, [res, 20, child, 0, 0, 0])
         .0
@@ -702,27 +684,18 @@ fn the_io_limits_are_fields_of_the_limits_record_and_job_info_reads_them() {
     let v = h.dma(res, 9);
     assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 9, RW, 0]), Status::Quota);
     h.map(d, v, 0, 5, RW);
+    assert_eq!(h.w.job_pair(child, 12), (Some(5), Some(8)));
     assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(5), Some(8))
-    );
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
+        h.w.job_pair(parent, 12),
         (Some(5), Some(8)),
         "counted on the ancestors"
     );
     // a new limit below the usage is not an error; later charges fail
     assert_eq!(h.set_io_limits(parent, 2, 3), Status::Ok);
     assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 1, RW, 0]), Status::Quota);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
-        (Some(5), Some(2))
-    );
+    assert_eq!(h.w.job_pair(child, 12), (Some(5), Some(2)));
     h.close(d);
-    assert_eq!(
-        h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
-        (Some(0), Some(2))
-    );
+    assert_eq!(h.w.job_pair(parent, 12), (Some(0), Some(2)));
 }
 
 /// 7.4: a device that faults the moment it is attached (a device a killed supervisor left running, 10.3), before the call has made
@@ -868,7 +841,7 @@ fn offline(h: &mut Host<'_>, f: u16) -> bool {
 }
 
 fn vector_usage(h: &mut Host<'_>, job: u64) -> (Option<u64>, Option<u64>) {
-    h.ok(nr::JOB_INFO, [job, 13, 0, 0, 0, 0])
+    h.w.job_pair(job, 13)
 }
 
 /// The state every vector test ends in: no route, no identity, no file frame, no charge left behind (the leak oracle of 8.3).

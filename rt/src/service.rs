@@ -259,7 +259,7 @@ impl<C> Core<C> {
         // Both ends of one channel must never be served at once: neither would ever see PEER_CLOSED, the
         // connections could not be reclaimed, and a reply sent on one end would be read back as a request
         // on the other (an endless exchange).
-        let info = sys::object_info(ch);
+        let info = sys::koids(ch);
         if info.status != 0 || (info.a2 != 0 && self.own.contains(&(info.a2 as u64))) {
             return None;
         }

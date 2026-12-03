@@ -1,4 +1,4 @@
-//! The job calls on the host (TS3b): `job_create`, `job_set_limits`, `job_info`, with the error rows of SYSCALLS.md.
+//! The job calls on the host (TS3b): `job_create`, `job_set_limits`, `object_get_info`'s JOB topic, with the error rows of SYSCALLS.md.
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -61,19 +61,16 @@ fn job_create_makes_a_child_with_the_limits() {
     let child = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
     // the limits read back, and a fresh job uses nothing
     for (which, limit) in [(0, 4), (1, 8), (2, 100), (3, 3), (4, 50), (5, 4096)] {
-        let (used, lim) = w.ok(nr::JOB_INFO, [child, which, 0, 0, 0, 0]);
+        let (used, lim) = w.job_pair(child, which);
         assert_eq!(lim, Some(limit), "limit {which}");
         assert!(used.is_some());
     }
     assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 7, 0, 0, 0, 0]),
+        w.job_pair(child, 7),
         (Some(4), Some(4)),
         "the processors online, in both registers"
     );
-    assert!(
-        w.ok(nr::JOB_INFO, [child, 6, 0, 0, 0, 0]).0.is_some(),
-        "the scheduling limits"
-    );
+    assert!(w.job_pair(child, 6).0.is_some(), "the scheduling limits");
 }
 
 #[test]
@@ -112,7 +109,7 @@ fn job_create_rows() {
         "the job allows one child job"
     );
     // and a child can never have more than its ancestor allows, whatever its own limits say
-    let (used, _) = w.ok(nr::JOB_INFO, [one, 3, 0, 0, 0, 0]);
+    let (used, _) = w.job_pair(one, 3);
     assert_eq!(used, Some(1));
 }
 
@@ -183,11 +180,11 @@ fn job_set_limits_needs_set_limits_and_checks_rights_before_the_pointer() {
     );
     w.poke(BASE, &limits([7, NONE, NONE, NONE, NONE, NONE]));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 0, 0, 0, 0, 0]).1, Some(7));
+    assert_eq!(w.job_pair(child, 0).1, Some(7));
 }
 
 /// T254 (OD213 (8)): the seventh word is the job's kernel-bytes limit; 0 is the derived default (the page limit times 512, no limit with no
-/// page limit), which `job_info` 8 reports as the limit in force; `job_set_limits` sets it and sets it back.
+/// page limit), which the JOB topic's kernel bytes reports as the limit in force; `job_set_limits` sets it and sets it back.
 #[test]
 fn the_kernel_bytes_limit_is_the_seventh_word_and_zero_derives_it() {
     let mut w = world();
@@ -195,70 +192,64 @@ fn the_kernel_bytes_limit_is_the_seventh_word_and_zero_derives_it() {
     w.poke(BASE, &limits([NONE, NONE, 100, NONE, NONE, NONE]));
     let child = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
     assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        w.job_pair(child, 8).1,
         Some(100 * 512),
         "derived: the page limit times 512"
     );
     w.poke(BASE, &limits7([NONE, NONE, 100, NONE, NONE, NONE, 123_456]));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
     assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        w.job_pair(child, 8).1,
         Some(123_456),
         "its own, whatever the page limit"
     );
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 2, 0, 0, 0, 0]).1, Some(100));
+    assert_eq!(w.job_pair(child, 2).1, Some(100));
     w.poke(BASE, &limits([NONE; 6]));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
     assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 8, 0, 0, 0, 0]).1,
+        w.job_pair(child, 8).1,
         Some(NONE),
         "derived from no page limit: no limit"
     );
     // a child made with a limit of its own
     w.poke(BASE, &limits7([NONE, NONE, 1, NONE, NONE, NONE, 1 << 20]));
     let own = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
-    assert_eq!(w.ok(nr::JOB_INFO, [own, 8, 0, 0, 0, 0]).1, Some(1 << 20));
+    assert_eq!(w.job_pair(own, 8).1, Some(1 << 20));
 }
 
 #[test]
 fn job_info_rows() {
     let mut w = world();
     let root = root_handle(&mut w, Rights::JOB);
-    assert_eq!(
-        w.err(nr::JOB_INFO, [0x999, 0, 0, 0, 0, 0]),
-        Status::BadHandle
-    );
+    assert_eq!(w.job_record(0x999).unwrap_err(), Status::BadHandle);
     let (ch, _) = w.pair(nr::CHANNEL_CREATE);
-    assert_eq!(w.err(nr::JOB_INFO, [ch, 0, 0, 0, 0, 0]), Status::WrongType);
+    assert_eq!(w.job_record(ch).unwrap_err(), Status::WrongType);
     let manage_only = w.narrow(root, Rights::MANAGE);
+    assert_eq!(w.job_record(manage_only).unwrap_err(), Status::AccessDenied);
     assert_eq!(
-        w.err(nr::JOB_INFO, [manage_only, 0, 0, 0, 0, 0]),
-        Status::AccessDenied
-    );
-    assert_eq!(
-        w.err(nr::JOB_INFO, [root, 16, 0, 0, 0, 0]),
+        w.info(root, abi::info::TOPICS).unwrap_err(),
         Status::InvalidArgs
     );
     // the usage counts what was made: a channel is two objects, charged to the job
-    let before = w.ok(nr::JOB_INFO, [root, 4, 0, 0, 0, 0]).0.unwrap();
+    let before = w.job_pair(root, 4).0.unwrap();
     w.pair(nr::CHANNEL_CREATE);
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [root, 4, 0, 0, 0, 0]).0.unwrap(),
-        before + 2
-    );
+    assert_eq!(w.job_pair(root, 4).0.unwrap(), before + 2);
 }
 
 #[test]
 fn a_job_handle_is_a_full_register_and_a_value_that_names_nothing_is_bad_handle() {
     let mut w = world();
-    for n in [nr::JOB_CREATE, nr::JOB_SET_LIMITS, nr::JOB_INFO] {
+    for n in [nr::JOB_CREATE, nr::JOB_SET_LIMITS, nr::OBJECT_GET_INFO] {
         // (AB1: no width rule on a handle; the table refuses what it does not hold)
         assert_eq!(wide_argument_error(n, &[1 << 32, 0, 0, 0, 0, 0]), None);
+    }
+    for n in [nr::JOB_CREATE, nr::JOB_SET_LIMITS] {
         assert_eq!(w.err(n, [1 << 40 | 1, 0, 0, 0, 0, 0]), Status::BadHandle);
     }
+    assert_eq!(w.job_record(1 << 40 | 1).unwrap_err(), Status::BadHandle);
 }
 
-/// SCHED-SMP-SPEC 4.5, 4.10: `job_info` 9 is the RT time run in the current window against the budget, 10 the CPU time of the job and
+/// SCHED-SMP-SPEC 4.5, 4.10: the JOB topic's real-time time is the RT time run in the current window against the budget, 10 the CPU time of the job and
 /// the jobs below it; a reused slot starts from nothing.
 #[test]
 fn job_info_reports_rt_and_cpu_time_of_the_subtree() {
@@ -269,29 +260,18 @@ fn job_info_reports_rt_and_cpu_time_of_the_subtree() {
     let b = w.ok(nr::JOB_CREATE, [a, BASE, 64, 0, 0, 0]).0.unwrap();
     let ids = w.jobs.live_ids();
     let (ja, jb) = (ids[1].index(), ids[2].index());
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [a, 9, 0, 0, 0, 0]),
-        (Some(0), Some(100_000_000))
-    );
+    assert_eq!(w.job_pair(a, 9), (Some(0), Some(100_000_000)));
     let (ta, tb) = (w.job_sched.tag(ja), w.job_sched.tag(jb));
     w.job_sched.charge(ta, 30_000_000, true, 40_000_000); // 30 ms of RT time in window 0
     w.job_sched.charge(tb, 5_000_000, false, 45_000_000); // 5 ms of ordinary time in the child
-    assert_eq!(w.ok(nr::JOB_INFO, [a, 9, 0, 0, 0, 0]).0, Some(30_000_000));
+    assert_eq!(w.job_pair(a, 9).0, Some(30_000_000));
     assert_eq!(
-        w.ok(nr::JOB_INFO, [a, 10, 0, 0, 0, 0]),
+        w.job_pair(a, 10),
         (Some(35_000_000), Some(0)),
         "the job and the child"
     );
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [b, 10, 0, 0, 0, 0]).0,
-        Some(5_000_000),
-        "the child alone"
-    );
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [b, 9, 0, 0, 0, 0]).0,
-        Some(0),
-        "the child ran no RT time"
-    );
+    assert_eq!(w.job_pair(b, 10).0, Some(5_000_000), "the child alone");
+    assert_eq!(w.job_pair(b, 9).0, Some(0), "the child ran no RT time");
 }
 
 #[test]
@@ -304,11 +284,11 @@ fn a_job_slot_that_is_used_again_starts_with_no_cpu_time() {
     w.job_sched.charge(2, 9_000_000, true, 9_000_000);
     let b = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
     assert_eq!(w.jobs.live_ids()[2].index(), 2);
-    assert_eq!(w.ok(nr::JOB_INFO, [b, 10, 0, 0, 0, 0]).0, Some(0));
-    assert_eq!(w.ok(nr::JOB_INFO, [b, 9, 0, 0, 0, 0]).0, Some(0));
+    assert_eq!(w.job_pair(b, 10).0, Some(0));
+    assert_eq!(w.job_pair(b, 9).0, Some(0));
 }
 
-/// PL8 (AC3: a field of the limits record): the region limit needs SET_LIMITS (as `job_set_limits` does), shows in `job_info` 11 as the effective limit (the
+/// PL8 (AC3: a field of the limits record): the region limit needs SET_LIMITS (as `job_set_limits` does), shows in the JOB topic's region limit as the effective limit (the
 /// smallest along the ancestors, at most `MAX_REGIONS`), and a child inherits what its parent set. A record that does not set it clears it.
 #[test]
 fn the_region_limit_is_a_quota_that_children_inherit() {
@@ -319,7 +299,7 @@ fn the_region_limit_is_a_quota_that_children_inherit() {
     let parent = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
     let max = abi::limits::MAX_REGIONS as u64;
     assert_eq!(
-        w.ok(nr::JOB_INFO, [parent, 11, 0, 0, 0, 0]),
+        w.job_pair(parent, 11),
         (Some(max), Some(max)),
         "no quota: the backstop"
     );
@@ -327,33 +307,29 @@ fn the_region_limit_is_a_quota_that_children_inherit() {
     w.ok(nr::JOB_SET_LIMITS, [parent, BASE, FULL, 0, 0, 0]);
     w.poke(BASE, &limits([NONE; 6]));
     let child = w.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0,
-        Some(100),
-        "a child inherits"
-    );
+    assert_eq!(w.job_pair(child, 11).0, Some(100), "a child inherits");
     // a child's own limit may be lower, never higher than the parent's
     w.poke(BASE, &limits_full(REGIONS, 10, 0, 0));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, FULL, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0, Some(10));
+    assert_eq!(w.job_pair(child, 11).0, Some(10));
     w.poke(BASE, &limits_full(REGIONS, 1 << 40, 0, 0));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, FULL, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0, Some(100));
+    assert_eq!(w.job_pair(child, 11).0, Some(100));
     // a limit of zero is a limit: no region at all (the mask, not the value, says it is set)
     w.poke(BASE, &limits_full(REGIONS, 0, 0, 0));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, FULL, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0, Some(0));
+    assert_eq!(w.job_pair(child, 11).0, Some(0));
     // the value of a field the mask does not set is ignored; a first-version record sets none, so it clears the limit
     w.poke(BASE, &limits_full(0, 5, 6, 7));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, FULL, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0, Some(100));
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]).1, Some(NONE));
+    assert_eq!(w.job_pair(child, 11).0, Some(100));
+    assert_eq!(w.job_pair(child, 12).1, Some(NONE));
     w.poke(BASE, &limits_full(REGIONS, 3, 0, 0));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, FULL, 0, 0, 0]);
     w.poke(BASE, &limits([NONE; 6]));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
     assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 11, 0, 0, 0, 0]).0,
+        w.job_pair(child, 11).0,
         Some(100),
         "a record of the first version clears it"
     );
@@ -363,7 +339,7 @@ fn the_region_limit_is_a_quota_that_children_inherit() {
         .ok(nr::JOB_CREATE, [parent, BASE, FULL, 0, 0, 0])
         .0
         .unwrap();
-    assert_eq!(w.ok(nr::JOB_INFO, [own, 11, 0, 0, 0, 0]).0, Some(9));
+    assert_eq!(w.job_pair(own, 11).0, Some(9));
     // the rights come first
     let weak = w.narrow(child, Rights::MANAGE);
     assert_eq!(
@@ -372,7 +348,7 @@ fn the_region_limit_is_a_quota_that_children_inherit() {
     );
 }
 
-/// T318: the eighth word is the job's limit on large pages (`u64::MAX` none of its own, 0 none allowed), and `job_info` 14 reports the pages of LARGE VMOs
+/// T318: the eighth word is the job's limit on large pages (`u64::MAX` none of its own, 0 none allowed), and the JOB topic's large pages reports the pages of LARGE VMOs
 /// held in the job and below it and the limit.
 #[test]
 fn the_large_pages_limit_is_the_eighth_word() {
@@ -386,18 +362,15 @@ fn the_large_pages_limit_is_the_eighth_word() {
     };
     w.poke(BASE, &words(1024));
     let child = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
-    assert_eq!(
-        w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]),
-        (Some(0), Some(1024))
-    );
+    assert_eq!(w.job_pair(child, 14), (Some(0), Some(1024)));
     // none of its own: u64::MAX
     w.poke(BASE, &words(NONE));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]).1, Some(NONE));
+    assert_eq!(w.job_pair(child, 14).1, Some(NONE));
     // none allowed: 0
     w.poke(BASE, &words(0));
     w.ok(nr::JOB_SET_LIMITS, [child, BASE, 64, 0, 0, 0]);
-    assert_eq!(w.ok(nr::JOB_INFO, [child, 14, 0, 0, 0, 0]).1, Some(0));
+    assert_eq!(w.job_pair(child, 14).1, Some(0));
 }
 
 /// AC3 (SYSCALLS.md "Versioned records"): the limits record of `job_create` and `job_set_limits` is a `(ptr, size)` record. A size below the first version
@@ -419,7 +392,7 @@ fn the_limits_record_is_a_versioned_ptr_size_record() {
     };
     w.poke(BASE, &limits([NONE; 6]));
     let target = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
-    let region_of = |w: &mut World, job: u64| w.ok(nr::JOB_INFO, [job, 11, 0, 0, 0, 0]).0.unwrap();
+    let region_of = |w: &mut World, job: u64| w.job_pair(job, 11).0.unwrap();
     for n in [nr::JOB_CREATE, nr::JOB_SET_LIMITS] {
         let handle = if n == nr::JOB_CREATE { root } else { target };
         // the call, and the job it made or set, or its status
@@ -583,7 +556,7 @@ fn the_creation_policy_is_the_thirteenth_word_and_only_grows() {
             "keeping {keep:#x}"
         );
         assert_eq!(
-            w.ok(nr::JOB_INFO, [job, 0, 0, 0, 0, 0]).1,
+            w.job_pair(job, 0).1,
             Some(NONE),
             "the refused call set no limit"
         );
