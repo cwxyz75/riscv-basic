@@ -1008,7 +1008,9 @@ fn unmap_while_siblings_touch() -> Result<(), String> {
 /// `ksys/tests/shootdown_model.rs` are the oracles for that.
 fn a_shootdown_reaches_the_harts_the_space_ran_on() -> Result<(), String> {
     use crate::user;
-    let (pid, tid) = user::start(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
+    // (AC1: it reads `debug_stat` counters, so it is handed a debug resource in a startup message)
+    let (pid, tid, _end) =
+        user::start_with_roots(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
     let code = user::finish(pid, tid);
     if code != 0 {
         return Err(format!("the process ended with {code}: the check of that number in `ran_on_fences_only_the_harts_the_space_ran_on` (init/src/bin/crash.rs) failed (1xx: the one-hart part, 2xx: the siblings' part, 9xx: the protocol broke)"));

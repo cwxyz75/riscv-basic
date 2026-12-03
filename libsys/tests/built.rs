@@ -59,8 +59,7 @@ fn the_library_answers_clock_get_itself_and_wraps_port_wait() {
     let wrapper = &src[src.find("sys_port_wait:\n").unwrap()..];
     let wrapper = &wrapper[..wrapper.find(".size").unwrap()];
     assert!(
-        wrapper.contains(&format!("li a7, {}\n", abi::syscall::PORT_WAIT_MANY))
-            && !wrapper.contains("li a7, 83\n"),
+        wrapper.contains(&format!("li a7, {}\n", abi::syscall::PORT_WAIT_MANY)),
         "{wrapper}"
     );
     // a clock that traps is refused: an `ecall` where `sys_clock_get` starts

@@ -234,15 +234,24 @@ pub mod library {
         f
     }
 
+    /// A library function's address, or the stop `entry` makes when there is no library (`unimp`).
+    fn nonzero(f: usize) -> usize {
+        if f == 0 {
+            // SAFETY: `unimp` raises an illegal-instruction exception: the process dies with it, by design.
+            unsafe { core::arch::asm!("unimp", options(noreturn)) }
+        }
+        f
+    }
+
     /// `clock_get`: the library computes it from the data page, with no kernel entry (`a1` the nanoseconds since boot).
     pub fn clock_get() -> crate::Ret {
-        crate::call(CLOCK_GET.load(Ordering::Relaxed), 0, [0; 6])
+        crate::call(nonzero(CLOCK_GET.load(Ordering::Relaxed)), 0, [0; 6])
     }
 
     /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
     pub fn port_wait(port: usize, deadline_ns: usize) -> crate::Ret {
         crate::call(
-            PORT_WAIT.load(Ordering::Relaxed),
+            nonzero(PORT_WAIT.load(Ordering::Relaxed)),
             0,
             [port, deadline_ns, 0, 0, 0, 0],
         )
@@ -994,7 +1003,7 @@ pub mod sys {
     pub fn port_wait_ns(port: u64, deadline: u64) -> Ret {
         crate::library::port_wait(port as usize, deadline as usize)
     }
-    /// A thread on a stack the caller provides (`thread_spawn` with CALLER_STACK; the call `thread_create` is retired, AB5): it starts at
+    /// A thread on a stack the caller provides (`thread_spawn` with CALLER_STACK; the call `thread_create` is gone, AB5): it starts at
     /// `entry` with `a0 = arg` and `sp` as given. `a1` of the result is its handle, `a2` its tid.
     pub fn thread_on_stack(process: u64, entry: u64, sp: u64, arg: u64) -> Ret {
         let rec = SpawnArgs {

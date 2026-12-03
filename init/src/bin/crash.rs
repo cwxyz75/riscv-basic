@@ -75,7 +75,14 @@ pub fn app_main() -> i32 {
             // HD4: a program started with no startup message has no debug resource: it cannot write a verdict line to the console, and no
             // call gives it one (AC1; exit code 0: the write is refused as it should be)
             let w = rt::sys::debug_write(b"##TEST forged_by_a_confined_child PASS");
-            let ok = w.status == rt::abi::status::Status::BadHandle as i32;
+            // and what it does hold, its bootstrap channel, is no root of any kind
+            let b = rt::BOOTSTRAP;
+            let wrong = rt::abi::status::Status::WrongType as i32;
+            let ok = w.status == rt::abi::status::Status::BadHandle as i32
+                && rt::sys::job_info(b, 0).status == wrong
+                && rt::sys::resource_dtb(b).status == wrong
+                && rt::syscall(rt::abi::syscall::DEBUG_STAT, [b as usize, 0, 0, 0, 0, 0]).status
+                    == wrong;
             return i32::from(!ok);
         }
         10 => {
@@ -1356,6 +1363,10 @@ extern "C" fn ro_reader(_id: usize) -> ! {
 /// machine when the space ran on two. Exit code 0, or the number of the check that failed. QEMU drops its translations at every `satp` write, so this shows
 /// the paths run and fence the right number of harts, not that they fence enough (the host models do that).
 fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
+    // AC1: the kernel sends this program a debug resource (the counters below are read with it)
+    if let Ok(env) = rt::startup::read() {
+        rt::roots::take_from(&env);
+    }
     let me = rt::sys::process_self().a1 as u64;
     // (one unmap of a mapped, touched page; the sets and the count around it)
     let one_unmap = |tag: i32| -> Result<(u64, u64, u64, u64), i32> {

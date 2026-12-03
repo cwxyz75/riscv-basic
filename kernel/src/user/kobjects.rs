@@ -373,8 +373,11 @@ pub fn send_roots(end: &KernelEnd, roots: Roots) -> Result<(), Status> {
         namespace: Vec::new(),
         roles: Roots::roles(0).to_vec(),
     }
-    .encode()
-    .map_err(|_| Status::InvalidArgs)?;
+    .encode();
+    let Ok(msg) = msg else {
+        roots.discard();
+        return Err(Status::InvalidArgs);
+    };
     match end.write_handles(&msg, &roots.handles()) {
         Ok(()) => Ok(()),
         Err(e) => {

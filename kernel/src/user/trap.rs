@@ -1495,7 +1495,9 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
         tries = tries.saturating_add(1);
         dispatch_call(frame, n, a);
     }
-    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code()) {
+    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
+        && nr::TABLE.iter().all(|&(_, m)| m != n)
+    {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one

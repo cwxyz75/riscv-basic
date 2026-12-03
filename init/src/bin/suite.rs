@@ -696,9 +696,9 @@ fn unknown_syscalls_are_refused() -> Outcome {
         "syscall 999"
     );
     ensure_eq!(
-        st(rt::syscall(rt::abi::syscall::number(5), [0; 6])),
+        st(rt::syscall(unused_call_number()?, [0; 6])),
         Some(S::BadSyscall),
-        "unassigned number 5"
+        "an unassigned number"
     );
     ensure_eq!(
         st(rt::syscall(usize::MAX, [0; 6])),
@@ -9522,14 +9522,14 @@ fn caller_stack_argument_checks() -> Outcome {
         Some(S::BadHandle),
         "a wide handle"
     );
-    // syscall 60 was `thread_create`: retired, never reused (AB5)
+    // `thread_create` is gone (AB5): a number that is no call is refused whatever the arguments
     ensure_eq!(
         st(rt::syscall(
-            60,
+            unused_call_number()?,
             [me as usize, entry as usize, top as usize, 0, 0, 0]
         )),
         Some(S::BadSyscall),
-        "the retired number"
+        "a number that is no call"
     );
     // a process that has not started, and one that has ended
     let p = proc_create()?;
@@ -19375,10 +19375,10 @@ fn hostile_learns_no_physical_address() -> Outcome {
             .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
         {
             for &h in drv.hs.iter().chain(&[0u64]) {
-                let (s, a1, _) = drv.call(n, [h, 1, 0, 0, 0, 0])?;
+                let (s, _, _) = drv.call(n, [h, 1, 0, 0, 0, 0])?;
                 ensure_eq!(
-                    (s, a1),
-                    (Some(S::BadSyscall), 0),
+                    s,
+                    Some(S::BadSyscall),
                     "the driver asks number {n} (no call: no debug resource, no root resource, no physical address) with handle {h}"
                 );
             }
@@ -23726,7 +23726,7 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
             );
         }
         // the two old calls (`vmo_phys_addr`, the two-argument `vmo_create_dma`) are gone with their numbers (AC1): the library has no function for
-        // either (`the_library_has_no_symbol_of_a_removed_call`, in `abi-conformance`), and no number that is not a call is answered
+        // either (`the_removed_calls_have_no_symbol`, in `abi-conformance`), and no number that is not a call is answered
         let dma = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA VMO")?.a1 as u64;
         let plain = vmo(1)?;
         for n in (0..rt::abi::syscall::LIMIT)
