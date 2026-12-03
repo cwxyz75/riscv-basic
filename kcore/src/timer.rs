@@ -550,6 +550,13 @@ impl TimerSet {
     /// The take call: the expirations since the last set or take, at `now`; they are cleared (the signal goes down), and a periodic timer's deadline moves
     /// past them. Returns the count and whether the signal changed.
     pub fn take(&mut self, slot: u32, now: u64) -> (u64, bool) {
+        let hart = self.hart_of(slot).unwrap_or(0);
+        self.take_on(slot, hart, now)
+    }
+
+    /// `take`, by a caller on `hart`: a periodic timer that stays armed is re-homed there, so that the hart that runs the call (and re-arms its hardware timer
+    /// after it) is the one that fires the next period, whichever hart armed the timer before.
+    pub fn take_on(&mut self, slot: u32, hart: usize, now: u64) -> (u64, bool) {
         let Some(s) = self.slots.get(slot as usize).copied() else {
             return (0, false);
         };
@@ -568,6 +575,9 @@ impl TimerSet {
                     s.armed = false;
                 }
             }
+        }
+        if self.slots.get(slot as usize).is_some_and(|t| t.armed) {
+            self.rehome(slot, hart);
         }
         self.requeue(slot);
         (n, s.pending)

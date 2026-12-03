@@ -2791,7 +2791,7 @@ pub fn timer_take_in(
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    let (n, changed) = reg.timers.take(slot, env.now);
+    let (n, changed) = reg.timers.take_on(slot, env.hart, env.now);
     if changed {
         reg.touch(obj);
     }

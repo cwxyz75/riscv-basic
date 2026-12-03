@@ -1908,8 +1908,8 @@ pub(super) fn dispatch(
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
     let r = with_state(|s| dispatch_in(s, n, a, staged, deferred));
-    if n == nr::TIMER_SET {
-        // (OF1) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
+    if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
+        // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
         // the timer (interrupts off, the hart it was homed on)
         thread::program_timer();
     }

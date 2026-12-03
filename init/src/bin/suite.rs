@@ -1193,6 +1193,16 @@ fn a_periodic_timer_counts_missed_expiries() -> Outcome {
     r
 }
 
+/// `h` names nothing now.
+fn ensure_gone(h: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::timer_take(h)),
+        Some(S::BadHandle),
+        "the handle is gone"
+    );
+    Ok(())
+}
+
 /// OF1 (INVARIANTS TM1): a timer whose last handle is closed is in no queue and never fires; the port bound to it gets nothing, the job gets its object back,
 /// and a duplicate keeps it alive until it too is closed.
 fn a_closed_timer_never_fires() -> Outcome {
@@ -1210,11 +1220,7 @@ fn a_closed_timer_never_fires() -> Outcome {
             Some(S::TimedOut),
             "a closed timer fired into its port"
         );
-        ensure_eq!(
-            st(sys::timer_take(t)),
-            Some(S::BadHandle),
-            "the handle is gone"
-        );
+        ensure_gone(t)?;
         usage_settles(root, R::Objects, objects, 1000)?;
         // a duplicate keeps it alive: it fires while one handle is left, and not after the last is closed
         let t = timer()?;
@@ -1240,6 +1246,31 @@ fn a_closed_timer_never_fires() -> Outcome {
     })();
     sys::handle_close(root);
     sys::handle_close(p);
+    r
+}
+
+/// OF1 (INVARIANTS TM1): a process that ends with armed timers (one bound to a port, one periodic) leaves nothing behind: its job has no object once it is gone,
+/// and the kernel's timer queues hold nothing (a timer that outlived it would fire into a freed object).
+fn a_process_that_ends_with_armed_timers_leaves_nothing() -> Outcome {
+    let root = root_job()?;
+    let r = (|| {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let kb = job_use(j, R::KernelBytes)?.0;
+        let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 86, j)?;
+        wait_ended(p, 2000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "the program made its timers"
+        );
+        sys::handle_close(p);
+        nap(80)?; // (past the timers' deadlines: a timer that outlived its process fires now)
+        usage_settles(j, R::Objects, 0, 2000)?;
+        usage_settles(j, R::KernelBytes, kb, 2000)?;
+        sys::handle_close(j);
+        Ok(())
+    })();
+    sys::handle_close(root);
     r
 }
 
@@ -36713,6 +36744,10 @@ pub fn app_main() -> i32 {
         ),
         ("a_closed_timer_never_fires", a_closed_timer_never_fires),
         ("timer_set_errors", timer_set_errors),
+        (
+            "a_process_that_ends_with_armed_timers_leaves_nothing",
+            a_process_that_ends_with_armed_timers_leaves_nothing,
+        ),
         (
             "a_timer_is_charged_to_its_job_with_its_queue_record",
             a_timer_is_charged_to_its_job_with_its_queue_record,

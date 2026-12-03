@@ -588,6 +588,7 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
     if n < 2 {
         return Ok(());
     }
+    periodic_timer_taken_on_another_hart(n)?;
     let v = n - 1;
     let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
     let before = all();
@@ -623,6 +624,45 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
     probe::close(t);
     r?;
     back.map_err(|e| format!("hart {v} would not come back: {e:?}"))
+}
+
+/// A periodic timer set on the last hart and taken from hart 0 fires its next period on hart 0, whose hardware timer the take armed (the home hart idle: it
+/// would sleep through the period otherwise).
+fn periodic_timer_taken_on_another_hart(n: usize) -> Result<(), String> {
+    use crate::user::timers::probe;
+    let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+    let r = (|| {
+        let tid = thread::spawn_on("timer_arm", 20, timer_arm_periodic, t.0 as usize, n - 1);
+        thread::join(tid);
+        if !wait_for(100, || probe::signalled(t)) {
+            return Err(String::from("the periodic timer did not fire on its hart"));
+        }
+        let tid = thread::spawn_on("timer_take", 20, timer_take_here, t.0 as usize, 0);
+        thread::join(tid);
+        if probe::homed_on(t) != Some(0) {
+            return Err(format!(
+                "a take on hart 0 left the timer homed on {:?}",
+                probe::homed_on(t)
+            ));
+        }
+        if !wait_for(100, || probe::signalled(t)) {
+            return Err(String::from(
+                "the periodic timer did not fire again after a take on another hart",
+            ));
+        }
+        Ok(())
+    })();
+    probe::close(t);
+    r
+}
+
+fn timer_arm_periodic(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm_every(t, thread::now_ns() + 2 * MS, 5 * MS);
+}
+
+fn timer_take_here(arg: usize) {
+    let _ = crate::user::timers::probe::take(abi::Handle(arg as u64));
 }
 
 /// `timer_arm_here`, for a timer due 100 ms ahead (long enough for its hart to go offline first).

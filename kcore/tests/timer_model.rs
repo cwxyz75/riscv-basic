@@ -758,3 +758,34 @@ fn creation_is_charged_and_destruction_credits_it() {
         0
     );
 }
+
+#[test]
+fn a_take_by_another_hart_rehomes_a_periodic_timer_there() {
+    let (mut t, h) = set_with_hints();
+    t.set_harts(2).unwrap();
+    let s = t.alloc(0, 0).unwrap();
+    t.bind(s, ObjId::from_words([5, 0]).unwrap());
+    t.set(
+        s,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 10,
+            period: 10,
+            slack: Some(0),
+        },
+    );
+    let mut out = [None; BATCH];
+    assert_eq!(t.expire(0, 10, &mut out), 1);
+    assert_eq!(t.take_on(s, 1, 25), (2, true));
+    assert_eq!(
+        t.hart_of(s),
+        Some(1),
+        "the taker's hart fires the next period"
+    );
+    assert_eq!(t.homed(0), 0);
+    assert!(h.hard(1) == Some(30) && h.hard(0).is_none());
+    assert_eq!(t.expire(1, 30, &mut out), 1);
+    t.audit().unwrap();
+}

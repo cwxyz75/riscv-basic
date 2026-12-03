@@ -30,16 +30,24 @@ pub fn next_hard(hart: usize) -> Option<u64> {
 /// Expire what is due on `hart` at `now` (the tick, trap context, interrupts off): under the object lock, at most one batch; the signalled timers' waiters
 /// are woken in the same section. What stays due is picked up by the next tick, which `program_timer` arms at once.
 pub fn tick(hart: usize, now: u64) {
-    crate::bkl::ensure(|| {
-        let n = with_state(|s| ipc::timers_expire(&mut s.objs, hart, now));
-        if n > 0 {
-            // (a count for the boot self-test: which hart the expiry ran on)
-            crate::percpu::hart(hart)
-                .timer_fired
-                .fetch_add(n as u64, Ordering::Relaxed);
-            wake::commit_wake_held(false);
-        }
-    });
+    // (the lock is taken and let go by hand, not by `irq::without`: the end of an outermost `without` is a preemption point, and this runs inside the timer
+    // interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never switches. The switch the wake asks for is made
+    // by the caller's tail, through `need_resched`.)
+    let held = crate::bkl::holds();
+    if !held {
+        crate::bkl::lock();
+    }
+    let n = with_state(|s| ipc::timers_expire(&mut s.objs, hart, now));
+    if n > 0 {
+        // (a count for the boot self-test: which hart the expiry ran on)
+        crate::percpu::hart(hart)
+            .timer_fired
+            .fetch_add(n as u64, Ordering::Relaxed);
+        wake::commit_wake_held(false);
+    }
+    if !held {
+        crate::bkl::unlock();
+    }
 }
 
 /// Move the timers homed on the hart going offline to an online one (`hart_idle_step`, interrupts off): a budget at a time. Returns how many are left; the
@@ -77,17 +85,32 @@ pub mod probe {
 
     /// Arm `t` for the absolute `deadline` (ns) on the calling hart, which is the hart it fires on; returns that hart.
     pub fn arm(t: Handle, deadline: u64) -> Result<usize, abi::status::Status> {
+        arm_every(t, deadline, 0)
+    }
+
+    /// `arm`, with a period.
+    pub fn arm_every(t: Handle, deadline: u64, period: u64) -> Result<usize, abi::status::Status> {
         crate::irq::off(|| {
             let env = crate::thread::timer_env(abi::syscall::TIMER_SET);
             let spec = kcore::timer::Spec {
                 clock: abi::timer::CLOCK_MONOTONIC,
                 deadline,
-                period: 0,
+                period,
                 slack: Some(0),
             };
             locked_state(|s| ipc::timer_set_in(&mut s.objs, &s.ktable, t, &env, spec))?;
             crate::thread::program_timer();
             Ok(env.hart)
+        })
+    }
+
+    /// `timer_take` on the calling hart, with the same re-arming of its hardware timer as the call.
+    pub fn take(t: Handle) -> Result<u64, abi::status::Status> {
+        crate::irq::off(|| {
+            let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
+            let n = locked_state(|s| ipc::timer_take_in(&mut s.objs, &s.ktable, t, &env))?;
+            crate::thread::program_timer();
+            Ok(n)
         })
     }
 
