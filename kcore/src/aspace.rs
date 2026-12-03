@@ -2868,8 +2868,9 @@ impl Vmos {
     }
 
     /// The dirty runs of the pager's VMO `id` inside pages `first .. first + count`, as (first page, pages): up to `out.len()` of them go to
-    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query of the whole VMO is the pager looking: the next page to go
-    /// dirty is announced again (`told` cleared). Pages in transit are not listed.
+    /// `out`; returns (runs written, runs in all) as Zircon's `actual` and `avail`. A query whose window reaches the VMO's end (the whole VMO, or the
+    /// last piece of a look in pieces: a range call names at most `MAX_PAGER_RANGE_PAGES`, KW1) is the pager looking: the next page to go dirty is
+    /// announced again (`told` cleared). Pages in transit are not listed.
     pub fn dirty_query(
         &mut self,
         id: u64,
@@ -2879,7 +2880,7 @@ impl Vmos {
     ) -> Result<(usize, usize), VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(v, first, count)?;
-        if first == 0 && end == v.pages {
+        if end == v.pages {
             v.told = false;
         }
         Ok(v.committed.dirty_runs(first, end, out))

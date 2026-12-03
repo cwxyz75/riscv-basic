@@ -309,6 +309,37 @@ fn a_page_is_clean_when_supplied_and_a_store_or_a_write_makes_it_dirty() {
     assert_eq!(vmos.take_notice(), None, "already dirty: nothing new");
 }
 
+/// KW1 (AC7): a pager range call names at most `MAX_PAGER_RANGE_PAGES`, so a pager looks at a larger VMO in pieces; the query whose window reaches the
+/// VMO's end is the one that finishes the look, and it re-arms the notice as a query of the whole VMO does (one that stops short does not).
+#[test]
+fn a_query_that_reaches_the_end_rearms_the_notice() {
+    let (mut mm, mut vmos, mut jobs, _a, pv) = dirty_world(4);
+    for p in 0..4 {
+        supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x11);
+    }
+    vmos.write(&mut mm, &mut jobs, pv, 0, &[1]).unwrap();
+    assert!(
+        vmos.take_notice().is_some(),
+        "the first dirty page is announced"
+    );
+    let mut runs = [(0, 0); 4];
+    // the first piece: the look is not over, so a page that goes dirty now is not announced
+    assert_eq!(vmos.dirty_query(pv, 0, 2, &mut runs), Ok((1, 1)));
+    vmos.write(&mut mm, &mut jobs, pv, 4096, &[1]).unwrap();
+    assert_eq!(
+        vmos.take_notice(),
+        None,
+        "a piece that stops short re-arms nothing"
+    );
+    // the last piece reaches the end: the next page to go dirty is announced again
+    assert_eq!(vmos.dirty_query(pv, 2, 2, &mut runs), Ok((0, 0)));
+    vmos.write(&mut mm, &mut jobs, pv, 3 * 4096, &[1]).unwrap();
+    assert!(
+        vmos.take_notice().is_some(),
+        "announced again after the last piece"
+    );
+}
+
 #[test]
 fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     let (mut mm, mut vmos, mut jobs, mut a, pv) = dirty_world(4);

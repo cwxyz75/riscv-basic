@@ -5043,14 +5043,19 @@ fn process_resume_takes_windows_in_slices() -> Outcome {
 fn job_kill_takes_windows_in_slices() -> Outcome {
     const PROCS: u64 = 16;
     let root = root_job()?;
-    let j = job_kb(root, u64::MAX, u64::MAX, 4 * (PROCS + 1), 1 << 20)?;
-    // one process of the same kind (unstarted, nothing in it) killed alone: its teardown's own windows
-    let alone = proc_create_in(j)?;
-    let r = sys::process_kill(alone, 1);
-    let each = windows_of_last_call();
-    ensure_eq!(st(r), Some(S::Ok), "kill one alone");
-    wait_ended(alone, 3000)?;
-    sys::handle_close(alone);
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * (PROCS + 3), 1 << 20)?;
+    // processes of the same kind (unstarted, nothing in it) killed alone: a teardown's own windows, the fewest of three (a teardown may also pay
+    // releases other calls left owed, or help a sweep, so one reading can be high; the fewest is what each victim takes at least)
+    let mut each = u64::MAX;
+    for _ in 0..3 {
+        let alone = proc_create_in(j)?;
+        let r = sys::process_kill(alone, 1);
+        let w = windows_of_last_call();
+        ensure_eq!(st(r), Some(S::Ok), "kill one alone");
+        each = each.min(w);
+        wait_ended(alone, 3000)?;
+        sys::handle_close(alone);
+    }
     let mut made = Vec::new();
     for _ in 0..PROCS {
         made.push(proc_create_in(j)?);
