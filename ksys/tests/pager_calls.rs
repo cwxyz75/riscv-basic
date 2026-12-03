@@ -86,7 +86,7 @@ fn world() -> W {
     ksys::put_process(&mut us.procs, 1, new_process(&mut mm, &kernel, 1));
     let mut jobs = Jobs::new();
     us.pagers.reserve_room(2048).unwrap();
-    let (pager, chan) = pager_create(&mut us, &mut jobs, 1).unwrap();
+    let (pager, chan) = pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
     W {
         mm,
         vmos: Vmos::new(),

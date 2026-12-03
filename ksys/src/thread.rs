@@ -171,6 +171,10 @@ fn spawn_rest<M: PhysMem>(
     me: u64,
     args: &SpawnArgs,
 ) -> Result<Spawn, Status> {
+    // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made)
+    mem.jobs()
+        .admit(args.tjob, abi::deny::THREAD)
+        .map_err(crate::job_status)?;
     // (KT9: every allocation the registration needs is made here, before anything is charged or changed: the thread's record, its start, its
     // place in the process, and its register image)
     let image = new_image()?;
@@ -519,7 +523,8 @@ fn spawn_object(
     }
     let UserState { objs, procs, .. } = us;
     let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let job = caller.job;
+    // (AC4: the thread's object is charged to the job the thread is, the target process's, not the caller's)
+    let job = args.tjob;
     match ipc::thread_object_create_in(
         objs,
         &mut caller.handles,
@@ -776,6 +781,10 @@ fn start_checked<M: PhysMem>(
     let image = new_image()?;
     us.reserve_thread(tpid)?;
     let tjob = start_entry(us, tpid, a)?;
+    // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
+    mem.jobs()
+        .admit(tjob, abi::deny::THREAD)
+        .map_err(crate::job_status)?;
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
     charge_thread(mem.jobs(), tjob).map_err(crate::job_status)?;

@@ -418,3 +418,559 @@ fn a_machine_out_of_frames_refuses_with_no_memory_and_charges_nothing() {
         before
     );
 }
+
+// ---- AC4: every creating call names the job it charges, and a job's policy may deny a kind -------------------------------------------------------------
+//
+// One table over every creating call the host can run (the interrupt and device-tree calls are the kernel's: the suite's `every_creating_call_names_its_payer`
+// runs them; the device-domain calls are in `iodomain_calls.rs`'s own table). Each row is run on a fresh machine where the caller (process 1) is in job A, and
+// another job B exists with a MANAGE handle, a handle without MANAGE, a stale value and a handle of another kind.
+
+mod payer {
+    use super::*;
+    use abi::syscall as nr;
+    use kcore::job::Jobs;
+    use kcore::pagetable::Perms;
+    use ksys::{Ctx, Machine, PCtx};
+
+    const REC: u64 = 0x50_0000;
+    const CODE: u64 = 0x40_0000;
+    const PHYS: u64 = 0x10_1000;
+    const WINDOWS: [(u64, u64); 1] = [(0x10_1000, 0x10_2000)];
+
+    struct NoTlb;
+    impl Machine for NoTlb {
+        fn shootdown_batch(
+            &mut self,
+            _: &klock::aslock::AsCell,
+            _: &kcore::unmapbatch::UnmapBatch,
+            _: bool,
+        ) -> u64 {
+            0
+        }
+    }
+
+    /// The machine of one case: process 1 (the caller, in job `a`), process 2 (in job `b`, with code to run), the handles the cases pass.
+    pub struct R {
+        us: UserState,
+        vmos: Vmos,
+        pub jobs: Jobs,
+        mm: Mm<FakeMem>,
+        kernel: PageTable,
+        sched: kcore::jobsched::JobSchedTable,
+        pub a: JobId,
+        pub b: JobId,
+        /// Job handles in process 1: A with MANAGE, B with MANAGE, B without it.
+        pub a_manage: u64,
+        pub b_manage: u64,
+        pub b_plain: u64,
+        /// A handle of another kind, and a value that names nothing.
+        pub wrong: u64,
+        pub stale: u64,
+        resource: u64,
+        pager: u64,
+        source: u64,
+        process2: u64,
+    }
+
+    /// The calls of the table, by name.
+    pub const CALLS: &[(&str, u64)] = &[
+        ("channel_create", abi::deny::CHANNEL),
+        ("socket_create", abi::deny::SOCKET),
+        ("event_create", abi::deny::EVENT),
+        ("port_create", abi::deny::PORT),
+        ("vmo_create", abi::deny::VMO),
+        ("vmo_create_large", abi::deny::VMO),
+        ("vmo_create_child", abi::deny::VMO),
+        ("vmo_create_physical", abi::deny::VMO),
+        ("pager_create_vmo", abi::deny::VMO),
+        ("process_create", abi::deny::PROCESS),
+        ("job_create", abi::deny::JOB),
+        ("pager_create", abi::deny::PAGER),
+        ("memory_pressure_create", abi::deny::PRESSURE),
+        // (no bit: the swap resource is made only from the root resource; the table checks the payer, and that no policy bit stops it)
+        ("resource_swap", 0),
+        ("thread_spawn", abi::deny::THREAD),
+    ];
+
+    fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> ksys::Process {
+        ksys::Process {
+            live_tids: Default::default(),
+            aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
+                pid,
+                kcore::aspace::AddressSpace::new(
+                    PageTable::new_with_kernel_half(mm, kernel).unwrap(),
+                ),
+            )),
+            handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+                .ok()
+                .expect("a handle table"),
+            tag: kcore::asid::AsTag { asid: 1, gen: 1 },
+            vmos: Vec::new(),
+            entry: 0,
+            arg: 0,
+            exit_code: None,
+            kernel_end: None,
+            exc_channel: None,
+            start_sp: 0,
+            obj: None,
+            state: ProcState::Running,
+            detached: false,
+            killed: None,
+            stopped: false,
+            threads_alive: 0,
+            job,
+            stacks: Default::default(),
+            stack_hint: 0,
+            libsys: Default::default(),
+        }
+    }
+
+    fn q(jobs: &mut Jobs, job: JobId) -> Quota<'_> {
+        Quota {
+            jobs,
+            job: Some(job),
+        }
+    }
+
+    impl R {
+        /// A machine where job B (a child of the root, as A is) has `deny_b` in its policy and A has `deny_a`.
+        pub fn new(deny_a: u64, deny_b: u64) -> R {
+            let mut mm = Mm {
+                db: FrameDb::new(3000, 600),
+                mem: FakeMem::default(),
+            };
+            let kernel = PageTable::new(&mut mm).unwrap();
+            let mut jobs = Jobs::new();
+            let lim = |d| Limits {
+                deny: d,
+                ..Limits::UNLIMITED
+            };
+            let a = jobs.create(JobId::ROOT, lim(deny_a)).unwrap();
+            let b = jobs.create(JobId::ROOT, lim(deny_b)).unwrap();
+            let mut us = UserState::new();
+            ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, a, 1));
+            ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, b, 2));
+            let mut vmos = Vmos::new();
+            // (the setup is charged to the root: it is not what the cases measure)
+            let code = vmos.create(&mut jobs, 1);
+            us.procs
+                .get_mut(&2)
+                .unwrap()
+                .aspace
+                .held_mut()
+                .map_region(&mut vmos, CODE, 1, code, 0, Perms::RX.user())
+                .unwrap();
+            let rec = vmos.create(&mut jobs, 1);
+            us.procs
+                .get_mut(&1)
+                .unwrap()
+                .aspace
+                .held_mut()
+                .map_region(&mut vmos, REC, 1, rec, 0, Perms::RW.user())
+                .unwrap();
+            let mut r = R {
+                us,
+                vmos,
+                jobs,
+                mm,
+                kernel,
+                sched: kcore::jobsched::JobSchedTable::new(),
+                a,
+                b,
+                a_manage: 0,
+                b_manage: 0,
+                b_plain: 0,
+                wrong: 0,
+                stale: 0xdead_beef_0000_0001,
+                resource: 0,
+                pager: 0,
+                source: 0,
+                process2: 0,
+            };
+            r.a_manage = r.job_handle(a, Rights::JOB);
+            r.b_manage = r.job_handle(b, Rights::JOB);
+            r.b_plain = r.job_handle(b, Rights(Rights::JOB.0 & !Rights::MANAGE.0));
+            let p = r.us.procs.get_mut(&1).unwrap();
+            r.wrong = ipc::event_create_in(
+                &mut r.us.objs,
+                &mut p.handles,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0;
+            r.resource = ipc::resource_object_create_in(
+                &mut r.us.objs,
+                &mut p.handles,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0;
+            let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
+            r.source = ipc::vmo_object_create_in(
+                &mut r.us.objs,
+                &mut p.handles,
+                id,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0;
+            r.process2 = ipc::process_object_create_in(
+                &mut r.us.objs,
+                &mut p.handles,
+                2,
+                false,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+             .0;
+            // a pager of the caller's own (made through the call, with no policy in the way: the setup runs before a denial can matter, and is charged to the root)
+            let root = r.root_handle();
+            let (pg, _) =
+                ksys::pager::pager_create(&mut r.us, &mut r.jobs, 1, [root, 0, 0, 0, 0, 0])
+                    .unwrap();
+            r.pager = pg;
+            r
+        }
+
+        fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
+            self.jobs.retain(job);
+            let p = self.us.procs.get_mut(&1).unwrap();
+            ipc::job_object_create(
+                &mut self.us.objs,
+                &mut p.handles,
+                job,
+                rights,
+                &mut q(&mut self.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+        }
+
+        /// A MANAGE handle to the root job (setup only: the kernel gives one to `init`).
+        fn root_handle(&mut self) -> u64 {
+            self.job_handle(JobId::ROOT, Rights::JOB)
+        }
+
+        pub fn used(&self, job: JobId, r: Resource) -> u64 {
+            self.jobs.usage(job).unwrap().get(r)
+        }
+
+        /// Everything a refusal must leave alone: every job's usage, the object count, the caller's room for handles, the processes.
+        pub fn fingerprint(&self) -> (Vec<kcore::job::Usage>, usize, usize, usize, u64) {
+            let ids = [JobId::ROOT, self.a, self.b];
+            (
+                ids.iter().map(|&j| self.jobs.usage(j).unwrap()).collect(),
+                self.us.objs.live(),
+                self.us.procs.get(&1).unwrap().handles.room(),
+                self.us.procs.len(),
+                self.jobs.kernel_frames(),
+            )
+        }
+
+        fn record(&mut self, words: &[u64]) {
+            let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let p = self.us.procs.get_mut(&1).unwrap();
+            kcore::usercopy::copy_to_user_in(
+                p.aspace.held_mut(),
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                REC,
+                &bytes,
+            )
+            .unwrap();
+        }
+
+        /// Run the call `name` with the job argument `job` (for `job_create` the parent; for `thread_spawn`, which has none, ignored: the target process is in B).
+        pub fn run(&mut self, name: &str, job: u64) -> Result<(), Status> {
+            let status = |r: Option<ksys::Reply>| {
+                r.expect("a call of the table").map(|_| ()).map_err(|e| e.0)
+            };
+            match name {
+                "channel_create" | "socket_create" | "event_create" | "port_create" => {
+                    let n = match name {
+                        "channel_create" => nr::CHANNEL_CREATE,
+                        "socket_create" => nr::SOCKET_CREATE,
+                        "event_create" => nr::EVENT_CREATE,
+                        _ => nr::PORT_CREATE,
+                    };
+                    let p = self.us.procs.get_mut(&1).unwrap();
+                    let mut c = ksys::JobCtx {
+                        o: ksys::ObjCtx {
+                            objs: &mut self.us.objs,
+                            handles: &mut p.handles,
+                            job: self.a,
+                            faults: ksys::Faults::default(),
+                        },
+                        jobs: &mut self.jobs,
+                        harts_online: 4,
+                        job_sched: &self.sched,
+                        clock: || 0,
+                    };
+                    let call = ksys::ledger_call_of(n, None).unwrap();
+                    status(Some(ksys::ledger_call(call, [job, 0, 0, 0, 0, 0], &mut c)))
+                }
+                "vmo_create"
+                | "vmo_create_large"
+                | "vmo_create_physical"
+                | "pager_create_vmo"
+                | "job_create" => {
+                    let (n, a) = match name {
+                        "vmo_create" => (nr::VMO_CREATE, [4096, job, 0, 0, 0, 0]),
+                        "vmo_create_large" => (
+                            nr::VMO_CREATE,
+                            [
+                                abi::vmo_flags::LARGE_BLOCK_BYTES,
+                                job,
+                                abi::vmo_flags::LARGE,
+                                0,
+                                0,
+                                0,
+                            ],
+                        ),
+                        "vmo_create_physical" => (
+                            nr::VMO_CREATE_PHYSICAL,
+                            [self.resource, PHYS, 4096, job, 0, 0],
+                        ),
+                        "pager_create_vmo" => {
+                            (nr::PAGER_CREATE_VMO, [self.pager, 1, 4096, 0, job, 0])
+                        }
+                        _ => {
+                            self.record(&[u64::MAX; 8]);
+                            (nr::JOB_CREATE, [job, REC, 64, 0, 0, 0])
+                        }
+                    };
+                    let UserState { objs, procs, .. } = &mut self.us;
+                    let p = procs.get_mut(&1).unwrap();
+                    let cell = p.aspace.clone();
+                    let mut c = Ctx {
+                        objs,
+                        handles: &mut p.handles,
+                        job: self.a,
+                        aspace: cell.held_mut(),
+                        mem: &mut kcore::vmofam::Single::new(
+                            &mut self.mm,
+                            &mut self.vmos,
+                            &mut self.jobs,
+                        ),
+                        faults: ksys::Faults::default(),
+                        harts_online: 4,
+                        job_sched: &self.sched,
+                        clock: || 0,
+                        windows: &WINDOWS,
+                        defer_out: false,
+                        deferred: None,
+                    };
+                    status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
+                }
+                "vmo_create_child" | "memory_pressure_create" | "resource_swap" => {
+                    let (n, a) = match name {
+                        "vmo_create_child" => (
+                            nr::VMO_CREATE_CHILD,
+                            [self.source, 0, 4096, job, abi::child_flags::PRIVATE, 0],
+                        ),
+                        "memory_pressure_create" => {
+                            (nr::MEMORY_PRESSURE_CREATE, [self.resource, job, 0, 0, 0, 0])
+                        }
+                        _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
+                    };
+                    let UserState { objs, procs, .. } = &mut self.us;
+                    let mut m =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    let mut c = PCtx {
+                        objs,
+                        procs,
+                        me: 1,
+                        mem: &mut m,
+                        machine: &mut NoTlb,
+                    };
+                    status(ksys::proc_call(n, a, &mut c))
+                }
+                "process_create" => ksys::process_create(
+                    &mut self.us,
+                    &mut self.mm,
+                    &mut self.jobs,
+                    &self.kernel,
+                    true,
+                    1,
+                    abi::user::STACK_ARENA_BASE,
+                    [job, 0, 0, 0, 0, 0],
+                )
+                .map(|_| ()),
+                "pager_create" => {
+                    ksys::pager::pager_create(&mut self.us, &mut self.jobs, 1, [job, 0, 0, 0, 0, 0])
+                        .map(|_| ())
+                }
+                "thread_spawn" => {
+                    self.record(&[CODE, 7, 0x1234, 0, 0, 0, 0]);
+                    ksys::thread_spawn(
+                        &mut self.us,
+                        &mut kcore::vmofam::Single::new(
+                            &mut self.mm,
+                            &mut self.vmos,
+                            &mut self.jobs,
+                        ),
+                        1,
+                        10,
+                        [self.process2, REC, 56, 0, 0, 0],
+                    )
+                    .map(|_| ())
+                }
+                other => panic!("no call {other}"),
+            }
+        }
+    }
+}
+
+use payer::{CALLS, R};
+
+/// What the call `name` charged to `job`: its objects (and, for a process, the process; for a thread, the thread).
+fn charged(r: &R, job: JobId, name: &str) -> u64 {
+    match name {
+        "process_create" => r.used(job, Resource::Processes),
+        "thread_spawn" => r.used(job, Resource::Threads),
+        _ => r.used(job, Resource::Objects),
+    }
+}
+
+#[test]
+fn every_creating_call_names_its_payer_and_a_denied_kind_charges_nothing() {
+    for &(name, kind) in CALLS {
+        let has_job_arg = name != "thread_spawn";
+        // job argument 0: the caller's own job pays (A), not the other job
+        let mut r = R::new(0, 0);
+        let (a0, b0) = (charged(&r, r.a, name), charged(&r, r.b, name));
+        if name == "job_create" {
+            // (a parent is named: 0 is no handle)
+            assert_eq!(
+                r.run(name, 0),
+                Err(Status::BadHandle),
+                "{name}: 0 names no parent"
+            );
+        } else if has_job_arg {
+            assert_eq!(r.run(name, 0), Ok(()), "{name} with job 0");
+            assert!(
+                charged(&r, r.a, name) > a0,
+                "{name}: 0 charges the caller's own job"
+            );
+            assert_eq!(charged(&r, r.b, name), b0, "{name}: and not the other job");
+        }
+        // the caller's own job by handle
+        if has_job_arg {
+            let mut r = R::new(0, 0);
+            let (a0, b0) = (charged(&r, r.a, name), charged(&r, r.b, name));
+            let h = r.a_manage;
+            assert_eq!(r.run(name, h), Ok(()), "{name} with its own job's handle");
+            assert!(charged(&r, r.a, name) > a0, "{name}: A is charged");
+            assert_eq!(charged(&r, r.b, name), b0, "{name}: B is not");
+        }
+        // another job with MANAGE: that job is charged, the caller's is not
+        let mut r = R::new(0, 0);
+        let (a0, b0) = (charged(&r, r.a, name), charged(&r, r.b, name));
+        let h = r.b_manage;
+        assert_eq!(r.run(name, h), Ok(()), "{name} with another job's handle");
+        assert!(
+            charged(&r, r.b, name) > b0,
+            "{name}: the named job is charged"
+        );
+        assert_eq!(
+            charged(&r, r.a, name),
+            a0,
+            "{name}: the caller's job is not"
+        );
+        if !has_job_arg {
+            continue; // thread_spawn charges the target process's job (B); it has no argument to vary
+        }
+        // the handle errors, in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, with nothing charged or made
+        for (label, pick, want) in [
+            ("without MANAGE", 0, Status::AccessDenied),
+            ("of another kind", 1, Status::WrongType),
+            ("stale", 2, Status::BadHandle),
+        ] {
+            let mut r = R::new(0, 0);
+            let h = [r.b_plain, r.wrong, r.stale][pick];
+            let before = r.fingerprint();
+            assert_eq!(
+                r.run(name, h),
+                Err(want),
+                "{name} with a job handle {label}"
+            );
+            assert_eq!(r.fingerprint(), before, "{name} {label}: nothing changed");
+        }
+        // a denied kind: ACCESS_DENIED from the named job's policy, nothing charged or made (the caller's own job is not asked when another is named)
+        if kind != 0 {
+            let mut r = R::new(0, kind);
+            let before = r.fingerprint();
+            let h = r.b_manage;
+            assert_eq!(
+                r.run(name, h),
+                Err(Status::AccessDenied),
+                "{name}: B denies it"
+            );
+            assert_eq!(
+                r.fingerprint(),
+                before,
+                "{name}: a denied create charged and made nothing"
+            );
+            // the caller's job denying it does not stop a create that names another job
+            let mut r = R::new(kind, 0);
+            let h = r.b_manage;
+            assert_eq!(
+                r.run(name, h),
+                Ok(()),
+                "{name}: A's policy does not bind a charge to B"
+            );
+            // and with job 0 it does (the caller's own job denies it)
+            if name != "job_create" {
+                let mut r = R::new(kind, 0);
+                let before = r.fingerprint();
+                assert_eq!(
+                    r.run(name, 0),
+                    Err(Status::AccessDenied),
+                    "{name}: A denies it, job 0"
+                );
+                assert_eq!(r.fingerprint(), before, "{name}: nothing changed");
+            }
+            // another kind denied: this call is not affected (a policy is by kind)
+            // (`pager_create` makes a pager and a channel: it is refused when either is denied)
+            let extra = if name == "pager_create" {
+                abi::deny::CHANNEL
+            } else {
+                0
+            };
+            let mut r = R::new(0, abi::deny::KNOWN & !kind & !extra);
+            let h = r.b_manage;
+            if name != "resource_swap" {
+                assert_eq!(
+                    r.run(name, h),
+                    Ok(()),
+                    "{name}: the other kinds' denial leaves it alone"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_thread_is_denied_by_its_process_s_job_and_charges_nothing() {
+    let mut r = R::new(0, abi::deny::THREAD);
+    let before = r.fingerprint();
+    assert_eq!(r.run("thread_spawn", 0), Err(Status::AccessDenied));
+    assert_eq!(
+        r.fingerprint(),
+        before,
+        "the denied spawn charged and made nothing"
+    );
+    // a job that denies something else spawns threads
+    let mut r = R::new(0, abi::deny::KNOWN & !abi::deny::THREAD);
+    assert_eq!(r.run("thread_spawn", 0), Ok(()));
+    assert_eq!(
+        r.used(r.b, Resource::Threads),
+        1,
+        "the thread is charged to the process's job"
+    );
+    assert_eq!(r.used(r.a, Resource::Threads), 0, "not to the caller's");
+    assert!(
+        r.used(r.b, Resource::Objects) >= 1,
+        "the thread's object is charged there too"
+    );
+}

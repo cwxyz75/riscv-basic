@@ -2582,6 +2582,16 @@ pub fn job_of(
     }
 }
 
+/// The job a creating call charges (AC4, SYSCALLS.md P5): 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
+/// ACCESS_DENIED, in that order, as `job_of` gives them). A job handle is how a program names a job (J3): 0 names only the caller's own.
+pub fn payer_of(reg: &Kobjs, table: &HandleTable, own: JobId, value: u64) -> Result<JobId, Status> {
+    if value == 0 {
+        Ok(own)
+    } else {
+        job_of(reg, table, Handle(value), Rights::MANAGE)
+    }
+}
+
 /// A pager object (MM9) with a handle in `table`, charged to `q`.
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn pager_object_create_in(

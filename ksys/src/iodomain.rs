@@ -522,6 +522,11 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         if !device_ok {
             return Err(Status::InvalidArgs);
         }
+        // (AC4: the job's creation policy, at the charge: ACCESS_DENIED before anything is charged or made)
+        o.mem
+            .jobs()
+            .admit(job, abi::deny::DEVICE_DOMAIN)
+            .map_err(|e| e.status())?;
         o.mem.jobs().retain(job);
         Ok(job)
     });
@@ -582,7 +587,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], job: JobId) -> Reply {
             job,
             &mut Quota {
                 jobs: o.mem.jobs(),
-                job: Some(o.job),
+                job: Some(job),
             },
         )
     });
@@ -1008,7 +1013,7 @@ pub fn vmo_create_dma_in<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         Err(s) => return err(s),
     };
     let built = dma_build(e, &mut slot);
-    let r = e.obj(|o| dma_publish(o, &mut slot, built));
+    let r = e.obj(|o| dma_publish(o, &mut slot, built, job));
     // (the caller's process went while the frames were taken: what was built is given back)
     let r = r.unwrap_or_else(|| {
         if let Some(b) = slot.take() {
@@ -1048,16 +1053,36 @@ fn dma_resolve<M: PhysMem>(
 ) -> Result<JobId, Status> {
     let pages = a[1];
     let job = dma_job(o.objs, o.handles, o.job, a)?;
+    // (AC4: the job's creation policy, at the charge, before the build is begun)
+    dma_admit(o.mem.jobs(), job)?;
     // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
-    let f = o.mem.fresh()?;
+    dma_start(o.mem, pages, job, slot)?;
+    o.mem.jobs().retain(job);
+    Ok(job)
+}
+
+/// The build of `dma_resolve` begun into `slot`. A frame of its own (KT13).
+#[inline(never)]
+fn dma_start<M: PhysMem>(
+    mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    pages: u64,
+    job: JobId,
+    slot: &mut Option<kcore::aspace::DmaBuild>,
+) -> Result<(), Status> {
+    let f = mem.fresh()?;
     match f.vmos.dma_begin(f.jobs, pages, job) {
         Ok(b) => *slot = Some(b),
         Err(VmoError::OutOfRange) => return Err(Status::InvalidArgs),
         Err(VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
     }
-    o.mem.jobs().retain(job);
-    Ok(job)
+    Ok(())
+}
+
+/// The creation policy of `job` for a DMA VMO (AC4). A frame of its own (KT13).
+#[inline(never)]
+fn dma_admit(jobs: &mut kcore::job::Jobs, job: JobId) -> Result<(), Status> {
+    jobs.admit(job, abi::deny::VMO).map_err(|e| e.status())
 }
 
 /// `vmo_create_dma_in`'s resource and job (errors in the order of 4.7): the job the VMO is charged to. A frame of its own (KT13).
@@ -1087,6 +1112,7 @@ fn dma_publish<M: PhysMem>(
     o: IoObj<'_, M>,
     slot: &mut Option<kcore::aspace::DmaBuild>,
     built: bool,
+    job: JobId,
 ) -> Reply {
     let Some(b) = slot.take() else {
         return err(Status::BadState);
@@ -1099,12 +1125,12 @@ fn dma_publish<M: PhysMem>(
     let Ok(id) = f.vmos.dma_finish(f.mm, f.jobs, b) else {
         return err(Status::NoMemory);
     };
-    dma_handle(o, id)
+    dma_handle(o, id, job)
 }
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64) -> Reply {
+fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, job: JobId) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
@@ -1116,7 +1142,7 @@ fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64) -> Reply {
         rights,
         &mut Quota {
             jobs: o.mem.jobs(),
-            job: Some(o.job),
+            job: Some(job),
         },
     ) {
         Ok(h) => Ok((Some(h.0), None)),
@@ -1172,6 +1198,10 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             if d.destroyed || s.vector_state(dom, k) != Some(iod::VectorState::Free) {
                 return Err(Status::BadState);
             }
+            // (AC4: the interrupt this makes is charged to the domain's job, which may forbid interrupts: ACCESS_DENIED, nothing charged)
+            c.jobs
+                .admit(d.job, abi::deny::INTERRUPT)
+                .map_err(|e| e.status())?;
             iod::charge_vector(c.jobs, d.job).map_err(|e| e.status())?;
             match c.vecs.grant_begin(c.ids, c.harts, dom, k, d.job) {
                 Ok(v) => Ok((v, dom, k)),

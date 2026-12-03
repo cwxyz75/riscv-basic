@@ -224,3 +224,10 @@ A new child of the root resource, the **swap resource**: the right to register a
    message (`Role::Resource`), as OS-ARCHITECTURE 9 says `init` receives the root handles; `init` passes duplicates on deliberately. No process obtains it
    by asking, and no process record says it is privileged (INVARIANTS H5).
 2. **The 2026-11-25 amendment (line ~199).** Where it keeps `vmo_phys_addr` and `vmo_create_dma` as library stubs, they are gone with their numbers.
+
+## Amendment 2026-12-03: device objects name the job they are charged to (abi-coherence AC4, OD259) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 3, `interrupt_create(resource, irq) -> handle` (line ~63)** becomes **`interrupt_create(resource, irq, job) -> handle`**, and likewise `vmo_create_physical` and `resource_dtb`: each gains "and a `job` argument, as every creating call; the named job is charged".
+2. **Where the section says an object is "charged to the *caller's job*" (lines ~57 and ~193),** it is charged to the job named by the call's `job` argument (0: the caller's own job), and a creation policy of that job or one above it may deny the kind (SYSCALLS.md, "Creation policies").

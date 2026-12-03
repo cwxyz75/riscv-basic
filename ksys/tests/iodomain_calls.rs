@@ -1112,8 +1112,8 @@ fn revoke_stops_the_vector_and_gives_everything_back() {
     assert_eq!(vector_usage(&mut h, job).0, Some(0));
     assert_eq!(
         h.kernel_bytes(j),
-        0,
-        "the domain's bytes and its files', all given back"
+        kcore::ipc::OBJECT_BYTES,
+        "the domain's bytes and its files' given back: what is left is the domain's object, charged to the job its call named (AC4) and held by the handle still open"
     );
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x3, 0, 0, 0, 0, 0]),
@@ -1350,4 +1350,117 @@ fn a_vector_leaked_by_a_fence_timeout_is_disabled() {
         Status::BadState,
         "and cannot be armed again"
     );
+}
+
+// ---- AC4: the device-domain calls name the job they charge, and a job's policy may deny a kind --------------------------------------------------------
+
+/// A child job of the root made with a limits record whose creation-policy word is `deny` (`job_create`'s whole record, 13 words), as a MANAGE handle.
+fn policy_job(h: &mut Host<'_>, deny: u64) -> u64 {
+    let root = h.root_job(Rights::JOB);
+    let mut words = vec![NONE; 8];
+    words.extend([0, 0, 0, 0, deny]);
+    let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    h.w.poke(BASE, &bytes);
+    h.ok(nr::JOB_CREATE, [root, BASE, 104, 0, 0, 0]).0.unwrap()
+}
+
+fn objects(h: &Host<'_>, job: JobId) -> u64 {
+    h.w.jobs.usage(job).unwrap().get(Resource::Objects)
+}
+
+#[test]
+fn the_device_domain_calls_charge_the_named_job_and_honour_its_policy() {
+    let mem = IoMem::default();
+    let mut h = Host::new(&mem);
+    let res = h.resource();
+    // the caller is in a job of its own, so that what it is not charged can be told from what the named job is
+    let me =
+        h.w.jobs
+            .create(JobId::ROOT, kcore::job::Limits::UNLIMITED)
+            .unwrap();
+    h.w.job = me;
+    let (free, denies) = (
+        policy_job(&mut h, 0),
+        policy_job(
+            &mut h,
+            abi::deny::DEVICE_DOMAIN | abi::deny::VMO | abi::deny::INTERRUPT,
+        ),
+    );
+    let (jf, jd) = (h.job_of(free), h.job_of(denies));
+    // the VMO and the domain are charged to the job the call names, object and memory alike, and not to the caller's job
+    let (mine, theirs) = (objects(&h, me), objects(&h, jf));
+    let v = h
+        .ok(nr::VMO_CREATE_DMA_IN, [res, 1, free, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        objects(&h, jf),
+        theirs + 1,
+        "the DMA VMO's object is the named job's"
+    );
+    assert_eq!(objects(&h, me), mine, "and not the caller's");
+    assert_eq!(h.w.jobs.usage(jf).unwrap().get(Resource::Pages), 1);
+    let d = h
+        .ok(nr::IODOMAIN_CREATE, [res, 1, free, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(
+        objects(&h, jf),
+        theirs + 2,
+        "the domain's object is the named job's"
+    );
+    assert_eq!(objects(&h, me), mine);
+    let _ = (v, d);
+    // job 0 is the caller's own
+    let v0 = h.ok(nr::VMO_CREATE_DMA_IN, [res, 1, 0, 0, 0, 0]).0.unwrap();
+    assert_eq!(
+        objects(&h, me),
+        mine + 1,
+        "job 0 charges the caller's own job"
+    );
+    let _ = v0;
+    // a denied kind: ACCESS_DENIED with nothing charged or made
+    let snapshot = |h: &Host<'_>| {
+        (
+            h.w.jobs.usage(JobId::ROOT).unwrap(),
+            h.w.jobs.usage(jd).unwrap(),
+            h.w.objs.live(),
+            h.w.jobs.kernel_frames(),
+        )
+    };
+    let before = snapshot(&h);
+    assert_eq!(
+        h.err(nr::VMO_CREATE_DMA_IN, [res, 1, denies, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        h.err(nr::IODOMAIN_CREATE, [res, 2, denies, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        snapshot(&h),
+        before,
+        "a denied create charged and made nothing"
+    );
+    // and the device is free: the refused create did not claim it
+    h.domain(res, 2);
+    // a domain whose job forbids interrupts cannot grant a vector: the interrupt would be charged there
+    let d2 = h
+        .ok(nr::IODOMAIN_CREATE, [res, 3, free, 0, 0, 0])
+        .0
+        .unwrap();
+    let only = policy_job(&mut h, abi::deny::INTERRUPT);
+    let d3 = h
+        .ok(nr::IODOMAIN_CREATE, [res, 4, only, 0, 0, 0])
+        .0
+        .unwrap();
+    let jo = h.job_of(only);
+    let before = (h.w.jobs.usage(jo).unwrap(), h.w.objs.live());
+    assert_eq!(
+        h.err(nr::IODOMAIN_GRANT_VECTOR, [d3, 0, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!((h.w.jobs.usage(jo).unwrap(), h.w.objs.live()), before);
+    let (x, _) = h.grant(d2, 0);
+    assert!(x != 0, "the other domain's job allows it");
 }

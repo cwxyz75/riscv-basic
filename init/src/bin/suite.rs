@@ -985,6 +985,381 @@ fn a_launched_program_holds_no_root() -> Outcome {
     Ok(())
 }
 
+/// The job `j`'s kernel objects alive now (`job_info` 4, its objects and those of the jobs below it).
+fn objects_of(j: u64) -> Result<u64, Detail> {
+    Ok(job_use(j, 4)?.0)
+}
+
+/// A child job of `parent` with no limits and the creation-policy mask `deny` (`abi::deny`).
+fn job_denying(parent: u64, deny: u64) -> Result<u64, Detail> {
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(deny);
+    Ok(ok(
+        rt::sys::job_create_with(parent, &l),
+        "job_create with a policy",
+    )?
+    .a1 as u64)
+}
+
+/// AC4 (P5, INVARIANTS J1 and J5): every call that makes an object takes the job it charges, the last argument (0: the caller's own job), and the object count of
+/// that job moves, not another's (read with `job_info` 4). The handle errors are the job argument's: BAD_HANDLE for a stale value, WRONG_TYPE for a handle of
+/// another kind, ACCESS_DENIED for a job handle without MANAGE; each leaves every count as it was. Run for each of the calls the machine allows (the device-domain
+/// calls inside a brought-up test function; `interrupt_create` where the machine admits the RTC's source).
+fn every_creating_call_names_its_payer() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let root = root_job()?;
+    let ev = event()?;
+    let src = vmo(1)?;
+    let (pager, pch) = {
+        let r = ok(sys::pager_create(), "a pager of the caller's own")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let r = (|| {
+        let b = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let plain = ok(
+            sys::handle_duplicate(b, Rights::DUPLICATE.0 | Rights::INSPECT.0),
+            "a job handle without MANAGE",
+        )?
+        .a1 as u64;
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 13] = [
+            ("channel_create", &|j| sys::channel_create_in(j)),
+            ("socket_create", &|j| sys::socket_create_in(j)),
+            ("event_create", &|j| sys::event_create_in(j)),
+            ("port_create", &|j| sys::port_create_in(j)),
+            ("vmo_create", &|j| sys::vmo_create_in(1, j)),
+            ("vmo_create_child", &|j| {
+                sys::vmo_create_child(src, 0, 4096, j, rt::abi::child_flags::PRIVATE)
+            }),
+            ("vmo_create_physical", &|j| {
+                sys::vmo_create_physical_in(res, RTC_PA, 4096, j)
+            }),
+            ("pager_create", &|j| sys::pager_create_in(j)),
+            ("pager_create_vmo", &|j| {
+                sys::pager_create_vmo_in(pager, 1, 4096, 0, j)
+            }),
+            ("memory_pressure_create", &|j| {
+                sys::memory_pressure_create_in(res, j)
+            }),
+            ("resource_swap", &|j| sys::resource_swap_in(res, j)),
+            ("resource_dtb", &|j| sys::resource_dtb_in(res, j)),
+            ("process_create", &|j| sys::process_create_in(j)),
+        ];
+        for (name, call) in calls {
+            // the job's usage must move on the job named, for a call that succeeds: B by its handle, the root's own job (the caller's) for 0
+            let before = objects_of(b)?;
+            let made = call(b);
+            ensure_eq!(st(made), Some(S::Ok), "{name} naming a job");
+            ensure!(
+                objects_of(b)? > before,
+                "{name}: the named job's object count moved"
+            );
+            let (b_then, root_then) = (objects_of(b)?, objects_of(root)?);
+            let zero = call(0);
+            ensure_eq!(st(zero), Some(S::Ok), "{name} with job 0");
+            ensure_eq!(
+                objects_of(b)?,
+                b_then,
+                "{name}: job 0 did not charge the named job"
+            );
+            ensure!(
+                objects_of(root)? > root_then,
+                "{name}: job 0 charged the caller's own job"
+            );
+            // the handle errors, with nothing changed
+            let before = (objects_of(b)?, objects_of(root)?);
+            for (what, value, want) in [
+                ("without MANAGE", plain, S::AccessDenied),
+                ("of another kind", ev, S::WrongType),
+                ("stale", 0xdead_beef_dead_beef, S::BadHandle),
+            ] {
+                ensure_eq!(
+                    st(call(value)),
+                    Some(want),
+                    "{name} with a job handle {what}"
+                );
+            }
+            ensure_eq!(
+                (objects_of(b)?, objects_of(root)?),
+                before,
+                "{name}: the refused calls charged nothing"
+            );
+            // what the calls made goes again (the handles of the made objects; a pair's second too)
+            for r in [made, zero] {
+                sys::handle_close(r.a1 as u64);
+                if matches!(name, "channel_create" | "socket_create" | "pager_create") {
+                    sys::handle_close(r.a2 as u64);
+                }
+            }
+        }
+        // job_create's parent is the job charged (its object and its job count), and 0 is no parent
+        let before = (objects_of(b)?, job_use(b, 3)?.0);
+        let child = ok(
+            sys::job_create(b, &rt::sys::NO_LIMITS),
+            "job_create under b",
+        )?
+        .a1 as u64;
+        let after = (objects_of(b)?, job_use(b, 3)?.0);
+        ensure!(
+            after.0 > before.0 && after.1 > before.1,
+            "job_create charged the parent: {before:?} -> {after:?}"
+        );
+        ensure_eq!(
+            st(sys::job_create(0, &rt::sys::NO_LIMITS)),
+            Some(S::BadHandle),
+            "job_create names its parent"
+        );
+        ensure_eq!(
+            st(sys::job_create(plain, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "job_create's parent needs MANAGE"
+        );
+        sys::handle_close(child);
+        // interrupt_create, where the machine admits the RTC's source (the same rows: the interrupt is charged to the job named)
+        let before = objects_of(b)?;
+        let irq = sys::interrupt_create_in(res, RTC_IRQ, b);
+        match st(irq) {
+            Some(S::Ok) => {
+                ensure!(
+                    objects_of(b)? > before,
+                    "interrupt_create: the named job's object count moved"
+                );
+                sys::handle_close(irq.a1 as u64);
+                ensure_eq!(
+                    st(sys::interrupt_create_in(
+                        res,
+                        RTC_IRQ,
+                        0xdead_beef_dead_beef
+                    )),
+                    Some(S::BadHandle),
+                    "interrupt_create with a stale job"
+                );
+                ensure_eq!(
+                    st(sys::interrupt_create_in(res, RTC_IRQ, ev)),
+                    Some(S::WrongType),
+                    "an event is no job"
+                );
+            }
+            Some(S::NotSupported) | Some(S::InvalidArgs) => {} // (no interrupt controller, or the source is not admitted here)
+            other => ensure!(false, "interrupt_create naming a job: {other:?}"),
+        }
+        // the device-domain calls, inside a brought-up test function (a domain needs a device)
+        with_test_function(|res, _, _| {
+            let before = objects_of(b)?;
+            let dma = ok(
+                sys::vmo_create_dma_in(res, 1, b),
+                "vmo_create_dma_in naming a job",
+            )?
+            .a1 as u64;
+            ensure!(
+                objects_of(b)? > before,
+                "vmo_create_dma_in: the named job's object count moved"
+            );
+            let dom = ok(
+                sys::iodomain_create(res, IOMMU_TEST_DID, b),
+                "iodomain_create naming a job",
+            )?
+            .a1 as u64;
+            ensure!(
+                objects_of(b)? > before + 1,
+                "iodomain_create: the named job's object count moved"
+            );
+            for (what, value, want) in [
+                ("without MANAGE", plain, S::AccessDenied),
+                ("of another kind", ev, S::WrongType),
+                ("stale", 0xdead_beef_dead_beef, S::BadHandle),
+            ] {
+                ensure_eq!(
+                    st(sys::vmo_create_dma_in(res, 1, value)),
+                    Some(want),
+                    "vmo_create_dma_in with a job handle {what}"
+                );
+                ensure_eq!(
+                    st(sys::iodomain_create(res, IOMMU_TEST_DID, value)),
+                    Some(want),
+                    "iodomain_create with a job handle {what}"
+                );
+            }
+            sys::handle_close(dom);
+            sys::handle_close(dma);
+            Ok(())
+        })?;
+        nap(100)?; // (the domain's destruction ends with no lock held; the tests after this one want the device unattached)
+        sys::handle_close(plain);
+        sys::handle_close(b);
+        Ok(())
+    })();
+    for h in [pager, pch, src, ev, root] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// AC4 (P5, INVARIANTS J5 and the policy row): a job's creation policy denies a kind to the job and every job below it. A denied create is ACCESS_DENIED with nothing
+/// charged (the object counts of the jobs it could have touched are as they were), whichever job the call names or the caller's own job is; a kind the policy does not
+/// deny is made; a grandchild inherits the denial; a job below does not leak a denial upward or sideways; `job_set_limits` may add a bit and a clear is ACCESS_DENIED, as is
+/// a record too short to carry the mask on a job that has one; a program running in the denied job sees its own job (job 0) denied.
+fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
+    use rt::abi::deny as d;
+    let root = root_job()?;
+    let r = (|| {
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD;
+        let p = job_denying(root, policy)?;
+        let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
+        let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let both = [p, g];
+        // every denied kind, naming either job: ACCESS_DENIED, and no job's object count moved
+        let counts = |js: &[u64]| -> Result<Vec<u64>, Detail> {
+            js.iter().map(|&j| objects_of(j)).collect()
+        };
+        let before = counts(&[p, g, sibling, root])?;
+        for j in both {
+            ensure_eq!(
+                st(sys::channel_create_in(j)),
+                Some(S::AccessDenied),
+                "channel_create in the denied job {j:#x}"
+            );
+            ensure_eq!(
+                st(sys::event_create_in(j)),
+                Some(S::AccessDenied),
+                "event_create"
+            );
+            ensure_eq!(
+                st(sys::vmo_create_in(1, j)),
+                Some(S::AccessDenied),
+                "vmo_create"
+            );
+            ensure_eq!(
+                st(sys::process_create_in(j)),
+                Some(S::AccessDenied),
+                "process_create"
+            );
+            ensure_eq!(
+                st(sys::vmo_create_child(
+                    vmo(1)?,
+                    0,
+                    4096,
+                    j,
+                    rt::abi::child_flags::PRIVATE
+                )),
+                Some(S::AccessDenied),
+                "vmo_create_child"
+            );
+        }
+        // (the `vmo(1)` above made objects in the caller's own job, the root; the denied jobs and the sibling are as they were)
+        let after = counts(&[p, g, sibling])?;
+        ensure_eq!(
+            after,
+            before[..3].to_vec(),
+            "a denied create charged no job it could have named"
+        );
+        // the kinds the policy does not deny are made, in the denied job and below it
+        for j in both {
+            for r in [sys::socket_create_in(j), sys::port_create_in(j)] {
+                ensure_eq!(st(r), Some(S::Ok), "a kind the policy does not deny");
+                sys::handle_close(r.a1 as u64);
+                if r.a2 != 0 {
+                    sys::handle_close(r.a2 as u64);
+                }
+            }
+        }
+        // the sibling has no policy of its own: it is not bound by the grandchild's ancestors
+        let e = sys::event_create_in(sibling);
+        ensure_eq!(st(e), Some(S::Ok), "a sibling of the denied job is free");
+        sys::handle_close(e.a1 as u64);
+        // job_set_limits: adding a bit is allowed; a record that clears one is ACCESS_DENIED; so is one too short to carry the mask
+        let more = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy | d::SOCKET);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &more)),
+            Some(S::Ok),
+            "adding a bit"
+        );
+        ensure_eq!(
+            st(sys::socket_create_in(g)),
+            Some(S::AccessDenied),
+            "the added bit binds the grandchild"
+        );
+        let fewer = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &fewer)),
+            Some(S::AccessDenied),
+            "a clear is refused"
+        );
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(
+                p,
+                &rt::sys::JobLimits::new(rt::sys::NO_LIMITS)
+            )),
+            Some(S::AccessDenied),
+            "clearing all is refused"
+        );
+        ensure_eq!(
+            st(rt::sys::job_set_limits(p, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "a short record clears the mask"
+        );
+        ensure_eq!(
+            st(sys::socket_create_in(g)),
+            Some(S::AccessDenied),
+            "and the mask is as it was"
+        );
+        // an unknown bit is INVALID_ARGS
+        let junk = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(policy | (1 << 40));
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(p, &junk)),
+            Some(S::InvalidArgs),
+            "an unknown bit"
+        );
+        ensure_eq!(
+            st(rt::sys::job_create_with(root, &junk)),
+            Some(S::InvalidArgs),
+            "an unknown bit at job_create"
+        );
+        // the grandchild may add its own, and the root (the caller's own job) is not bound by its descendants
+        let own = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::PORT);
+        ensure_eq!(
+            st(rt::sys::job_set_limits_with(g, &own)),
+            Some(S::Ok),
+            "the grandchild adds a bit of its own"
+        );
+        ensure_eq!(
+            st(sys::port_create_in(g)),
+            Some(S::AccessDenied),
+            "the grandchild's own bit"
+        );
+        let e = sys::event_create();
+        ensure_eq!(
+            st(e),
+            Some(S::Ok),
+            "the caller's own job is not bound by a job below it"
+        );
+        sys::handle_close(e.a1 as u64);
+        // a program in the denied job: its own job is job 0, and the policy binds it through the tree (the crash program's variant 85 exits 0 when it sees
+        // channel_create(0) and port_create... denied and what is not denied made)
+        let w = job_denying(root, d::CHANNEL | d::SOCKET)?;
+        let (proc, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 85, w)?;
+        wait_ended(proc, 1000)?;
+        ensure_eq!(
+            sys::process_info(proc).a1 as i64,
+            0,
+            "the program in the denied job saw its own job's policy"
+        );
+        sys::handle_close(proc);
+        // a job that denies threads refuses `process_start`'s first thread, and `thread_spawn` (`ksys/tests/create_calls.rs`: the start needs a loaded image)
+        let nojobs = job_denying(root, d::JOB)?;
+        ensure_eq!(
+            st(sys::job_create(nojobs, &rt::sys::NO_LIMITS)),
+            Some(S::AccessDenied),
+            "job_create under a job that denies jobs"
+        );
+        sys::handle_close(nojobs);
+        for h in [p, g, sibling, w] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::handle_close(root);
+    r
+}
+
 fn abi_debug() -> usize {
     rt::abi::syscall::DEBUG_WRITE
 }
@@ -31382,7 +31757,9 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     let (used, pages) = now;
     let used0 = used;
     // what a thread costs its job: its record and its kernel stack's frames (`kcore::job::THREAD_RECORD_BYTES`, `KSTACK_BYTES`)
-    let cost = kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES;
+    // (and its object body, AC4: charged to the thread's job)
+    let cost =
+        kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES + kcore::ipc::OBJECT_BYTES;
     let limits = |kb: u64| {
         [
             u64::MAX,
@@ -34951,6 +35328,14 @@ pub fn app_main() -> i32 {
         (
             "a_job_limits_how_many_jobs_may_exist_below_it",
             a_job_limits_how_many_jobs_may_exist_below_it,
+        ),
+        (
+            "every_creating_call_names_its_payer",
+            every_creating_call_names_its_payer,
+        ),
+        (
+            "a_job_policy_denies_a_kind_to_the_job_and_below",
+            a_job_policy_denies_a_kind_to_the_job_and_below,
         ),
         (
             "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back",

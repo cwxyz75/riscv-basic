@@ -91,7 +91,7 @@ fn world() -> W {
     let mut fams = Families::new();
     fams.ensure_zero(&mut mm);
     us.pagers.reserve_room(2048).unwrap();
-    let (pager, _chan) = ksys::pager::pager_create(&mut us, &mut jobs, 1).unwrap();
+    let (pager, _chan) = ksys::pager::pager_create(&mut us, &mut jobs, 1, [0; 6]).unwrap();
     W {
         mm,
         fams,

@@ -941,6 +941,9 @@ fn exc_pair(
     jobs: &mut Jobs,
     job: JobId,
 ) -> Result<(Handle, Handle), Status> {
+    // (AC4: the channel is charged to the job of the object it belongs to, and that job's creation policy may forbid channels: ACCESS_DENIED, nothing made)
+    jobs.admit(job, abi::deny::CHANNEL)
+        .map_err(crate::job_status)?;
     let (kernel_end, user_end) = ipc::channel_create_in(
         objs,
         ktable,

@@ -63,6 +63,19 @@ pub fn app_main() -> i32 {
             // exit normally with a chosen code
             return 42;
         }
+        85 => {
+            // AC4: the program runs in a job whose creation policy denies channels and sockets (and not ports): its own job is job 0, and the policy binds it;
+            // exit code 0 when channel_create and socket_create are refused with ACCESS_DENIED and port_create is made
+            let denied = rt::abi::status::Status::AccessDenied as i32;
+            let c = rt::sys::channel_create();
+            let k = rt::sys::socket_create();
+            let p = rt::sys::port_create();
+            let ok = c.status == denied
+                && k.status == denied
+                && p.status == 0
+                && rt::sys::channel_create_in(0).status == denied;
+            return i32::from(!ok);
+        }
         84 => {
             // AB8: a system call from the program's own text, not from the system library: an illegal instruction (the process ends with
             // -1002); were it let through, the process would exit with 5

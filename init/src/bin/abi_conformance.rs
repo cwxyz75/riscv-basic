@@ -352,6 +352,13 @@ fn channels(lib: &Lib, r: &mut Report) {
     let c = lib.call("sys_channel_create", [0; 6]);
     r.expect(lib, c.status == 0, "channel_create");
     let (a, b) = (c.a1, c.a2);
+    // a creating call names the job it charges, as its argument (AC4): a stale handle there is BAD_HANDLE, and the caller's own job is 0
+    let named = lib.call("sys_channel_create", [usize::MAX - 7, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        named.status == Status::BadHandle.code(),
+        "channel_create naming a stale job is BAD_HANDLE",
+    );
     let msg = *b"ping";
     let w = lib.call(
         "sys_channel_write",
