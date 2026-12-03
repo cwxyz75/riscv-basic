@@ -1188,3 +1188,13 @@ machine that can do that contradicts section 1 and D2 however few programs can r
    `vmo_create_dma` have no library function and no kernel number, and their numbers (45 and 46) are free for any call. No call returns a physical address
    (D2, IOMMU12); `vmo_create_dma_in` is the only call that makes a DMA VMO.
 2. **Line ~1001** (the stubs as a decision of IOMMU12) is superseded the same way.
+
+## Amendment 2026-12-03: the two device limits are fields of the job limits record (abi-coherence AC3; OD258) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 5.3 (lines ~399 to 404).** `job_set_io_limits(job, io_pages, vectors)` is gone (no stub; its number is free). The job's limit on **I/O-mapped pages** and its limit on **interrupt vectors** are
+   **fields of the job limits record** that `job_create` and `job_set_limits` take (SYSCALLS.md, "Versioned records" and `job_create`): a mask `set` says which of the fields the record sets, so that a
+   limit of zero is expressible and a shorter record sets neither. The limits stay hierarchical and have no default: the smallest value set on the job and its ancestors applies, usage is counted on
+   the job and on every ancestor, and a job on which none is set and none of whose ancestors has one is unlimited. `job_info` reads usage and limit of each as before. "As `job_set_region_limit`" in
+   the same passage reads "as the region limit", which is the third field of the same record (`job_set_region_limit` is gone too). The errors of setting them are those of `job_create` and `job_set_limits`.

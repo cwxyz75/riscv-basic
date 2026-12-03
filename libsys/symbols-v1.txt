@@ -28,7 +28,6 @@ sys_job_exception_channel
 sys_job_info
 sys_job_kill
 sys_job_set_limits
-sys_job_set_region_limit
 sys_job_set_sched
 sys_object_info
 sys_object_signals
@@ -94,7 +93,6 @@ sys_iodomain_map
 sys_iodomain_unmap
 sys_iodomain_destroy
 sys_iodomain_fault_read
-sys_job_set_io_limits
 sys_vmo_create_dma_in
 sys_iodomain_grant_vector
 sys_interrupt_deliver_here

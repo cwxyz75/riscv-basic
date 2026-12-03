@@ -472,7 +472,14 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
-/// The `features` word of `process_start` (its sixth argument, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
+/// The record `process_start` reads (AC3, SYSCALLS.md "Versioned records"): five little-endian `u64` words, `entry`, `sp`, `bootstrap` (0 with
+/// `start_features::NO_BOOTSTRAP`), `arg` and `features`. This is its first version.
+pub mod start_record {
+    /// Bytes in the record.
+    pub const BYTES: usize = 40;
+}
+
+/// The `features` word of `process_start` (the last word of its record, HD5). The first three bits are mechanisms this kernel does not have, and are refused with
 /// NOT_SUPPORTED; `NO_BOOTSTRAP` (bit 3, OD238) is the one bit that does something; any other bit is INVALID_ARGS.
 pub mod start_features {
     /// Forward-edge control-flow integrity (landing pads).
@@ -575,11 +582,31 @@ pub const BOOTSTRAP_HANDLE: Handle = Handle(1);
 /// Size of the `channel_call` argument record (SYSCALLS.md).
 pub const CHANNEL_CALL_ARGS_BYTES: usize = 56;
 
-/// Words (`u64`) of the limits record `job_create` and `job_set_limits` read (SYSCALLS.md): processes, threads, pages, jobs, objects, ipc bytes,
-/// (OD213 (8), ABI version 2) kernel bytes, where 0 means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI
-/// version 8) the pages of LARGE VMOs the job may hold, where 0 means none and `u64::MAX` no limit of the job's own (NT's large pages need a privilege:
-/// here the grant is this limit, and a job below one that has 0 can make none).
-pub const JOB_LIMITS_WORDS: usize = 8;
+/// The limits record `job_create` and `job_set_limits` read (AC3, SYSCALLS.md "Versioned records"): a versioned `(ptr, size)` record of little-endian `u64` words.
+/// Words 0 to 7 are its first version (the minimum size): processes, threads, pages, jobs, objects, ipc bytes, (OD213 (8), ABI version 2) kernel bytes, where 0
+/// means the default (an eighth of the page limit, in bytes) and `u64::MAX` none, and (T318, ABI version 8) the pages of LARGE VMOs the job may hold, where 0
+/// means none and `u64::MAX` no limit of the job's own. Words 8 to 11 (AC3) are the limits that were calls of their own: `set`, a mask of which of the next three
+/// the record sets (zero, as a shorter record reads, sets none: the job has no limit of its own of those kinds), then the most regions one address space of a
+/// process of the job may hold (PL8, `REGIONS`), and the job's limits on I/O-mapped pages and on interrupt vectors (IOMMU-SPEC 5.3, `IO_PAGES`, `IO_VECTORS`).
+/// A mask rather than a sentinel because 0 is a limit a job may be given (no I/O at all) and a field added later must mean "as before" when it is zero.
+pub mod job_limits {
+    /// The words of the first version.
+    pub const V1_WORDS: usize = 8;
+    /// The size of the first version: the smallest record the calls accept.
+    pub const MIN_BYTES: usize = V1_WORDS * 8;
+    /// The words of the record the kernel knows.
+    pub const WORDS: usize = 12;
+    /// The size of the record the kernel knows: a longer record is accepted only with a zero tail (NOT_SUPPORTED otherwise).
+    pub const BYTES: usize = WORDS * 8;
+    /// `set` bit: word 9 is the job's own limit on the regions of one address space.
+    pub const REGIONS: u64 = 1;
+    /// `set` bit: word 10 is the job's own limit on I/O-mapped pages.
+    pub const IO_PAGES: u64 = 2;
+    /// `set` bit: word 11 is the job's own limit on interrupt vectors.
+    pub const IO_VECTORS: u64 = 4;
+    /// Every bit of `set` the kernel knows; any other is INVALID_ARGS.
+    pub const SET_KNOWN: u64 = REGIONS | IO_PAGES | IO_VECTORS;
+}
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
@@ -612,7 +639,7 @@ pub mod limits {
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
     /// Bytes buffered per socket endpoint.
     pub const SOCKET_BUFFER: usize = 65536;
-    /// Mapped regions in one address space: the hard backstop; a job's `job_set_region_limit` lowers it for its processes (PL8).
+    /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
     pub const MAX_REGIONS: usize = 16384;
 }
 
@@ -766,8 +793,6 @@ pub mod syscall {
         JOB_INFO = 92,
         /// Set a job's `max_prio`, `rt_budget` and `cpu_weight`.
         JOB_SET_SCHED = 96,
-        /// Set a job's limit on the regions one address space of its processes may hold (PL8): `a0` job (SET_LIMITS), `a1` the limit.
-        JOB_SET_REGION_LIMIT = 98,
         JOB_KILL = 93,
         RESOURCE_DTB = 102,
         FUTEX_WAIT = 110,
@@ -808,8 +833,6 @@ pub mod syscall {
         IODOMAIN_DESTROY = 122,
         /// `iodomain_fault_read(domain) -> (cause | direction << 16 | dropped << 32, io_address)` (7.4; the packing is SYSCALLS.md's).
         IODOMAIN_FAULT_READ = 123,
-        /// `job_set_io_limits(job, io_pages, vectors)` (5.3).
-        JOB_SET_IO_LIMITS = 124,
         /// `vmo_create_dma_in(resource, pages, job) -> vmo` (4.7).
         VMO_CREATE_DMA_IN = 125,
         /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the data word is `iodomain::MSI_DATA`).
@@ -873,8 +896,8 @@ pub mod user {
 
 /// `thread_spawn` (SYSCALLS.md): the argument record and its limits.
 pub mod spawn {
-    /// Bytes in the argument record.
-    pub const ARGS_BYTES: usize = 64;
+    /// Bytes in the argument record (AC3: a versioned `(ptr, size)` record; this is its first and only version, the reserved word is gone).
+    pub const ARGS_BYTES: usize = 56;
     /// Stack bytes when the record says 0.
     pub const DEFAULT_STACK: u64 = 256 * 1024;
     /// The most stack bytes one thread may ask for.
@@ -954,7 +977,7 @@ pub mod layout {
 mod tests {
     use super::finisher;
 
-    /// No two calls share a number (a collision made `job_set_region_limit` and `exception_resume` the same call, PL8).
+    /// No two calls share a number (a collision once made two calls the same, PL8).
     #[test]
     fn syscall_numbers_are_unique() {
         let t = super::syscall::TABLE;

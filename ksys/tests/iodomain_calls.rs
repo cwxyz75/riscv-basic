@@ -316,7 +316,7 @@ fn iodomain_map_rows() {
     // NO_MEMORY: the job's limit on I/O-mapped pages (5.3); nothing is left charged or mapped
     let job = h.child_job([NONE; 6]);
     let j = h.job_of(job);
-    h.ok(nr::JOB_SET_IO_LIMITS, [job, 3, NONE, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(job, 3, NONE), Status::Ok);
     let jd = h.ok(nr::IODOMAIN_CREATE, [res, 4, job, 0, 0, 0]).0.unwrap();
     let kb = h.kernel_bytes(j);
     assert_eq!(h.err(m, [jd, v, 0, 4, RW, 0]), Status::Quota);
@@ -652,19 +652,18 @@ fn vmo_create_dma_in_rows() {
 }
 
 #[test]
-fn job_set_io_limits_and_job_info() {
+fn the_io_limits_are_fields_of_the_limits_record_and_job_info_reads_them() {
     let mem = IoMem::default();
     let mut h = Host::new(&mem);
     let res = h.resource();
     let parent = h.child_job([NONE; 6]);
-    let s = nr::JOB_SET_IO_LIMITS;
-    assert_eq!(h.err(s, [0x999, 1, 1, 0, 0, 0]), Status::BadHandle);
-    assert_eq!(h.err(s, [res, 1, 1, 0, 0, 0]), Status::WrongType);
+    assert_eq!(h.set_io_limits(0x999, 1, 1), Status::BadHandle);
+    assert_eq!(h.set_io_limits(res, 1, 1), Status::WrongType);
     let weak = h.narrow(
         parent,
         Rights(Rights::JOB.0 & !JobRights::SET_LIMITS.bits()),
     );
-    assert_eq!(h.err(s, [weak, 1, 1, 0, 0, 0]), Status::AccessDenied);
+    assert_eq!(h.set_io_limits(weak, 1, 1), Status::AccessDenied);
     // no default: unlimited until set
     assert_eq!(
         h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
@@ -674,7 +673,7 @@ fn job_set_io_limits_and_job_info() {
         h.ok(nr::JOB_INFO, [parent, 13, 0, 0, 0, 0]),
         (Some(0), Some(NONE))
     );
-    h.ok(s, [parent, 8, 3, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(parent, 8, 3), Status::Ok);
     assert_eq!(
         h.ok(nr::JOB_INFO, [parent, 12, 0, 0, 0, 0]),
         (Some(0), Some(8))
@@ -686,8 +685,8 @@ fn job_set_io_limits_and_job_info() {
     // a child inherits the smaller cap and cannot exceed it
     let bytes: Vec<u8> = [NONE; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
     h.w.poke(BASE, &bytes);
-    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap();
-    h.ok(s, [child, 100, NONE, 0, 0, 0]);
+    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
+    assert_eq!(h.set_io_limits(child, 100, NONE), Status::Ok);
     assert_eq!(
         h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
         (Some(0), Some(8))
@@ -713,7 +712,7 @@ fn job_set_io_limits_and_job_info() {
         "counted on the ancestors"
     );
     // a new limit below the usage is not an error; later charges fail
-    h.ok(s, [parent, 2, 3, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(parent, 2, 3), Status::Ok);
     assert_eq!(h.err(nr::IODOMAIN_MAP, [d, v, 0, 1, RW, 0]), Status::Quota);
     assert_eq!(
         h.ok(nr::JOB_INFO, [child, 12, 0, 0, 0, 0]),
@@ -1138,10 +1137,10 @@ fn the_vector_limit_is_hierarchical_and_a_refusal_charges_nothing() {
     let free_ids = h.ids.free_total();
     let res = h.resource();
     let parent = h.child_job([NONE; 6]);
-    h.ok(nr::JOB_SET_IO_LIMITS, [parent, NONE, 2, 0, 0, 0]);
+    assert_eq!(h.set_io_limits(parent, NONE, 2), Status::Ok);
     let bytes: Vec<u8> = [NONE; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
     h.w.poke(BASE, &bytes);
-    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 0, 0, 0, 0]).0.unwrap();
+    let child = h.ok(nr::JOB_CREATE, [parent, BASE, 64, 0, 0, 0]).0.unwrap();
     let a = h
         .ok(nr::IODOMAIN_CREATE, [res, 14, child, 0, 0, 0])
         .0

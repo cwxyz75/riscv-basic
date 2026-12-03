@@ -27,7 +27,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
-- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 14.0 since AC2: the major continues the count the single number had, so the version never goes back).
+- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 15.0 since AC3: the major continues the count the single number had, so the version never goes back).
   - **The rule.** A program runs only if its major **equals** the kernel's major **and** the kernel's minor is **at least** the minor the program was built against
     (`abi::version::compatible(built, running)`). The build minor is conservative: the minor the program was built against, not the lowest it needs.
   - **A minor bump is strictly additive:** new calls, new `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits. **Anything that changes or removes
@@ -113,7 +113,7 @@ ACCESS_DENIED, as for any right the source lacks):
 | process | EXCEPTION | 21 | `process_exception_channel` |
 | process | CLONE_FROM | 22 | the source of `process_clone_region` and `process_clone_handles`: the holder may have a copy of the process's regions and of its handles |
 | job | KILL | 16 | `job_kill` |
-| job | SET_LIMITS | 17 | `job_set_limits`, `job_set_sched`, `job_set_region_limit`, `job_set_io_limits`, the job of `job_set_nonpaged` and the scope job of `swap_attach`; apart from MANAGE so that making things inside a job does not allow lifting its limits |
+| job | SET_LIMITS | 17 | `job_set_limits` (which carries the region and I/O limits), `job_set_sched`, the job of `job_set_nonpaged` and the scope job of `swap_attach`; apart from MANAGE so that making things inside a job does not allow lifting its limits |
 | device domain | IO_MAP | 16 | `iodomain_map` |
 | device domain | IO_UNMAP | 17 | `iodomain_unmap` |
 | device domain | IO_GRANT | 18 | `iodomain_grant_vector` (IOMMU7) |
@@ -135,6 +135,28 @@ socket, event and port have no topic of their own, so they have none (the basic 
 
 `SAME_RIGHTS` (bit 31) is not a right: as the `rights` argument of `handle_duplicate` or
 `handle_replace` it means "the same as the source handle".
+
+### Versioned records
+
+A call whose argument is a record that may grow takes it as **`(ptr, size)`**, with `size` in a register of its own (Linux's `clone3` and `openat2`; AC3, P6). The calls
+that do: `job_create` and `job_set_limits` (the limits record), `thread_spawn` (the spawn record) and `process_start` (the start record). The calls that stay
+register-only are those whose arguments are a few scalars with a meaning of their own (`job_set_sched`, whose three values clamp, `process_map`, the `pager_*`
+calls) and `channel_call`, whose fixed 56-byte record is on a measured hot path (`bench/counts.tsv`).
+
+- **A record has versions.** The first version is the smallest record a call accepts (`min`); each later version adds fields at the end. The kernel knows the record
+  up to its current size (`known`).
+- **The kernel copies `size` bytes and reads them as `known`:** the first `min(size, known)` bytes are the caller's and every field past them reads as zero. **Every
+  field added later is defined so that zero is the behaviour from before it existed** (a flag mask that is zero sets nothing, a limit that is zero in a field with a mask of
+  its own means "not set", a handle field that is zero is "none"), so an older program's shorter record keeps working.
+- **Errors, in the order the kernel finds them:** `size` below `min` or above **4096**: INVALID_ARGS, before the pointer is looked at. A bad pointer anywhere in the `size`
+  bytes (not mapped, not readable, outside the user half): the status of the copy (INVALID_ARGS; NO_MEMORY, QUOTA and SHOULD_WAIT as "Copying from and to user memory"
+  gives them, OD161). **A non-zero byte at or past `known`** (a field a newer program set that this kernel cannot honour): NOT_SUPPORTED. A longer record whose extra bytes are
+  all zero is accepted.
+- **The whole record is copied and checked before any effect.** There is no partial success: an error changes nothing. The handle checks keep the order of P4
+  (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED); where the record comes among the other checks is stated in each entry (`process_start` reads the record after the process handle,
+  because the record names the bootstrap handle, which is checked after it).
+- **One helper does it** for every call: `kcore::usercopy::read_versioned(ptr, size, min, known)` (`forbid(unsafe_code)`, `kcore/tests/usercopy_versioned.rs`), so the rules above are in one place and the
+  tests of the helper are the tests of the convention. A change to a record is a minor ABI bump when it only adds a field and a major bump otherwise (P10).
 
 ## Design principles
 
@@ -161,7 +183,7 @@ section always says what is true now.
 - **P5 Every creating call names the job it charges** (0: the caller's own), and a job may forbid whole kinds of object to itself and everything below it.
   Enforced by: INVARIANTS J1 and J5, the policy row of the limits record. Status: brought into line by AC4.
 - **P6 Records that may grow are versioned `(ptr, size)` records**: a shorter record is zero-extended, a non-zero tail the kernel does not know is
-  NOT_SUPPORTED, a size below the minimum or above 4096 is INVALID_ARGS. Enforced by: AC3's host tests. Status: brought into line by AC3.
+  NOT_SUPPORTED, a size below the minimum or above 4096 is INVALID_ARGS. Enforced by: `kcore/tests/usercopy_versioned.rs` and the `ksys` tests of each converted call, `versioned_records_accept_short_and_refuse_unknown_tails` (suite), `abi-conformance`. Status: holds (AC3).
 - **P7 One introspection call.** `object_get_info(handle, topic, ...)` with topics per kind and one rights rule: INSPECT, except the basic topic, which needs
   no right. Enforced by: the suite and `syscall-tests.tsv`. Status: brought into line by AC5.
 - **P8 Bounded work per call.** Every call finishes in bounded work between preemption points, or is restartable at defined points. RETRY is the one restart
@@ -178,7 +200,7 @@ section always says what is true now.
 
 A process holds as many handles as its job's object quota and memory allow (up to 2^24 - 1; there is no fixed `MAX_HANDLES`); `MAX_MSG_BYTES`
 65536 and `MAX_MSG_HANDLES` 64 per message; `MAX_QUEUED_MSGS` 128 and
-`MAX_QUEUED_BYTES` 256 KiB per channel endpoint; `MAX_REGIONS` 16384 regions per address space as the hard backstop, which a job's region quota (`job_set_region_limit`) lowers;
+`MAX_QUEUED_BYTES` 256 KiB per channel endpoint; `MAX_REGIONS` 16384 regions per address space as the hard backstop, which a job's region quota (a field of the limits record: `job_create`, `job_set_limits`) lowers;
 there is no per-process thread constant (the job's thread level and the system-wide user-thread backstop bound the threads). The system-wide **backstops** are derived from the RAM the machine has (PL8, KERNEL-V1-SPEC 2.5) and are
 never below the figures these constants had (16384 objects, 2 MiB of queued IPC bytes, 64 processes, 4096 user threads, 1024 DMA pages):
 kernel objects alive at once, RAM / 4096 (creating more is NO_MEMORY); queued channel and socket data (message bytes, headers, queued
@@ -260,12 +282,11 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | hart_set_online | `a0` resource, `a1` hart index, `a2` 1 online or 0 offline |  |
 | interrupt_ack | `a0` interrupt | `a1` claims so far |
 | interrupt_create | `a0` resource, `a1` source | `a1` handle |
-| job_create | `a0` parent job, `a1` pointer to the limits | `a1` handle |
+| job_create | `a0` parent job (MANAGE), `a1` pointer to the limits record, `a2` its size in bytes (64 to 4096) | `a1` handle |
 | job_exception_channel | `a0` job (MANAGE) | `a1` channel |
 | job_info | `a0` job, `a1` which (0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 scheduling limits, 7 processors, 8 kernel bytes, 9 real-time time, 10 CPU time, 11 regions per address space, 15 NONPAGED: `a1` the job is, `a2` it has the flag of its own) | `a1` used, `a2` limit (for 11: the regions one address space of the job's processes may hold, effective, in both; for 6: `max_prio`, `rt_budget` ns; for 7: the number of online harts in both) |
 | job_kill | `a0` job, `a1` exit code |  |
-| job_set_limits | `a0` job, `a1` pointer to the limits |  |
-| job_set_region_limit | `a0` job, `a1` the most regions one address space of its processes may hold |  |
+| job_set_limits | `a0` job (SET_LIMITS), `a1` pointer to the limits record, `a2` its size in bytes (64 to 4096) |  |
 | job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
 | memory_pressure_create | `a0` resource (MANAGE) | `a1` handle |
 | resource_swap | `a0` root resource (MANAGE) | `a1` handle |
@@ -300,7 +321,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | process_protect | `a0` process (MAP_INTO), `a1` vaddr, `a2` length, `a3` flags |  |
 | process_resume | `a0` process (SUSPEND) |  |
 | process_self |  | `a1` handle |
-| process_start | `a0` process (START), `a1` entry, `a2` sp, `a3` bootstrap channel (0 with NO_BOOTSTRAP), `a4` arg, `a5` features |  |
+| process_start | `a0` process (START), `a1` pointer to the start record (`entry`, `sp`, `bootstrap` channel (0 with NO_BOOTSTRAP), `arg`, `features`), `a2` its size in bytes (40 to 4096) |  |
 | process_suspend | `a0` process (SUSPEND) |  |
 | process_unmap | `a0` process (MAP_INTO), `a1` vaddr, `a2` length |  |
 | resource_dtb | `a0` resource | `a1` handle, `a2` length |
@@ -316,6 +337,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | thread_read_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  |
 | thread_resume | `a0` thread (MANAGE) |  |
 | thread_set_sched | `a0` thread (0: the caller), `a1` priority 1-63, `a2` flags |  |
+| thread_spawn | `a0` process (THREADS), `a1` pointer to the spawn record, `a2` its size in bytes (56 to 4096) | `a1` handle (0 if detached), `a2` tid |
 | thread_suspend | `a0` thread (MANAGE) |  |
 | thread_write_state | `a0` thread (MANAGE), `a1` kind, `a2` buffer, `a3` length |  |
 | thread_yield |  |  |
@@ -330,7 +352,6 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | iodomain_fault_read | `a0` domain | `a1` cause \| direction << 16 \| dropped << 32, `a2` I/O address |
 | iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) |
 | interrupt_deliver_here | `a0` interrupt |  |
-| job_set_io_limits | `a0` job, `a1` I/O-mapped pages, `a2` vectors |  |
 | vmo_create_physical | `a0` resource, `a1` physical address, `a2` bytes | `a1` handle |
 | vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  |
 | vmo_get_size | `a0` vmo | `a1` bytes |
@@ -845,7 +866,7 @@ fewest routes (if that hart does not open it within the fence bound, an identity
 INSPECT, MANAGE: the rights of an interrupt object; it names no identity, file or address and cannot grant or revoke) and the address
 to program into MSI-X table entry `index`, `IO_BASE + index * 4096`; the data word is always `abi::iodomain::MSI_DATA` (1), so it
 is a constant of the ABI rather than a returned value. The pair works only for this device through this domain. The call returns once
-the entry's fence has completed. Charged to the domain's job: one vector (`job_set_io_limits`, hierarchical) and the file's 512 bytes
+the entry's fence has completed. Charged to the domain's job: one vector (the job's vector limit, a field of the limits record, hierarchical) and the file's 512 bytes
 of kernel memory, given back when the vector's identities are all free again. Needs IO_GRANT (the supervisor's handle; a driver's
 duplicate with IO_MAP and IO_UNMAP cannot). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`index` 256 or
 more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free
@@ -1014,23 +1035,22 @@ any split); INVALID_ARGS also for a range that cuts a mapping of a LARGE VMO ins
 
 Describe the mapping that contains `vaddr`, or the first one above it (MM7): six 64-bit words are written to `buffer` in the caller's memory: base, length in bytes, permissions (0 for a guard range mapped or protected with none, T306), the permissions it may be raised to (bit 0 read, bit 1 write, bit 2 execute), the VMO's id, and the byte offset into the VMO. `a1` is the base of the next mapping above this one, or 0. With no mapping at or above `vaddr` the record is all zeros and `a1` is 0. Rights: INSPECT on `process`. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE; INVALID_ARGS (a bad buffer). Tests: `process_protect_*` in `init`.
 
-### process_start(process, entry, sp, bootstrap, arg, features) -> status
+### process_start(process, args, size) -> status
 
-Start the process's first thread at `entry` with stack pointer `sp`, `a0 = arg` and `a2` the base of the system library, which the kernel maps into the process before it starts (AB7; every thread of the process starts with that base in `a2`). The
+`args` is a versioned `(ptr, size)` record ("Versioned records", AC3): five little-endian `u64`, 40 bytes in all, `abi::start_record::BYTES`, its first and only version: `entry`, `sp`, `bootstrap`, `arg`, `features`. Start the process's first thread at `entry` with stack pointer `sp`, `a0 = arg` and `a2` the base of the system library, which the kernel maps into the process before it starts (AB7; every thread of the process starts with that base in `a2`). The
 channel endpoint `bootstrap` leaves the caller's table and becomes the new process's handle 1
 (the bootstrap channel). Rights: START on `process`; TRANSFER on `bootstrap`. The process must
 not have been started or ended, `entry` must lie in a mapping that is executable, `sp` must be
 16-byte aligned and in the user half (what is mapped below it is the caller's business).
-**`features` (HD5, the sixth argument, a 64-bit word) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
+**`features` (HD5, the last word of the record) and NO_BOOTSTRAP (bit 3, value 8; OD238, KERNEL-V1-SPEC's amendment "starting a process whose handles were cloned"):**
 with the bit set, `bootstrap` must be 0, no bootstrap channel is made, no handle is inserted into the new process's table and nothing leaves the caller's; the
 process starts with the handles its table holds (the clone's, after `process_clone_handles`: the same values as in the parent, and no handle 1 unless the parent
 had one) or none (an empty table is accepted too). Without the bit, the call is as above, and a process whose table has ever held a handle is BAD_STATE
 (handle 1 must be the bootstrap channel). The rights are START on `process` only (there is no channel to carry). Bit 0 landing pads, bit 1 a shadow stack,
-bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. The ABI version is 7 since the bit.
-Errors, in order: BAD_HANDLE (process, then bootstrap unless NO_BOOTSTRAP); WRONG_TYPE (not a process / not a
-channel); ACCESS_DENIED; INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
+bit 2 pointer masking are named for mechanisms this kernel does not have (NOT_SUPPORTED); any other bit is INVALID_ARGS. The system library is still mapped fresh for the new process, at a base of its own (passed in `a2` of the first thread, AB7); a clone of the parent's memory that holds the parent's base must rebind from `a2`, since the kernel accepts system calls only from the process's own library. Errors, in order: BAD_HANDLE (the process); WRONG_TYPE (not a process); ACCESS_DENIED (no START); then the record: INVALID_ARGS (`size` below 40 or above 4096, or a bad pointer), NOT_SUPPORTED (a non-zero byte past the 40: a longer record with a zero tail is read); then the bootstrap handle the record names, unless NO_BOOTSTRAP: BAD_HANDLE, WRONG_TYPE (not a
+channel), ACCESS_DENIED (no TRANSFER); INVALID_ARGS (an unknown `features` bit); NOT_SUPPORTED (a named `features` bit); INVALID_ARGS (with NO_BOOTSTRAP, a `bootstrap` that is not 0); BAD_STATE (already started, or ended, or, without NO_BOOTSTRAP, its handle table has held a handle: `process_clone_handles` put the bootstrap's slot in use, T315); INVALID_ARGS (`entry` or `sp`); QUOTA (the process's job or an ancestor
 is at its thread, page, kernel-byte, object or region limit: a process covered by an exception channel pays its first thread's exception room here, see the exception calls); NO_MEMORY (the system already has `MAX_USER_THREADS` threads, or no memory for that room; the refusal comes before anything changes). **NO_MEMORY may come before the INVALID_ARGS of `entry` and `sp`**: the thread backstop and the first thread's record and room are reserved before those are read, so that a refusal changes nothing (as `thread_spawn`, OD184); under exhaustion a call that also has such an argument error may report NO_MEMORY instead.
-On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`,
+On any error nothing changes (the handle stays with the caller). Tests: `process_start_*`, `the_start_record_is_a_versioned_ptr_size_record` (`ksys/tests/start_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite),
 `a_refused_process_start_changes_nothing_and_can_be_retried`, `reserved_abi_space_is_refused`; NO_BOOTSTRAP: `no_bootstrap_*` and `a_refused_no_bootstrap_start_changes_nothing` in `ksys/tests/start_calls.rs`, the `process_start_no_bootstrap` scenario of `ksys/tests/allocfail.rs`, and in QEMU `a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values`.
 
 ### process_kill(process, code) -> status
@@ -1065,8 +1085,8 @@ processes created), **ipc bytes** (data queued in the channels and sockets its p
 created), **kernel bytes** (the kernel memory its records, kernel stacks and page tables hold, below) and **large pages** (the pages of LARGE VMOs it
 holds, T318)
 (`u64::MAX` means no limit; a kernel-bytes limit of 0 is the derived default, an eighth of the page limit in bytes; a large-pages limit of 0 allows none). The limits travel as
-eight little-endian `u64`s (`abi::JOB_LIMITS_WORDS`) in user memory, in this order: processes, threads, pages, jobs, objects, ipc bytes,
-kernel bytes, large pages. A charge is applied to the job and **every ancestor**, so a job can never use more than
+the words of a versioned limits record (`abi::job_limits`, "Versioned records") in user memory, in this order: processes, threads, pages, jobs, objects, ipc bytes,
+kernel bytes, large pages (the first eight words, 64 bytes, the first version), then `set`, the region limit, the I/O-mapped-pages limit and the interrupt-vector limit (96 bytes in all; below). A charge is applied to the job and **every ancestor**, so a job can never use more than
 any ancestor allows, whatever its own limits say. Every process belongs to the job it was created
 in; the kernel's first process (`init`) is in the root job.
 
@@ -1096,21 +1116,29 @@ socket write takes only as many bytes as the job has room for. A port's bindings
 port's job. A job
 record lives while any process, VMO, job object or child job holds it.
 
-### job_create(parent, limits) -> status, handle
+### job_create(parent, limits, size) -> status, handle
 
-A child of `parent` (MANAGE) with the limits at `a1`: eight little-endian words (`abi::JOB_LIMITS_WORDS`, 64 bytes; ABI version 8, T318; seven words and version 2 before, T254): processes, threads,
-pages, jobs, objects, queued IPC bytes, kernel bytes (OD213 (8)) and large pages (the pages of LARGE VMOs the job and below it may hold: 0 none), each `u64::MAX` for no limit of its own. The kernel-bytes word 0 is the derived default:
-an eighth of the page limit in bytes (512 bytes a page), and no limit when the page limit is none; any other value is the job's own kernel-bytes limit, whatever
-its page limit. Errors, in order: BAD_HANDLE; WRONG_TYPE;
-ACCESS_DENIED; INVALID_ARGS (the limits cannot be read: a bad pointer); QUOTA (the parent or an ancestor is at its limit on jobs or objects); NO_MEMORY (object cap, 256 jobs exist). The handle carries every job right.
+A child of `parent` (MANAGE) with the limits record of `size` bytes at `limits`, a versioned `(ptr, size)` record ("Versioned records", AC3). **The record** is little-endian `u64` words, `abi::job_limits`: the first
+version is words 0 to 7 (`MIN_BYTES`, 64): processes, threads, pages, jobs, objects, queued IPC bytes, kernel bytes (OD213 (8)) and large pages (the pages of LARGE VMOs the job and below it
+may hold: 0 none), each `u64::MAX` for no limit of its own. The kernel-bytes word 0 is the derived default: an eighth of the page limit in bytes (512 bytes a page), and no limit when the page
+limit is none; any other value is the job's own kernel-bytes limit, whatever its page limit. Words 8 to 11 (`BYTES`, 96 in all) fold in the two calls that set one more limit each (`job_set_region_limit`
+and `job_set_io_limits`, deleted: their numbers are free): **word 8 is `set`**, a mask of which of the next three words the record sets (`REGIONS` 1, `IO_PAGES` 2, `IO_VECTORS` 4; any other bit
+is INVALID_ARGS), **word 9 the region limit** (PL8: the most regions one address space of a process of the job may hold), **word 10 the limit on I/O-mapped pages** and **word 11 the limit on interrupt vectors**
+(IOMMU-SPEC 5.3). A field whose bit is clear is no limit of the job's own, whatever its word says, and so is every field a shorter record does not reach (the words read as zero, and zero
+in `set` sets nothing: the rule of "Versioned records", chosen over a sentinel because 0 is a limit a job may be given, no I/O at all, and the encoding must keep zero as "as before"). The smallest value
+set on the job and its ancestors applies to all three, and the hard backstop `MAX_REGIONS` caps the region limit; usage of the I/O limits is counted on every ancestor (J1). The sizes and the tail are
+"Versioned records": INVALID_ARGS below 64 or above 4096 or for a bad pointer, NOT_SUPPORTED for a non-zero byte past the 96. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`size`,
+the pointer or `set`); NOT_SUPPORTED (a non-zero tail); QUOTA (the parent or an ancestor is at its limit on jobs or objects); NO_MEMORY (object cap, 256 jobs exist, or no memory for the record). The handle carries
+every job right. Tests: `the_limits_record_is_a_versioned_ptr_size_record` and `the_region_limit_is_a_quota_that_children_inherit` (`ksys/tests/job_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite).
 
-### job_set_limits(job, limits) -> status
+### job_set_limits(job, limits, size) -> status
 
 Needs SET_LIMITS (MANAGE is not enough: a holder of MANAGE can make children, processes and VMOs in
-the job but cannot lift its limits). The limits at `a1` are the eight words of `job_create` (the seventh, kernel bytes, 0 for the derived default; the eighth, large pages). Usage above
+the job but cannot lift its limits). The limits record at `limits` of `size` bytes is the one of `job_create`, and **replaces every limit the job has of its own**: the eight limits, the region limit and the two I/O limits
+(a field the record does not set is cleared, so a first-version record clears the three). Usage above
 a new limit is not undone; later charges fail
-until usage is back under it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (the limits at `a1` cannot be
-read). The rights are checked before the pointer is touched.
+until usage is back under it. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`size`, the pointer or `set`);
+NOT_SUPPORTED (a non-zero tail). The rights are checked before the record is touched, and a refused call changes nothing.
 
 ### job_set_nonpaged(swap, job) -> status
 
@@ -1156,20 +1184,6 @@ The swap service says the request that used window page `index` is done (T324, O
 any other status code `pager_fail` accepts for a failure (a failed WRITE keeps the page and counts a failure; a failed READ fails the pages waiting on it with that status, as
 `pager_fail` does). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE (the pager is not an area); INVALID_ARGS (`status` is not a status code, or one `pager_fail` refuses (the "try again" and "stopped by the caller" codes),
 or `index` names a window page with no request that has been sent: a second answer is refused and changes nothing).
-
-### job_set_region_limit(job, limit) -> status
-
-The most regions one address space of a process of `job` may hold (PL8; the quota that replaced the per-process constant). Needs SET_LIMITS. The smallest value set on the job and
-its ancestors applies, and the hard backstop `MAX_REGIONS` caps it; a new job has none of its own. A call that would add a region beyond it (`process_map`, a `process_unmap` or
-`process_protect` that splits a region, `thread_spawn`'s stack, `process_clone`) is QUOTA; a space already above a lowered limit keeps its regions, can unmap, and can add none.
-Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
-
-### job_set_io_limits(job, io_pages, vectors) -> status
-
-The job's own limits on I/O-mapped pages (pages mapped into device domains whose job this is, one per page per mapping) and on interrupt
-vectors (charged from IOMMU7 on); `u64::MAX` for none of its own (IOMMU-SPEC 5.3). Needs SET_LIMITS. The smallest value set on the job
-and its ancestors applies, and usage is counted on every ancestor; there is no default. A limit below the usage is not an error: later
-charges fail with QUOTA. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
 
 ### job_info(job, which) -> status, used, limit
 
@@ -1525,13 +1539,13 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | process_map, process_unmap, process_protect, process_map_info | specified (S3c-2a, MM7) |
 | process_create, process_self, process_start, process_kill, process_info | specified (S3c-2a) |
 | process_suspend, process_resume | specified and implemented (SIG2) |
-| thread_spawn, thread_exit, thread_info | specified (S3c-2b) |
+| thread_spawn, thread_exit, thread_info | specified (S3c-2b); `thread_spawn` takes a versioned record (AC3) |
 | job_create, job_set_limits, job_info, job_kill | specified and implemented (S4.5) |
 | socket_create, socket_write, socket_read | specified (S3c-3) |
 | socket_shutdown | specified and implemented (tidy-up, T17) |
 | vmo_create_physical | specified and implemented (S6a) |
 | interrupt_create, interrupt_ack | specified and implemented (S6a-2) |
-| vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read, job_set_io_limits | specified and implemented (IOMMU6) |
+| vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read | specified and implemented (IOMMU6) |
 | iodomain_grant_vector, interrupt_deliver_here | specified and implemented (IOMMU7) |
 | resource_dtb | specified and implemented (S6c) |
 | memory_pressure_create | specified and implemented (T320, OD236 (4)) |
@@ -1561,9 +1575,9 @@ them. A call is atomic with respect to other threads only where its entry says s
 destination buffer of a read while the read is copying, the read fails with INVALID_ARGS and the message or bytes stay queued (OD161: a read
 takes nothing until its copy has succeeded)."
 
-### thread_spawn(process, args) -> status, handle, tid
+### thread_spawn(process, args, size) -> status, handle, tid
 
-Create and start a thread in a running process, with its stack. `args` points to a 64-byte record (little endian):
+Create and start a thread in a running process, with its stack. `args` and `size` are a versioned `(ptr, size)` record ("Versioned records", AC3), 56 bytes in its first and only version, `abi::spawn::ARGS_BYTES` (the reserved word at offset 56 is gone; a longer record is read with a zero tail), little endian:
 
 | offset | field |
 |---|---|
@@ -1575,15 +1589,14 @@ Create and start a thread in a running process, with its stack. `args` points to
 | 40 | `u32` priority (0: the creator's base priority, clamped to the new thread's job) |
 | 44 | `u32` flags: bit 0 round robin; bit 1 detached (no handle is returned); bit 2 caller stack (use offset 48, provision nothing); bit 3 SUSPENDED (EX1: the thread exists, with its registers as below, but does not run until `thread_resume`; with detached it is INVALID_ARGS, since nothing could resume it) |
 | 48 | `u64` stack pointer (caller stack only; otherwise 0) |
-| 56 | `u64` reserved, 0 |
 
 The thread starts at `entry` with `sp` at the top of its stack, `a0` the argument, `a1` its tid, `a2` the base of the
 process's system library (AB7), `tp` as given, every other general register zero (`thread_spawn_starts_with_the_documented_state` reads all 31
 at the first instruction). A kernel-provisioned stack is mapped in the process's stack arena, is charged to the process's
 job as it is touched, and is unmapped and freed when the thread has ended. Rights: THREADS on `process`. Errors, in
-order: INVALID_ARGS (bad `args` pointer); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no THREADS; or the priority asked is
+order: INVALID_ARGS (`size` below 56 or above 4096, or a bad `args` pointer); NOT_SUPPORTED (a non-zero byte past the 56); BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (no THREADS; or the priority asked is
 above the job's maximum); BAD_STATE (the process is not running); INVALID_ARGS (entry not executable; sizes out of
-range; reserved bits or fields set; a caller stack pointer not 16-aligned or outside user memory); QUOTA (a job
+range; reserved flag bits set; a caller stack pointer not 16-aligned or outside user memory); QUOTA (a job
 limit: threads, pages, regions, objects, kernel bytes, which include the new thread's exception room when its process is covered by an exception channel, see the exception calls; the caller's handle table); NO_MEMORY (the system backstop; no room in the stack arena; no memory).
 **NO_MEMORY may come first** (OD184, owner 2026-11-29): the kernel reserves the new thread's kernel stack and checks the thread-id headroom before it reads `args` or looks at the handle, so that a refusal changes nothing; under exhaustion a call that also has an argument or handle error may report NO_MEMORY instead. The order above holds among the other errors.
 On error nothing changes. Locks: legacy until task 19.
@@ -1600,7 +1613,7 @@ whole-process exit leaves the stacks to the teardown. `MAX_USER_THREADS` (4096) 
 caller's table for as long as nobody closes it, so the joinable threads a process can hold are bounded by its handle table: at most
 `kcore::handle::MAX_SLOTS` (2^24 - 1) handles, less the ones it holds for anything else, and in practice by its job's kernel bytes, which pay
 for the table's growth (detached threads take no handle; the job's thread limit and the system backstop bound all threads). This is the design
-(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`,
+(OD157 (2)): there is no separate limit on joinable threads. Tests: `thread_spawn_*`, `the_spawn_record_is_a_versioned_ptr_size_record` (`ksys/tests/spawn_calls.rs`), `versioned_records_accept_short_and_refuse_unknown_tails` (suite),
 `two_thousand_threads_live`, `ten_thousand_threads_leak_nothing`, `find_gap_agrees_with_a_scan` (host).
 
 ### thread_set_sched(thread, priority, flags) -> status
@@ -1691,7 +1704,7 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version as a pair, now 14.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version as a pair, now 15.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (15 since the records of `job_create`, `job_set_limits`, `thread_spawn` and `process_start` are versioned `(ptr, size)` records, the region and I/O limits are fields of the limits record and `job_set_region_limit` and `job_set_io_limits` are gone, AC3; 14 since the rights are two ranges, generic and per kind, process MANAGE is split into START, MAP_INTO, THREADS, KILL, SUSPEND, EXCEPTION and CLONE_FROM, and `process_suspend` needs SUSPEND not KILL, AC2, OD257; 13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213

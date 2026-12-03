@@ -235,7 +235,7 @@ pub enum LedgerCall {
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took the object lock (T215).
     StagedWrite { channel: bool, st: Staged },
-    /// `job_info`, `job_set_region_limit`, `job_set_io_limits`, `job_set_nonpaged` (the syscall number): the ledger read or set, no user memory.
+    /// `job_info`, `job_set_nonpaged` (the syscall number): the ledger read or set, no user memory.
     Job(usize),
 }
 
@@ -250,10 +250,7 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
         (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
-        (
-            nr::JOB_INFO | nr::JOB_SET_REGION_LIMIT | nr::JOB_SET_IO_LIMITS | nr::JOB_SET_NONPAGED,
-            _,
-        ) => Some(LedgerCall::Job(n)),
+        (nr::JOB_INFO | nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
         _ => None,
     }
 }
