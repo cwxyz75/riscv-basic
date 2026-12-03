@@ -23,7 +23,13 @@ while read -r name url file sha; do
   f="$dir/$file"
   if [ ! -f "$f" ]; then
     echo "fetch: $name <- $url"
-    curl -fsSL --retry 2 --max-time 300 -o "$f.part" "$url"
+    # The manifest's host first; if it cannot be reached (busybox.net has been down for hours at a time), Buildroot's source
+    # mirror, which keeps the same file. The sha256 check below is what trusts the bytes, so the mirror adds no trust.
+    mirror="https://sources.buildroot.net/$name/$file"
+    if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$f.part" "$url"; then
+      echo "fetch: $name <- $url failed; trying $mirror"
+      curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$f.part" "$mirror"
+    fi
     mv "$f.part" "$f"
   fi
   got="$(shasum -a 256 "$f" | awk '{print $1}')"
