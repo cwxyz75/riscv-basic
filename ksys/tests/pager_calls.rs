@@ -72,7 +72,6 @@ fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         job: JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }

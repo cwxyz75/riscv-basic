@@ -1493,7 +1493,10 @@ fn smp_churn_stress() -> Result<(), String> {
     let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
-        procs.push(user::start(user::CRASH_ELF, (seed << 8) | 42).map_err(|e| format!("{e:?}"))?);
+        // (AC1: the churn's job churn needs the root job: it is handed it, in a startup message, as `init` is)
+        let (pid, tid, _end) = user::start_with_roots(user::CRASH_ELF, (seed << 8) | 42)
+            .map_err(|e| format!("{e:?}"))?;
+        procs.push((pid, tid));
     }
     // meanwhile: process churn from the kernel (T265: processes that exit, fault, or are killed running or before they ran, while the six
     // churn their own jobs and never-started processes), and kernel-thread churn on free threads

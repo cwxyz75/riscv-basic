@@ -206,7 +206,7 @@ fn start_mgr(res: u64, bi: u64, mj: u64) -> Result<(u64, u64, u64), Detail> {
 
 /// Start the device manager and `netsup` (stackless: the test is the stack). `Ok(None)`: no network device on this machine.
 fn start_stack() -> Result<Option<Net>, Detail> {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root = root_job()?;
     let mj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -534,15 +534,6 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
             Some(S::AccessDenied),
             "the receive pool cannot be mapped writable from the stack's handle"
         );
-        // NET2 (IOMMU11, IOMMU12): neither of the stack's pool handles gives a physical address (no process learns one, IOMMU-SPEC
-        // 4.8: the call is the library's stub; the driver's are checked in `net_device_cannot_write_the_transmit_pool`)
-        for h in [n.rx, n.tx] {
-            ensure_eq!(
-                st(sys::vmo_phys_addr(h)),
-                Some(S::NotSupported),
-                "the stack's pool handle has no physical address to give"
-            );
-        }
         // every completion came by its vector: none was found only by the driver's safety poll
         ensure_eq!(
             n.stat(stat::POLL_FOUND),
@@ -583,7 +574,7 @@ fn start_full_with(dhcp: bool) -> Result<Option<Full>, Detail> {
 
 /// `fault`: a deliberate fault for the children to run (`FAULT=name`; the negative controls of NET-SPEC 12.4).
 fn start_full_opts(dhcp: bool, fault: Option<&[u8]>) -> Result<Option<Full>, Detail> {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
@@ -1016,7 +1007,7 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
     const BAR_VA: u64 = RING_VA + 0x40_0000;
     const Q_VA: u64 = RING_VA + 0x50_0000;
     const NET_RID: u64 = 0x38;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root = root_job()?;
     let mj = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -1080,15 +1071,6 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
             mgr_grew < 130,
             "the manager's job does not pay for the claim (it grew by {mgr_grew} pages)"
         );
-        // NET2: no handle to the pools or the queue memory gives a physical address, the driver's (with the DMA right) and the
-        // stack's alike: `vmo_phys_addr` is the library's stub, NOT_SUPPORTED for every caller (IOMMU-SPEC 4.8)
-        for h in [q, rx, tx, srx, stx] {
-            ensure_eq!(
-                st(sys::vmo_phys_addr(h)),
-                Some(S::NotSupported),
-                "a pool or queue handle has no physical address to give"
-            );
-        }
         // the stack's views cannot be mapped into the domain, and the driver's pools cannot be mapped into a process
         for h in [srx, stx] {
             ensure_eq!(
@@ -2729,7 +2711,7 @@ pub fn random_service_gives_seeded_distinct_bytes() -> Outcome {
 /// domain. Needs no network device (a Kernel test: shard k, the entropy boot).
 pub fn rng_seeds_through_the_iommu() -> Outcome {
     const RNG_RID: u16 = 0x20;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;

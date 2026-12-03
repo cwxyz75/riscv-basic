@@ -429,7 +429,7 @@ fn message_and_handle(ch: u64) -> Result<(Vec<u8>, Option<u64>), Detail> {
 /// no handle, and the second driver is not started (a re-run `OpenBlock` would answer Busy).
 pub fn request_ids_devmgr() -> Outcome {
     use proto::devmgr as dm;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     let (mine, _mgr, mj) = start_devmgr_in_job(res)?;
     let _guard = KillOnDrop(mj);
@@ -567,7 +567,7 @@ pub fn request_ids_consoled() -> Outcome {
 /// The volume server: the requests only it has (`SYMLINK`, `MAKE_INDEX`) and the shared ones on its own tree (`MKDIR`, `WRITE`): a
 /// dropped reply and a retry with the same id gives the first outcome and does it once. Skips without a disk.
 pub fn request_ids_fsd() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }

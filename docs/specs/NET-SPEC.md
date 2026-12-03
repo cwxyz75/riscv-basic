@@ -816,3 +816,11 @@ file's.
    has no pool mapping." Superseded: `vmo_phys_addr` returns NOT_SUPPORTED for every caller, `netd` and `netdrv` alike; `iodomain_map` with
    `netd`'s pool handles is ACCESS_DENIED (no `DMA` right); the driver's address space still has no pool mapping (it maps the pools for the
    device, not for itself). The store to the RX pool from `netd`'s side still faults.
+
+## Amendment 2026-12-03: `vmo_phys_addr` is gone (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+**Section 12.2, check Q16 and the 2026-11-25 amendment's item 7 (line ~790).** "`vmo_phys_addr` is a stub" and "returns NOT_SUPPORTED for every caller" are
+superseded: there is no `vmo_phys_addr` (no library function, no kernel number). The check stands as: `iodomain_map` with `netd`'s pool handles is
+ACCESS_DENIED (no `DMA` right), the driver's address space has no pool mapping, and the store to the RX pool from `netd`'s side faults.

@@ -35,7 +35,7 @@ pub mod spawn;
 pub mod startup;
 
 /// The debug resource this process holds (HD4): `sys::debug_write` and `sys::debug_stat` use it. A program gets it from its startup message
-/// (`Role::Debug`) or, for the process the kernel started, from `debug_root`; without one the two calls are refused and print nothing.
+/// (`Role::Debug`), and the kernel's `init` and test harness are started with one in theirs (AC1); without one the two calls are refused and print nothing.
 pub mod debug {
     use core::sync::atomic::{AtomicU64, Ordering};
     static HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -48,16 +48,41 @@ pub mod debug {
     pub fn set(h: u64) {
         HANDLE.store(h, Ordering::Relaxed);
     }
+}
 
-    /// A kernel-started process takes its debug resource. True if it got one.
-    pub fn init_privileged() -> bool {
-        let r = crate::sys::debug_root();
-        if r.status == 0 {
-            set(r.a1 as u64);
-            true
-        } else {
-            false
+/// The root handles a program was started with (AC1: authority is only ever a handle; there is no call that makes one). The kernel starts `init` and the
+/// test harness's `suite` and `crash` with the root job, the root resource and a debug resource in their startup message; `take_from` stores the two
+/// that are not the debug resource (that one is `debug`'s), and `job` and `resource` give out a duplicate of each as a result, the way the removed
+/// `job_root` and `resource_root` did (BAD_HANDLE when the program has none).
+#[cfg(feature = "heap")]
+pub mod roots {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static JOB: AtomicU64 = AtomicU64::new(0);
+    static RESOURCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Keep the handles of `Role::Job` (the root job) and `Role::Resource` (the root resource) of the startup message `env`.
+    pub fn take_from(env: &crate::startup::Env) {
+        use proto::startup::Role;
+        if let Some(h) = env.handle(Role::Job) {
+            JOB.store(h, Ordering::Relaxed);
         }
+        if let Some(h) = env.handle(Role::Resource) {
+            RESOURCE.store(h, Ordering::Relaxed);
+        }
+    }
+
+    fn dup(h: u64) -> crate::Ret {
+        crate::sys::handle_duplicate(h, abi::rights::Rights::SAME.0)
+    }
+
+    /// A new handle to the root job (`a1`), or the status of the duplicate.
+    pub fn job() -> crate::Ret {
+        dup(JOB.load(Ordering::Relaxed))
+    }
+
+    /// A new handle to the root resource (`a1`).
+    pub fn resource() -> crate::Ret {
+        dup(RESOURCE.load(Ordering::Relaxed))
     }
 }
 pub mod sync;
@@ -148,9 +173,9 @@ pub mod library {
     };
     /// `sys_raw`: the number in `a6`.
     static RAW: AtomicUsize = AtomicUsize::new(0);
-    /// The stubs of the retired calls (`abi::syscall::RETIRED`, in its order): 0 where the library has none.
-    static STUBS: [AtomicUsize; abi::syscall::RETIRED.len()] =
-        [const { AtomicUsize::new(0) }; abi::syscall::RETIRED.len()];
+    /// The library's own functions, which have no kernel number (`sys_clock_get`, `sys_port_wait`).
+    static CLOCK_GET: AtomicUsize = AtomicUsize::new(0);
+    static PORT_WAIT: AtomicUsize = AtomicUsize::new(0);
     /// The base the kernel mapped the library at, and the data page's address.
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static DATA: AtomicUsize = AtomicUsize::new(0);
@@ -177,17 +202,16 @@ pub mod library {
                 RAW.store(at, Ordering::Relaxed);
             } else if sym.name == "libsys_data" {
                 DATA.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_clock_get" {
+                CLOCK_GET.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_port_wait" {
+                PORT_WAIT.store(at, Ordering::Relaxed);
             } else if sym.name.starts_with("sys_") {
                 if let Some(&(_, n)) = abi::syscall::TABLE
                     .iter()
                     .find(|&&(c, _)| libsys::is_wrapper_of(sym.name, c))
                 {
                     ENTRIES[n].store(at, Ordering::Relaxed);
-                } else if let Some(i) = abi::syscall::RETIRED
-                    .iter()
-                    .position(|&(c, _)| libsys::is_wrapper_of(sym.name, c))
-                {
-                    STUBS[i].store(at, Ordering::Relaxed);
                 }
             }
         }
@@ -210,25 +234,18 @@ pub mod library {
         f
     }
 
-    /// The library's stub for the retired call `constant` (`abi::syscall::RETIRED`'s name), or 0 when it has none.
-    pub fn stub(constant: &str) -> usize {
-        abi::syscall::RETIRED
-            .iter()
-            .position(|&(c, _)| c == constant)
-            .map_or(0, |i| STUBS[i].load(Ordering::Relaxed))
+    /// `clock_get`: the library computes it from the data page, with no kernel entry (`a1` the nanoseconds since boot).
+    pub fn clock_get() -> crate::Ret {
+        crate::call(CLOCK_GET.load(Ordering::Relaxed), 0, [0; 6])
     }
 
-    /// Call the library's stub for the retired call `constant` with `args` (IOMMU-SPEC 4.8: it answers NOT_SUPPORTED without entering the
-    /// kernel). A library without the stub gives NOT_SUPPORTED here too: the call is not made through its old number.
-    pub fn call_stub(constant: &str, args: [usize; 6]) -> crate::Ret {
-        match stub(constant) {
-            0 => crate::Ret {
-                status: abi::status::Status::NotSupported as i32,
-                a1: 0,
-                a2: 0,
-            },
-            f => crate::call(f, 0, args),
-        }
+    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
+    pub fn port_wait(port: usize, deadline_ns: usize) -> crate::Ret {
+        crate::call(
+            PORT_WAIT.load(Ordering::Relaxed),
+            0,
+            [port, deadline_ns, 0, 0, 0, 0],
+        )
     }
 
     /// A call through the library's raw entry, which takes the number as an argument: for a number the library has no wrapper for (the suite's calls with
@@ -302,7 +319,7 @@ pub mod sys {
     }
     /// The kernel clock in nanoseconds since boot (the ABI's unit, SYSCALLS.md "Time").
     pub fn clock_ns() -> u64 {
-        syscall(CLOCK_GET, [0; 6]).a1 as u64
+        crate::library::clock_get().a1 as u64
     }
     /// The kernel clock in **milliseconds** since boot: the convenience unit of the servers and tests (`clock_ns() / 1e6`). Deadlines
     /// built on it (`clock_get() + 500`) are milliseconds too, and the wrappers below convert them to the ABI's nanoseconds.
@@ -329,10 +346,6 @@ pub mod sys {
         } else {
             0
         }
-    }
-    /// The debug resource, for a privileged process (the one the kernel started): ACCESS_DENIED for any other (HD4).
-    pub fn debug_root() -> Ret {
-        syscall(DEBUG_ROOT, [0, 0, 0, 0, 0, 0])
     }
     /// `memory_pressure_create(resource)`: a memory-pressure object (T320); its level signals are `signals::PRESSURE_NORMAL`, `PRESSURE_LOW` and `PRESSURE_CRITICAL`.
     pub fn memory_pressure_create(resource: u64) -> Ret {
@@ -521,10 +534,6 @@ pub mod sys {
             [vmo as usize, offset as usize, buf as usize, len, 0, 0],
         )
     }
-    /// The root resource (the process the kernel started only).
-    pub fn resource_root() -> Ret {
-        syscall(RESOURCE_ROOT, [0; 6])
-    }
     /// `resource_swap(resource)`: the swap resource, derived from the root resource (MANAGE) (T323, OD253).
     pub fn resource_swap(resource: u64) -> Ret {
         syscall(RESOURCE_SWAP, [resource as usize, 0, 0, 0, 0, 0])
@@ -574,18 +583,6 @@ pub mod sys {
             VMO_CREATE_PHYSICAL,
             [resource as usize, pa as usize, bytes as usize, 0, 0, 0],
         )
-    }
-    /// The two-argument DMA VMO call, retired (IOMMU-SPEC 4.8): the library's stub, which answers NOT_SUPPORTED whatever the arguments
-    /// and does not enter the kernel. `vmo_create_dma_in` is the call.
-    pub fn vmo_create_dma(resource: u64, pages: u64) -> Ret {
-        crate::library::call_stub(
-            "VMO_CREATE_DMA",
-            [resource as usize, pages as usize, 0, 0, 0, 0],
-        )
-    }
-    /// Retired (IOMMU-SPEC 4.8): no physical address is learnable from user mode. The library's stub answers NOT_SUPPORTED.
-    pub fn vmo_phys_addr(vmo: u64) -> Ret {
-        crate::library::call_stub("VMO_PHYS_ADDR", [vmo as usize, 0, 0, 0, 0, 0])
     }
     /// A DMA VMO of `pages` zeroed, pinned frames (not promised contiguous), charged to `job` (0: the caller's) (IOMMU-SPEC 4.7).
     pub fn vmo_create_dma_in(resource: u64, pages: u64, job: u64) -> Ret {
@@ -793,9 +790,6 @@ pub mod sys {
     pub fn job_kill(job: u64, code: i32) -> Ret {
         syscall(JOB_KILL, [job as usize, code as usize, 0, 0, 0, 0])
     }
-    pub fn job_root() -> Ret {
-        syscall(JOB_ROOT, [0; 6])
-    }
     pub fn process_self() -> Ret {
         syscall(PROCESS_SELF, [0; 6])
     }
@@ -998,7 +992,7 @@ pub mod sys {
     }
     /// `port_wait` with the deadline in nanoseconds.
     pub fn port_wait_ns(port: u64, deadline: u64) -> Ret {
-        syscall(PORT_WAIT, [port as usize, deadline as usize, 0, 0, 0, 0])
+        crate::library::port_wait(port as usize, deadline as usize)
     }
     /// A thread on a stack the caller provides (`thread_spawn` with CALLER_STACK; the call `thread_create` is retired, AB5): it starts at
     /// `entry` with `a0 = arg` and `sp` as given. `a1` of the result is its handle, `a2` its tid.
@@ -1374,8 +1368,6 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
     // (AB7: the system library first: no call can be made before its entry points are known)
     let _ = library::init(library_base);
     START_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
-    // (HD4: the process the kernel started takes its debug resource; any other gets ACCESS_DENIED here and may be given one in its startup message)
-    let _ = debug::init_privileged();
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)

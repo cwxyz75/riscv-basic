@@ -922,13 +922,12 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
 /// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
 pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
-/// Calls of the old numbers of `clock_get` and `port_wait` the kernel refused (BAD_SYSCALL, `debug_stat` 131): the system library answers
-/// them in user mode, or with `port_wait_many`, and the kernel does not (OD158 (3), T313), so a library whose clock entered the kernel would move
-/// it. Only those two numbers count (the fuzzers' and other processes' unknown numbers do not), and they are counted after the reply, so no
-/// call's own path pays for it.
+/// Calls the kernel refused as BAD_SYSCALL, a number it does not know (`debug_stat` 131): the system library answers `clock_get` in user mode, and
+/// `port_wait` with `port_wait_many`, and the kernel has no number for either (OD158 (3), T313, AC1), so a library whose clock entered the kernel would
+/// move it. Counted after the reply, so no call's own path pays for it.
 static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// The refused calls of the two old numbers since boot (`debug_stat` 131).
+/// The calls refused as BAD_SYSCALL since boot (`debug_stat` 131).
 pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
@@ -1496,9 +1495,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
         tries = tries.saturating_add(1);
         dispatch_call(frame, n, a);
     }
-    if (n == nr::CLOCK_GET || n == nr::PORT_WAIT)
-        && frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
-    {
+    if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code()) {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
@@ -1611,9 +1608,6 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::THREAD_SET_SCHED
         | nr::THREAD_GET_SCHED
         | nr::JOB_KILL
-        | nr::JOB_ROOT
-        | nr::RESOURCE_ROOT
-        | nr::DEBUG_ROOT
         | nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF

@@ -44,6 +44,8 @@ pub fn app_main() -> i32 {
     else {
         return 3;
     };
+    // (AC1: the kernel started `init` with the root job and the root resource in its startup message; no call makes them)
+    rt::roots::take_from(&env);
     if env.startup.args.get(1).map(|a| a.as_slice()) != Some(b"repl") {
         // production: `init` reads only the image's table and the session manager's program, never the whole image
         let recovery = env.startup.args.get(1).map(|a| a.as_slice()) == Some(b"recovery");
@@ -58,7 +60,7 @@ pub fn app_main() -> i32 {
     // The job the launcher makes each program's job in (T294: it has no other way to give a program a job of its own, so it refuses to run
     // without one): under the root, no limits of its own (each program's job has its own).
     // (only the job: `own_powers` would make a resource handle too, which nothing here would close)
-    let root = rt::sys::job_root();
+    let root = rt::roots::job();
     if root.status != 0 {
         return 8;
     }
@@ -718,8 +720,8 @@ fn read_session_lines(sock: u64, mut each: impl FnMut(&str) -> bool) {
 /// program forever, ended by closing the session: its job must be empty afterwards.
 /// The authority `init` alone has, for the test aids that build sessions themselves.
 fn own_powers() -> Option<Powers> {
-    let job = rt::sys::job_root();
-    let res = rt::sys::resource_root();
+    let job = rt::roots::job();
+    let res = rt::roots::resource();
     (job.status == 0 && res.status == 0).then_some(Powers {
         root_job: job.a1 as u64,
         resource: res.a1 as u64,
@@ -1117,7 +1119,7 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
         .unwrap_or("")
         .lines()
         .any(|l| l.trim() == "oom=kill:programs");
-    let res = sys::resource_root();
+    let res = rt::roots::resource();
     if res.status != 0 {
         return None;
     }
@@ -1192,8 +1194,8 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
             return 50;
         }
     }
-    let job = sys::job_root();
-    let res = sys::resource_root();
+    let job = rt::roots::job();
+    let res = rt::roots::resource();
     if job.status != 0 || res.status != 0 {
         return 51;
     }

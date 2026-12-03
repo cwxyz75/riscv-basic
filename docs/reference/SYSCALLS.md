@@ -27,8 +27,8 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
-- A number no call has returns `BAD_SYSCALL` (only through `sys_raw`). That includes the retired numbers `abi::syscall::RETIRED` lists (IOMMU12: 45, the
-  old `vmo_create_dma`, and 46, `vmo_phys_addr`): no number is ever reused for another call.
+- A number no call has returns `BAD_SYSCALL` (only through `sys_raw`). Numbers are private to the build (P1) and may be reused or the table renumbered
+  (owner, 2026-12-03: the ABI is not frozen until FZ1): a call that goes is deleted, with no stub and no retired entry.
 
 ### Status codes
 
@@ -70,7 +70,7 @@ its object kind defines; rights can only be removed, never added (INVARIANTS H3)
 | INSPECT | 9 | reading its properties |
 | KILL | 10 | ending a process with `process_kill` (so a service can be given the power to stop a job without being able to map memory into it or add threads) |
 | SET_LIMITS | 11 | changing a job's limits (`job_set_limits`); separate from MANAGE so that making things inside a job does not allow lifting its limits |
-| DMA | 12 | on a VMO: it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (`vmo_phys_addr` is a library stub since IOMMU12) |
+| DMA | 12 | on a VMO: it may be mapped into a device domain (`iodomain_map`, IOMMU-SPEC 4.1); no call reveals a physical address (IOMMU12, AC1) |
 | COMMIT | 13 | committing a RESERVE VMO's pages now (`vmo_commit`); the pages are charged to the VMO's creating job. Only the handle `vmo_create` returns for a RESERVE VMO has it (OD213 (6)); an ordinary VMO is committed with WRITE |
 | IO_MAP | 14 | on a device domain: `iodomain_map` |
 | IO_UNMAP | 15 | on a device domain: `iodomain_unmap` |
@@ -102,6 +102,42 @@ change.
 | PRESSURE_NORMAL, PRESSURE_LOW, PRESSURE_CRITICAL | 9, 10, 11 | a memory-pressure object's level (T320, OD236 (4)): **exactly one** of the three is set, the level the machine's free memory is at (see `memory_pressure_create`); signal bits are per object kind |
 | NO_PROCESSES | 8 | a job (and every job below it) has no process, and the teardown of every one that was there has credited what it was charged (a level: it falls when a process is made in the job or below it; T308, OD214) |
 | USER_0 .. USER_7 | 24..31 | set and cleared by `event_signal` |
+
+## Design principles
+
+Ten rules every call of this reference follows (owner-requested, AC1, 2026-12-03; KERNEL-V1-SPEC section 3, amendment of the same date, names them as the
+contract's end state). Read them before adding or changing a call. Each has the invariant or check that holds it and a **status line**: "holds", or "brought
+into line by ACn" (the epic `abi-coherence`, `work/AC0.md`); the ticket that brings a principle into line sets its line to "holds" in its own PR, so this
+section always says what is true now.
+
+- **P1 The contract is the system library.** Programs call the `sys_*` functions and never enter the kernel otherwise; call numbers are private to a build
+  and may change. Enforced by: INVARIANTS ABI1, OD128, the library's build check, `abi-conformance`. Status: holds.
+- **P2 Authority only through handles, never by identity.** No call consults who the caller is, a path or ambient state to grant access; `process_self` names
+  only the caller itself and grants nothing over anything else. The root job, the root resource and the debug resource are not returned by any call: the
+  kernel sends them as handles in the startup message of the processes it starts (`init`, and the test harness's programs), and everything else holds
+  only what one of those gave it. Enforced by: INVARIANTS H5 and J3, `the_kernel_started_process_gets_its_roots_in_its_startup_message`,
+  `a_launched_program_holds_no_root`, `abi-conformance` (the library has no `sys_job_root`, `sys_resource_root` or `sys_debug_root`). Status: holds (AC1).
+- **P3 Rights only shrink, and are generic or per-kind.** Bits 0 to 15 mean the same for every kind of object; bits 16 to 30 mean something per kind and are
+  checked only after the kind; bit 31 is SAME. Enforced by: INVARIANTS H3. Status: brought into line by AC2 (today a bit's meaning is a mix of the two).
+- **P4 One call shape.** A call is `<object>_<verb>(handle, ...)`: the first argument is the object acted on and the proof of authority (for a creating call,
+  the object it is made from or in). The handle checks come in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; every other check's place is stated in the
+  entry. A call does everything it says or changes nothing. The calls on no object are the named exceptions: `futex_*`, `thread_yield`, `process_exit`,
+  `clock_get`, `abi_version`. Enforced by: `syscall-tests.tsv`, `abi-conformance`, INVARIANTS M6, OD161. Status: holds, with AC4's `job` argument of every creating
+  call as a stated rule.
+- **P5 Every creating call names the job it charges** (0: the caller's own), and a job may forbid whole kinds of object to itself and everything below it.
+  Enforced by: INVARIANTS J1 and J5, the policy row of the limits record. Status: brought into line by AC4.
+- **P6 Records that may grow are versioned `(ptr, size)` records**: a shorter record is zero-extended, a non-zero tail the kernel does not know is
+  NOT_SUPPORTED, a size below the minimum or above 4096 is INVALID_ARGS. Enforced by: AC3's host tests. Status: brought into line by AC3.
+- **P7 One introspection call.** `object_get_info(handle, topic, ...)` with topics per kind and one rights rule: INSPECT, except the basic topic, which needs
+  no right. Enforced by: the suite and `syscall-tests.tsv`. Status: brought into line by AC5.
+- **P8 Bounded work per call.** Every call finishes in bounded work between preemption points, or is restartable at defined points. RETRY is the one restart
+  status ("nothing changed, call again now"); SHOULD_WAIT means only "would block". Enforced by: KW1, `scripts/check_docs.py` (`check_work_classes`: a work
+  class for every call), the preemption-point count in the suite. Status: brought into line by AC6 and AC7.
+- **P9 One readiness mechanism.** An object's readiness is its signal word, waited on with `object_wait` or a port. The only other blocking calls are the
+  futex calls (a memory word, not an object) and `channel_call` (a request and its reply). Enforced by: INVARIANTS C3, C3b and PK1. Status: holds.
+- **P10 Versioned by major and minor; a minor is additive.** A program runs only on the same major and a kernel whose minor is at least the one it was built
+  against; it carries the pair in an ELF note, and the loaders refuse a mismatch or a missing note. Until the freeze every breaking change bumps the major.
+  Enforced by: the loaders' refusal (AC1b). Status: brought into line by AC1b.
 
 ## Limits
 
@@ -151,12 +187,12 @@ does not give, or that executes an illegal instruction, ends its process (exit c
 
 ## The functions: arguments and results
 
-`sys_<call>(a0..a5)`: results `a0` = status, `a1`, `a2` = values. The calls below the table that are not in it (`clock_get` and `abi_version` are computed in user mode, no kernel entry) are in the library all the same.
+`sys_<call>(a0..a5)`: results `a0` = status, `a1`, `a2` = values. The calls below the table that are not in it (`clock_get` and `abi_version` are computed in user mode, no kernel entry, and `port_wait` is the library's wrapper of `port_wait_many`) are in the library all the same: they have no kernel number.
 
 **The kernel's own shapes of `clock_get` and `port_wait` are gone** (OD158 (3), T313): `sys_clock_get` reads the clock from the data page with no kernel
 entry (the library's build refuses one with an `ecall`), and `sys_port_wait` is a wrapper that makes one `port_wait_many` call for a record of one and
-returns its key and observed signals (the errors are `port_wait_many`'s; on an error both values are 0). The two numbers stay in the table, so the library keeps its symbols, but the
-kernel answers either one BAD_SYSCALL, as it does any number it does not know (`debug_stat` 131 counts the refusals of these two numbers).
+returns its key and observed signals (the errors are `port_wait_many`'s; on an error both values are 0). The two have no number in `abi::syscall::TABLE` (AC1): the library exports them as functions of its own, as it does `sys_abi_version`, and the
+kernel answers every number it does not know BAD_SYSCALL (`debug_stat` 131 counts those refusals, so a library clock that trapped would move it).
 
 **The data page** (the library's read-only page, `libsys::page`): the ABI version, the clock's conversion (`time_mult`, `time_shift`, `time_base`), the
 page size, the cache-block sizes and `harts_online`. The block sizes are the device tree's `riscv,cbom-block-size` and `riscv,cboz-block-size`, which every
@@ -173,7 +209,6 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | channel_read_txid | `a0` channel, `a1` txid, `a2` bytes buf, `a3` max_bytes, `a4` handles buf, `a5` max_handles | `a1`, `a2` as 22 |
 | channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  |
 | clock_get |  | `a1` nanoseconds since boot (computed by the library; the kernel answers the number BAD_SYSCALL) |
-| debug_root |  | `a1` handle |
 | debug_stat | `a0` debug (INSPECT), `a1` which, `a2`/`a3` for some selectors | `a1` the kernel counter or the selector's answer |
 | debug_write | `a0` debug (WRITE), `a1` ptr, `a2` len |  |
 | event_create |  | `a1` handle |
@@ -194,7 +229,6 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | job_exception_channel | `a0` job (MANAGE) | `a1` channel |
 | job_info | `a0` job, `a1` which (0 processes, 1 threads, 2 pages, 3 jobs, 4 objects, 5 ipc bytes, 6 scheduling limits, 7 processors, 8 kernel bytes, 9 real-time time, 10 CPU time, 11 regions per address space, 15 NONPAGED: `a1` the job is, `a2` it has the flag of its own) | `a1` used, `a2` limit (for 11: the regions one address space of the job's processes may hold, effective, in both; for 6: `max_prio`, `rt_budget` ns; for 7: the number of online harts in both) |
 | job_kill | `a0` job, `a1` exit code |  |
-| job_root |  | `a1` handle |
 | job_set_limits | `a0` job, `a1` pointer to the limits |  |
 | job_set_region_limit | `a0` job, `a1` the most regions one address space of its processes may hold |  |
 | job_set_sched | `a0` job, `a1` max_prio 1-63, `a2` rt_budget ns per 100 ms, `a3` cpu_weight 1-65536 |  |
@@ -235,7 +269,6 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | process_suspend | `a0` process |  |
 | process_unmap | `a0` process, `a1` vaddr, `a2` length |  |
 | resource_dtb | `a0` resource | `a1` handle, `a2` length |
-| resource_root |  | `a1` handle |
 | socket_create |  | `a1`, `a2` the two handles |
 | socket_read | `a0` socket, `a1` buffer, `a2` max | `a1` read |
 | socket_write | `a0` socket, `a1` bytes, `a2` length | `a1` written |
@@ -269,7 +302,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (10), read from the data page |
+| abi_version | | `a1` the ABI version (12), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -412,12 +445,8 @@ check wants 146 and 149 at zero.
 
 ### debug_write(debug, ptr, len) -> status
 
-Sends bytes to the serial console. Rights: WRITE on a **debug resource** handle (HD4: the process the kernel starts gets one from `debug_root`, and hands a duplicate on in its startup message (`Role::Debug`) to the trusted services it starts; the launcher does not pass one to the programs it starts for clients. A program without one is refused (BAD_HANDLE, WRONG_TYPE for another kind, ACCESS_DENIED without WRITE) and prints nothing, so it can no longer forge a `##TEST` line; real processes have a console channel). Output is shown a line at a time: every call is flushed when it ends (a call that does not finish with a newline gets one), lines are cut at 512 bytes, and non-printable bytes are shown as `.`. A line that starts with `##` is prefixed `user: ` unless it is a well-formed `##TEST name PASS|FAIL` result (which the boot-time suite uses), so user code cannot forge the kernel's verdict lines.
+Sends bytes to the serial console. Rights: WRITE on a **debug resource** handle (HD4: the kernel gives `init` and its test harness one in their startup message (`Role::Debug`, AC1: no call makes one), and `init` hands a duplicate on in the startup message (`Role::Debug`) to the trusted services it starts; the launcher does not pass one to the programs it starts for clients. A program without one is refused (BAD_HANDLE, WRONG_TYPE for another kind, ACCESS_DENIED without WRITE) and prints nothing, so it can no longer forge a `##TEST` line; real processes have a console channel). Output is shown a line at a time: every call is flushed when it ends (a call that does not finish with a newline gets one), lines are cut at 512 bytes, and non-printable bytes are shown as `.`. A line that starts with `##` is prefixed `user: ` unless it is a well-formed `##TEST name PASS|FAIL` result (which the boot-time suite uses), so user code cannot forge the kernel's verdict lines.
 Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; TOO_BIG (len over 4096); INVALID_ARGS (bad pointer). Tests: `debug_calls_need_a_debug_resource`, `debug_write_pointer_rules`.
-
-### debug_root() -> debug
-
-The debug resource (HD4): a new object of kind debug, with a handle carrying DUPLICATE, TRANSFER, WRITE and INSPECT. Only a privileged process (the one the kernel starts) may ask: ACCESS_DENIED otherwise; NO_MEMORY; QUOTA (the handle table, the job's objects). Test: `the_root_handles_are_for_privileged_processes_only` (`ksys/tests/proc_calls.rs`), `debug_calls_need_a_debug_resource`.
 
 ### memory_pressure_create(resource) -> status, pressure
 
@@ -645,9 +674,9 @@ The size in bytes. Errors: BAD_HANDLE; WRONG_TYPE.
 ### Device capabilities (S6a; S6-SPEC.md section 3)
 
 The **root resource** is an object whose handle (rights DUPLICATE, TRANSFER, MANAGE) is the
-authority to mint device memory and DMA buffers. `resource_root()` returns one, **only to the
-process the kernel started** (as `job_root`: ACCESS_DENIED to everyone else); the holder passes
-it on deliberately. A process without it cannot reach device memory.
+authority to mint device memory and DMA buffers. **No call returns one** (P2, AC1): the kernel makes the root resource once and sends it in the
+startup message of the process it starts (`Role::Resource`: `init`, and the test harness's `suite`); the holder passes it on deliberately, as a
+duplicate in another program's startup message. A process without it cannot reach device memory.
 
 ### vmo_create_physical(resource, pa, bytes) -> status, handle
 
@@ -667,13 +696,6 @@ and `vmo_read`/`vmo_write` on it are NOT_SUPPORTED. **The kernel never copies th
 memory**: a syscall buffer pointer that lands in an MMIO mapping is INVALID_ARGS. Errors, in
 order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS; QUOTA (handle table or the job's object limit); NO_MEMORY (the object cap).
 
-### vmo_create_dma(resource, pages) -> status, handle (library stub)
-
-Not a system call since IOMMU12 (IOMMU-SPEC 4.7): the libsys symbol and `rt::sys::vmo_create_dma` stay, and answer NOT_SUPPORTED with
-both values 0 without entering the kernel, whatever the arguments. Its old number (45) is retired and answers BAD_SYSCALL. A contiguous
-buffer at a known physical address was only for devices outside the IOMMU, and none is reachable: DMA buffers come from
-`vmo_create_dma_in` and are reached by devices only through `iodomain_map`.
-
 ### vmo_create_dma_in(resource, pages, job) -> status, handle
 
 The only call that makes a DMA VMO for a device domain (IOMMU-SPEC 4.7). `resource` is the root resource with MANAGE; `job` a job
@@ -685,11 +707,9 @@ Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (`resource`, `job`: the 
 is 0 or past the backstop); QUOTA (the job's pages or kernel bytes); NO_MEMORY (the backstop's room, the frames). The handle has the VMO
 rights without EXECUTE, plus DMA.
 
-### vmo_phys_addr(vmo) -> status, address (library stub)
-
-Not a system call since IOMMU12: the libsys symbol and `rt::sys::vmo_phys_addr` stay, and answer NOT_SUPPORTED with address 0 without
-entering the kernel, whatever the handle. Its old number (46) is retired and answers BAD_SYSCALL. No call tells user mode a physical
-address (INVARIANTS D2); devices see I/O addresses from `iodomain_map`.
+(No call tells user mode a physical address (INVARIANTS D2): devices see I/O addresses from `iodomain_map`. The two old calls, `vmo_phys_addr` and the
+two-argument `vmo_create_dma`, are gone with their numbers (AC1, IOMMU-SPEC 4.8): a buffer at a known physical address was only for devices outside
+the IOMMU, and none is reachable.)
 
 ### resource_dtb(resource) -> status, handle, length
 
@@ -1022,8 +1042,8 @@ active process count of zero: it is up exactly while the job and every job below
 rises only after the teardown of the last one has credited what that process was charged, so one reading of the job after it is exact; a stopped
 process is a process. It falls when a process is made in the job or below it (`process_create`). A new job, and a job object made for a job with no
 process, has it at once. **No program can name a job it was not given**: there
-is no call that returns the caller's own job, and `job_root` is for the process the kernel
-started. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
+is no call that returns the caller's own job and none that returns the root job: the kernel sends the root job in the startup message of the
+process it starts (`init`, AC1), and a program holds only the jobs it was given. A limit reached is QUOTA (a refusal because of the machine, not the job, is NO_MEMORY: OD188).
 
 What is charged: a process from `process_create` to its teardown; a thread from the moment it is
 created (`process_start` or `thread_spawn`) until it ends, with its kernel stack as kernel bytes that take the machine's commit (T254); a
@@ -1160,11 +1180,6 @@ BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; BAD_STATE.
 Needs KILL. Sets the job's process and thread limits to 0 (nothing new may start in it or below
 it) and ends every process in the job and its descendants with exit code `code`, as `process_kill`
 does (a caller inside the job ends too, last). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
-
-### job_root() -> status, handle
-
-A handle with every job right to the root job. Only a process started by the kernel may ask
-(`init`); everything else gets ACCESS_DENIED. Tests: `job_*` in `init`.
 
 ## Threads (S3c-2b)
 
@@ -1477,11 +1492,10 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | process_create, process_self, process_start, process_kill, process_info | specified (S3c-2a) |
 | process_suspend, process_resume | specified and implemented (SIG2) |
 | thread_spawn, thread_exit, thread_info | specified (S3c-2b) |
-| job_create, job_set_limits, job_info, job_kill, job_root | specified and implemented (S4.5) |
+| job_create, job_set_limits, job_info, job_kill | specified and implemented (S4.5) |
 | socket_create, socket_write, socket_read | specified (S3c-3) |
 | socket_shutdown | specified and implemented (tidy-up, T17) |
-| vmo_create_physical, resource_root | specified and implemented (S6a) |
-| vmo_create_dma, vmo_phys_addr | retired (IOMMU12): library stubs answering NOT_SUPPORTED, numbers 45 and 46 answer BAD_SYSCALL |
+| vmo_create_physical | specified and implemented (S6a) |
 | interrupt_create, interrupt_ack | specified and implemented (S6a-2) |
 | vmo_create_dma_in, iodomain_create, iodomain_map, iodomain_unmap, iodomain_destroy, iodomain_fault_read, job_set_io_limits | specified and implemented (IOMMU6) |
 | iodomain_grant_vector, interrupt_deliver_here | specified and implemented (IOMMU7) |
@@ -1643,14 +1657,16 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 11 (11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version, now 12 (12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213
   (6), and which needs no number of its own). The version changes only when a call is added
   or a limit is raised, never when something is removed or made stricter.
-- **Additive only.** A released function keeps its name, its argument registers and its results. A call is added as a new function; a changed one is a new function
-  beside the old. A capability that is taken away stays as a function that returns `NOT_SUPPORTED`.
+- **Additive only, from the freeze (FZ1).** From the freeze a released function keeps its name, its argument registers and its results; a call is added as a
+  new function, a changed one is a new function beside the old, and a capability that is taken away stays as a function that returns `NOT_SUPPORTED`
+  (KERNEL-V1-SPEC 3.1). Until then (owner, 2026-12-03) a call changes in place, a removed call is deleted with no stub, and numbers may be reused; each PR that
+  changes the ABI bumps the version once.
 - **Features are probed by calling.** A program asks whether the kernel does something by making the call and reading the status (`NOT_SUPPORTED`, `BAD_SYSCALL`
   from `sys_raw`), not by comparing versions.
 - The list of the released symbols is `libsys/symbols-v1.txt`; `cargo test -p libsys` fails when one of them is missing from the built library.

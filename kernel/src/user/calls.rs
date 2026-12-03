@@ -21,10 +21,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::THREAD_SET_SCHED => thread_set_sched(a),
         nr::THREAD_GET_SCHED => thread_get_sched(a),
         nr::JOB_KILL => job_kill(a),
-        nr::JOB_ROOT
-        | nr::RESOURCE_ROOT
-        | nr::DEBUG_ROOT
-        | nr::MEMORY_PRESSURE_CREATE
+        nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
         | nr::PROCESS_MAP_INFO

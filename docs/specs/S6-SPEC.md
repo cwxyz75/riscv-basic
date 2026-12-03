@@ -215,3 +215,12 @@ Line numbers are those of this file as it stood on 2026-11-25.
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-01, answering Q-PXM and Q-RCL one question at a time: "Yes, (a)" and the like, and "that's all fine for now" to Q-RCL Q3, after the owner's statement that "we should be able to use swap, although it should not be required"); an agent may not amend a spec without it.**
 
 A new child of the root resource, the **swap resource**: the right to register a swap area (and so to raise the commit limit), to set a job's NONPAGED flag, and to hold the swap channel. Only the swap pager and the service that attaches swap areas hold it. A second child, for `memory_pressure_create`, is the same kind of grant (KERNEL-V1-SPEC 3.6, as amended 2026-12-01).
+
+## Amendment 2026-12-03: the root resource arrives in `init`'s startup message (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 3, `resource_root()` (lines 38 to 40).** The call is gone. The kernel makes the root resource once and sends it to `init` in its startup
+   message (`Role::Resource`), as OS-ARCHITECTURE 9 says `init` receives the root handles; `init` passes duplicates on deliberately. No process obtains it
+   by asking, and no process record says it is privileged (INVARIANTS H5).
+2. **The 2026-11-25 amendment (line ~199).** Where it keeps `vmo_phys_addr` and `vmo_create_dma` as library stubs, they are gone with their numbers.

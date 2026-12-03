@@ -1,5 +1,5 @@
-//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_info`, `thread_info`, `process_self`, `job_root`,
-//! `resource_root`, over two processes with real address spaces, and the TLB work recorded rather than done.
+//! The calls on the process table (TS3b): `process_map`, `process_unmap`, `process_info`, `thread_info`, `process_self`,
+//! over two processes with real address spaces, and the TLB work recorded rather than done.
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
@@ -104,7 +104,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }
@@ -155,6 +154,34 @@ impl W {
         )
         .unwrap();
         h.0
+    }
+    /// A handle in process 1 to the root job, as the kernel makes it for `init`'s startup message (AC1: no call makes one).
+    fn root_job(&mut self) -> u64 {
+        self.jobs.retain(JobId::ROOT);
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::job_object_create(
+            &mut self.objs,
+            &mut p.handles,
+            JobId::ROOT,
+            Rights::JOB,
+            &mut Self::q(&mut self.jobs),
+        )
+        .unwrap()
+        .0
+    }
+    /// A handle in process 1 to the root resource, as the kernel makes it for the startup message.
+    fn root_resource(&mut self) -> u64 {
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::resource_object_create_in(&mut self.objs, &mut p.handles, &mut Self::q(&mut self.jobs))
+            .unwrap()
+            .0
+    }
+    /// A handle in process 1 to a debug resource, as the kernel makes it for the startup message.
+    fn debug_resource(&mut self) -> u64 {
+        let p = self.procs.get_mut(&1).unwrap();
+        ipc::debug_object_create_in(&mut self.objs, &mut p.handles, &mut Self::q(&mut self.jobs))
+            .unwrap()
+            .0
     }
     fn vmo(&mut self, pages: u64, job: JobId) -> u64 {
         let id = self.vmos.create_in(&mut self.jobs, pages, job).unwrap();
@@ -640,21 +667,39 @@ fn thread_and_process_info_report_cpu_time() {
     );
 }
 
+/// AC1 (P2, INVARIANTS H5): authority is only a handle. The kernel has no call that makes the root job, the root resource or a debug resource for a
+/// caller (their numbers are free), no call consults who the caller is (`Process` has no privilege flag: this file builds one without), and the
+/// handles the kernel's start-up gives out carry the rights the startup message documents.
 #[test]
-fn the_root_handles_are_for_privileged_processes_only() {
-    let (mut w, _) = world();
-    for n in [nr::JOB_ROOT, nr::RESOURCE_ROOT, nr::DEBUG_ROOT] {
-        assert_eq!(w.err(n, [0; 6]), Status::AccessDenied);
+fn the_call_table_has_no_root_call_and_the_start_up_handles_carry_their_rights() {
+    for gone in ["JOB_ROOT", "RESOURCE_ROOT", "DEBUG_ROOT"] {
+        assert!(
+            nr::TABLE.iter().all(|&(c, _)| c != gone),
+            "{gone} is a call"
+        );
     }
-    w.procs.get_mut(&1).unwrap().privileged = true;
-    let h = w.ok(nr::JOB_ROOT, [0; 6]).0.unwrap();
+    // every number that is not a call is not the process-table calls' either
+    let (mut w, _) = world();
+    for n in (0..nr::LIMIT).filter(|&n| nr::TABLE.iter().all(|&(_, m)| m != n)) {
+        let mut c = PCtx {
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        assert!(
+            proc_call(n, [0; 6], &mut c).is_none(),
+            "number {n} is answered"
+        );
+    }
+    let h = w.root_job();
     assert_eq!(
         ipc::job_of(&w.objs, &w.procs[&1].handles, abi::Handle(h), Rights::JOB).unwrap(),
         JobId::ROOT
     );
-    assert!(w.ok(nr::RESOURCE_ROOT, [0; 6]).0.is_some());
     // HD4: the debug resource, with the rights `debug_write` (WRITE) and `debug_stat` (INSPECT) check
-    let d = w.ok(nr::DEBUG_ROOT, [0; 6]).0.unwrap();
+    let d = w.debug_resource();
     let hs = &w.procs[&1].handles;
     assert_eq!(
         ipc::debug_of(&w.objs, hs, abi::Handle(d), Rights::WRITE),
@@ -673,8 +718,9 @@ fn the_root_handles_are_for_privileged_processes_only() {
         ipc::debug_of(&w.objs, hs, abi::Handle(0x999), Rights::WRITE),
         Err(Status::BadHandle)
     );
-    let r = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let r = w.root_resource();
     let hs = &w.procs[&1].handles;
+    assert_eq!(hs.get(abi::Handle(r)).unwrap().rights, Rights::RESOURCE);
     assert_eq!(
         ipc::debug_of(&w.objs, hs, abi::Handle(r), Rights::WRITE),
         Err(Status::WrongType),
@@ -698,8 +744,7 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
         w.err(nr::RESOURCE_SWAP, [ph, 0, 0, 0, 0, 0]),
         Status::WrongType
     );
-    w.procs.get_mut(&1).unwrap().privileged = true;
-    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let root = w.root_resource();
     let weak = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -754,17 +799,14 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         w.err(nr::MEMORY_PRESSURE_CREATE, [ph, 0, 0, 0, 0, 0]),
         Status::WrongType
     );
-    let dbg = {
-        w.procs.get_mut(&1).unwrap().privileged = true;
-        w.ok(nr::DEBUG_ROOT, [0; 6]).0.unwrap()
-    };
+    let dbg = w.debug_resource();
     assert_eq!(
         w.err(nr::MEMORY_PRESSURE_CREATE, [dbg, 0, 0, 0, 0, 0]),
         Status::WrongType,
         "the debug resource is not the root resource"
     );
     // the root resource, narrowed to a right that is not MANAGE
-    let root = w.ok(nr::RESOURCE_ROOT, [0; 6]).0.unwrap();
+    let root = w.root_resource();
     let weak = {
         let p = w.procs.get_mut(&1).unwrap();
         p.handles
@@ -1643,9 +1685,6 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
     assert!(w.vmos.has_copies(), "a copy is owed a sync");
     let calls = [
         (nr::PROCESS_SELF, [0; 6]),
-        (nr::JOB_ROOT, [0; 6]),
-        (nr::RESOURCE_ROOT, [0; 6]),
-        (nr::DEBUG_ROOT, [0; 6]),
         (nr::PROCESS_CLONE_HANDLES, [ph1, ph1, 0, 0, 0, 0]),
         (nr::PROCESS_INFO, [ph1, 0, 0, 0, 0, 0]),
         (nr::PROCESS_INFO, [ph1, 1, 0, 0, 0, 0]),

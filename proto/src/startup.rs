@@ -29,7 +29,8 @@ pub enum Role {
     ServiceInit = 8,
     /// The console server's end of the shell's terminal socket.
     Tty = 9,
-    /// A job handle: for the launcher, the job it makes each program's job under.
+    /// A job handle: for the launcher, the job it makes each program's job under; for `init` and the test harness's programs, the root job, which the
+    /// kernel sends in their startup message (AC1: no call returns it).
     Job = 10,
     /// A block driver's device memory (IOMMU10): a VMO over the PCI BAR that holds the function's virtio structures (never its MSI-X
     /// table where the table has a BAR of its own). The layout inside it travels as the driver's second argument
@@ -41,7 +42,7 @@ pub enum Role {
     BlkDma = 12,
     /// The channel a block driver serves the block protocol on.
     ServiceBlk = 14,
-    /// The root resource (the device manager's authority).
+    /// The root resource (the device manager's authority); `init` and the test harness's programs get it from the kernel in their startup message (AC1).
     Resource = 15,
     /// The channel the device manager serves (`proto::devmgr`).
     ServiceDevmgr = 16,
@@ -102,8 +103,9 @@ pub enum Role {
     /// The channel a program receives signals on (S11, OD119): the shell writes one message per signal, the program's libc
     /// reads it where the program waits. Present whenever the program has a spawn grant.
     SignalChannel = 42,
-    /// A debug resource (HD4): the authority to write to the kernel's console and read its counters. Given only to the programs that need it; a
-    /// program without one cannot print through `debug_write` or forge a `##TEST` line.
+    /// A debug resource (HD4): the authority to write to the kernel's console and read its counters. Given only to the programs that need it (the
+    /// kernel sends one to `init` and the test harness's programs, AC1; no call makes one); a program without one cannot print through `debug_write` or
+    /// forge a `##TEST` line.
     Debug = 43,
     /// A device driver's interrupt handles (IOMMU9; `proto::devmgr::PciClaim::irqs`): the configuration-change interrupt, and the
     /// interrupt of queue `n` (`DeviceIrqQueue0` + n, up to [`MAX_DEVICE_IRQ_QUEUES`] queues). The role says what the handle is for

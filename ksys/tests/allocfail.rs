@@ -640,7 +640,6 @@ fn pprocess(
         job: kcore::job::JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }

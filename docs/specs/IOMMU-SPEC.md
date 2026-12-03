@@ -1179,3 +1179,12 @@ machine that can do that contradicts section 1 and D2 however few programs can r
 3. **Checks that aimed a device at a frame's physical address** (`iodomain_maps_exactly_what_was_granted`, the hostile-driver
    matrix) aim the hand-driven virtio-pci function there instead, and show the refusal by the fault record and the intact
    memory, not by a read-back at the physical address.
+
+## Amendment 2026-12-03: the two stubs of 4.8 are gone (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved"); an agent may not amend a spec without it.**
+
+1. **Section 4.8 (lines ~345 to 351).** "Two functions are such stubs" and "never reused" are superseded: `vmo_phys_addr` and the two-argument
+   `vmo_create_dma` have no library function and no kernel number, and their numbers (45 and 46) are free for any call. No call returns a physical address
+   (D2, IOMMU12); `vmo_create_dma_in` is the only call that makes a DMA VMO.
+2. **Line ~1001** (the stubs as a decision of IOMMU12) is superseded the same way.

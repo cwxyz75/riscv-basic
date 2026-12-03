@@ -713,3 +713,33 @@ Q6 (COMMIT is opt-in through RESERVE: the handle `vmo_create` returns carries CO
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-02, answering Q-PXM-DIRTYBIT with "I am fine with the engineer's rec"); an agent may not amend a spec without it.**
 
 The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's reserved dirty-tracking extension say a page becomes dirty through the fault the hardware's Svade rule raises for a leaf with D clear. That parenthesis is replaced by: **the store page fault on a leaf with W clear.** A clean page of a pager's VMO is mapped read-only; the first store faults, and the kernel marks the page dirty and maps it writable; a `vmo_write` and the kernel's own copies mark it dirty too. A writeback begin write-protects the mappings again. The hardware D bit is not read. The observable states (clean at supply, dirty after a store or `vmo_write`, in transit during writeback) are unchanged.
+
+## Amendment 2026-12-03: the additive rule binds from the freeze; the API design principles; the two stubs are gone (abi-coherence AC1; OD255) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, approving the abi-coherence epic's spec amendments with "All approved", and, for the additive rule and the stubs, "we can reuse numbers or just overhaul the ABI however we wish; this is an experimental OS with zero users, no compelling reason to preserve the ABI at this time"); an agent may not amend a spec without it.**
+
+1. **Section 3.1 (the library is additive).** "A function is never removed or changed; a call the kernel no longer provides stays as a stub that returns
+   NOT_SUPPORTED" applies **only from the FZ1 freeze**. Until then a call changes in place with an ABI-version bump (one bump per change), a removed call
+   leaves no stub and no retired entry, and call numbers may be reused and the table renumbered.
+2. **The two stubs are gone.** The 2026-11-25 amendment's item that keeps `vmo_create_dma` and `vmo_phys_addr` "in the library as stubs that return
+   NOT_SUPPORTED" is superseded: neither has a library function, and their numbers (45 and 46) are free. No call returns a physical address (INVARIANTS D2).
+3. **Section 3.8 (the debug resource) stands as written**: only the kernel-started process holds one, and it holds it because the kernel sends it in the
+   startup message, not because a call hands it out (`debug_root` is gone, AC1).
+4. **Section 3, the contract's end state: the API design principles.** The contract is held to ten rules (`docs/reference/SYSCALLS.md`, "Design principles",
+   states each with the invariant or check that enforces it):
+   - **P1** The contract is the system library: programs call `sys_*` functions and never enter the kernel otherwise; call numbers are private.
+   - **P2** Authority only through handles, never by identity: no call consults who the caller is, a path or ambient state to grant access; `process_self`
+     names only the caller itself; the root job, the root resource and the debug resource arrive as handles in the startup message of the processes the
+     kernel starts.
+   - **P3** Rights only shrink, and are generic (bits 0 to 15, one meaning for every kind) or per-kind (bits 16 to 30, checked only after the kind).
+   - **P4** One call shape: `<object>_<verb>(handle, ...)`, the first argument the object acted on and the proof of authority (for a creating call, the object
+     it is made from or in); the handle checks in the order BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; a call does everything it says or changes nothing; the
+     calls on no object (`futex_*`, `thread_yield`, `process_exit`, `clock_get`, `abi_version`) are the named exceptions.
+   - **P5** Every creating call names the job it charges (0: the caller's own), and a job may forbid whole kinds of object to itself and below.
+   - **P6** Records that may grow are versioned `(ptr, size)` records: shorter is zero-extended, an unknown non-zero tail is NOT_SUPPORTED.
+   - **P7** One introspection call, `object_get_info`, with topics per kind and one rights rule: INSPECT, except the basic topic.
+   - **P8** Bounded work per call: every call finishes in bounded work between preemption points or is restartable at defined points; RETRY is the one
+     restart status and SHOULD_WAIT means only "would block".
+   - **P9** One readiness mechanism: an object's signal word, waited on with `object_wait` or a port; the only other blocking calls are the futex calls and
+     `channel_call`.
+   - **P10** Versioned by major and minor, a minor additive: a program runs only on the same major and a kernel minor at least the one it was built against.
