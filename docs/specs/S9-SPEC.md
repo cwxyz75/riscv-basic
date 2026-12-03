@@ -1406,3 +1406,16 @@ Sections 8.2 and 8.4, under the rule of OS-ARCHITECTURE's amendment of 2026-11-2
    did not move" reads "the client job's `ipc_bytes_used` (the JOB topic) rose by the queued bytes and the server job's did not move".
 2. **Line ~1075**, "`job_info` shows the queued bytes on the **client's** job" reads "the JOB topic of `object_get_info` shows the queued bytes
    (`ipc_bytes_used`) on the **client's** job".
+
+## Amendment 2026-12-03: `object_info` is the HANDLE_BASIC topic of `object_get_info` (abi-coherence AC5 sweep; OD260, Q-AC5-SPECS) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: agents may amend the specs to remove references to calls the abi-coherence epic removed or changed, and to fix other spec text the epic made stale, as dated amendments that change no design; Q-AC5-SPECS); an agent may not amend a spec without it.**
+
+`object_info` is gone (no stub; its number is `object_get_info`'s now). What it reported is the HANDLE_BASIC topic of
+`object_get_info(handle, HANDLE_BASIC, buffer, size)`, which needs no right (SYSCALLS.md). The amendment above did not list these lines:
+
+1. **Section 3.3's table (line ~146), the fact "`object_info` returns only koid and peer koid"** reads "the HANDLE_BASIC topic of
+   `object_get_info` returns the koid, the peer koid, the kind of the object and the handle's rights". The consequence column stands: the stack
+   validates a passed socket as 8.3 says.
+2. **Section 8.3 (line ~659), "its koid and peer koid (`object_info`)"** reads "its koid and peer koid (the HANDLE_BASIC topic of
+   `object_get_info`)".
