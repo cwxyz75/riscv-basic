@@ -381,7 +381,7 @@ fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys:
 /// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
 /// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
 pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
-    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::without` releases it for them)
+    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
     assert!(
         !crate::bkl::holds(),
         "reclaim_pass entered with the big lock held"

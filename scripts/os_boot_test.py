@@ -926,7 +926,7 @@ def wait_streaming(proc, started, last_out, chunks):
         except subprocess.TimeoutExpired:
             now = time.monotonic()
             if now - started > TIMEOUT:
-                TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s"
+                TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
                 guest = [c for c in chunks if not c.startswith(b"##HOSTSTALL ")]  # (the guest's last line, not the injector's)
                 TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})" + stall_diagnosis()

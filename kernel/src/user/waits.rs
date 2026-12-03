@@ -451,7 +451,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
             && any_state(|s| s.swap.is_area(need.pager))
         {
             // (a page fault waits here with the big lock held at depth 1, a call with none: the pass takes its own sections, so it is entered with nothing held)
-            crate::bkl::without(|| {
+            crate::bkl::released(|| {
                 super::calls::swap_pass(
                     kcore::reclaim::IDLE_BATCH,
                     kcore::reclaim::IDLE_STEPS,

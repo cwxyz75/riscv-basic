@@ -1302,7 +1302,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     let (mut ok, mut need, mut no_memory) = resolve_user_fault_once(va, access);
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
     if no_memory
-        && crate::bkl::without(|| {
+        && crate::bkl::released(|| {
             super::calls::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::PASS_MAX_STEPS,
@@ -1317,7 +1317,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     let mut tries = 0u32;
     while no_memory
         && tries < super::calls::SWAP_RETRIES
-        && crate::bkl::without(|| super::calls::swap_make_room(1, false))
+        && crate::bkl::released(|| super::calls::swap_make_room(1, false))
     {
         tries = tries.saturating_add(1);
         (ok, need, no_memory) = resolve_user_fault_once(va, access);
