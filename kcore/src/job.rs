@@ -297,6 +297,9 @@ pub struct Payer {
     kinds: u32,
 }
 
+// (every kind fits the payer's 32 bits: a kind at bit 32 or above fails the build, not a charge)
+const _: () = assert!(abi::deny::KNOWN <= u32::MAX as u64);
+
 impl Payer {
     /// A charge to `job` that no creation policy covers (SYSCALLS.md, "Creation policies": a kind with no bit). The uses are listed and held by
     /// `ksys/tests/create_calls.rs` (`every_unpoliced_charge_is_a_listed_one`): the kernel's own objects (charged to the root), a process's own view
@@ -1167,13 +1170,16 @@ impl Jobs {
         mask
     }
 
-    /// The payer of a creating call that charges `job` and makes objects of `kinds` (bits of `abi::deny`, never 0: every policed charge names what it makes),
+    /// The payer of a creating call that charges `job` and makes objects of `kinds` (bits of `abi::deny`, never 0: every policed charge names what it makes; 0 is `Denied`),
     /// if the job's creation policy lets it (AC4, T329): [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has any of the kinds. A [`Payer`] is
     /// the only way to charge a job for a new object (`ipc::Quota::new`), and the charge asks [`Jobs::policy`] again under the ledger, so a creating call cannot
     /// charge a job without naming its kind. It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes
     /// nothing. A job that does not exist is [`JobError::NoSuchJob`].
     pub fn admit(&self, job: JobId, kinds: u64) -> Result<Payer, JobError> {
-        debug_assert!(kinds != 0, "a policed charge names the kinds it makes");
+        // (a policed charge names the kinds it makes: an admission of none would be an unpoliced payer no list holds, so it is refused)
+        if kinds == 0 {
+            return Err(JobError::Denied);
+        }
         self.policy(job, kinds)?;
         // (a kind past bit 31 is no kind `abi::deny` has: refused as denied, never truncated)
         let kinds = u32::try_from(kinds).map_err(|_| JobError::Denied)?;

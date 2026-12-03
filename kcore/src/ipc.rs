@@ -386,6 +386,10 @@ pub type Kobjs = Registry<KObj>;
 pub const OBJECT_BYTES: u64 =
     crate::job::charged_bytes((core::mem::size_of::<KObj>() + crate::object::SLOT_OVERHEAD) as u64);
 
+/// The kind of an object no creating call makes and no policy bit covers (the root resource, the debug and swap resources, an exception object): any payer
+/// may pay for one.
+pub const NO_KIND: u64 = 0;
+
 /// Who is charged for a new object, and the ledger (T329): the charge carries the [`Payer`], which names the job and the kinds of object the creating call
 /// makes, and a payer exists only once the job's creation policy has admitted those kinds (`Jobs::admit`). The object charge asks the policy again
 /// (`Jobs::policy`, the union of the denials from the job up to the root) under the ledger, before anything is charged, so no object is ever charged to a job
@@ -420,15 +424,30 @@ impl<'a> Quota<'a> {
         self.payer.map(Payer::job)
     }
 
-    /// Charge `n` new objects to the job (after applying what destroyed objects gave back).
-    fn objects(&mut self, reg: &mut Kobjs, n: u64) -> Result<(), Status> {
-        self.objects_with(reg, n, 0)
+    /// Charge `n` new objects of `kind` (an `abi::deny` bit, or [`NO_KIND`]) to the job (after applying what destroyed objects gave back).
+    fn objects(&mut self, reg: &mut Kobjs, n: u64, kind: u64) -> Result<(), Status> {
+        self.objects_with(reg, n, 0, kind)
     }
 
-    /// `objects`, each also holding `extra` bytes of its kind's record (`Object::record_bytes`). The creation policy first (T329: ACCESS_DENIED, nothing
-    /// charged or made), then the room and the charge.
-    fn objects_with(&mut self, reg: &mut Kobjs, n: u64, extra: u64) -> Result<(), Status> {
+    /// `objects`, each also holding `extra` bytes of its kind's record (`Object::record_bytes`). The payer must have been admitted for the object's `kind`
+    /// (a policed payer for another kind is a kernel bug: ACCESS_DENIED, nothing made; an unpoliced payer and an object of no kind pass), then the creation
+    /// policy is asked again (T329: ACCESS_DENIED, nothing charged or made), then the room and the charge.
+    fn objects_with(
+        &mut self,
+        reg: &mut Kobjs,
+        n: u64,
+        extra: u64,
+        kind: u64,
+    ) -> Result<(), Status> {
         if let Some(p) = self.payer {
+            if p.kinds() != 0 && kind != NO_KIND && p.kinds() & kind == 0 {
+                debug_assert!(
+                    false,
+                    "a payer admitted for {:#x} charged for a {kind:#x}",
+                    p.kinds()
+                );
+                return Err(Status::AccessDenied);
+            }
             self.jobs
                 .policy(p.job(), p.kinds())
                 .map_err(|e| e.status())?;
@@ -763,7 +782,7 @@ pub fn channel_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
     create_room(reg, table, 2)?;
-    q.objects(reg, 2)?;
+    q.objects(reg, 2, abi::deny::CHANNEL)?;
     let a = new_channel_end(reg, q.job());
     let b = new_channel_end(reg, q.job());
     for (me, other) in [(a, b), (b, a)] {
@@ -1305,7 +1324,7 @@ pub fn event_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::EVENT)?;
     let id = reg.create_charged(KObj::Event(Event { signals: 0 }), q.job());
     Ok(table
         .insert(reg, id, Rights::EVENT)
@@ -1540,7 +1559,7 @@ pub fn socket_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
     create_room(reg, table, 2)?;
-    q.objects(reg, 2)?;
+    q.objects(reg, 2, abi::deny::SOCKET)?;
     let a = new_socket_end(reg, q.job());
     let b = new_socket_end(reg, q.job());
     for (me, other) in [(a, b), (b, a)] {
@@ -1809,7 +1828,7 @@ pub fn port_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::PORT)?;
     let obj = reg.create_charged(
         KObj::Port(PortObj {
             bindings: crate::chunkvec::ChunkVec::new(),
@@ -2273,7 +2292,7 @@ pub fn resource_object_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, NO_KIND)?;
     let obj = reg.create_charged(KObj::Resource, q.job());
     Ok(table
         .insert(reg, obj, Rights::RESOURCE)
@@ -2289,7 +2308,7 @@ pub fn swap_object_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, NO_KIND)?;
     let obj = reg.create_charged(KObj::Swap, q.job());
     Ok(table
         .insert(reg, obj, Rights::RESOURCE)
@@ -2321,7 +2340,7 @@ pub fn debug_object_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, NO_KIND)?;
     let obj = reg.create_charged(KObj::Debug, q.job());
     Ok(table
         .insert(reg, obj, Rights::DEBUG)
@@ -2354,7 +2373,7 @@ pub fn interrupt_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::INTERRUPT)?;
     let obj = reg.create_charged(
         KObj::Interrupt(IrqObj {
             irq,
@@ -2380,7 +2399,7 @@ pub fn vector_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::INTERRUPT)?;
     let obj = reg.create_charged(
         KObj::Interrupt(IrqObj {
             irq: 0,
@@ -2477,7 +2496,7 @@ pub fn iodomain_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::DEVICE_DOMAIN)?;
     q.jobs.retain(job);
     let obj = reg.create_charged(
         KObj::IoDomain(IoDomainObj {
@@ -2578,7 +2597,7 @@ pub fn vmo_object_create_with(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES)?;
+    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
     let obj = reg.create_charged(KObj::Vmo(id), q.job());
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
@@ -2595,7 +2614,7 @@ pub fn job_object_create(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     reg.reserve_tracked()?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::JOB)?;
     let no_processes = q.jobs.usage(id).is_none_or(|u| u.processes == 0);
     let obj = reg.create_charged(KObj::Job(JobObj { id, no_processes }), q.job());
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
@@ -2638,7 +2657,7 @@ pub fn pressure_object_create_in(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     reg.reserve_tracked()?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::PRESSURE)?;
     let obj = reg.create_charged(KObj::Pressure(PressureObj { level }), q.job());
     Ok(table
         .insert(reg, obj, Rights::PRESSURE)
@@ -2703,7 +2722,7 @@ pub fn pager_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::PAGER)?;
     let obj = reg.create_charged(KObj::Pager(id), q.job());
     Ok((
         table.insert(reg, obj, rights).expect("room was checked"),
@@ -2759,7 +2778,7 @@ pub fn process_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::PROCESS)?;
     let obj = reg.create_charged(
         KObj::Process(ProcessObj {
             pid,
@@ -2792,7 +2811,7 @@ pub fn process_object_create_own_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId, u64), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::PROCESS)?;
     // (the object about to be made gets exactly this koid: `create_charged` takes the counter's next value)
     let pid = reg.next_koid();
     let obj = reg.create_charged(
@@ -2896,7 +2915,7 @@ pub fn exception_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, NO_KIND)?;
     let obj = reg.create_charged(KObj::Exception(e), q.job());
     Ok((
         table
@@ -2964,7 +2983,7 @@ pub fn thread_object_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
-    q.objects(reg, 1)?;
+    q.objects(reg, 1, abi::deny::THREAD)?;
     let obj = reg.create_charged(
         KObj::Thread(ThreadObj {
             pid,

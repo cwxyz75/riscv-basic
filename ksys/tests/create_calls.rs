@@ -808,7 +808,10 @@ mod payer {
                     };
                     status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
                 }
-                "vmo_create_child" | "memory_pressure_create" | "resource_swap" => {
+                "vmo_create_child"
+                | "memory_pressure_create"
+                | "resource_swap"
+                | "process_self" => {
                     let (n, a) = match name {
                         "vmo_create_child" => (
                             nr::VMO_CREATE_CHILD,
@@ -817,6 +820,7 @@ mod payer {
                         "memory_pressure_create" => {
                             (nr::MEMORY_PRESSURE_CREATE, [self.resource, job, 0, 0, 0, 0])
                         }
+                        "process_self" => (nr::PROCESS_SELF, [0; 6]),
                         _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
                     };
                     let UserState { objs, procs, .. } = &mut self.us;
@@ -1295,19 +1299,23 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
                     .lines()
                     .find(|l| l.starts_with(&format!("{call}\tACCESS_DENIED\t")))
                     .unwrap_or_else(|| panic!("{call}: no ACCESS_DENIED row in syscall-tests.tsv"));
+                // (the row's test is the policy's: ACCESS_DENIED is also a job handle without MANAGE)
                 assert!(
-                    !row.ends_with("UNTESTED"),
-                    "{call}: its ACCESS_DENIED row names no test"
+                    row.ends_with("\ta_job_policy_denies_a_kind_to_the_job_and_below"),
+                    "{call}: its ACCESS_DENIED row is not the policy's test: {row}"
                 );
                 creating += 1;
                 continue;
             }
             Makes::Unpoliced => {
                 // (no bit stops it: every kind denied above B, and it is made)
-                if call == "resource_swap" {
-                    let (got, _) = run_below(&call, abi::deny::KNOWN);
-                    assert_eq!(got, Ok(()), "{call}: no policy bit refuses it");
-                }
+                // (`process_self` is the caller's own view: its job, A, denies every kind)
+                let got = if call == "process_self" {
+                    R::new(abi::deny::KNOWN, 0).run(&call, 0)
+                } else {
+                    run_below(&call, abi::deny::KNOWN).0
+                };
+                assert_eq!(got, Ok(()), "{call}: no policy bit refuses it");
                 continue;
             }
             Makes::Nothing => continue,
@@ -1349,24 +1357,11 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
     assert_eq!(creating, 21, "the creating calls");
 }
 
-/// T329: a charge no policy covers is made only where SYSCALLS.md "Creation policies" says (the kernel's own objects, charged to the root; `process_self`'s
-/// view; the exception room and the thread object the kernel makes for an exception; the swap resource). A new `Payer::unpoliced` in the kernel's code fails
-/// this until it is listed here and there.
-#[test]
-fn every_unpoliced_charge_is_a_listed_one() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let want: &[(&str, usize)] = &[
-        ("kernel/src/user/kobjects.rs", 4),
-        ("kernel/src/user/loader.rs", 3),
-        ("ksys/src/exception.rs", 2),
-        ("ksys/src/proc.rs", 2),
-    ];
-    let mut found = Vec::new();
-    let mut stack: Vec<std::path::PathBuf> = ["kernel/src", "ksys/src", "kcore/src"]
-        .iter()
-        .map(|d| std::path::Path::new(root).join(d))
-        .collect();
-    let mut files = 0;
+/// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
+fn code_lines(dirs: &[&str]) -> Vec<(String, Vec<String>)> {
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| root.join(d)).collect();
+    let mut out = Vec::new();
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let path = e.unwrap().path();
@@ -1377,26 +1372,120 @@ fn every_unpoliced_charge_is_a_listed_one() {
             if path.extension().is_none_or(|x| x != "rs") {
                 continue;
             }
-            files += 1;
-            assert!(files < 2000, "a bound on the walk");
+            assert!(out.len() < 2000, "a bound on the walk");
             let text = std::fs::read_to_string(&path).unwrap();
-            let n = text
+            let lines = text
                 .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .map(|l| l.matches("Payer::unpoliced(").count())
-                .sum::<usize>();
-            if n > 0 {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.push((rel, n));
-            }
+                .map(|l| l.split("//").next().unwrap_or("").to_string())
+                .collect();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, lines));
         }
     }
-    found.sort();
-    // (kcore's own definition is `pub const fn unpoliced(`, which does not match)
-    let want: Vec<(String, usize)> = want.iter().map(|&(f, n)| (f.to_string(), n)).collect();
-    assert_eq!(found, want, "the unpoliced charges of the kernel's code");
+    out.sort();
+    out
+}
+
+/// The files of `files` with lines that `hit` holds for, and how many.
+fn count(files: &[(String, Vec<String>)], hit: impl Fn(&str) -> bool) -> Vec<(String, usize)> {
+    files
+        .iter()
+        .map(|(f, ls)| (f.clone(), ls.iter().filter(|l| hit(l)).count()))
+        .filter(|&(_, n)| n > 0)
+        .collect()
+}
+
+fn listed(want: &[(&str, usize)]) -> Vec<(String, usize)> {
+    want.iter().map(|&(f, n)| (f.to_string(), n)).collect()
+}
+
+/// T329: a charge no policy covers is made only where SYSCALLS.md "Creation policies" says (the kernel's own objects, charged to the root; `process_self`'s
+/// view; the exception room and the thread object the kernel makes for an exception; the swap resource). A new unpoliced payer in the kernel's code (by any
+/// spelling that names `unpoliced`) fails this until it is listed here and there.
+#[test]
+fn every_unpoliced_charge_is_a_listed_one() {
+    let files = code_lines(&["kernel/src", "ksys/src", "kcore/src"]);
+    assert_eq!(
+        count(&files, |l| l.contains("unpoliced")),
+        listed(&[
+            ("kcore/src/job.rs", 1), // (the definition)
+            ("kernel/src/user/kobjects.rs", 4),
+            ("kernel/src/user/loader.rs", 3),
+            ("ksys/src/exception.rs", 2),
+            ("ksys/src/proc.rs", 2),
+        ]),
+        "the unpoliced charges of the kernel's code"
+    );
+}
+
+/// T329: nothing in the syscall layer or the kernel makes or charges an object, a thread or a process around a payer: the object charge is `ipc::Quota`'s
+/// alone (no uncharged quota, no convenience maker, no registry insert, no raw object charge outside kcore's `ipc`), and the thread and process counts are
+/// charged only by `ksys::charge_thread`, `process_create`'s charge (both behind a payer) and the kernel's loader (the first process, the root's).
+#[test]
+fn no_object_thread_or_process_is_charged_around_a_payer() {
+    let files = code_lines(&["kernel/src", "ksys/src"]);
+    let makers = [
+        "Quota::uncharged(",
+        "ipc::channel_create(",
+        "ipc::event_create(",
+        "ipc::socket_create(",
+        "ipc::port_create(",
+        "ipc::vmo_object_create(",
+        "ipc::process_object_create(",
+        "ipc::thread_object_create(",
+        "create_charged(",
+        "create_promised(",
+        "objs.create(",
+        "objs.create_in(",
+    ];
+    assert_eq!(
+        count(&files, |l| makers.iter().any(|m| l.contains(m))),
+        listed(&[]),
+        "an object made around ipc::Quota"
+    );
+    assert_eq!(
+        count(&files, |l| l.contains("charge(")
+            && l.contains("Resource::Objects")),
+        listed(&[]),
+        "an object count charged around ipc::Quota"
+    );
+    assert_eq!(
+        count(&files, |l| l.contains("charge(")
+            && (l.contains("Resource::Threads")
+                || l.contains("Resource::Processes"))),
+        listed(&[
+            ("kernel/src/user/loader.rs", 1),
+            ("ksys/src/create.rs", 1),
+            ("ksys/src/thread.rs", 1),
+        ]),
+        "a thread or process count charged around its payer"
+    );
+}
+
+/// T329: the thread charge asks the policy again: a payer admitted for THREAD before the job (or a job above it) denied threads is refused at the charge,
+/// with nothing charged.
+#[test]
+fn the_thread_charge_asks_the_policy_again() {
+    let mut jobs = kcore::job::Jobs::new();
+    let p = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let j = jobs.create(p, Limits::UNLIMITED).unwrap();
+    let payer = jobs.admit(j, abi::deny::THREAD).unwrap();
+    jobs.set_limits(
+        p,
+        Limits {
+            deny: abi::deny::THREAD,
+            ..Limits::UNLIMITED
+        },
+    )
+    .unwrap();
+    let before = (jobs.usage(j).unwrap(), jobs.kernel_frames());
+    assert_eq!(
+        ksys::charge_thread(&mut jobs, payer),
+        Err(kcore::job::JobError::Denied)
+    );
+    assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
 }

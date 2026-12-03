@@ -68,6 +68,8 @@ fn usage_of(jobs: &Jobs, ids: &[JobId]) -> Vec<Usage> {
 
 #[test]
 fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
+    // (the payers refused at the charge, over every seed: the late check is exercised, not only passed)
+    let mut refused_at_charge = 0u32;
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed + 1);
         let mut jobs = Jobs::new();
@@ -138,7 +140,15 @@ fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
                             (id, k),
                             "{ctx}: the payer names the job and the kind"
                         );
-                        if payers.len() < 64 && rng.chance(10) {
+                        // (the kinds the charge below can make an object of)
+                        let ipc_kind = [
+                            abi::deny::CHANNEL,
+                            abi::deny::SOCKET,
+                            abi::deny::EVENT,
+                            abi::deny::PORT,
+                        ]
+                        .contains(&k);
+                        if ipc_kind && payers.len() < 64 && rng.chance(30) {
                             payers.push((j, p));
                         }
                     }
@@ -163,7 +173,25 @@ fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
             if !payers.is_empty() {
                 let (j, p) = payers.swap_remove(rng.below(payers.len() as u64) as usize);
                 let before = (usage_of(&jobs, &ids), reg.live());
-                let r = ipc::event_create_in(&mut reg, &mut table, &mut Quota::new(&mut jobs, p));
+                let mut q = Quota::new(&mut jobs, p);
+                let (r, n) = match p.kinds() {
+                    abi::deny::CHANNEL => (
+                        ipc::channel_create_in(&mut reg, &mut table, &mut q).map(|_| ()),
+                        2,
+                    ),
+                    abi::deny::SOCKET => (
+                        ipc::socket_create_in(&mut reg, &mut table, &mut q).map(|_| ()),
+                        2,
+                    ),
+                    abi::deny::PORT => (
+                        ipc::port_create_in(&mut reg, &mut table, &mut q).map(|_| ()),
+                        1,
+                    ),
+                    _ => (
+                        ipc::event_create_in(&mut reg, &mut table, &mut q).map(|_| ()),
+                        1,
+                    ),
+                };
                 if m.effective(j) & p.kinds() != 0 {
                     assert_eq!(
                         r.err(),
@@ -175,17 +203,22 @@ fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
                         before,
                         "{ctx}: and nothing changed"
                     );
+                    refused_at_charge += 1;
                 } else {
                     assert!(r.is_ok(), "{ctx}: job {j} kind {:#x}: {r:?}", p.kinds());
                     assert_eq!(
                         jobs.usage(ids[j]).unwrap().get(Resource::Objects),
-                        before.0[j].get(Resource::Objects) + 1,
+                        before.0[j].get(Resource::Objects) + n,
                         "{ctx}: the object is charged to the payer's job"
                     );
                 }
             }
         }
     }
+    assert!(
+        refused_at_charge > 0,
+        "no payer was ever refused at the charge"
+    );
 }
 
 #[test]
@@ -220,4 +253,27 @@ fn a_denied_kind_is_refused_before_a_quota_charge_and_leaves_the_ledger_alone() 
         Err(JobError::Exceeded)
     );
     assert_eq!(jobs.usage(j).unwrap().objects, 0);
+}
+
+/// T329: an admission names a kind (0 is refused, so no policed payer is an unpoliced one), and a payer pays only for objects of its kinds (a payer admitted
+/// for one kind charged for another is a kernel bug: debug builds stop at it).
+#[test]
+fn a_payer_names_its_kinds_and_pays_only_for_them() {
+    let mut jobs = Jobs::new();
+    assert_eq!(jobs.admit(JobId::ROOT, 0), Err(JobError::Denied));
+    let p = jobs.admit(JobId::ROOT, abi::deny::PORT).unwrap();
+    assert_eq!((p.job(), p.kinds()), (JobId::ROOT, abi::deny::PORT));
+    let mut reg = Kobjs::new();
+    let mut table = HandleTable::new(8);
+    assert!(ipc::port_create_in(&mut reg, &mut table, &mut Quota::new(&mut jobs, p)).is_ok());
+    let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ipc::event_create_in(&mut reg, &mut table, &mut Quota::new(&mut jobs, p))
+    }));
+    match wrong {
+        Err(_) => {
+            let debug = cfg!(debug_assertions);
+            assert!(debug, "only a debug build stops")
+        }
+        Ok(r) => assert_eq!(r.err(), Some(abi::status::Status::AccessDenied)),
+    }
 }
