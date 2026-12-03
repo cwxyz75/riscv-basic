@@ -1,5 +1,5 @@
 //! Processes and the calls that act across them (TS3b): the process record, and `process_map`, `process_unmap`, `process_self`,
-//! `process_info`, `thread_info`, `job_root` and `resource_root` over the process table, with the machine's part (TLB shootdowns) behind
+//! `process_info` and `thread_info` over the process table, with the machine's part (TLB shootdowns) behind
 //! a small trait.
 
 use crate::Reply;
@@ -141,9 +141,6 @@ pub struct Process {
     pub stacks: kcore::fmap::FMap<Tid, SpawnStack>,
     /// Where the next stack search in the arena starts (just above the last stack handed out).
     pub stack_hint: u64,
-    /// Started by the kernel (`start`): may ask for the root job (`job_root`). Nothing a program
-    /// creates is privileged.
-    pub privileged: bool,
     /// Where the system library (AB7) is mapped in this process: its base and its text range (all zero when it is not).
     pub libsys: LibRange,
 }
@@ -1692,11 +1689,8 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::THREAD_INFO if a[1] == 1 => thread_cpu(a, c),
         nr::THREAD_INFO if a[1] != 0 => Err(Status::InvalidArgs),
         nr::THREAD_INFO => thread_info(a, c),
-        nr::RESOURCE_ROOT => resource_root(c),
-        nr::DEBUG_ROOT => debug_root(c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
         nr::RESOURCE_SWAP => resource_swap(a, c),
-        nr::JOB_ROOT => job_root(c),
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
     };
@@ -1716,9 +1710,6 @@ pub fn call_holds_no_space(n: usize) -> bool {
     matches!(
         n,
         nr::PROCESS_SELF
-            | nr::JOB_ROOT
-            | nr::RESOURCE_ROOT
-            | nr::DEBUG_ROOT
             | nr::MEMORY_PRESSURE_CREATE
             | nr::RESOURCE_SWAP
             | nr::PROCESS_CLONE_HANDLES
@@ -2737,74 +2728,6 @@ fn thread_info<M: PhysMem, X: Machine>(
     Ok((Some(code as i64 as u64), None))
 }
 
-/// `proc_call`'s `nr::RESOURCE_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn resource_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    match ipc::resource_object_create_in(
-        objs,
-        &mut caller.handles,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => Err(x),
-    }
-}
-
-/// `proc_call`'s `nr::DEBUG_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn debug_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    match ipc::debug_object_create_in(
-        objs,
-        &mut caller.handles,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => Err(x),
-    }
-}
-
 /// `proc_call`'s `nr::MEMORY_PRESSURE_CREATE` (T320, OD236 (4); a frame of its own: KT13): a memory-pressure object at the level the machine is at now, for a
 /// holder of the root resource (MANAGE). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED from the handle; QUOTA or NO_MEMORY as any object's creation; nothing changes
 /// on an error.
@@ -2865,46 +2788,6 @@ fn resource_swap<M: PhysMem, X: Machine>(
         },
     )
     .map(|h| (Some(h.0), None))
-}
-
-/// `proc_call`'s `nr::JOB_ROOT` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
-#[inline(never)]
-fn job_root<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-) -> Result<(Option<u64>, Option<u64>), Status> {
-    let PCtx {
-        objs,
-        procs,
-        me,
-        mem,
-        ..
-    } = c;
-    let jobs = mem.jobs();
-    let me = *me;
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    if !caller.privileged {
-        return Err(Status::AccessDenied);
-    }
-    let job = caller.job;
-    jobs.retain(JobId::ROOT);
-    match ipc::job_object_create(
-        objs,
-        &mut caller.handles,
-        JobId::ROOT,
-        Rights::JOB,
-        &mut ipc::Quota {
-            jobs,
-            job: Some(job),
-        },
-    ) {
-        Ok(h) => Ok((Some(h.0), None)),
-        Err(x) => {
-            jobs.release(JobId::ROOT);
-            Err(x)
-        }
-    }
 }
 
 /// `proc_call`'s `nr::PROCESS_SELF` (a frame of its own: KT13).

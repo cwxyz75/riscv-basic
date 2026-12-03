@@ -1,5 +1,5 @@
 # One per line. `cargo test -p libsys` fails when a symbol listed here is missing from the built library.
-# The system library's symbols as of ABI version 1 (AB9): every one must stay (additive only; a removed capability stays as a NOT_SUPPORTED stub).
+# The system library's symbols as of ABI version 1 (AB9): every one must stay from the freeze on (KERNEL-V1-SPEC 3.1); until then a call may be removed, with its line (AC1).
 sys_abi_version
 sys_channel_call
 sys_channel_create
@@ -7,7 +7,6 @@ sys_channel_read
 sys_channel_read_txid
 sys_channel_write
 sys_clock_get
-sys_debug_root
 sys_debug_stat
 sys_debug_write
 sys_event_create
@@ -28,7 +27,6 @@ sys_job_create
 sys_job_exception_channel
 sys_job_info
 sys_job_kill
-sys_job_root
 sys_job_set_limits
 sys_job_set_region_limit
 sys_job_set_sched
@@ -65,7 +63,6 @@ sys_process_suspend
 sys_process_unmap
 sys_raw
 sys_resource_dtb
-sys_resource_root
 sys_socket_create
 sys_socket_read
 sys_socket_shutdown
@@ -86,11 +83,9 @@ sys_thread_yield
 sys_vmo_commit
 sys_vmo_create
 sys_vmo_create_child
-sys_vmo_create_dma
 sys_vmo_create_physical
 sys_vmo_decommit
 sys_vmo_get_size
-sys_vmo_phys_addr
 sys_vmo_read
 sys_vmo_set_size
 sys_vmo_write

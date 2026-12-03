@@ -72,12 +72,17 @@ pub fn app_main() -> i32 {
             };
         }
         83 => {
-            // HD4: a program started with no startup message has no debug resource, and is not privileged: it can neither write a verdict
-            // line to the console nor ask for the resource (exit code 0: both refused as they should be)
+            // HD4: a program started with no startup message has no debug resource: it cannot write a verdict line to the console, and no
+            // call gives it one (AC1; exit code 0: the write is refused as it should be)
             let w = rt::sys::debug_write(b"##TEST forged_by_a_confined_child PASS");
-            let r = rt::sys::debug_root();
+            // and what it does hold, its bootstrap channel, is no root of any kind
+            let b = rt::BOOTSTRAP;
+            let wrong = rt::abi::status::Status::WrongType as i32;
             let ok = w.status == rt::abi::status::Status::BadHandle as i32
-                && r.status == rt::abi::status::Status::AccessDenied as i32;
+                && rt::sys::job_info(b, 0).status == wrong
+                && rt::sys::resource_dtb(b).status == wrong
+                && rt::syscall(rt::abi::syscall::DEBUG_STAT, [b as usize, 0, 0, 0, 0, 0]).status
+                    == wrong;
             return i32::from(!ok);
         }
         10 => {
@@ -648,11 +653,12 @@ pub fn app_main() -> i32 {
             }
         }
         31 => {
-            // S4.5: no ambient authority over jobs. Bit 0: `job_root` is refused; bit 1: a job
+            // S4.5: no ambient authority over jobs. Bit 0: this program holds no root handle (AC1: it was started with no startup message,
+            // and there is no call that makes one); bit 1: a job
             // handle made up from nothing is refused; bit 2: a process cannot be made when the
             // job allows none beyond this one (the parent sets processes = 1).
             let mut code = 0;
-            if rt::sys::job_root().status == -3 {
+            if rt::roots::job().status == rt::abi::status::Status::BadHandle as i32 {
                 code |= 1;
             }
             if rt::sys::job_create(
@@ -679,10 +685,10 @@ pub fn app_main() -> i32 {
             return code;
         }
         50 => {
-            // S6a: no ambient device authority. Bit 0: `resource_root` is refused; bit 1: made-up
+            // S6a: no ambient device authority. Bit 0: this program holds no root resource (AC1); bit 1: made-up
             // handles mint nothing; bit 2: neither does an event (a wrong object).
             let mut code = 0;
-            if rt::sys::resource_root().status == -3 {
+            if rt::roots::resource().status == rt::abi::status::Status::BadHandle as i32 {
                 code |= 1;
             }
             // (the RTC's page is a device window; `vmo_create_dma_in` is the DMA call since IOMMU12)
@@ -1004,8 +1010,8 @@ pub fn app_main() -> i32 {
 
 /// IOMMU12, the hostile-driver matrix: a driver process that holds exactly the handles it is sent (a device claim's, in the driver's
 /// job) and makes the calls the suite asks for with them, nothing of its own. The first message carries the handles; the reply is
-/// their numbers here (8 bytes each). Then each request is eight words: an operation (0 a system call by number, 1 the library's
-/// `sys_vmo_phys_addr`, 2 its two-argument `sys_vmo_create_dma`, 3 map one of its handles into itself anywhere (handle, offset,
+/// their numbers here (8 bytes each). Then each request is eight words: an operation (0 a system call by number, 1 and 2 are gone with the
+/// two old DMA calls (AC1), 3 map one of its handles into itself anywhere (handle, offset,
 /// bytes, permissions; `a1` the address), 4 a store to its own memory or device mapping (address, width 1, 2, 4 or 8, value), 5 a load
 /// (address, width; `a1` the value), anything else exit), the number and six arguments; the reply is three words, the status
 /// (sign-extended), `a1` and `a2`. A closed channel ends it too. With 3 to 5 it drives its device itself: it writes the descriptors
@@ -1052,8 +1058,6 @@ fn hostile_driver() -> i32 {
         let args = [w(2), w(3), w(4), w(5), w(6), w(7)].map(|a| a as usize);
         let r = match w(0) {
             0 => rt::syscall(w(1) as usize, args),
-            1 => rt::sys::vmo_phys_addr(w(2)),
-            2 => rt::sys::vmo_create_dma(w(2), w(3)),
             3 => {
                 let me = rt::sys::process_self();
                 if me.status != 0 {
@@ -1359,6 +1363,10 @@ extern "C" fn ro_reader(_id: usize) -> ! {
 /// machine when the space ran on two. Exit code 0, or the number of the check that failed. QEMU drops its translations at every `satp` write, so this shows
 /// the paths run and fence the right number of harts, not that they fence enough (the host models do that).
 fn ran_on_fences_only_the_harts_the_space_ran_on() -> i32 {
+    // AC1: the kernel sends this program a debug resource (the counters below are read with it)
+    if let Ok(env) = rt::startup::read() {
+        rt::roots::take_from(&env);
+    }
     let me = rt::sys::process_self().a1 as u64;
     // (one unmap of a mapped, touched page; the sets and the count around it)
     let one_unmap = |tag: i32| -> Result<(u64, u64, u64, u64), i32> {
@@ -1746,6 +1754,10 @@ extern "C" fn churn_worker(slot: usize) -> ! {
 /// Random object, memory and thread churn from one process (several of them run at once on
 /// different harts); every call must behave. Exit code 0, or 100 + the operation that failed.
 fn churn(seed: u64) -> i32 {
+    // AC1: the kernel hands this program the root job in a startup message (the job churn below makes its jobs under it)
+    if let Ok(env) = rt::startup::read() {
+        rt::roots::take_from(&env);
+    }
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut rnd = move |n: u64| {
         x ^= x << 13;
@@ -1894,7 +1906,7 @@ fn churn(seed: u64) -> i32 {
 /// committed pages mapped, ended by `how` (0: `process_kill`, 1: closing the handle, 2: `job_kill`). 0, or 1700 + the step that failed
 /// (1750 + the status of the map that failed).
 fn job_churn(extra: u64, how: u64, page: *const u8) -> i32 {
-    let root = rt::sys::job_root();
+    let root = rt::roots::job();
     if root.status != 0 {
         return 1700;
     }

@@ -26,6 +26,7 @@ TEST_FILE = re.compile(r"(_tests|selftest)\.rs$")
 # at boot on the boot stack (or only in a test build, or only on a test's failure), never on a path a user thread or an interrupt takes.
 BOOT = {
     ("kernel/src/main.rs", "kmain"),
+    ("kernel/src/interactive.rs", "run"),
     ("kernel/src/kmem.rs", "init"),
     ("kernel/src/vmofam.rs", "init"),
     ("kernel/src/thread.rs", "init"),

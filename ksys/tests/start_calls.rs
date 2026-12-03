@@ -44,7 +44,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         job,
         stacks: Default::default(),
         stack_hint: 0,
-        privileged: false,
         libsys: Default::default(),
     }
 }

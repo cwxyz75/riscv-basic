@@ -254,13 +254,15 @@ pub fn run_all() -> Report {
     // (T278: whether a failing leak check below has printed the leak report already)
     let mut leak_reported = false;
     let code = (|| -> Result<i32, String> {
-        let (pid, tid) = user::start(
+        // (AC1: the suite is handed the root job, the root resource and a debug resource as the first message on its bootstrap channel, before the
+        // helper protocol's 5-byte messages begin; it reads them once at its start and duplicates them on demand)
+        let (pid, tid, end) = user::start_with_roots(
             user::SUITE_ELF,
             u64::from(cfg!(feature = "sched-round-robin")),
         )
         .map_err(|e| format!("could not start init: {e:?}"))?;
         // SAFETY: the helper thread has not been spawned yet; it takes this once.
-        unsafe { *core::ptr::addr_of_mut!(HELPER_END) = user::take_bootstrap(pid) };
+        unsafe { *core::ptr::addr_of_mut!(HELPER_END) = Some(end) };
         let helper = thread::spawn("helper", 20, helper_main, 0);
         let code = user::finish(pid, tid);
         thread::join(helper);

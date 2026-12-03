@@ -193,7 +193,6 @@ fn make_record(
         job,
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
-        privileged: false,
         libsys: Default::default(),
     }))
 }

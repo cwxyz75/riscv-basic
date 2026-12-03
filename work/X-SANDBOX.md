@@ -18,7 +18,7 @@ Running an untrusted **driver** needs DMA and interrupt isolation, which the sys
 
 The IOMMU epic's last slice (IOMMU12, `epic/iommu-drivers`) has merged into its epic: every DMA device the kernel admits is a PCI function
 behind the IOMMU (`virtio,mmio` is off the device-window allowlist, and its slots and sources are refused), no physical address is
-learnable from user mode (`vmo_phys_addr` and the old `vmo_create_dma` are NOT_SUPPORTED library stubs, their numbers retired), and the
+learnable from user mode (`vmo_phys_addr` and the old `vmo_create_dma` are gone, with their numbers, AC1), and the
 hostile-driver matrix (a driver process with exactly a claim's handles, aiming its device and its messages at everything it must not
 reach) is in the suite. The precondition is met in the build; it is met on `main` when the epic's smoke is green and the epic merges.
 An untrusted driver is possible within the limits the spec states (IOMMU-SPEC 15.1), with finite per-job limits on I/O-mapped pages

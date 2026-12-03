@@ -1008,7 +1008,9 @@ fn unmap_while_siblings_touch() -> Result<(), String> {
 /// `ksys/tests/shootdown_model.rs` are the oracles for that.
 fn a_shootdown_reaches_the_harts_the_space_ran_on() -> Result<(), String> {
     use crate::user;
-    let (pid, tid) = user::start(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
+    // (AC1: it reads `debug_stat` counters, so it is handed a debug resource in a startup message)
+    let (pid, tid, _end) =
+        user::start_with_roots(user::CRASH_ELF, 145).map_err(|e| format!("{e:?}"))?;
     let code = user::finish(pid, tid);
     if code != 0 {
         return Err(format!("the process ended with {code}: the check of that number in `ran_on_fences_only_the_harts_the_space_ran_on` (init/src/bin/crash.rs) failed (1xx: the one-hart part, 2xx: the siblings' part, 9xx: the protocol broke)"));
@@ -1493,7 +1495,10 @@ fn smp_churn_stress() -> Result<(), String> {
     let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
-        procs.push(user::start(user::CRASH_ELF, (seed << 8) | 42).map_err(|e| format!("{e:?}"))?);
+        // (AC1: the churn's job churn needs the root job: it is handed it, in a startup message, as `init` is)
+        let (pid, tid, _end) = user::start_with_roots(user::CRASH_ELF, (seed << 8) | 42)
+            .map_err(|e| format!("{e:?}"))?;
+        procs.push((pid, tid));
     }
     // meanwhile: process churn from the kernel (T265: processes that exit, fault, or are killed running or before they ran, while the six
     // churn their own jobs and never-started processes), and kernel-thread churn on free threads

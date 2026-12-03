@@ -476,7 +476,6 @@ pub mod syscall {
         DEBUG_WRITE = 0,
         PROCESS_EXIT = 1,
         THREAD_YIELD = 2,
-        CLOCK_GET = 3,
         /// A kernel counter by index (a measuring aid for the boot-time suite, like `DEBUG_WRITE`).
         /// `debug_stat(debug, which)`: needs a debug resource handle with INSPECT (HD4).
         DEBUG_STAT = 4,
@@ -498,8 +497,6 @@ pub mod syscall {
         VMO_WRITE = 42,
         VMO_GET_SIZE = 43,
         VMO_CREATE_PHYSICAL = 44,
-        // 45 was `vmo_create_dma` (two arguments) and 46 `vmo_phys_addr`: retired, never reused (IOMMU-SPEC 4.8, IOMMU12). Their
-        // library symbols stay as stubs that answer NOT_SUPPORTED without entering the kernel: `RETIRED`
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.
         VMO_DECOMMIT = 48,
@@ -517,7 +514,6 @@ pub mod syscall {
         PROCESS_RESUME = 58,
         /// Change the permissions of a range of a process's mappings (MM7).
         PROCESS_PROTECT = 59,
-        // 60 was `thread_create`: retired, not reused (AB5)
         THREAD_EXIT = 61,
         THREAD_INFO = 62,
         /// Reserved (T56): tell a thread to stop what it is blocked in. Validates its arguments, then
@@ -571,7 +567,6 @@ pub mod syscall {
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
-        PORT_WAIT = 83,
         PORT_REARM = 84,
         /// Up to `PORT_PACKETS_MAX` ready bindings in one call (AB4).
         PORT_WAIT_MANY = 85,
@@ -583,15 +578,11 @@ pub mod syscall {
         /// Set a job's limit on the regions one address space of its processes may hold (PL8): `a0` job (SET_LIMITS), `a1` the limit.
         JOB_SET_REGION_LIMIT = 98,
         JOB_KILL = 93,
-        JOB_ROOT = 94,
-        RESOURCE_ROOT = 95,
         RESOURCE_DTB = 102,
         FUTEX_WAIT = 110,
         FUTEX_WAKE = 111,
         FUTEX_LOCK_PI = 112,
         FUTEX_UNLOCK_PI = 113,
-        /// The debug resource (HD4): a privileged process (the one the kernel started) gets the handle that `debug_write` and `debug_stat` now need.
-        DEBUG_ROOT = 114,
         /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
         MEMORY_PRESSURE_CREATE = 89,
         /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
@@ -603,7 +594,6 @@ pub mod syscall {
         /// 0 for every job's.
         SWAP_ATTACH = 88,
         /// `swap_done(pager, index, status)`: the swap pager says the request that used window page `index` is done, with `status` (0 ok) (T324, OD254).
-        /// (35: 60 was `thread_create`, retired, and no number is reused, AB5.)
         SWAP_DONE = 35,
         /// `job_set_nonpaged(swap, job)`: set a job's NONPAGED flag, for good (T323, OD253); `a0` the swap resource (MANAGE), `a1` a job handle with SET_LIMITS.
         JOB_SET_NONPAGED = 87,
@@ -638,16 +628,6 @@ pub mod syscall {
     }
     /// One more than the largest number in the table.
     pub const LIMIT: usize = 128;
-
-    /// Calls the kernel no longer provides (KERNEL-V1-SPEC 3.1: the library is additive, so a call that goes stays in it as a stub that
-    /// returns NOT_SUPPORTED without entering the kernel): the constant's name, as `TABLE` would have spelled it (the library's symbol is
-    /// `sys_` and the name in lower case), and the number it had, which the kernel refuses (BAD_SYSCALL) and which is never given to
-    /// another call. IOMMU-SPEC 4.8 (IOMMU12): the two-argument `vmo_create_dma`, whose contiguous kind `vmo_create_dma_in` replaced, and
-    /// `vmo_phys_addr`: no physical address is learnable from user mode.
-    pub const RETIRED: &[(&str, usize)] = &[
-        ("VMO_CREATE_DMA", number(45)),
-        ("VMO_PHYS_ADDR", number(46)),
-    ];
 }
 
 /// Pagers (MM9, KERNEL-V1-SPEC 4.4): the request message on a pager's channel.
@@ -846,27 +826,17 @@ mod syscall_table_tests {
         }
         assert!(TABLE.contains(&("DEBUG_WRITE", DEBUG_WRITE)));
         assert!(TABLE.len() >= 80);
-        // the numbers that are not calls stay not calls, shuffled or not
-        assert!(TABLE
-            .iter()
-            .all(|&(_, n)| n != number(5) && n != number(60)));
-    }
-
-    /// IOMMU12 (IOMMU-SPEC 4.8): a retired call's number is never given to another call, and its name is not a call any more.
-    #[test]
-    fn retired_numbers_and_names_are_not_calls() {
-        assert_eq!(
-            RETIRED,
-            &[
-                ("VMO_CREATE_DMA", number(45)),
-                ("VMO_PHYS_ADDR", number(46))
-            ]
-        );
-        for &(name, n) in RETIRED {
-            assert!(n < LIMIT);
+        // `clock_get` and `port_wait` are library functions with no kernel number (OD158 (3), T313), and the three root calls are gone (AC1)
+        for gone in [
+            "CLOCK_GET",
+            "PORT_WAIT",
+            "JOB_ROOT",
+            "RESOURCE_ROOT",
+            "DEBUG_ROOT",
+        ] {
             assert!(
-                TABLE.iter().all(|&(c, m)| m != n && c != name),
-                "{name} ({n}) is in the table"
+                TABLE.iter().all(|&(c, _)| c != gone),
+                "{gone} is in the table"
             );
         }
     }

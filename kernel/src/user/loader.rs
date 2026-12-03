@@ -199,7 +199,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         job: JobId::ROOT,
         stacks: kcore::fmap::FMap::new(),
         stack_hint: super::calls::random_stack_hint(),
-        privileged: true,
         libsys: lib,
     };
     // Every process starts with one handle, value 1: the bootstrap channel (SYSCALLS.md).

@@ -176,6 +176,27 @@ fn run(lib: &Lib, r: &mut Report) {
             .any(|s| libsys::is_wrapper_of(s.name, name));
         r.expect(lib, has, name);
     }
+    // the library's own functions, which have no kernel number, are there too (AC1), and `port_wait` answers a call made with nothing valid as a call does
+    for sym in ["sys_clock_get", "sys_port_wait", "sys_abi_version"] {
+        r.expect(lib, lib.at(sym).is_some(), sym);
+    }
+    let w = lib.call("sys_port_wait", [0; 6]);
+    r.expect(
+        lib,
+        defined(w.status) && w.status != Status::BadSyscall.code(),
+        "sys_port_wait with nothing valid",
+    );
+    // authority is only ever a handle (AC1, P2): the library has no function that makes the root job, the root resource or a debug resource out of
+    // nothing, and none for the two old DMA calls (their numbers are free)
+    for sym in [
+        "sys_job_root",
+        "sys_resource_root",
+        "sys_debug_root",
+        "sys_vmo_create_dma",
+        "sys_vmo_phys_addr",
+    ] {
+        r.expect(lib, lib.at(sym).is_none(), sym);
+    }
     // a call made with nothing valid (all arguments zero) answers with a status the ABI defines
     for &(name, _) in abi::syscall::TABLE {
         if name == "PROCESS_EXIT" || name == "THREAD_EXIT" {

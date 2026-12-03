@@ -1,5 +1,5 @@
 //! The VMO calls (TS3b): create, physical creation, size, commit, read and write. (The two-argument `vmo_create_dma` and `vmo_phys_addr`
-//! are retired, IOMMU-SPEC 4.8: their numbers are BAD_SYSCALL, and `vmo_create_dma_in` is in `iodomain`'s calls.)
+//! are gone, with their numbers (AC1, IOMMU-SPEC 4.8): `vmo_create_dma_in` is in `iodomain`'s calls.)
 
 use crate::{fail, Ctx, Reply};
 use abi::limits::MAX_MSG_BYTES;

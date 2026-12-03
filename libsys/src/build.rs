@@ -37,40 +37,26 @@ pub fn source() -> String {
     s.push_str("    .section .libsys_data,\"a\",@nobits\n    .balign 4096\n    .globl libsys_data\n    .type libsys_data,@object\nlibsys_data:\n.Ldata:\n    .space 4096\n    .size libsys_data, 4096\n    .section .text\n");
     for &(name, number) in abi::syscall::TABLE {
         let sym = symbol_name(name);
-        if number == abi::syscall::CLOCK_GET {
-            // computed here, in user mode, from the `time` counter and the data page: no trap (`clock_get` is `((time - base) * mult) >> shift`, the product taken in 128 bits)
-            s.push_str(&std::format!(
-                "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    lla t0, .Ldata\n    rdtime t1\n    ld t2, {base}(t0)\n    ld t3, {mult}(t0)\n    ld t6, {shift}(t0)\n    sub t1, t1, t2\n    mul t4, t1, t3\n    mulhu t5, t1, t3\n    srl t4, t4, t6\n    li t2, 64\n    sub t2, t2, t6\n    sll t5, t5, t2\n    or a1, t4, t5\n    li a0, 0\n    ret\n    .size {sym}, .-{sym}\n",
-                base = page::TIME_BASE * 8,
-                mult = page::TIME_MULT * 8,
-                shift = page::TIME_SHIFT * 8,
-            ));
-            continue;
-        }
-        if number == abi::syscall::PORT_WAIT {
-            // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record, in a 32-byte frame on the caller's
-            // stack (the record, and `a3`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
-            // values are 0. The record's word is written first, so a stack that cannot take it faults here, in user mode, as any store to it would, and
-            // the kernel's check of the buffer sees a page that is there. The kernel has no `port_wait` of its own (its old number answers BAD_SYSCALL)
-            s.push_str(&std::format!(
-                "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size {sym}, .-{sym}\n",
-                many = abi::syscall::PORT_WAIT_MANY,
-            ));
-            continue;
-        }
         s.push_str(&std::format!(
             "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    li a7, {number}\n    ecall\n    ret\n    .size {sym}, .-{sym}\n"
         ));
     }
-    // KERNEL-V1-SPEC 3.1 (the library is additive) and IOMMU-SPEC 4.8: a call the kernel no longer provides keeps its symbol, as a stub
-    // that answers NOT_SUPPORTED (a1 and a2 zero) without entering the kernel: no `ecall`, so its old number is never used
-    for &(name, _) in abi::syscall::RETIRED {
-        let sym = symbol_name(name);
-        s.push_str(&std::format!(
-            "    .globl {sym}\n    .type {sym},@function\n{sym}:\n    li a0, {ns}\n    li a1, 0\n    li a2, 0\n    ret\n    .size {sym}, .-{sym}\n",
-            ns = abi::status::Status::NotSupported as i32,
-        ));
-    }
+    // Two functions are the library's own and have no kernel number (AC1: the table holds only what the kernel answers; KERNEL-V1-SPEC 3.1 as amended).
+    // `clock_get` is computed here, in user mode, from the `time` counter and the data page: no trap (`clock_get` is `((time - base) * mult) >> shift`, the product taken in 128 bits)
+    s.push_str(&std::format!(
+        "    .globl sys_clock_get\n    .type sys_clock_get,@function\nsys_clock_get:\n    lla t0, .Ldata\n    rdtime t1\n    ld t2, {base}(t0)\n    ld t3, {mult}(t0)\n    ld t6, {shift}(t0)\n    sub t1, t1, t2\n    mul t4, t1, t3\n    mulhu t5, t1, t3\n    srl t4, t4, t6\n    li t2, 64\n    sub t2, t2, t6\n    sll t5, t5, t2\n    or a1, t4, t5\n    li a0, 0\n    ret\n    .size sys_clock_get, .-sys_clock_get\n",
+        base = page::TIME_BASE * 8,
+        mult = page::TIME_MULT * 8,
+        shift = page::TIME_SHIFT * 8,
+    ));
+    // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record, in a 32-byte frame on the caller's
+    // stack (the record, and `a3`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
+    // values are 0. The record's word is written first, so a stack that cannot take it faults here, in user mode, as any store to it would, and
+    // the kernel's check of the buffer sees a page that is there. The kernel has no `port_wait` of its own
+    s.push_str(&std::format!(
+        "    .globl sys_port_wait\n    .type sys_port_wait,@function\nsys_port_wait:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size sys_port_wait, .-sys_port_wait\n",
+        many = abi::syscall::PORT_WAIT_MANY,
+    ));
     // AB9: the version of the ABI, read from the data page in user mode (no trap): `a0 = 0`, `a1 = version`. Features are probed by calling, not by this number
     s.push_str(&std::format!(
         "    .globl sys_abi_version\n    .type sys_abi_version,@function\nsys_abi_version:\n    lla t0, .Ldata\n    ld a1, {off}(t0)\n    li a0, 0\n    ret\n    .size sys_abi_version, .-sys_abi_version\n",
@@ -159,22 +145,13 @@ pub fn check(bytes: &[u8]) -> Result<(), String> {
             ));
         }
     }
-    // the stubs of the retired calls: present, inside the code, and with no `ecall` (32 bits, 0x00000073; it has no compressed form)
-    for &(name, _) in abi::syscall::RETIRED {
-        let sym = symbol_name(name);
-        let s = img
-            .lookup(&sym)
-            .ok_or_else(|| std::format!("no stub {sym}"))?;
-        let code = bytes
-            .get(s.value as usize..(s.value + s.size) as usize)
-            .filter(|c| s.size > 0 && (s.value + s.size) as usize <= len && !c.is_empty())
-            .ok_or_else(|| std::format!("the stub {sym} is outside the code segment"))?;
-        if code.windows(4).step_by(2).any(|w| w == [0x73, 0, 0, 0]) {
-            return Err(std::format!("the stub {sym} enters the kernel"));
-        }
+    // the library's own functions, which have no kernel number: they are there too (`sys_port_wait` enters the kernel with `port_wait_many`'s number)
+    for sym in ["sys_clock_get", "sys_port_wait", "sys_abi_version"] {
+        img.lookup(sym)
+            .ok_or_else(|| std::format!("no symbol {sym}"))?;
     }
-    // what the library computes itself (KERNEL-V1-SPEC 3.1: `clock_get` and `abi_version` make no kernel entry; OD158 (3), T313: the kernel no
-    // longer answers `clock_get`'s number): no `ecall` in their code
+    // what the library computes itself (KERNEL-V1-SPEC 3.1 as amended: `clock_get` and `abi_version` make no kernel entry; OD158 (3), T313): no `ecall`
+    // in their code
     for sym in ["sys_clock_get", "sys_abi_version"] {
         let s = img
             .lookup(sym)

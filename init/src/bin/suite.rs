@@ -696,9 +696,9 @@ fn unknown_syscalls_are_refused() -> Outcome {
         "syscall 999"
     );
     ensure_eq!(
-        st(rt::syscall(rt::abi::syscall::number(5), [0; 6])),
+        st(rt::syscall(unused_call_number()?, [0; 6])),
         Some(S::BadSyscall),
-        "unassigned number 5"
+        "an unassigned number"
     );
     ensure_eq!(
         st(rt::syscall(usize::MAX, [0; 6])),
@@ -806,9 +806,9 @@ fn debug_calls_need_a_debug_resource() -> Outcome {
     for h in [inspect_only, write_only, e] {
         sys::handle_close(h);
     }
-    // a second `debug_root` from the privileged suite is another handle to the same kind of authority
-    let again = sys::debug_root();
-    ensure_eq!(again.status, 0, "debug_root again");
+    // another handle to the same debug resource is a duplicate of it (no call makes a new one, AC1)
+    let again = sys::handle_duplicate(dbg, Rights::SAME.0);
+    ensure_eq!(again.status, 0, "duplicate the debug resource");
     sys::handle_close(again.a1 as u64);
     // a refused `debug_stat` reads as 0, not as the selector it was given
     rt::debug::set(0);
@@ -819,15 +819,169 @@ fn debug_calls_need_a_debug_resource() -> Outcome {
         0,
         "a process with no debug resource reads no counters"
     );
-    // a program the suite started with no startup message (so no debug resource, and not privileged) can neither forge a verdict line nor ask for the resource
+    // a program the suite started with no startup message (so no debug resource) cannot forge a verdict line, and no call gives it one
     let (p, _mine) = launch(83)?;
     wait_ended(p, 500)?;
     let r = sys::process_info(p);
     ensure_eq!(
         (r.status, r.a1 as i64),
         (0, 0),
-        "the confined child's debug_write was BAD_HANDLE and its debug_root ACCESS_DENIED"
+        "the confined child's debug_write was BAD_HANDLE"
     );
+    Ok(())
+}
+
+/// AC1 (P2, INVARIANTS H5, J3): the kernel starts this process with the root job, the root resource and a debug resource in its startup message (the
+/// first message on its bootstrap channel), and no call makes any of them. Each is a handle of its kind with the documented rights (`Rights::JOB`,
+/// `Rights::RESOURCE`, `Rights::DEBUG`, and no more: a duplicate that asks for a right the handle lacks is refused), and the root job is the root: a job
+/// made under it shows in its `job_info`, and this process (started by the kernel) is one of its processes.
+fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome {
+    let job = ok(rt::roots::job(), "the root job")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let dbg = rt::debug::handle();
+    ensure!(dbg != 0, "a debug resource arrived");
+    // the kinds: each call checks the kind of the handle it is given
+    ensure_eq!(
+        st(sys::job_info(job, 0)),
+        Some(S::Ok),
+        "the root job is a job"
+    );
+    ensure_eq!(
+        st(sys::job_info(res, 0)),
+        Some(S::WrongType),
+        "the resource is not a job"
+    );
+    ensure_eq!(
+        st(sys::job_info(dbg, 0)),
+        Some(S::WrongType),
+        "the debug resource is not a job"
+    );
+    let dtb = sys::resource_dtb(res);
+    ensure_eq!(
+        st(dtb),
+        Some(S::Ok),
+        "the root resource is a resource (it reads the device tree)"
+    );
+    sys::handle_close(dtb.a1 as u64);
+    ensure_eq!(
+        st(sys::resource_dtb(job)),
+        Some(S::WrongType),
+        "a job is not a resource"
+    );
+    ensure_eq!(
+        st(sys::resource_dtb(dbg)),
+        Some(S::WrongType),
+        "a debug resource is not a resource"
+    );
+    let stat = |h: u64| {
+        st(rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [h as usize, 0, 0, 0, 0, 0],
+        ))
+    };
+    ensure_eq!(stat(dbg), Some(S::Ok), "the debug resource reads a counter");
+    ensure_eq!(
+        stat(job),
+        Some(S::WrongType),
+        "a job is not a debug resource"
+    );
+    ensure_eq!(
+        stat(res),
+        Some(S::WrongType),
+        "the root resource is not a debug resource"
+    );
+    // the rights: exactly the documented ones (a duplicate of a handle can only have fewer)
+    for (h, want, what) in [
+        (job, Rights::JOB, "the root job"),
+        (res, Rights::RESOURCE, "the root resource"),
+        (dbg, Rights::DEBUG, "the debug resource"),
+    ] {
+        let d = sys::handle_duplicate(h, want.0);
+        ensure_eq!(
+            st(d),
+            Some(S::Ok),
+            "{what} has all of its documented rights"
+        );
+        sys::handle_close(d.a1 as u64);
+        ensure_eq!(
+            st(sys::handle_duplicate(h, want.0 | Rights::READ.0)),
+            Some(S::AccessDenied),
+            "{what} has nothing beyond them"
+        );
+    }
+    // the root job is the root: a job made under it is one more of its jobs, and this process (the kernel's first) is among its processes
+    let (jobs_before, _) = job_use(job, 3)?;
+    let (procs, _) = job_use(job, 0)?;
+    ensure!(
+        procs >= 1,
+        "the root job holds this process ({procs} processes)"
+    );
+    let child = self::job(job, u64::MAX, u64::MAX, u64::MAX)?;
+    ensure_eq!(
+        job_use(job, 3)?.0,
+        jobs_before + 1,
+        "a child job made under the root job is visible in its job_info"
+    );
+    sys::handle_close(child);
+    for h in [job, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// AC1: a program the launcher (here, `process_create` and `process_start` by the suite) starts holds no root job, no root resource and no debug
+/// resource, and nothing it can call gives it one: the three calls that did are gone, and no number that is not a call is answered. The crash
+/// program's variants look from inside: 31 (no root job: bit 0), 50 (no root resource: bit 0) and 83 (no debug resource: `debug_write` is BAD_HANDLE).
+fn a_launched_program_holds_no_root() -> Outcome {
+    // the control: the predicate the crash program applies (the stash answers BAD_HANDLE) is false here, in the process the kernel started with
+    // its roots, so a launched program that reports it true is telling something, not answering for everyone
+    let (jd, rd) = (rt::roots::job(), rt::roots::resource());
+    ensure!(
+        jd.status == 0 && rd.status == 0,
+        "this process, started by the kernel, holds the roots the crash program's check looks for"
+    );
+    sys::handle_close(jd.a1 as u64);
+    sys::handle_close(rd.a1 as u64);
+    let root = root_job()?;
+    let j = job(root, 1, u64::MAX, u64::MAX)?;
+    let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 31, j)?;
+    wait_ended(p, 500)?;
+    let code = sys::process_info(p).a1 as i64;
+    ensure_eq!(
+        code & 1,
+        1,
+        "a launched program holds no root job (exit code {code})"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    let (p, _mine) = launch(50)?;
+    wait_ended(p, 2000)?;
+    let code = sys::process_info(p).a1 as i64;
+    ensure_eq!(
+        code & 1,
+        1,
+        "a launched program holds no root resource (exit code {code})"
+    );
+    sys::handle_close(p);
+    let (p, _mine) = launch(83)?;
+    wait_ended(p, 500)?;
+    ensure_eq!(
+        sys::process_info(p).a1 as i64,
+        0,
+        "a launched program holds no debug resource"
+    );
+    sys::handle_close(p);
+    // nothing to call: the numbers the three root calls had are free, as is every number that is not a call, with any arguments
+    for n in (0..rt::abi::syscall::LIMIT)
+        .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+    {
+        ensure_eq!(
+            st(rt::library::raw(n, [0; 6])),
+            Some(S::BadSyscall),
+            "number {n} is no call"
+        );
+    }
     Ok(())
 }
 
@@ -3044,14 +3198,14 @@ fn the_system_library_is_in_every_process() -> Outcome {
 }
 
 /// OD158 (3), T313: `clock_get` is the system library's alone. 1000 calls through the library make no kernel entry: the kernel answers the
-/// old number BAD_SYSCALL now and counts every refusal of it (`debug_stat` 131, which counts only the two old numbers), so a library clock that trapped would both fail and move the
-/// count; the same number through the raw entry is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
+/// number (it has none) BAD_SYSCALL and counts every such refusal (`debug_stat` 131), so a library clock that trapped would both fail and move the
+/// count; a number that is not a call, through the raw entry, is refused and counted (the control). The library's clock follows the kernel's (`debug_stat` 6
 /// is the `time` counter, the clock's zero is the page's `time_base`).
 fn the_library_clock_makes_no_kernel_entry() -> Outcome {
     let before = sys::debug_stat(131);
     let mut last = 0u64;
     for _ in 0..1000 {
-        let r = rt::syscall(rt::abi::syscall::CLOCK_GET, [0; 6]); // (through the library's wrapper, as `sys::clock_get`, with its status)
+        let r = rt::library::clock_get(); // (the library's function, as `sys::clock_ns` calls it, with its status)
         ensure_eq!(r.status, 0, "clock_get through the library");
         let t = r.a1 as u64;
         ensure!(t >= last, "the clock went back: {last} then {t}");
@@ -3062,11 +3216,12 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
         before,
         "1000 clock_get calls reached the kernel's refusal of its old number"
     );
+    let none = unused_call_number()?;
     for _ in 0..10 {
         ensure_eq!(
-            st(rt::library::raw(rt::abi::syscall::CLOCK_GET, [0; 6])),
+            st(rt::library::raw(none, [0; 6])),
             Some(S::BadSyscall),
-            "the kernel has no clock_get of its own"
+            "the kernel has no clock_get of its own: a number that is no call is refused"
         );
     }
     ensure_eq!(
@@ -3074,10 +3229,12 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
         before + 10,
         "the control: ten raw calls were refused and counted"
     );
+    // (and the library's `sys_port_wait` is one `port_wait_many` of a record of one: a bad handle is the kernel's answer, and the key and observed signals are 0)
+    let w = rt::library::port_wait(0x7777_7777, 0);
     ensure_eq!(
-        st(rt::library::raw(rt::abi::syscall::PORT_WAIT, [0; 6])),
-        Some(S::BadSyscall),
-        "nor a port_wait of its own (the library wraps port_wait_many)"
+        (st(w), w.a1, w.a2),
+        (Some(S::BadHandle), 0, 0),
+        "the library's port_wait"
     );
     // the library's clock and the `time` counter agree: the counter read before and after brackets the clock
     let page = rt::library::page().ok_or_else(|| detail("read the data page"))?;
@@ -3095,6 +3252,14 @@ fn the_library_clock_makes_no_kernel_entry() -> Outcome {
         to_ns(t1)
     );
     Ok(())
+}
+
+/// A number below `abi::syscall::LIMIT` that is not a call in this build (AC1: the three root calls, `clock_get` and `port_wait`, and the two stubs left
+/// their numbers free; a build with `ABI_SHUFFLE_SEED` moves every number, so the free one is looked for in the table).
+fn unused_call_number() -> Result<usize, Detail> {
+    (0..rt::abi::syscall::LIMIT)
+        .find(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        .ok_or_else(|| detail("every number below LIMIT is a call"))
 }
 
 /// A child's exit code once it has ended (waited for up to `ticks`).
@@ -4633,7 +4798,7 @@ impl MemdRig {
         let bi = boot_image_vmo()?;
         let (off, len) = image_entry(bi, b"bin/memd")?;
         let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
-        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         let root = root_job()?;
         let job = job(root, u64::MAX, u64::MAX, u64::MAX)?;
         sys::handle_close(root);
@@ -4974,7 +5139,7 @@ fn sw_pad(job: u64, pages: u64) -> Result<u64, Detail> {
 
 /// Run `body` with a swap area attached (see `SwapRig`): `slots` slots, the scope the rig's `hog` job.
 fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -5173,7 +5338,7 @@ fn a_fork_child_on_swap_sees_its_snapshot() -> Outcome {
 /// attach with all right makes an area, which the close of its channel takes out again. `swap_done`: no handle, the wrong
 /// kind, a pager without MANAGE, a pager that is no area, an answer to a request that was never sent, a status that is no status.
 fn swap_attach_and_done_check_their_arguments() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let swap = ok(sys::resource_swap(res), "resource_swap")?.a1 as u64;
     let root = root_job()?;
     let scope = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -5762,7 +5927,7 @@ extern "C" fn pressure_waiter(_arg: u64, _tid: u64) -> ! {
 /// any level but the one it saw wakes once for each of the four changes and not again. The commit is the VMOs' (each is charged whole at the call and
 /// takes no frame), so the machine is never short of a frame, and only down to just below CRITICAL's mark, which is a sixty-fourth of the RAM.
 fn pressure_rises_and_falls_with_the_commit() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let root = root_job()?;
     let hog = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let p = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
@@ -5958,7 +6123,7 @@ fn pressure_climb_and_fall(res: u64, p: u64, hog: u64, t: u64) -> Outcome {
 /// nothing when it refuses; with the right handles the flag is set for good and `job_info` 15 shows it on the job and on every job below it, those made before
 /// and those made after.
 fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let root = root_job()?;
     let ev = event()?;
     // the swap resource is the root resource's to derive
@@ -6056,7 +6221,7 @@ fn a_nonpaged_job_needs_the_swap_resource() -> Outcome {
 /// T320 (OD236 (4)): no handle to the root resource, no pressure object; the object's handle carries WAIT, DUPLICATE and TRANSFER and nothing else
 /// (it is not a resource, and cannot be narrowed up).
 fn pressure_needs_the_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::memory_pressure_create(0xdead)),
@@ -9366,14 +9531,14 @@ fn caller_stack_argument_checks() -> Outcome {
         Some(S::BadHandle),
         "a wide handle"
     );
-    // syscall 60 was `thread_create`: retired, never reused (AB5)
+    // `thread_create` is gone (AB5): a number that is no call is refused whatever the arguments
     ensure_eq!(
         st(rt::syscall(
-            60,
+            unused_call_number()?,
             [me as usize, entry as usize, top as usize, 0, 0, 0]
         )),
         Some(S::BadSyscall),
-        "the retired number"
+        "a number that is no call"
     );
     // a process that has not started, and one that has ended
     let p = proc_create()?;
@@ -10106,7 +10271,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("job and socket", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -10180,7 +10345,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("job set sched", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -10201,7 +10366,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         }),
         ("resource dtb", || {
             // (the device tree is scrubbed in a heap copy first: a copy it may find no memory for, NO_MEMORY, T150)
-            let res = sys::resource_root();
+            let res = rt::roots::resource();
             if res.status == 0 {
                 let d = sys::resource_dtb(res.a1 as u64);
                 if d.status == 0 {
@@ -10274,7 +10439,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
             }
         }),
         ("exception channel (job)", || {
-            let root = sys::job_root();
+            let root = rt::roots::job();
             if root.status == 0 {
                 let j = sys::job_create(root.a1 as u64, &[u64::MAX; 8]);
                 if j.status == 0 {
@@ -11551,10 +11716,7 @@ fn port_argument_checks() -> Outcome {
         "wait needs WAIT"
     );
     ensure_eq!(
-        st(rt::syscall(
-            rt::abi::syscall::PORT_WAIT,
-            [p as usize ^ (1usize << 40), 0, 0, 0, 0, 0]
-        )),
+        st(rt::library::port_wait(p as usize ^ (1usize << 40), 0)),
         Some(S::BadHandle),
         "wide handle"
     );
@@ -16619,7 +16781,7 @@ fn blk_rig() -> Result<Option<BlkRig>, Detail> {
     }
     // (the boot image first: an error there returns before anything is held)
     let bi = boot_image_vmo()?;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let job = root_job().and_then(|root| {
         let j = job(root, u64::MAX, u64::MAX, u64::MAX);
         sys::handle_close(root);
@@ -16749,20 +16911,8 @@ impl BlkRig {
                     "the disk at slot {slot} is claimed"
                 );
                 let claim = claim.ok_or_else(|| msg_at(line!()))?;
-                // what the driver is given holds no physical address and no control of its domain: the BAR and the two DMA VMOs
-                // answer no address, and the domain handle maps and unmaps, nothing more
-                for (&h, what) in hs[..4].iter().zip([
-                    "the BAR",
-                    "the domain",
-                    "the queue memory",
-                    "the data buffer",
-                ]) {
-                    ensure_eq!(
-                        st(sys::vmo_phys_addr(h)),
-                        Some(S::NotSupported),
-                        "{what}: no physical address (IOMMU-SPEC 4.8)"
-                    );
-                }
+                // what the driver is given holds no control of its domain: the domain handle maps and unmaps, nothing more (no call
+                // learns a physical address: none exists, IOMMU-SPEC 4.8)
                 for (r, what) in [
                     (sys::iodomain_destroy(hs[1]), "destroy"),
                     (sys::iodomain_fault_read(hs[1]), "read faults"),
@@ -17327,7 +17477,7 @@ fn blk_driver_killed_mid_write() -> Outcome {
     if !pci_disks_present()? {
         return Ok(());
     }
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let doms = (sys::debug_stat(159), sys::debug_stat(160));
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
     let leaked = sys::debug_stat(158);
@@ -17840,13 +17990,6 @@ fn blk_driver_cannot_reach_outside() -> Outcome {
                     }
                 };
                 let r = (|| {
-                    if k == 0 {
-                        ensure_eq!(
-                            st(sys::vmo_phys_addr(b.hs[3])),
-                            Some(S::NotSupported),
-                            "the driver's data VMO has no physical address"
-                        );
-                    }
                     // (the third case aims a megabyte past the data page: nothing of the domain is mapped there)
                     let target = if target == 1 {
                         b.data_io + 0x10_0000
@@ -18007,7 +18150,7 @@ impl Hostile {
         }
     }
 
-    /// One operation (0 a system call, 1 the library's `sys_vmo_phys_addr`): the status, `a1` and `a2`.
+    /// One operation (0 a system call by number; 1 and 2 are gone with the two old DMA calls, AC1): the status, `a1` and `a2`.
     fn op(&self, op: u64, nr: u64, a: [u64; 6]) -> Result<(Option<S>, u64, u64), Detail> {
         let mut m = [0u8; 64];
         for (i, w) in [op, nr, a[0], a[1], a[2], a[3], a[4], a[5]]
@@ -18730,7 +18873,7 @@ fn hostile_dma_at_another_device_bar() -> Outcome {
 /// row chooses a word that is a live identity (the disk writes its sector 0, which begins 0x18110a03, the entropy function random
 /// bytes), so "no hart is interrupted" (the bystander check) is a backstop here, not the oracle.
 fn hostile_dma_at_an_interrupt_file() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
     with_matrix(|m| {
@@ -19001,7 +19144,7 @@ fn hostile_msi_at_another_device_vector() -> Outcome {
 
 /// Message row: the inter-hart identity on every hart's file.
 fn hostile_msi_at_the_inter_hart_identity() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
     with_matrix(|m| {
@@ -19221,30 +19364,11 @@ fn hostile_cannot_read_or_wait_for_its_faults() -> Outcome {
     })
 }
 
-/// Own-handle row (IOMMU-SPEC 4.8, INVARIANTS D2): the driver learns no physical address by any way it has. The library's two old
-/// calls answer NOT_SUPPORTED without entering the kernel; the retired numbers themselves, issued raw with each of its handles, are
-/// BAD_SYSCALL; the test kernel's physical-address selector (`debug_stat` 164) refuses every handle it holds (none is a debug
-/// resource) and no handle; and it can obtain neither the debug resource nor the root resource.
+/// Own-handle row (IOMMU-SPEC 4.8, INVARIANTS D2): the driver learns no physical address by any way it has. No call returns one (the two old calls are
+/// gone with their numbers, AC1); the test kernel's physical-address selector (`debug_stat` 164) refuses every handle it holds (none is a debug
+/// resource) and no handle; and no number that is not a call gives it the debug resource or the root resource (the three calls that did are gone).
 fn hostile_learns_no_physical_address() -> Outcome {
-    hostile_own_handle_row(
-        "learn its buffer's physical address",
-        S::NotSupported,
-        |d| d.op(1, 0, [d.hs[3], 0, 0, 0, 0, 0]),
-    )?;
-    hostile_own_handle_row("make a DMA VMO by the old call", S::NotSupported, |d| {
-        d.op(2, 0, [d.hs[3], 1, 0, 0, 0, 0])
-    })?;
     with_claimed_hostile(|_, drv, _, _| {
-        for &(name, nr) in rt::abi::syscall::RETIRED {
-            for &h in drv.hs.iter().chain(&[0u64]) {
-                let (s, _, _) = drv.call(nr, [h, 1, 0, 0, 0, 0])?;
-                ensure_eq!(
-                    s,
-                    Some(S::BadSyscall),
-                    "the retired {name} ({nr}) raw, with handle {h}"
-                );
-            }
-        }
         // (a refused call leaves `a1` as it was, the selector: the status is the check)
         for &h in &drv.hs {
             let (s, _, _) = drv.call(rt::abi::syscall::DEBUG_STAT, [h, 164, 0x1_0000, 0, 0, 0])?;
@@ -19256,16 +19380,17 @@ fn hostile_learns_no_physical_address() -> Outcome {
         }
         let (s, _, _) = drv.call(rt::abi::syscall::DEBUG_STAT, [0, 164, 0x1_0000, 0, 0, 0])?;
         ensure_eq!(s, Some(S::BadHandle), "debug_stat 164 with no handle");
-        for (nr, what) in [
-            (rt::abi::syscall::DEBUG_ROOT, "the debug resource"),
-            (rt::abi::syscall::RESOURCE_ROOT, "the root resource"),
-        ] {
-            let (s, a1, _) = drv.call(nr, [0; 6])?;
-            ensure_eq!(
-                (s, a1),
-                (Some(S::AccessDenied), 0),
-                "the driver asks for {what}"
-            );
+        for n in (0..rt::abi::syscall::LIMIT)
+            .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        {
+            for &h in drv.hs.iter().chain(&[0u64]) {
+                let (s, _, _) = drv.call(n, [h, 1, 0, 0, 0, 0])?;
+                ensure_eq!(
+                    s,
+                    Some(S::BadSyscall),
+                    "the driver asks number {n} (no call: no debug resource, no root resource, no physical address) with handle {h}"
+                );
+            }
         }
         Ok(())
     })
@@ -20475,7 +20600,7 @@ fn devmgr_open_at(
 
 fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     use proto::devmgr::Status as D;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     // start the manager, in a job of its own: when it and its driver are gone nothing of theirs is left (no leaked process, thread,
     // page or object)
@@ -20782,7 +20907,7 @@ fn blk_bus_master(res: u64) -> Result<bool, Detail> {
 fn pci_devices_are_found_and_claimed() -> Outcome {
     use proto::devmgr as dm;
     use proto::devmgr::Status as D;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let (mine, mgr, mj) = start_devmgr_in_job(res)?;
     // every handle the test may still hold when a check fails is closed on the way out (a claim left open would keep its domain
     // alive into later tests of the same boot)
@@ -21221,7 +21346,7 @@ struct DiskRig {
 impl DiskRig {
     /// `None` without the PCI disks (`OS_DISK=0`).
     fn start(label: &str) -> Result<Option<DiskRig>, Detail> {
-        let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
         if !pci_disks_present()? {
             return Ok(None);
         }
@@ -21928,7 +22053,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
 }
 
 fn fsd_keeps_files_across_a_restart() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(()); // OS_DISK=0
@@ -22189,7 +22314,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
 
 /// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT).
 fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22254,7 +22379,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
 
 /// The same as for memfsd (`launcher_gives_each_program_its_own_account_on_memfsd`), on a volume server.
 fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22289,7 +22414,7 @@ fn launcher_gives_each_program_its_own_account_on_fsd() -> Outcome {
 /// otherwise ignores it: above the parent's is `BAD_REQUEST`, a payload that is not a limit is `BAD_REQUEST`, and a small limit does not stop
 /// a write.
 fn fsd_validates_the_file_bytes_of_an_account_and_ignores_them() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         return Ok(()); // OS_DISK=0
     }
@@ -22413,7 +22538,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
 fn clock_service_reports_the_rtc() -> Outcome {
     use proto::clock::quality;
     use rt::clock::Clock;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let bi = boot_image_vmo()?;
     let root_j = root_job()?;
     let mj = job(root_j, u64::MAX, u64::MAX, u64::MAX)?;
@@ -22783,7 +22908,7 @@ impl Drop for DevmgrStandIn {
 ///   the volume manager has looked at every device and its server has been seen to start, the name is absent (`NOT_FOUND`): with
 ///   the names published at the server's start, as before T122's fix, it is there (stale).
 fn volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
         sys::handle_close(res);
         return Ok(());
@@ -23050,7 +23175,7 @@ impl Drop for KillProcsOnDrop {
 }
 
 fn volmgr_serves_volumes_by_the_table() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(());
@@ -23182,7 +23307,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
 /// says how much of the path it consumed and what the target is; `pathres` resolves the target lexically and tries again.
 fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     use rt::fs::Stopped;
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let have_disk = pci_disks_present()?;
     if !have_disk {
         return Ok(());
@@ -23392,7 +23517,7 @@ fn devd_serves_null_and_zero() -> Outcome {
 
 fn system_suspend_is_gated_and_not_supported_without_the_firmware() -> Outcome {
     // PM3: gated like the other root-resource calls; the firmware of the reference machine has no suspend extension, and the call says so and changes nothing
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::system_suspend(0xdead)),
@@ -23431,7 +23556,7 @@ fn system_suspend_is_gated_and_not_supported_without_the_firmware() -> Outcome {
 
 fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
     // PM1: gated like the other root-resource calls; every hart but one goes offline and the last refuses; all come back
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     for f in [
         |r: u64| sys::hart_info(r, 0),
@@ -23523,7 +23648,7 @@ fn hart_calls_need_the_resource_and_take_harts_offline_and_back() -> Outcome {
 
 fn system_set_placement_needs_the_resource_and_changes_the_policy() -> Outcome {
     // PM4: the call is gated like the other root-resource calls; the policy in force reads back through debug_stat 125; the default is spread; the scheduler works under both
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     ensure_eq!(
         st(sys::system_set_placement(0xdead, 1)),
@@ -23574,10 +23699,10 @@ extern "C" fn placement_probe(_: usize) -> ! {
 /// learnable. With the root resource, the eight virtio-mmio slots of QEMU `virt` at their fixed addresses (whose DMA the IOMMU does not
 /// see; `kcore/tests/devwin.rs` checks the real tree as a whole), fw-cfg (whose DMA interface
 /// writes guest RAM) and the IOMMU's own registers are refused as device memory, and the slots' interrupt sources are not admitted;
-/// `sys_vmo_phys_addr` and the two-argument `sys_vmo_create_dma` are the library's stubs, which answer NOT_SUPPORTED whatever the
-/// arguments; and their old numbers are not calls of the kernel (BAD_SYSCALL), through the library's raw entry or a bare `ecall`.
+/// no call returns a physical address, and the numbers of the two old calls (`vmo_phys_addr`, `vmo_create_dma`) are free (BAD_SYSCALL), through the
+/// library's raw entry.
 fn no_dma_device_outside_the_iommu() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         for slot in 0..8u64 {
             let pa = 0x1000_1000 + slot * 0x1000;
@@ -23609,49 +23734,23 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
                 "{what}"
             );
         }
-        // the two calls the kernel no longer provides: the library keeps them as stubs (KERNEL-V1-SPEC 3.1) that answer NOT_SUPPORTED
-        // without entering the kernel, whatever the arguments, a real DMA VMO, a plain one and the resource included
-        for name in ["VMO_PHYS_ADDR", "VMO_CREATE_DMA"] {
-            ensure!(
-                rt::library::stub(name) != 0,
-                "the system library has the stub of {name}"
-            );
-        }
+        // the two old calls (`vmo_phys_addr`, the two-argument `vmo_create_dma`) are gone with their numbers (AC1): the library has no function for
+        // either (`the_removed_calls_have_no_symbol`, in `abi-conformance`), and no number that is not a call is answered
         let dma = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA VMO")?.a1 as u64;
         let plain = vmo(1)?;
-        let args = [0, 1, 4, 64, 65, 1024, u64::MAX, res, dma, plain];
-        for &a in &args {
-            let r = sys::vmo_phys_addr(a);
-            ensure_eq!(
-                (st(r), r.a1, r.a2),
-                (Some(S::NotSupported), 0, 0),
-                "sys_vmo_phys_addr({a:#x})"
-            );
-            for &b in &args {
-                let r = sys::vmo_create_dma(a, b);
-                ensure_eq!(
-                    (st(r), r.a1, r.a2),
-                    (Some(S::NotSupported), 0, 0),
-                    "sys_vmo_create_dma({a:#x}, {b:#x})"
-                );
-            }
-        }
-        // and their numbers are not calls: through the library's raw entry and a bare `ecall` alike
-        for &(name, n) in rt::abi::syscall::RETIRED {
+        for n in (0..rt::abi::syscall::LIMIT)
+            .filter(|&n| rt::abi::syscall::TABLE.iter().all(|&(_, m)| m != n))
+        {
             for a in [
                 [0usize; 6],
                 [res as usize, 1, 0, 0, 0, 0],
                 [dma as usize, 0, 0, 0, 0, 0],
+                [plain as usize, 1, 0, 0, 0, 0],
             ] {
                 ensure_eq!(
                     st(rt::library::raw(n, a)),
                     Some(S::BadSyscall),
-                    "{name} ({n}) through sys_raw"
-                );
-                ensure_eq!(
-                    st(rt::syscall(n, a)),
-                    Some(S::BadSyscall),
-                    "{name} ({n}) by ecall"
+                    "number {n} through sys_raw"
                 );
             }
         }
@@ -23664,7 +23763,7 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
 }
 
 fn device_caps_need_the_resource() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
     let plain = vmo(1)?;
     // no resource, no device objects (the RTC's page is a window of every machine here)
@@ -23854,17 +23953,6 @@ fn device_caps_need_the_resource() -> Outcome {
     );
     ensure_eq!(st(sys::process_unmap(me, 0x400_0000)), Some(S::Ok), "unmap");
     sys::handle_close(me);
-    // D2 (IOMMU-SPEC 4.8): no physical address, for device memory, a plain VMO or a DMA VMO, with or without the DMA right
-    ensure_eq!(
-        st(sys::vmo_phys_addr(dev)),
-        Some(S::NotSupported),
-        "device memory has no address to learn"
-    );
-    ensure_eq!(
-        st(sys::vmo_phys_addr(plain)),
-        Some(S::NotSupported),
-        "a plain VMO has no address to learn"
-    );
     // DMA (`vmo_create_dma_in`): limits, charging, zeroed
     ensure_eq!(
         st(sys::vmo_create_dma_in(res, 0, 0)),
@@ -23880,12 +23968,6 @@ fn device_caps_need_the_resource() -> Outcome {
         4,
         "the pages are charged to the creator's job at creation"
     );
-    ensure_eq!(
-        st(sys::vmo_phys_addr(dma)),
-        Some(S::NotSupported),
-        "a DMA VMO with the DMA right has no address to learn"
-    );
-    ensure_eq!(job_use(root, 2)?.0, after, "asking costs nothing");
     // zeroed, readable and writable through the normal calls
     let mut buf = [0xffu8; 16];
     ensure_eq!(
@@ -23923,7 +24005,7 @@ fn a_child_has_no_device_authority() -> Outcome {
 /// with the line still high fires again at once (the kernel re-pends it: `fault-aia-no-repend` must fail here), the acknowledgement
 /// unmasks it (`fault-aia-no-unmask` must fail here), and closing the object frees the source.
 fn interrupt_object_fires_and_masks() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     // argument checks that hold on every machine
     ensure_eq!(
         st(sys::interrupt_create(res, 0)),
@@ -24165,7 +24247,7 @@ fn rtc_object(res: u64) -> Result<Option<u64>, Detail> {
 /// Run `body` with the RTC mapped and a root resource handle, and undo both on every way out. Ok without running it when the machine
 /// has no RTC window.
 fn with_rtc(body: impl FnOnce(u64) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = match rtc_map(res) {
         Ok(true) => {
             let r = body(res);
@@ -24758,7 +24840,7 @@ fn with_functions(
     second: Option<(u64, u32, PciAt)>,
     body: impl FnOnce(u64, &PciFn, Option<&PciFn>, u64) -> Outcome,
 ) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         let (dma, pa) = pattern_frame(res)?;
         let r = (|| {
@@ -25038,7 +25120,7 @@ fn pci_disks_present() -> Result<bool, Detail> {
 
 /// The vendor id the function at `slot` of bus 0 answers with (0xffff: no function there).
 fn pci_slot_vendor(slot: u64) -> Result<u16, Detail> {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let cfg = sys::vmo_create_physical(res, PCI_ECAM + (slot << 15), 4096);
     sys::handle_close(res);
     let cfg = ok(cfg, "the function's configuration page")?.a1 as u64;
@@ -26300,7 +26382,7 @@ fn vector_moves_off_an_offline_hart(
     address: u64,
     here: u64,
 ) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let harts = hart_count(res);
     let mut r = Ok(());
     for hart in 1..harts {
@@ -26859,7 +26941,7 @@ fn blk_vectors() -> virtio::VectorMap {
 /// Run `body` with `devmgr` started (its service channel) and the root resource; the manager ends when the channel closes, which
 /// releases every claim, and the test waits for that.
 fn with_devmgr(body: impl FnOnce(u64, u64) -> Outcome) -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let (mine, mgr, mj) = start_devmgr_in_job(res)?;
     let r = body(res, mine);
     sys::handle_close(mine);
@@ -27560,7 +27642,7 @@ fn moves_do_not_lose_or_leak(res: u64) -> Outcome {
 }
 
 fn root_job() -> Result<u64, Detail> {
-    Ok(ok(sys::job_root(), "job_root")?.a1 as u64)
+    Ok(ok(rt::roots::job(), "the root job")?.a1 as u64)
 }
 
 /// A job with these limits; its kernel bytes are the derived default (the page limit times 512).
@@ -28873,15 +28955,15 @@ fn job_syscalls_check_handles_rights_and_arguments() -> Outcome {
         Some(S::AccessDenied),
         "no widening"
     );
-    // job_root is for the kernel's first process only: a child is refused, and so is a
-    // child's attempt to name a job it was not given (variant 31 checks bits 0 and 1)
+    // a child holds no root job (there is no call that makes one, AC1), and a child's attempt to name a job it was not given is refused
+    // (variant 31 checks bits 0 and 1)
     let j = job(root, 1, u64::MAX, u64::MAX)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 31, j)?;
     wait_ended(p, 500)?;
     ensure_eq!(
         sys::process_info(p).a1 as i64,
         7,
-        "the child's three refusals (job_root, a made-up job, a second process)"
+        "the child's three refusals (no root job, a made-up job, a second process)"
     );
     for h in [root, ev, inspect, manage, kill, setter, j, p] {
         sys::handle_close(h);
@@ -29928,9 +30010,10 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
 fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
-    // 128 pages, and 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for
-    // the child's objects beyond them
-    let j = job_kb(root, u64::MAX, u64::MAX, 128, 192 * 1024)?;
+    // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // objects beyond them
+    let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 99, j)?;
     // wait until its kernel-byte use stops growing
@@ -30834,7 +30917,7 @@ fn the_page_index_is_charged_to_the_job() -> Outcome {
 /// then NO_MEMORY), and odd sizes. Each is zeroed; every page comes back (what was taken can be taken again, as one object, after the
 /// last close), and the kernel's final audit says nothing leaked.
 fn dma_runs_are_allocated_and_freed_repeatedly() -> Outcome {
-    let res = ok(sys::resource_root(), "resource_root")?.a1 as u64;
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let r = (|| {
         let total = sys::debug_stat(124);
         ensure!(total >= 256, "a DMA backstop of {total} pages");
@@ -32993,6 +33076,12 @@ fn instruction_counts_report() -> Outcome {
 
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // AC1: the kernel hands the suite the root job, the root resource and a debug resource as the first message on its bootstrap channel (no call
+    // makes them). The debug resource is what `println!` prints with, so nothing is printed before this.
+    match rt::startup::read() {
+        Ok(env) => rt::roots::take_from(&env),
+        Err(_) => return rt::startup::EXIT_NO_STARTUP,
+    }
     let mut failed = 0;
     let tests: &[Test] = &[
         (
@@ -33117,6 +33206,14 @@ pub fn app_main() -> i32 {
         (
             "counters_refuse_at_their_end",
             counters_refuse_at_their_end,
+        ),
+        (
+            "the_kernel_started_process_gets_its_roots_in_its_startup_message",
+            the_kernel_started_process_gets_its_roots_in_its_startup_message,
+        ),
+        (
+            "a_launched_program_holds_no_root",
+            a_launched_program_holds_no_root,
         ),
         (
             "debug_calls_need_a_debug_resource",

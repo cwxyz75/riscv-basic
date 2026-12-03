@@ -197,18 +197,7 @@ fn physical_creation_needs_the_resource_and_the_retired_calls_are_gone() {
         w.err(nr::VMO_CREATE_PHYSICAL, [v, 0x1000_0000, 4096, 0, 0, 0]),
         Status::WrongType
     );
-    // IOMMU12 (IOMMU-SPEC 4.8): the two-argument `vmo_create_dma` and `vmo_phys_addr` are not calls of the kernel any more: no layer
-    // of the syscall code takes their old numbers (the kernel's dispatch answers BAD_SYSCALL for a number nothing takes), whatever the
-    // arguments, a real VMO or resource handle included
-    for &(name, n) in nr::RETIRED {
-        for a in [
-            [v, 1, 0, 0, 0, 0],
-            [0x999, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0],
-        ] {
-            assert!(w.call(n, a).is_none(), "{name} ({n}) is still a call");
-        }
-    }
+    // (AC1: the two-argument `vmo_create_dma` and `vmo_phys_addr` are gone with their numbers, which are free: `abi`'s table has neither)
     let _ = SAME;
 }
 
