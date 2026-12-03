@@ -287,7 +287,8 @@ struct SysKernel {
 
 impl pcicore::claim::Kernel for SysKernel {
     fn set_io_limits(&mut self, pages: u64, vectors: u64) -> bool {
-        // (the job was made with no limits, so the whole record replaces nothing but the I/O limits)
+        // (the record replaces ALL of the job's own limits (the claim sets the driver job's limits; the job is the claimant's own, which could set them itself, and
+        // the ancestors' limits still bound it): the claimed driver job is made for the driver and is documented to carry no limits of its own)
         sys::job_set_limits_with(
             self.job,
             &sys::JobLimits::new(sys::NO_LIMITS).with_io(pages, vectors),

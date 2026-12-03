@@ -78,6 +78,8 @@ pub const OP_LIST_PCI: u16 = 6;
 /// `txid | Ok` ([`decode_claim_pci_started`]): the driver waits for it before its device's first DMA (a virtio-pci device does not
 /// fetch from a queue while bus mastering is off, and nothing fetches again when it comes on). The claim is released (bus mastering
 /// off, the device reset, the domain destroyed) when the claimant's connection closes.
+/// **The claimed job's own limits are replaced** (AC3: the I/O limits are fields of the one `job_set_limits` record): pass a job made for the driver
+/// with no limits of its own; the ancestors' limits still bound it.
 pub const OP_CLAIM_PCI: u16 = 7;
 /// **Re-claim** network function number `index` after its driver died (IOMMU-SPEC 10.2 and 10.4; NET-SPEC amendment 2026-11-25
 /// part 4; OD166 point 2: nothing is mapped once and kept across driver lifetimes). Only on the connection that holds the function's
