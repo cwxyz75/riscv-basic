@@ -8,6 +8,7 @@ complexity: H
 change_risk: M
 epic: object-finish
 refs: [OBJ0, OD265, OS-ARCHITECTURE, SCHED-SMP-SPEC, KERNEL-V1-SPEC, OD131, AC4, AC6, SIG4]
+blocked_by: [Q-OBJ]
 ---
 
 **What.** A kernel object **timer**: the deadline with no thread attached. OS-ARCHITECTURE 5.2 lists "Event / timer" and only the

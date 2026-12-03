@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: object-finish
 blocked_by: [OF3]
-refs: [OBJ0, OD265, T74, OD68, SCHED-SMP-SPEC, OD133, INVARIANTS, T258, T70]
+refs: [OBJ0, OD265, OD151, T74, OD68, SCHED-SMP-SPEC, OD133, INVARIANTS, T258, T70]
 ---
 
 **Folds in** T74 (closed into this item in the planning PR). **Read T74's plan of 2026-11-24 first** (`git show e9dbab8b:work/T74.md`):
@@ -27,6 +27,10 @@ without requeue `pthread_cond_broadcast` wakes every waiter at once.
 - **(a) A SHARED flag, enforced; key (VMO, byte offset in the VMO)** resolved at wait and wake from the region that contains the
   address. Not a physical-frame key (the frame under an offset changes with decommit, a pager's page, copy-on-write). The key's VMO
   identity is the koid (CNT1: never reused), not a registry slot; check `Region.vmo` (`kcore/src/aspace.rs`).
+- **Already decided by the owner (OD151, 2026-11-24, amends OD68):** a shared futex is keyed by the VMO and the offset; **only a process with a
+  *writable* mapping of the VMO may wake it** (an authority rule: waking is a write); the flag is refused on a copy-on-write child mapping. Until
+  the shared keys are built the reserved bit answers NOT_SUPPORTED and the other spare bits INVALID_ARGS: check that this small change was
+  made (T74's plan says it was not) and make it in this PR if not.
 - **A mapping whose page can change identity refuses the flag**: a PRIVATE or SNAPSHOT child, and any page a copy-on-write write
   would replace (INVALID_ARGS or BAD_STATE: the engineer chooses by SYSCALLS' error order and records it). A shared mapping of a
   pager's VMO (a file) is allowed; the wait's "blocking: a page a pager owes" class stays.

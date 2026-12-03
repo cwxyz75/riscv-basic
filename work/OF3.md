@@ -27,8 +27,10 @@ that was convenience.)
 **Shape.** `port_queue(port, key, payload)`: a fixed-size payload (32 bytes, as Zircon's) and the caller's `key`; the `port_wait_many`
 record grows (a `type`: signal or user, the payload; a versioned record, OD258). Rights: a port right to queue (WRITE or a
 per-kind one: the engineer chooses and records it). **Memory:** the packet is allocated and charged **at `port_queue`**, never at
-wait, so blocking never allocates (class N): charged like a binding is (kernel bytes to the port's job and the system-wide budget;
-QUOTA or NO_MEMORY, nothing changes on an error), and credited when taken or when the port dies. A packet in a port that is
+wait, so blocking never allocates (class N): charged **to the port's job**, as a channel message is charged to the peer's job (SYSCALLS, `channel_write`: QUOTA when the peer's job is at its
+queued-data limit) and as a binding is (kernel bytes and the system-wide budget; QUOTA or NO_MEMORY, nothing changes on an error). Say plainly in
+SYSCALLS that the right to queue is the right to spend the port's job's quota: the handle `port_create` returns has it, and a duplicate given to a
+sender should carry it only when that is meant, and credited when taken or when the port dies. A packet in a port that is
 destroyed is freed with it. User packets and ready bindings are one **first-come order**: `port_wait_many` gives the oldest first.
 
 ### 2. The ready list (was T220)
@@ -42,7 +44,7 @@ stands in for; the poll takes the head, the commit reads the list's length. The 
 starves) must be shown to hold for first-come order (a binding that stays ready is re-queued behind the others, as a level trigger
 should be) before the rotation goes.
 
-### 3. WRITABLE means room for a maximum-size message (was T28)
+### 3. WRITABLE means room for a maximum-size message (was T28; `Q-OBJ` D3: the peer's queue only, not its job's quota)
 
 **Today** a channel's WRITABLE means "room for some message", so a 32 KiB reply to a client whose queue holds 230 KiB is refused with
 SHOULD_WAIT while WRITABLE is set; every service on `rt::service` (memfsd, launcher, devmgr, blkd) holds the reply and **polls on a
