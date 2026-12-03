@@ -189,7 +189,9 @@ trimmed slot keeps its tables and gives its pages back, and the formula is the m
 (`debug_stat` 244 is that count, 246 the oracle from user mode, which `kernel_stack_slots_are_trimmed_when_idle` reads after a trim).
 
 **The harness can see a failure.** `make os-boot-test-fail-demo` boots a kernel built with a deliberate fault and
-requires the harness to fail it; CI runs it when the harness or the Makefile changed.
+requires the harness to fail it; CI runs it when the harness or the Makefile changed. It runs the fast kernel-only boot (`OS_SHARD=k OS_KFAST=1`, one hart):
+the deliberate failure is a kernel test, and the unoptimised kernel takes minutes over the stress and swap tests (shard b, and the `slow` Kernel tests),
+which is more silence than the stall limit allows.
 
 ## Measuring
 
