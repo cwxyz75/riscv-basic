@@ -1302,23 +1302,36 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     let (mut ok, mut need, mut no_memory) = resolve_user_fault_once(va, access);
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
     if no_memory
-        && super::calls::reclaim_pass(
-            kcore::reclaim::IDLE_BATCH,
-            kcore::reclaim::PASS_MAX_STEPS,
-            true,
-        ) > 0
+        && without_bkl(|| {
+            super::calls::reclaim_pass(
+                kcore::reclaim::IDLE_BATCH,
+                kcore::reclaim::PASS_MAX_STEPS,
+                true,
+            )
+        }) > 0
     {
         (ok, need, no_memory) = resolve_user_fault_once(va, access);
     }
     // (T324, OD254: committed memory is always there to be had. With swap attached, a thread that finds no frame has pages written out and waits for one to
     // be freed; the page it needs is the next to be found, or the area died and the access fails as it did)
     let mut tries = 0u32;
-    while no_memory && tries < super::calls::SWAP_RETRIES && super::calls::swap_make_room(1, false)
+    while no_memory
+        && tries < super::calls::SWAP_RETRIES
+        && without_bkl(|| super::calls::swap_make_room(1, false))
     {
         tries = tries.saturating_add(1);
         (ok, need, no_memory) = resolve_user_fault_once(va, access);
     }
     (ok, need)
+}
+
+/// Run `f` with the big kernel lock released however deeply this hart holds it (a page fault runs under it, a call does not): the reclaim and swap passes and
+/// the wait for room take their own sections and may switch threads, and so are entered with nothing held (the lock is taken again to the same depth after).
+fn without_bkl<R>(f: impl FnOnce() -> R) -> R {
+    let depth = crate::bkl::release_all();
+    let r = f();
+    crate::bkl::reacquire(depth);
+    r
 }
 
 /// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and whether it failed for want of memory.
