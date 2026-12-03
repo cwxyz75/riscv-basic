@@ -1104,6 +1104,14 @@ fn reschedule() {
     // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
     // incoming thread's `switch_done`, so no other hart can wake-and-run it, pull it or reap it before its context is saved.
     let depth = crate::bkl::release_all();
+    // (AC6: the window counts of this thread's call stay with the thread, on its stack, as its lock depth does; the hart starts the next thread at 0)
+    let windows = {
+        let me = crate::percpu::this();
+        (
+            me.call_windows.swap(0, Ordering::Relaxed),
+            me.last_call_windows.swap(0, Ordering::Relaxed),
+        )
+    };
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
@@ -1112,6 +1120,11 @@ fn reschedule() {
     unsafe { crate::arch::switch(old, new) };
     // (resumed: on whichever hart now runs this thread, the switch that brought it here has finished saving the one before)
     switch_done();
+    {
+        let me = crate::percpu::this();
+        me.call_windows.store(windows.0, Ordering::Relaxed);
+        me.last_call_windows.store(windows.1, Ordering::Relaxed);
+    }
     crate::bkl::reacquire(depth);
     reap_prev();
     crate::latency::switch_in();

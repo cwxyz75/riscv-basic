@@ -22,7 +22,7 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
-        VmoError::Busy | VmoError::NeedPager => Status::ShouldWait,
+        VmoError::Busy | VmoError::NeedPager => Status::Retry,
         _ => Status::InvalidArgs,
     }
 }
@@ -267,7 +267,12 @@ pub fn pager_fail<M: PhysMem>(
     let status = i32::try_from(a[4] as i64)
         .ok()
         .and_then(Status::from_code)
-        .filter(|s| !matches!(s, Status::Ok | Status::ShouldWait | Status::Interrupted))
+        .filter(|s| {
+            !matches!(
+                s,
+                Status::Ok | Status::ShouldWait | Status::Retry | Status::Interrupted
+            )
+        })
         .ok_or(Status::InvalidArgs)?;
     us.pagers.fail(pager, vmo, first, count, status);
     Ok(())

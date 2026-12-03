@@ -327,6 +327,8 @@ pub fn stream_read(h: u64, buf: &mut [u8]) -> Result<usize, c_int> {
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
+            // (AC6: nothing was taken: call again now)
+            Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
                 if let Wait::Interrupted = wait_any(
                     &[(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED)],
@@ -358,6 +360,8 @@ pub fn stream_write(h: u64, data: &[u8]) -> Result<usize, c_int> {
                 sigpipe();
                 return Err(32);
             }
+            // (AC6: nothing was written: call again now)
+            Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
                 if let Wait::Interrupted =
                     wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true)

@@ -503,7 +503,8 @@ pub unsafe extern "C" fn fseeko(f: *mut c_void, off: i64, whence: c_int) -> c_in
 ///   the kernel replaces at once (`TOO_BIG`: more than 64 mappings in it) is replaced in parts, each of them atomic; a refusal of a later part
 ///   leaves the earlier parts replaced (POSIX allows it of a failed `MAP_FIXED`), and the table records them.
 /// - **`EAGAIN`**: a call on a range another thread of the process keeps replacing, unmapping or protecting is tried again a bounded number of
-///   times (the kernel's SHOULD_WAIT), then refused with `EAGAIN`; nothing changed.
+///   times (the kernel's RETRY, AC6), then refused with `EAGAIN`; nothing changed. A map, a commit or a child of a VMO that a decommit or shrink
+///   keeps busy is tried again the same way.
 const PAGE: usize = 4096;
 
 /// The most `vmo_commit` takes in one call (`SYSCALLS.md`: larger is TOO_BIG).
@@ -581,23 +582,23 @@ fn mem_errno(status: i32) -> c_int {
         Some(Status::NoMemory) | Some(Status::Quota) | Some(Status::TooBig) => 12,
         Some(Status::AccessDenied) => 13,
         Some(Status::InvalidArgs) => 22,
-        Some(Status::ShouldWait) => 11, // (EAGAIN: `again` gave up)
+        Some(Status::Retry) => 11, // (EAGAIN: `again` gave up, AC6)
         _ => 12,
     }
 }
 
-/// How many times `again` makes a call the kernel answers SHOULD_WAIT.
+/// How many times `again` makes a call the kernel answers RETRY.
 const AGAIN_TRIES: u32 = 256;
 
-/// A call made again while the kernel answers SHOULD_WAIT (a range another thread is replacing, T306: that call ends soon), at most `AGAIN_TRIES`
-/// times with a yield between; then the SHOULD_WAIT is the answer (`EAGAIN`: the program's own threads keep the range busy).
+/// A call made again while the kernel answers RETRY (nothing changed: a range another thread is replacing, T306, or a VMO a decommit keeps busy; that
+/// call ends soon; AC6), at most `AGAIN_TRIES` times with a yield between; then the RETRY is the answer (`EAGAIN`: the program's own threads keep the
+/// range busy).
 fn again(mut f: impl FnMut() -> rt::Ret) -> rt::Ret {
     let mut tries = 1;
     loop {
         let r = f();
         if tries >= AGAIN_TRIES
-            || rt::abi::status::Status::from_code(r.status)
-                != Some(rt::abi::status::Status::ShouldWait)
+            || rt::abi::status::Status::from_code(r.status) != Some(rt::abi::status::Status::Retry)
         {
             return r;
         }
@@ -615,7 +616,7 @@ fn commit(vmo: u64, off: u64, len: u64) -> i32 {
     let mut done = 0;
     while done < len {
         let n = (len - done).min(COMMIT_CHUNK);
-        let r = rt::sys::vmo_commit(vmo, off + done, n);
+        let r = again(|| rt::sys::vmo_commit(vmo, off + done, n));
         if r.status != 0 {
             if done > 0 {
                 again(|| rt::sys::vmo_decommit(vmo, off, done));
@@ -825,14 +826,16 @@ fn map_anon(
             Ok(addr)
         };
     }
-    let r = rt::sys::process_map(
-        me,
-        vmo.0,
-        0,
-        0,
-        size as u64,
-        pf | rt::abi::map_flags::ANYWHERE,
-    );
+    let r = again(|| {
+        rt::sys::process_map(
+            me,
+            vmo.0,
+            0,
+            0,
+            size as u64,
+            pf | rt::abi::map_flags::ANYWHERE,
+        )
+    });
     if r.status != 0 {
         return Err(mem_errno(r.status));
     }
@@ -926,13 +929,15 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = rt::sys::vmo_create_child(
-                h.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
-            );
+            let c = again(|| {
+                rt::sys::vmo_create_child(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+                )
+            });
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -958,13 +963,15 @@ fn map_file(
                 return Err(mem_errno(d.status));
             }
             keep = Own(d.a1 as u64);
-            let c = rt::sys::vmo_create_child(
-                keep.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::child_flags::PRIVATE,
-            );
+            let c = again(|| {
+                rt::sys::vmo_create_child(
+                    keep.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE,
+                )
+            });
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -1059,7 +1066,9 @@ fn map_file(
                 return Err(mem_errno(st));
             }
         } else {
-            let r = rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE);
+            let r = again(|| {
+                rt::sys::process_map(me, hv.0, 0, 0, size as u64, rt::abi::map_flags::ANYWHERE)
+            });
             if r.status != 0 {
                 return Err(mem_errno(r.status));
             }
@@ -1072,14 +1081,16 @@ fn map_file(
     }
     // the file's part
     if avail == size && !fixed {
-        let r = rt::sys::process_map(
-            me,
-            fv.0,
-            0,
-            fvoff,
-            size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
-        );
+        let r = again(|| {
+            rt::sys::process_map(
+                me,
+                fv.0,
+                0,
+                fvoff,
+                size as u64,
+                pf | rt::abi::map_flags::ANYWHERE,
+            )
+        });
         if r.status != 0 {
             return Err(errno(r.status));
         }
@@ -1197,13 +1208,15 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
         let Some((mut gone, mut rel)) = cut_room(maps, a, b) else {
             return Err(12);
         };
-        let c = rt::sys::vmo_create_child(
-            p.src,
-            p.off + (a - p.base) as u64,
-            (b - a) as u64,
-            0,
-            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
-        );
+        let c = again(|| {
+            rt::sys::vmo_create_child(
+                p.src,
+                p.off + (a - p.base) as u64,
+                (b - a) as u64,
+                0,
+                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            )
+        });
         if c.status != 0 {
             return Err(mem_errno(c.status));
         }

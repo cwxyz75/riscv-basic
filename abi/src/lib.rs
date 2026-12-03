@@ -55,6 +55,10 @@ pub mod status {
         /// A call refused because the caller's job, or a job above it, is at one of its limits (OD188, KERNEL-V1-SPEC 4.7): the caller can
         /// free its own memory or ask for a larger limit. A machine with no memory to give (RAM, a system-wide backstop) is `NoMemory`.
         Quota = -15,
+        /// Nothing changed; call again now (AC6, KW1, OD261): a conflict the kernel did not wait out (a decommit, a shrink or a REPLACE under way on
+        /// the range or the VMO, a supply's source in motion, a restart limit reached, a page a pager owed that has arrived since the call began).
+        /// SHOULD_WAIT means only "would block".
+        Retry = -16,
     }
 
     impl Status {
@@ -80,6 +84,7 @@ pub mod status {
                 -13 => Status::BadSyscall,
                 -14 => Status::Interrupted,
                 -15 => Status::Quota,
+                -16 => Status::Retry,
                 _ => return None,
             })
         }
@@ -915,6 +920,13 @@ pub mod limits {
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
     /// Bytes buffered per socket endpoint.
     pub const SOCKET_BUFFER: usize = 65536;
+    /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
+    /// any device window the system drives maps at once. A larger range is TOO_BIG.
+    pub const MAX_PHYSICAL_PAGES: u64 = 16384;
+    /// The most slots (free ones included) the source's handle table may have for `process_clone_handles` (KW1, AC7): the copy walks every slot of the
+    /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
+    /// refused, as Linux's `fork` is when the descriptor table cannot be copied).
+    pub const CLONE_HANDLE_SLOTS: usize = 65536;
     /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
     pub const MAX_REGIONS: usize = 16384;
 }

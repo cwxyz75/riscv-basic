@@ -89,6 +89,8 @@ pub fn read() -> Result<Env, EnvError> {
             };
         }
         match r.status() {
+            // (AC6: nothing was taken: read again)
+            Some(Status::Retry) => {}
             Some(Status::ShouldWait) => {
                 let w = sys::object_wait(
                     BOOTSTRAP,

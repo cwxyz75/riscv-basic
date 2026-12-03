@@ -470,6 +470,8 @@ mod payer {
         pager: u64,
         source: u64,
         process2: u64,
+        /// The device windows `vmo_create_physical` is checked against (`WINDOWS`, or a larger table for a case that needs one).
+        pub windows: &'static [(u64, u64)],
     }
 
     /// The calls of the table, by name.
@@ -586,6 +588,7 @@ mod payer {
                 pager: 0,
                 source: 0,
                 process2: 0,
+                windows: &WINDOWS,
             };
             r.a_manage = r.job_handle(a, Rights::JOB);
             r.b_manage = r.job_handle(b, Rights::JOB);
@@ -680,6 +683,33 @@ mod payer {
             .unwrap();
         }
 
+        /// `vmo_create_physical(resource, pa, bytes, job)`, with the caller's resource.
+        pub fn physical(&mut self, pa: u64, bytes: u64, job: u64) -> Result<(), Status> {
+            let UserState { objs, procs, .. } = &mut self.us;
+            let p = procs.get_mut(&1).unwrap();
+            let cell = p.aspace.clone();
+            let mut c = Ctx {
+                objs,
+                handles: &mut p.handles,
+                job: self.a,
+                aspace: cell.held_mut(),
+                mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                faults: ksys::Faults::default(),
+                job_sched: &self.sched,
+                windows: self.windows,
+                defer_out: false,
+                deferred: None,
+            };
+            ksys::vmo_call(
+                nr::VMO_CREATE_PHYSICAL,
+                [self.resource, pa, bytes, job, 0, 0],
+                &mut c,
+            )
+            .expect("a call of the table")
+            .map(|_| ())
+            .map_err(|e| e.0)
+        }
+
         /// Run the call `name` with the job argument `job` (for `job_create` the parent; for `thread_spawn`, which has none, ignored: the target process is in B).
         pub fn run(&mut self, name: &str, job: u64) -> Result<(), Status> {
             let status = |r: Option<ksys::Reply>| {
@@ -751,7 +781,7 @@ mod payer {
                         ),
                         faults: ksys::Faults::default(),
                         job_sched: &self.sched,
-                        windows: &WINDOWS,
+                        windows: self.windows,
                         defer_out: false,
                         deferred: None,
                     };
@@ -968,4 +998,38 @@ fn a_thread_is_denied_by_its_process_s_job_and_charges_nothing() {
         r.used(r.b, Resource::Objects) >= 1,
         "the thread's object is charged there too"
     );
+}
+
+/// KW1 (AC7): a physical VMO's page index is built in the call, a page at a time, so the range is capped: more than `MAX_PHYSICAL_PAGES` pages is TOO_BIG,
+/// after the window check (a range outside every window is INVALID_ARGS however large) and before the creation policy and any charge.
+#[test]
+fn a_physical_vmo_over_its_page_limit_is_too_big_before_any_effect() {
+    const BIG: [(u64, u64); 1] = [(0x4000_0000, 0x8000_0000)];
+    let cap = abi::limits::MAX_PHYSICAL_PAGES;
+    let mut r = R::new(0, 0);
+    r.windows = &BIG;
+    let before = r.fingerprint();
+    assert_eq!(
+        r.physical(0x4000_0000, (cap + 1) * 4096, 0),
+        Err(Status::TooBig)
+    );
+    assert_eq!(r.fingerprint(), before, "nothing was charged or made");
+    assert_eq!(
+        r.physical(0x1000_0000, (cap + 1) * 4096, 0),
+        Err(Status::InvalidArgs),
+        "outside every window: the window first"
+    );
+    assert_eq!(
+        r.physical(0x4000_0000, cap * 4096, 0),
+        Ok(()),
+        "at the limit"
+    );
+    // (before the creation policy: a job that denies VMOs is told the size first)
+    let mut d = R::new(abi::deny::VMO, 0);
+    d.windows = &BIG;
+    assert_eq!(
+        d.physical(0x4000_0000, (cap + 1) * 4096, 0),
+        Err(Status::TooBig)
+    );
+    assert_eq!(d.physical(0x4000_0000, 4096, 0), Err(Status::AccessDenied));
 }

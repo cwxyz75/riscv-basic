@@ -184,9 +184,12 @@ impl ksys::Machine for KernelMachine {
         cfg!(feature = "fault-skip-cow-protect")
     }
     fn thread_cpu_ns(&self, tid: kcore::sched::Tid) -> u64 {
+        // (the list is in thread order, as `read_process` read the process's set: a search, not a walk, so the PROCESS topic's sum over its threads is
+        // not quadratic in them, KW1)
+        let at = self.cpu.partition_point(|(t, _)| *t < tid);
         self.cpu
-            .iter()
-            .find(|(t, _)| *t == tid)
+            .get(at)
+            .filter(|(t, _)| *t == tid)
             .map_or(0, |(_, ns)| *ns)
     }
     fn current_thread_cpu_ns(&self) -> u64 {
@@ -289,7 +292,7 @@ fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
             return Ok(());
         }
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::without(|| {});
+        irq::window();
     })();
     // (T317: a pager's VMO kept its dirty pages: the clean ones went, and the call says BAD_STATE)
     let kept = range_finish_call(call, r.is_ok());
@@ -369,7 +372,7 @@ fn reclaim_step() -> Option<u64> {
         return Some(0);
     }
     // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
-    // supply and a mapping of the VMO would answer SHOULD_WAIT until it ran again. The run is at most one batch of 64 pages, as a decommit's)
+    // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
     Some(locked_state(|s| reclaim_drop(s, &step)))
 }
 
@@ -436,7 +439,7 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             Some(n) => dropped = dropped.saturating_add(n),
         }
         if switch && dropped < want && steps < max_steps {
-            irq::without(|| {});
+            irq::window();
         }
     }
     dropped
@@ -518,7 +521,7 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             Some(n) => staged = staged.saturating_add(n),
         }
         if switch && staged < want && steps < max_steps {
-            irq::without(|| {});
+            irq::window();
         }
     }
     staged
@@ -624,7 +627,7 @@ pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
             Ok(Err(e)) | Err(e) => return give_back(e),
         }
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::without(|| {});
+        irq::window();
     }
     match large_section(true, |ctx| ksys::vmo_create_large_finish(ctx, make)) {
         Ok(r) => r,
@@ -649,7 +652,7 @@ fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
             Attempt::Again => {}
         }
     }
-    bad(Status::ShouldWait)
+    bad(Status::Retry)
 }
 
 /// One section of a replacement (T306) under the locks it needs: `all` takes every address space (`AsLocks::all`: the handles name the target), else
@@ -724,7 +727,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
         }) {
             Ok(true) => {}
             Ok(false) => {
-                irq::without(|| {}); // (the switch point between two batches)
+                irq::window(); // (the switch point between two batches)
                 continue;
             }
             Err(e) => break Err(e),
@@ -733,7 +736,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
             Ok(ksys::process_replace_end(ctx, &a, &call))
         }) {
             Ok(Some(r)) => break r,
-            Ok(None) => irq::without(|| {}), // (a page came back: clear again)
+            Ok(None) => irq::window(), // (a page came back: clear again)
             Err(e) => break Err(e),
         }
     };
@@ -781,7 +784,7 @@ fn map_build(plan: &mut ksys::TablePlan) -> Result<(), Status> {
         if locked_state(|s| map_slice(s, plan, false))? {
             return Ok(());
         }
-        irq::without(|| {});
+        irq::window();
     }
 }
 
@@ -879,7 +882,7 @@ fn map_slice_in(
 #[inline(never)]
 fn map_undo(plan: &mut ksys::TablePlan) {
     while !locked_state(|s| map_slice(s, plan, true)).unwrap_or(true) {
-        irq::without(|| {});
+        irq::window();
     }
 }
 
@@ -978,12 +981,12 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
     };
     let finish = || {
         while part(true) == Ok(false) {
-            irq::without(|| {});
+            irq::window();
         }
     };
     let mut r = part(false);
     while r == Ok(false) {
-        irq::without(|| {});
+        irq::window();
         r = part(false);
     }
     match r {
@@ -1045,7 +1048,7 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
     };
     let mut r = part(&mut call, false);
     while r == Ok(false) {
-        irq::without(|| {});
+        irq::window();
         r = part(&mut call, false);
     }
     match r {
@@ -2000,6 +2003,8 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         after = pid;
         // (each kill allocates nothing: T257)
         request_kill(pid, code);
+        // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)
+        irq::window();
     }
     if me_inside {
         exit_process(code);

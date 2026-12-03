@@ -607,6 +607,10 @@ pub fn audit() -> Result<(), u64> {
             return Err(4); // (no still moment: not an identity that fails)
         }
         core::hint::spin_loop();
+        // (KW1: `debug_stat` 230 waits for a still moment with a preemption point between two readings; a caller inside a critical section cannot)
+        if !crate::bkl::holds() {
+            crate::irq::window();
+        }
     };
     match check(&t) {
         Ok(()) => Ok(()),

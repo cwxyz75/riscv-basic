@@ -2716,7 +2716,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     ] {
         assert_eq!(
             proc_call(n, args, &mut c).expect("handled").unwrap_err().0,
-            Status::ShouldWait,
+            Status::Retry,
             "call {n} {args:x?}"
         );
     }
@@ -2989,6 +2989,83 @@ fn process_clone_handles_refusals_in_order_and_a_refused_clone_leaves_the_target
     assert_eq!(
         w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
         Status::BadState
+    );
+    nothing_yet(&w);
+}
+
+/// KW1 (AC7): the copy walks every slot of the source in one section, so a source table of more than `CLONE_HANDLE_SLOTS` slots is TOO_BIG, after the
+/// handle, right, job and state checks and before any charge or reference; a table of exactly that many is copied.
+#[test]
+fn process_clone_handles_refuses_a_source_table_over_its_slot_limit_before_any_effect() {
+    let (mut w, _) = world();
+    // (a source table that may grow past the limit: `world`'s holds 64)
+    w.procs.get_mut(&1).unwrap().handles =
+        kcore::fbox::FBox::try_new(HandleTable::new(kcore::handle::MAX_SLOTS))
+            .ok()
+            .expect("a handle table");
+    let ph = w.handle_to(2);
+    let ph1 = w.handle_to(1);
+    let cap = abi::limits::CLONE_HANDLE_SLOTS;
+    let e = event(&mut w);
+    let nothing_yet =
+        |w: &W| assert!(w.procs[&2].handles.is_empty() && w.procs[&2].handles.charged() == 0);
+    // fill the source's table to the limit (the slots are what the copy walks: a duplicate each)
+    while w.procs[&1].handles.slot_count() < cap {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles.duplicate(&mut w.objs, e, Rights::SAME).unwrap();
+    }
+    assert_eq!(w.procs[&1].handles.slot_count(), cap);
+    // one slot more: refused, and nothing changed (no reference taken, nothing charged, the target as it was)
+    let extra = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles.duplicate(&mut w.objs, e, Rights::SAME).unwrap()
+    };
+    let refs = w
+        .objs
+        .refs(w.procs[&1].handles.get(e).unwrap().obj)
+        .unwrap();
+    let kb = w
+        .jobs
+        .usage(JobId::ROOT)
+        .unwrap()
+        .get(Resource::KernelBytes);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::TooBig
+    );
+    assert_eq!(
+        w.objs
+            .refs(w.procs[&1].handles.get(e).unwrap().obj)
+            .unwrap(),
+        refs
+    );
+    assert_eq!(
+        w.jobs
+            .usage(JobId::ROOT)
+            .unwrap()
+            .get(Resource::KernelBytes),
+        kb
+    );
+    nothing_yet(&w);
+    // (the order: a refusal of the handles or the state comes first)
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::BadState,
+        "an ended target before the size"
+    );
+    w.procs.get_mut(&2).unwrap().exit_code = None;
+    // a table that went back under the limit is not: the slots are what is counted, and a closed slot stays a slot
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, extra)
+        .unwrap();
+    assert_eq!(
+        w.err(nr::PROCESS_CLONE_HANDLES, [ph1, ph, 0, 0, 0, 0]),
+        Status::TooBig,
+        "a free slot is walked too"
     );
     nothing_yet(&w);
 }

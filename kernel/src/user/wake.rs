@@ -275,43 +275,51 @@ pub fn end_process(pid: u64, code: i32) {
 /// Wake every blocked thread of process `pid` by id (a kill must reach sleepers that are on no
 /// queue: futex sleepers).
 pub(super) fn wake_threads_of(pid: u64) {
-    crate::bkl::ensure(|| wake_threads_of_held(pid));
-}
-
-fn wake_threads_of_held(pid: u64) {
     // (the process's own set of live threads: not a walk of every thread in the system, T191). Sixteen at a time into an array, from the thread
-    // after the last one woken: no list is made, so a kill cannot be refused for want of memory (T248); what is left in class N is the wake
+    // after the last one woken (found by a search of the set, not a walk from its start: KW1): no list is made, so a kill cannot be refused for want of
+    // memory (T248); what is left in class N is the wake. A caller that holds no lock has each batch in a section of its own, with a preemption point
+    // between them (KW1, AC7: a kill of a process of thousands of threads is not one hold); a thread made meanwhile sees the kill's mark, set before.
     const BATCH: usize = 16;
+    let sliced = !crate::bkl::holds();
     let mut after = 0;
     loop {
-        let (batch, n) = with_state(|s| {
-            let mut batch = [0; BATCH];
-            let mut n: usize = 0;
-            if let Some(p) = s.procs.get(&pid) {
-                for (slot, &t) in batch
-                    .iter_mut()
-                    .zip(p.live_tids.iter().skip_while(|&&t| t <= after))
-                {
-                    *slot = t;
-                    n = n.saturating_add(1);
+        let (batch, n) = crate::bkl::ensure(|| {
+            with_state(|s| {
+                let mut batch = [0; BATCH];
+                let mut n: usize = 0;
+                if let Some(p) = s.procs.get(&pid) {
+                    for (slot, &t) in batch.iter_mut().zip(p.live_tids.range((
+                        core::ops::Bound::Excluded(after),
+                        core::ops::Bound::Unbounded,
+                    ))) {
+                        *slot = t;
+                        n = n.saturating_add(1);
+                    }
                 }
-            }
-            (batch, n)
+                (batch, n)
+            })
         });
         if n == 0 {
             return;
         }
         let woken: &[Tid] = batch.get(..n).unwrap_or(&[]);
         after = woken.last().copied().unwrap_or(after);
-        crate::heap::nofail(|| thread::wake_many(woken));
+        crate::bkl::ensure(|| crate::heap::nofail(|| thread::wake_many(woken)));
+        if sliced && n == BATCH {
+            irq::window();
+        }
     }
 }
 
 pub(super) fn request_kill(pid: u64, code: i32) {
-    crate::bkl::ensure(|| request_kill_held(pid, code));
+    // (the mark and the teardown in a section; the wakes of a running process's threads after it, sliced when the caller holds no lock: KW1)
+    if crate::bkl::ensure(|| request_kill_held(pid, code)) {
+        wake_threads_of(pid);
+    }
 }
 
-fn request_kill_held(pid: u64, code: i32) {
+/// The kill's section: the mark, and the teardown of a process that never started. True when the threads of a running process are to be woken.
+fn request_kill_held(pid: u64, code: i32) -> bool {
     let direct = with_state(|s| {
         let r = match s.procs.get_mut(&pid) {
             Some(p) if p.state == ProcState::Created => {
@@ -347,11 +355,11 @@ fn request_kill_held(pid: u64, code: i32) {
             }
         });
     if deferred {
-        return;
+        return false;
     }
     if direct {
         teardown(pid);
-    } else {
-        wake_threads_of(pid);
+        return false;
     }
+    true
 }

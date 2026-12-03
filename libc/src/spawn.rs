@@ -182,6 +182,7 @@ fn status_errno(st: i32) -> c_int {
         s if s == ps::BAD_REQUEST => 22,
         s if s == ps::ABI_MISMATCH => 8, // ENOEXEC: built for another ABI than this kernel's, or no ABI note (AC1b)
         -5 | -15 => 12,                  // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
+        -16 => 11,                       // EAGAIN: RETRY from the kernel, nothing changed (AC6)
         _ => 5,
     }
 }

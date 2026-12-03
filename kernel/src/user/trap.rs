@@ -363,7 +363,7 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             let mut mem = crate::vmofam::Session::local();
             let done = ksys::deferred_copy(cell.held_mut(), &mut mem, d, at, n);
             // (a copy that stopped for a page a pager owes leaves its need in the slot, for `pager_after_call`; any other leaves the slot as it was)
-            if done == Err(Status::ShouldWait) {
+            if done == Err(Status::Retry) {
                 if let Some(need) = mem.take_need() {
                     drop(mem);
                     crate::vmofam::put_need(need);
@@ -503,6 +503,16 @@ fn backstop_stat(s: &UserState, which: u64) -> Option<u64> {
 fn debug_stat_call(a: [u64; 6]) -> Reply {
     if a[1] == 164 {
         return debug_phys_of(a);
+    }
+    // 300 (AC6, KW1): the `irq::window()` passes of the calling thread's last system call before this one (the suite's check that a sliced call takes its
+    // preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
+    // The handle is checked under the object lock as for every selector; the count is the thread's own (this call sets it only as it ends).
+    if a[1] == 300 {
+        let last = crate::percpu::this()
+            .last_call_windows
+            .load(Ordering::Relaxed);
+        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
+        return Ok((Some(last), None));
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
@@ -1234,11 +1244,19 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
         return;
     }
     frame.skip_trap_instruction(); // past the call instruction
+                                   // (AC6, KW1: the preemption points of this call are counted from here; `debug_stat` 300 reads the count of the call before)
+    crate::percpu::this()
+        .call_windows
+        .store(0, Ordering::Relaxed);
     syscall(frame);
     // (MM9) a kernel copy found a page of a pager's VMO missing: wait for it here, with no lock held
     pager_after_call(frame);
     // (MM8) a copy-on-write fault inside a kernel copy to or from user memory replaced translations this and other harts may cache
     super::calls::cow_sync();
+    // (AC6: the windows of the call that ends here, for `debug_stat` 300; the hart is the one the thread is on now, which carries its count)
+    let me = crate::percpu::this();
+    me.last_call_windows
+        .store(me.call_windows.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// A page fault from user mode: resolved in the process's address space, or waited for from its pager, or raised as an exception.
@@ -1493,6 +1511,8 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let mut tries = 0u32;
     while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
         tries = tries.saturating_add(1);
+        // (KW1: a preemption point between two tries, whatever the room-making in between waited for)
+        crate::irq::window();
         dispatch_call(frame, n, a);
     }
     if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
@@ -1710,10 +1730,12 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
         // feature)
         crate::chaos::point(crate::chaos::Point::CopyOut);
         // (OD161) the copy, then the commit; `None`: another read took what this one claimed, so it reads again (the next message, or
-        // the status an empty queue gives)
+        // the status an empty queue gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
+        // without one)
         if let Some(r) = finish_read(&d) {
             break r;
         }
+        crate::irq::window();
     };
     if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
         // (L22) a thread that read a `channel_call` request is lent its caller's priority, while the caller still waits for that reply
@@ -1748,8 +1770,16 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
                 crate::irq::window();
             }
-            // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise)
-            locked_state(ksys::exception::reap_closed_job_channels);
+            // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
+            // bounded too (KW1), and what it leaves owed is paid the same way
+            if locked_state(|s| {
+                ksys::exception::reap_closed_job_channels(s);
+                s.objs.owed() > 0
+            }) {
+                while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
+                    crate::irq::window();
+                }
+            }
         }
         notify();
     }
@@ -1823,6 +1853,7 @@ fn sweep_before_create(n: usize) {
         }) {
             break;
         }
+        crate::irq::window(); // (KW1: a preemption point between two slices, as below)
     }
     // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
     while locked_state(|s| {

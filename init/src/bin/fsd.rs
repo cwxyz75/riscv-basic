@@ -83,19 +83,20 @@ struct Kernel {
     vmos: alloc::collections::BTreeMap<NodeId, u64>,
 }
 
-/// A call that may answer `SHOULD_WAIT` ("a decommit or shrink of the VMO is under way, nothing changed, try again") is tried again.
+/// A call that may answer `RETRY` ("a decommit or shrink of the VMO is under way, or a supply's source is in motion: nothing changed, call again", AC6) is
+/// tried again.
 fn retry(mut call: impl FnMut() -> rt::Ret) -> Result<rt::Ret, PagerError> {
     for _ in 0..1000 {
         let r = call();
         if r.status == 0 {
             return Ok(r);
         }
-        if r.status != Status::ShouldWait.code() {
+        if r.status != Status::Retry.code() {
             return Err(PagerError(r.status));
         }
         sys::thread_yield();
     }
-    Err(PagerError(Status::ShouldWait.code()))
+    Err(PagerError(Status::Retry.code()))
 }
 
 impl Pages for Kernel {
@@ -136,7 +137,10 @@ impl Pages for Kernel {
     fn fail(&mut self, node: NodeId, page: u64, status: i32) {
         if let Some(&vmo) = self.vmos.get(&node) {
             // (a status the kernel does not take for a failure is a failure of the I/O)
-            let st = if status < 0 && status != Status::ShouldWait.code() {
+            let st = if status < 0
+                && status != Status::ShouldWait.code()
+                && status != Status::Retry.code()
+            {
                 status
             } else {
                 status::IO_ERROR

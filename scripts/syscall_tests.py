@@ -38,7 +38,8 @@ def doc_pairs():
         # the error sentences: from "Errors" to the end of the paragraph
         for para in re.split(r"\n\n", body):
             for m in re.finditer(r"[Ee]rrors?[^\n]*(?:\n(?!\n)[^\n]*)*", para):
-                for st in re.findall(r"\b([A-Z][A-Z_]+[A-Z])\b", m.group(0)):
+                # (a constant named by its module, `exception::RETRY`, is not a status: the resume mode shares the status's name, AC6)
+                for st in re.findall(r"(?<!::)\b([A-Z][A-Z_]+[A-Z])\b", m.group(0)):
                     if st in names:
                         for c in calls:
                             pairs.append((c, st))

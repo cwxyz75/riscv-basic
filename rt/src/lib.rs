@@ -883,7 +883,8 @@ pub mod sys {
         syscall(RESOURCE_DTB, [resource as usize, 0, 0, 0, 0, 0])
     }
     /// Sleep if the 32-bit word at `addr` still equals `expected`; `deadline` is an absolute time in milliseconds on the `clock_get`
-    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT.
+    /// clock (0: poll, `u64::MAX`: forever). OK when woken, SHOULD_WAIT if the word differed, TIMED_OUT; RETRY when the word was in a page a pager owed
+    /// (the kernel waited for it: look at the word again, AC6).
     pub fn futex_wait(addr: *const u32, expected: u32, deadline: u64) -> Ret {
         futex_wait_ns(addr, expected, deadline_ns(deadline))
     }

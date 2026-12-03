@@ -134,6 +134,11 @@ pub struct PerHart {
     pub need_resched: AtomicBool,
     /// T206: this hart is inside `irq::window()` (a syscall's interrupts-on gap); a trap taken then only sets `need_resched` (never switches or grows the heap on the syscall's stack).
     pub syscall_window: AtomicBool,
+    /// AC6 (KW1): the `irq::window()` passes of the system call the running thread is in (reset as the call enters, `user::trap::user_syscall`),
+    /// and of the last call it finished (`debug_stat` 300). Both are the running thread's: `thread::reschedule` carries them on the thread's
+    /// stack across a switch, as it does the big lock's depth, so a thread that moves to another hart takes them along. Touched with interrupts off.
+    pub call_windows: AtomicU64,
+    pub last_call_windows: AtomicU64,
     /// The attention epoch (`user::ATTENTION`) this hart last saw at a return to user mode: a trap from user mode that finds it
     /// unchanged has no kill or stop to look for and needs no big lock (L12b).
     pub attention_seen: AtomicU64,
@@ -297,6 +302,8 @@ impl PerHart {
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),
             syscall_window: AtomicBool::new(false),
+            call_windows: AtomicU64::new(0),
+            last_call_windows: AtomicU64::new(0),
             attention_seen: AtomicU64::new(0),
             idle_wfi: AtomicU64::new(0),
             idle_suspend: AtomicU64::new(0),

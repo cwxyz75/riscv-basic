@@ -81,6 +81,9 @@ impl Clock {
                 core::ptr::null_mut(),
                 0,
             );
+            if rd.status == Status::Retry.code() {
+                continue; // (AC6: a page a pager owed arrived; nothing was taken: read again)
+            }
             if rd.status == Status::ShouldWait.code() {
                 if wait.a1 as u32 & signals::PEER_CLOSED != 0 {
                     return Err(ClockError::Closed);

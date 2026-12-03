@@ -46,7 +46,7 @@ const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
 struct SysVmos;
 
 fn store_status(status: i32) -> StoreError {
-    if status == Status::BadState.code() || status == Status::ShouldWait.code() {
+    if status == Status::BadState.code() || status == Status::Retry.code() {
         StoreError::Busy
     } else {
         StoreError::NoMemory

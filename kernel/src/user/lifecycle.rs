@@ -332,7 +332,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
             let done = process.handles.drain_some(&mut s.objs, TEARDOWN_HANDLES);
             if done {
                 if let Some(end) = process.kernel_end.take() {
-                    let _ = s.ktable.close(&mut s.objs, end);
+                    let _ = s.ktable.close_bounded(&mut s.objs, end);
                 }
                 // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
                 // for a process whose creator has closed its handle: OD158 (5))
@@ -340,10 +340,10 @@ pub(super) fn teardown_objects(process: &mut Process) {
                     .obj
                     .and_then(|o| ipc::process_take_kernel_hold(&mut s.objs, o))
                 {
-                    let _ = s.ktable.close(&mut s.objs, h);
+                    let _ = s.ktable.close_bounded(&mut s.objs, h);
                 }
                 if let Some(end) = process.exc_channel.take() {
-                    let _ = s.ktable.close(&mut s.objs, end);
+                    let _ = s.ktable.close_bounded(&mut s.objs, end);
                 }
                 // (the process's handles were drained: a job exception channel it held the user end of is reaped now)
                 ksys::exception::reap_closed_job_channels(s);
@@ -554,13 +554,13 @@ fn teardown_vmos(process: &mut Process) {
                 None => break,
             },
         };
-        irq::without(|| {}); // a switch point (X4)
+        irq::window(); // a preemption point (X4, KW1)
         let pages = teardown_vmo_pages(id);
         let mut first = 0;
         while first < pages {
             teardown_vmo_chunk(id, first, TEARDOWN_CHUNK.min(pages.saturating_sub(first)));
             first = first.saturating_add(TEARDOWN_CHUNK);
-            irq::without(|| {});
+            irq::window();
         }
         teardown_vmo_release(id);
     }
