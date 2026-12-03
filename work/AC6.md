@@ -77,10 +77,11 @@ its bound.
     ~785, ~1001, IOMMU-SPEC ~527, NET-SPEC ~473-475.
   - Read each again. Append the amendment only to a spec that does describe a restart, and say in the PR which, if any, needed it.
 
-**Spec text not yet approved (do not edit; the manager asks the owner).**
-- KERNEL-V1-SPEC lists statuses in its amendments (QUOTA, 2026-11-29) and has no rule on work per call. Adding RETRY and KW1 to the
-  kernel's contract there would need a dated amendment the approval does not cover. SYSCALLS and INVARIANTS (reference docs)
-  carry both in the meantime.
+- **Also approved (owner, 2026-12-03), appended as a dated amendment in this PR:** KERNEL-V1-SPEC records the status RETRY (-16,
+  "nothing changed; call again now"; SHOULD_WAIT only "would block"), as its 2026-11-29 amendment recorded QUOTA, and the rule
+  KW1 (bounded work between preemption points, or restartable at defined points).
+- SYSCALLS.md "Design principles": P8's status line becomes "holds" once AC7 is done; this PR marks it "holds except the calls
+  listed in AC7", if any.
 
 **Risk.** A status change on paths `rt` and libc loop on: a missed loop turns a transient conflict into an error. The audit is
 reading, not running. Invariants: X7, SW1, C3b, H7 (RETRY on a read keeps OD161's "nothing taken").

@@ -7,7 +7,7 @@ horizon: near
 complexity: H
 change_risk: M
 epic: abi-coherence
-blocked_by: [AC1]
+blocked_by: [AC1b]
 refs: [AC0, OD159, T263, H3, OS-ARCHITECTURE, KERNEL-V1-SPEC, S4-SPEC, SCHED-SMP-SPEC, IOMMU-SPEC, S6-SPEC, docs/prompts/abi-coherence.md]
 ---
 
@@ -67,11 +67,9 @@ per-kind rights then cost no global bits, and a check cannot test a right of the
     `process_clone_handles` row ("MANAGE on both processes");
   - SCHED-SMP-SPEC `thread_spawn` ("Rights: MANAGE on `process`", around lines 1292-1293) and the table at line ~895;
   - IOMMU-SPEC and S6-SPEC wherever they name MANAGE on a process (thread, interrupt, resource and job MANAGE are unchanged);
-  - S4-SPEC line 39 (the KILL and MANAGE text, and "`process_self` handles do not" have KILL).
-
-**Spec text not yet approved (do not edit; the manager asks the owner).**
-- S4-SPEC line ~134 ("`MANAGE`, so the caller cannot map into or add threads to the child") names process MANAGE too. The
-  approval names line 39 only.
+  - S4-SPEC line 39 (the KILL and MANAGE text, and "`process_self` handles do not" have KILL) and line ~134 ("`MANAGE`, so the
+    caller cannot map into or add threads to the child").
+- SYSCALLS.md "Design principles": P3's status line becomes "holds".
 - OS-ARCHITECTURE 9 ("start, kill, and read/write memory are separate rights") already matches the split, so no change is needed.
 
 **Risk.** It renumbers what every program uses; a missed literal shows up as an ACCESS_DENIED at run time, which is why this PR gets a checkpoint smoke by hand

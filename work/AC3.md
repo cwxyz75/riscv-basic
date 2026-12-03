@@ -59,7 +59,9 @@ record keeps working.
     2026-11-25 amendment's list naming `sys_job_set_io_limits`, line ~600): both limits are fields of the job limits record, set by
     `job_create` and `job_set_limits`.
 
-**Spec text not yet approved.** None found. `process_start`'s signature is in no spec. T-SPEC line 93 names `job_set_limits`
+- SYSCALLS.md "Design principles": P6's status line becomes "holds".
+
+**Other spec text.** None found. `process_start`'s signature is in no spec. T-SPEC line 93 names `job_set_limits`
 without a signature and stays true.
 
 **Risk.** Every program start and thread creation goes through the new copy. The suite exercises both at every boot, so a mistake

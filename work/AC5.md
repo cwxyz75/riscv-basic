@@ -59,14 +59,13 @@ way AC3's records do.
 - **Approved spec amendment to append in this PR (owner-approved 2026-12-03), dated, at the end:** KERNEL-V1-SPEC 3.4. CPU time
   is readable for a thread, a process and a job through `object_get_info` (topics THREAD, PROCESS, JOB); `thread_info`, `process_info`
   and `job_info` are gone.
-
-**Spec text not yet approved (do not edit; the manager asks the owner).** These name the old calls:
-- SCHED-SMP-SPEC line ~815 ("readable by `job_info`"), line ~899 (join: "then `thread_info`"), and lines ~1019 and ~1327 (`job_info` selectors);
-- IOMMU-SPEC line ~400 and KERNEL-V1-SPEC's 2026-11-25 amendment line ~602 ("two `job_info` selectors");
-- NET-SPEC line ~617 (N3's check names `process_info`);
-- S9-SPEC lines ~264-265 and ~1075 (`job_info(client, 5)`).
-
-They need dated amendments naming the JOB, THREAD or PROCESS topic. The meaning is unchanged.
+- **Also approved (owner, 2026-12-03), appended as dated amendments in this PR, naming the JOB, THREAD or PROCESS topic of
+  `object_get_info` in place of the old calls:**
+  - SCHED-SMP-SPEC line ~815 ("readable by `job_info`"), line ~899 (join: "then `thread_info`"), and lines ~1019 and ~1327 (`job_info` selectors);
+  - IOMMU-SPEC line ~400 and KERNEL-V1-SPEC's 2026-11-25 amendment line ~602 ("two `job_info` selectors");
+  - NET-SPEC line ~617 (N3's check names `process_info`);
+  - S9-SPEC lines ~264-265 and ~1075 (`job_info(client, 5)`).
+- SYSCALLS.md "Design principles": P7's status line becomes "holds".
 
 **Risk.** Mostly mechanical. The risk is in the JOB topic's gathering under the ledger's lock (J-rows; read `settle` before it,
 as `job_info` does). Invariants: H5 (no identity: handle 0 is the caller's own thread only), J1 (reading charges nothing).

@@ -30,7 +30,7 @@ check against. This epic writes each rule down and makes the code follow it, bef
   - a removed call is deleted, with no NOT_SUPPORTED stub and no `RETIRED` entry;
   - numbers may be reused, and the table renumbered.
   - KERNEL-V1-SPEC 3.1's additive rule binds only from the freeze (AC1 appends the approved amendment).
-  - The two existing stubs (`vmo_create_dma`, `vmo_phys_addr`) go only if the owner approves the spec amendments AC1 lists.
+  - The two existing stubs (`vmo_create_dma`, `vmo_phys_addr`) go too, in AC1 (approved).
 - **Charging (Q2 (a)).** Every call that creates an object takes `job`, where 0 means the caller's own job (AC4).
 - **Policies (Q3 (a)).** A per-kind DENY mask in the limits record, monotone down the tree, refused with ACCESS_DENIED (AC4).
 - **`process_self` stays (Q4 (a)).** It is the stated self-reference exception to H5 (AC1).
@@ -46,6 +46,12 @@ check against. This epic writes each rule down and makes the code follow it, bef
 - **Restart status (Q8 (a)).** RETRY (-16) means "nothing changed, call again now"; SHOULD_WAIT means only "would block" (AC6).
 - **Enforcement (Q9 (a)).** A work class for every call, checked by `check_docs.py`. One suite test per sliced class counts the
   preemption points (a new `debug_stat` selector) and is mutation-checked. The latency-trace soak stays the owner's (AC6).
+- **The ABI version pair (owner, 2026-12-03, "Let's add it to AC1").**
+  - A program runs only on the exact major and a kernel minor at least its built minor. A minor is additive; anything else is a major.
+  - The pair is in an ELF note from one constant. The kernel's loader, `rt::spawn` and `rt_start` refuse a mismatch or a missing note.
+  - Planned as **AC1b**, AC1's second PR. Together they would be about 2000 lines mixing start-up authority with untrusted ELF
+    parsing. Its spec amendments (KERNEL-V1-SPEC 3.1, its line ~158, and the AB7 amendment's page description, ~553) are
+    approved.
 - **The planner's assumptions were accepted:**
   - the roots travel in the kernel's `rt` startup message;
   - one ABI bump per PR;
@@ -58,29 +64,31 @@ check against. This epic writes each rule down and makes the code follow it, bef
 ## Order, branches and pull requests
 
 `epic/abi-coherence` is cut from `main`. Each child is a feature branch cut from the epic, with its own PR into the epic, squash-merged
-on the feature gate. The order is linear: AC1, AC2, AC3, AC4, AC5, AC6, AC7. Every child touches `abi/`, `rt::sys`, the suite,
+on the feature gate. The order is linear: AC1, AC1b, AC2, AC3, AC4, AC5, AC6, AC7. Every child touches `abi/`, `rt::sys`, the suite,
 `abi_conformance.rs`, `syscall-tests.tsv` and SYSCALLS.md, so they do not run side by side.
 
-**Checkpoint smokes**, started by the manager by hand (`gh workflow run ci.yml --ref epic/abi-coherence`) after **AC1** (the boot
-path of every kernel-started program), **AC2** (the renumbered rights) and **AC4** (every create path's charge). Wait for each
+**Checkpoint smokes**, started by the manager by hand (`gh workflow run ci.yml --ref epic/abi-coherence`) after **AC1b** (the boot
+path of every kernel-started program, AC1, and every program's load, AC1b), **AC2** (the renumbered rights) and **AC4** (every create path's charge). Wait for each
 before the next child.
 
-The epic closes on its green smoke (TESTING rule 7). The manager runs `work.py done` for AC1 to AC7 and AC0 in the closing
+The epic closes on its green smoke (TESTING rule 7). The manager runs `work.py done` for AC1, AC1b, AC2 to AC7 and AC0 in the closing
 commit, then the epic merges into `main` with a merge commit.
 
 ## Rules every child follows
 
 - **The ABI version moves once per PR**, in `abi`, the data page and SYSCALLS.md's two mentions (AC1 fixes their drift: one
-  said 10, the other 11).
+  said 10, the other 11). From AC1b it is a major/minor pair from one constant (`abi::version`), carried by every program in an ELF
+  note. Before the freeze every breaking PR bumps the **major**; a minor bump is strictly additive.
 - **The contract docs change with the code, in place:** SYSCALLS.md, INVARIANTS.md, `syscall-tests.tsv` (regenerate with
   `scripts/syscall_tests.py --write`; every error listed has a test, or `UNTESTED` is a finding to fix) and `abi_conformance.rs`.
 - **One OD entry per child**, in `docs/records/decisions.md`, recording the owner's answer it builds and the engineer's choices
   within it (OD239: where the design is silent outside memory management, weigh Linux, the BSDs, NT, Mach and Zircon and say what
   was weighed).
-- **Spec amendments:** each child names the owner-approved dated amendments it appends (at the end of the spec, never in the
-  body) as acceptance items. Spec text a child finds that its approval does not cover is listed under "Spec text not yet approved".
-  The manager asks the owner before that child starts; if no approval has come, the child stops that part and asks (CLAUDE.md).
-  Never edit `docs/specs/` otherwise.
+- **Spec amendments:** every amendment the children carry is owner-approved (2026-12-03, "All approved"). Each child names
+  its amendments as acceptance items and appends them, dated, at the end of the spec, never in the body. Never edit `docs/specs/`
+  otherwise.
+- **The design principles** (P1 to P10, AC1; P10 is AC1b's): SYSCALLS.md "Design principles" and the KERNEL-V1-SPEC section 3 amendment. Read
+  them before any change. Each child sets its principle's status line to "holds" in its own PR.
 - **Where tests go** (TESTING rule 8): logic on the host (`kcore`, `ksys`), syscall behaviour in the suite and `abi-conformance`,
   nothing new in QEMU beyond the suite tests the children name. Each new test gets a mutation check once, by hand.
 

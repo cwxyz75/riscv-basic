@@ -63,11 +63,11 @@ told "no processes" or "no device domains" without counting.
   are charged to the job the creating call names (0: the caller's own), not always to the caller's job. A job's creation-policy
   mask can deny whole kinds of object to the job and every job below it.
 
-**Spec text not yet approved (do not edit; the manager asks the owner before this PR, or the PR stops that part).**
-- KERNEL-V1-SPEC 3.5 (the `pager_create() -> pager, channel` row) and 4.4 (line ~303, "`pager_create()` returns ...").
-- S6-SPEC 3 (`interrupt_create(resource, irq) -> handle`, line ~63) and lines ~57 and ~193 ("charged to the *caller's job*").
-- None of these is a contradiction in meaning: they name the old signatures and the caller's job. They need dated amendments
-  saying "and a `job` argument, as every creating call".
+- **Also approved (owner, 2026-12-03), appended as dated amendments in this PR:** KERNEL-V1-SPEC 3.5 (the
+  `pager_create() -> pager, channel` row) and 4.4 (line ~303, "`pager_create()` returns ..."); S6-SPEC 3
+  (`interrupt_create(resource, irq) -> handle`, line ~63) and lines ~57 and ~193 ("charged to the *caller's job*"). Each gains "and
+  a `job` argument, as every creating call; the named job is charged".
+- SYSCALLS.md "Design principles": P5's status line becomes "holds", and P4 states the job argument's position rule.
 
 **Risk.** It touches every create path's charge, which is why it gets the Fable review and a checkpoint smoke by hand after it merges. Invariants: J1, J3
 (a job is named by a handle the caller holds; 0 means only its own), J5, H5.
