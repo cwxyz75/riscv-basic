@@ -176,6 +176,8 @@ pub mod library {
     /// The library's own functions, which have no kernel number (`sys_clock_get`, `sys_port_wait`).
     static CLOCK_GET: AtomicUsize = AtomicUsize::new(0);
     static PORT_WAIT: AtomicUsize = AtomicUsize::new(0);
+    /// `sys_abi_version` (AC1b): the data page's major and minor, no kernel entry.
+    static ABI_VERSION: AtomicUsize = AtomicUsize::new(0);
     /// The base the kernel mapped the library at, and the data page's address.
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static DATA: AtomicUsize = AtomicUsize::new(0);
@@ -206,6 +208,8 @@ pub mod library {
                 CLOCK_GET.store(at, Ordering::Relaxed);
             } else if sym.name == "sys_port_wait" {
                 PORT_WAIT.store(at, Ordering::Relaxed);
+            } else if sym.name == "sys_abi_version" {
+                ABI_VERSION.store(at, Ordering::Relaxed);
             } else if sym.name.starts_with("sys_") {
                 if let Some(&(_, n)) = abi::syscall::TABLE
                     .iter()
@@ -246,6 +250,11 @@ pub mod library {
     /// `clock_get`: the library computes it from the data page, with no kernel entry (`a1` the nanoseconds since boot).
     pub fn clock_get() -> crate::Ret {
         crate::call(nonzero(CLOCK_GET.load(Ordering::Relaxed)), 0, [0; 6])
+    }
+
+    /// `abi_version`: the kernel's ABI major (`a1`) and minor (`a2`), read from the data page with no kernel entry (AC1b).
+    pub fn abi_version() -> crate::Ret {
+        crate::call(nonzero(ABI_VERSION.load(Ordering::Relaxed)), 0, [0; 6])
     }
 
     /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
@@ -1375,12 +1384,44 @@ _start:
 #[no_mangle]
 extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! {
     // (AB7: the system library first: no call can be made before its entry points are known)
-    let _ = library::init(library_base);
+    let have_library = library::init(library_base);
+    // (AC1b: keeps the program's ABI note in the link: the note is a static nothing else names, and an archive member that nothing references is not linked)
+    core::hint::black_box(&ABI_NOTE);
+    // The second line of P10, for a launcher that skipped the first (the kernel's loader and `rt::spawn` refuse a program that does not fit): this
+    // program was built for the pair compiled in below; the kernel says which it is. On a mismatch the program says so and ends before it runs.
+    if have_library {
+        let v = library::abi_version();
+        let running = (u32::try_from(v.a1), u32::try_from(v.a2));
+        let fits = matches!(running, (Ok(ma), Ok(mi)) if abi::version::compatible((abi::version::MAJOR, abi::version::MINOR), (ma, mi)));
+        if v.status != 0 || !fits {
+            // (a program prints only with a debug resource, which comes with its startup message, not yet read: the exit code is what a launcher sees)
+            println!(
+                "##PANIC user program: built for ABI {}.{}, the kernel is {}.{}",
+                abi::version::MAJOR,
+                abi::version::MINOR,
+                v.a1,
+                v.a2
+            );
+            sys::exit(EXIT_ABI_MISMATCH);
+        }
+    }
     START_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
 }
+
+/// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
+pub const EXIT_ABI_MISMATCH: i32 = -3003;
+
+/// The ABI note (AC1b, `abi::version`): the version pair this program was built against, as a standard ELF note in the section the linker scripts
+/// collect into a `PT_NOTE`. Every program links `rt`, so every program carries it; the kernel's loader and `rt::spawn` read it from the file.
+#[repr(C, align(4))]
+struct AbiNote([u8; abi::version::NOTE_BYTES]);
+
+#[used]
+#[link_section = ".note.sysabi"]
+static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
 static START_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 

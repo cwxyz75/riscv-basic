@@ -395,3 +395,138 @@ fn check_relocations(
     }
     Ok(out)
 }
+
+// ---- the ABI note (AC1b) ----
+
+/// Why [`abi_note`] has no version pair to give. Every one is a refusal: a program with no usable note is not one this tree built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteError {
+    /// Not an ELF64 little-endian file with a program header table inside it.
+    BadElf,
+    /// A `PT_NOTE` segment that is not entirely inside the file, or larger than [`MAX_NOTE_SEGMENT`].
+    BadSegment,
+    /// A note whose header, name, descriptor or padding does not fit its segment.
+    Malformed,
+    /// A note with the ABI owner and type whose descriptor is not eight bytes.
+    BadDesc,
+    /// Two notes with the ABI owner and type.
+    Duplicate,
+    /// No `PT_NOTE`, or none holds a note with the ABI owner and type.
+    Missing,
+}
+
+/// The largest `PT_NOTE` segment looked into: the program's own note is 28 bytes, so a segment of this size is already odd.
+pub const MAX_NOTE_SEGMENT: u64 = 64 * 1024;
+
+const PT_NOTE: u32 = 4;
+
+fn le16(b: &[u8]) -> Option<u16> {
+    Some(u16::from_le_bytes(*b.first_chunk::<2>()?))
+}
+fn le32(b: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(*b.first_chunk::<4>()?))
+}
+fn le64(b: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(*b.first_chunk::<8>()?))
+}
+/// The bytes needed after `n` to make a multiple of 4 (the padding of a note's name and descriptor).
+fn pad4(n: usize) -> usize {
+    n.wrapping_neg() & 3
+}
+
+/// The ABI version pair `(major, minor)` a program was built against, from its `.note.sysabi` note (`abi::version`, SYSCALLS.md "ABI"): the one
+/// note with the owner [`abi::version::NOTE_OWNER`], type [`abi::version::NOTE_TYPE`] and an eight-byte descriptor (two little-endian `u32`)
+/// in any `PT_NOTE` segment. Separate from [`parse`], so that a caller that wants no note (the system library's load) does not ask for one.
+/// Pure and panic-free on any input (INVARIANTS M7): the header, every `PT_NOTE` segment and every note in it are cut out of the file and the
+/// segment with `get` and `split_at_checked` (a size, the padding after the name and after the descriptor, all inside the segment), never indexed
+/// or added unchecked, and notes of other owners must be well formed too, since a malformed segment is not one to trust.
+pub fn abi_note(bytes: &[u8]) -> Result<(u32, u32), NoteError> {
+    let table = phdr_table(bytes).ok_or(NoteError::BadElf)?;
+    let mut found: Option<(u32, u32)> = None;
+    for ph in table.as_chunks::<PHDR>().0 {
+        if le32(ph) == Some(PT_NOTE) {
+            scan_notes(note_segment(bytes, ph)?, &mut found)?;
+        }
+    }
+    found.ok_or(NoteError::Missing)
+}
+
+/// Whether the program `bytes` may run on a kernel whose ABI version is `running` (major, minor): it has a note (see [`abi_note`]) and
+/// `abi::version::compatible` holds for the pair in it. A program with no usable note does not fit (AC1b: the strict answer). The one question
+/// the kernel's loader and `rt::spawn` ask.
+pub fn abi_fits(bytes: &[u8], running: (u32, u32)) -> bool {
+    abi_note(bytes).is_ok_and(|built| abi::version::compatible(built, running))
+}
+
+/// The program header table of an ELF64 little-endian file: `phnum` headers of `PHDR` bytes, all inside the file (`None` if the header is not one).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the kernel reads a program's note in the loader's start at boot or in a kernel test; user code reads it in `rt::spawn`; the lint counts every `?` temporary, the real frame is small)
+fn phdr_table(bytes: &[u8]) -> Option<&[u8]> {
+    let h = bytes.get(..EHDR)?;
+    if h.get(..4)? != b"\x7fELF" || *h.get(4)? != 2 || *h.get(5)? != 1 {
+        return None;
+    }
+    let phentsize = usize::from(le16(h.get(54..)?)?);
+    let phnum = usize::from(le16(h.get(56..)?)?);
+    if phentsize != PHDR || phnum > MAX_PHNUM {
+        return None;
+    }
+    let phoff = usize::try_from(le64(h.get(32..)?)?).ok()?;
+    bytes.get(phoff..)?.get(..phnum.checked_mul(PHDR)?)
+}
+
+/// The file bytes of the `PT_NOTE` program header `ph`: inside the file and at most [`MAX_NOTE_SEGMENT`].
+fn note_segment<'a>(bytes: &'a [u8], ph: &[u8]) -> Result<&'a [u8], NoteError> {
+    let (offset, filesz) = (ph.get(8..).and_then(le64), ph.get(32..).and_then(le64));
+    let (Some(offset), Some(filesz)) = (offset, filesz) else {
+        return Err(NoteError::BadElf);
+    };
+    if filesz > MAX_NOTE_SEGMENT {
+        return Err(NoteError::BadSegment);
+    }
+    let (Ok(offset), Ok(filesz)) = (usize::try_from(offset), usize::try_from(filesz)) else {
+        return Err(NoteError::BadSegment);
+    };
+    bytes
+        .get(offset..)
+        .and_then(|b| b.get(..filesz))
+        .ok_or(NoteError::BadSegment)
+}
+
+/// Every note of one `PT_NOTE` segment, `found` taking the ABI note (a second one, or one with a descriptor of the wrong size, is an error).
+fn scan_notes(mut seg: &[u8], found: &mut Option<(u32, u32)>) -> Result<(), NoteError> {
+    while !seg.is_empty() {
+        seg = one_note(seg, found)?;
+    }
+    Ok(())
+}
+
+/// The note at the start of `seg`: the rest of the segment after it. The 12-byte header, the name and the descriptor, each name and descriptor
+/// followed by its padding to 4, must all be inside the segment (the padding too: a note whose padding runs past the segment is malformed).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the kernel reads a program's note in the loader's start at boot or in a kernel test; user code reads it in `rt::spawn`; the lint counts every `?` temporary, the real frame is small)
+fn one_note<'a>(seg: &'a [u8], found: &mut Option<(u32, u32)>) -> Result<&'a [u8], NoteError> {
+    let bad = NoteError::Malformed;
+    let (head, rest) = seg.split_at_checked(12).ok_or(bad)?;
+    let (namesz, descsz, ty) = (
+        le32(head).ok_or(bad)? as usize,
+        head.get(4..).and_then(le32).ok_or(bad)? as usize,
+        head.get(8..).and_then(le32).ok_or(bad)?,
+    );
+    let (name, rest) = rest.split_at_checked(namesz).ok_or(bad)?;
+    let (_, rest) = rest.split_at_checked(pad4(namesz)).ok_or(bad)?;
+    let (desc, rest) = rest.split_at_checked(descsz).ok_or(bad)?;
+    let (_, rest) = rest.split_at_checked(pad4(descsz)).ok_or(bad)?;
+    if name == abi::version::NOTE_OWNER && ty == abi::version::NOTE_TYPE {
+        if descsz != abi::version::NOTE_DESC_BYTES {
+            return Err(NoteError::BadDesc);
+        }
+        if found.is_some() {
+            return Err(NoteError::Duplicate);
+        }
+        let pair = (le32(desc), desc.get(4..).and_then(le32));
+        let (Some(major), Some(minor)) = pair else {
+            return Err(bad);
+        };
+        *found = Some((major, minor));
+    }
+    Ok(rest)
+}

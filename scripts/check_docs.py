@@ -575,7 +575,7 @@ TRANSIENT = {
     "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
     "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
-    "kernel/src/user_tests.rs": (1, "the corrupt-program test's copy of the suite's image"),
+    "kernel/src/user_tests.rs": (2, "the corrupt-program test's copy of the suite's image, and the ABI-note test's copies of the crash image"),
 }
 
 

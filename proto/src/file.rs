@@ -212,6 +212,8 @@ pub mod status {
     /// The volume or store under the server has no room left (a full disk): the library says `ENOSPC`. `QUOTA` stays for an
     /// account's or a job's limit (`EDQUOT`).
     pub const NO_SPACE: i32 = -117;
+    /// The program to start was built for another ABI than the running kernel's, or carries no ABI note (AC1b, P10; the launcher): the library says `ENOEXEC`.
+    pub const ABI_MISMATCH: i32 = -118;
 }
 
 /// A request, borrowing its payload.

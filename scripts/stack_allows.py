@@ -66,6 +66,9 @@ BOOT = {
     ("kcore/src/frame.rs", "with_ranges"),
     ("kcore/src/elf.rs", "parse"),
     ("kcore/src/elf.rs", "check_relocations"),
+    # the ABI note (AC1b): read by the loader's `start_locked` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
+    ("kcore/src/elf.rs", "phdr_table"),
+    ("kcore/src/elf.rs", "one_note"),
     ("kcore/src/iodomain.rs", "new"),
     # the object registry: made once at boot by `UserState::new` (and by the host tests)
     ("kcore/src/object.rs", "new"),

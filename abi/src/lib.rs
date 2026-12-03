@@ -19,6 +19,7 @@
 /// The values of QEMU's test finisher (a SiFive test device; its address comes from the device tree): writing one ends the emulation with
 /// an exit status.
 pub mod arch;
+pub mod version;
 
 pub mod finisher {
     /// Write this to exit QEMU with status 0.

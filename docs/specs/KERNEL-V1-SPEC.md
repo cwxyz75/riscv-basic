@@ -741,3 +741,18 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
    - **P9** One readiness mechanism: an object's signal word, waited on with `object_wait` or a port; the only other blocking calls are the futex calls and
      `channel_call`.
    - **P10** Versioned by major and minor, a minor additive: a program runs only on the same major and a kernel minor at least the one it was built against.
+
+## Amendment 2026-12-03: the ABI version is a major and a minor; the data page holds both (abi-coherence AC1b; OD256) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03: "Let's add it to AC1" for the major/minor pair and the ELF note, covered by the approval of section 3.1's amendment, and "Yes, approve both" for the two page-description amendments below); an agent may not make or change an amendment to this document without such approval.**
+
+1. **Section 3.1, "`sys_abi_version()` returns a number that only grows."** is replaced by the major/minor rule: the ABI version is a pair. A program runs only if its
+   major **equals** the kernel's and the kernel's minor is **at least** the minor the program was built against. A minor bump is strictly additive (new calls, new
+   `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits); anything that changes or removes something is a major bump. A program carries the
+   pair it was built against in an ELF note (`.note.sysabi`, owner `SYSABI`, type 1, a descriptor of two little-endian `u32`, the major and the minor), and the kernel's loader,
+   the userspace launcher (`rt::spawn`) and the runtime's start-up refuse a program whose pair does not fit, and a program with no note. `sys_abi_version()` returns the major in
+   `a1` and the minor in `a2`. The system library carries no note: it is not a program.
+2. **Section 3.1, line "one read-only data page (ABI version, ...)":** the page holds the ABI **major and minor**.
+3. **The amendment of 2026-11-23 (AB7), "the page holds nine words (`libsys::page`): the ABI version, ...":** the page holds **ten** words: it gains a word, the ABI minor, beside
+   the ABI major (the word that was "the ABI version"), appended after the others (the layout belongs to the major).
+

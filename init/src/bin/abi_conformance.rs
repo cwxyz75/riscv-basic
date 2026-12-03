@@ -4,7 +4,7 @@
 //! number of checks that failed; each failure is one message on the bootstrap channel).
 //!
 //! What it checks: every call of the table has its function; each function (but the two that end the caller) answers a call made with nothing valid
-//! with a status the ABI defines and not `BAD_SYSCALL`; a number nothing defines is `BAD_SYSCALL`; `sys_abi_version` agrees with the data page; the
+//! with a status the ABI defines and not `BAD_SYSCALL`; a number nothing defines is `BAD_SYSCALL`; `sys_abi_version` agrees with the data page (its major in `a1` and minor in `a2`); the
 //! clock does not go back; a VMO, a channel and an event do what the reference says, with the errors it lists for a bad handle, a closed peer and a short buffer.
 #![no_std]
 #![no_main]
@@ -24,6 +24,15 @@ _start:
     j 1b
 "#
 );
+
+/// The ABI note (AC1b): this program has no `rt`, so it emits the note itself, from the same constants (`abi::version`), for the loaders that read it
+/// from the file (the build check of `kernel/build.rs` holds it to it too).
+#[repr(C, align(4))]
+struct AbiNote([u8; abi::version::NOTE_BYTES]);
+
+#[used]
+#[link_section = ".note.sysabi"]
+static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
 /// A word of writable data: the program's linker script starts the read-write segment on a page of its own only when there is something in it (a segment
 /// that shared a page with the read-only one would overlap it, and the loader refuses that).
@@ -219,11 +228,32 @@ fn run(lib: &Lib, r: &mut Report) {
         "an unassigned number is BAD_SYSCALL",
     );
     // the version
+    // (AC1b: `a1` the major and `a2` the minor, each the data page's word; and a program that runs at all fits the kernel it runs on)
     let v = lib.call("sys_abi_version", [0; 6]);
+    let page = lib.at("libsys_data").unwrap_or(0);
+    let words = if page == 0 {
+        (u64::MAX, u64::MAX)
+    } else {
+        // SAFETY: `libsys_data` is the data page the kernel mapped read-only after the library's text (a page, at least `WORDS * 8` bytes of it are the words).
+        unsafe {
+            (
+                core::ptr::read_volatile((page as *const u64).add(libsys::page::ABI_VERSION)),
+                core::ptr::read_volatile((page as *const u64).add(libsys::page::ABI_MINOR_WORD)),
+            )
+        }
+    };
     r.expect(
         lib,
-        v.status == 0 && v.a1 == libsys::page::ABI as usize,
-        "sys_abi_version is the data page's",
+        v.status == 0 && v.a1 as u64 == words.0 && v.a2 as u64 == words.1,
+        "sys_abi_version is the data page's major and minor",
+    );
+    r.expect(
+        lib,
+        abi::version::compatible(
+            (abi::version::MAJOR, abi::version::MINOR),
+            (v.a1 as u32, v.a2 as u32),
+        ),
+        "the version this program was built for fits the kernel's",
     );
     // the clock does not go back
     let (t1, t2) = (

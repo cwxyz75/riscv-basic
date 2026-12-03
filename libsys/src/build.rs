@@ -57,10 +57,11 @@ pub fn source() -> String {
         "    .globl sys_port_wait\n    .type sys_port_wait,@function\nsys_port_wait:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size sys_port_wait, .-sys_port_wait\n",
         many = abi::syscall::PORT_WAIT_MANY,
     ));
-    // AB9: the version of the ABI, read from the data page in user mode (no trap): `a0 = 0`, `a1 = version`. Features are probed by calling, not by this number
+    // AB9: the version of the ABI, read from the data page in user mode (no trap): `a0 = 0`, `a1 = major`, `a2 = minor` (AC1b). Features are probed by calling, not by this number
     s.push_str(&std::format!(
-        "    .globl sys_abi_version\n    .type sys_abi_version,@function\nsys_abi_version:\n    lla t0, .Ldata\n    ld a1, {off}(t0)\n    li a0, 0\n    ret\n    .size sys_abi_version, .-sys_abi_version\n",
+        "    .globl sys_abi_version\n    .type sys_abi_version,@function\nsys_abi_version:\n    lla t0, .Ldata\n    ld a1, {off}(t0)\n    ld a2, {minor}(t0)\n    li a0, 0\n    ret\n    .size sys_abi_version, .-sys_abi_version\n",
         off = page::ABI_VERSION * 8,
+        minor = page::ABI_MINOR_WORD * 8,
     ));
     // the raw entry: the number in a6, for a call this table does not name (the boot-time suite's bad-number tests)
     s.push_str("    .globl sys_raw\n    .type sys_raw,@function\nsys_raw:\n    mv a7, a6\n    ecall\n    ret\n    .size sys_raw, .-sys_raw\n");

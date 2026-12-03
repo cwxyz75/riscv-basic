@@ -195,6 +195,7 @@ impl Launcher {
                 // (`spawn` consumed the forwarded handles)
                 let st = match e {
                     SpawnError::BadElf => status::BAD_ELF,
+                    SpawnError::AbiMismatch => status::ABI_MISMATCH,
                     SpawnError::TooBig => abi::status::Status::TooBig.code(),
                     SpawnError::Sys(s) => s,
                 };

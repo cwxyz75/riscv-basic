@@ -402,6 +402,10 @@ fn close_all(hs: &[u64]) {
     }
 }
 
+/// What a start refused for its ABI says (AC1b): the text the user sees, and what the spawn service turns back into `ABI_MISMATCH`.
+const ABI_MISMATCH_MSG: &str =
+    "program was built for another ABI than this system's, or has no ABI note";
+
 fn host_err(e: i32) -> HostError {
     if e == proto::file::status::NOT_FOUND {
         HostError::NotFound
@@ -1218,6 +1222,10 @@ impl Os {
                 let st = match e {
                     HostError::NotFound => proto::file::status::NOT_FOUND,
                     HostError::Other(ref m) if m.starts_with("quota") => proto::file::status::QUOTA,
+                    // (the launcher refused a program built for another ABI: the requester's `posix_spawn` says ENOEXEC, AC1b)
+                    HostError::Other(ref m) if m.starts_with(ABI_MISMATCH_MSG) => {
+                        proto::file::status::ABI_MISMATCH
+                    }
                     _ => proto::file::status::UNAVAILABLE,
                 };
                 reply(st, 0, None);
@@ -1977,6 +1985,9 @@ impl Os {
                     b.close();
                 }
                 close_all(&forward);
+                if e == proto::file::status::ABI_MISMATCH {
+                    return Err(HostError::Other(String::from(ABI_MISMATCH_MSG)));
+                }
                 Err(HostError::Other(format!("could not start ({e})")))
             }
         }

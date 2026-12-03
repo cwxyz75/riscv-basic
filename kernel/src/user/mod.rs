@@ -477,6 +477,8 @@ pub enum LoadError {
     NoProgram,
     /// The kernel's top-level page-table slots changed since boot (new processes would not see them).
     KernelHalfChanged,
+    /// The program carries no ABI note, a malformed one, or one for another ABI than this kernel's (AC1b, `abi::version`).
+    Abi,
 }
 
 mod aslocks;

@@ -24,6 +24,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         return Err(LoadError::NoProgram);
     }
     let parsed = elf::parse(image).map_err(LoadError::Elf)?;
+    // (AC1b: a program runs only on the ABI it was built for, and one with no note was not built by this tree's rules; nothing is allocated yet)
+    if !elf::abi_fits(image, (abi::version::MAJOR, abi::version::MINOR)) {
+        return Err(LoadError::Abi);
+    }
     if !kmem::kernel_half_unchanged() {
         return Err(LoadError::KernelHalfChanged);
     }
