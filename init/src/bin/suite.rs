@@ -586,7 +586,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
                     next += 1;
                     // SAFETY: inside the child's mapping, writable.
                     unsafe { core::ptr::write_volatile(va as *mut u8, 3) };
-                    // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+                    // SAFETY: as above.
                     let b = unsafe { core::ptr::read_volatile(va as *const u8) };
                     ensure_eq!(b, 3, "the child sees its write");
                     Ok(())
@@ -4952,7 +4952,7 @@ fn sw_check_mapped(v: u64, first: u64, count: u64, salt: u64) -> Result<u64, Det
         };
         let b = sw_byte(p, salt);
         ensure!(a == b && z == b, "page {p} maps as {a} and {z} for {b}");
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        // SAFETY: as above.
         unsafe { core::ptr::write_volatile(at.add(7), b) };
         good += 1;
     }
@@ -6148,7 +6148,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     let touched = job_use(root, 2)?.0 - before;
     ensure!(touched >= n, "a page per touch is charged");
     for i in 0..n {
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        // SAFETY: as above.
         let got = unsafe { core::ptr::read_volatile((base + i * STEP) as *const u64) };
         ensure_eq!(got, i + 1, "page {i} reads back");
     }
@@ -6276,13 +6276,13 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
             core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
         };
         // (and the last page of the block, far from the first: the same leaf)
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        // SAFETY: as above.
         unsafe {
             core::ptr::write_volatile((base + i * MIB2 + MIB2 - 8) as *mut u64, 0xface_0000 + i)
         };
     }
     for i in 0..n {
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        // SAFETY: as above.
         let (a, b) = unsafe {
             (
                 core::ptr::read_volatile((base + i * MIB2 + 8 * i) as *const u64),
@@ -6546,7 +6546,7 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         "decommit pages 2 to 4"
     );
     for p in 0..8u64 {
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).(a decommitted page faults in again, as zeros).
+        // SAFETY: as above (a decommitted page faults in again, as zeros).
         let got = unsafe { core::ptr::read_volatile((BASE + p * 4096) as *const u32) };
         let want = if (2..5).contains(&p) { 0 } else { word(p) };
         ensure_eq!(got, want, "page {p} through the mapping");
@@ -6934,7 +6934,7 @@ fn copy_on_write_children_from_user_mode() -> Outcome {
         unsafe { core::ptr::read_volatile(va as *const u32) }
     };
     let wr = |va: u64, v: u32| {
-        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything). for mappings that are writable.
+        // SAFETY: as above, for mappings that are writable.
         unsafe { core::ptr::write_volatile(va as *mut u32, v) }
     };
     let snap = rt::abi::child_flags::SNAPSHOT;
