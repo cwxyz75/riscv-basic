@@ -327,9 +327,11 @@ os-boot-test-main: kernel
 
 # Only the fail-demo kernel: the check that the harness still sees a failure (CI runs it when the harness changed; the
 # normal kernel was just booted by the smoke run).
-# (the deliberate failure is a kernel test that runs in every shard, so the short one is enough to prove the harness sees it)
+# (the deliberate failure is a kernel test that runs in every shard, so the fast kernel-only boot (`k`, `kfast`: the `slow` tests of
+# `init/ktests.txt` are skipped) is enough to prove the harness sees it; shard b ran the swap tests, which take minutes in this
+# unoptimised kernel and went silent for longer than the stall limit)
 os-boot-test-fail-demo: kernel
-	OS_SHARD=b python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
+	OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py --fail-demo $(OS_FAIL_ELF)
 
 os-boot-test-rr: kernel
 	python3 scripts/os_boot_test.py --rr $(OS_RR_ELF)

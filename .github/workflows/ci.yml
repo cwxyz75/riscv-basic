@@ -436,6 +436,9 @@ jobs:
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: The Open POSIX Test Suite sources (the kernel-only boot runs the fork cases, and the deliberate failure must be the one failure)
+        if: steps.h.outputs.changed == 'true'
+        uses: ./.github/actions/fetch-posixtest
       - name: Install toolchain from rust-toolchain.toml
         if: steps.h.outputs.changed == 'true'
         run: rustup toolchain install
