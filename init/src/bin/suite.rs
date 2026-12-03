@@ -13451,7 +13451,7 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
 fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
-    // vmo_read and vmo_write move at most 32 KiB a call (TooBig beyond), so the image goes in chunks
+    // vmo_read and vmo_write move at most MAX_MSG_BYTES a call (TooBig beyond), so the image is written in chunks
     let mut image =
         rt::spawn::read_image(bi, off, len).ok_or_else(|| detail("read the hello image"))?;
     let note = abi::version::note(abi::version::MAJOR, abi::version::MINOR);
@@ -13462,9 +13462,9 @@ fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
     image[at + 20..at + 24].copy_from_slice(&abi::version::MAJOR.wrapping_add(1).to_le_bytes());
     let pages = len.div_ceil(4096);
     let v = vmo(pages)?;
-    for (i, chunk) in image.chunks(32 * 1024).enumerate() {
+    for (i, chunk) in image.chunks(MAX_MSG_BYTES).enumerate() {
         ensure_eq!(
-            sys::vmo_write(v, (i * 32 * 1024) as u64, chunk.as_ptr(), chunk.len()).status,
+            sys::vmo_write(v, (i * MAX_MSG_BYTES) as u64, chunk.as_ptr(), chunk.len()).status,
             0,
             "write the patched image"
         );
