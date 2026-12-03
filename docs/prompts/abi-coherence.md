@@ -30,7 +30,7 @@ check against. This epic writes each rule down and makes the code follow it, bef
   - a removed call is deleted, with no NOT_SUPPORTED stub and no `RETIRED` entry;
   - numbers may be reused, and the table renumbered.
   - KERNEL-V1-SPEC 3.1's additive rule binds only from the freeze (AC1 appends the approved amendment).
-  - The two existing stubs (`vmo_create_dma`, `vmo_phys_addr`) go only if the owner approves the spec amendments AC1 lists.
+  - The two existing stubs (`vmo_create_dma`, `vmo_phys_addr`) go too, in AC1 (approved).
 - **Charging (Q2 (a)).** Every call that creates an object takes `job`, where 0 means the caller's own job (AC4).
 - **Policies (Q3 (a)).** A per-kind DENY mask in the limits record, monotone down the tree, refused with ACCESS_DENIED (AC4).
 - **`process_self` stays (Q4 (a)).** It is the stated self-reference exception to H5 (AC1).
@@ -77,10 +77,11 @@ commit, then the epic merges into `main` with a merge commit.
 - **One OD entry per child**, in `docs/records/decisions.md`, recording the owner's answer it builds and the engineer's choices
   within it (OD239: where the design is silent outside memory management, weigh Linux, the BSDs, NT, Mach and Zircon and say what
   was weighed).
-- **Spec amendments:** each child names the owner-approved dated amendments it appends (at the end of the spec, never in the
-  body) as acceptance items. Spec text a child finds that its approval does not cover is listed under "Spec text not yet approved".
-  The manager asks the owner before that child starts; if no approval has come, the child stops that part and asks (CLAUDE.md).
-  Never edit `docs/specs/` otherwise.
+- **Spec amendments:** every amendment the children carry is owner-approved (2026-12-03, "All approved"). Each child names
+  its amendments as acceptance items and appends them, dated, at the end of the spec, never in the body. Never edit `docs/specs/`
+  otherwise.
+- **The design principles** (P1 to P9, AC1): SYSCALLS.md "Design principles" and the KERNEL-V1-SPEC section 3 amendment. Read
+  them before any change. Each child sets its principle's status line to "holds" in its own PR.
 - **Where tests go** (TESTING rule 8): logic on the host (`kcore`, `ksys`), syscall behaviour in the suite and `abi-conformance`,
   nothing new in QEMU beyond the suite tests the children name. Each new test gets a mutation check once, by hand.
 

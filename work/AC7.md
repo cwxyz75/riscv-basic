@@ -36,7 +36,8 @@ as the evidence.
 mutation-checked by removing the window. For a capped call: a `ksys` test that the cap's error comes before any effect. The audit
 table shows no violator.
 
-**Spec amendments.** None expected. If a fix changes a call's errors in a way a spec states, stop that part and ask.
+**Spec amendments.** None expected. SYSCALLS.md "Design principles": P8's status line becomes "holds" in this PR. A fix that
+would change errors a spec states is handled by the addendum's rule for spec problems.
 
 **Risk.** Slicing a path that holds state across what is now a window: no reference to shared state may be kept across one
 (X7). Invariants: KW1, X7, SW1, J1 and J2 (a sliced kill or clamp credits exactly once), PR1.

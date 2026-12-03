@@ -69,8 +69,25 @@ and SYSCALLS.md, so running them one after another avoids repeated conflicts. Ea
 | KERNEL-V1-SPEC 3.4 | `thread_info`, `process_info` and `job_info` are replaced by `object_get_info` | AC5 |
 | S4-, S7-, S9-, IOMMU-, NET-SPEC, wherever SHOULD_WAIT is described as "try again" | RETRY means "nothing changed, call again now"; SHOULD_WAIT means only "would block" | AC6 |
 
-Spec text found while planning that these do not cover is listed in each child under "Spec text not yet approved". A
-child that meets such text stops that part and asks (CLAUDE.md); it never edits a spec without approval.
+**Also approved (owner, 2026-12-03, "All approved"), the same way:**
+
+| Spec, section | Change | Carried by |
+|---|---|---|
+| KERNEL-V1-SPEC (2026-11-25 amendment, ~604), IOMMU-SPEC 4.8 (~345-351) and ~1001, S6-SPEC (2026-11-25 amendment, ~199), NET-SPEC ~790 | the stubs `vmo_create_dma` and `vmo_phys_addr` are gone, and their numbers are free | AC1 |
+| KERNEL-V1-SPEC section 3 | the API design principles P1 to P9 (owner-requested); the same rules, each with its check and status, go into SYSCALLS.md "Design principles" | AC1 |
+| S4-SPEC ~134 | process MANAGE, as line 39 | AC2 |
+| KERNEL-V1-SPEC 3.5 and 4.4 (`pager_create`), S6-SPEC ~57, ~63, ~193 (`interrupt_create`, "caller's job") | a `job` argument, as every creating call | AC4 |
+| SCHED-SMP-SPEC ~815, ~899, ~1019, ~1327; IOMMU-SPEC ~400; KERNEL-V1-SPEC 2026-11-25 amendment ~602; NET-SPEC ~617; S9-SPEC ~264-265, ~1075 | `job_info`, `thread_info` and `process_info` named as `object_get_info` topics | AC5 |
+| KERNEL-V1-SPEC | the status RETRY and the rule KW1, recorded as the contract | AC6 |
+
+Every amendment is appended, dated, at the end of the spec, never a rewrite of the body, in its carrying PR. Spec text a child
+finds beyond these follows the addendum's rule for spec problems.
+
+**The design principles** (P1 to P9, written by AC1 into SYSCALLS.md and KERNEL-V1-SPEC 3): the library is the contract;
+authority only through handles; rights only shrink, generic or per kind; one call shape with one handle-check order and no partial
+success; every creating call names its payer; growable records are versioned; one introspection call; bounded work with one
+restart status; one readiness mechanism. AC1 states them as the end state with a status line each, and each child sets its
+principle to "holds".
 
 ## Closed, merged or moved by this plan (2026-12-03)
 
