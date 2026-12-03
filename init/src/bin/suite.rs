@@ -13446,6 +13446,48 @@ fn the_launcher_refuses_bad_images_and_requests_without_leaks() -> Outcome {
     Ok(())
 }
 
+/// AC1b: the launcher refuses a program built for another ABI, or with no note, with `ABI_MISMATCH` (which libc turns into `ENOEXEC`), leaving nothing
+/// running; the unpatched image started the same way runs.
+fn the_launcher_refuses_a_program_built_for_another_abi() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let mut image = vec![0u8; len as usize];
+    let r = sys::vmo_read(bi, off, image.as_mut_ptr(), image.len());
+    ensure_eq!(r.status, 0, "read the hello image");
+    let note = abi::version::note(abi::version::MAJOR, abi::version::MINOR);
+    let at = image
+        .windows(note.len())
+        .position(|w| w == note)
+        .ok_or_else(|| detail("hello has no note with this build's pair"))?;
+    image[at + 20..at + 24].copy_from_slice(&abi::version::MAJOR.wrapping_add(1).to_le_bytes());
+    let pages = len.div_ceil(4096);
+    let v = vmo(pages)?;
+    ensure_eq!(
+        sys::vmo_write(v, 0, image.as_ptr(), image.len()).status,
+        0,
+        "write the patched image"
+    );
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, v, 7, 0, len, &bytes, &[in_r, out_w])?;
+    ensure_eq!(
+        status,
+        proto::file::status::ABI_MISMATCH,
+        "a program built for another major"
+    );
+    ensure!(proc.is_none(), "no process came back");
+    sys::handle_close(in_w);
+    sys::handle_close(out_r);
+    sys::handle_close(v);
+    // the negative control: the unpatched image, from the boot image, runs
+    let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello"])?;
+    let (status, proc) = ask_launcher(ch, bi, 8, off, len, &bytes, &[in_r, out_w])?;
+    ensure_eq!(status, 0, "the unpatched program starts");
+    sys::handle_close(in_w);
+    ensure_eq!(&read_to_end(out_r)?[..], &b"args=hello\n"[..], "it ran");
+    wait_ended(proc.ok_or_else(|| msg_at(line!()))?, 2000)?;
+    Ok(())
+}
+
 fn many_launcher_spawns_do_not_leak() -> Outcome {
     let (_lp, ch, bi) = start_launcher()?;
     let (off, len) = image_entry(bi, b"bin/hello")?;
@@ -33764,6 +33806,10 @@ pub fn app_main() -> i32 {
         (
             "many_launcher_spawns_do_not_leak",
             many_launcher_spawns_do_not_leak,
+        ),
+        (
+            "the_launcher_refuses_a_program_built_for_another_abi",
+            the_launcher_refuses_a_program_built_for_another_abi,
         ),
         ("memfsd_serves_the_boot_image", memfsd_serves_the_boot_image),
         (

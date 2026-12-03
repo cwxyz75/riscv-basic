@@ -332,7 +332,7 @@ Each becomes a row above, with its check, in the change that builds its mechanis
 - **ABI2 (version, AC1b, P10).** A program runs only if the pair `(major, minor)` in its `.note.sysabi` note fits the running kernel's (`abi::version::compatible`: equal majors, and
   the kernel's minor at least the program's), and a program with no note, a malformed one, or two, does not run. Held at every path that makes a process from an ELF: the kernel's loader
   (`user::start`, `LoadError::Abi`, before anything is allocated), `rt::spawn` (`SpawnError::AbiMismatch`, before any process exists, and in `map_image`, for the callers that build a process
-  themselves), and, as the second line, `rt_start` (exit code -2003 before `app_main`). `fork` loads no ELF. `kcore::elf::abi_note` parses untrusted bytes and is pure and panic-free (M7).
+  themselves), and, as the second line, `rt_start` (exit code -3003 before `app_main`). `fork` loads no ELF. `kcore::elf::abi_note` parses untrusted bytes and is pure and panic-free (M7).
   Tests: `abi::version`'s host tests (with the by-hand mutation checks `>=` to `>` and a dropped major equality), `kcore/tests/elf_note.rs` (every malformed note, and the fuzz), the build check in
   `kernel/build.rs` (every embedded program carries the note with this build's pair), `programs_are_refused_unless_their_abi_fits` (suite), `a_program_built_for_another_abi_is_not_started`
   (kernel-only boot). `rt_start`'s own check has no boot negative control (it needs a kernel with a lower minor, which no boot builds): the predicate's host test and review cover it.

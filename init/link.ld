@@ -21,13 +21,14 @@ SECTIONS
         *(.text .text.*)
     } :text
 
-    .rodata : ALIGN(4K) {
+    /* AC1b: the ABI version note (`abi::version`) opens the read-only segment, which is also a PT_NOTE of its own; KEEP survives --gc-sections. It comes first so
+     * that a section the script does not name, placed after .rodata, is in the read-only segment only and never in the note's. */
+    .note.sysabi : ALIGN(4K) { KEEP(*(.note.sysabi)) } :rodata :note
+
+    .rodata : {
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
     } :rodata
-
-    /* AC1b: the ABI version note (`abi::version`), in the read-only segment and in a PT_NOTE of its own; KEEP survives --gc-sections */
-    .note.sysabi : { KEEP(*(.note.sysabi)) } :rodata :note
 
     .data : ALIGN(4K) {
         *(.data .data.*)

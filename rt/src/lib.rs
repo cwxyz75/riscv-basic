@@ -1411,8 +1411,8 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
     sys::exit(code)
 }
 
-/// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10).
-pub const EXIT_ABI_MISMATCH: i32 = -2003;
+/// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
+pub const EXIT_ABI_MISMATCH: i32 = -3003;
 
 /// The ABI note (AC1b, `abi::version`): the version pair this program was built against, as a standard ELF note in the section the linker scripts
 /// collect into a `PT_NOTE`. Every program links `rt`, so every program carries it; the kernel's loader and `rt::spawn` read it from the file.

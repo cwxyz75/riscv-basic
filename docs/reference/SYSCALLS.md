@@ -45,7 +45,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
     so `init`, the launcher, the shell's spawn service and thereby `posix_spawn`, `execve` and `vfork`, `devmgr`, `netsup` and the suite all check). The launcher's reply carries it as the file-protocol status
     `ABI_MISMATCH` (-118, `FILE-STATUS.md`), and libc maps it to `ENOEXEC`. `fork` clones a process and loads no ELF, so it has no check. **There is no new syscall status:** no syscall takes an ELF (the kernel parses one only
     at boot, OS-ARCHITECTURE 9), so the refusal is a loader error and a launcher reply code. `rt`'s start-up checks too, the second line for a launcher that skipped the first: `rt_start` compares `sys_abi_version()` with the
-    pair compiled into the program by the same predicate, and on a mismatch ends the program with exit code `rt::EXIT_ABI_MISMATCH` (-2003) before `app_main` runs (it prints `##PANIC user program: built for ABI M.m, the kernel is M.m`
+    pair compiled into the program by the same predicate, and on a mismatch ends the program with exit code `rt::EXIT_ABI_MISMATCH` (-3003) before `app_main` runs (it prints `##PANIC user program: built for ABI M.m, the kernel is M.m`
     only if the program already holds a debug resource, which comes with its startup message, so usually it says nothing and the exit code is the signal). Tests: `abi::version`'s host tests, `kcore/tests/elf_note.rs`,
     `programs_are_refused_unless_their_abi_fits` (suite), `a_program_built_for_another_abi_is_not_started` (kernel boot), `abi-conformance`, and the build check (`kernel/build.rs` fails a build in which any embedded program
     lacks the note with exactly the pair of `abi::version`).
