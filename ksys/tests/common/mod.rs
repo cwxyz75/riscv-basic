@@ -231,6 +231,7 @@ impl World {
             aspace: &mut self.aspace,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             faults: self.faults,
+            timer: Default::default(),
             job_sched: &self.job_sched,
             windows: &WINDOWS,
             defer_out,
@@ -390,6 +391,7 @@ pub fn narrow_call(
         handles,
         job,
         faults,
+        timer: Default::default(),
     };
     if let Some(r) = obj_call(n, a, &mut o) {
         return Some(r);

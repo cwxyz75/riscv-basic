@@ -107,6 +107,11 @@ pub trait Object {
     fn track_key(&self) -> Option<u64> {
         None
     }
+    /// The slot this object holds in the timer table (`Registry::timers`), if it is a timer (OF1): the registry destroys the slot with the object, in the
+    /// section that destroys the object, so a destroyed timer is in no queue.
+    fn timer_slot(&self) -> Option<u32> {
+        None
+    }
 }
 
 struct Slot<T> {
@@ -194,6 +199,8 @@ pub struct Registry<T: Object> {
     /// Objects whose room was promised (`promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for` keeps room
     /// for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
     promised: usize,
+    /// The timers' deadlines (OF1), one queue per hart: reached only under the object lock, like the registry itself.
+    pub timers: crate::timer::TimerSet,
 }
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
@@ -303,6 +310,7 @@ impl<T: Object> Registry<T> {
             roots_pending: false,
             mark_incomplete: false,
             promised: 0,
+            timers: crate::timer::TimerSet::new(),
         };
         r.prealloc();
         r
@@ -822,6 +830,10 @@ impl<T: Object> Registry<T> {
     fn untrack(&mut self, obj: &T, id: ObjId) {
         if let Some(key) = obj.track_key() {
             self.tracked.remove(&(key, id));
+        }
+        // (OF1: a timer leaves its hart's queue in the section that destroys it, so no expiry can name a destroyed object; nothing allocates)
+        if let Some(slot) = obj.timer_slot() {
+            self.timers.destroy(slot);
         }
     }
 

@@ -165,6 +165,9 @@ fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading>
 }
 
 impl ksys::Machine for KernelMachine {
+    fn now_ns(&self) -> u64 {
+        thread::now_ns()
+    }
     fn shootdown_batch(
         &mut self,
         cell: &klock::aslock::AsCell,

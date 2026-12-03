@@ -602,6 +602,11 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.read_record(tid, |r| r.cpu)
     }
 
+    /// A thread's timer slack (`record(tid).timer_slack` without cloning the record).
+    pub fn timer_slack_of(&self, tid: Tid) -> Option<Time> {
+        self.read_record(tid, |r| r.timer_slack)
+    }
+
     pub fn record(&self, tid: Tid) -> Option<ThreadSched> {
         self.read_record(tid, |r| r.clone())
     }

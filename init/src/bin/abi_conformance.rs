@@ -280,6 +280,7 @@ fn run(lib: &Lib, r: &mut Report) {
     memory(lib, r);
     channels(lib, r);
     events(lib, r);
+    timers(lib, r);
     rights(lib, r);
     records(lib, r);
     topics(lib, r);
@@ -463,6 +464,142 @@ fn events(lib: &Lib, r: &mut Report) {
         none.status == Status::TimedOut.code(),
         "object_wait on a signal that is not set times out",
     );
+}
+
+/// OF1: the timer object through the library: a deadline in the past fires in `timer_set` (the level `SIGNALED` is up), `timer_take` returns the expiry once and
+/// puts the level down, `timer_cancel` clears, the record is a versioned `(ptr, size)` one (the size, a pointer, a byte past the known words, a flag, a clock),
+/// and a handle without SET can wait and inspect and nothing more.
+fn timers(lib: &Lib, r: &mut Report) {
+    use abi::rights::{Rights, TimerRights};
+    let t = lib.call("sys_timer_create", [0; 6]);
+    r.expect(lib, t.status == 0, "timer_create");
+    let tm = t.a1;
+    let rec = [abi::timer::CLOCK_MONOTONIC, 1, 0, 0, 0u64];
+    let set = |rec: &[u64], bytes: usize| {
+        lib.call("sys_timer_set", [tm, rec.as_ptr() as usize, bytes, 0, 0, 0])
+    };
+    let quiet = lib.call("sys_object_signals", [tm, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        quiet.status == 0 && quiet.a1 & abi::signals::SIGNALED as usize == 0,
+        "a new timer is not signalled",
+    );
+    r.expect(
+        lib,
+        set(&rec, abi::timer::BYTES).status == 0,
+        "timer_set with a deadline in the past",
+    );
+    let up = lib.call("sys_object_signals", [tm, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        up.status == 0 && up.a1 & abi::signals::SIGNALED as usize != 0,
+        "a deadline in the past fired in the call",
+    );
+    let take = lib.call("sys_timer_take", [tm, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        take.status == 0 && take.a1 == 1,
+        "timer_take returns the expiry",
+    );
+    let down = lib.call("sys_object_signals", [tm, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        down.a1 & abi::signals::SIGNALED as usize == 0
+            && lib.call("sys_timer_take", [tm, 0, 0, 0, 0, 0]).a1 == 0,
+        "and puts the level down",
+    );
+    r.expect(
+        lib,
+        set(&rec, 39).status == Status::InvalidArgs.code(),
+        "a record of 39 bytes",
+    );
+    r.expect(
+        lib,
+        set(&rec, 4097).status == Status::InvalidArgs.code(),
+        "a record over 4096 bytes",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_timer_set", [tm, 8, 40, 0, 0, 0]).status == Status::InvalidArgs.code(),
+        "a bad record pointer",
+    );
+    let mut long = [0u64; 8];
+    long[1] = 1;
+    r.expect(
+        lib,
+        set(&long, 64).status == 0,
+        "a longer record with a zero tail",
+    );
+    long[7] = 1;
+    r.expect(
+        lib,
+        set(&long, 64).status == Status::NotSupported.code(),
+        "a byte past the known words",
+    );
+    let (flag, clock) = ([0, 1, 0, 0, 1u64], [1, 1, 0, 0, 0u64]);
+    r.expect(
+        lib,
+        set(&flag, 40).status == Status::InvalidArgs.code(),
+        "an unknown flag",
+    );
+    r.expect(
+        lib,
+        set(&clock, 40).status == Status::InvalidArgs.code(),
+        "an unknown clock",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_timer_cancel", [tm, 0, 0, 0, 0, 0]).status == 0,
+        "timer_cancel",
+    );
+    let mut buf = [0u8; abi::info::TimerInfo::BYTES];
+    let rd = info(lib, tm, abi::info::TIMER, &mut buf);
+    r.expect(
+        lib,
+        rd.status == 0 && rd.a1 == buf.len() && abi::info::TimerInfo::from_bytes(&buf).armed == 0,
+        "the TIMER topic reads a cancelled timer",
+    );
+    let no_set = lib.call(
+        "sys_handle_duplicate",
+        [
+            tm,
+            (Rights::TIMER.0 & !TimerRights::SET.bits()) as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    r.expect(lib, no_set.status == 0, "a timer handle without SET");
+    r.expect(
+        lib,
+        lib.call("sys_timer_take", [no_set.a1, 0, 0, 0, 0, 0])
+            .status
+            == Status::AccessDenied.code()
+            && lib
+                .call("sys_timer_cancel", [no_set.a1, 0, 0, 0, 0, 0])
+                .status
+                == Status::AccessDenied.code()
+            && set_on(lib, no_set.a1, &rec).status == Status::AccessDenied.code(),
+        "SET is the right of take, cancel and set",
+    );
+    let ev = lib.call("sys_event_create", [0; 6]);
+    r.expect(
+        lib,
+        lib.call("sys_timer_take", [ev.a1, 0, 0, 0, 0, 0]).status == Status::WrongType.code(),
+        "an event is no timer",
+    );
+    for h in [no_set.a1, ev.a1, tm] {
+        lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// `sys_timer_set(h, rec, 40)`.
+fn set_on(lib: &Lib, h: usize, rec: &[u64; 5]) -> Ret {
+    lib.call(
+        "sys_timer_set",
+        [h, rec.as_ptr() as usize, abi::timer::BYTES, 0, 0, 0],
+    )
 }
 
 /// AC2, P3: the rights are generic (bits 0 to 15) or of the object's kind (bits 16 to 30). The layout is the one SYSCALLS.md documents; an event (a kind

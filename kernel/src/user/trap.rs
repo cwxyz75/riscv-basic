@@ -1770,6 +1770,11 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::PORT_BIND
             | nr::PORT_UNBIND
             | nr::PORT_REARM
+            // (OF1) a timer's arming, cancelling and taking change its signal; creating one can sweep garbage too
+            | nr::TIMER_CREATE
+            | nr::TIMER_SET
+            | nr::TIMER_CANCEL
+            | nr::TIMER_TAKE
     ) {
         if n == nr::HANDLE_CLOSE {
             // (T206) what the close left owed (a chain it freed) is paid before the call returns, a slice per critical section
@@ -1837,6 +1842,7 @@ fn sweep_before_create(n: usize) {
             | nr::SOCKET_CREATE
             | nr::PORT_CREATE
             | nr::INTERRUPT_CREATE
+            | nr::TIMER_CREATE
     ) {
         return;
     }
@@ -1901,7 +1907,13 @@ pub(super) fn dispatch(
     staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
-    with_state(|s| dispatch_in(s, n, a, staged, deferred))
+    let r = with_state(|s| dispatch_in(s, n, a, staged, deferred));
+    if n == nr::TIMER_SET {
+        // (OF1) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
+        // the timer (interrupts off, the hart it was homed on)
+        thread::program_timer();
+    }
+    r
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the process of a calling thread exists
@@ -1979,7 +1991,7 @@ fn narrow_sections(
         return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    Some(ledger_section(objs, p, call, a))
+    Some(ledger_section(objs, p, call, n, a))
 }
 
 /// The calls over the caller's handles alone (T304): no memory lock, no `JOBS`, no address space. `None` for any other call.
@@ -1998,6 +2010,7 @@ fn obj_section(
             handles: &mut p.handles,
             job: p.job,
             faults: ksys_faults(),
+            timer: crate::thread::timer_env(n),
         },
     )
 }
@@ -2009,6 +2022,7 @@ fn ledger_section(
     objs: &mut ipc::Kobjs,
     p: &mut ksys::Process,
     call: ksys::LedgerCall,
+    n: usize,
     a: [u64; 6],
 ) -> Reply {
     let mut jobs = kmem::jobs();
@@ -2018,6 +2032,7 @@ fn ledger_section(
             handles: &mut p.handles,
             job: p.job,
             faults: ksys_faults(),
+            timer: crate::thread::timer_env(n),
         },
         jobs: jobs.jobs(),
     };
@@ -2045,6 +2060,7 @@ fn ksys_section(
         aspace: as_cell.held_mut(),
         mem: &mut mem,
         faults: ksys_faults(),
+        timer: crate::thread::timer_env(n),
         job_sched: crate::thread::job_sched(),
         windows: crate::kmem::device_windows(),
         defer_out: true,

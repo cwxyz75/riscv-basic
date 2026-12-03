@@ -126,6 +126,8 @@ pub mod rights {
         pub enum Job {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Domain {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Timer {}
     }
 
     /// A set of per-kind rights (bits 16 to 30) of the kind `K`. Only the constants of the kind's own `impl` make one.
@@ -136,6 +138,7 @@ pub mod rights {
     pub type ProcessRights = KindRights<kind::Process>;
     pub type JobRights = KindRights<kind::Job>;
     pub type DomainRights = KindRights<kind::Domain>;
+    pub type TimerRights = KindRights<kind::Timer>;
 
     impl<K> KindRights<K> {
         const fn bit(n: u32) -> KindRights<K> {
@@ -211,6 +214,14 @@ pub mod rights {
         pub const SET_LIMITS: JobRights = Self::bit(1);
         /// Every job right.
         pub const MASK: JobRights = Self::KILL.union(Self::SET_LIMITS);
+    }
+
+    impl TimerRights {
+        /// Arm, re-arm and cancel the timer (`timer_set`, `timer_cancel`) and take its expiry count (`timer_take`, which clears it). A handle without it can only wait
+        /// for the timer, bind it to a port and inspect it (OF1).
+        pub const SET: TimerRights = Self::bit(0);
+        /// Every timer right.
+        pub const MASK: TimerRights = Self::SET;
     }
 
     impl DomainRights {
@@ -390,6 +401,14 @@ pub mod rights {
         pub const PRESSURE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0);
         pub const EVENT: Rights =
             Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::SIGNAL.0 | Self::WAIT.0);
+        /// A timer (OF1): set, cancel and take it (SET), wait for it, inspect it.
+        pub const TIMER: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::WAIT.0
+                | Self::INSPECT.0
+                | TimerRights::MASK.bits(),
+        );
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
@@ -551,8 +570,10 @@ pub mod info {
     pub const THREAD: u64 = 3;
     /// A job: [`JobInfo`].
     pub const JOB: u64 = 4;
+    /// A timer (OF1): [`TimerInfo`].
+    pub const TIMER: u64 = 5;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 5;
+    pub const TOPICS: u64 = 6;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -572,6 +593,7 @@ pub mod info {
         pub const DEBUG: u64 = 14;
         pub const PRESSURE: u64 = 15;
         pub const SWAP: u64 = 16;
+        pub const TIMER: u64 = 17;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -754,6 +776,25 @@ pub mod info {
         }
     }
 
+    record! {
+        /// TIMER (needs INSPECT; OF1).
+        TimerInfo {
+            /// The clock the deadline is on ([`crate::timer::CLOCK_MONOTONIC`]).
+            clock,
+            /// The next expiry not yet counted, in nanoseconds on the clock (`u64::MAX`: never armed). For a periodic timer the first of the periods
+            /// `timer_take` has not counted; for a one-shot that has fired, the deadline it was set with.
+            deadline,
+            /// The period in nanoseconds (0: one-shot).
+            period,
+            /// The slack in nanoseconds: the timer fires at its deadline or at the next interrupt after it, and at the latest at the deadline plus this.
+            slack,
+            /// 1 while the deadline is waiting to pass (a one-shot is 0 from the moment it fires; a periodic timer stays 1).
+            armed,
+            /// The expirations `timer_take` would return now.
+            expirations,
+        }
+    }
+
     /// The largest record of any topic (a buffer of this size takes any record whole).
     pub const MAX_BYTES: usize = JobInfo::BYTES;
     const _: () = assert!(
@@ -791,6 +832,9 @@ pub mod signals {
     pub const PRESSURE_NORMAL: u32 = 1 << 9;
     pub const PRESSURE_LOW: u32 = 1 << 10;
     pub const PRESSURE_CRITICAL: u32 = 1 << 11;
+    /// A timer's expiry has been seen and not taken (OF1; level: up from the first expiry until `timer_take`, `timer_set` or `timer_cancel`). Signal bits are per
+    /// object kind: this one is a timer's.
+    pub const SIGNALED: u32 = 1 << 12;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -806,6 +850,7 @@ pub mod signals {
         | PRESSURE_NORMAL
         | PRESSURE_LOW
         | PRESSURE_CRITICAL
+        | SIGNALED
         | USER_MASK;
 }
 
@@ -874,6 +919,8 @@ pub mod deny {
     pub const DEVICE_DOMAIN: u64 = 1 << 10;
     /// `memory_pressure_create`.
     pub const PRESSURE: u64 = 1 << 11;
+    /// `timer_create` (OF1).
+    pub const TIMER: u64 = 1 << 12;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -886,7 +933,8 @@ pub mod deny {
         | PAGER
         | INTERRUPT
         | DEVICE_DOMAIN
-        | PRESSURE;
+        | PRESSURE
+        | TIMER;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -932,6 +980,20 @@ pub mod limits {
     pub const CLONE_HANDLE_SLOTS: usize = 65536;
     /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
     pub const MAX_REGIONS: usize = 16384;
+}
+
+/// The timer object (OF1, SYSCALLS.md `timer_set`): the record `timer_set` reads, a versioned `(ptr, size)` record of little-endian `u64` words.
+pub mod timer {
+    /// The clock of a deadline: the monotonic clock, `clock_get`'s (nanoseconds since boot). Others (the CPU clocks of a thread and of a process) are OF2's.
+    pub const CLOCK_MONOTONIC: u64 = 0;
+    /// The words of the first version: `clock`, `deadline`, `period`, `slack`, `flags`.
+    pub const V1_WORDS: usize = 5;
+    /// The size of the first version: the smallest record the call accepts, and the largest the kernel knows (a longer record needs a zero tail).
+    pub const BYTES: usize = V1_WORDS * 8;
+    /// `slack` word: keep the slack the timer has (the creating thread's, until a set gives another).
+    pub const SLACK_KEEP: u64 = u64::MAX;
+    /// Every bit of the `flags` word the kernel knows (none yet: any bit is INVALID_ARGS).
+    pub const FLAGS_KNOWN: u64 = 0;
 }
 
 /// Time (SYSCALLS.md, "Time"): `clock_get` returns nanoseconds since boot and every deadline argument is an absolute time in
@@ -1002,6 +1064,14 @@ pub mod syscall {
         OBJECT_WAIT = 33,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,
+        /// `timer_create(job) -> timer` (OF1): a timer charged to the job (0: the caller's own).
+        TIMER_CREATE = 36,
+        /// `timer_set(timer, ptr, size)` (OF1): arm the timer from a versioned record (`abi::timer`); replaces any earlier arming and clears the signal and the count.
+        TIMER_SET = 37,
+        /// `timer_cancel(timer)` (OF1): disarm; clears the signal and the count.
+        TIMER_CANCEL = 38,
+        /// `timer_take(timer) -> expirations` (OF1): the expirations since the last set or take, cleared atomically (the signal goes down).
+        TIMER_TAKE = 39,
         VMO_CREATE = 40,
         VMO_READ = 41,
         VMO_WRITE = 42,

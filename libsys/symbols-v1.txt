@@ -96,3 +96,7 @@ sys_resource_swap
 sys_job_set_nonpaged
 sys_swap_attach
 sys_swap_done
+sys_timer_create
+sys_timer_set
+sys_timer_cancel
+sys_timer_take

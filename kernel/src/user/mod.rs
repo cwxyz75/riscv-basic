@@ -227,6 +227,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     if let Some(n) = crate::dtb::ff_value("handlegen") {
         s.first_handle_gen = n;
     }
+    timers::init(&mut s.objs);
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
 }
@@ -281,7 +282,7 @@ pub fn sweep_epoch() -> u64 {
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
-const KIND_NAMES: [&str; 17] = [
+const KIND_NAMES: [&str; 18] = [
     "channel",
     "event",
     "vmo",
@@ -298,11 +299,12 @@ const KIND_NAMES: [&str; 17] = [
     "debug",
     "pressure",
     "swap",
+    "timer",
     "gone",
 ];
 
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
-const KIND_GONE: usize = 16;
+const KIND_GONE: usize = 17;
 
 fn kind_index(o: &ipc::KObj) -> usize {
     use ipc::KObj as K;
@@ -323,6 +325,7 @@ fn kind_index(o: &ipc::KObj) -> usize {
         K::Debug => 13,
         K::Pressure(_) => 14,
         K::Swap => 15,
+        K::Timer(_) => 16,
     }
 }
 
@@ -485,6 +488,7 @@ mod kobjects;
 mod lifecycle;
 mod loader;
 mod syslib;
+pub mod timers;
 mod trap;
 mod waits;
 mod wake;

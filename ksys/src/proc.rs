@@ -73,6 +73,10 @@ pub trait Machine {
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
         None
     }
+    /// The monotonic time now, in nanoseconds (the TIMER topic's `expirations` is the count at this time); 0 where there is no clock.
+    fn now_ns(&self) -> u64 {
+        0
+    }
     /// The harts that are online (the JOB topic's `processors`); 1 where there is no machine.
     fn harts_online(&self) -> u64 {
         1

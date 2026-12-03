@@ -82,6 +82,7 @@ pub mod sync;
 pub mod testlog;
 pub mod ticket;
 pub mod timebase;
+pub mod timer;
 pub mod unmapbatch;
 pub mod usercopy;
 pub mod usync;

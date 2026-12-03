@@ -151,6 +151,7 @@ fn checked<M: PhysMem, X: Machine>(
             | (info::PROCESS, KObj::Process(_))
             | (info::THREAD, KObj::Thread(_))
             | (info::JOB, KObj::Job(_))
+            | (info::TIMER, KObj::Timer(_))
     );
     if !kind_fits {
         return Err(Status::WrongType);
@@ -174,6 +175,10 @@ fn checked<M: PhysMem, X: Machine>(
         }
         KObj::Thread(t) => {
             thread(t, c, w);
+            Target::Done
+        }
+        KObj::Timer(t) => {
+            timer(t, c, w);
             Target::Done
         }
         KObj::Vmo(id) => Target::Vmo(*id),
@@ -271,6 +276,19 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
     });
     w.push(t.tid.unwrap_or(0));
     sched(live.and_then(|tid| c.machine.thread_sched(tid)), w);
+}
+
+/// The TIMER topic (`abi::info::TimerInfo`): the deadline, period and slack, whether it is armed, and the expirations a `timer_take` would return now. Reads;
+/// takes nothing (the take is a call: a read-and-clear is a mutation).
+#[inline(never)]
+fn timer<M: PhysMem, X: Machine>(t: &ipc::TimerObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
+    let r = c.objs.timers.reading(t.slot, c.machine.now_ns());
+    w.push(r.map_or(0, |r| r.clock));
+    w.push(r.map_or(kcore::timer::NEVER, |r| r.deadline));
+    w.push(r.map_or(0, |r| r.period));
+    w.push(r.map_or(0, |r| r.slack));
+    w.push(r.map_or(0, |r| u64::from(r.armed)));
+    w.push(r.map_or(0, |r| r.expirations));
 }
 
 /// The THREAD topic for handle 0: the calling thread, which is running.

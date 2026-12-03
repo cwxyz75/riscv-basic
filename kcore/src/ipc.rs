@@ -173,6 +173,12 @@ pub struct PressureObj {
 /// no job's.
 pub const PRESSURE_KEY: u64 = u64::MAX;
 
+/// A timer object (OF1, KERNEL-V1-SPEC 3.6): its slot in the timer table (`Registry::timers`), which holds the deadline, the period, the slack, the count and the
+/// signal. The registry destroys the slot with the object (`Object::timer_slot`).
+pub struct TimerObj {
+    pub slot: u32,
+}
+
 pub struct IoDomainObj {
     pub domain: u64,
     pub job: JobId,
@@ -237,6 +243,8 @@ pub enum KObj {
     Debug,
     /// A memory-pressure object (T320): the level signals of the machine's free memory.
     Pressure(PressureObj),
+    /// A timer (OF1): a deadline with no thread attached, and the level signal SIGNALED a port can bind.
+    Timer(TimerObj),
     /// The swap resource (T323, S6-SPEC amendment 2026-12-01): a child of the root resource, the authority to set a job's NONPAGED flag (and, with the swap
     /// areas, to register one). Derived from the root resource with `resource_swap`; held by the swap pager and the service that attaches swap areas only.
     Swap,
@@ -263,6 +271,7 @@ impl KObj {
             KObj::IoDomain(_) => kind::DEVICE_DOMAIN,
             KObj::Debug => kind::DEBUG,
             KObj::Pressure(_) => kind::PRESSURE,
+            KObj::Timer(_) => kind::TIMER,
             KObj::Swap => kind::SWAP,
         }
     }
@@ -270,13 +279,21 @@ impl KObj {
 
 impl Object for KObj {
     fn kind_rights_mask(&self) -> u32 {
-        use abi::rights::{DomainRights, JobRights, ProcessRights, VmoRights};
+        use abi::rights::{DomainRights, JobRights, ProcessRights, TimerRights, VmoRights};
         match self {
+            KObj::Timer(_) => TimerRights::MASK.bits(),
             KObj::Vmo(_) => VmoRights::MASK.bits(),
             KObj::Process(_) => ProcessRights::MASK.bits(),
             KObj::Job(_) => JobRights::MASK.bits(),
             KObj::IoDomain(_) => DomainRights::MASK.bits(),
             _ => 0,
+        }
+    }
+
+    fn timer_slot(&self) -> Option<u32> {
+        match self {
+            KObj::Timer(t) => Some(t.slot),
+            _ => None,
         }
     }
 
@@ -357,6 +374,7 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            KObj::Timer(_) => crate::timer::RECORD_BYTES,
             KObj::Channel(c) => c.reserved,
             _ => 0,
         }
@@ -1428,6 +1446,13 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
         KObj::Job(j) => {
             if j.no_processes {
                 signals::NO_PROCESSES
+            } else {
+                0
+            }
+        }
+        KObj::Timer(t) => {
+            if reg.timers.signaled(t.slot) {
+                signals::SIGNALED
             } else {
                 0
             }
@@ -2678,6 +2703,122 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
             }
         }
     }
+}
+
+/// A new timer, homed on the calling hart, with a handle carrying `Rights::TIMER` (OF1): charged to `q`'s job as an object (and for its record in the timer table,
+/// `timer::RECORD_BYTES`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
+/// NO_MEMORY; everything after allocates nothing. The slack starts at the creating thread's (`env.slack`, SCHED-SMP-SPEC 4.11, amendment 2026-12-03).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn timer_create_in(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    env: &crate::timer::Env,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    create_room(reg, table, 1)?;
+    let slot = reg.timers.alloc(env.hart, env.slack)?;
+    if let Err(e) = q.objects_with(reg, 1, crate::timer::RECORD_BYTES, abi::deny::TIMER) {
+        reg.timers.destroy(slot);
+        return Err(e);
+    }
+    let obj = reg.create_charged(KObj::Timer(TimerObj { slot }), q.job());
+    reg.timers.bind(slot, obj);
+    Ok(table
+        .insert(reg, obj, Rights::TIMER)
+        .expect("room was checked"))
+}
+
+/// The timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): its object and its slot.
+fn timer_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    need: impl Into<Need<kind::Timer>>,
+) -> Result<(ObjId, u32), Status> {
+    let need = need.into().rights();
+    let entry = table.get(h)?;
+    match reg.get(entry.obj) {
+        Some(KObj::Timer(t)) => {
+            if entry.rights.contains(need) {
+                Ok((entry.obj, t.slot))
+            } else {
+                Err(Status::AccessDenied)
+            }
+        }
+        Some(_) => Err(Status::WrongType),
+        None => Err(Status::BadHandle),
+    }
+}
+
+/// The handle checks of `timer_set` alone (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), before the record is read: the record's errors come after them.
+pub fn timer_set_check(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+    timer_of(reg, table, h, abi::rights::TimerRights::SET).map(|_| ())
+}
+
+/// `timer_set` (OF1): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have; nothing changes on
+/// an error. The signal changing is touched, so waiters and ports see it in the same commit.
+pub fn timer_set_in(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    env: &crate::timer::Env,
+    spec: crate::timer::Spec,
+) -> Result<(), Status> {
+    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    if spec.clock != abi::timer::CLOCK_MONOTONIC {
+        return Err(Status::InvalidArgs);
+    }
+    if reg.timers.set(slot, env.hart, env.now, spec) {
+        reg.touch(obj);
+    }
+    Ok(())
+}
+
+/// `timer_cancel` (OF1): disarm, clear the signal and the count.
+pub fn timer_cancel_in(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    if reg.timers.cancel(slot) {
+        reg.touch(obj);
+    }
+    Ok(())
+}
+
+/// `timer_take` (OF1): the expirations since the last set or take, and clear them (the signal goes down).
+pub fn timer_take_in(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    env: &crate::timer::Env,
+) -> Result<u64, Status> {
+    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    let (n, changed) = reg.timers.take(slot, env.now);
+    if changed {
+        reg.touch(obj);
+    }
+    Ok(n)
+}
+
+/// What `object_get_info`'s TIMER topic shows of the timer behind `h` (needs INSPECT).
+pub fn timer_reading(
+    reg: &Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    now: u64,
+) -> Result<crate::timer::Reading, Status> {
+    let (_, slot) = timer_of(reg, table, h, Rights::INSPECT)?;
+    reg.timers.reading(slot, now).ok_or(Status::BadHandle)
+}
+
+/// The timer interrupt of hart `hart` at `now` (OF1): the timers at the top of its queue whose deadline has passed fire (their signal goes up), at most one batch.
+/// Every one is touched, so the wake commit that follows (the caller's) ends the waits on it and makes the ports' bindings ready in the same critical section
+/// (W1'). Returns how many fired; a full batch means more may be due (the hart's hint still says so, and the next interrupt takes them). Allocates nothing.
+pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
+    let mut out = [None; crate::timer::BATCH];
+    let n = reg.timers.expire(hart, now, &mut out);
+    for o in out.iter().take(n).flatten() {
+        reg.touch(*o);
+    }
+    n
 }
 
 /// The job behind a job handle that carries `need`.

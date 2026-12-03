@@ -535,8 +535,101 @@ pub const TESTS: &[Test] = &[
         "user_clock_get_and_yield_take_no_big_lock",
         user_clock_get_and_yield_take_no_big_lock,
     ),
+    (
+        "timers_fire_on_every_hart_and_after_one_goes_offline",
+        timers_fire_on_every_hart_and_after_one_goes_offline,
+    ),
     ("smp_churn_stress", smp_churn_stress),
 ];
+
+/// A thread pinned to the hart whose timer it arms: the timer (the handle in `arg`) is homed on this hart and is due in a millisecond.
+fn timer_arm_here(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + MS);
+}
+
+/// OF1 (INVARIANTS TM1, TM2): a kernel timer object fires on the hart it was armed on, and a timer whose hart goes offline fires all the same, on the hart
+/// that took it. Round one: for each hart, a thread pinned to it arms a timer due in 1 ms; the timer is homed on that hart, becomes signalled, and the
+/// hart's count of timer-object expiries (`timer_fired`) moved by one and no other hart's did. Round two (two or more harts): a timer is armed on the
+/// last hart for 100 ms ahead and the hart goes offline; it is signalled, the offline hart's count did not move and an online hart's did.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> {
+    use crate::user::timers::probe;
+    let n = smp::started();
+    let fired = |h: usize| percpu::hart(h).timer_fired.load(Ordering::Relaxed);
+    let all = || (0..n).map(fired).collect::<alloc::vec::Vec<u64>>();
+    for h in 0..n {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        let before = all();
+        let tid = thread::spawn_on("timer_arm", 20, timer_arm_here, t.0 as usize, h);
+        thread::join(tid);
+        let homed = probe::homed_on(t);
+        let fired_in_time = wait_for(100, || probe::signalled(t));
+        let after = all();
+        probe::close(t);
+        if homed != Some(h) {
+            return Err(format!("the timer armed on hart {h} is homed on {homed:?}"));
+        }
+        if !fired_in_time {
+            return Err(format!(
+                "the 1 ms timer armed on hart {h} did not fire in 100 ms"
+            ));
+        }
+        for i in 0..n {
+            let want = before[i] + u64::from(i == h);
+            if after[i] != want {
+                return Err(format!(
+                    "hart {h}'s timer: the expiries run on hart {i} went from {} to {} (wanted {want})",
+                    before[i], after[i]
+                ));
+            }
+        }
+    }
+    if n < 2 {
+        return Ok(());
+    }
+    let v = n - 1;
+    let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+    let before = all();
+    let tid = thread::spawn_on("timer_arm", 20, timer_arm_here_late, t.0 as usize, v);
+    thread::join(tid);
+    let r = (|| {
+        if probe::homed_on(t) != Some(v) {
+            return Err(format!("the timer was not armed on hart {v}"));
+        }
+        thread::hart_set_online(v as u64, false)
+            .map_err(|e| format!("hart {v} would not go offline: {e:?}"))?;
+        let moved = probe::homed_on(t);
+        if moved == Some(v) || moved.is_none() {
+            return Err(format!(
+                "the timer stayed homed on the offline hart {v}: {moved:?}"
+            ));
+        }
+        if !wait_for(500, || probe::signalled(t)) {
+            return Err(format!("the timer of the offline hart {v} did not fire"));
+        }
+        let after = all();
+        if after[v] != before[v] {
+            return Err(format!("the offline hart {v} ran an expiry"));
+        }
+        if (0..v).map(|i| after[i] - before[i]).sum::<u64>() != 1 {
+            return Err(format!(
+                "the expiry did not run on an online hart: {before:?} then {after:?}"
+            ));
+        }
+        Ok(())
+    })();
+    let back = thread::hart_set_online(v as u64, true);
+    probe::close(t);
+    r?;
+    back.map_err(|e| format!("hart {v} would not come back: {e:?}"))
+}
+
+/// `timer_arm_here`, for a timer due 100 ms ahead (long enough for its hart to go offline first).
+fn timer_arm_here_late(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + 100 * MS);
+}
 
 /// Wait up to `ms` milliseconds for `ready`.
 fn wait_for(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
