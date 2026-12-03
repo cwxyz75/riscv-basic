@@ -613,6 +613,46 @@ impl PageMap {
         !was
     }
 
+    /// `touch`, and for an ordinary VMO's map (`ordinary`: no pager) `cancel_transit` too, in the one lookup a use costs (T324: the fault path's hot spot): `None`
+    /// when the page has no frame (nothing changed); otherwise `Some(whether a write-out of it was under way and is ended)`. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn used(&mut self, page: u64, ordinary: bool) -> Option<bool> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let slot = (page % CHUNK) as usize;
+        if !is_frame(leaf.slots[slot]) {
+            return None;
+        }
+        let bit = 1u64 << slot;
+        leaf.recent |= bit;
+        let was = ordinary && leaf.transit & bit != 0;
+        if was {
+            leaf.transit &= !bit;
+        }
+        Some(was)
+    }
+
+    /// The pages `first .. first + n` (`n` at most 64) that hold a frame, as a mask (bit `i` is page `first + i`): one lookup of each leaf the window touches,
+    /// not one of each page. What a fault-around asks before it looks at any page: most of the window's pages hold nothing.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= 64, so every shift is below 64; a slot index is below CHUNK
+    #[inline(never)]
+    pub fn frame_mask(&self, first: u64, n: u64) -> u64 {
+        let end = first.saturating_add(n.min(64));
+        let (mut mask, mut p) = (0u64, first);
+        while p < end {
+            let base = p - p % CHUNK;
+            let stop = end.min(base + CHUNK);
+            if let Some(leaf) = self.leaves.get(&(base / CHUNK)) {
+                for pg in p..stop {
+                    if is_frame(leaf.slots[(pg - base) as usize]) {
+                        mask |= 1u64 << (pg - first);
+                    }
+                }
+            }
+            p = stop;
+        }
+        mask
+    }
+
     /// Was the page used since the sweep last passed it (T321)? False for a page with no frame.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
     pub fn is_recent(&self, page: u64) -> bool {

@@ -2340,6 +2340,15 @@ impl Vmos {
         Some((pfn, own && self.writable_page(id, page)))
     }
 
+    /// The pages `first .. first + n` of VMO `id` that may have a frame to map, as a mask (bit `i` is page `first + i`), for a VMO that inherits nothing: its own
+    /// index is all there is to look at (`lookup_hit` would find a frame only in it), and one walk of the leaves says which pages have one. `None` for a VMO
+    /// that has a parent (a page may be an ancestor's) or is gone: the caller asks page by page.
+    #[inline(never)]
+    pub fn window_frames(&self, id: u64, first: u64, n: u64) -> Option<u64> {
+        let v = self.vmo(id).filter(|v| v.parent.is_none())?;
+        Some(v.committed.frame_mask(first, n))
+    }
+
     /// Is page `page` of VMO `id`'s own index in transit to swap (T324)? What a fault-around leaves unmapped: a mapping of it would end the write-out.
     pub fn in_transit(&self, id: u64, page: u64) -> bool {
         self.vmo(id).is_some_and(|v| {
@@ -2627,23 +2636,17 @@ impl Vmos {
             let Some(v) = Self::vmo_in(&mut self.slots, cur) else {
                 return;
             };
-            if v.pager.is_some() && v.committed.touch(page) {
+            // (one lookup for a page that has a frame: its bit, and for an ordinary VMO's page, T324: it is not a victim of the swap-out sweep's next round, and
+            // a use ends a write-out of it that is under way (a mapping may come of this, and the copy written out would be stale), so the page is a candidate
+            // again and a sweep that found nothing to take is due)
+            if let Some(ended) = v.committed.used(page, v.pager.is_none()) {
+                if ended {
+                    self.swap_due = true;
+                }
                 return;
             }
             match v.committed.entry(page) {
-                Entry::Frame(_) => {
-                    // (T324: a page of an ordinary VMO that is used is not a victim of the swap-out sweep's next round, and a use ends a write-out of it that
-                    // is under way: a mapping may come of this, and the copy written out would be stale)
-                    if v.pager.is_none() {
-                        v.committed.touch(page);
-                        if v.committed.cancel_transit(page) {
-                            // (the page is a candidate again: a sweep that found nothing to take is due)
-                            self.swap_due = true;
-                        }
-                    }
-                    return;
-                }
-                Entry::Hole | Entry::Swap(_) => return,
+                Entry::Frame(_) | Entry::Hole | Entry::Swap(_) => return,
                 Entry::None => {}
             }
             let Some(link) = v.parent else {
@@ -8282,11 +8285,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
         plan: &FaultPlan,
         out: &mut MappedPages,
     ) {
-        // (as `fault_map`: a page the VMO only inherits is mapped read-only)
-        let own_perms = |own: bool| Perms {
-            write: plan.perms.write && own,
-            ..plan.perms
-        };
         let (start, page_va, vmo, vmo_page0, region_pages) = (
             plan.start,
             plan.page_va,
@@ -8298,40 +8296,71 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let window = FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE;
         let lo = (page_va & !(window - 1)).max(start);
         let hi = ((page_va & !(window - 1)) + window).min(start + region_pages * PAGE_SIZE);
+        // (one walk of the window's leaves for a VMO that inherits nothing: a neighbour with no frame, the common case, costs nothing more)
+        let window_frames = vmos.window_frames(
+            vmo,
+            vmo_page0 + (lo - start) / PAGE_SIZE,
+            (hi - lo) / PAGE_SIZE,
+        );
         let mut q = lo;
         while q < hi {
-            if q != page_va {
-                let qpage = (q - start) / PAGE_SIZE;
-                // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen)
-                if vmos.in_transit(vmo, vmo_page0 + qpage) {
-                    q += PAGE_SIZE;
-                    continue;
-                }
-                if let Some((qpfn, qown)) = vmos.frame_info(vmo, vmo_page0 + qpage) {
-                    let perms = own_perms(qown);
-                    if self.table.translate(mm, q).is_none() {
-                        debug_assert!(
-                            self.meter.is_none() || self.table.tables_missing(mm, q, 1) == 0,
-                            "a fault-around in a metered address space would build a page table nobody was charged for"
-                        );
-                        let qmanaged = mm.db.is_managed(qpfn);
-                        if qmanaged && mm.db.inc(qpfn).is_err() {
-                            break;
-                        }
-                        if self.table.map(mm, q, qpfn, perms).is_err() {
-                            if qmanaged {
-                                let _ = mm.db.dec(qpfn);
-                            }
-                            break;
-                        }
-                        out.first = out.first.min(q);
-                        out.last = out.last.max(q);
-                        out.exec = out.exec.saturating_add(u64::from(perms.exec));
-                    }
-                }
+            if q != page_va
+                && window_frames.is_none_or(|m| m >> ((q - lo) / PAGE_SIZE) & 1 != 0)
+                && self.fault_around_page(mm, vmos, plan, q, out)
+            {
+                break;
             }
             q += PAGE_SIZE;
         }
+    }
+
+    /// One neighbour `q` of a fault-around (`fault_around`): mapped if the VMO has a frame for it, it is not in transit to swap and it is not mapped yet. Whether
+    /// the fault-around is to stop (a reference or a table could not be had). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `q` is a page of the region, so the page index sums stay inside the VMO
+    #[inline(never)]
+    fn fault_around_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        vmos: &Vmos,
+        plan: &FaultPlan,
+        q: u64,
+        out: &mut MappedPages,
+    ) -> bool {
+        let (vmo, qpage) = (plan.vmo, plan.vmo_page + (q - plan.start) / PAGE_SIZE);
+        let Some((qpfn, qown)) = vmos.frame_info(vmo, qpage) else {
+            return false;
+        };
+        // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen. Asked only of a page that has a
+        // frame: most neighbours of a fault have none, and this is the fault path's hot loop)
+        if vmos.in_transit(vmo, qpage) {
+            return false;
+        }
+        // (as `fault_map`: a page the VMO only inherits is mapped read-only)
+        let perms = Perms {
+            write: plan.perms.write && qown,
+            ..plan.perms
+        };
+        if self.table.translate(mm, q).is_some() {
+            return false;
+        }
+        debug_assert!(
+            self.meter.is_none() || self.table.tables_missing(mm, q, 1) == 0,
+            "a fault-around in a metered address space would build a page table nobody was charged for"
+        );
+        let qmanaged = mm.db.is_managed(qpfn);
+        if qmanaged && mm.db.inc(qpfn).is_err() {
+            return true;
+        }
+        if self.table.map(mm, q, qpfn, perms).is_err() {
+            if qmanaged {
+                let _ = mm.db.dec(qpfn);
+            }
+            return true;
+        }
+        out.first = out.first.min(q);
+        out.last = out.last.max(q);
+        out.exec = out.exec.saturating_add(u64::from(perms.exec));
+        false
     }
 
     /// Unmap everything and free the tables of a process whose table shares the kernel's
