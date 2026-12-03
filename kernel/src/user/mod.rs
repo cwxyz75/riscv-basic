@@ -331,7 +331,7 @@ fn kind_index(o: &ipc::KObj) -> usize {
 
 /// Print every process that exists (a leak test's failure report, T278): what it is waiting for to be torn down. The report is built
 /// under the lock and printed after it.
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended, and the harness-only stall report)
 pub fn report_processes() {
     use core::fmt::Write as _;
     let lines: alloc::vec::Vec<alloc::string::String> = locked_state(|s| {

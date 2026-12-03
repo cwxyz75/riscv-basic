@@ -505,7 +505,7 @@ ATOMICS = {
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
     "kernel/src/chaos.rs": (10, "the chaos feature's per-hart generator states, enable flag, point mask and delay counter (KT7: test-build diagnostics, no code without the feature)"),
     "kernel/src/latency.rs": (23, "latency trace counters (diagnostics only)"),
-    "kernel/src/stalldiag.rs": (15, "the stall report (T324 follow-up): diagnostics only, read and written racily by the harts' idle loops, a heartbeat flag per hart and the console output counts it compares"),
+    "kernel/src/stalldiag.rs": (19, "the stall report (T324 follow-up): diagnostics only, read and written racily by the harts' idle loops, a heartbeat flag per hart and the console output counts it compares"),
     "kernel/src/pause.rs": (7, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only)"),
     "kernel/src/user/lifecycle.rs": (6, "the number of threads with suspend state (EX1): a copy of the table's size, read with no lock by `thread::block` so that a kernel thread that blocks holding a lock the big lock must not be taken under pays one load; the table itself is under the big lock; and the kernel thread waiting for teardowns (T308: one word, written by the waiter under the big lock and read by a teardown's end under it)"),
     "kernel/src/smp.rs": (17, "hart bring-up and IPI flags, the two counters of instruction-cache synchronisations (PL7), and the lock-exclusion test's deadline (T266); the boot hart's ASID width, stored once before the secondaries start and compared by each as it starts (T205 (4))"),

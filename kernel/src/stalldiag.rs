@@ -12,12 +12,16 @@ use crate::percpu::MAX_HARTS;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 /// A hart with nothing armed wakes this often to look (nanoseconds).
-const BEAT_NS: u64 = 10_000_000_000;
+const BEAT_NS: u64 = 20_000_000_000;
 /// No output for this long with every hart idle is a hang (nanoseconds).
 const QUIET_NS: u64 = 30_000_000_000;
+/// Every hart idle must hold for this long, at looks that agree, before a report (nanoseconds): a slow test whose threads block for a moment is not a hang.
+const HOLD_NS: u64 = 5_000_000_000;
 /// A hart that passed through its idle loop this recently is idle (nanoseconds).
 const RECENT_NS: u64 = 200_000_000;
 
+/// When this hart's heartbeat is due, as the hart that armed it last (a hint for `after_halt`; one word: a wrong hart's value is a missing or extra note).
+static BEAT: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicU8 = AtomicU8::new(255);
 /// The console's output count as the last look saw it, and when it last changed.
 static SEEN_TAKES: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +32,8 @@ static HALTED: [AtomicBool; MAX_HARTS] = [const { AtomicBool::new(false) }; MAX_
 static PASSED: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
 /// The console's output count when the last report ended (its own lines included): a new report needs output since, so a hang reports once and a slow
 /// test that was silent for a while does not use up the report of a later hang.
+/// Since when every look has found every hart idle (0: some look did not).
+static ALL_IDLE_SINCE: AtomicU64 = AtomicU64::new(0);
 static REPORTED_TAKES: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn enabled() -> bool {
@@ -58,18 +64,34 @@ pub fn before_halt(h: usize, now: u64, ev: Option<u64>) {
         return;
     }
     if ev.is_none() {
+        BEAT.store(now.saturating_add(BEAT_NS), Ordering::Relaxed);
         crate::timer::program(Some(now.saturating_add(BEAT_NS)));
+    } else {
+        BEAT.store(0, Ordering::Relaxed);
     }
-    check(h, now);
     if let Some(a) = HALTED.get(h) {
         a.store(true, Ordering::SeqCst);
     }
 }
 
 /// The hart woke from its halt, interrupts still off.
-pub fn after_halt(h: usize) {
+pub fn after_halt(h: usize, now: u64, work: impl FnOnce() -> bool) {
     if let Some(a) = HALTED.get(h) {
         a.store(false, Ordering::SeqCst);
+    }
+    // (a wake by the heartbeat itself that finds work queued: the heartbeat rescued a lost poke, which without it is a hang; say so)
+    if enabled()
+        && BEAT.load(Ordering::Relaxed) != 0
+        && now >= BEAT.load(Ordering::Relaxed)
+        && work()
+    {
+        let mut out = crate::console::Console;
+        let _ = core::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "stalldiag: hart {h} woke by its heartbeat with work queued: a lost poke\n"
+            ),
+        );
     }
 }
 
@@ -92,8 +114,17 @@ fn check(h: usize, now: u64) {
                 .get(x)
                 .is_some_and(|a| now.saturating_sub(a.load(Ordering::Relaxed)) < RECENT_NS)
     });
-    if all_idle && takes != REPORTED_TAKES.load(Ordering::SeqCst) {
-        REPORTED_TAKES.store(takes, Ordering::SeqCst); // (before the report: a second hart that gets here meanwhile sees it taken)
+    if !all_idle {
+        ALL_IDLE_SINCE.store(0, Ordering::Relaxed);
+        return;
+    }
+    let since = ALL_IDLE_SINCE.load(Ordering::Relaxed);
+    if since == 0 {
+        ALL_IDLE_SINCE.store(now.max(1), Ordering::Relaxed);
+        return;
+    }
+    if now.saturating_sub(since) >= HOLD_NS && REPORTED_TAKES.swap(takes, Ordering::SeqCst) != takes
+    {
         report(started, now);
         REPORTED_TAKES.store(crate::console::output_takes(), Ordering::SeqCst);
     }

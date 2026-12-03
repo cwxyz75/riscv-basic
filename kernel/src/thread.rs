@@ -556,7 +556,7 @@ fn idle_main(_: usize) {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
-        crate::stalldiag::after_halt(hart());
+        crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);
         irq::restore(was);

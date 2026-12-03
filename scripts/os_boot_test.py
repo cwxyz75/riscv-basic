@@ -928,7 +928,7 @@ def wait_streaming(proc, started, last_out, chunks):
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
-                guest = [c for c in chunks if not c.startswith(b"##HOSTSTALL ")]  # (the guest's last line, not the injector's)
+                guest = [c for c in chunks if not c.startswith((b"##HOSTSTALL ", b"stalldiag:", b"leak:"))]  # (the guest's last line, not the injector's)
                 TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})" + stall_diagnosis()
             else:
                 continue
@@ -1382,7 +1382,7 @@ def run_with(kernel, extra, fixtures):
         # the entropy source are PCI functions, `pci_args`. The wired-interrupt tests use the RTC.)
         *(["-append", " ".join(a for a in ("bench=full" if os.environ.get("OS_BENCH_FULL") == "1" else "",
                                            "net=lossy" if os.environ.get("OS_NET_LOSSY") else "",
-                                           "stalldump",  # (a hang with every hart idle prints what waits for what, after 25 s: `kernel/src/stalldiag.rs`)
+                                           "stalldump",  # (a hang with every hart idle prints what waits for what, after 30 s of silence: `kernel/src/stalldiag.rs`)
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
                                            f"ram={os.environ.get('OS_RAM', '256M')}",
