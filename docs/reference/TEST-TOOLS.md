@@ -73,6 +73,16 @@ After a passing boot the harness prints the suite's guest time and the six slowe
 commits from the epic's fork point on `origin/main` to `HEAD`, running one make target per step (default `os-ktest-4`).
 It needs a clean tree and leaves the bisect open; `git bisect reset` returns to the branch.
 
+**A boot that hangs.** The harness puts `stalldump` on the kernel line. A hart in its idle loop checks whether the console has printed nothing
+for 30 s while every other hart is halted in its idle loop or passing through it (nothing runs and nothing is said: a hang with the harts parked, or one in
+which they spin in the scheduler's idle path); if so the kernel prints, once per silence, lines
+starting `stalldiag:` (`kernel/src/stalldiag.rs`): every hart's current thread, queue and next event, the scheduler's record of every thread
+(state, park word, deadline), the pager table (waits, requests not written, wakes not yet issued), every thread registered on an object with
+the object's signals now (a thread waiting for READABLE on an object that shows it is a lost wake), and the processes. A hart that idles with
+nothing armed arms a heartbeat 10 s ahead so the check runs; a boot without the word arms and checks nothing. The harness separately asks
+QEMU's monitor for each hart's mode, pc, `ra` and `sp` three times, half a second apart, when it declares a stall. (A test that sleeps for 30 s with everything idle, such as the swap tests under
+host stalls, also prints a report: it is a look, not a failure.) (all harts in M-mode at one pc is OpenSBI's retentive suspend, a `wfi`).
+
 **IOMMU faults.** The suite prints `iofaults: <test> <n>` for each test during which the IOMMU counted faults
 (`debug_stat` 150) and `iofaults: suite <n>` for the whole test run (from the first test to the last; the kernel's own
 boot self-test is outside it). `os_boot_test.py` fails a boot whose faults fall in a test that is not in its

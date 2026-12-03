@@ -458,6 +458,7 @@ fn idle_mode() -> u8 {
 fn idle_main(_: usize) {
     loop {
         IDLE_SPINS.fetch_add(1, Ordering::Relaxed);
+        crate::stalldiag::idle_pass(hart());
         let was = irq::save_and_disable();
         if hart_idle_step() {
             // (a hart going offline spins until it is empty, so a late `switched` or a record in transit is noticed)
@@ -548,12 +549,14 @@ fn idle_main(_: usize) {
         if long && me.frame_cache.mirror() != 0 {
             crate::kmem::flush_frame_cache();
         }
+        crate::stalldiag::before_halt(hart(), idle_from, ev);
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
             me.idle_suspend.fetch_add(1, Ordering::Relaxed);
         } else {
             me.idle_wfi.fetch_add(1, Ordering::Relaxed);
             crate::arch::cpu_idle();
         }
+        crate::stalldiag::after_halt(hart(), now_ns(), || sched().idle_has_work(hart()));
         me.idle_ns
             .fetch_add(now_ns().saturating_sub(idle_from), Ordering::Relaxed);
         irq::restore(was);
@@ -1274,6 +1277,44 @@ fn starvation_report(verdict: kcore::watchdog::Verdict, tid: Tid, started: usize
         "{what} (per hart: current, queued, marked, in transit, next event: {harts}; the thread: {})",
         thread_record_text(tid)
     );
+}
+
+/// The scheduler's half of the stall report (`stalldiag`): every hart's current thread, queue and next event, and the record of every thread that is not
+/// idle-ready (state, deadline, park word), one line each.
+#[cold]
+#[inline(never)]
+pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
+    let sc = sched();
+    let mut v = alloc::vec::Vec::new();
+    v.push(alloc::format!(
+        "harts (current, queued, marked, in transit, next event): {}",
+        hart_states_text(started)
+    ));
+    for tid in sc.tids() {
+        if let Some(line) = sc.stall_line(tid) {
+            v.push(line);
+        }
+    }
+    v
+}
+
+/// `hart_states` in every build.
+#[cold]
+#[inline(never)]
+fn hart_states_text(started: usize) -> alloc::string::String {
+    let sc = sched();
+    let harts: alloc::vec::Vec<_> = (0..started)
+        .map(|i| {
+            (
+                sc.current_on(i),
+                sc.queued_on(i),
+                sc.resched_pending(i),
+                sc.in_transit(i),
+                sc.next_event_on(i),
+            )
+        })
+        .collect();
+    alloc::format!("{harts:?}")
 }
 
 /// The watchdog's verdict as the first words of its report.

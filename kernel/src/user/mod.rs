@@ -331,7 +331,7 @@ fn kind_index(o: &ipc::KObj) -> usize {
 
 /// Print every process that exists (a leak test's failure report, T278): what it is waiting for to be torn down. The report is built
 /// under the lock and printed after it.
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended, and the harness-only stall report)
 pub fn report_processes() {
     use core::fmt::Write as _;
     let lines: alloc::vec::Vec<alloc::string::String> = locked_state(|s| {
@@ -402,6 +402,55 @@ pub fn report_processes() {
     let mut out = crate::console::Console;
     for l in lines {
         let _ = writeln!(out, "{l}");
+    }
+}
+
+/// The user half of the stall report (`stalldiag`): the pager table (the waits, the requests not written, the wakes not yet issued), every thread registered
+/// on an object's signals with the object's kind and **current signals** (a thread that waits for READABLE on an object that shows it is a lost wake), the
+/// user threads' flags, and the futex sleepers. Built under the lock, printed after it.
+#[inline(never)]
+pub fn report_stall() {
+    use core::fmt::Write as _;
+    let mut lines: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    locked_state(|s| {
+        lines.push(s.pagers.describe());
+        stall_waits(s, &mut lines);
+        stall_threads(s, &mut lines);
+    });
+    let mut out = crate::console::Console;
+    for l in lines {
+        let _ = writeln!(out, "stalldiag: {l}");
+    }
+    let _ = writeln!(out, "stalldiag: futex sleepers {}", futex_sleepers());
+}
+
+/// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
+#[inline(never)]
+fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
+    for (t, o, k) in s.waits.registrations() {
+        let kind = s.objs.get(o).map_or("gone", |obj| {
+            KIND_NAMES.get(kind_index(obj)).copied().unwrap_or("?")
+        });
+        let sig = ipc::signals_of_object(&s.objs, o);
+        v.push(alloc::format!(
+            "waiter thread {t} on {kind} {o:?}: {k} (the object's signals now {sig:?})"
+        ));
+    }
+}
+
+/// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
+#[inline(never)]
+fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
+    for (tid, t) in s.threads.iter() {
+        if t.parked || t.suspend.is_some() || t.interrupt || t.exc_pending.is_some() {
+            v.push(alloc::format!(
+                "thread {tid}: parked {} suspended {} interrupt {} exc_pending {:?}",
+                t.parked,
+                t.suspend.is_some(),
+                t.interrupt,
+                t.exc_pending
+            ));
+        }
     }
 }
 

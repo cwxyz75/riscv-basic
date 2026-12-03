@@ -82,6 +82,15 @@ pub struct Console;
 /// value is the owner's hart index + 1, or 0 when free.
 static UART_OWNER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// How many times the UART lock was taken from free since boot: output, as far as the stall report (`stalldiag`) is concerned (a counter, no clock: the
+/// console is used before the timer is set up).
+static OUTPUT_TAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The count of outermost UART lock takes so far: it changes whenever anything is printed.
+pub fn output_takes() -> u64 {
+    OUTPUT_TAKES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn with_uart<R>(f: impl FnOnce() -> R) -> R {
     use core::sync::atomic::Ordering;
     // (interrupts off, but deliberately *not* the BKL: the console is used outside it, and the
@@ -98,6 +107,7 @@ fn with_uart<R>(f: impl FnOnce() -> R) -> R {
             {
                 core::hint::spin_loop();
             }
+            OUTPUT_TAKES.fetch_add(1, Ordering::Relaxed);
         }
         let r = f();
         if outer {
