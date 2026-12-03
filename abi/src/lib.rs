@@ -923,6 +923,9 @@ pub mod limits {
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
     /// any device window the system drives maps at once. A larger range is TOO_BIG.
     pub const MAX_PHYSICAL_PAGES: u64 = 16384;
+    /// The most pages one `pager_supply`, `pager_fail`, `pager_query_dirty`, `pager_writeback_begin` or `pager_writeback_done` may name (KW1, AC7: each
+    /// works over its range in one section, under every address space's lock for a supply or a writeback's begin): 64 MiB. A longer range is TOO_BIG.
+    pub const MAX_PAGER_RANGE_PAGES: u64 = 16384;
     /// The most slots (free ones included) the source's handle table may have for `process_clone_handles` (KW1, AC7): the copy walks every slot of the
     /// source and of the plan in one section, so a larger table is TOO_BIG, before any effect (a `fork` of a program whose table has grown past it is
     /// refused, as Linux's `fork` is when the descriptor table cannot be copied).

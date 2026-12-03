@@ -135,6 +135,11 @@ fn range<M: PhysMem>(
         return Err(Status::InvalidArgs);
     }
     let (first, count) = pager_window(mem.fam(vmo).vmos, pager, vmo, offset / 4096, length / 4096)?;
+    // (KW1, AC7: every range call works over its range in one section, so the range is capped, after it is known to be the pager's and inside the VMO and
+    // before anything else is looked at)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
     Ok((pager, vmo, first, count))
 }
 

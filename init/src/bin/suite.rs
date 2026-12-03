@@ -5038,11 +5038,19 @@ fn process_resume_takes_windows_in_slices() -> Outcome {
     outcome
 }
 
-/// `job_kill` of a job of processes takes a preemption point after each victim (KW1, AC7), and each victim's own teardown has its own.
+/// `job_kill` of a job of processes takes a preemption point after each victim (KW1, AC7), beside what each victim's own teardown takes: the windows of
+/// one such victim killed alone are measured first, so the count isolates `job_kill`'s own.
 fn job_kill_takes_windows_in_slices() -> Outcome {
     const PROCS: u64 = 16;
     let root = root_job()?;
-    let j = job_kb(root, u64::MAX, u64::MAX, 4 * PROCS, 1 << 20)?;
+    let j = job_kb(root, u64::MAX, u64::MAX, 4 * (PROCS + 1), 1 << 20)?;
+    // one process of the same kind (unstarted, nothing in it) killed alone: its teardown's own windows
+    let alone = proc_create_in(j)?;
+    let r = sys::process_kill(alone, 1);
+    let each = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "kill one alone");
+    wait_ended(alone, 3000)?;
+    sys::handle_close(alone);
     let mut made = Vec::new();
     for _ in 0..PROCS {
         made.push(proc_create_in(j)?);
@@ -5050,7 +5058,8 @@ fn job_kill_takes_windows_in_slices() -> Outcome {
     let r = sys::job_kill(j, 1);
     let got = windows_of_last_call();
     ensure_eq!(st(r), Some(S::Ok), "kill the job");
-    at_least_between_slices("job_kill", got, PROCS, 1)?;
+    // (what the victims' teardowns take, then one between each two victims at least)
+    at_least_between_slices("job_kill", got.saturating_sub(PROCS * each), PROCS, 1)?;
     for p in made {
         wait_ended(p, 3000)?;
         sys::handle_close(p);
@@ -10168,6 +10177,44 @@ fn pager_calls_check_their_arguments() -> Outcome {
         Some(S::BadHandle),
         "pager_writeback_done needs a VMO"
     );
+    // KW1 (AC7): a range over `MAX_PAGER_RANGE_PAGES` is TOO_BIG for every range call, before anything else past the range is looked at
+    let cap = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
+    let big = ok(
+        sys::pager_create_vmo(pager, 2, (cap + 1) * 4096, 0),
+        "a pager VMO over the range limit",
+    )?
+    .a1 as u64;
+    let over = (cap + 1) * 4096;
+    for (what, r) in [
+        (
+            "pager_supply",
+            sys::pager_supply(pager, big, 0, over, src, 0),
+        ),
+        (
+            "pager_fail",
+            sys::pager_fail(pager, big, 0, over, S::PeerClosed as i32),
+        ),
+        (
+            "pager_query_dirty",
+            sys::pager_query_dirty(pager, big, 0, over, core::ptr::null_mut(), 0),
+        ),
+        (
+            "pager_writeback_begin",
+            sys::pager_writeback_begin(pager, big, 0, over),
+        ),
+        (
+            "pager_writeback_done",
+            sys::pager_writeback_done(pager, big, 0, over),
+        ),
+    ] {
+        ensure_eq!(st(r), Some(S::TooBig), "{what} over the range limit");
+    }
+    ensure_eq!(
+        st(sys::pager_writeback_done(pager, big, 0, cap * 4096)),
+        Some(S::Ok),
+        "pager_writeback_done at the limit"
+    );
+    sys::handle_close(big);
     // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
         st(sys::vmo_create_child(

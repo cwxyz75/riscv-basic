@@ -500,7 +500,7 @@ fn idle_main(_: usize) {
             let dropped = crate::user::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::IDLE_STEPS,
-                false,
+                crate::user::Between::Nothing,
             );
             // (a batch that dropped nothing backs the idle harts off: the pages were aged or are in use, and doing it again at once is work for nothing)
             kcore::reclaim::IDLE.done(now_ns(), dropped);
@@ -523,7 +523,7 @@ fn idle_main(_: usize) {
             let queued = crate::user::swap_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::IDLE_STEPS,
-                false,
+                crate::user::Between::Nothing,
             );
             kcore::swap::IDLE.done(now_ns(), queued);
             if queued > 0 {

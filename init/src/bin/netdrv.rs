@@ -369,7 +369,7 @@ impl Drv {
                     Some((_, msg::Msg::Detach)) => return Err(0),
                     _ => return Err(self.violation("an unexpected control message")),
                 },
-                Some(Sys::ShouldWait) => return Ok(()),
+                Some(Sys::ShouldWait) | Some(Sys::Retry) => return Ok(()),
                 _ => return Err(EXIT_CTL),
             }
         }

@@ -1323,7 +1323,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
             super::calls::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::PASS_MAX_STEPS,
-                true,
+                super::calls::Between::Switch,
             )
         }) > 0
     {
@@ -1571,7 +1571,13 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tr
         .saturating_add(64)
         .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);
     // (the one pass and the one retry; with no swap attached, that is all)
-    if tries == 0 && super::calls::reclaim_pass(want, kcore::reclaim::PASS_MAX_STEPS, true) > 0 {
+    if tries == 0
+        && super::calls::reclaim_pass(
+            want,
+            kcore::reclaim::PASS_MAX_STEPS,
+            super::calls::Between::Window,
+        ) > 0
+    {
         return true;
     }
     // (T324: writing pages out cures a want of frames, not a want of commit: a refusal with the commit room there is the frames')

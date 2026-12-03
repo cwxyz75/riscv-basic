@@ -622,3 +622,81 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     assert_eq!(pager_wait_end(&mut w.us, 9), Some(Err(Status::InvalidArgs)));
     let _ = vh2;
 }
+
+/// KW1 (AC7): the range calls of a pager work over their range in one section, so a range of more than `MAX_PAGER_RANGE_PAGES` pages is TOO_BIG, after
+/// the range is known to be the pager's and inside the VMO (INVALID_ARGS first) and before anything else is looked at or changed; at the limit it is taken.
+#[test]
+fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
+    let cap = abi::limits::MAX_PAGER_RANGE_PAGES;
+    let mut w = world();
+    let (vmo, vh) = w.pager_vmo(1, cap + 2);
+    w.begin(10, vmo, 0).unwrap();
+    let over = (cap + 1) * 4096;
+    let pg = w.pager;
+    macro_rules! mem {
+        ($w:ident) => {
+            &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs)
+        };
+    }
+    // (the source handle is not looked at: a value that names nothing would be BAD_HANDLE after the range)
+    assert_eq!(w.supply(vh, 0, over, 0x999, 0), Err(Status::TooBig));
+    assert_eq!(
+        pager_fail(
+            &mut w.us,
+            mem!(w),
+            1,
+            [pg, vh, 0, over, Status::NoMemory.code() as i64 as u64, 0]
+        ),
+        Err(Status::TooBig)
+    );
+    assert!(w.woken().is_empty(), "the refused failure woke nobody");
+    assert_eq!(
+        pager_query_dirty(&mut w.us, mem!(w), 1, [pg, vh, 0, over, 0x7000_0000, 8]),
+        Err(Status::TooBig),
+        "before the buffer is looked at"
+    );
+    assert_eq!(
+        pager_writeback_begin(&mut w.us, mem!(w), &mut w.tlb, 1, [pg, vh, 0, over, 0, 0]),
+        Err(Status::TooBig)
+    );
+    assert_eq!(
+        pager_writeback_done(&mut w.us, mem!(w), 1, [pg, vh, 0, over, 0, 0]),
+        Err(Status::TooBig)
+    );
+    // (past the VMO's end is INVALID_ARGS whatever the size)
+    assert_eq!(
+        pager_writeback_done(
+            &mut w.us,
+            mem!(w),
+            1,
+            [pg, vh, 4096, (cap + 2) * 4096, 0, 0]
+        ),
+        Err(Status::InvalidArgs)
+    );
+    // at the limit: taken
+    assert_eq!(
+        pager_writeback_done(&mut w.us, mem!(w), 1, [pg, vh, 0, cap * 4096, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(
+        pager_fail(
+            &mut w.us,
+            mem!(w),
+            1,
+            [
+                pg,
+                vh,
+                0,
+                cap * 4096,
+                Status::NoMemory.code() as i64 as u64,
+                0
+            ]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        w.woken(),
+        vec![10],
+        "the failure at the limit ended the wait"
+    );
+}

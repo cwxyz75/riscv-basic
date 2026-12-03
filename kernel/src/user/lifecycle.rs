@@ -384,9 +384,18 @@ pub(super) fn teardown_objects(process: &mut Process) {
             irq::window();
         }
     }
-    // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section)
-    while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
-        irq::window();
+    // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section; a job exception channel whose
+    // user end those slices freed has its kernel end reaped then, and what that leaves owed is paid the same way)
+    loop {
+        while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
+            irq::window();
+        }
+        if !locked_state(|s| {
+            ksys::exception::reap_closed_job_channels(s);
+            s.objs.owed() > 0
+        }) {
+            break;
+        }
     }
     // 3. what the process printed and did not end with a newline (its object is TERMINATED at the end of the teardown, after its memory and its
     // job's credits: `teardown_end`, T308)
@@ -456,12 +465,11 @@ fn teardown_mappings(
 ) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
     // frees, a table or a VMO's last frame, can be reused before every hart has dropped what it cached; X6: the hart cannot change under the shootdown);
-    // then a switch point (X4: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick's switch is taken)
+    // then a preemption point (X4, KW1: a trap from user mode arrives here with interrupts off, so the chunk boundary is where a tick is taken)
     loop {
         let was = irq::save_and_disable();
         let done = teardown_user_chunk(&mut aspace, ran, asids);
         irq::restore(was);
-        irq::without(|| {});
         if done {
             break;
         }
@@ -473,7 +481,6 @@ fn teardown_mappings(
         let was = irq::save_and_disable();
         let done = teardown_tables_chunk(&mut aspace, ran, asids);
         irq::restore(was);
-        irq::without(|| {});
         if done {
             break;
         }
@@ -677,14 +684,15 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     let me = any_state(|s| leave_record(s, code, whole));
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {
-            // (the siblings first: this leave is now the only one that will wake them, so nothing comes between the mark and the wake)
+            // (the siblings first: this leave is now the only one that will wake them; the mark is set before the wakes, which go 16 at a time with a
+            // preemption point between batches when no lock is held (KW1), so a sibling that sleeps between two batches sees the mark first)
             if first {
                 wake_threads_of(pid);
             }
             notify(); // waiters on this thread
                       // siblings: only when the whole process is going (a futex sleeper is on no queue, and a kill must reach it), and only by the
                       // leave that marked it so. A plain `thread_exit` changes nothing a sibling waits on; and once the process is marked (by a kill,
-                      // which woke them all as it marked it, or by an earlier whole exit, which did the same) every sibling has been woken and sees the
+                      // which wakes them all after it marked it, or by an earlier whole exit, which does the same) every sibling is woken and sees the
                       // mark before it sleeps again. Waking all of them on every exit is quadratic in the thread count: 2047 exits took minutes at
                       // four harts, and so did a kill of a process with 2000 suspended threads, each of which woke the rest as it died (T290)
         }

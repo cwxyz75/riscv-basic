@@ -184,8 +184,8 @@ impl ksys::Machine for KernelMachine {
         cfg!(feature = "fault-skip-cow-protect")
     }
     fn thread_cpu_ns(&self, tid: kcore::sched::Tid) -> u64 {
-        // (the list is in thread order, as `read_process` read the process's set: a search, not a walk, so the PROCESS topic's sum over its threads is
-        // not quadratic in them, KW1)
+        // (the list is in thread order, as `read_process` read the process's set: a search (by blocks, then within one), not a walk from the start, so
+        // the PROCESS topic's sum over its threads is not quadratic in them, KW1)
         let at = self.cpu.partition_point(|(t, _)| *t < tid);
         self.cpu
             .get(at)
@@ -422,9 +422,32 @@ fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys:
     }
 }
 
-/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
-/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
-pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+/// What comes between two steps of a reclaim or swap-out pass (KW1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Between {
+    /// Nothing: the idle loop's pass.
+    Nothing,
+    /// A switch point (`irq::without`): a page fault's pass, which takes no interrupt on top of the fault's frame.
+    Switch,
+    /// A preemption point (`irq::window()`): a system call's pass.
+    Window,
+}
+
+impl Between {
+    /// The point between two steps.
+    fn point(self) {
+        match self {
+            Between::Nothing => {}
+            Between::Switch => irq::without(|| {}),
+            Between::Window => irq::window(),
+        }
+    }
+}
+
+/// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `between`: what
+/// comes between two steps (a system call's pass has a preemption point, a page fault's a switch point, the idle loop's nothing). Returns the pages
+/// dropped. Call with no lock held.
+pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
     assert!(
         !crate::bkl::holds(),
@@ -438,8 +461,8 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             None => break,
             Some(n) => dropped = dropped.saturating_add(n),
         }
-        if switch && dropped < want && steps < max_steps {
-            irq::window();
+        if dropped < want && steps < max_steps {
+            between.point();
         }
     }
     dropped
@@ -506,9 +529,9 @@ fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
     })
 }
 
-/// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due. `switch`: a
-/// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages queued. Call with no lock held.
-pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+/// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due.
+/// `between`: as `reclaim_pass`'s. Returns the pages queued. Call with no lock held.
+pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     assert!(
         !crate::bkl::holds(),
         "swap_pass entered with the big lock held"
@@ -520,8 +543,8 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
             None => break,
             Some(n) => staged = staged.saturating_add(n),
         }
-        if switch && staged < want && steps < max_steps {
-            irq::window();
+        if staged < want && steps < max_steps {
+            between.point();
         }
     }
     staged
@@ -556,7 +579,11 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
     let staged = swap_pass(
         want.clamp(1, kcore::reclaim::PASS_MAX_PAGES),
         kcore::reclaim::PASS_MAX_STEPS,
-        true,
+        if in_call {
+            Between::Window
+        } else {
+            Between::Switch
+        },
     );
     let Some(area) = any_state(|s| ksys::swap::room_area(s)) else {
         return false;
@@ -1160,7 +1187,6 @@ pub(crate) fn drain_dying() {
         if !more || crate::bkl::holds() {
             return;
         }
-        irq::without(|| {});
         irq::window();
     }
 }

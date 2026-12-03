@@ -455,7 +455,11 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
                 super::calls::swap_pass(
                     kcore::reclaim::IDLE_BATCH,
                     kcore::reclaim::IDLE_STEPS,
-                    true,
+                    if in_call {
+                        super::calls::Between::Window
+                    } else {
+                        super::calls::Between::Switch
+                    },
                 )
             });
         }
