@@ -1187,7 +1187,7 @@ fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> boo
 pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let index = a[1];
     let begun = e.irq_iommu(
-        |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16), Status> {
+        |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16, JobId), Status> {
             let (handles, _) = c.caller.ok_or(Status::BadState)?;
             let d = ipc::iodomain_of(c.objs, handles, Handle(a[0]), DomainRights::IO_GRANT)?;
             let k = u16::try_from(index)
@@ -1204,7 +1204,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
                 .map_err(|e| e.status())?;
             iod::charge_vector(c.jobs, d.job).map_err(|e| e.status())?;
             match c.vecs.grant_begin(c.ids, c.harts, dom, k, d.job) {
-                Ok(v) => Ok((v, dom, k)),
+                Ok(v) => Ok((v, dom, k, d.job)),
                 Err(_) => {
                     iod::credit_vector(c.jobs, d.job);
                     Err(Status::NoMemory)
@@ -1212,17 +1212,17 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             }
         },
     );
-    let (v, d, k) = match begun.unwrap_or(Err(Status::NotSupported)) {
+    let (v, d, k, job) = match begun.unwrap_or(Err(Status::NotSupported)) {
         Ok(x) => x,
         Err(s) => return err(s),
     };
-    let r = grant_in(e, v, d, k);
+    let r = grant_in(e, v, d, k, job);
     // (a grant that failed gave its route back: its identity is retired and its charge credited before the call returns)
     settle_vectors(e);
     r
 }
 
-fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16) -> Reply {
+fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, job: JobId) -> Reply {
     let cancel = |e: &mut E| {
         let _ = e.irq(|c, _| c.vecs.grant_cancel(c.ids, c.harts, v));
     };
@@ -1270,7 +1270,7 @@ fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16) -> Reply {
         return err(Status::BadState);
     }
     resettle(e);
-    grant_attach(e, v, k)
+    grant_attach(e, v, k, job)
 }
 
 /// The grant's entry, written once its identity is open (bounded): true when the write was tried (`written` says how it went).
@@ -1305,14 +1305,15 @@ fn grant_written<E: IoEnv>(
 }
 
 /// 8.3, the end: the object, and the file armed.
-fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16) -> Reply {
+/// (AC4: the interrupt object is charged to `job`, the domain's, as the vector is)
+fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, job: JobId) -> Reply {
     // the object, and the file armed: in one section with the route's state, so a destruction cannot come between
     let made = e.irq_iommu(|c, s, mem, regs, _| -> Result<u64, Status> {
         if c.vecs.state(v) != Some(RState::Live) {
             return Err(Status::BadState);
         }
         let made = match c.caller {
-            Some((handles, job)) => ipc::vector_object_create_in(
+            Some((handles, _)) => ipc::vector_object_create_in(
                 c.objs,
                 handles,
                 v,

@@ -1210,6 +1210,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
         let counts = |js: &[u64]| -> Result<Vec<u64>, Detail> {
             js.iter().map(|&j| objects_of(j)).collect()
         };
+        let src = vmo(1)?;
         let before = counts(&[p, g, sibling, root])?;
         for j in both {
             ensure_eq!(
@@ -1234,7 +1235,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
             );
             ensure_eq!(
                 st(sys::vmo_create_child(
-                    vmo(1)?,
+                    src,
                     0,
                     4096,
                     j,
@@ -1351,6 +1352,33 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
             "job_create under a job that denies jobs"
         );
         sys::handle_close(nojobs);
+        // the machine-only creators (`interrupt_create`, `resource_dtb`, `vmo_create_physical`) honour the policy too: INTERRUPT and VMO denied
+        let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+        let nm = job_denying(root, d::INTERRUPT | d::VMO)?;
+        let before = objects_of(nm)?;
+        ensure_eq!(
+            st(sys::resource_dtb_in(res, nm)),
+            Some(S::AccessDenied),
+            "resource_dtb in a job that denies VMOs"
+        );
+        ensure_eq!(
+            st(sys::vmo_create_physical_in(res, RTC_PA, 4096, nm)),
+            Some(S::AccessDenied),
+            "vmo_create_physical in a job that denies VMOs"
+        );
+        // (a machine with no RTC source admitted, or one already owned, says so before the policy is asked)
+        let irq = sys::interrupt_create_in(res, RTC_IRQ, nm);
+        ensure!(
+            matches!(
+                st(irq),
+                Some(S::AccessDenied | S::NotSupported | S::InvalidArgs | S::BadState)
+            ),
+            "interrupt_create in a job that denies interrupts: {:?}",
+            st(irq)
+        );
+        ensure_eq!(objects_of(nm)?, before, "nothing was charged");
+        sys::handle_close(nm);
+        sys::handle_close(src);
         for h in [p, g, sibling, w] {
             sys::handle_close(h);
         }

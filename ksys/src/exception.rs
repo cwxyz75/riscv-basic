@@ -795,6 +795,9 @@ pub fn exception_channel(
     target: Target,
 ) -> Result<u64, Status> {
     let (existing, job, pid_or_job) = exc_target(us, me, target)?;
+    // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone)
+    jobs.admit(job, abi::deny::CHANNEL)
+        .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
     let made = cover(us, jobs, pid_or_job)?;
     exc_make(us, jobs, me, (existing, job, pid_or_job))

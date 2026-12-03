@@ -1112,8 +1112,8 @@ fn revoke_stops_the_vector_and_gives_everything_back() {
     assert_eq!(vector_usage(&mut h, job).0, Some(0));
     assert_eq!(
         h.kernel_bytes(j),
-        kcore::ipc::OBJECT_BYTES,
-        "the domain's bytes and its files' given back: what is left is the domain's object, charged to the job its call named (AC4) and held by the handle still open"
+        3 * kcore::ipc::OBJECT_BYTES,
+        "the domain's bytes and its files' given back: what is left is the objects of the domain and of the two interrupts whose handles are still open (`y`, `x3`), charged to the job the domain's call named (AC4)"
     );
     assert_eq!(
         h.err(nr::INTERRUPT_ACK, [x3, 0, 0, 0, 0, 0]),
@@ -1461,6 +1461,14 @@ fn the_device_domain_calls_charge_the_named_job_and_honour_its_policy() {
         Status::AccessDenied
     );
     assert_eq!((h.w.jobs.usage(jo).unwrap(), h.w.objs.live()), before);
+    let jfree = h.job_of(free);
+    let (mine, theirs) = (objects(&h, me), objects(&h, jfree));
     let (x, _) = h.grant(d2, 0);
     assert!(x != 0, "the other domain's job allows it");
+    assert_eq!(
+        objects(&h, jfree),
+        theirs + 1,
+        "the interrupt object is charged to the domain's job"
+    );
+    assert_eq!(objects(&h, me), mine, "and not to the caller's");
 }
