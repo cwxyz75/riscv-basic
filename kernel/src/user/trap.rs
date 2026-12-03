@@ -1302,7 +1302,7 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     let (mut ok, mut need, mut no_memory) = resolve_user_fault_once(va, access);
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
     if no_memory
-        && without_bkl(|| {
+        && crate::bkl::released(|| {
             super::calls::reclaim_pass(
                 kcore::reclaim::IDLE_BATCH,
                 kcore::reclaim::PASS_MAX_STEPS,
@@ -1317,21 +1317,12 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
     let mut tries = 0u32;
     while no_memory
         && tries < super::calls::SWAP_RETRIES
-        && without_bkl(|| super::calls::swap_make_room(1, false))
+        && crate::bkl::released(|| super::calls::swap_make_room(1, false))
     {
         tries = tries.saturating_add(1);
         (ok, need, no_memory) = resolve_user_fault_once(va, access);
     }
     (ok, need)
-}
-
-/// Run `f` with the big kernel lock released however deeply this hart holds it (a page fault runs under it, a call does not): the reclaim and swap passes and
-/// the wait for room take their own sections and may switch threads, and so are entered with nothing held (the lock is taken again to the same depth after).
-fn without_bkl<R>(f: impl FnOnce() -> R) -> R {
-    let depth = crate::bkl::release_all();
-    let r = f();
-    crate::bkl::reacquire(depth);
-    r
 }
 
 /// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and whether it failed for want of memory.

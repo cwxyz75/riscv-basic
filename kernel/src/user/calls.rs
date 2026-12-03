@@ -381,6 +381,11 @@ fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys:
 /// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `switch`: a
 /// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages dropped. Call with no lock held.
 pub(crate) fn reclaim_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+    // (the passes take their own sections: a hart that holds the big lock here, a page fault's, would trip the lock's own assertion in the middle of a section; `bkl::released` releases it for them)
+    assert!(
+        !crate::bkl::holds(),
+        "reclaim_pass entered with the big lock held"
+    );
     let (mut dropped, mut steps) = (0u64, 0u64);
     kcore::reclaim::note_pass();
     while dropped < want && steps < max_steps {
@@ -460,6 +465,10 @@ fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
 /// One swap-out pass (T324, OD254): steps of the sweep until `want` pages were queued for writing, `max_steps` steps were taken, or no family is due. `switch`: a
 /// switch point between steps (a thread that asked for the pass; the idle loop has none). Returns the pages queued. Call with no lock held.
 pub(crate) fn swap_pass(want: u64, max_steps: u64, switch: bool) -> u64 {
+    assert!(
+        !crate::bkl::holds(),
+        "swap_pass entered with the big lock held"
+    );
     let (mut staged, mut steps) = (0u64, 0u64);
     while staged < want && steps < max_steps {
         steps = steps.saturating_add(1);
@@ -483,6 +492,10 @@ pub(crate) const SWAP_RETRIES: u32 = 1 << 16;
 /// again: a write completed, or one was queued and had completed by the time the wait began. False when nothing can come of it: no swap, no page to write,
 /// nothing in flight, or the area died. Nothing is held.
 pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
+    assert!(
+        !crate::bkl::holds(),
+        "swap_make_room entered with the big lock held"
+    );
     if !kcore::swap::on() || irq::without(super::lifecycle::killed_now).is_some() {
         return false;
     }

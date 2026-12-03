@@ -926,10 +926,10 @@ def wait_streaming(proc, started, last_out, chunks):
         except subprocess.TimeoutExpired:
             now = time.monotonic()
             if now - started > TIMEOUT:
-                TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s"
+                TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
                 guest = [c for c in chunks if not c.startswith(b"##HOSTSTALL ")]  # (the guest's last line, not the injector's)
-                TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})"
+                TIMEOUT_REASON[0] = f"stalled: no output for {STALL} s (the last line: {b''.join(guest[-1:]).decode(errors='replace').strip()[:100]!r})" + stall_diagnosis()
             else:
                 continue
             proc.kill()
@@ -1320,10 +1320,38 @@ def oversubscribed_note():
     return [f"note: {w}" for w in host_cores.WARNINGS]
 
 
+# A stall is diagnosed, not only reported (TESTING.md rule 11): the guest's QEMU has a monitor on a private unix socket, and a boot that stalls has the harts asked
+# for where they are (`info registers -a`: the mode and program counter of each) before QEMU is killed. A hang with every hart in the firmware's idle or the kernel's `wfi` is a
+# thread that waits for a wake that never came; one with a hart running is a loop. The monitor is off for the boots that record or replay (`-icount` runs one hart).
+GUEST_MONITOR = [None]
+
+
+def guest_monitor_args():
+    """The `-monitor` arguments of the guest's QEMU: a private socket, or none."""
+    if os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"):
+        return ["-monitor", "none"]
+    GUEST_MONITOR[0] = qemu_monitor.socket_path("guest")
+    return qemu_monitor.monitor_args(GUEST_MONITOR[0])
+
+
+def stall_diagnosis():
+    """What the monitor says about the harts of a stalled guest (empty if it cannot be asked): each hart's privilege mode, program counter and the
+    registers `ra` and `sp` (a hart in M-mode is in the firmware's idle: a halted one; kernel addresses are slid, so `ra - pc` shows nothing and the
+    kernel prints its slide at boot)."""
+    if not GUEST_MONITOR[0]:
+        return ""
+    try:
+        text = qemu_monitor.monitor_command(GUEST_MONITOR[0], "info registers -a", wait=3.0)
+    except Exception as e:  # (the monitor unreachable or silent)
+        return f"\n  (the harts could not be asked: {e})"
+    keep = [l.strip() for l in text.split("\n") if re.match(r"^\s*(CPU#\d+|priv\b|pc\b)", l) or "x1/ra" in l]
+    return "".join("\n  " + l for l in keep)
+
+
 def run_with(kernel, extra, fixtures):
     cmd = [
         "qemu-system-riscv64", "-machine", os.environ.get("OS_MACHINE", DEFAULT_MACHINE), "-bios", "default",
-        "-m", os.environ.get("OS_RAM", "256M"), "-display", "none", "-serial", "stdio", "-monitor", "none",
+        "-m", os.environ.get("OS_RAM", "256M"), "-display", "none", "-serial", "stdio", *guest_monitor_args(),
         # The clock (FS-SPEC section 7, step C1): the RTC starts from a known date and follows the virtual clock, so the test can
         # tell the time it is given from a made-up one.
         "-rtc", "base=2030-06-15T12:00:00,clock=vm",
@@ -1377,6 +1405,8 @@ def run_with(kernel, extra, fixtures):
         lossy_stop()  # (also when the boot was refused: OD183)
         if net_on():
             remove_socket_dirs(NET_FWD["monitor"])
+        remove_socket_dirs(GUEST_MONITOR[0])
+        GUEST_MONITOR[0] = None
     text = out.decode("utf-8", errors="replace").replace("\r\n", "\n")
     # (the kernel's `##` lines, and `devmgr`'s, which reach the console behind the kernel's `user: ` prefix: DEVMGR_PCI)
     return [l for l in text.split("\n") if l.startswith("##") or l.startswith("user: ## devmgr: ")], status, timed_out, text
