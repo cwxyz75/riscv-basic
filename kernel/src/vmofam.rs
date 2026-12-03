@@ -138,8 +138,9 @@ struct Store {
     reclaim: ChunkVec<CellPtr>,
     /// The families the swap-out sweep may find a resident anonymous page in (T324, `Vmos::has_swap`), each at most once (`queued_swap`), as `reclaim`.
     swap: ChunkVec<CellPtr>,
-    /// The page a pager must supply that a call's access found absent (`pager_after_call` reads it).
-    need: Option<PagerNeed>,
+    /// The pages pagers must supply that calls' accesses found absent, one per thread (`pager_after_call` of the thread reads its own: T324 smoke 47061581984,
+    /// where one slot for the machine let another hart's call take a need that was not its).
+    need: kcore::pager::NeedSlots,
     zero: Option<Pfn>,
     /// The family of the kernel's own VMOs (the self-tests' lazy regions in its address space): pinned for ever.
     kernel: CellPtr,
@@ -248,7 +249,7 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
         notices: ChunkVec::new(),
         reclaim: ChunkVec::new(),
         swap: ChunkVec::new(),
-        need: None,
+        need: kcore::pager::NeedSlots::new(),
         zero,
         kernel: CellPtr::NONE,
     });
@@ -800,7 +801,8 @@ fn tell_store(
         kcore::swap::SWAP_PENDING.store(true, Ordering::Release);
     }
     if let Some(n) = to_slot {
-        st.need = Some(n);
+        // (a call's session ends in the thread that made the call: the need is that thread's)
+        st.need.put(crate::thread::current(), n);
         kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
     }
     // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
@@ -1044,18 +1046,22 @@ pub fn drain_step(budget: usize) -> bool {
     kcore::aspace::DRAIN_PENDING.load(Ordering::Acquire)
 }
 
-/// Take the pager need a call left in the slot.
+/// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The flag that says some need is
+/// held stays up while another thread's is.
 pub fn take_need() -> Option<PagerNeed> {
+    let me = crate::thread::current();
     let mut g = STORE.lock();
     let st = store(&mut g);
-    kcore::aspace::PAGER_NEED_PENDING.store(false, Ordering::Release);
-    st.need.take()
+    let n = st.need.take(me);
+    kcore::aspace::PAGER_NEED_PENDING.store(st.need.any(), Ordering::Release);
+    n
 }
 
-/// Put a need in the slot (the call that waited for a pager's page: `pager_after_call` reads it).
+/// Put the calling thread's need in its slot (the call that waited for a pager's page: its `pager_after_call` reads it).
 pub fn put_need(need: PagerNeed) {
+    let me = crate::thread::current();
     let mut g = STORE.lock();
-    store(&mut g).need = Some(need);
+    store(&mut g).need.put(me, need);
     kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
 }
 

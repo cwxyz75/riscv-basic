@@ -2311,8 +2311,7 @@ fn show_debug_line(text: &str, pass: &mut u32, fail: &mut u32) {
     }
 }
 
-/// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager-need slot is a syscall's on whichever
-/// hart, so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
+/// The bytes of a `debug_write`, copied under the address-space lock and the memory locks (no big lock). The pager need is the calling thread's (one slot each, `vmofam::put_need`), so the copy leaves it as it found it; a failed copy hands the need it may have met (boxed: it is large) to its caller, which puts it back under the
 /// big lock for `pager_after_call`. A frame of its own for the stack budget.
 #[inline(never)]
 fn copy_debug_bytes(

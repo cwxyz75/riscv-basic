@@ -586,7 +586,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
                     next += 1;
                     // SAFETY: inside the child's mapping, writable.
                     unsafe { core::ptr::write_volatile(va as *mut u8, 3) };
-                    // SAFETY: as above.
+                    // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
                     let b = unsafe { core::ptr::read_volatile(va as *const u8) };
                     ensure_eq!(b, 3, "the child sees its write");
                     Ok(())
@@ -4952,7 +4952,7 @@ fn sw_check_mapped(v: u64, first: u64, count: u64, salt: u64) -> Result<u64, Det
         };
         let b = sw_byte(p, salt);
         ensure!(a == b && z == b, "page {p} maps as {a} and {z} for {b}");
-        // SAFETY: as above.
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
         unsafe { core::ptr::write_volatile(at.add(7), b) };
         good += 1;
     }
@@ -6148,7 +6148,7 @@ fn a_two_gib_sparse_vmo_is_mapped_touched_and_given_back() -> Outcome {
     let touched = job_use(root, 2)?.0 - before;
     ensure!(touched >= n, "a page per touch is charged");
     for i in 0..n {
-        // SAFETY: as above.
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
         let got = unsafe { core::ptr::read_volatile((base + i * STEP) as *const u64) };
         ensure_eq!(got, i + 1, "page {i} reads back");
     }
@@ -6276,13 +6276,13 @@ fn a_large_vmo_maps_with_no_level_zero_tables() -> Outcome {
             core::ptr::write_volatile((base + i * MIB2 + 8 * i) as *mut u64, 0x5eed_0000 + i)
         };
         // (and the last page of the block, far from the first: the same leaf)
-        // SAFETY: as above.
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
         unsafe {
             core::ptr::write_volatile((base + i * MIB2 + MIB2 - 8) as *mut u64, 0xface_0000 + i)
         };
     }
     for i in 0..n {
-        // SAFETY: as above.
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
         let (a, b) = unsafe {
             (
                 core::ptr::read_volatile((base + i * MIB2 + 8 * i) as *const u64),
@@ -6546,7 +6546,7 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
         "decommit pages 2 to 4"
     );
     for p in 0..8u64 {
-        // SAFETY: as above (a decommitted page faults in again, as zeros).
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).(a decommitted page faults in again, as zeros).
         let got = unsafe { core::ptr::read_volatile((BASE + p * 4096) as *const u32) };
         let want = if (2..5).contains(&p) { 0 } else { word(p) };
         ensure_eq!(got, want, "page {p} through the mapping");
@@ -6934,7 +6934,7 @@ fn copy_on_write_children_from_user_mode() -> Outcome {
         unsafe { core::ptr::read_volatile(va as *const u32) }
     };
     let wr = |va: u64, v: u32| {
-        // SAFETY: as above, for mappings that are writable.
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything). for mappings that are writable.
         unsafe { core::ptr::write_volatile(va as *mut u32, v) }
     };
     let snap = rt::abi::child_flags::SNAPSHOT;
@@ -8177,6 +8177,88 @@ fn pager_vmo() -> Result<(u64, u64, u64), Detail> {
     Ok((pager, ch, v))
 }
 
+static PG_CHURNED: AtomicU32 = AtomicU32::new(0);
+/// How many absent pages the churn reader asks for (each a round trip to the pager).
+const PG_CHURN: u32 = 400;
+
+/// A pager thread that never waits on its channel: it reads it in a loop, so most of its reads find nothing and answer SHOULD_WAIT (as `fsd`'s do at the end
+/// of a batch of requests). A request it finds is served as `pg_server` does.
+extern "C" fn pg_busy_server(_arg: usize) -> ! {
+    let (mut empty, mut served) = (0u32, 0u32);
+    while PG_STOP.load(Ordering::SeqCst) == 0 {
+        let ch = PG_CH.load(Ordering::SeqCst);
+        let mut b = [0u8; 40];
+        let r = sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+        if r.status != 0 || r.a1 != 40 {
+            // (a yield now and then: at one hart the others must run too)
+            empty = empty.wrapping_add(1);
+            if empty % 16 == 0 {
+                sys::thread_yield();
+            }
+            continue;
+        }
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        let (key, off, kind) = (w(0), w(1), w(3));
+        if key != PG_KEY || kind != rt::abi::pager::READ {
+            continue;
+        }
+        let src = sys::vmo_create(1).a1 as u64;
+        let fill = [(off / 4096 + 1) as u8; 4096];
+        sys::vmo_write(src, 0, fill.as_ptr(), 4096);
+        let r = sys::pager_supply(
+            PG_PAGER.load(Ordering::SeqCst),
+            PG_VMO.load(Ordering::SeqCst),
+            off,
+            4096,
+            src,
+            0,
+        );
+        sys::handle_close(src);
+        if r.status == 0 {
+            // (a few more calls before the next read of the channel, a different number each time: the reader that this supply woke asks for its next page at some
+            // moment of its own, and the empty read must come at that moment, before and after it, in some of the requests)
+            served = served.wrapping_add(1);
+            for _ in 0..(served.wrapping_mul(7) % 40) {
+                sys::clock_get();
+            }
+            PG_SERVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// The reader's buffer (two pages: one kernel copy of it meets two absent pages, so the copy that is tried again after the first page came in meets the second).
+static mut PG_BUF: [u8; 8192] = [0; 8192];
+
+/// A thread that drops two pages of the pager's VMO and reads them with one kernel copy, `PG_CHURN` times: each read is two round trips to the pager, the second
+/// asked for by the retry that the first one's supply woke (when the pager thread is polling for its next request: the pattern of the smoke hang).
+extern "C" fn pg_churn_reader(_arg: usize) -> ! {
+    let v = PG_VMO.load(Ordering::SeqCst);
+    for i in 0..PG_CHURN {
+        let page = (u64::from(i) * 2) % PG_PAGES;
+        sys::vmo_decommit(v, page * 4096, 8192);
+        let mut tries = 0;
+        loop {
+            let buf = core::ptr::addr_of_mut!(PG_BUF);
+            let r = sys::vmo_read(v, page * 4096, buf.cast(), 8192);
+            if r.status == 0 {
+                break;
+            }
+            tries += 1;
+            if tries > 1000 {
+                sys::thread_exit(1);
+            }
+        }
+        // SAFETY: PG_BUF is this thread's alone while the test runs (the test waits for the thread to end before it looks at anything).
+        let (a, b) = unsafe { (PG_BUF[0], PG_BUF[4096]) };
+        if (a, b) != ((page + 1) as u8, (page + 2) as u8) {
+            sys::thread_exit(2);
+        }
+        PG_CHURNED.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
 /// Read one request from `ch`: (key, offset, length, kind).
 fn pager_request(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
@@ -8267,6 +8349,46 @@ fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     for h in [v, mine, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// A pager need is its thread's (smoke 47061581984, hangs at two and four harts in `fsd_trims_its_cache_on_low`: the need was one slot for the machine, and a
+/// call on another hart that answered SHOULD_WAIT for another reason, as an empty channel read does, took it and waited for a page of a pager that it was
+/// itself, so nobody could supply it). A stress of the pattern: one thread reads absent pages of a pager's VMO in a loop while three pager threads poll the
+/// request channel without ever blocking on it. Each page is read through, correctly, and nothing waits for a page only its own thread could supply. (The
+/// race is a window of a few microseconds: the exact check is the kernel test `a_pager_need_is_taken_only_by_its_thread`, and this one catches it only now
+/// and then, more on a loaded host. At one hart the threads take turns and the race cannot occur.)
+fn a_pager_need_is_its_threads_own() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_SERVED.store(0, Ordering::SeqCst);
+    PG_CHURNED.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_busy_server, 0)?;
+    let server2 = new_thread(pg_busy_server, 0)?;
+    let server3 = new_thread(pg_busy_server, 0)?;
+    let reader = new_thread(pg_churn_reader, 0)?;
+    let w = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 30_000);
+    let done = PG_CHURNED.load(Ordering::SeqCst);
+    let code = sys::thread_info(reader).a1 as i64;
+    // (a deadlocked pager is freed by closing the pager: its waiters fail, and the threads end)
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::handle_close(pager);
+    let ended = [server, server2, server3]
+        .iter()
+        .all(|&t| sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 2_000).status == 0);
+    ensure_eq!(
+        w.status,
+        0,
+        "the reader finishes ({done} of {PG_CHURN} pages read): the pager thread waits for no page of its own"
+    );
+    ensure_eq!(code, 0, "every page read had its pattern");
+    ensure_eq!(done, PG_CHURN, "every page was read");
+    ensure!(ended, "the pager threads end");
+    sys::handle_close(v);
+    sys::handle_close(ch);
     Ok(())
 }
 
@@ -33817,6 +33939,10 @@ pub fn app_main() -> i32 {
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",
             a_pager_serves_a_vmo_to_a_reader_in_another_process,
+        ),
+        (
+            "a_pager_need_is_its_threads_own",
+            a_pager_need_is_its_threads_own,
         ),
         (
             "a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it",
