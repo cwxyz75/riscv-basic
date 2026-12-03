@@ -3091,7 +3091,12 @@ fn the_system_library_is_in_every_process() -> Outcome {
     let base = rt::library::base();
     ensure!(base != 0, "the runtime found the library");
     let page = rt::library::page().ok_or_else(|| detail("read the data page"))?;
-    ensure_eq!(page.abi_version, libsys::page::ABI, "the ABI version");
+    ensure_eq!(page.abi_version, libsys::page::ABI, "the ABI major");
+    ensure_eq!(
+        page.abi_minor,
+        libsys::page::ABI_MINOR,
+        "the ABI minor (AC1b)"
+    );
     ensure_eq!(page.page_size, 4096, "the page size");
     ensure!(
         page.time_mult != 0 && page.time_shift == 32,
@@ -12638,6 +12643,91 @@ fn guest_fuzzer_run(root: u64, seed: u64) -> Result<i64, Detail> {
     }
     sys::handle_close(j);
     Ok(heap_before.wrapping_sub(sys::debug_stat(109)) as i64)
+}
+
+/// AC1b (P10): a program runs only on the ABI it was built for. Copies of the `hello` image with their note patched (the major one up and one down, the
+/// minor one above the kernel's, and the note's type changed so that it is no longer the ABI note) are each refused by `rt::spawn` with
+/// `AbiMismatch`, before anything is made: the job they were to run in has the counts it had. `map_image`, which a caller that builds the process itself
+/// uses, refuses them too. The unpatched image, spawned the same way into the same job, runs (it exits 3: no stdin or stdout in its startup message, which it
+/// says after the runtime started and the program's own code ran): the negative control.
+fn programs_are_refused_unless_their_abi_fits() -> Outcome {
+    let hello = HELLO_IMAGE.load(Ordering::Relaxed);
+    ensure!(hello != 0, "no hello image was fetched");
+    let size = ok(sys::vmo_get_size(hello), "the image's size")?.a1 as u64;
+    let image = rt::spawn::read_image(hello, 0, size).ok_or_else(|| detail("read the image"))?;
+    let (major, minor) = (abi::version::MAJOR, abi::version::MINOR);
+    let note = abi::version::note(major, minor);
+    let at = image
+        .windows(note.len())
+        .position(|w| w == note)
+        .ok_or_else(|| detail("the hello image has no note with this build's pair"))?;
+    // the kernel's pair is the one this build carries
+    let v = rt::library::abi_version();
+    ensure_eq!(
+        (v.status, v.a1, v.a2),
+        (0, major as usize, minor as usize),
+        "sys_abi_version"
+    );
+    let startup = Startup {
+        args: vec![b"hello".to_vec()],
+        ..Startup::default()
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(root);
+    let counts = || -> Result<[u64; 5], Detail> {
+        Ok([
+            job_use(j, 0)?.0,
+            job_use(j, 1)?.0,
+            job_use(j, 2)?.0,
+            job_use(j, 3)?.0,
+            job_use(j, 4)?.0,
+        ])
+    };
+    let before = counts()?;
+    let parsed = kcore::elf::parse(&image).map_err(|_| detail("parse the image"))?;
+    // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
+    for (what, field, bytes) in [
+        ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
+        ("major - 1", 20, major.wrapping_sub(1).to_le_bytes()),
+        ("minor + 1", 24, minor.wrapping_add(1).to_le_bytes()),
+        ("no note", 8, 0x7f7f_7f7fu32.to_le_bytes()),
+    ] {
+        let mut copy = image.clone();
+        copy[at + field..at + field + 4].copy_from_slice(&bytes);
+        let r = rt::spawn::spawn_in(&copy, &startup, &[], j);
+        ensure!(
+            r == Err(rt::spawn::SpawnError::AbiMismatch),
+            "{what}: spawn_in answered {r:?}"
+        );
+        ensure_eq!(counts()?, before, "{what}: the job's counts");
+        // the path that builds the process itself
+        let p = ok(sys::process_create_in(j), "process_create_in")?.a1 as u64;
+        let m = rt::spawn::map_image(p, &parsed, &copy, j);
+        sys::handle_close(p);
+        ensure!(
+            m == Err(rt::spawn::SpawnError::AbiMismatch),
+            "{what}: map_image answered {m:?}"
+        );
+    }
+    // the negative control: the unpatched image runs in the same job
+    let p = rt::spawn::spawn_in(&image, &startup, &[], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ =
+            core::fmt::Write::write_fmt(&mut d, format_args!("spawn the unpatched hello: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 3000)?;
+    ensure_eq!(
+        sys::process_info(p).a1 as i64,
+        3,
+        "the unpatched program ran to its own exit code"
+    );
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
 }
 
 /// AB9: the conformance program (built against `libsys` alone) runs to the end with no check failed; each failure it found comes back as a message.
@@ -33621,6 +33711,10 @@ pub fn app_main() -> i32 {
             fetch_the_conformance_image,
         ),
         ("abi_conformance_passes", abi_conformance_passes),
+        (
+            "programs_are_refused_unless_their_abi_fits",
+            programs_are_refused_unless_their_abi_fits,
+        ),
         ("fetch_the_fuzzer_image", fetch_the_fuzzer_image),
         ("the_guest_fuzzer_leaves_nothing_behind", the_guest_fuzzer_leaves_nothing_behind),
         (

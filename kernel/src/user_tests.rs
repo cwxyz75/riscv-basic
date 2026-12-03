@@ -593,6 +593,59 @@ pub fn run_all() -> Report {
             Ok(_) => Err(String::from("a corrupt ELF was started")),
         },
     );
+    // AC1b: a program built for another ABI, or with no note, is refused before anything is built: the note of a copy of `crash` is patched
+    // (the major one up, the minor one above the kernel's, the note's type changed so that it is no longer the ABI note), and each is
+    // `LoadError::Abi` with no frame left behind
+    let note = abi::version::note(abi::version::MAJOR, abi::version::MINOR);
+    let mut other_abi = String::new();
+    for (what, at, bytes) in [
+        (
+            "major + 1",
+            20usize,
+            abi::version::MAJOR.wrapping_add(1).to_le_bytes(),
+        ),
+        (
+            "major - 1",
+            20,
+            abi::version::MAJOR.wrapping_sub(1).to_le_bytes(),
+        ),
+        (
+            "minor + 1",
+            24,
+            abi::version::MINOR.wrapping_add(1).to_le_bytes(),
+        ),
+        ("no note", 8, 0x7f7f_7f7fu32.to_le_bytes()),
+    ] {
+        let mut copy = crate::heap::transient(|| alloc::vec::Vec::from(user::CRASH_ELF));
+        let Some(at_note) = copy.windows(note.len()).position(|w| w == note) else {
+            other_abi = String::from("the crash program carries no note with this build's pair");
+            break;
+        };
+        copy[at_note + at..at_note + at + 4].copy_from_slice(&bytes);
+        let frames = free_frames();
+        match user::start(&copy, 0) {
+            Err(user::LoadError::Abi) if free_frames() == frames => {}
+            Err(e) => {
+                other_abi = format!(
+                    "{what}: refused with {e:?}, free frames {frames} -> {}",
+                    free_frames()
+                );
+                break;
+            }
+            Ok(_) => {
+                other_abi = format!("{what}: a program built for another ABI was started");
+                break;
+            }
+        }
+    }
+    push(
+        "a_program_built_for_another_abi_is_not_started",
+        if other_abi.is_empty() {
+            Ok(())
+        } else {
+            Err(other_abi)
+        },
+    );
     Report {
         tests,
         user_reported: reported,

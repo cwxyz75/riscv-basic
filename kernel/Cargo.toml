@@ -18,6 +18,9 @@ iommucore = { path = "../iommucore" }
 [build-dependencies]
 proto = { path = "../proto" }
 libsys = { path = "../libsys" }
+# AC1b: the build checks that every program carries the ABI note with this build's pair (`kcore::elf::abi_note`)
+kcore = { path = "../kcore" }
+abi = { path = "../abi" }
 
 [features]
 # Boot into the interactive system (S4): the supervisor `init`, the serial console bridge and

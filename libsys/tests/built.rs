@@ -91,6 +91,7 @@ fn a_check_refuses_a_relocation_tag_and_a_missing_symbol() {
 fn the_page_layout_round_trips() {
     let p = libsys::page::Page {
         abi_version: 1,
+        abi_minor: 3,
         time_mult: 7,
         time_shift: 24,
         page_size: 4096,

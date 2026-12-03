@@ -9,6 +9,7 @@ PHDRS
     text   PT_LOAD FLAGS(5);   /* R X */
     rodata PT_LOAD FLAGS(4);   /* R   */
     data   PT_LOAD FLAGS(6);   /* R W */
+    note   PT_NOTE FLAGS(4);   /* the ABI version the program was built against (AC1b) */
 }
 
 SECTIONS
@@ -24,6 +25,9 @@ SECTIONS
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
     } :rodata
+
+    /* AC1b: the ABI version note (`abi::version`), in the read-only segment and in a PT_NOTE of its own; KEEP survives --gc-sections */
+    .note.sysabi : { KEEP(*(.note.sysabi)) } :rodata :note
 
     .data : ALIGN(4K) {
         *(.data .data.*)

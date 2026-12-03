@@ -204,6 +204,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::NAME_TOO_LONG => 36,  // ENAMETOOLONG
         ps::QUOTA => 122,         // EDQUOT: an account's or a job's quota (OD188)
         ps::NO_SPACE => 28,       // ENOSPC: the volume is full
+        ps::ABI_MISMATCH => 8,    // ENOEXEC: a program built for another ABI (AC1b)
         ps::BAD_REQUEST => 22,    // EINVAL
         ps::BAD_NAME => 84, // EILSEQ: a name that is not UTF-8 or has a control character (FS-SPEC F6)
         ps::SYMLINK | LOOP => 40, // ELOOP

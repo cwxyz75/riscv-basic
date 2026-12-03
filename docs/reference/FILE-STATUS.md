@@ -33,6 +33,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -115 | `SYMLINK` | A walk met a symlink: `a` is the components consumed, the payload the target; the client resolves and retries. | `ELOOP` 40 | fsd, memfsd |
 | -116 | `BAD_NAME` | A name that is not UTF-8 or has a control character (FS-SPEC F6). | `EILSEQ` 84 | fsd, memfsd |
 | -117 | `NO_SPACE` | The volume has no room left (memfsd's full store is `QUOTA`); `QUOTA` stays for an account's or a job's limit. | `ENOSPC` 28 | fsd |
+| -118 | `ABI_MISMATCH` | The program to start was built for another ABI than the running kernel's (a different major, or a higher minor), or carries no ABI note (AC1b, P10). | `ENOEXEC` 8 | launcher |
 
 ## Notes
 
@@ -44,6 +45,6 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 - **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
   never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
 - **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`
-  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`; the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM`; the rest is `EIO`.
+  (a process limit rather than a disk quota) and `BAD_REQUEST` is `EINVAL`, `ABI_MISMATCH` is `ENOEXEC` (the shell relays the launcher's refusal of a program built for another ABI); the kernel's `NO_MEMORY` and `QUOTA` (-5, -15) are `ENOMEM`; the rest is `EIO`.
 - **`EIO` for the last group** (`BAD_ELF`, `UNAVAILABLE`, the attribute and index statuses, `IO_ERROR`) is the library's fall-through:
   libc has no attribute or index interface, and `rt::fs` callers see the status itself.

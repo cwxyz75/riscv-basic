@@ -22,6 +22,9 @@ pub enum SpawnError {
     /// Not a loadable static ELF (or over the limits).
     BadElf,
     TooBig,
+    /// The program carries no ABI note, a malformed one, or one for another ABI than the running kernel's (AC1b, `abi::version`): refused before any
+    /// process is made.
+    AbiMismatch,
     /// A syscall failed (the kernel status).
     Sys(i32),
 }
@@ -32,6 +35,24 @@ const PF_X: u64 = 4;
 
 fn sys_err(status: i32) -> SpawnError {
     SpawnError::Sys(status)
+}
+
+/// The ABI version of the running kernel (`sys_abi_version`, `a1` the major and `a2` the minor), or `None` if the call failed or the numbers are not `u32`.
+fn running_abi() -> Option<(u32, u32)> {
+    let v = crate::library::abi_version();
+    (v.status == 0)
+        .then(|| u32::try_from(v.a1).ok().zip(u32::try_from(v.a2).ok()))
+        .flatten()
+}
+
+/// Whether `image` may run on this kernel: it carries an ABI note whose pair fits (`kcore::elf::abi_fits`, P10). A program with no note was not built by
+/// this tree's rules and is refused (AC1b). The check every path that makes a process from an ELF makes: [`spawn_in_exact`] before it creates anything,
+/// and [`map_image`] for a caller that builds the process itself.
+pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
+    match running_abi() {
+        Some(running) if elf::abi_fits(image, running) => Ok(()),
+        _ => Err(SpawnError::AbiMismatch),
+    }
 }
 
 /// The rights a launcher gives its caller on a started process: everything but `MANAGE`
@@ -120,6 +141,10 @@ pub fn spawn_in_exact(
     let Ok(parsed) = elf::parse(image) else {
         return early(handles, SpawnError::BadElf);
     };
+    // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
+    if let Err(e) = check_abi(image) {
+        return early(handles, e);
+    }
     if parsed.segments.len() > MAX_SEGMENTS {
         return early(handles, SpawnError::BadElf);
     }
@@ -172,6 +197,7 @@ pub fn map_image(
     image: &[u8],
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
+    check_abi(image)?;
     // HD2: a static-PIE's base is where the kernel put a reservation of its span (made and given back at once: the child has not run, nothing else
     // maps into it); its stack is placed the same way, a guard page below and above. An `ET_EXEC` image and stack are where they were linked.
     let mut base = 0u64;

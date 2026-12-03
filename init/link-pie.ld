@@ -9,6 +9,7 @@ PHDRS
     rodata  PT_LOAD FLAGS(4);   /* R   */
     data    PT_LOAD FLAGS(6);   /* R W */
     dynamic PT_DYNAMIC FLAGS(6);
+    note    PT_NOTE FLAGS(4);   /* the ABI version the program was built against (AC1b) */
 }
 
 SECTIONS
@@ -25,6 +26,9 @@ SECTIONS
         *(.srodata .srodata.*)
         *(.data.rel.ro .data.rel.ro.*)
     } :rodata
+
+    /* AC1b: the ABI version note (`abi::version`), in the read-only segment and in a PT_NOTE of its own; KEEP survives --gc-sections */
+    .note.sysabi : { KEEP(*(.note.sysabi)) } :rodata :note
 
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
 

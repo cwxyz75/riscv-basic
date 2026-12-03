@@ -180,7 +180,8 @@ fn status_errno(st: i32) -> c_int {
         s if s == ps::NOT_FOUND => 2,
         s if s == ps::QUOTA => 11,
         s if s == ps::BAD_REQUEST => 22,
-        -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
+        s if s == ps::ABI_MISMATCH => 8, // ENOEXEC: built for another ABI than this kernel's, or no ABI note (AC1b)
+        -5 | -15 => 12,                  // ENOMEM: NO_MEMORY and QUOTA from the kernel (OD188)
         _ => 5,
     }
 }

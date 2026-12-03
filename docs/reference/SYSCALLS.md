@@ -27,6 +27,28 @@ written against the library alone that checks this reference; `syscall-tests.tsv
 - There is **no errno** and no partial success: a call either does everything it says
   or changes nothing (the exception, `channel_read` with a too-small buffer, is
   stated where it happens).
+- **The ABI version is a pair, major and minor** (`abi::version::{MAJOR, MINOR}`, AC1b, P10; 13.0 since AC1b: the major continues the count the single number had, so the version never goes back).
+  - **The rule.** A program runs only if its major **equals** the kernel's major **and** the kernel's minor is **at least** the minor the program was built against
+    (`abi::version::compatible(built, running)`). The build minor is conservative: the minor the program was built against, not the lowest it needs.
+  - **A minor bump is strictly additive:** new calls, new `object_get_info` topics, new trailing fields of `(ptr, size)` records, new flag bits. **Anything that changes or removes
+    something is a major bump** (and resets the minor to 0). Before the freeze (FZ1) every breaking PR bumps the major, so minors matter only after it.
+  - **The kernel's pair** is in the data page (word `ABI_VERSION` the major, the new last word the minor: the page's layout belongs to the major) and `sys_abi_version` returns it: `a1` the major, `a2` the minor, two
+    registers and no packing, computed in user mode with no trap.
+  - **A program carries the pair it was built against in an ELF note.** Section `.note.sysabi`, a standard note (`PT_NOTE`, read-only, in the program's read-only segment): the owner `"SYSABI\0"` (`abi::version::NOTE_OWNER`, a vendor-style name
+    as Linux's `.note.ABI-tag` uses "GNU"; the OS has no name yet), type 1, the descriptor two little-endian `u32`, the major then the minor, 4-byte aligned (28 bytes in all). `rt` emits it once, from the constants
+    (`#[used]` and `#[link_section]`), so every program linked with `rt` carries it; a program with its own `_start` (`abi-conformance`) emits it itself; both linker scripts (`init/link.ld`, `init/link-pie.ld`) collect it
+    into the `PT_NOTE`. The system library is not a program and has none. `kcore::elf::abi_note(bytes)` reads it: it wants exactly one note with this owner and type and an eight-byte descriptor in the `PT_NOTE` segments, each
+    segment inside the file and each note (name, descriptor and the padding to 4 after each) inside its segment, all by checked arithmetic, and it never panics on any input (INVARIANTS M7); it is separate from `elf::parse`,
+    so loading the system library asks for none.
+  - **The refusals.** A program with **no** note, a malformed one, or a pair that does not fit is refused at every path that makes a process from an ELF: the kernel's loader (`user::start`: `LoadError::Abi`, before
+    anything is allocated), `rt::spawn` (`spawn`, `spawn_exact`, `spawn_in`, `spawn_in_exact`: `SpawnError::AbiMismatch`, before any process is created, and `map_image` for a caller that builds the process itself;
+    so `init`, the launcher, the shell's spawn service and thereby `posix_spawn`, `execve` and `vfork`, `devmgr`, `netsup` and the suite all check). The launcher's reply carries it as the file-protocol status
+    `ABI_MISMATCH` (-118, `FILE-STATUS.md`), and libc maps it to `ENOEXEC`. `fork` clones a process and loads no ELF, so it has no check. **There is no new syscall status:** no syscall takes an ELF (the kernel parses one only
+    at boot, OS-ARCHITECTURE 9), so the refusal is a loader error and a launcher reply code. `rt`'s start-up checks too, the second line for a launcher that skipped the first: `rt_start` compares `sys_abi_version()` with the
+    pair compiled into the program by the same predicate, and on a mismatch ends the program with exit code `rt::EXIT_ABI_MISMATCH` (-2003) before `app_main` runs (it prints `##PANIC user program: built for ABI M.m, the kernel is M.m`
+    only if the program already holds a debug resource, which comes with its startup message, so usually it says nothing and the exit code is the signal). Tests: `abi::version`'s host tests, `kcore/tests/elf_note.rs`,
+    `programs_are_refused_unless_their_abi_fits` (suite), `a_program_built_for_another_abi_is_not_started` (kernel boot), `abi-conformance`, and the build check (`kernel/build.rs` fails a build in which any embedded program
+    lacks the note with exactly the pair of `abi::version`).
 - A number no call has returns `BAD_SYSCALL` (only through `sys_raw`). Numbers are private to the build (P1) and may be reused or the table renumbered
   (owner, 2026-12-03: the ABI is not frozen until FZ1): a call that goes is deleted, with no stub and no retired entry.
 
@@ -137,7 +159,8 @@ section always says what is true now.
   futex calls (a memory word, not an object) and `channel_call` (a request and its reply). Enforced by: INVARIANTS C3, C3b and PK1. Status: holds.
 - **P10 Versioned by major and minor; a minor is additive.** A program runs only on the same major and a kernel whose minor is at least the one it was built
   against; it carries the pair in an ELF note, and the loaders refuse a mismatch or a missing note. Until the freeze every breaking change bumps the major.
-  Enforced by: the loaders' refusal (AC1b). Status: brought into line by AC1b.
+  Enforced by: `abi::version::compatible`'s host test (every combination around the boundaries), the build check (`kernel/build.rs`: every program carries the note with this build's pair),
+  `kcore/tests/elf_note.rs`, and the suite's `programs_are_refused_unless_their_abi_fits`. Status: holds.
 
 ## Limits
 
@@ -194,7 +217,7 @@ entry (the library's build refuses one with an `ecall`), and `sys_port_wait` is 
 returns its key and observed signals (the errors are `port_wait_many`'s; on an error both values are 0). The two have no number in `abi::syscall::TABLE` (AC1): the library exports them as functions of its own, as it does `sys_abi_version`, and the
 kernel answers every number it does not know BAD_SYSCALL (`debug_stat` 131 counts those refusals, so a library clock that trapped would move it).
 
-**The data page** (the library's read-only page, `libsys::page`): the ABI version, the clock's conversion (`time_mult`, `time_shift`, `time_base`), the
+**The data page** (the library's read-only page, `libsys::page`): the ABI major (word 0) and minor (word 9, the last), the clock's conversion (`time_mult`, `time_shift`, `time_base`), the
 page size, the cache-block sizes and `harts_online`. The block sizes are the device tree's `riscv,cbom-block-size` and `riscv,cboz-block-size`, which every
 hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is live: the kernel stores it each time a hart goes offline or comes back
 (`hart_set_online`), one aligned word, so a reader sees the old count or the new one (INVARIANTS HT1). Tests: `the_system_library_is_in_every_process`
@@ -302,7 +325,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | vmo_read | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
 | vmo_set_size | `a0` vmo, `a1` bytes |  |
 | vmo_write | `a0` vmo, `a1` offset, `a2` buffer, `a3` length |  |
-| abi_version | | `a1` the ABI version (12), read from the data page |
+| abi_version | | `a1` the ABI major (13), `a2` the ABI minor (0), read from the data page |
 
 A handles array is `nhandles` 64-bit values (8 bytes each, little endian); a handles buffer receives that many.
 
@@ -1657,12 +1680,11 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 
 ## Versioning (AB9)
 
-- `sys_abi_version()` returns the ABI version, now 12 (12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
+- `sys_abi_version()` returns the ABI version as a pair, now 13.0: `a1` the major and `a2` the minor (see "ABI" above for the rule, the ELF note and the refusals). The major counts as the single number did (13 since the data page has a minor word, the call returns it and every program carries its pair in a note the loaders check, AC1b; 12 since the root job, root resource and debug resource arrive in the startup message and `job_root`, `resource_root`, `debug_root` and the two library stubs `vmo_create_dma` and `vmo_phys_addr` are gone, AC1; 11 since `swap_attach` and `swap_done`, T324, OD254; 10 since `resource_swap`, `job_set_nonpaged` and `job_info` 15, T323, OD253; 9 since `memory_pressure_create` and the pressure object's signals, T320, OD236 (4); 8 since the limits record's large-pages word and `vmo_create`'s LARGE flag, T318, OD235 (6); 7 since `process_start`'s NO_BOOTSTRAP feature bit, OD238; 6 since the RESIZE right: `vmo_set_size` and `vmo_decommit` need it, a VMO with children may grow, T326; 5 since `process_clone_handles` and `vmo_create_child`'s `WRITABLE` flag, T315; it is a word of the library's data page, read with no trap; 2 since `job_create` and `job_set_limits` read
   seven words, the seventh the kernel-bytes limit: OD213 (8), T254; 3 since `process_map` takes REPLACE and `process_map` and `process_protect` take no
   permission bits, T306; 4 since `vmo_commit` of an ordinary VMO takes a handle with WRITE and no COMMIT, OD213 (6), T307; the same change also took COMMIT away from
   every handle but a RESERVE VMO's creator's, so a DMA VMO's commit, a no-op before, is ACCESS_DENIED: a removal, which the owner decided in OD213
-  (6), and which needs no number of its own). The version changes only when a call is added
-  or a limit is raised, never when something is removed or made stricter.
+  (6), and which needs no number of its own). Until the freeze every PR that changes the ABI bumps the major, once (a program built for another major is refused at load, so a breaking change must say so); from the freeze a change that only adds is a minor bump (AC1b).
 - **Additive only, from the freeze (FZ1).** From the freeze a released function keeps its name, its argument registers and its results; a call is added as a
   new function, a changed one is a new function beside the old, and a capability that is taken away stays as a function that returns `NOT_SUPPORTED`
   (KERNEL-V1-SPEC 3.1). Until then (owner, 2026-12-03) a call changes in place, a removed call is deleted with no stub, and numbers may be reused; each PR that
