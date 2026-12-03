@@ -413,3 +413,33 @@ fn random_duplicate_replace_and_transfer_never_make_a_right_the_source_lacked() 
         }
     }
 }
+
+#[test]
+fn each_kinds_mask_is_pinned_to_the_abi_constants() {
+    let mut k = kit();
+    let all = one_of_each(&mut k);
+    for (name, h) in &all {
+        let want = match *name {
+            "vmo" => abi::rights::VmoRights::MASK.bits(),
+            "process" => abi::rights::ProcessRights::MASK.bits(),
+            "job" => abi::rights::JobRights::MASK.bits(),
+            "iodomain" => abi::rights::DomainRights::MASK.bits(),
+            _ => 0,
+        };
+        assert_eq!(mask_of(&k, *h), want, "{name}");
+    }
+    // a handle made to hold a bit of another kind still cannot name it in a duplicate
+    for (name, bit) in [("vmo", 1u32 << 21), ("job", 1u32 << 18)] {
+        let h = all.iter().find(|(n, _)| *n == name).unwrap().1;
+        let e = k.t.get(h).unwrap();
+        let obj = e.obj;
+        let odd =
+            k.t.insert(&mut k.reg, obj, Rights(Rights::DUPLICATE.0 | bit))
+                .unwrap();
+        assert_eq!(
+            k.t.duplicate(&mut k.reg, odd, Rights(bit)),
+            Err(Status::AccessDenied),
+            "{name}"
+        );
+    }
+}

@@ -1038,7 +1038,7 @@ pub mod sys {
             ],
         )
     }
-    /// The user end of the channel the exceptions of `process`'s threads are delivered on (EX2; needs MANAGE): a message of
+    /// The user end of the channel the exceptions of `process`'s threads are delivered on (EX2; needs EXCEPTION): a message of
     /// `abi::exception::MESSAGE_BYTES` bytes with two handles (the thread, the exception) per fault the kernel cannot resolve.
     pub fn process_exception_channel(process: u64) -> Ret {
         syscall(PROCESS_EXCEPTION_CHANNEL, [process as usize, 0, 0, 0, 0, 0])
@@ -1213,7 +1213,7 @@ pub mod sys {
     pub fn process_kill(process: u64, code: i32) -> Ret {
         syscall(PROCESS_KILL, [process as usize, code as usize, 0, 0, 0, 0])
     }
-    /// Stop every thread of `process` until `process_resume` (needs KILL).
+    /// Stop every thread of `process` until `process_resume` (needs SUSPEND).
     pub fn process_suspend(process: u64) -> Ret {
         syscall(PROCESS_SUSPEND, [process as usize, 0, 0, 0, 0, 0])
     }

@@ -96,7 +96,7 @@ impl Handle {
 
 /// Rights carried by a handle (SYSCALLS.md, "Rights"). Rights only ever shrink.
 ///
-/// The 32 bits are in three ranges (AC2, P3, OD255): bits 0 to 15 are **generic** (the same meaning for every kind of object), bits 16 to 30 are **per kind**
+/// The 32 bits are in three ranges (AC2, P3, OD257): bits 0 to 15 are **generic** (the same meaning for every kind of object), bits 16 to 30 are **per kind**
 /// (the meaning is given by the object's kind, and two kinds use the same bit for different things), and bit 31 is [`Rights::SAME`], which is no right.
 /// The generic rights are constants of [`Rights`]; the per-kind rights are typed constants of the kind's own type ([`VmoRights`], [`ProcessRights`],
 /// [`JobRights`], [`DomainRights`]), so that a right of one kind cannot be named where another kind's handle is looked up (`Need<K>`).
@@ -186,7 +186,7 @@ pub mod rights {
         pub const SUSPEND: ProcessRights = Self::bit(4);
         /// Handle the process's faults (`process_exception_channel`).
         pub const EXCEPTION: ProcessRights = Self::bit(5);
-        /// The source of `process_clone_region` and `process_clone_handles`: the right to read a copy of the process's regions and handles.
+        /// The source of `process_clone_region` and `process_clone_handles`: the right to take a copy of the process's regions and handles. It is as strong as control of the process: a SHARE maps the source's own VMOs (writable ones too) into the target, and the handles copied are the source's.
         pub const CLONE_FROM: ProcessRights = Self::bit(6);
         /// Every process right.
         pub const MASK: ProcessRights = Self::START

@@ -816,7 +816,7 @@ fn start_lib_and_commit<M: PhysMem>(
     Ok(lib)
 }
 
-/// `process_start`'s checks before anything is made: the two handles (a process with MANAGE, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
+/// `process_start`'s checks before anything is made: the two handles (a process with START, a channel with TRANSFER; with NO_BOOTSTRAP only the process), the reserved `features`
 /// word (HD5: the named mechanisms are not there, NOT_SUPPORTED; anything else is not a feature, INVALID_ARGS), the target's state (Created),
 /// and the thread backstop. The target. A frame of its own (KT13).
 #[inline(never)]

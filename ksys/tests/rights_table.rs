@@ -498,12 +498,12 @@ fn vmo_rows() -> Vec<Row> {
                 },
             )
             .unwrap();
-            let (_, rights) = ksys::vmo_and_rights(&w.us.objs, &p.handles, h).unwrap();
-            let need = ksys::commit_right(&w.vmos, id).unwrap();
-            if rights.contains(need) {
-                Status::Ok
-            } else {
-                Status::AccessDenied
+            let (_, rights) =
+                ksys::vmo_and_rights(&w.us.objs, &w.us.procs.get(&1).unwrap().handles, h).unwrap();
+            let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+            match ksys::vmo_commit_resolved(&mut mem, id, rights, 0, 4096) {
+                Ok(_) => Status::Ok,
+                Err(e) => e.0,
             }
         },
     ));

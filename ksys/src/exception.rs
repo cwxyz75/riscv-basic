@@ -841,7 +841,7 @@ fn exc_target(
     Ok((existing, job, pid_or_job))
 }
 
-/// The target of an exception channel call (a process or a job, MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
+/// The target of an exception channel call (a process with EXCEPTION or a job with MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
 /// and the process (`Ok`) or the job (`Err`).
 #[allow(clippy::type_complexity)]
 #[inline(never)]

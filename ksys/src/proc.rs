@@ -2154,7 +2154,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
 
 /// `proc_call`'s `nr::PROCESS_CLONE_HANDLES` (OD235 (5), a frame of its own: KT13): `process_clone_handles(source, target)` copies every handle of
 /// the source that has DUPLICATE into the same slot, with the same generation and rights, of the target's empty table, so that a handle value means the
-/// same object in the target as in the source (as NT's inherited handles do). MANAGE on both processes (resolved in the caller's table), both running,
+/// same object in the target as in the source (as NT's inherited handles do). CLONE_FROM on the source and START on the target (resolved in the caller's table), both running,
 /// both in the same job (ACCESS_DENIED otherwise: the copies are charged to the target's job, and a stranger's authority is not moved into it) and the
 /// target's table empty (BAD_STATE otherwise). The bytes of the target's table are charged to its job as any handle growth is (kernel bytes: QUOTA, or
 /// NO_MEMORY); each copy takes a new reference of its object. All or nothing: on an error the target's table is as it was. Needs the object lock (the

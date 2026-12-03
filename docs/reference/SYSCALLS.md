@@ -1070,7 +1070,7 @@ kernel bytes, large pages. A charge is applied to the job and **every ancestor**
 any ancestor allows, whatever its own limits say. Every process belongs to the job it was created
 in; the kernel's first process (`init`) is in the root job.
 
-The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it; set limits),
+The job rights are DUPLICATE, TRANSFER, MANAGE (create jobs, processes and VMOs in it), the per-kind KILL and SET_LIMITS (set limits),
 KILL (`job_kill`), INSPECT (`job_info`) and WAIT (T308). A job object has one signal, **NO_PROCESSES** (bit 8), as NT's job object reports an
 active process count of zero: it is up exactly while the job and every job below it have no process (its `job_info` process count is 0), and it
 rises only after the teardown of the last one has credited what that process was charged, so one reading of the job after it is exact; a stopped
