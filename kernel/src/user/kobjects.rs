@@ -281,7 +281,7 @@ impl KernelSocket {
 
 /// The root authority, as three handles in the kernel's table (AC1, P2, INVARIANTS H5): the root job (the rights `Rights::JOB`: every job and process is
 /// below it), the root resource (`Rights::RESOURCE`: device memory, DMA, interrupts, the harts) and a debug resource (`Rights::DEBUG`: `debug_write` and
-/// `debug_stat`). Each is one object made once, here; no system call makes one, and no process is "privileged": the kernel sends them in the startup
+/// `debug_stat`). Each is an object the kernel makes here, once for each program it starts (there is no other maker); no system call makes one, and no process is "privileged": the kernel sends them in the startup
 /// message of the processes it starts itself (`init`, the test harness's `suite` and the `crash` starts that need them), and everything else holds only
 /// what one of those gave it.
 pub struct Roots {
@@ -388,8 +388,8 @@ pub fn send_roots(end: &KernelEnd, roots: Roots) -> Result<(), Status> {
 }
 
 /// Start `image` with start argument `arg`, and send it the root handles as its first message (see [`send_roots`]): `(process id, thread id)` as
-/// `start` answers, and the kernel's end of the bootstrap channel for the caller that wants to talk on. (A failure after the start, which only a
-/// machine out of memory can cause, leaves the process waiting for its message: the caller reports the error and the leak checks name it.)
+/// `start` answers, and the kernel's end of the bootstrap channel for the caller that wants to talk on. A failure after the start (only a machine out of
+/// memory can cause one) closes the kernel's end, so the program, which waits for its message, ends, and reaps it before answering the error.
 #[cfg_attr(feature = "interactive", allow(dead_code))]
 pub fn start_with_roots(image: &[u8], arg: u64) -> Result<(u64, Tid, KernelEnd), LoadError> {
     let roots = Roots::make().map_err(|_| LoadError::NoMemory)?;
@@ -402,8 +402,14 @@ pub fn start_with_roots(image: &[u8], arg: u64) -> Result<(u64, Tid, KernelEnd),
     };
     let Some(end) = take_bootstrap(pid) else {
         roots.discard();
+        let _ = finish(pid, tid);
         return Err(LoadError::NoMemory);
     };
-    send_roots(&end, roots).map_err(|_| LoadError::NoMemory)?;
+    if send_roots(&end, roots).is_err() {
+        // the program waits for its startup message: closing the kernel's end ends the wait (no message: it exits), and `finish` reaps it
+        drop(end);
+        let _ = finish(pid, tid);
+        return Err(LoadError::NoMemory);
+    }
     Ok((pid, tid, end))
 }

@@ -674,8 +674,8 @@ The size in bytes. Errors: BAD_HANDLE; WRONG_TYPE.
 ### Device capabilities (S6a; S6-SPEC.md section 3)
 
 The **root resource** is an object whose handle (rights DUPLICATE, TRANSFER, MANAGE) is the
-authority to mint device memory and DMA buffers. **No call returns one** (P2, AC1): the kernel makes the root resource once and sends it in the
-startup message of the process it starts (`Role::Resource`: `init`, and the test harness's `suite`); the holder passes it on deliberately, as a
+authority to mint device memory and DMA buffers. **No call returns one** (P2, AC1): the kernel makes a root resource for each program it starts itself and sends it in that
+program's startup message (`Role::Resource`: `init`, the only one in the interactive boot, and the test harness's `suite` and `crash` starts); the holder passes it on deliberately, as a
 duplicate in another program's startup message. A process without it cannot reach device memory.
 
 ### vmo_create_physical(resource, pa, bytes) -> status, handle

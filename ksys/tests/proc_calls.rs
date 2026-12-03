@@ -669,9 +669,9 @@ fn thread_and_process_info_report_cpu_time() {
 
 /// AC1 (P2, INVARIANTS H5): authority is only a handle. The kernel has no call that makes the root job, the root resource or a debug resource for a
 /// caller (their numbers are free), no call consults who the caller is (`Process` has no privilege flag: this file builds one without), and the
-/// handles the kernel's start-up gives out carry the rights the startup message documents.
+/// constructors the start-up uses (`user::Roots::make` calls the same `ipc::*_object_create`) give the documented rights; the suite's roots test is the oracle for what the kernel really sends.
 #[test]
-fn the_call_table_has_no_root_call_and_the_start_up_handles_carry_their_rights() {
+fn the_call_table_has_no_root_call_and_the_ipc_constructors_give_the_documented_rights() {
     for gone in ["JOB_ROOT", "RESOURCE_ROOT", "DEBUG_ROOT"] {
         assert!(
             nr::TABLE.iter().all(|&(c, _)| c != gone),

@@ -933,6 +933,15 @@ fn the_kernel_started_process_gets_its_roots_in_its_startup_message() -> Outcome
 /// resource, and nothing it can call gives it one: the three calls that did are gone, and no number that is not a call is answered. The crash
 /// program's variants look from inside: 31 (no root job: bit 0), 50 (no root resource: bit 0) and 83 (no debug resource: `debug_write` is BAD_HANDLE).
 fn a_launched_program_holds_no_root() -> Outcome {
+    // the control: the predicate the crash program applies (the stash answers BAD_HANDLE) is false here, in the process the kernel started with
+    // its roots, so a launched program that reports it true is telling something, not answering for everyone
+    let (jd, rd) = (rt::roots::job(), rt::roots::resource());
+    ensure!(
+        jd.status == 0 && rd.status == 0,
+        "this process, started by the kernel, holds the roots the crash program's check looks for"
+    );
+    sys::handle_close(jd.a1 as u64);
+    sys::handle_close(rd.a1 as u64);
     let root = root_job()?;
     let j = job(root, 1, u64::MAX, u64::MAX)?;
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 31, j)?;
@@ -30001,9 +30010,10 @@ fn job_memory_limits_stop_a_hog_and_are_credited_back() -> Outcome {
 fn a_confined_program_cannot_hold_much_uncharged_kernel_memory() -> Outcome {
     const SLACK: i64 = 64 * 1024;
     let root = root_job()?;
-    // 128 pages, and 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for
-    // the child's objects beyond them
-    let j = job_kb(root, u64::MAX, u64::MAX, 128, 192 * 1024)?;
+    // 192 pages (the crash image is about 73 pages since it reads its startup message, AC1: 128 no longer held the image and its stack), and
+    // 192 KiB of kernel bytes: the launch's own (its kernel stack, page tables and records, about 70 KiB since T254) and room for the child's
+    // objects beyond them
+    let j = job_kb(root, u64::MAX, u64::MAX, 192, 192 * 1024)?;
     let before = sys::debug_stat(109);
     let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 99, j)?;
     // wait until its kernel-byte use stops growing

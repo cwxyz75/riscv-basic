@@ -723,9 +723,7 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
    leaves no stub and no retired entry, and call numbers may be reused and the table renumbered.
 2. **The two stubs are gone.** The 2026-11-25 amendment's item that keeps `vmo_create_dma` and `vmo_phys_addr` "in the library as stubs that return
    NOT_SUPPORTED" is superseded: neither has a library function, and their numbers (45 and 46) are free. No call returns a physical address (INVARIANTS D2).
-3. **Section 3.8 (the debug resource) stands as written**: only the kernel-started process holds one, and it holds it because the kernel sends it in the
-   startup message, not because a call hands it out (`debug_root` is gone, AC1).
-4. **Section 3, the contract's end state: the API design principles.** The contract is held to ten rules (`docs/reference/SYSCALLS.md`, "Design principles",
+3. **Section 3, the contract's end state: the API design principles.** The contract is held to ten rules (`docs/reference/SYSCALLS.md`, "Design principles",
    states each with the invariant or check that enforces it):
    - **P1** The contract is the system library: programs call `sys_*` functions and never enter the kernel otherwise; call numbers are private.
    - **P2** Authority only through handles, never by identity: no call consults who the caller is, a path or ambient state to grant access; `process_self`
