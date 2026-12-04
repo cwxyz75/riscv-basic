@@ -632,7 +632,6 @@ fn pprocess(
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job: kcore::job::JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,

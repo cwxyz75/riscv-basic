@@ -200,7 +200,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 1,
         job: JobId::ROOT,
         stacks: kcore::fmap::FMap::new(),
         stack_hint: super::calls::random_stack_hint(),

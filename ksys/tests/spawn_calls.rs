@@ -42,7 +42,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: Default::default(),
         stack_hint: 0,
@@ -137,6 +136,14 @@ impl W {
             [self.ph, REC, 56, 0, 0, 0],
         )
     }
+    /// `spawn`, then what the kernel's spawner does in the same section: the thread gets its tid and is registered, which puts it in its process's set
+    /// (and so in its count of threads).
+    fn spawn_registered(&mut self, rec: [u64; 7]) -> Result<ksys::Spawn, Status> {
+        let mut s = self.spawn(rec)?;
+        let tid = 1000 + self.us.threads.len() as u64;
+        ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
+        Ok(s)
+    }
     fn plain(&self) -> [u64; 7] {
         [CODE, 7, 0x1234, 0, 0, 0, 0]
     }
@@ -151,7 +158,7 @@ impl W {
 #[test]
 fn a_thread_gets_a_stack_between_guards_in_the_arena() {
     let mut w = world();
-    let s = w.spawn(w.plain()).unwrap();
+    let s = w.spawn_registered(w.plain()).unwrap();
     let st = &w.us.starts[&s.token];
     let stack = st.stack.expect("the kernel provisioned a stack");
     assert!((STACK_ARENA_BASE..STACK_ARENA_END).contains(&stack.region));
@@ -169,7 +176,7 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
         "a joinable thread has a handle"
     );
     let t = &w.us.procs[&2];
-    assert_eq!(t.threads_alive, 1);
+    assert_eq!(t.threads_alive(), 1);
     assert!(
         t.aspace.held_ref().table_pages() > 0,
         "the stack's page tables were built and charged"
@@ -356,7 +363,7 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
         (threads, pages)
     );
     assert_eq!(w.threads_charged(none), 0, "the thread's charge went back");
-    assert_eq!(w.us.procs[&2].threads_alive, 0);
+    assert_eq!(w.us.procs[&2].threads_alive(), 0);
     assert!(w.us.starts.is_empty() && w.us.procs[&2].stacks.is_empty());
     // the job's region limit: the stack's mapping does not fit, QUOTA (OD188), and nothing is left behind
     let few = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -367,7 +374,13 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     assert!(w.us.procs[&2].stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
-    w.us.procs.get_mut(&2).unwrap().threads_alive = w.us.backstops.user_threads;
+    for t in 0..w.us.backstops.user_threads as u64 {
+        w.us.procs
+            .get_mut(&2)
+            .unwrap()
+            .live_tids
+            .insert_reserved(1_000_000 + t);
+    }
     assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
 }
 
@@ -423,7 +436,7 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     }
     let plain = w.plain();
     assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::Quota));
-    assert_eq!(w.us.procs[&2].threads_alive, 0, "nothing was started");
+    assert_eq!(w.us.procs[&2].threads_alive(), 0, "nothing was started");
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
     let ksys::UserState { objs, procs, .. } = &mut w.us;
     let p = procs.get_mut(&1).unwrap();
@@ -696,7 +709,7 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
             // credits at its safe point what it does not need: OD228)
             w.jobs.committed() - w.jobs.heap_grant(),
             w.mm.db.free_count(),
-            w.us.procs[&2].threads_alive,
+            w.us.procs[&2].threads_alive(),
             w.us.procs[&2].stacks.len(),
         )
     };

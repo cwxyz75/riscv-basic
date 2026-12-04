@@ -34,6 +34,9 @@ struct Conn<C> {
 pub struct ConnTable<C> {
     map: BTreeMap<u64, Conn<C>>,
     next: u64,
+    /// The held replies, by (when first held, connection): the loop asks for the oldest on every wakeup, so the answer is the first entry, not a
+    /// scan of every connection (T192). Kept in step with each `Conn::held` by `hold`, `take_held`, `rehold` and `remove`.
+    holds: alloc::collections::BTreeSet<(u64, u64)>,
 }
 
 impl<C> Default for ConnTable<C> {
@@ -47,6 +50,7 @@ impl<C> ConnTable<C> {
         ConnTable {
             map: BTreeMap::new(),
             next: 1,
+            holds: alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -89,6 +93,7 @@ impl<C> ConnTable<C> {
         c.cookies.release_all(accounts, c.account);
         if let Some(h) = &c.held {
             accounts.release_held(c.account, h.bytes.len() as u32);
+            self.holds.remove(&(h.since, key));
         }
         accounts.release_conn(c.account);
         Some(c.state)
@@ -195,6 +200,7 @@ impl<C> ConnTable<C> {
             handle,
             since: now,
         });
+        self.holds.insert((now, key));
         Ok(())
     }
 
@@ -204,6 +210,7 @@ impl<C> ConnTable<C> {
         let c = self.map.get_mut(&key)?;
         let h = c.held.take()?;
         accounts.release_held(c.account, h.bytes.len() as u32);
+        self.holds.remove(&(h.since, key));
         Some(h)
     }
 
@@ -212,39 +219,29 @@ impl<C> ConnTable<C> {
         let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
         let n = held.bytes.len() as u32;
         accounts.charge_held(c.account, n)?;
+        self.holds.insert((held.since, key));
         c.held = Some(held);
         Ok(())
     }
 
     /// Keys with a held reply, oldest first.
     pub fn held_keys(&self) -> Vec<u64> {
-        let mut v: Vec<(u64, u64)> = self
-            .map
-            .iter()
-            .filter_map(|(&k, c)| c.held.as_ref().map(|h| (h.since, k)))
-            .collect();
-        v.sort_unstable();
-        v.into_iter().map(|(_, k)| k).collect()
+        self.holds.iter().map(|&(_, k)| k).collect()
     }
 
     /// When the oldest hold times out (its `since` plus `timeout`), if any reply is held: the loop's deadline for ending connections whose client never reads.
     pub fn next_expiry(&self, timeout: u64) -> Option<u64> {
-        self.map
-            .values()
-            .filter_map(|c| c.held.as_ref().map(|h| h.since.saturating_add(timeout)))
-            .min()
+        self.holds
+            .first()
+            .map(|&(since, _)| since.saturating_add(timeout))
     }
 
-    /// Keys whose hold is older than `timeout` at `now`: these connections end.
+    /// Keys whose hold is older than `timeout` at `now`: these connections end. Only the holds are looked at, oldest first (nothing when none is held).
     pub fn expired(&self, now: u64, timeout: u64) -> Vec<u64> {
-        self.map
+        self.holds
             .iter()
-            .filter_map(|(&k, c)| {
-                c.held
-                    .as_ref()
-                    .filter(|h| now.saturating_sub(h.since) >= timeout)
-                    .map(|_| k)
-            })
+            .take_while(|&&(since, _)| now.saturating_sub(since) >= timeout)
+            .map(|&(_, k)| k)
             .collect()
     }
 

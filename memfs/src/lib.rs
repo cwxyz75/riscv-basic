@@ -249,6 +249,9 @@ struct Node<F> {
     readonly: bool,
     /// The directory that holds the entry that names this node (the root's is itself): one entry per node, no hard links.
     parent: NodeId,
+    /// The name of the entry in `parent` that names this node (empty for the root), so that a node's name is one read and not a search of its
+    /// parent's entries (a query asks for it of every node: T192).
+    name: Vec<u8>,
     /// Wall-clock time of the last content change (FS-SPEC 9.1).
     mtime: u64,
     /// Attributes: name to (type, value).
@@ -315,6 +318,7 @@ impl<S: Store> Fs<S> {
             readonly: false,
             cost: 0,
             parent: ROOT,
+            name: Vec::new(),
             mtime: 0,
             attrs: BTreeMap::new(),
             attr_cost: 0,
@@ -652,6 +656,7 @@ impl<S: Store> Fs<S> {
             refs: 0,
             readonly: false,
             parent: dir,
+            name: name.to_vec(),
             mtime: self.now,
             attrs: BTreeMap::new(),
             attr_cost: 0,
@@ -825,21 +830,23 @@ impl<S: Store> Fs<S> {
         let moved = self.node_mut(src)?;
         moved.cost = new_cost;
         moved.parent = to_dir;
+        moved.name = to_name.to_vec();
         Ok(())
     }
 
     /// Is `target` the directory `root` itself or somewhere below it?
     fn is_within(&self, root: NodeId, target: NodeId) -> Result<bool, Error> {
-        let mut work = alloc::vec![root];
-        while let Some(d) = work.pop() {
-            if d == target {
+        // (up from `target` by the parent links, one step per level: not a walk of everything below `root`, T192)
+        let mut at = target;
+        loop {
+            if at == root {
                 return Ok(true);
             }
-            if let Data::Dir(m) = &self.node(d)?.data {
-                work.extend(m.values().copied());
+            if at == ROOT {
+                return Ok(false);
             }
+            at = self.node(at)?.parent;
         }
-        Ok(false)
     }
 
     /// A connection starts holding `id`.
@@ -1110,11 +1117,8 @@ impl<S: Store> Fs<S> {
         if id == ROOT {
             return None;
         }
-        let p = self.node(id).ok()?.parent;
-        match &self.node(p).ok()?.data {
-            Data::Dir(m) => m.iter().find(|(_, &c)| c == id).map(|(n, _)| n.clone()),
-            _ => None,
-        }
+        let n = self.node(id).ok()?;
+        (n.links != 0).then(|| n.name.clone())
     }
 
     /// The path of `id` relative to `below` (components joined by `/`), if `id` is strictly below it and linked.

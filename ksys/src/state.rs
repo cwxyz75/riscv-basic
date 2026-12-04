@@ -437,10 +437,14 @@ impl UserState {
         Ok(())
     }
 
-    /// Drop a thread's record (it ended), keeping the counts.
+    /// Drop a thread's record (it ended), keeping the counts. The thread leaves its process's set (`live_tids`) in the same step, so the set and the
+    /// records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep.
     #[inline(never)]
     pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
         let mut t = self.threads.remove(&tid)?;
+        if let Some(p) = self.procs.get_mut(&t.pid) {
+            p.live_tids.remove(&tid);
+        }
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = t.exc_room.take() {
             crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);

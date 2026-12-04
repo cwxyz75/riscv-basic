@@ -296,6 +296,9 @@ pub enum PortItem {
 /// bindings (`scan_ready`) is kept as the test oracle (P1).
 pub struct PortObj {
     slots: crate::chunkvec::ChunkVec<PortSlot>,
+    /// The slot of each binding by its key (T192: `port_bind`, `port_unbind` and `port_rearm` look a binding up by key, which was a scan of every slot). Kept
+    /// in step by `take_slot` and `free_slot`; its room is made by `room`.
+    keys: Option<crate::fbox::FBox<crate::fmap::FMap<u64, u32>>>,
     /// The first free slot.
     free: u32,
     /// Head (oldest) and tail of the ready list, and its length.
@@ -318,6 +321,7 @@ impl PortObj {
     fn new() -> PortObj {
         PortObj {
             slots: crate::chunkvec::ChunkVec::new(),
+            keys: None,
             free: NIL,
             head: NIL,
             tail: NIL,
@@ -330,8 +334,21 @@ impl PortObj {
         }
     }
 
-    /// Room for one more slot (an R point: nothing has changed when it fails).
-    fn room(&mut self) -> Result<(), crate::fmap::NoMem> {
+    /// Room for one more slot (an R point: nothing has changed when it fails). A binding also needs room in the key index; a packet does not, so a
+    /// port that only carries packets (every thread's exception port) holds no index.
+    fn room(&mut self, binding: bool) -> Result<(), crate::fmap::NoMem> {
+        if binding {
+            // (a port with no binding holds no index; the first binding makes it: a port is a large object, and a map in it would be in every kernel object's slot)
+            if self.keys.is_none() {
+                self.keys = Some(
+                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
+                        .map_err(|_| crate::fmap::NoMem)?,
+                );
+            }
+            if let Some(k) = self.keys.as_mut() {
+                k.reserve(1)?;
+            }
+        }
         if self.free != NIL {
             return Ok(());
         }
@@ -340,6 +357,20 @@ impl PortObj {
 
     /// A slot holding `item`, not in the list (the room was made by `room`: this allocates nothing).
     fn take_slot(&mut self, item: Item) -> u32 {
+        let key = match &item {
+            Item::Binding(b) => Some(b.key),
+            _ => None,
+        };
+        let i = self.take_slot_raw(item);
+        if let Some(k) = key {
+            if let Some(m) = self.keys.as_mut() {
+                m.insert_reserved(k, i);
+            }
+        }
+        i
+    }
+
+    fn take_slot_raw(&mut self, item: Item) -> u32 {
         if self.free != NIL {
             let i = self.free;
             if let Some(s) = self.slots.get_mut(i as usize) {
@@ -367,6 +398,11 @@ impl PortObj {
     /// Give slot `i` back (it must not be in the list or the dead chain).
     fn free_slot(&mut self, i: u32) {
         if let Some(s) = self.slots.get_mut(i as usize) {
+            if let Item::Binding(b) = &s.item {
+                if let Some(m) = self.keys.as_mut() {
+                    m.remove(&b.key);
+                }
+            }
             s.item = Item::Free;
             s.link = self.free;
             self.free = i;
@@ -436,15 +472,9 @@ impl PortObj {
         }
     }
 
-    /// The slot of the binding with `key`, if any (a scan: `port_bind`, `port_unbind` and `port_rearm` look bindings up by key).
+    /// The slot of the binding with `key`, if any (`port_bind`, `port_unbind` and `port_rearm` look bindings up by key: the index `keys`).
     fn find_key(&self, key: u64) -> Option<u32> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| match &s.item {
-                Item::Binding(b) if b.key == key => u32::try_from(i).ok(),
-                _ => None,
-            })
+        self.keys.as_ref().and_then(|m| m.get(&key)).copied()
     }
 
     /// The binding in `i` is ready now, given its object's `signals` (`None`: gone).
@@ -1761,6 +1791,12 @@ pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String>
             }
             Item::Binding(b) => {
                 nb += 1;
+                if p.keys.as_ref().and_then(|m| m.get(&b.key)) != Some(&i) {
+                    return Err(alloc::format!(
+                        "{port:?}: binding {i} (key {}) is not in the key index",
+                        b.key
+                    ));
+                }
                 if !reg.bound_has(b.obj, port, i) {
                     return Err(alloc::format!(
                         "{port:?}: binding {i} of {:?} is not in the index",
@@ -1861,6 +1897,12 @@ pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String>
     if k != nfree {
         return Err(alloc::format!(
             "{port:?}: the free list has {k}, {nfree} are free"
+        ));
+    }
+    if p.keys.as_ref().map_or(0, |m| m.len()) != nb {
+        return Err(alloc::format!(
+            "{port:?}: the key index has {}, {nb} are bound",
+            p.keys.as_ref().map_or(0, |m| m.len())
         ));
     }
     Ok(())
@@ -2556,7 +2598,7 @@ fn bind_add(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    p.room().map_err(|_| Status::NoMemory)?;
+    p.room(true).map_err(|_| Status::NoMemory)?;
     reg.bound_reserve().map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would
     charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
@@ -2885,7 +2927,7 @@ pub fn port_queue_in(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    p.room().map_err(|_| Status::NoMemory)?;
+    p.room(false).map_err(|_| Status::NoMemory)?;
     charge_bytes(reg, jobs, port_obj, PACKET_COST)?;
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);

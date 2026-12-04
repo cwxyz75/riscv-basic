@@ -25,6 +25,8 @@ enum LineSrc {
     Stream {
         s: Stream,
         buf: Vec<u8>,
+        /// `buf[..scanned]` holds no newline: a read that adds to a long line looks at the new bytes only (not the whole line again each time, T192).
+        scanned: usize,
         eof: bool,
         /// `lossy-lines`: invalid UTF-8 becomes U+FFFD instead of an error (A4).
         lossy: bool,
@@ -560,6 +562,7 @@ impl<H: Host> Shell<H> {
         let src = LineSrc::Stream {
             s: rd,
             buf: Vec::new(),
+            scanned: 0,
             eof: false,
             lossy: false,
         };
@@ -637,7 +640,13 @@ impl<H: Host> Shell<H> {
     fn next_line(&mut self, src: &mut LineSrc) -> Res<Option<String>> {
         match src {
             LineSrc::Lines(l) => Ok(l.pop_front()),
-            LineSrc::Stream { s, buf, eof, lossy } => loop {
+            LineSrc::Stream {
+                s,
+                buf,
+                scanned,
+                eof,
+                lossy,
+            } => loop {
                 let decode = |line: Vec<u8>| -> Res<Option<String>> {
                     if *lossy {
                         Ok(Some(String::from_utf8_lossy(&line).into_owned()))
@@ -645,22 +654,27 @@ impl<H: Host> Shell<H> {
                         String::from_utf8(line).map(Some).map_err(|_| error("input is not valid UTF-8 (put `lossy-lines` before the first stage to replace bad bytes)"))
                     }
                 };
-                if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+                if let Some(at) = buf[*scanned..].iter().position(|&b| b == b'\n') {
+                    let i = *scanned + at;
                     let line: Vec<u8> = buf.drain(..=i).take(i).collect();
+                    *scanned = 0; // (what is left was not looked at)
                     return decode(line);
                 }
+                *scanned = buf.len();
                 if *eof {
                     if buf.is_empty() {
                         return Ok(None);
                     }
                     let line = core::mem::take(buf);
+                    *scanned = 0;
                     return decode(line);
                 }
                 let mut chunk = [0u8; 4096];
                 match self.host.read(*s, &mut chunk) {
                     Ok(0) => *eof = true,
                     Ok(n) => {
-                        if buf.len() + n > 1 << 20 && !buf.contains(&b'\n') {
+                        if buf.len() + n > 1 << 20 {
+                            // (the loop found no newline in `buf` before this read)
                             return Err(error("line too long"));
                         }
                         buf.extend_from_slice(&chunk[..n]);

@@ -211,7 +211,6 @@ fn make_record(
         detached: true,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
