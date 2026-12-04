@@ -31553,6 +31553,7 @@ fn shared_futex_wakes_across_processes() -> Outcome {
     let peer = start_fpeer(v, 3)?;
     // a sleep in the other process, on the word at offset 64 of the VMO
     peer.send(b'W', FUTEX_SHARED, [64, 0, 0, 10_000, 0])?;
+    nap(20)?; // (the peer reads the command and sleeps: the negative checks below mean something once it has)
     for _ in 0..5 {
         let r = sys::futex_wake(w, 1);
         ensure_eq!(
@@ -31611,6 +31612,7 @@ fn shared_futex_wakes_across_processes() -> Outcome {
     ensure_eq!(peer.reply(5000)?, (0, 0, 0), "the peer woke nobody");
     // a bitset: the sleeper answers only to the bits it named
     peer.send(b'W', FUTEX_SHARED | FUTEX_BITSET, [64, 0, 0, 10_000, 0b10])?;
+    nap(20)?;
     for _ in 0..5 {
         let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED | FUTEX_BITSET, 0b01);
         ensure_eq!(
@@ -31817,6 +31819,71 @@ extern "C" fn rq_sleeper(arg: usize) -> ! {
     let r = sys::futex_wait(RQ_A.as_ptr(), 0, sys::clock_get() + 10_000);
     RQ_RESULT[arg % 4].store(r.status as u32, Ordering::SeqCst);
     sys::thread_exit(r.status)
+}
+
+static RQ2_A: AtomicU32 = AtomicU32::new(0);
+static RQ2_B: AtomicU32 = AtomicU32::new(0);
+static RQ2_WARM: AtomicU32 = AtomicU32::new(0);
+static RQ2_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A sleeper that has made quiet calls before it sleeps (its first trap takes the full path; the later ones, with nothing outstanding, do not).
+extern "C" fn rq2_sleeper(_: usize) -> ! {
+    for _ in 0..4 {
+        sys::futex_wake(RQ2_WARM.as_ptr(), 0);
+    }
+    let r = sys::futex_wait(RQ2_A.as_ptr(), 0, sys::clock_get() + 20_000);
+    RQ2_RESULT.store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(r.status)
+}
+
+/// OF4: a sleeper that `futex_requeue` moved is on the second word, and an event elsewhere in the system (a thread of another process is suspended: it
+/// ends the quiet wait of every sleeper) does not put it back on the first: a wake of the first word finds nobody, and the sleeper either went on sleeping
+/// on the second or ended its call as a spurious wake; it is never on the first.
+fn a_requeued_sleeper_is_not_put_back_by_an_event() -> Outcome {
+    RQ2_A.store(0, Ordering::SeqCst);
+    RQ2_B.store(0, Ordering::SeqCst);
+    RQ2_RESULT.store(u32::MAX, Ordering::SeqCst);
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let (a, b) = (RQ2_A.as_ptr(), RQ2_B.as_ptr());
+    let t = new_thread(rq2_sleeper, 0)?;
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        let mut moved = 0;
+        for _ in 0..3000 {
+            moved += sys::futex_requeue(a, b, 0, 1, 0, 0).a2;
+            if moved == 1 {
+                break;
+            }
+            nap(1)?;
+        }
+        ensure_eq!(moved, 1, "the sleeper moved to the second word");
+        for _ in 0..3 {
+            ensure_eq!(st(sys::thread_suspend(spin)), Some(S::Ok), "suspend");
+            wait_signal(spin, sig::SUSPENDED, 5_000, "the thread stopped")?;
+            ensure_eq!(st(sys::thread_resume(spin)), Some(S::Ok), "resume");
+            nap(10)?;
+        }
+        ensure_eq!(
+            sys::futex_wake(a, 10).a1,
+            0,
+            "an event put the moved sleeper back on the first word"
+        );
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the spinner ended");
+    // (the sleeper is woken on the second word if it still sleeps there; it ended its call already if it was a quiet wait)
+    sys::futex_wake(b, 10);
+    wait_signal(t, sig::TERMINATED, 5_000, "the sleeper ended")?;
+    sys::handle_close(t);
+    sys::handle_close(spin);
+    r?;
+    ensure_eq!(
+        RQ2_RESULT.load(Ordering::SeqCst),
+        0,
+        "the sleeper was woken (or ended its call as a spurious wake), not timed out"
+    );
+    Ok(())
 }
 
 /// OF4: `futex_requeue` wakes some sleepers of one word and moves others to a second, only while the first still holds the expected value, and a moved sleeper
@@ -37256,6 +37323,7 @@ pub fn app_main() -> i32 {
         ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
         ("a_private_or_cow_mapping_refuses_the_shared_flag", a_private_or_cow_mapping_refuses_the_shared_flag),
         ("requeue_moves_waiters", requeue_moves_waiters),
+        ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
         ("shared_pi_owner_death", shared_pi_owner_death),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),

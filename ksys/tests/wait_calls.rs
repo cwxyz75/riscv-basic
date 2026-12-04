@@ -832,6 +832,73 @@ fn a_shared_requeue_needs_both_words_writable_and_shared_keys() {
     );
 }
 
+#[test]
+fn a_child_made_after_the_wait_does_not_strand_the_sleeper() {
+    use kcore::aspace::ChildMode;
+    for mode in [ChildMode::Private, ChildMode::Snapshot] {
+        let mut w = world();
+        share(&mut w, 2, OTHER, 0, Perms::RW);
+        w.poke(MEM, &1u32.to_le_bytes());
+        slept(wait_in(&mut w, 2, 20, [OTHER, 1, 9, SHARED, 0, 0]));
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
+            .unwrap();
+        w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
+        // the wake, the requeue and the sleeper's own report go by the key: the VMO has a child now, and none of them is refused
+        let mut ids = Vec::new();
+        let n = ksys::futex_wake_in(
+            &w.futexes,
+            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [MEM + 8, 9, SHARED, 0, 0, 0],
+            |t| ids.extend_from_slice(t),
+        );
+        assert_eq!(
+            (n, ids.len()),
+            (Ok(0), 0),
+            "{mode:?}: a wake of another word is fine"
+        );
+        let mut ids = Vec::new();
+        let n = ksys::futex_wake_in(
+            &w.futexes,
+            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [MEM, 9, SHARED, 0, 0, 0],
+            |t| ids.extend_from_slice(t),
+        );
+        assert_eq!((n, ids), (Ok(1), vec![20]), "{mode:?}");
+        // a new sleeper is refused, as the VMO is not stable
+        assert_eq!(
+            wait_in(&mut w, 2, 21, [OTHER, 1, 9, SHARED, 0, 0]),
+            Err(Status::BadState)
+        );
+    }
+}
+
+#[test]
+fn a_shared_requeue_reports_its_arguments_before_its_rights() {
+    let mut w = world();
+    share(&mut w, 3, 0x91_0000, 0, Perms::R);
+    let (a1, a2) = (0x91_0000, 0x91_0008);
+    // one futex twice and an unmapped second word are INVALID_ARGS even where the mapping is a reader's
+    assert_eq!(
+        requeue(&mut w, 3, [a1, a1, 1, 1, 5, SHARED]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        requeue(&mut w, 3, [a1, 0x10, 1, 1, 5, SHARED]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        requeue(&mut w, 3, [a1, a2, 1, 1, 5, SHARED]),
+        Err(Status::AccessDenied)
+    );
+}
+
 // ---- channel_call ----
 
 /// A call record at MEM: request bytes at MEM+0x100 (a transaction id then a body), reply buffer at MEM+0x400.

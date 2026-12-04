@@ -314,28 +314,61 @@ fn check_word_addr(addr: u64) -> Result<(), Status> {
     Ok(())
 }
 
-/// The mapping a **shared** futex word at `addr` lies in, checked (OF4): there is one (INVALID_ARGS), a call that needs the word writable finds the mapping
-/// writable (ACCESS_DENIED: only a process that can write the word may wake the sleepers of it, OD151), and its VMO's pages are always its own
-/// (BAD_STATE: a private, SNAPSHOT or copy-on-write mapping can have a frame replaced under the word, so that a sleeper and a waker would be on two words).
+/// What a call needs of the mapping of a **shared** futex word (OF4).
+#[derive(Clone, Copy)]
+struct Need {
+    /// The word is read by the call (INVALID_ARGS if it cannot be).
+    read: bool,
+    /// The word may be written by the caller: a wake, a requeue, a PI lock or unlock (ACCESS_DENIED: only a process that can write the word may wake the
+    /// sleepers of it, OD151).
+    write: bool,
+    /// The call compares or stores the word through its frame: the VMO's pages must be its own (BAD_STATE: a private, SNAPSHOT or copy-on-write mapping can
+    /// have a frame replaced under the word, so that a sleeper and a waker would be on two words). A wake names the sleepers by the key and needs no frame, so
+    /// a child made of the VMO after a sleeper queued can never strand it.
+    stable: bool,
+}
+
+/// The mapping a shared futex word at `addr` lies in: there is one (INVALID_ARGS).
+#[inline(never)]
+fn shared_region(
+    space: &kcore::aspace::AddressSpace,
+    addr: u64,
+) -> Result<kcore::aspace::FutexMap, Status> {
+    check_word_addr(addr)?;
+    space.futex_region(addr).ok_or(Status::InvalidArgs)
+}
+
+/// The mapping `m` of a shared futex word, checked against what the call `need`s of it, in the order the arguments, the rights, the state.
 #[inline(never)] // (a frame of its own: the family's section is held for the one question, and the callers stay within the frame budget)
+fn shared_check<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    m: &kcore::aspace::FutexMap,
+    need: Need,
+) -> Result<(), Status> {
+    if need.read && !m.perms.read {
+        return Err(Status::InvalidArgs);
+    }
+    if need.write && !m.perms.write {
+        return Err(Status::AccessDenied);
+    }
+    if need.stable && !mem.fam_keyed(m.vmo, m.fam).vmos.futex_stable(m.vmo) {
+        return Err(Status::BadState);
+    }
+    Ok(())
+}
+
 fn shared_mapping<M: PhysMem>(
     space: &kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
     addr: u64,
-    need_write: bool,
+    need: Need,
 ) -> Result<Mapped, Status> {
-    check_word_addr(addr)?;
-    let m = space.futex_region(addr).ok_or(Status::InvalidArgs)?;
-    if need_write && !m.perms.write {
-        return Err(Status::AccessDenied);
-    }
-    if !mem.fam_keyed(m.vmo, m.fam).vmos.futex_stable(m.vmo) {
-        return Err(Status::BadState);
-    }
+    let r = shared_region(space, addr)?;
+    shared_check(mem, &r, need)?;
     Ok(Mapped {
-        vmo: m.vmo,
-        vmo_page: m.vmo_page,
-        start: m.start,
+        vmo: r.vmo,
+        vmo_page: r.vmo_page,
+        start: r.start,
     })
 }
 
@@ -381,7 +414,16 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
         return Err(Status::InvalidArgs);
     }
     let mapped = if fl.shared {
-        shared_mapping(space, mem, addr, false)?
+        shared_mapping(
+            space,
+            mem,
+            addr,
+            Need {
+                read: true,
+                write: false,
+                stable: true,
+            },
+        )?
     } else {
         Mapped {
             vmo: 0,
@@ -478,19 +520,30 @@ pub struct PiWord {
 
 /// First half of `futex_lock_pi` and `futex_unlock_pi` (the big kernel lock held, and the caller's `AS` lock and the memory locks, which are let go
 /// before the second half): translate the word for writing, committing a page that is lazily backed or copy-on-write. The frame cannot go while
-/// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping that is its VMO's own).
+/// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
+/// its sleepers by the key, does not). `lock` is whether the call is `futex_lock_pi`.
 pub fn futex_pi_resolve<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     addr: u64,
     flags: u64,
+    lock: bool,
 ) -> Result<PiWord, Status> {
     let fl = futex_flags(flags, 0, false)?;
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
     let space = p.aspace.held_mut();
     let mapped = if fl.shared {
-        shared_mapping(space, mem, addr, true)?
+        shared_mapping(
+            space,
+            mem,
+            addr,
+            Need {
+                read: false,
+                write: true,
+                stable: lock,
+            },
+        )?
     } else {
         Mapped {
             vmo: 0,
@@ -581,7 +634,16 @@ pub fn futex_wake_key<M: PhysMem>(
     if !w.flags.shared {
         return Ok(Key::private(me, w.addr));
     }
-    let m = shared_mapping(space, mem, w.addr, true)?;
+    let m = shared_mapping(
+        space,
+        mem,
+        w.addr,
+        Need {
+            read: false,
+            write: true,
+            stable: false,
+        },
+    )?;
     Ok(kcore::futex::key_of(true, me, w.addr, &m))
 }
 
@@ -660,6 +722,51 @@ fn requeue_args(a: [u64; 6]) -> Result<bool, Status> {
     Ok(fl.shared)
 }
 
+/// The shared key of the word in the mapping `r` (as a caller `me` at `addr` names it).
+#[inline(never)]
+fn shared_key_of(me: u64, addr: u64, r: &kcore::aspace::FutexMap) -> Key {
+    kcore::futex::key_of(
+        true,
+        me,
+        addr,
+        &Mapped {
+            vmo: r.vmo,
+            vmo_page: r.vmo_page,
+            start: r.start,
+        },
+    )
+}
+
+/// The two keys of a SHARED requeue: both words are looked up before either is judged (the arguments, then the rights, then the state); the first is
+/// compared through its frame (its VMO's pages must be its own), the second is only a key.
+#[inline(never)]
+fn shared_requeue_keys<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    (addr1, addr2): (u64, u64),
+) -> Result<(Key, Key), Status> {
+    let r1 = shared_region(space, addr1)?;
+    let r2 = shared_region(space, addr2)?;
+    let (k1, k2) = (shared_key_of(me, addr1, &r1), shared_key_of(me, addr2, &r2));
+    if k1 == k2 {
+        return Err(Status::InvalidArgs);
+    }
+    let need1 = Need {
+        read: true,
+        write: true,
+        stable: true,
+    };
+    let need2 = Need {
+        read: false,
+        write: true,
+        stable: false,
+    };
+    shared_check(mem, &r1, need1)?;
+    shared_check(mem, &r2, need2)?;
+    Ok((k1, k2))
+}
+
 /// The two futexes of a `futex_requeue`: the keys of the two addresses, each checked (a shared one: a writable mapping of a VMO of its own; a private one:
 /// the second address is mapped).
 #[inline(never)]
@@ -671,12 +778,7 @@ fn requeue_keys<M: PhysMem>(
     shared: bool,
 ) -> Result<(Key, Key), Status> {
     let keys = if shared {
-        let m1 = shared_mapping(space, mem, addr1, true)?;
-        let m2 = shared_mapping(space, mem, addr2, true)?;
-        (
-            kcore::futex::key_of(true, me, addr1, &m1),
-            kcore::futex::key_of(true, me, addr2, &m2),
-        )
+        return shared_requeue_keys(space, mem, me, (addr1, addr2));
     } else {
         if space.futex_region(addr2).is_none() {
             return Err(Status::InvalidArgs);

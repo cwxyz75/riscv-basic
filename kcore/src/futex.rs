@@ -7,7 +7,7 @@
 //! waits on at most one address at a time.
 //!
 //! L14: the table is 64 buckets by hash of the key (`FutexTable`), each its own lock in the kernel (class
-//! `FUTEX`, SCHED-SMP-SPEC 3.3, never two at once), so `futex_wake` needs no big kernel lock and wakes on
+//! `FUTEX`, SCHED-SMP-SPEC 3.3, one at a time except for a requeue, which takes two, the lower first), so `futex_wake` needs no big kernel lock and wakes on
 //! different words do not meet. `Futexes` is one bucket and is the unit the model tests check.
 
 use crate::chunkvec::ChunkVec;
@@ -217,6 +217,10 @@ pub struct Futexes {
     /// How many requeues have moved a sleeper out of this bucket: a sleeper that did not find itself where it queued asks whether this changed since it
     /// did (`FutexTable::still_queued`), and only then looks in the other buckets.
     moved_out: u64,
+    /// The buckets a requeue has moved a sleeper of this one to (bit `b` for bucket `b`; never cleared: a superset of where a sleeper that queued here
+    /// may be). The search for a requeued sleeper follows these from its own bucket, so that it looks in the few buckets the sleepers went to and not
+    /// in all of them, and one requeue between two words costs the sleepers of other buckets nothing.
+    moved_to: u64,
     /// The priority-inheritance futexes of this bucket (L23): a different protocol on the same keys, under the same lock.
     pub pi: crate::pifutex::PiFutexes,
 }
@@ -264,6 +268,7 @@ impl Futexes {
             sleeping_on: FMap::new(),
             shared_pids: FSet::new(),
             moved_out: 0,
+            moved_to: 0,
             pi: crate::pifutex::PiFutexes::new(),
         }
     }
@@ -426,17 +431,29 @@ impl Futexes {
         let n_move = usize::try_from(requeue)
             .unwrap_or(usize::MAX)
             .min(have.saturating_sub(n_wake));
-        // (the first room before anything is done, so that a refusal changes nothing)
+        // (the first room before anything is moved: when it cannot be made nothing moves, the wakes still happen (they need no memory), and the call
+        // is an error only if it did nothing at all)
+        let mut n_move = n_move;
         if n_move > 0 {
-            match dst.as_deref_mut() {
-                Some(d) => d.reserve_arrival(k2)?,
-                None => src.reserve_arrival(k2)?,
+            let room = match dst.as_deref_mut() {
+                Some(d) => d.reserve_arrival(k2),
+                None => src.reserve_arrival(k2),
+            };
+            if room.is_err() {
+                if n_wake == 0 {
+                    return Err(NoMem);
+                }
+                n_move = 0;
             }
         }
         let woken = src.wake_into(k1, n_wake as u64, ALL_BITS, then);
         let moved = Self::move_front(src, &mut dst, (k1, k2), n_move);
         if moved > 0 {
             src.moved_out = src.moved_out.wrapping_add(1);
+            // (the negative control `fault-futex-requeue-no-mask`: where the sleepers went is not recorded, so a search that follows the record misses them)
+            if !cfg!(feature = "fault-futex-requeue-no-mask") {
+                src.moved_to |= 1u64 << bucket_of(k2);
+            }
         }
         src.drop_if_empty(k1);
         match dst {
@@ -509,9 +526,12 @@ impl Futexes {
 
     /// `who` stops sleeping (timed out, killed): true if it was in the table.
     pub fn forget(&mut self, who: Waiter) -> bool {
-        let Some(s) = self.sleeping_on.remove(&who) else {
-            return false;
-        };
+        self.forget_key(who).is_some()
+    }
+
+    /// `forget`, saying which futex the sleeper was on.
+    fn forget_key(&mut self, who: Waiter) -> Option<Key> {
+        let s = self.sleeping_on.remove(&who)?;
         if s.key.is_shared() {
             self.shared_pids.remove(&(s.pid, who));
         }
@@ -521,7 +541,7 @@ impl Futexes {
                 self.queues.remove(&s.key);
             }
         }
-        true
+        Some(s.key)
     }
 
     /// Everyone sleeping in process `pid` leaves (the process is gone); returns them. The sleepers of shared futexes are found by the index, the
@@ -589,6 +609,7 @@ impl Futexes {
 
 /// How many buckets the table has.
 pub const BUCKETS: usize = 64;
+const _: () = assert!(BUCKETS <= 64, "a bucket's `moved_to` is one bit per bucket");
 
 /// The bucket of a key: a hash of the process (or VMO) and the address (or offset), and of which kind it is, so that the words of one process spread
 /// (a word is 4-aligned: its low two bits carry nothing) and a private and a shared key with the same numbers do not pile into one bucket.
@@ -612,8 +633,8 @@ pub trait Buckets {
     /// (the kernel's checker takes the bucket's index as the lock's instance, and two of the class only in ascending order).
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut Futexes) -> R) -> R;
 
-    /// The count of requeues that moved a sleeper, kept by the requeue **inside its locked section** (a sleeper that looks for itself in every bucket
-    /// one after another is sure of what it found when the count did not change during the look).
+    /// The count of requeues that moved a sleeper, kept by the requeue **inside its locked section** (the sweep of a process's end, which looks in every bucket
+    /// one after another, is sure of what it found when the count did not change during the sweep).
     fn requeue_epoch(&self) -> &crate::sync::AtomicU64;
 }
 
@@ -773,47 +794,69 @@ impl<B: Buckets> FutexTable<B> {
     }
 
     /// Is the sleeper `who`, which queued on `key` and got `mark` from `enqueue_if`, still asleep? (A requeue may have moved it to another bucket: when
-    /// its own no longer holds it, and a requeue has moved a sleeper out of that bucket since it queued, it is looked for in every bucket.)
+    /// its own no longer holds it, and a requeue has moved a sleeper out of that bucket since it queued, it is looked for where the requeues sent sleepers.)
     pub fn still_queued(&self, key: Key, mark: u64, who: Waiter) -> bool {
         let (here, moved) = self
             .buckets
             .with(bucket_of(key), |f| (f.contains(who), f.moved_out != mark));
-        here || (moved && self.search(who, false))
+        here || (moved && self.search(bucket_of(key), who, false).is_some())
     }
 
     /// `who`, which queued on `key` and got `mark`, stops sleeping (timed out, killed, interrupted): true if it was in the table (it was not if a wake had
-    /// taken it out). Looks in every bucket when a requeue may have moved it, as `still_queued`.
+    /// taken it out). Looks where a requeue may have sent it, as `still_queued`.
     pub fn leave(&self, key: Key, mark: u64, who: Waiter) -> bool {
+        self.leave_at(key, mark, who) != Left::Gone
+    }
+
+    /// `leave`, saying where the sleeper was: on the futex it queued on, on another (a requeue moved it: its wait was never about the word it now
+    /// sleeps on, and a caller that would start the wait again must not), or nowhere (a wake had taken it out).
+    pub fn leave_at(&self, key: Key, mark: u64, who: Waiter) -> Left {
         let (gone, moved) = self.buckets.with(bucket_of(key), |f| {
-            let g = f.forget(who);
+            let g = f.forget_key(who);
             (g, f.moved_out != mark)
         });
         // (the negative control `fault-futex-leave-no-search`: a requeued sleeper is looked for under its old key only)
-        gone || (moved && !cfg!(feature = "fault-futex-leave-no-search") && self.search(who, true))
+        let found = gone.or_else(|| {
+            if moved && !cfg!(feature = "fault-futex-leave-no-search") {
+                self.search(bucket_of(key), who, true)
+            } else {
+                None
+            }
+        });
+        match found {
+            // (a sleeper in its own bucket may have been moved within it: its record says which futex it was on)
+            Some(k) if k == key => Left::Home,
+            Some(_) => Left::Moved,
+            None => Left::Gone,
+        }
     }
 
-    /// Look for `who` in every bucket, one after another, until a look is made with no requeue moving a sleeper meanwhile (the requeue counts itself
-    /// inside its locked section, so a sleeper it moved from a bucket not yet looked at to one already looked at is found by the next look); with `remove`
-    /// it is taken out where it is found. True if it was found.
-    fn search(&self, who: Waiter, remove: bool) -> bool {
-        loop {
-            let e = self.epoch();
-            for b in 0..BUCKETS {
-                let found = self.buckets.with(b, |f| {
-                    if remove {
-                        f.forget(who)
-                    } else {
-                        f.contains(who)
-                    }
-                });
-                if found {
-                    return true;
-                }
+    /// Look for `who` from the bucket `home` it queued in, through the buckets the requeues sent sleepers to (each bucket's `moved_to`, followed until no new
+    /// bucket is named); with `remove` it is taken out where it is found. Returns the futex it sleeps on, if it was found.
+    ///
+    /// One look is enough, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the same locked section
+    /// that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket from it, and that
+    /// bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is.
+    fn search(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
+        let (mut seen, mut todo) = (0u64, 1u64 << home);
+        while todo != 0 {
+            let b = todo.trailing_zeros() as usize;
+            todo &= todo.wrapping_sub(1);
+            seen |= 1u64 << b;
+            let (found, sent) = self.buckets.with(b, |f| {
+                let found = if remove {
+                    f.forget_key(who)
+                } else {
+                    f.sleeping_on.get(&who).map(|s| s.key)
+                };
+                (found, f.moved_to)
+            });
+            if found.is_some() {
+                return found;
             }
-            if self.epoch() == e {
-                return false;
-            }
+            todo |= sent & !seen;
         }
+        None
     }
 
     fn epoch(&self) -> u64 {
@@ -871,6 +914,17 @@ impl<B: Buckets> FutexTable<B> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Where `FutexTable::leave_at` found a sleeper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// In the bucket of the futex it queued on.
+    Home,
+    /// In another bucket: a requeue moved it.
+    Moved,
+    /// Nowhere: a wake had taken it out.
+    Gone,
 }
 
 /// Buckets for a single thread of control (the host tests): plain cells, no locks.

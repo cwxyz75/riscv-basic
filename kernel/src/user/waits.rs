@@ -259,9 +259,15 @@ fn pi_owner_live(s: &UserState, t: Tid, me: u64, key: Key) -> bool {
 /// The lock word of a PI futex, resolved for writing and made resident (the caller holds the big lock and the `AS` lock or locks; a frame of its own: the memory
 /// locks' guards are let go on return, `FUTEX` is before them, and the caller stays within the frame budget).
 #[inline(never)]
-fn pi_resolve(s: &mut UserState, me: u64, addr: u64, flags: u64) -> Result<ksys::PiWord, Status> {
+fn pi_resolve(
+    s: &mut UserState,
+    me: u64,
+    addr: u64,
+    flags: u64,
+    lock: bool,
+) -> Result<ksys::PiWord, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_pi_resolve(s, &mut mem, me, addr, flags)
+    ksys::futex_pi_resolve(s, &mut mem, me, addr, flags, lock)
 }
 
 /// The lock step of `futex_lock_pi`, under the key's bucket lock and the donation graph's: `Some(true)` acquired, `Some(false)` queued, `None` a poll that
@@ -338,7 +344,7 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
         } else {
             AsLocks::one(s, me)
         };
-        let w = pi_resolve(s, me, addr, a[2])?;
+        let w = pi_resolve(s, me, addr, a[2], true)?;
         let outcome = pi_lock_step(s, me, &w, who, deadline)?;
         Ok((w.key, outcome))
     })
@@ -383,7 +389,7 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let _as = AsLocks::one(s, me);
-        let w = pi_resolve(s, me, addr, a[1]).map_err(|e| (e, None, None))?;
+        let w = pi_resolve(s, me, addr, a[1], false).map_err(|e| (e, None, None))?;
         pi_unlock_step(&w, who)
             .map(|()| (None, None))
             .map_err(|e| (e, None, None))
@@ -403,7 +409,7 @@ fn pi_word_of(s: &mut UserState, pid: u64, key: Key) -> Option<ksys::PiWord> {
             let _as = AsLocks::one(s, pid);
             ksys::futex_pi_word_present(s, mem.mm(), pid, addr)
                 .ok_or(Status::InvalidArgs)
-                .or_else(|_| ksys::futex_pi_resolve(s, &mut mem, pid, addr, 0))
+                .or_else(|_| ksys::futex_pi_resolve(s, &mut mem, pid, addr, 0, false))
                 .ok()
         }
         // a shared word is found in whichever process maps it writable, with its page present (nothing is faulted in, and every space is held from
@@ -456,8 +462,8 @@ pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
 }
 
 /// `futex_wake(addr, count, flags, bitset)` of a private futex for the thread of process `pid`: wake up to `count` sleepers on `addr` that answer to the
-/// bitset, oldest first, the wakes issued with the bucket lock held. Needs no big kernel lock (L14); interrupts off. The quiet path takes it only with
-/// a flags word of 0 (a SHARED or BITSET wake takes the full path).
+/// bitset, oldest first, the wakes issued with the bucket lock held. Needs no big kernel lock (L14); interrupts off. The quiet path takes it for a private
+/// wake (a bitset is read from the registers as the full path reads it; a SHARED wake, which needs the address space, takes the full path).
 pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     if pid == 0 {
         return fail(Status::BadState);

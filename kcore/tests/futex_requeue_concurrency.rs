@@ -340,3 +340,65 @@ fn shuttle_keyed_look_takes_a_requeued_sleeper_for_woken() {
         3000,
     );
 }
+
+/// A sleeper already moved once (`k1` to `k2`) is moved again (`k2` to `k3`, a LOWER bucket than `k2`'s) while it gives up or asks whether it is still
+/// asleep: the search that follows the first requeue to `k2` meets the second only through the epoch (it has looked at `k3`'s bucket before the sleeper
+/// arrives there), and a search that looks once misses the sleeper (the negative control `fault-futex-search-one-pass`).
+fn a_twice_requeued_sleeper_is_found(remove: bool) {
+    let k1 = Key::shared(7, 0x40);
+    let mut pair = None;
+    'found: for o2 in (0x44..0x1000u64).step_by(4) {
+        for o3 in (0x44..0x1000u64).step_by(4) {
+            let (k2, k3) = (Key::shared(7, o2), Key::shared(7, o3));
+            if bucket_of(k3) < bucket_of(k2)
+                && bucket_of(k2) != bucket_of(k1)
+                && bucket_of(k3) != bucket_of(k1)
+            {
+                pair = Some((k2, k3));
+                break 'found;
+            }
+        }
+    }
+    let (k2, k3) = pair.expect("three futexes in three buckets, the third below the second");
+    let t = table();
+    let mark = t
+        .enqueue_if(k1, (1, ALL_BITS), 9, || true)
+        .unwrap()
+        .unwrap();
+    t.requeue((k1, k2), (0, 1), || true, |_| {})
+        .unwrap()
+        .unwrap();
+    let ta = t.clone();
+    let a = thread::spawn(move || {
+        ta.requeue((k2, k3), (0, 1), || true, |_| {})
+            .unwrap()
+            .unwrap()
+    });
+    if remove {
+        let left = t.leave(k1, mark, 9);
+        a.join().unwrap();
+        assert!(left, "a twice-requeued sleeper was not found by leave");
+        assert!(t.is_empty());
+    } else {
+        let queued = t.still_queued(k1, mark, 9);
+        a.join().unwrap();
+        assert!(queued, "a twice-requeued sleeper took itself for woken");
+    }
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_twice_requeued_sleeper_is_found_by_leave() {
+    model(|| a_twice_requeued_sleeper_is_found(true));
+}
+#[cfg(loom)]
+#[test]
+fn loom_a_twice_requeued_sleeper_is_found_by_still_queued() {
+    model(|| a_twice_requeued_sleeper_is_found(false));
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_twice_requeued_sleeper_is_found() {
+    shuttle::check_random(|| a_twice_requeued_sleeper_is_found(true), 3000);
+    shuttle::check_random(|| a_twice_requeued_sleeper_is_found(false), 3000);
+}

@@ -31,6 +31,7 @@ fault-futex-bitset-ignored = []
 fault-futex-leave-no-search = []
 fault-futex-destroy-one-pass = []
 fault-futex-requeue-two-phase = []
+fault-futex-requeue-no-mask = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
 fault-skip-overloaded = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
