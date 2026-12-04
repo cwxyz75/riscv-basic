@@ -427,13 +427,14 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
 /// word's page must be faulted in, which only a private word's can need).
 #[inline(never)]
 fn pi_word_of(s: &mut UserState, pid: u64, key: Key) -> Option<ksys::PiWord> {
-    // (a local session: a page of a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
-    let mut mem = crate::vmofam::Session::local();
+    // (the `AS` locks first, then a local session, so the memory locks are let go before the spaces' (the order reversed); a local session: a page of
+    // a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
     match key {
         // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of
         // memory, only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
         Key::Private { addr, .. } => {
             let mut own = AsLocks::one(s, pid);
+            let mut mem = crate::vmofam::Session::local();
             ksys::futex_pi_word_present(s, &own, mem.mm(), pid, addr)
                 .ok_or(Status::InvalidArgs)
                 .or_else(|_| ksys::futex_pi_resolve(s, &mut own, &mut mem, pid, addr, 0, false))
@@ -442,9 +443,10 @@ fn pi_word_of(s: &mut UserState, pid: u64, key: Key) -> Option<ksys::PiWord> {
         // a shared word is found in whichever process maps it writable, with its page present (nothing is faulted in, and every space is held from
         // the scratch made at boot: nothing is allocated); with none, the word is not poisoned here, and the next lock of it poisons it
         // (`PiFutexes::lock` finds the owner not live)
-        Key::Shared { vmo, offset } => AsLocks::all(s)
-            .ok()
-            .and_then(|every| ksys::futex_pi_word_present_shared(&every, mem.mm(), vmo, offset)),
+        Key::Shared { vmo, offset } => AsLocks::all(s).ok().and_then(|every| {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::futex_pi_word_present_shared(&every, mem.mm(), vmo, offset)
+        }),
     }
 }
 
