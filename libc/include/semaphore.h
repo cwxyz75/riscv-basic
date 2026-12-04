@@ -6,8 +6,8 @@
  * `sem_open(name, oflag)` takes `mode` and `value` after `oflag` only with O_CREAT. */
 #include <errno.h>
 #include <time.h>
-/* value, the waiters counted, flags (1: process-shared), a mark for a named one */
-typedef struct { unsigned value, waiters, flags, magic; unsigned long reserved[2]; } sem_t;
+/* the value (low 32 bits) and the waiters counted (high 32 bits) in one word, flags (1: process-shared), a mark for a named one */
+typedef struct { unsigned long word; unsigned flags, magic; unsigned long reserved[2]; } sem_t;
 #define SEM_FAILED ((sem_t *)0)
 #define SEM_VALUE_MAX 2147483647
 int sem_init(sem_t *s, int pshared, unsigned value);

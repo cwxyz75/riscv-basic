@@ -507,21 +507,65 @@ fn futex_flags_of(kind: u32) -> u64 {
     }
 }
 
+/// Set once any wait has found that its memory cannot hold a shared futex (see `wait_on`): from then on a shared wake also wakes the private key.
+static SHARED_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// `futex_wait` for a word of a lock with these flags: the plain call for a private one (nothing about it changed), the extended one with the SHARED flag for a shared one.
+/// A process-shared object may lie in any memory, and the kernel refuses (BAD_STATE) a shared futex in a mapping a write can replace the page of (a private or copy-on-write
+/// mapping: every page of a process that has forked). Such an object can only be shared by the threads of one process, so the wait falls back to the private key, and wakes
+/// (`wake_on`) then name both keys.
 pub(crate) fn wait_on(w: &AtomicU32, expected: u32, deadline: u64, flags: u64) -> rt::Ret {
-    if flags == 0 {
-        rt::sys::futex_wait(w.as_ptr(), expected, deadline)
+    wait_flags(w, expected, deadline, flags, 0)
+}
+
+/// `wait_on` with a bitset (`bits` 0: none).
+pub(crate) fn wait_flags(
+    w: &AtomicU32,
+    expected: u32,
+    deadline: u64,
+    flags: u64,
+    bits: u32,
+) -> rt::Ret {
+    let shared = flags & rt::abi::futex_flags::SHARED != 0;
+    let bitset = if bits != 0 {
+        rt::abi::futex_flags::BITSET
     } else {
-        rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, flags, 0)
+        0
+    };
+    if flags == 0 && bits == 0 {
+        return rt::sys::futex_wait(w.as_ptr(), expected, deadline);
     }
+    let r = rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, flags | bitset, bits);
+    if shared && r.status() == Some(Status::BadState) {
+        SHARED_REFUSED.store(true, Ordering::SeqCst);
+        return rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, bitset, bits);
+    }
+    r
 }
 
 /// `futex_wake` likewise.
 pub(crate) fn wake_on(w: &AtomicU32, count: u32, flags: u64) {
-    if flags == 0 {
-        rt::sys::futex_wake(w.as_ptr(), count);
+    wake_flags(w, count, flags, 0);
+}
+
+/// `wake_on` with a bitset (`bits` 0: none).
+pub(crate) fn wake_flags(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
+    let bitset = if bits != 0 {
+        rt::abi::futex_flags::BITSET
     } else {
-        rt::sys::futex_wake_ext(w.as_ptr(), count, flags, 0);
+        0
+    };
+    if flags == 0 && bits == 0 {
+        rt::sys::futex_wake(w.as_ptr(), count);
+        return;
+    }
+    let r = rt::sys::futex_wake_ext(w.as_ptr(), count, flags | bitset, bits);
+    // (a sleeper that fell back to the private key: a waiter sets the flag before it sleeps, so a wake that reads it clear follows a change the waiter's own check saw)
+    if flags & rt::abi::futex_flags::SHARED != 0
+        && SHARED_REFUSED.load(Ordering::SeqCst)
+        && (r.status != 0 || (r.a1 as u64) < u64::from(count))
+    {
+        rt::sys::futex_wake_ext(w.as_ptr(), count, bitset, bits);
     }
 }
 
@@ -723,6 +767,7 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             Wait::Until(ms) => ms,
             Wait::Forever => u64::MAX,
         };
+        let before = w.load(Ordering::SeqCst);
         let r = rt::sys::futex_lock_pi_flags(w.as_ptr(), deadline, flags);
         match r.status() {
             Some(Status::Ok) => return pi_acquired(m, tid, false),
@@ -750,7 +795,16 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                     }
                     continue;
                 }
-                return EDEADLK;
+                // No owner-died bit: either the word moved on since the call began (an owner died with several waiters queued, and the first to wake has taken the word, or let go
+                // of it again: look again), or it is the caller's own (a lock it would wait for itself: EDEADLK, or EBUSY for a try), or the kernel refuses the memory (a shared
+                // PI futex in a private or copy-on-write mapping, which has no other process to share with: the call cannot be made good).
+                if v != before {
+                    continue;
+                }
+                if v & 0x3fff_ffff == tid {
+                    return if wait == Wait::Never { EBUSY } else { EDEADLK };
+                }
+                return EINVAL;
             }
             // (woken to look again, or the kernel had no room for a queue: nothing changed)
             Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
@@ -900,6 +954,7 @@ pub struct Cond {
 
 const C_SHARED: u32 = 1;
 const C_REQUEUE: u32 = 2;
+const C_DESTROY: u32 = 4;
 const C_WAITER: u32 = 0x100;
 
 #[no_mangle]
@@ -912,8 +967,17 @@ pub unsafe extern "C" fn pthread_cond_init(c: *mut Cond, attr: *const c_int) -> 
     0
 }
 #[no_mangle]
-pub extern "C" fn pthread_cond_destroy(_c: *mut Cond) -> c_int {
-    0
+pub unsafe extern "C" fn pthread_cond_destroy(c: *mut Cond) -> c_int {
+    // The waiters a broadcast has woken (or moved onto the mutex) still touch the condition variable once as they leave, so a destroy that frees the memory waits for them.
+    let state = (*c).state.fetch_or(C_DESTROY, Ordering::SeqCst) | C_DESTROY;
+    let flags = cond_flags(state);
+    loop {
+        let s = (*c).state.load(Ordering::SeqCst);
+        if s < C_WAITER {
+            return 0;
+        }
+        wait_on(&(*c).state, s, u64::MAX, flags);
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn pthread_condattr_init(a: *mut c_int) -> c_int {
@@ -1005,12 +1069,12 @@ unsafe fn cond_wait(c: *mut Cond, m: *mut Mutex_, deadline: u64) -> c_int {
     (*m).count = 1;
     pthread_mutex_unlock(m);
     let flags = cond_flags(state);
-    let r = if flags == 0 {
-        rt::sys::futex_wait((*c).seq.as_ptr(), seq, deadline)
-    } else {
-        rt::sys::futex_wait_ext((*c).seq.as_ptr(), seq, deadline, flags, 0)
-    };
-    (*c).state.fetch_sub(C_WAITER, Ordering::SeqCst);
+    let r = wait_on(&(*c).seq, seq, deadline, flags);
+    // (the last touch of the condition variable: a destroy that waits for the count to go (`pthread_cond_destroy`) is woken by it)
+    let old = (*c).state.fetch_sub(C_WAITER, Ordering::SeqCst);
+    if old & C_DESTROY != 0 && old - C_WAITER < C_WAITER {
+        wake_on(&(*c).state, u32::MAX, flags);
+    }
     // (a sleeper a broadcast moved onto the mutex's word is woken by an unlock, which wakes one only if the word says there are sleepers: so the lock comes back marked as one)
     let rc = mutex_lock(m, Wait::Forever, true);
     (*m).count = depth.max(1);
@@ -1094,9 +1158,13 @@ pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut Cond) -> c_int {
                 new,
                 flags,
             );
-            if r.status == 0 {
-                // SAFETY: the word of a mutex the waiters hold, which exists while they wait (and was checked by the call).
+            // (sleepers moved, whatever the status: a call that ran out of memory part way has moved some, and they are on the word now; a call that moved none must not touch the
+            // word, which its mutex may no longer own)
+            if r.a2 > 0 {
+                // SAFETY: the word of a mutex that sleepers are queued on, which exists while they wait.
                 mark_contended(&*(word as *const AtomicU32), flags);
+            }
+            if r.status == 0 {
                 return 0;
             }
         }

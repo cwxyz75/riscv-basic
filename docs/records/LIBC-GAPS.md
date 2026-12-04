@@ -130,6 +130,13 @@ The C library half of OF4's shared futexes (`libc/src/thread.rs`, `libc/src/psyn
   `MAP_SHARED`; the mapping is the file's VMO, so the semaphore is process-shared. The creator makes the file with `O_EXCL` and marks the semaphore ready last, an opener waits for
   the mark. One name in one process is one address until `sem_unlink`. The semaphores are in the C library and no longer header-only (the old `sem_t` over a mutex and a condition
   variable); `sem_t` is still 32 bytes.
+* **Shared objects in ordinary memory.** The kernel refuses a shared futex (BAD_STATE) in a mapping a write can replace the page of: every private or copy-on-write mapping, which is all the
+  memory of a process that has forked (its globals, heap and stacks). POSIX lets a `PTHREAD_PROCESS_SHARED` object live anywhere, so a shared wait that is refused falls back to the private
+  futex and a shared wake (while any wait has fallen back) also wakes the private key: such an object works among the threads of one process (it cannot be shared with another process,
+  whose copy it is not), and its timed waits time out. A shared PI futex there has no such fallback (`EINVAL`). A condition variable's `pthread_cond_destroy` waits for the waiters a
+  broadcast woke or moved (they touch it once as they leave). A read-write lock and a semaphore keep their sleeper counts in the same 64-bit word as the futex word (both types begin with an
+  `unsigned long`), so that an unlock or a post is one atomic step.
+* **Not as POSIX says.** A mutex that is not robust, whose owner died, is `ENOTRECOVERABLE` (POSIX: it deadlocks). `sem_wait` is not interrupted by a signal handler (`EINTR` is never returned).
 * **Sizes** (pinned by `_Static_assert`s in `libc/tests/c/pshared.c`, built on the OS): mutex 24, mutex attribute 4, condition variable 16, barrier 32, read-write lock 16, `sem_t` 32.
 * **`rt::start_arg` is per thread** (T244, folded in): `rt_start` keeps the argument in a block on the thread's stack that `tp` points to (when the creator gave the thread no `tp` of its
   own), and the C library's thread control block begins with the same two words. A thread that was started with a `tp` of its own answers 0.

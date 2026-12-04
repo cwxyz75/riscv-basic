@@ -12,13 +12,14 @@ typedef struct { unsigned seq, state; unsigned long mutex; } pthread_cond_t;
 typedef int pthread_condattr_t;
 typedef struct { unsigned in_use, lock, arrived, count, gen, flags; unsigned long reserved; } pthread_barrier_t;
 typedef struct { unsigned pshared; } pthread_barrierattr_t;
-typedef struct { unsigned state, rwait, wwait, flags; } pthread_rwlock_t;
+/* the state (low 32 bits: bit 31 a writer, the rest readers) and the sleepers counted (readers from bit 32, writers from bit 48) in one word, flags */
+typedef struct { unsigned long word; unsigned flags, reserved; } pthread_rwlock_t;
 typedef struct { unsigned pshared; } pthread_rwlockattr_t;
 typedef unsigned pthread_once_t;
 typedef unsigned pthread_key_t;
 #define PTHREAD_MUTEX_INITIALIZER {0, 0, 0, 0}
 #define PTHREAD_COND_INITIALIZER {0, 0, 0}
-#define PTHREAD_RWLOCK_INITIALIZER {0, 0, 0, 0}
+#define PTHREAD_RWLOCK_INITIALIZER {0, 0, 0}
 #define PTHREAD_ONCE_INIT 0
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1

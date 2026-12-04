@@ -9,8 +9,8 @@ use crate::errno;
 use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::sync::atomic::{AtomicU32, Ordering};
-use rt::abi::futex_flags::{BITSET, SHARED};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use rt::abi::futex_flags::SHARED;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
 
@@ -35,11 +35,11 @@ fn futex_flags(flags: u32) -> u64 {
 
 /// Wait on `w` as a sleeper of the kinds in `bits` (a bitset wait: a wake that names other kinds leaves it asleep).
 fn wait_bits(w: &AtomicU32, expected: u32, deadline: u64, flags: u64, bits: u32) -> rt::Ret {
-    rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, flags | BITSET, bits)
+    crate::thread::wait_flags(w, expected, deadline, flags, bits)
 }
 
 fn wake_bits(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
-    rt::sys::futex_wake_ext(w.as_ptr(), count, flags | BITSET, bits);
+    crate::thread::wake_flags(w, count, flags, bits);
 }
 
 // ---- attributes (the same for barriers and read-write locks: the one question is whether the object is shared) ----
@@ -169,10 +169,14 @@ pub unsafe extern "C" fn pthread_barrier_wait(b: *mut Barrier) -> c_int {
 /// Destroy a barrier: `EBUSY` while threads wait at it, and otherwise after the threads that have just been let go have left the wait.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_barrier_destroy(b: *mut Barrier) -> c_int {
-    if (*b).arrived != 0 {
+    // (under the lock: `arrived` is the lock's)
+    let flags = futex_flags((*b).flags);
+    lock(&(*b).lock, flags);
+    let busy = (*b).arrived != 0;
+    unlock(&(*b).lock, flags);
+    if busy {
         return EBUSY;
     }
-    let flags = futex_flags((*b).flags);
     (*b).in_use.fetch_or(DESTROYING, Ordering::SeqCst);
     loop {
         let v = (*b).in_use.load(Ordering::SeqCst);
@@ -203,34 +207,46 @@ fn unlock(w: &AtomicU32, flags: u64) {
 
 // ---- read-write locks ----
 
-/// A read-write lock (`pthread_rwlock_t`, 16 bytes). `state`: bit 31 a writer holds it, the rest the readers that do. Readers sleep on it with bitset 1 and writers with bitset 2,
-/// counted in `rwait` and `wwait` so that an unlock which finds nobody asleep makes no call. Readers are preferred (a reader gets in while no writer holds it), as glibc's default is: a
-/// thread that holds a read lock may take another without waiting for a writer that waits behind the first.
+/// A read-write lock (`pthread_rwlock_t`, 16 bytes), one 64-bit word and the flags. The low half is the futex word: bit 31 a writer holds it, the rest the readers that do. The high
+/// half counts the sleepers, readers (bits 32 to 47, sleeping with bitset 1) and writers (bits 48 to 63, bitset 2), so that an unlock is one atomic step whose result says who to wake
+/// (and touches nothing after it: the lock may be destroyed and its memory reused as soon as the last holder has let go) and one that finds nobody asleep makes no call. Readers are
+/// preferred (a reader gets in while no writer holds it), as glibc's default is: a thread that holds a read lock may take another without waiting for a writer that waits behind
+/// the first.
 #[repr(C)]
 pub struct RwLock {
-    state: AtomicU32,
-    rwait: AtomicU32,
-    wwait: AtomicU32,
+    word: AtomicU64,
     flags: u32,
+    reserved: u32,
 }
 
 const WRITER: u32 = 1 << 31;
 const READER_BITS: u32 = 1;
 const WRITER_BITS: u32 = 2;
 const MAX_READERS: u32 = WRITER - 2;
+const RWAIT: u64 = 1 << 32;
+const WWAIT: u64 = 1 << 48;
+
+// (the futex word is the low half of `word`)
+const _: () = assert!(cfg!(target_endian = "little"));
+
+impl RwLock {
+    fn futex(&self) -> &AtomicU32 {
+        // SAFETY: the low half of an 8-byte aligned word, on a little-endian machine.
+        unsafe { &*(self.word.as_ptr() as *const AtomicU32) }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_init(l: *mut RwLock, attr: *const PsAttr) -> c_int {
-    (*l).state.store(0, Ordering::Relaxed);
-    (*l).rwait.store(0, Ordering::Relaxed);
-    (*l).wwait.store(0, Ordering::Relaxed);
+    (*l).word.store(0, Ordering::Relaxed);
     (*l).flags = if attr.is_null() { 0 } else { (*attr).pshared };
+    (*l).reserved = 0;
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_destroy(l: *mut RwLock) -> c_int {
-    if (*l).state.load(Ordering::SeqCst) != 0 {
+    if (*l).word.load(Ordering::SeqCst) as u32 != 0 {
         return EBUSY;
     }
     0
@@ -246,14 +262,15 @@ enum Wait {
 unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
     let flags = futex_flags((*l).flags);
     loop {
-        let s = (*l).state.load(Ordering::SeqCst);
+        let w = (*l).word.load(Ordering::SeqCst);
+        let s = w as u32;
         if s & WRITER == 0 {
-            if s & !WRITER >= MAX_READERS {
+            if s >= MAX_READERS {
                 return EAGAIN;
             }
             if (*l)
-                .state
-                .compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                .word
+                .compare_exchange(w, w + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return 0;
@@ -265,9 +282,9 @@ unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
             Wait::Forever => u64::MAX,
             Wait::Until(ms) => ms,
         };
-        (*l).rwait.fetch_add(1, Ordering::SeqCst);
-        let r = wait_bits(&(*l).state, s, deadline, flags, READER_BITS);
-        (*l).rwait.fetch_sub(1, Ordering::SeqCst);
+        (*l).word.fetch_add(RWAIT, Ordering::SeqCst);
+        let r = wait_bits((*l).futex(), s, deadline, flags, READER_BITS);
+        (*l).word.fetch_sub(RWAIT, Ordering::SeqCst);
         if r.status() == Some(Status::TimedOut) {
             return ETIMEDOUT;
         }
@@ -277,26 +294,36 @@ unsafe fn rd_lock(l: *mut RwLock, wait: Wait) -> c_int {
 unsafe fn wr_lock(l: *mut RwLock, wait: Wait) -> c_int {
     let flags = futex_flags((*l).flags);
     loop {
-        if (*l)
-            .state
-            .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return 0;
+        let w = (*l).word.load(Ordering::SeqCst);
+        if w as u32 == 0 {
+            if (*l)
+                .word
+                .compare_exchange(
+                    w,
+                    w | u64::from(WRITER),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return 0;
+            }
+            continue;
         }
         let deadline = match wait {
             Wait::Never => return EBUSY,
             Wait::Forever => u64::MAX,
             Wait::Until(ms) => ms,
         };
-        (*l).wwait.fetch_add(1, Ordering::SeqCst);
-        let s = (*l).state.load(Ordering::SeqCst);
+        // (counted before the value is looked at for the last time: an unlock that does not see the count has changed the value)
+        (*l).word.fetch_add(WWAIT, Ordering::SeqCst);
+        let s = (*l).word.load(Ordering::SeqCst) as u32;
         let mut timed_out = false;
         if s != 0 {
-            timed_out = wait_bits(&(*l).state, s, deadline, flags, WRITER_BITS).status()
+            timed_out = wait_bits((*l).futex(), s, deadline, flags, WRITER_BITS).status()
                 == Some(Status::TimedOut);
         }
-        (*l).wwait.fetch_sub(1, Ordering::SeqCst);
+        (*l).word.fetch_sub(WWAIT, Ordering::SeqCst);
         if timed_out {
             return ETIMEDOUT;
         }
@@ -328,47 +355,59 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(l: *mut RwLock, abs: *const 
     wr_lock(l, Wait::Until(deadline_of_ptr(abs)))
 }
 
-/// Let go of a read lock or the write lock, whichever the caller holds (the lock does not know the thread).
+/// Let go of a read lock or the write lock, whichever the caller holds (the lock does not know the thread). One atomic step; the wakes use the address alone.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(l: *mut RwLock) -> c_int {
     let flags = futex_flags((*l).flags);
-    let s = (*l).state.load(Ordering::SeqCst);
-    if s == 0 {
+    let w = (*l).word.load(Ordering::SeqCst);
+    if w as u32 == 0 {
         return EINVAL; // (not held)
     }
-    if s & WRITER != 0 {
-        (*l).state.store(0, Ordering::SeqCst);
+    let futex = (*l).futex() as *const AtomicU32;
+    if w as u32 & WRITER != 0 {
+        let old = (*l).word.fetch_sub(u64::from(WRITER), Ordering::SeqCst);
         // every sleeping reader, and one writer: they compete for it
-        if (*l).rwait.load(Ordering::SeqCst) > 0 {
-            wake_bits(&(*l).state, u32::MAX, flags, READER_BITS);
+        // SAFETY: the address only (the lock may be gone already).
+        if (old >> 32) & 0xffff != 0 {
+            wake_bits(&*futex, u32::MAX, flags, READER_BITS);
         }
-        if (*l).wwait.load(Ordering::SeqCst) > 0 {
-            wake_bits(&(*l).state, 1, flags, WRITER_BITS);
+        if old >> 48 != 0 {
+            wake_bits(&*futex, 1, flags, WRITER_BITS);
         }
-    } else if (*l).state.fetch_sub(1, Ordering::SeqCst) == 1
-        && (*l).wwait.load(Ordering::SeqCst) > 0
-    {
-        wake_bits(&(*l).state, 1, flags, WRITER_BITS);
+    } else {
+        let old = (*l).word.fetch_sub(1, Ordering::SeqCst);
+        if old as u32 == 1 && old >> 48 != 0 {
+            // SAFETY: as above.
+            wake_bits(&*futex, 1, flags, WRITER_BITS);
+        }
     }
     0
 }
 
 // ---- semaphores ----
 
-/// A semaphore (`sem_t`, 32 bytes). `waiters` counts the threads asleep or about to sleep on `value`, so that a post with nobody waiting makes no call. `flags` 1: the semaphore is
-/// process-shared (`sem_init` with a non-zero `pshared`, and every named semaphore).
+/// A semaphore (`sem_t`, 32 bytes). `word`: the low half is the value (and the futex word), the high half counts the threads asleep or about to sleep on it, so that a post is
+/// one atomic step whose result says whether to wake (and touches nothing after it: the semaphore may be destroyed as soon as the last waiter has taken its count) and a post with
+/// nobody waiting makes no call. `flags` 1: the semaphore is process-shared (`sem_init` with a non-zero `pshared`, and every named semaphore).
 #[repr(C)]
 pub struct Sem {
-    value: AtomicU32,
-    waiters: AtomicU32,
+    word: AtomicU64,
     flags: u32,
     magic: AtomicU32,
     reserved: [u64; 2],
 }
 
 const SEM_VALUE_MAX: u32 = 2_147_483_647;
+const SEM_WAITER: u64 = 1 << 32;
 /// What a named semaphore's file says once the semaphore in it is made.
 const SEM_MAGIC: u32 = 0x5345_4d31;
+
+impl Sem {
+    fn futex(&self) -> &AtomicU32 {
+        // SAFETY: the low half of an 8-byte aligned word, on a little-endian machine.
+        unsafe { &*(self.word.as_ptr() as *const AtomicU32) }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_init(s: *mut Sem, pshared: c_int, value: c_uint) -> c_int {
@@ -376,8 +415,7 @@ pub unsafe extern "C" fn sem_init(s: *mut Sem, pshared: c_int, value: c_uint) ->
         errno::set(EINVAL);
         return -1;
     }
-    (*s).value.store(value, Ordering::Relaxed);
-    (*s).waiters.store(0, Ordering::Relaxed);
+    (*s).word.store(u64::from(value), Ordering::Relaxed);
     (*s).flags = c_uint::from(pshared != 0);
     (*s).magic.store(0, Ordering::Relaxed);
     (*s).reserved = [0; 2];
@@ -391,23 +429,26 @@ pub extern "C" fn sem_destroy(_s: *mut Sem) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_post(s: *mut Sem) -> c_int {
-    loop {
-        let v = (*s).value.load(Ordering::SeqCst);
-        if v == SEM_VALUE_MAX {
+    let flags = futex_flags((*s).flags);
+    let futex = (*s).futex() as *const AtomicU32;
+    let old = loop {
+        let w = (*s).word.load(Ordering::SeqCst);
+        if w as u32 == SEM_VALUE_MAX {
             errno::set(EOVERFLOW);
             return -1;
         }
         if (*s)
-            .value
-            .compare_exchange(v, v + 1, Ordering::SeqCst, Ordering::Relaxed)
+            .word
+            .compare_exchange(w, w + 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
-            break;
+            break w;
         }
-    }
-    // (a waiter counts itself before it looks at the value for the last time, so one that this does not see sees the value)
-    if (*s).waiters.load(Ordering::SeqCst) > 0 {
-        wake_on(&(*s).value, 1, futex_flags((*s).flags));
+    };
+    // (a waiter counts itself before it looks at the value for the last time, so one that this does not see sees the value; the semaphore is not touched again)
+    if old >> 32 != 0 {
+        // SAFETY: the address only.
+        wake_on(&*futex, 1, flags);
     }
     0
 }
@@ -415,11 +456,11 @@ pub unsafe extern "C" fn sem_post(s: *mut Sem) -> c_int {
 unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
     let flags = futex_flags((*s).flags);
     loop {
-        let v = (*s).value.load(Ordering::SeqCst);
-        if v > 0 {
+        let w = (*s).word.load(Ordering::SeqCst);
+        if w as u32 > 0 {
             if (*s)
-                .value
-                .compare_exchange(v, v - 1, Ordering::Acquire, Ordering::Relaxed)
+                .word
+                .compare_exchange(w, w - 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return 0;
@@ -434,9 +475,9 @@ unsafe fn sem_take(s: *mut Sem, wait: Wait) -> c_int {
             Wait::Forever => u64::MAX,
             Wait::Until(ms) => ms,
         };
-        (*s).waiters.fetch_add(1, Ordering::SeqCst);
-        let r = wait_on(&(*s).value, 0, deadline, flags);
-        (*s).waiters.fetch_sub(1, Ordering::SeqCst);
+        (*s).word.fetch_add(SEM_WAITER, Ordering::SeqCst);
+        let r = wait_on((*s).futex(), 0, deadline, flags);
+        (*s).word.fetch_sub(SEM_WAITER, Ordering::SeqCst);
         if r.status() == Some(Status::TimedOut) {
             errno::set(ETIMEDOUT);
             return -1;
@@ -458,7 +499,7 @@ pub unsafe extern "C" fn sem_trywait(s: *mut Sem) -> c_int {
 pub unsafe extern "C" fn sem_timedwait(s: *mut Sem, abs: *const Timespec) -> c_int {
     if (*abs).tv_nsec < 0 || (*abs).tv_nsec >= 1_000_000_000 {
         // (a value that can be had without waiting is still had, but a time that is not one is refused)
-        if (*s).value.load(Ordering::SeqCst) == 0 {
+        if (*s).word.load(Ordering::SeqCst) as u32 == 0 {
             errno::set(EINVAL);
             return -1;
         }
@@ -468,7 +509,7 @@ pub unsafe extern "C" fn sem_timedwait(s: *mut Sem, abs: *const Timespec) -> c_i
 
 #[no_mangle]
 pub unsafe extern "C" fn sem_getvalue(s: *mut Sem, out: *mut c_int) -> c_int {
-    *out = (*s).value.load(Ordering::SeqCst) as c_int;
+    *out = (*s).word.load(Ordering::SeqCst) as u32 as c_int;
     0
 }
 
@@ -480,6 +521,31 @@ pub unsafe extern "C" fn sem_getvalue(s: *mut Sem, out: *mut c_int) -> c_int {
 // `sem_unlink` (POSIX), which this table is for.
 
 const NAMED_LEN: usize = 4096;
+/// How long an opener waits for a creator to size and mark the file (milliseconds).
+const READY_MS: u64 = 1000;
+/// Where in a semaphore (and so in its file) the nonce is that tells one made under a name from another made later under it.
+const NONCE_AT: i64 = 16;
+
+/// A number no two semaphores made by the same name share in practice (the clock, the thread, a count).
+fn nonce() -> u64 {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    rt::sys::clock_ns()
+        ^ (u64::from(crate::thread::my_tid()) << 40)
+        ^ COUNT.fetch_add(1, Ordering::Relaxed).rotate_left(52)
+}
+
+/// Whether `path` still names the semaphore at `sem` (the nonce in the file is the one in the mapping): a file read, which is the page the mapping shows.
+unsafe fn still_named(path: *const c_char, sem: *const Sem) -> bool {
+    let fd = crate::fd::open(path, O_RDWR, 0);
+    if fd < 0 {
+        return false;
+    }
+    let mut got = 0u64;
+    let ok = crate::fd::lseek(fd, NONCE_AT, 0) == NONCE_AT
+        && crate::fd::read(fd, &mut got as *mut u64 as *mut c_void, 8) == 8;
+    crate::fd::close(fd);
+    ok && got == (*sem).reserved[0]
+}
 const NAME_MAX: usize = 255;
 
 struct Named {
@@ -544,6 +610,12 @@ pub unsafe extern "C" fn sem_open(
         return failed;
     }
     let mut table = NAMED.lock();
+    // (an entry whose name now finds another semaphore, or none, was unlinked by another process: the name is looked up again)
+    for n in table.iter_mut().filter(|n| n.linked && n.name == key) {
+        if !still_named(path.as_ptr() as *const c_char, n.sem as *const Sem) {
+            n.linked = false;
+        }
+    }
     if let Some(n) = table.iter_mut().find(|n| n.linked && n.name == key) {
         if excl {
             errno::set(EEXIST);
@@ -587,10 +659,17 @@ pub unsafe extern "C" fn sem_open(
     }
     if !made {
         // the creator sizes the file before it marks it ready: wait for the size, then for the mark (bounded: a creator that died leaves a file that is never ready)
-        let mut tries = 0;
-        while crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 && tries < 2000 {
+        // (by the clock: a creator may be waiting on the file server for its size)
+        let until = rt::sys::clock_get() + READY_MS;
+        while crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 && rt::sys::clock_get() < until {
             rt::sys::thread_yield();
-            tries += 1;
+        }
+        if crate::fd::lseek(fd, 0, 2) < NAMED_LEN as i64 {
+            // (a creator that never sized it is gone: the name is made good again by removing the file)
+            crate::fd::close(fd);
+            crate::fd::unlink(path.as_ptr() as *const c_char);
+            errno::set(EINVAL);
+            return failed;
         }
     }
     let at = crate::compat::mmap(core::ptr::null_mut(), NAMED_LEN, PROT_RW, MAP_SHARED, fd, 0);
@@ -606,15 +685,17 @@ pub unsafe extern "C" fn sem_open(
     let sem = at as *mut Sem;
     if made {
         sem_init(sem, 1, value);
+        (*sem).reserved[0] = nonce();
         (*sem).magic.store(SEM_MAGIC, Ordering::Release);
     } else {
-        let mut tries = 0;
-        while (*sem).magic.load(Ordering::Acquire) != SEM_MAGIC && tries < 2000 {
+        let until = rt::sys::clock_get() + READY_MS;
+        while (*sem).magic.load(Ordering::Acquire) != SEM_MAGIC && rt::sys::clock_get() < until {
             rt::sys::thread_yield();
-            tries += 1;
         }
         if (*sem).magic.load(Ordering::Acquire) != SEM_MAGIC {
             crate::compat::munmap(at, NAMED_LEN);
+            // (a creator that died before it marked the semaphore ready: the name is made good again by removing the file)
+            crate::fd::unlink(path.as_ptr() as *const c_char);
             errno::set(EINVAL);
             return failed;
         }

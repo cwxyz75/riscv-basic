@@ -553,6 +553,166 @@ static void inheritance(void) {
 }
 #endif
 
+/* a condition variable may be destroyed (and its memory reused) as soon as the threads a broadcast woke have been woken: they touch it no more once they leave the wait, so
+ * what is left in it after the destroy stays what the caller put there. `hold`: broadcast under the mutex. */
+struct cd {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    int waiting, go, woke;
+};
+
+static void *cd_waiter(void *arg) {
+    struct cd *d = arg;
+    pthread_mutex_lock(&d->m);
+    d->waiting++;
+    while (!d->go) pthread_cond_wait(&d->c, &d->m);
+    d->woke++;
+    pthread_mutex_unlock(&d->m);
+    return NULL;
+}
+
+static int cond_destroy_run(int shared, int hold) {
+    struct cd *d = calloc(1, sizeof *d);
+    pthread_condattr_t ca;
+    pthread_mutexattr_t ma;
+    pthread_condattr_init(&ca);
+    pthread_mutexattr_init(&ma);
+    if (shared) {
+        pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+        pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    }
+    pthread_mutex_init(&d->m, &ma);
+    pthread_cond_init(&d->c, &ca);
+    pthread_t t[3];
+    for (int i = 0; i < 3; i++) pthread_create(&t[i], NULL, cd_waiter, d);
+    for (;;) {
+        pthread_mutex_lock(&d->m);
+        int n = d->waiting;
+        pthread_mutex_unlock(&d->m);
+        if (n == 3) break;
+        sleep_ms(5);
+    }
+    pthread_mutex_lock(&d->m);
+    d->go = 1;
+    if (hold) {
+        pthread_cond_broadcast(&d->c);
+        pthread_mutex_unlock(&d->m);
+    } else {
+        pthread_mutex_unlock(&d->m);
+        pthread_cond_broadcast(&d->c);
+    }
+    int rc = pthread_cond_destroy(&d->c);
+    memset(&d->c, 0, sizeof d->c);
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    char zero[sizeof d->c] = {0};
+    int clean = memcmp(&d->c, zero, sizeof zero) == 0;
+    int ok = rc == 0 && clean && d->woke == 3;
+    free(d);
+    return ok;
+}
+
+static void cond_destroy(void) {
+    CHECK(cond_destroy_run(0, 1), "a private condition variable is destroyed right after a broadcast under the mutex");
+    CHECK(cond_destroy_run(0, 0), "and right after one with the mutex let go");
+    CHECK(cond_destroy_run(1, 1), "a shared one is destroyed right after a broadcast under the mutex");
+    CHECK(cond_destroy_run(1, 0), "and right after one with the mutex let go");
+}
+
+#ifndef PS_PARTIAL
+/* a robust mutex whose owner dies with two processes queued for it: one of them gets EOWNERDEAD, repairs it and lets go, and the other then gets it as any lock */
+static void robust_two_waiters(void) {
+    pthread_mutexattr_t a;
+    shared_attr(&a);
+    pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&sh->robust, &a);
+    int held[2], go[2], ready[2];
+    if (pipe(held) || pipe(go) || pipe(ready)) { CHECK(0, "pipes"); return; }
+    pid_t holder = fork();
+    if (holder == 0) {
+        pthread_mutex_lock(&sh->robust);
+        write(held[1], "h", 1);
+        char c;
+        read(go[0], &c, 1);
+        _exit(0); /* (dies holding it) */
+    }
+    char c;
+    read(held[0], &c, 1);
+    pid_t w[2];
+    for (int i = 0; i < 2; i++) {
+        w[i] = fork();
+        if (w[i] == 0) {
+            write(ready[1], "r", 1);
+            int r = pthread_mutex_lock(&sh->robust);
+            if (r == EOWNERDEAD) {
+                pthread_mutex_consistent(&sh->robust);
+                pthread_mutex_unlock(&sh->robust);
+                _exit(10);
+            }
+            if (r == 0) {
+                pthread_mutex_unlock(&sh->robust);
+                _exit(11);
+            }
+            _exit(20);
+        }
+    }
+    read(ready[0], &c, 1);
+    read(ready[0], &c, 1);
+    sleep_ms(60);
+    write(go[1], "g", 1);
+    int a0 = reap(w[0]), a1 = reap(w[1]);
+    reap(holder);
+    CHECK((a0 == 10 && a1 == 11) || (a0 == 11 && a1 == 10), "of two processes queued for a robust mutex whose owner dies, one gets EOWNERDEAD and the other the lock");
+    CHECK(pthread_mutex_lock(&sh->robust) == 0 && pthread_mutex_unlock(&sh->robust) == 0, "and it is a working mutex afterwards");
+    for (int i = 0; i < 2; i++) { close(held[i]); close(go[i]); close(ready[i]); }
+}
+
+/* a process-shared object in ordinary memory (a global, in a process that has forked: its pages are copies, not a shared mapping) works among the process's own threads,
+ * and its timed waits time out */
+static sem_t gsem;
+static pthread_mutex_t gmutex;
+static pthread_cond_t gcond;
+static int gflag;
+
+static void *global_poster(void *arg) {
+    (void)arg;
+    sleep_ms(20);
+    sem_post(&gsem);
+    pthread_mutex_lock(&gmutex);
+    sleep_ms(20);
+    gflag = 1;
+    pthread_cond_signal(&gcond);
+    pthread_mutex_unlock(&gmutex);
+    return NULL;
+}
+
+static void shared_objects_in_private_memory(void) {
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    reap(p);
+    pthread_mutexattr_t ma;
+    pthread_condattr_t ca;
+    shared_attr(&ma);
+    pthread_condattr_init(&ca);
+    pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&gmutex, &ma);
+    pthread_cond_init(&gcond, &ca);
+    sem_init(&gsem, 1, 0);
+    struct timespec t;
+    abs_in(&t, 30);
+    CHECK(sem_timedwait(&gsem, &t) == -1 && errno == ETIMEDOUT, "a timed wait on a shared semaphore in ordinary memory times out");
+    pthread_t th;
+    pthread_create(&th, NULL, global_poster, NULL);
+    CHECK(sem_wait(&gsem) == 0, "a post from another thread wakes a wait on it");
+    pthread_mutex_lock(&gmutex);
+    while (!gflag) pthread_cond_wait(&gcond, &gmutex);
+    CHECK(gflag == 1, "and a signal wakes a wait on a shared condition variable in ordinary memory");
+    abs_in(&t, 30);
+    CHECK(pthread_cond_timedwait(&gcond, &gmutex, &t) == ETIMEDOUT, "whose timed wait times out");
+    pthread_mutex_unlock(&gmutex);
+    pthread_join(th, NULL);
+}
+#endif
+
 int pshared_test(void) {
     sh = mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (sh == MAP_FAILED) {
@@ -565,12 +725,15 @@ int pshared_test(void) {
     shared_condition();
     shared_broadcast();
     private_broadcast();
+    cond_destroy();
     shared_rwlock();
 #ifndef PS_PARTIAL
     shared_barrier();
     shared_semaphore();
     named_semaphore();
     robust();
+    robust_two_waiters();
+    shared_objects_in_private_memory();
     inheritance();
 #endif
     printf("pshared: %d failures\n", fails);

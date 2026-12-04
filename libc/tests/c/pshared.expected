@@ -29,6 +29,10 @@ ok: and so does one that has let the mutex go
 ok: a private broadcast under the mutex wakes four waiting threads
 ok: and so does one after the mutex is let go
 ok: a broadcast and a signal with no waiter succeed
+ok: a private condition variable is destroyed right after a broadcast under the mutex
+ok: and right after one with the mutex let go
+ok: a shared one is destroyed right after a broadcast under the mutex
+ok: and right after one with the mutex let go
 ok: a shared read-write lock is made
 ok: two processes hold a shared read lock together
 ok: and a writer is refused while they do
@@ -68,5 +72,11 @@ ok: a trylock of a robust mutex whose owning thread ended is EOWNERDEAD
 ok: and the mutex works again once it is made consistent
 ok: unlocking a robust mutex that is not held is EPERM
 ok: an error-checking robust mutex locked twice is EDEADLK
+ok: of two processes queued for a robust mutex whose owner dies, one gets EOWNERDEAD and the other the lock
+ok: and it is a working mutex afterwards
+ok: a timed wait on a shared semaphore in ordinary memory times out
+ok: a post from another thread wakes a wait on it
+ok: and a signal wakes a wait on a shared condition variable in ordinary memory
+ok: whose timed wait times out
 ok: a priority-inheritance mutex keeps three threads' increments exact
 pshared: 0 failures
