@@ -17,8 +17,9 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use svc::{AccountId, Accounts, Begin, ConnTable, CookieBegin, Limits};
 
-/// How often (ticks) held replies are retried.
-pub const HOLD_POLL_TICKS: u64 = 10;
+/// How often (ticks) a held reply that the kernel refused for **quota or memory** (not for room) is tried again. No signal says that a job's quota or the
+/// system's memory has room again, so these are the only held replies on a timer; a reply held for room waits on the client's WRITABLE (OF3).
+pub const REFUSED_RETRY_TICKS: u64 = 10;
 
 /// What the loop calls on a server.
 pub trait Service {
@@ -96,6 +97,20 @@ pub struct Core<C> {
     closed: Vec<C>,
     /// Set by `exit_with`: the loop returns this once the current request is done.
     exit: Option<i32>,
+    /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
+    /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
+    refused: BTreeSet<u64>,
+}
+
+/// What a connection is bound for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// Requests (READABLE) and the client leaving.
+    Requests,
+    /// A reply is held for room in the client's queue: WRITABLE (room for a maximum-size message) and the client leaving.
+    Room,
+    /// A reply is held and the kernel refused it for quota or memory: only the client leaving; the retry is on the timer.
+    Leaving,
 }
 
 impl<C> Core<C> {
@@ -119,6 +134,7 @@ impl<C> Core<C> {
             hold_timeout,
             closed: Vec::new(),
             exit: None,
+            refused: BTreeSet::new(),
         }
     }
 
@@ -231,15 +247,17 @@ impl<C> Core<C> {
         core::mem::take(&mut self.closed)
     }
 
-    /// Watch a connection for requests, or (`held`) stop watching it: a connection with a reply waiting is
-    /// polled on a timer instead. Its WRITABLE signal cannot be trusted for this: a channel is "writable"
-    /// while it has room for *some* message, not for a 32 KiB one, so a binding on it would be ready all
-    /// the time and the loop would spin (T28).
-    fn bind(&self, key: u64, ch: u64, held: bool) {
+    /// Bind a connection for what it is waiting for (see `Watch`). A reply held for room waits on the client's WRITABLE, which means room for a message of
+    /// the maximum size (OF3): when it is up the reply (at most that size) goes, so the binding never reports without the write succeeding, except when
+    /// another writer to the same end took the room first (the signal is then down again, and the binding quiet).
+    fn bind(&self, key: u64, ch: u64, watch: Watch) {
         sys::port_unbind(self.port, key);
-        if !held {
-            sys::port_bind(self.port, ch, signals::READABLE | signals::PEER_CLOSED, key);
-        }
+        let mask = match watch {
+            Watch::Requests => signals::READABLE | signals::PEER_CLOSED,
+            Watch::Room => signals::WRITABLE | signals::PEER_CLOSED,
+            Watch::Leaving => signals::PEER_CLOSED,
+        };
+        sys::port_bind(self.port, ch, mask, key);
     }
 
     /// Start serving `ch` as a connection of `account`. `None` if it cannot be served (not a channel end we
@@ -286,6 +304,7 @@ impl<C> Core<C> {
                 sys::handle_close(handle);
             }
         }
+        self.refused.remove(&key);
         let account = self.conns.account(key);
         if let Some(slot) = self.conns.remove(&mut self.accounts, key) {
             sys::port_unbind(self.port, key);
@@ -354,7 +373,7 @@ impl<C> Core<C> {
                     .hold(&mut self.accounts, key, bytes, handle, sys::clock_get())
                 {
                     Ok(()) => {
-                        self.bind(key, ch, true);
+                        self.watch_held(key, ch, r.status());
                         Sent::Held
                     }
                     Err(_) => {
@@ -424,6 +443,19 @@ impl<C> Core<C> {
         Sent::Closed
     }
 
+    /// Bind a connection whose reply the kernel just refused with `why`: for room, wait on WRITABLE; for quota or memory (WRITABLE is up for those), the timer.
+    fn watch_held(&mut self, key: u64, ch: u64, why: Option<Status>) {
+        if why == Some(Status::ShouldWait) {
+            self.refused.remove(&key);
+            self.bind(key, ch, Watch::Room);
+        } else {
+            self.refused.insert(key);
+            self.bind(key, ch, Watch::Leaving);
+        }
+    }
+
+    /// The client's queue has room (its WRITABLE), or the timer for a reply refused for quota or memory: send the held reply again. A reply held longer than the
+    /// timeout, or one whose client is gone, ends the connection.
     fn retry_held(&mut self, key: u64) {
         let Some(slot) = self.conns.get(key) else {
             return;
@@ -436,16 +468,21 @@ impl<C> Core<C> {
         let n = usize::from(h.handle.is_some());
         let r = sys::channel_write(ch, h.bytes.as_ptr(), h.bytes.len(), hs.as_ptr(), n);
         match r.status() {
-            Some(Status::Ok) => self.bind(key, ch, false),
+            Some(Status::Ok) => {
+                self.refused.remove(&key);
+                self.bind(key, ch, Watch::Requests);
+            }
             Some(Status::ShouldWait)
             | Some(Status::Retry)
             | Some(Status::NoMemory)
             | Some(Status::Quota)
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
-                // still full: keep it, with its first `since`
+                // still no room (or quota): keep it, with its first `since`
                 if self.conns.rehold(&mut self.accounts, key, h).is_err() {
                     self.close_conn(key);
+                } else {
+                    self.watch_held(key, ch, r.status());
                 }
             }
             _ => {
@@ -458,16 +495,46 @@ impl<C> Core<C> {
         }
     }
 
-    /// Retry every held reply (oldest first); the ones held too long end their connections.
-    pub fn poll_held(&mut self) {
-        for k in self.conns.held_keys() {
+    /// A reply was held for room: its client's WRITABLE came up.
+    pub fn room_for(&mut self, key: u64) {
+        if self.conns.is_held(key) {
+            self.retry_held(key);
+        }
+    }
+
+    /// Try again every reply the kernel refused for quota or memory (the timer: no signal says that those have room).
+    pub fn retry_refused(&mut self) {
+        for k in self.refused.iter().copied().collect::<Vec<_>>() {
             self.retry_held(k);
         }
     }
 
-    /// Is any reply being held (so the loop must wake on a timer)?
-    pub fn any_held(&self) -> bool {
-        !self.conns.held_keys().is_empty()
+    /// End the connections whose reply has been held longer than the timeout (the client never reads).
+    pub fn expire_held(&mut self) {
+        let now = sys::clock_get();
+        for k in self.conns.expired(now, self.hold_timeout) {
+            if let Some(h) = self.conns.take_held(&mut self.accounts, k) {
+                if let Some(handle) = h.handle {
+                    sys::handle_close(handle);
+                }
+            }
+            self.close_conn(k);
+        }
+    }
+
+    /// When the loop must wake for held replies: the soonest timeout of a hold, and the retry timer while a reply refused for quota or memory is waiting.
+    /// (A reply held for room has no timer but its timeout: it waits on WRITABLE.)
+    pub fn next_hold_deadline(&self) -> Option<u64> {
+        let expiry = self.conns.next_expiry(self.hold_timeout);
+        let retry = if self.refused.is_empty() {
+            None
+        } else {
+            Some(sys::clock_get().saturating_add(REFUSED_RETRY_TICKS))
+        };
+        match (expiry, retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Read one message from a connection. A message that breaks the protocol ends the connection (a
@@ -581,15 +648,11 @@ pub fn dispatch<S: Service>(service: &mut S, key: u64, mut msg: Vec<u8>, handles
 /// Requests handled per wake-up of one connection (the port rotates, so none starves).
 pub const BATCH: usize = 4;
 
-/// The loop: wait on the port, read and dispatch requests, retry held replies, hand back ended connections.
+/// The loop: wait on the port, read and dispatch requests, send held replies when their client has room (WRITABLE), hand back ended connections.
 /// Returns 0 when every connection is gone (the root one included), 8 if the port itself fails.
 pub fn run<S: Service>(service: &mut S) -> i32 {
     loop {
-        let held = if service.core().any_held() {
-            sys::clock_get() + HOLD_POLL_TICKS
-        } else {
-            u64::MAX
-        };
+        let held = service.core().next_hold_deadline().unwrap_or(u64::MAX);
         let deadline = held.min(service.next_deadline().unwrap_or(u64::MAX));
         let port = service.core().port;
         let r = sys::port_wait(port, deadline);
@@ -598,6 +661,13 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
                 let (key, observed) = (r.a1 as u64, r.a2 as u32);
                 if !service.core().has_conn(key) {
                     service.other_event(key, observed);
+                } else if service.core().conns.is_held(key) {
+                    // a reply is held: the connection waits for the client's room (WRITABLE) or for the client to leave
+                    if observed & signals::PEER_CLOSED != 0 {
+                        service.core().close_conn(key);
+                    } else if observed & signals::WRITABLE != 0 {
+                        service.core().room_for(key);
+                    }
                 } else if observed & signals::READABLE != 0 {
                     for _ in 0..BATCH {
                         match service.core().read(key) {
@@ -616,7 +686,8 @@ pub fn run<S: Service>(service: &mut S) -> i32 {
             _ => return 8,
         }
         service.tick();
-        service.core().poll_held();
+        service.core().retry_refused();
+        service.core().expire_held();
         for c in service.core().drain_closed() {
             service.closed(c);
         }

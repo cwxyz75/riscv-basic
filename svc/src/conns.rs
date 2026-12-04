@@ -1,7 +1,7 @@
 //! The connection table and held replies: one backpressure policy for every service (R-SPEC.md section 2).
 //!
 //! A reply the client's queue cannot take is **held**: the connection is not read again until the hold
-//! drains (the runtime polls on a timer, not by WRITABLE, T28); the held bytes are charged to the
+//! drains (the runtime waits on the client's WRITABLE, which means room for a maximum-size message, OF3; only a reply refused for quota or memory is tried on a timer); the held bytes are charged to the
 //! connection's account; and a hold older than the timeout ends the connection.
 
 use crate::cookies::{CookieBegin, CookieTable};
@@ -216,7 +216,7 @@ impl<C> ConnTable<C> {
         Ok(())
     }
 
-    /// Keys with a held reply, oldest first (the runtime polls these on its timer).
+    /// Keys with a held reply, oldest first.
     pub fn held_keys(&self) -> Vec<u64> {
         let mut v: Vec<(u64, u64)> = self
             .map
@@ -225,6 +225,14 @@ impl<C> ConnTable<C> {
             .collect();
         v.sort_unstable();
         v.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// When the oldest hold times out (its `since` plus `timeout`), if any reply is held: the loop's deadline for ending connections whose client never reads.
+    pub fn next_expiry(&self, timeout: u64) -> Option<u64> {
+        self.map
+            .values()
+            .filter_map(|c| c.held.as_ref().map(|h| h.since.saturating_add(timeout)))
+            .min()
     }
 
     /// Keys whose hold is older than `timeout` at `now`: these connections end.

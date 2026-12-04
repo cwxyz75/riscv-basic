@@ -73,19 +73,27 @@ pub fn object_wait_report(
 
 // ---- port_wait_many (`port_wait` is the system library's wrapper of it, OD158 (3)) ----
 
-/// `port_wait_many(port, buffer, capacity, deadline)` (AB4): the handle and deadline, after the capacity (1 to `PORT_PACKETS_MAX`) is checked.
-pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64), Status> {
+/// `port_wait_many(port, buffer, capacity, deadline, record_size)` (AB4, OF3): the handle, the buffer, the capacity (1 to `PORT_PACKETS_MAX`), the deadline and the
+/// record size (`PORT_PACKET_MIN` to `PORT_PACKET_MAX_RECORD`: the versioned record's size, the stride of the records in the buffer), after the capacity and the size
+/// are checked (INVALID_ARGS).
+pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usize), Status> {
     let cap = usize::try_from(a[2]).map_err(|_| Status::InvalidArgs)?;
     if cap == 0 || cap > abi::limits::PORT_PACKETS_MAX {
         return Err(Status::InvalidArgs);
     }
-    Ok((Handle(a[0]), a[1], cap, a[3]))
+    let rec = usize::try_from(a[4]).map_err(|_| Status::InvalidArgs)?;
+    if !(abi::limits::PORT_PACKET_MIN..=abi::limits::PORT_PACKET_MAX_RECORD).contains(&rec) {
+        return Err(Status::InvalidArgs);
+    }
+    Ok((Handle(a[0]), a[1], cap, a[3], rec))
 }
 
-/// One poll of the port for up to `cap` ready bindings, written as records at `buf` (`key: u64`, `observed: u32`, four zero bytes). The buffer
-/// is verified writable before anything is dequeued (INVALID_ARGS, nothing changes), and the records are written in the same locked step that
-/// dequeues them, so a packet is never taken and then lost. The number of records written (0: nothing ready).
-#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX (checked by `port_wait_many_check`)
+/// One poll of the port for up to `cap` items, written as records of `rec` bytes at `buf` (`abi::port_packet`: the key, the signals observed, the kind and the
+/// payload; the 48 bytes the kernel knows, then zeros up to `rec`). A record shorter than a user packet's (below `PORT_PACKET_BYTES`) has no room for its payload:
+/// the call takes the signal packets before it and stops at a user packet, which stays queued (BUFFER_TOO_SMALL when it is the first). The buffer is verified
+/// writable before anything is dequeued (INVALID_ARGS, nothing changes), and the records are written in the same locked step that dequeues them, so a packet
+/// is never taken and then lost. The number of records written (0: nothing ready).
+#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
@@ -93,9 +101,10 @@ pub fn port_poll_many<M: PhysMem>(
     h: Handle,
     buf: u64,
     cap: usize,
+    rec: usize,
 ) -> Result<usize, Status> {
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let len = cap * abi::limits::PORT_PACKET_BYTES;
+    let len = cap * rec;
     verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
         // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
         Status::Retry => Status::Retry,
@@ -103,65 +112,135 @@ pub fn port_poll_many<M: PhysMem>(
     })?;
     // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)
     if cap == 1 {
-        port_poll_one(us, mem, me, h, buf)
+        port_poll_one(us, mem, me, h, buf, rec)
     } else {
-        port_poll_records(us, mem, me, h, buf, len)
+        port_poll_records(us, mem, me, h, buf, cap, rec)
     }
 }
 
 /// `port_poll_many` of more than one record, after the buffer was verified (a frame of its own: KT13).
 #[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: len is cap records, cap at most PORT_PACKETS_MAX
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: cap records of rec bytes, as above
 fn port_poll_records<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
     buf: u64,
-    len: usize,
+    cap: usize,
+    rec: usize,
 ) -> Result<usize, Status> {
-    let cap = len / abi::limits::PORT_PACKET_BYTES;
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
     let mut bytes: Vec<u8> = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
-    let got = ipc::port_poll_many_in(objs, &p.handles, h, mem.jobs(), cap)?;
-    packet_records(&mut bytes, &got);
+    bytes
+        .try_reserve_exact(cap * rec)
+        .map_err(|_| Status::NoMemory)?;
+    let got = ipc::port_poll_many_in(
+        objs,
+        &p.handles,
+        h,
+        mem.jobs(),
+        cap,
+        rec >= abi::limits::PORT_PACKET_BYTES,
+    )?;
+    packet_records(&mut bytes, &got, rec);
     copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &bytes)?;
     Ok(got.len())
 }
 
-/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_in` gives what a poll of
-/// one would, and the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
+/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_one_in` gives what a poll of one would, and
+/// the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
 #[inline(never)]
-#[allow(clippy::indexing_slicing)] // INVARIANT: a record's fields are constant ranges of its 16 bytes
 fn port_poll_one<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
     buf: u64,
+    rec: usize,
 ) -> Result<usize, Status> {
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let Some((key, observed)) = ipc::port_poll_in(objs, &p.handles, h, mem.jobs())? else {
+    let Some(item) = ipc::port_poll_one_in(
+        objs,
+        &p.handles,
+        h,
+        mem.jobs(),
+        rec >= abi::limits::PORT_PACKET_BYTES,
+    )?
+    else {
         return Ok(0);
     };
-    let mut rec = [0u8; abi::limits::PORT_PACKET_BYTES];
-    rec[..8].copy_from_slice(&key.to_le_bytes());
-    rec[8..12].copy_from_slice(&observed.to_le_bytes());
-    copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &rec)?;
+    let mut bytes = [0u8; abi::limits::PORT_PACKET_BYTES];
+    encode_record(&mut bytes, &item);
+    // (the known part, or the first `rec` bytes of it; a longer record's tail is written as zeros from a fixed buffer, which allocates nothing)
+    let known = rec.min(abi::limits::PORT_PACKET_BYTES);
+    copy_to_user_verified(
+        p.aspace.held_mut(),
+        mem.mm(),
+        buf,
+        bytes.get(..known).unwrap_or(&bytes),
+    )?;
+    zero_tail(us, mem, me, buf, known, rec)?;
     Ok(1)
 }
 
-/// `port_poll_many`'s records, into `bytes` (room for them was reserved): `key: u64`, `observed: u32`, four zero bytes each.
+/// A record longer than the 48 bytes the kernel knows: its tail is written as zeros, from a fixed buffer (nothing is allocated; a frame of its own: KT13).
 #[inline(never)]
-fn packet_records(bytes: &mut Vec<u8>, got: &[(u64, u32)]) {
-    for &(key, observed) in got {
-        bytes.extend_from_slice(&key.to_le_bytes());
-        bytes.extend_from_slice(&observed.to_le_bytes());
-        bytes.extend_from_slice(&[0; 4]);
+fn zero_tail<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    buf: u64,
+    known: usize,
+    rec: usize,
+) -> Result<(), Status> {
+    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    let zeros = [0u8; 64];
+    let mut at = known;
+    while at < rec {
+        let n = rec.saturating_sub(at).min(zeros.len());
+        copy_to_user_verified(
+            p.aspace.held_mut(),
+            mem.mm(),
+            buf.wrapping_add(at as u64),
+            zeros.get(..n).unwrap_or(&zeros),
+        )?;
+        at = at.saturating_add(n);
+    }
+    Ok(())
+}
+
+/// One item as the 48-byte record the kernel knows (`abi::port_packet`).
+#[allow(clippy::indexing_slicing)] // INVARIANT: the fields are constant ranges of the 48 bytes
+fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
+    use abi::port_packet as pp;
+    match item {
+        ipc::PortItem::Signal { key, observed } => {
+            out[pp::OFF_KEY..pp::OFF_KEY + 8].copy_from_slice(&key.to_le_bytes());
+            out[pp::OFF_OBSERVED..pp::OFF_OBSERVED + 4].copy_from_slice(&observed.to_le_bytes());
+            out[pp::OFF_KIND..pp::OFF_KIND + 4].copy_from_slice(&pp::SIGNAL.to_le_bytes());
+        }
+        ipc::PortItem::User { key, payload } => {
+            out[pp::OFF_KEY..pp::OFF_KEY + 8].copy_from_slice(&key.to_le_bytes());
+            out[pp::OFF_KIND..pp::OFF_KIND + 4].copy_from_slice(&pp::USER.to_le_bytes());
+            out[pp::OFF_PAYLOAD..pp::OFF_PAYLOAD + pp::PAYLOAD_BYTES].copy_from_slice(payload);
+        }
+    }
+}
+
+/// `port_poll_many`'s records, into `bytes` (room for them was reserved): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them,
+/// for a record below 48: only signal packets are written to one, and their payload is zero).
+#[inline(never)]
+fn packet_records(bytes: &mut Vec<u8>, got: &[ipc::PortItem], rec: usize) {
+    for item in got {
+        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
+        encode_record(&mut one, item);
+        let n = rec.min(one.len());
+        bytes.extend_from_slice(one.get(..n).unwrap_or(&one));
+        bytes.resize(bytes.len().saturating_add(rec.saturating_sub(n)), 0);
     }
 }
 

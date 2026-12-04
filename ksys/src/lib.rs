@@ -233,7 +233,7 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
 pub enum LedgerCall {
     /// `channel_create`, `socket_create`, `port_create`, `event_create`, `timer_create` (the syscall number): an object charged to the caller's job.
     Create(usize),
-    /// `port_bind`, `port_rearm`, `port_unbind` (the syscall number): a binding charged or credited, dead bindings pruned and credited.
+    /// `port_bind`, `port_rearm`, `port_unbind`, `port_queue` (the syscall number): a binding or a packet charged or credited, dead bindings pruned and credited.
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took the object lock (T215).
     StagedWrite { channel: bool, st: Staged },
@@ -254,7 +254,9 @@ pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
             | nr::TIMER_CREATE,
             _,
         ) => Some(LedgerCall::Create(n)),
-        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
+        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE, _) => {
+            Some(LedgerCall::Port(n))
+        }
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
@@ -555,7 +557,27 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     }
 }
 
-/// A port's bind, re-arm and unbind: each charges or credits a binding, and prunes (and credits) the bindings whose object has gone.
+/// `port_queue` (OF3): the four payload words, `a2` to `a5`, are the packet's 32 bytes, little endian (a frame of its own: KT13).
+#[inline(never)]
+fn ipc_port_queue(
+    a: &[u64; 6],
+    objs: &mut ipc::Kobjs,
+    handles: &mut kcore::handle::HandleTable,
+    jobs: &mut kcore::job::Jobs,
+) -> Result<(), Status> {
+    let mut payload = [0u8; abi::port_packet::PAYLOAD_BYTES];
+    for (d, w) in payload
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(a[2..6].iter())
+    {
+        *d = w.to_le_bytes();
+    }
+    ipc::port_queue_in(objs, handles, h(a, 0), a[1], payload, jobs)
+}
+
+/// A port's bind, re-arm, unbind and queue: each charges or credits a binding or a packet, and prunes (and credits) the bindings whose object has gone.
 #[inline(never)]
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles, jobs) = (&mut *c.o.objs, &mut *c.o.handles, &mut *c.jobs);
@@ -565,6 +587,7 @@ fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         }
         nr::PORT_REARM => ipc::port_rearm_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_UNBIND => ipc::port_unbind_in(objs, handles, h(a, 0), a[1], jobs),
+        nr::PORT_QUEUE => ipc_port_queue(a, objs, handles, jobs),
         // (not reached: `ledger_call_of` decodes only these as `Port`)
         _ => Err(Status::BadSyscall),
     };

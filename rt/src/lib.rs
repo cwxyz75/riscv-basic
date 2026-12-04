@@ -113,14 +113,18 @@ pub struct SpawnArgs {
     pub sp: u64,
 }
 
-/// One record of `port_wait_many` (SYSCALLS.md): a ready binding's key and the signals observed under its mask.
+/// One record of `port_wait_many` (SYSCALLS.md, `abi::port_packet`): 48 bytes. A signal packet (`kind` 0) is a ready binding's key and the signals observed
+/// under its mask, with a zero payload; a user packet (`kind` 1) is what `port_queue` posted: its key, `observed` 0 and the 32 bytes of payload.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PortPacket {
     pub key: u64,
     pub observed: u32,
-    pub zero: u32,
+    pub kind: u32,
+    pub payload: [u64; 4],
 }
+
+const _: () = assert!(core::mem::size_of::<PortPacket>() == abi::limits::PORT_PACKET_BYTES);
 
 /// The result of a raw syscall: the status code and the two result registers.
 #[derive(Debug, Clone, Copy)]
@@ -268,7 +272,8 @@ pub mod library {
         crate::call(nonzero(ABI_VERSION.load(Ordering::Relaxed)), 0, [0; 6])
     }
 
-    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
+    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record of 16 bytes (`a1` the key, `a2` the observed signals): for a port that has
+    /// signal packets only. A user packet at its head stays queued and the call is BUFFER_TOO_SMALL (a thread that takes user packets uses `port_wait_many`).
     pub fn port_wait(port: usize, deadline_ns: usize) -> crate::Ret {
         crate::call(
             nonzero(PORT_WAIT.load(Ordering::Relaxed)),
@@ -1294,8 +1299,8 @@ pub mod sys {
     pub fn port_wait(port: u64, deadline: u64) -> Ret {
         port_wait_ns(port, deadline_ns(deadline))
     }
-    /// Wait for bindings to be ready and take up to `buf.len()` (1 to 64) of them at once; `deadline` as for `port_wait`. `a1` of the
-    /// result is how many records were written.
+    /// Wait for something to be ready (a binding, or a user packet) and take up to `buf.len()` (1 to 64) items at once, oldest first, as 48-byte records
+    /// (`PortPacket`); `deadline` as for `port_wait`. `a1` of the result is how many records were written.
     pub fn port_wait_many(port: u64, buf: &mut [super::PortPacket], deadline: u64) -> Ret {
         syscall(
             PORT_WAIT_MANY,
@@ -1304,8 +1309,43 @@ pub mod sys {
                 buf.as_mut_ptr() as usize,
                 buf.len(),
                 deadline_ns(deadline) as usize,
+                core::mem::size_of::<super::PortPacket>(),
                 0,
+            ],
+        )
+    }
+    /// `port_wait_many` with the record size given (the versioned record, `abi::limits::PORT_PACKET_MIN` to `PORT_PACKET_MAX_RECORD`) over raw memory:
+    /// `capacity` records of `record_size` bytes at `buffer`.
+    pub fn port_wait_many_sized(
+        port: u64,
+        buffer: *mut u8,
+        capacity: usize,
+        record_size: usize,
+        deadline: u64,
+    ) -> Ret {
+        syscall(
+            PORT_WAIT_MANY,
+            [
+                port as usize,
+                buffer as usize,
+                capacity,
+                deadline_ns(deadline) as usize,
+                record_size,
                 0,
+            ],
+        )
+    }
+    /// `port_queue(port, key, payload)` (OF3): post a user packet, the key and 32 bytes of payload (four words, little endian), charged to the port's job.
+    pub fn port_queue(port: u64, key: u64, payload: [u64; 4]) -> Ret {
+        syscall(
+            PORT_QUEUE,
+            [
+                port as usize,
+                key as usize,
+                payload[0] as usize,
+                payload[1] as usize,
+                payload[2] as usize,
+                payload[3] as usize,
             ],
         )
     }

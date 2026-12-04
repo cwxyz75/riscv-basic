@@ -228,6 +228,7 @@ pub const CALLS: &[usize] = &[
     nr::PORT_BIND,
     nr::PORT_REARM,
     nr::PORT_UNBIND,
+    nr::PORT_QUEUE,
     nr::VMO_CREATE,
     nr::VMO_READ,
     nr::VMO_WRITE,
@@ -252,7 +253,7 @@ fn wants(n: usize) -> Option<Kind> {
         nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => Kind::Channel,
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
-        nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND => Kind::Port,
+        nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ | nr::VMO_WRITE | nr::VMO_COMMIT => Kind::Vmo,
         nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
@@ -515,6 +516,17 @@ impl Gen {
                 ];
             }
             nr::PORT_REARM | nr::PORT_UNBIND => c.args[1] = self.below(8),
+            // a user packet: a small key, four words of payload (a post is charged to the port's job and freed with the port)
+            nr::PORT_QUEUE => {
+                c.args = [
+                    handle,
+                    self.below(8),
+                    self.next_u64(),
+                    self.next_u64(),
+                    self.next_u64(),
+                    self.next_u64(),
+                ]
+            }
             nr::VMO_READ | nr::VMO_WRITE => {
                 let len = self.below(65);
                 let at = self.ptr(len.max(1));

@@ -1770,6 +1770,8 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::PORT_BIND
             | nr::PORT_UNBIND
             | nr::PORT_REARM
+            // (OF3) a user packet: the port is readable
+            | nr::PORT_QUEUE
             // (OF1) a timer's arming, cancelling and taking change its signal; creating one can sweep garbage too
             | nr::TIMER_CREATE
             | nr::TIMER_SET

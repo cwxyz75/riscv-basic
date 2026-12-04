@@ -67,6 +67,9 @@ pub(super) fn commit_wake_held(sync: bool) {
             let j = j_g.parts();
             crate::heap::nofail(|| ipc::end_bindings_made_through(objs, j.jobs, &gone));
         }
+        // (OF3) the ports' ready lists follow the bound objects touched in this section: brought up to date before a waiter is evaluated, so a port's signal is its
+        // list's length (no allocation, and no cost when nothing bound was touched)
+        ipc::sync_ports(objs);
         let dirty = objs.take_dirty();
         if dirty.items.is_empty() && !dirty.overflow {
             return;

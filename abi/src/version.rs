@@ -8,9 +8,9 @@
 //! start-up refuse a program whose pair does not fit, and a program with no note.
 
 /// The major version: the layout of the data page and the meaning of every call. It continues the count the single number had (12 at AC1).
-pub const MAJOR: u32 = 18;
+pub const MAJOR: u32 = 19;
 /// The minor version: additions only, since the major. Reset to 0 by a major bump.
-pub const MINOR: u32 = 2;
+pub const MINOR: u32 = 0;
 
 /// Whether a program built against `built` (major, minor) may run on a kernel whose version is `running`: the same major, and a kernel minor
 /// that is at least the program's.
