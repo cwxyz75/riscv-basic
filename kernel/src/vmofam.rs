@@ -555,13 +555,11 @@ impl Session {
         self.end();
         // (T335 slice E, OD285: the running thread logs what this section copies, and has room to remember the family before its lock is taken; with
         // none, the section refuses a change it would log, as for no room in the log)
-        let me = crate::percpu::this();
-        let logger = me.running.load(Ordering::Relaxed);
-        let room = cell == CellPtr::NONE || {
-            // SAFETY: pinned by the caller, or named by a live region's key, or the kernel's family (pinned for ever).
-            let id = u64::from(unsafe { cell.cell() }.tag) << 32;
-            me.owed.with(|o| o.room_for(id)).is_ok()
-        };
+        // (the thread and its record read together with interrupts off, on whichever hart it is on then: both are the thread's, wherever it moves)
+        // SAFETY: pinned by the caller, or named by a live region's key, or the kernel's family (pinned for ever).
+        let id = (cell != CellPtr::NONE).then(|| u64::from(unsafe { cell.cell() }.tag) << 32);
+        let (logger, room) =
+            crate::percpu::owed(|running, o| (running, id.is_none_or(|id| o.room_for(id).is_ok())));
         let mut guard = if cell == CellPtr::NONE {
             VOID.lock()
         } else {
@@ -570,6 +568,7 @@ impl Session {
         };
         // (the hart's open family: what this section's frame operations publish to, T311; set with the family's lock held, interrupts off)
         self.claim();
+        let me = crate::percpu::this();
         me.mem_open.store(cell.0 as usize, Ordering::Relaxed);
         me.mem_fault.store(self.jobs.fault, Ordering::Relaxed);
         if self.with_kas {
@@ -642,7 +641,7 @@ impl Session {
         let owed = vmos.take_owed();
         if owed != (false, false) {
             let id = u64::from(cell.tag) << 32;
-            let noted = me.owed.with(|o| o.note(id, owed));
+            let noted = crate::percpu::owed(|_, o| o.note(id, owed));
             debug_assert!(noted, "room was made for the family as its section opened");
         }
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);

@@ -995,7 +995,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     // copy this fault logged is synced by this thread alone, on the full return (the walk takes the big lock and can switch threads). No global flag,
     // and nothing another hart does can add to it.
     let log_pending = log_pending
-        || crate::percpu::this().owed.with(|o| {
+        || crate::percpu::owed(|_, o| {
             o.take_own();
             o.is_pending()
         });
@@ -1009,8 +1009,10 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     kmem::flush_pages(m.first, m.last, crate::arch::aspace_current_asid());
     // The log's sync takes the big lock and can switch threads, so it is the full return to user mode (`activate_current` after a switch).
     if log_pending {
-        crate::bkl::lock();
+        // (the walk first, with no lock held, as the syscall tail runs it: its sections take the big lock each, with a switch point between spaces,
+        // KW1; then the full return)
         super::calls::cow_sync();
+        crate::bkl::lock();
         commit_wake();
         thread::preempt_point();
         activate_current(frame);
@@ -1049,7 +1051,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     }
     // (MM8, COW1, T335 slice E) a first touch of a page of a VMO that has children logs a copy, under this thread's id, that it must sync before it
     // sleeps or returns: the full path syncs it (`cow_sync`), and nothing is queued yet, so it does the call again. Its own record, no global flag.
-    if crate::percpu::this().owed.with(|o| {
+    if crate::percpu::owed(|_, o| {
         o.take_own();
         o.is_pending()
     }) {
@@ -1130,7 +1132,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     if cell.is_null()
         || SUSPEND_STATES.load(Ordering::Acquire) != 0
         || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
-        || me.owed.with(|o| o.is_pending())
+        || crate::percpu::owed(|_, o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return false;
@@ -1159,7 +1161,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         },
     );
     if !activate_current_quiet(seen)
-        || crate::percpu::this().owed.with(|o| o.is_pending())
+        || crate::percpu::owed(|_, o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {

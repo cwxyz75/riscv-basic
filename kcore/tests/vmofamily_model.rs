@@ -1137,6 +1137,7 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
             }
             cleared += n;
         }
+        vmos.copy_sync_end();
     }
     assert_eq!(visited, vec![1, 2], "both mappers are visited, once each");
     assert_eq!(

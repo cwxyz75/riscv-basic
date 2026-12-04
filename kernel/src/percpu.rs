@@ -41,14 +41,18 @@ impl OwedCell {
     const fn new() -> OwedCell {
         OwedCell(core::cell::UnsafeCell::new(kcore::cowsync::Owed::new()))
     }
+}
 
-    /// The record, with interrupts off (the closure takes no lock and does not switch).
-    pub fn with<R>(&self, f: impl FnOnce(&mut kcore::cowsync::Owed) -> R) -> R {
-        crate::arch::irq::off(|| {
-            // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry (the closure takes no locks).
-            f(unsafe { &mut *self.0.get() })
+/// The running thread's record (`OwedCell`) and its id, with interrupts off **before** the hart is read, so the thread cannot move between the read and
+/// the use (the closure takes no lock and does not switch).
+pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
+    crate::arch::irq::off(|| {
+        let me = this();
+        // SAFETY: see `OwedCell`'s `Sync` impl: this hart's own record, interrupts off, no re-entry (the closure takes no locks).
+        f(me.running.load(Ordering::Relaxed), unsafe {
+            &mut *me.owed.0.get()
         })
-    }
+    })
 }
 
 /// The states of a hart (PM1, KERNEL-V1-SPEC 5.3; the numbers are what `hart_info` returns).

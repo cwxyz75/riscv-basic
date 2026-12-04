@@ -1727,6 +1727,8 @@ struct Logger {
     walk: Option<MapperWalk>,
     /// `Steal`: the entries this logger took from the others, walked after its own.
     stolen: Vec<(u64, u64, u64)>,
+    /// The walk under way is of a stolen entry (not begun by `copy_sync_begin`).
+    stolen_walk: bool,
 }
 
 struct L {
@@ -1925,14 +1927,23 @@ impl L {
                 self.w.audit()?;
                 return self.writable_owned();
             }
+            // (a walk `copy_sync_begin` began ends: Steal's walks of taken entries were never begun so)
+            if !self.loggers[t as usize].stolen_walk {
+                self.w.vmos.copy_sync_end();
+            }
             return Ok(());
         }
         let next = match self.w.vmos.copy_sync_begin(t) {
-            Some(w) => Some(w),
-            None => lg
-                .stolen
-                .pop()
-                .map(|(n, f, c)| MapperWalk::new(&self.w.vmos, n, f, c)),
+            Some(w) => {
+                lg.stolen_walk = false;
+                Some(w)
+            }
+            None => {
+                lg.stolen_walk = true;
+                lg.stolen
+                    .pop()
+                    .map(|(n, f, c)| MapperWalk::new(&self.w.vmos, n, f, c))
+            }
         };
         match next {
             Some(w) => self.loggers[t as usize].walk = Some(w),
@@ -2102,4 +2113,75 @@ fn a_threads_record_keeps_every_family_it_logged_into_with_room_made_first() {
     assert!(o.is_pending() && o.take_own() && !o.is_pending());
     // (a section that logged nothing records nothing)
     assert!(o.note(fam(3, 1), (false, false)) && !o.is_pending());
+}
+
+/// The Fable review of ASC4 (OD285 (10)): while a logger's walk is under way its entry is out of the log, but a space it has not reached may still
+/// read the frame the copy replaced; a SNAPSHOT sibling must not take that frame over meanwhile and write into it (COW1). The root is mapped in two
+/// spaces and has a SNAPSHOT child B, mapped in a third; thread 1 copies the root's page 0 and begins its walk; thread 2 then write-faults B's page 0
+/// before the walk reaches the root's other mapper. B must copy, not take the old frame over; when the walk ends, the takeover is allowed again.
+#[test]
+fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
+    let mut w = W::new(1);
+    commit_root(&mut w);
+    let root = w.root;
+    let mk = |w: &mut W, vmo: u64| {
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(w.next_owner);
+        a.map_region(&mut w.vmos, BASE, 1, vmo, 0, Perms::RW)
+            .unwrap();
+        a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
+            .unwrap();
+        w.spaces.push(Space {
+            owner: w.next_owner,
+            a,
+            next_slot: 1,
+        });
+        w.next_owner += 1;
+    };
+    mk(&mut w, root);
+    let f = w.vmos.frame(root, 0).unwrap();
+    w.vmos.reserve_n(2).unwrap();
+    let b = w
+        .vmos
+        .child_prepare(&mut w.jobs, root, 0, ROOT_PAGES, w.job, ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, b, root, 0, ROOT_PAGES, ChildMode::Snapshot);
+    {
+        let W { spaces, mm, .. } = &mut w;
+        for sp in spaces.iter_mut() {
+            sp.a.write_protect_vmo_range(mm, root, 0, ROOT_PAGES);
+        }
+    }
+    mk(&mut w, b);
+    w.vmos.set_logger(1);
+    w.spaces[0]
+        .a
+        .handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Write)
+        .unwrap();
+    assert_ne!(w.vmos.frame(root, 0), Some(f), "the root copied");
+    let mut walk = w.vmos.copy_sync_begin(1).expect("thread 1's entry");
+    w.vmos.set_logger(2);
+    w.spaces[2]
+        .a
+        .handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Write)
+        .unwrap();
+    let bt = w.spaces[2].a.table().translate(&w.mm, BASE).unwrap();
+    let s1 = w.spaces[1].a.table().translate(&w.mm, BASE).unwrap();
+    assert!(
+        !(bt.pfn == f && bt.perms.write && s1.pfn == f),
+        "B writes into the frame the root's other mapper still reads"
+    );
+    while let Some(v) = walk.next(&w.vmos) {
+        let (first, count) = v.span();
+        let W { spaces, mm, .. } = &mut w;
+        if let Some(sp) = spaces.iter_mut().find(|s| s.owner == v.owner) {
+            sp.a.unmap_vmo_pages(mm, v.node, first, count);
+        }
+    }
+    w.vmos.copy_sync_end();
+    assert!(
+        !w.vmos.has_copies_of(1),
+        "thread 1 synced its own; thread 2's copy, if any, is its own to sync"
+    );
 }

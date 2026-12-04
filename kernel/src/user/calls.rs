@@ -1434,7 +1434,7 @@ pub(crate) fn cow_sync() {
     if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         send_notices();
     }
-    if !crate::percpu::this().owed.with(|o| o.is_pending()) {
+    if !crate::percpu::owed(|_, o| o.is_pending()) {
         return;
     }
     copy_sync();
@@ -1474,7 +1474,7 @@ pub(crate) fn drain_dying() {
 #[inline(never)]
 fn copy_sync() {
     let me = thread::current();
-    if crate::percpu::this().owed.with(|o| o.take_own()) {
+    if crate::percpu::owed(|_, o| o.take_own()) {
         any_state(|s| {
             let Ok(pid) = caller_pid(s) else {
                 return;
@@ -1490,7 +1490,7 @@ fn copy_sync() {
             }
         });
     }
-    while let Some(fam) = crate::percpu::this().owed.with(|o| o.next_family()) {
+    while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
             if !copy_section(None, |ctx| {
@@ -1505,6 +1505,8 @@ fn copy_sync() {
                     irq::window();
                 }
             }
+            // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
+            copy_section(None, |ctx| ksys::walks::walk_end_in(ctx, &w));
         }
     }
 }

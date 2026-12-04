@@ -1293,6 +1293,9 @@ pub struct Vmos {
     /// The logger has no room to remember one more family (`refuse_logging`): a change that would be logged is refused with `FaultError::NoMemory`,
     /// as when the log itself has no room (KT9).
     log_refused: bool,
+    /// Copy walks under way in this family (`copy_sync_begin` to `copy_sync_end`): their entries are out of the log, but not every space has been
+    /// visited, so a takeover still waits and the family is not empty (OD285 (10)).
+    syncing: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
     /// The zero frame was made by `ensure_zero` (the kernel, at boot): it stays when the last VMO goes. A lazily made one goes with it.
@@ -4399,7 +4402,21 @@ impl Vmos {
     /// now, after the change the entry records was committed: T335 (5)). `None`: the thread has nothing left to sync in this family.
     pub fn copy_sync_begin(&mut self, tid: u64) -> Option<crate::mapwalk::MapperWalk> {
         let (node, first, count) = self.take_copy_of(tid)?;
+        // (until `copy_sync_end`: the walk is under way, and the family keeps a pending invalidation)
+        self.syncing = self.syncing.saturating_add(1);
         Some(crate::mapwalk::MapperWalk::new(self, node, first, count))
+    }
+
+    /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
+    pub fn copy_sync_end(&mut self) {
+        debug_assert!(self.syncing > 0, "a copy walk ends that began");
+        self.syncing = self.syncing.saturating_sub(1);
+    }
+
+    /// Is a copy invalidation pending in this family: an entry in the log, or one taken whose walk is under way (a space it has not reached may
+    /// still read the frame the copy replaced). A takeover waits for neither (COW1, OD285 (10)).
+    fn copies_pending(&self) -> bool {
+        !self.copy_log.is_empty() || self.syncing > 0
     }
 
     /// The entries of the copy log (a model test reads who logged what).
@@ -4430,7 +4447,7 @@ impl Vmos {
     pub fn is_empty(&self) -> bool {
         self.live == 0
             && self.dying_head == 0
-            && self.copy_log.is_empty()
+            && !self.copies_pending()
             && self.need.is_none()
             && self.detached == 0
             && self.dma_pages == 0
@@ -5131,7 +5148,7 @@ impl Vmos {
     ) -> Result<(alloc::vec::Vec<u64>, alloc::vec::Vec<(u64, Pfn)>), VmoError> {
         let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
         // (not while translations of an older version are still to be dropped: as `page_found`)
-        let may_take = self.copy_log.is_empty();
+        let may_take = !self.copies_pending();
         let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
         for page in first..end {
@@ -6170,8 +6187,7 @@ impl Vmos {
         // as part of the hidden node's pages, and the node and the writer are charged to the same job)
         // (not while translations of an older version are still to be dropped: the kernel would write into a frame another address space
         // still reads through; not for `commit`, whose undo frees what it made)
-        if let (true, true, Some(Hit::Frame(pfn, false))) =
-            (may_take, self.copy_log.is_empty(), hit)
+        if let (true, true, Some(Hit::Frame(pfn, false))) = (may_take, !self.copies_pending(), hit)
         {
             if self.take_over(jobs, id, page, pfn) {
                 return Ok(PageFound::Done(pfn, true));

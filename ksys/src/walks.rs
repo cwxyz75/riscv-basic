@@ -35,8 +35,8 @@ pub enum WalkEnd {
     Writeback,
     /// A `pager_supply`'s: the supply itself (`pager::pager_supply_finish`) ends it.
     Supply,
-    /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it; nothing to take
-    /// down (the entry left the log as the walk began, and no fence is up: a fault meanwhile sees the new page).
+    /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it. No fence is up (a
+    /// fault meanwhile sees the new page); the last section ends the family's count of walks under way, which holds takeovers off (`copy_sync_end`).
     Copy,
 }
 
@@ -141,7 +141,9 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) {
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
         WalkEnd::Writeback => f.vmos.protect_end(w.vmo()),
-        WalkEnd::Supply | WalkEnd::Copy => {}
+        // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
+        WalkEnd::Copy => f.vmos.copy_sync_end(),
+        WalkEnd::Supply => {}
     }
 }
 
@@ -223,8 +225,9 @@ pub fn walk_end_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk) 
 
 /// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
 /// entry thread `tid` logged there and begin its walk in `w`. `false`: the thread has no entry left in that family. The kernel then visits each owner as
-/// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, and takes the next entry, until this answers `false`; the thread
-/// runs on only after that, for every family it logged into (`kcore::cowsync::Owed`).
+/// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, ends the walk in a section of the family's lock alone
+/// (`walk_end`, which every begun walk reaches), and takes the next entry, until this answers `false`; the thread runs on only after that, for every
+/// family it logged into (`kcore::cowsync::Owed`).
 pub fn copy_next<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     fam: u64,
@@ -259,6 +262,7 @@ pub fn copy_sync_all<M: PhysMem, X: Machine>(
             cleared =
                 cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
         }
+        walk_end(mem, &w);
     }
     cleared
 }

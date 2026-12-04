@@ -1185,7 +1185,7 @@ fn reschedule() {
         )
     };
     // (T335 slice E: what the thread owes before it runs on, its copies to sync, goes with it too; moved, nothing allocated)
-    let owed = crate::percpu::this().owed.with(core::mem::take);
+    let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
@@ -1198,7 +1198,7 @@ fn reschedule() {
         let me = crate::percpu::this();
         me.call_windows.store(windows.0, Ordering::Relaxed);
         me.last_call_windows.store(windows.1, Ordering::Relaxed);
-        me.owed.with(|o| {
+        crate::percpu::owed(|_, o| {
             debug_assert!(!o.is_pending(), "a hart starts a thread owing nothing");
             *o = owed;
         });
@@ -1864,10 +1864,10 @@ pub fn effective_priority_of(tid: Tid) -> Option<Prio> {
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the caller is a running thread; an exited thread is never scheduled again
 pub fn exit() -> ! {
     // (T335 slice E: a thread syncs what it owes before it ends, `user::lifecycle::leave`; nobody else could)
-    debug_assert!(
-        !crate::percpu::this().owed.with(|o| o.is_pending()),
-        "a thread ends owing a copy sync"
-    );
+    // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
+    let owed = crate::percpu::owed(|_, o| core::mem::take(o));
+    debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    drop(owed);
     irq::off(|| {
         let h = hart();
         {

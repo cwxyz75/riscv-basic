@@ -155,6 +155,9 @@ mod real {
                 let (first, count) = v.span();
                 a.unmap_vmo_pages(&mut f.mm, v.node, first, count);
             }
+            if sync == Sync::Own {
+                w.fam.lock().unwrap().vmos.copy_sync_end();
+            }
         }
         check(w, page);
     }
