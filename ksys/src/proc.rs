@@ -78,6 +78,16 @@ pub trait Machine {
     fn thread_sched(&self, _tid: Tid) -> Option<crate::info::SchedReading> {
         None
     }
+    /// The display name of the live thread `tid` (OF6: the NAME topic of a thread; a thread's name is in its scheduler record, which exists for a thread that has not yet
+    /// run and for one with no object, the main thread and a detached one); `None` where the scheduler does not know the thread (it has ended) or there is none.
+    /// **For display only (NM1).**
+    fn thread_name(&self, _tid: Tid) -> Option<kcore::name::DisplayName> {
+        None
+    }
+    /// Replace the display name of the live thread `tid` whole (OF6, `object_set_name`); `false` where the scheduler does not know the thread. Nothing allocates.
+    fn set_thread_name(&mut self, _tid: Tid, _name: kcore::name::DisplayName) -> bool {
+        false
+    }
     /// The monotonic time now, in nanoseconds (the TIMER topic's `expirations` is the count at this time); 0 where there is no clock.
     fn now_ns(&self) -> u64 {
         0
@@ -1711,6 +1721,8 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         // `object_get_info(handle, topic, buffer, size)` (AC5): the record of the topic, a prefix of it copied to the caller
         nr::OBJECT_GET_INFO => crate::info::object_get_info(a, c),
+        // `object_set_name(handle, ptr, len)` (OF6): replace the display name; **for display only (NM1)**
+        nr::OBJECT_SET_NAME => crate::info::object_set_name(a, c),
         nr::MEMORY_PRESSURE_CREATE => memory_pressure_create(a, c),
         nr::RESOURCE_SWAP => resource_swap(a, c),
         nr::PROCESS_SELF => process_self(c),
@@ -1739,9 +1751,9 @@ pub fn call_holds_no_space(n: usize) -> bool {
 }
 
 /// The calls of `proc_call` that touch only the caller's own address space (to copy their answer out), so the kernel runs them holding that space's lock
-/// alone (`AsLocks::caller`): `object_get_info` (AC5). Like the calls of [`call_holds_no_space`] they must not run `cow_sync`.
+/// alone (`AsLocks::caller`): `object_get_info` (AC5) and `object_set_name` (OF6). Like the calls of [`call_holds_no_space`] they must not run `cow_sync`.
 pub fn call_holds_caller_space_only(n: usize) -> bool {
-    n == nr::OBJECT_GET_INFO
+    n == nr::OBJECT_GET_INFO || n == nr::OBJECT_SET_NAME
 }
 
 /// `proc_call`'s `nr::PROCESS_MAP` (a frame of its own: KT13).

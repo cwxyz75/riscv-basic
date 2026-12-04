@@ -380,8 +380,10 @@ pub fn report_processes() {
                     .filter(|&(_, n)| n > 0)
                     .map(|(&k, n)| (k, n))
                     .collect();
+                // (OF6: the name the program gave it, if any; display only)
+                let name = process_name(s, *pid);
                 alloc::format!(
-                    "leak: proc {pid}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
+                    "leak: proc {pid} named {name:?}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
                      handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
                     p.state,
                     p.detached,
@@ -440,13 +442,47 @@ fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
     }
 }
 
+/// The display name of process `pid`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
+fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
+    s.procs
+        .get(&pid)
+        .and_then(|p| p.obj)
+        .and_then(|o| s.objs.get(o))
+        .and_then(ipc::KObj::display_name)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The display name of process `pid` for the panic report: only when the object lock is free now and this hart does not hold it (a closure up this stack
+/// may hold the state), so it never waits and never reads state another reference is changing. `None` otherwise. **Display only (NM1).**
+pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
+    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
+    if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+        return None;
+    }
+    let was = irq::save_and_disable();
+    let name = if crate::bkl::try_lock() {
+        // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
+        let n = Some(locked_state(|s| process_name(s, pid)));
+        crate::bkl::unlock();
+        n
+    } else {
+        None
+    };
+    irq::restore(was);
+    name
+}
+
 /// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
 #[inline(never)]
 fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
     for (tid, t) in s.threads.iter() {
         if t.parked || t.suspend.is_some() || t.interrupt || t.exc_pending.is_some() {
             v.push(alloc::format!(
-                "thread {tid}: parked {} suspended {} interrupt {} exc_pending {:?}",
+                "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
+                thread::user_name(*tid).unwrap_or_default(),
+                t.pid,
+                process_name(s, t.pid),
                 t.parked,
                 t.suspend.is_some(),
                 t.interrupt,

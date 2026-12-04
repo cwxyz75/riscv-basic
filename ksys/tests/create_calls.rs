@@ -1162,6 +1162,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "object_signals"
         | "object_wait"
         | "object_get_info"
+        | "object_set_name"
         | "vmo_read"
         | "vmo_write"
         | "vmo_commit"

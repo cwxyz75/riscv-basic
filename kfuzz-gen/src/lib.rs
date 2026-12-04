@@ -224,6 +224,7 @@ pub const CALLS: &[usize] = &[
     nr::EVENT_SIGNAL,
     nr::OBJECT_SIGNALS,
     nr::OBJECT_GET_INFO,
+    nr::OBJECT_SET_NAME,
     nr::PORT_CREATE,
     nr::PORT_BIND,
     nr::PORT_REARM,
@@ -408,6 +409,12 @@ impl Gen {
                 let size = self.below(abi::info::MAX_BYTES as u64 + 16);
                 c.args[2] = self.ptr(size);
                 c.args[3] = size;
+            }
+            // (OF6: a name of any length up to past the 32-byte limit, from a buffer of random bytes, so control characters and invalid UTF-8 are tried)
+            nr::OBJECT_SET_NAME => {
+                let len = self.below(abi::name::MAX_BYTES as u64 + 8);
+                c.args[1] = self.ptr(len);
+                c.args[2] = len;
             }
             nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE => {
                 // the same rights, or (four times in ten) a random subset of the assigned ones

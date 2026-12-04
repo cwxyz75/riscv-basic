@@ -23,6 +23,7 @@ pub mod heap;
 pub mod io;
 #[cfg(feature = "heap")]
 pub mod launch;
+pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
 pub mod random;
@@ -692,6 +693,24 @@ pub mod sys {
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
         record(h, abi::info::JOB).map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    /// `object_set_name(handle, bytes)` (OF6): replace the object's display name (SET_NAME; handle 0 names the calling thread and needs no right). **A name is for
+    /// display only (NM1)**: see [`crate::name`].
+    pub fn object_set_name(h: u64, name: &[u8]) -> Ret {
+        object_set_name_raw(h, name.as_ptr() as usize, name.len())
+    }
+    /// `object_set_name` with any pointer and length (the tests of the error rows).
+    pub fn object_set_name_raw(h: u64, ptr: usize, len: usize) -> Ret {
+        syscall(OBJECT_SET_NAME, [h as usize, ptr, len, 0, 0, 0])
+    }
+    /// The NAME topic (INSPECT; handle 0 is the calling thread): the display name. **For display only (NM1).**
+    pub fn name_record(h: u64) -> Result<abi::info::NameInfo, Ret> {
+        let mut b = [0u8; abi::info::NameInfo::BYTES];
+        let r = object_get_info(h, abi::info::NAME, &mut b);
+        if r.status != 0 {
+            return Err(r);
+        }
+        Ok(abi::info::NameInfo::from_bytes(&b))
     }
     /// The TIMER topic (INSPECT; OF1).
     pub fn timer_record(h: u64) -> Result<abi::info::TimerInfo, Ret> {

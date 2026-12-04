@@ -773,6 +773,56 @@ def work_classes_self_test():
     return 3
 
 
+NAME_RULE = "**A name is for display only. It is not to be relied on as a kernel or OS mechanism for any other purpose**"
+
+
+def display_names(abi_src, syscalls_md, invariants_md):
+    """OF6 (OD271), the display-name rule: INVARIANTS has the display-name NM1 with the rule's sentence; SYSCALLS.md's `object_set_name` entry and the NAME topic open
+    with it; `abi::name::NAME_ARGUMENT` lists only OBJECT_SET_NAME; and no row of the function table but `object_set_name`'s has a `name` argument. Returns the problems."""
+    out = []
+    if not any(l.startswith("| NM1 (display names") and "A name is for display only" in l for l in invariants_md.splitlines()):
+        out.append("INVARIANTS.md: no row NM1 (display names) with the rule `A name is for display only` (OF6)")
+    at = syscalls_md.find("### object_set_name(")
+    if at < 0:
+        out.append("SYSCALLS.md: no `object_set_name` entry (OF6)")
+    else:
+        body = syscalls_md[at:].split("\n", 2)
+        if len(body) < 3 or not body[2].lstrip().startswith(NAME_RULE) or "NM1" not in body[2].split("\n")[0]:
+            out.append("SYSCALLS.md: the `object_set_name` entry does not open with the NM1 rule (OF6)")
+    if not any(l.startswith("| NAME (6) |") and "label for a person or a tool to read" in l for l in syscalls_md.splitlines()):
+        out.append("SYSCALLS.md: the NAME topic row does not lead with the NM1 rule (OF6)")
+    m = re.search(r'NAME_ARGUMENT: &\[&str\] = &\[([^\]]*)\]', abi_src)
+    if not m or re.findall(r'"([A-Z_]+)"', m.group(1)) != ["OBJECT_SET_NAME"]:
+        out.append("abi/src/lib.rs: `abi::name::NAME_ARGUMENT` is not exactly [OBJECT_SET_NAME] (NM1)")
+    head = "| Call | Arguments | Results | Work (KW1) |"
+    if head in syscalls_md:
+        at = syscalls_md.index(head)
+        for row in syscalls_md[at:syscalls_md.index("\n\n", at)].split("\n")[2:]:
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
+            if len(cells) == 4 and re.search(r"\bname\b", cells[1], re.I) and cells[0] != "object_set_name":
+                out.append(f"SYSCALLS.md: `{cells[0]}` has a name argument; only object_set_name may (NM1)")
+    return out
+
+
+def check_display_names():
+    return display_names(read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md"), read("docs/reference/INVARIANTS.md"))
+
+
+def display_names_self_test():
+    """Plant each fault the display-name check must refuse; returns how many."""
+    abi_src, md, inv = read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md"), read("docs/reference/INVARIANTS.md")
+    assert display_names(abi_src, md, inv) == [], f"the real files: {display_names(abi_src, md, inv)}"
+    cases = [
+        ("no NM1 row", (abi_src, md, inv.replace("| NM1 (display names", "| XX1 (display names"))),
+        ("an entry that does not lead with the rule", (abi_src, md.replace("### object_set_name(handle, name, length) -> status\n\n" + NAME_RULE, "### object_set_name(handle, name, length) -> status\n\nGives a name. " + NAME_RULE), inv)),
+        ("a second name argument", (abi_src, md.replace("| object_wait | `a0` handle,", "| object_wait | `a0` handle, `a3` a name,"), inv)),
+        ("a longer NAME_ARGUMENT", (abi_src.replace('&["OBJECT_SET_NAME"]', '&["OBJECT_SET_NAME", "PROCESS_CREATE"]'), md, inv)),
+    ]
+    for what, args in cases:
+        assert display_names(*args), f"not refused: {what}"
+    return len(cases)
+
+
 def check_syscall_tests():
     """Every error SYSCALLS.md lists for a call has a row in docs/reference/syscall-tests.tsv naming a test that covers it (KT4)."""
     import io, contextlib
@@ -920,7 +970,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -937,5 +987,6 @@ if __name__ == "__main__":
         stack_allows.self_test()
         planted = work_classes_self_test()
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
+        print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

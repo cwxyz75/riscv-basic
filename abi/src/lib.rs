@@ -321,6 +321,9 @@ pub mod rights {
         /// The generic control right of the kinds that have one (thread, job, port, pager, interrupt, resource, exception). Not a process right (AC2, T5).
         pub const MANAGE: Rights = Rights(1 << 8);
         pub const INSPECT: Rights = Rights(1 << 9);
+        /// Set the object's display name (`object_set_name`, OF6): a generic right, so one rule serves the seven kinds that have a name (process, thread, VMO,
+        /// job, channel, port, timer). **A name is for display only (NM1)**: holding this right changes what a dump or `ps` shows and nothing else.
+        pub const SET_NAME: Rights = Rights(1 << 10);
         /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
         pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
@@ -332,7 +335,9 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::SIGNAL.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | Self::INSPECT.0
+                | Self::SET_NAME.0,
         );
         /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
@@ -341,6 +346,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::INSPECT.0
+                | Self::SET_NAME.0
                 | VmoRights::EXECUTE.bits()
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
@@ -351,6 +357,7 @@ pub mod rights {
                 | Self::TRANSFER.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | ProcessRights::MASK.bits(),
         );
         /// A process's own view of itself (`process_self`): its memory, threads and fault channel, and to be a source of a clone; it cannot be sent away,
@@ -359,6 +366,7 @@ pub mod rights {
             Self::DUPLICATE.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | ProcessRights::MAP_INTO.bits()
                 | ProcessRights::THREADS.bits()
                 | ProcessRights::EXCEPTION.bits()
@@ -370,7 +378,13 @@ pub mod rights {
         /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
         /// queued-data quota, so a duplicate given to a sender carries WRITE only when that is meant.
         pub const PORT: Rights = Rights(
-            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::WAIT.0 | Self::WRITE.0,
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::MANAGE.0
+                | Self::WAIT.0
+                | Self::WRITE.0
+                | Self::INSPECT.0
+                | Self::SET_NAME.0,
         );
         /// An exception (EX2): resolve it (`exception_resume`), pass it on, hand it to another thread.
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
@@ -379,7 +393,12 @@ pub mod rights {
         /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
         pub const PAGER_VMO: Rights = Self::VMO;
         pub const THREAD: Rights = Rights(
-            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::MANAGE.0
+                | Self::INSPECT.0
+                | Self::WAIT.0
+                | Self::SET_NAME.0,
         );
         /// A job: create children and processes in it (MANAGE), set limits (SET_LIMITS), end everything in it (KILL), read usage (INSPECT), wait for its
         /// processes to be gone (WAIT: `NO_PROCESSES`, T308).
@@ -389,6 +408,7 @@ pub mod rights {
                 | Self::MANAGE.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | JobRights::MASK.bits(),
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
@@ -410,6 +430,7 @@ pub mod rights {
                 | Self::TRANSFER.0
                 | Self::WAIT.0
                 | Self::INSPECT.0
+                | Self::SET_NAME.0
                 | TimerRights::MASK.bits(),
         );
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
@@ -604,8 +625,10 @@ pub mod info {
     pub const JOB: u64 = 4;
     /// A timer (OF1): [`TimerInfo`].
     pub const TIMER: u64 = 5;
+    /// The display name of a process, thread, VMO, job, channel, port or timer (OF6): [`NameInfo`]. **For display only (NM1, [`crate::name`]).**
+    pub const NAME: u64 = 6;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 6;
+    pub const TOPICS: u64 = 7;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -827,6 +850,53 @@ pub mod info {
         }
     }
 
+    /// NAME (needs INSPECT; OF6): the display name, as the bytes it was set with. **Names are for display only (NM1): never identify, look up, authorise,
+    /// order, deduplicate, rate-limit, route or log-filter by one, and never compare one**; see [`crate::name`].
+    #[derive(Clone, Copy)]
+    pub struct NameInfo {
+        len: u64,
+        bytes: [u8; crate::name::MAX_BYTES],
+    }
+
+    impl NameInfo {
+        /// The record's size: the length word and the 32 bytes of the name, zero padded.
+        pub const BYTES: usize = 8 + crate::name::MAX_BYTES;
+        /// The record as the kernel writes it: the length (a little-endian `u64`), then the name's bytes and zeros.
+        pub fn from_bytes(b: &[u8; Self::BYTES]) -> NameInfo {
+            let mut len = [0u8; 8];
+            len.copy_from_slice(&b[..8]);
+            let mut bytes = [0u8; crate::name::MAX_BYTES];
+            bytes.copy_from_slice(&b[8..]);
+            NameInfo {
+                len: u64::from_le_bytes(len).min(crate::name::MAX_BYTES as u64),
+                bytes,
+            }
+        }
+        /// The kernel's side: a record of the name `name` (at most [`crate::name::MAX_BYTES`] bytes; a longer one is cut).
+        pub fn new(name: &[u8]) -> NameInfo {
+            let n = name.len().min(crate::name::MAX_BYTES);
+            let mut bytes = [0u8; crate::name::MAX_BYTES];
+            if let (Some(dst), Some(src)) = (bytes.get_mut(..n), name.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            NameInfo {
+                len: n as u64,
+                bytes,
+            }
+        }
+        /// The record as bytes.
+        pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+            let mut out = [0u8; Self::BYTES];
+            out[..8].copy_from_slice(&self.len.to_le_bytes());
+            out[8..].copy_from_slice(&self.bytes);
+            out
+        }
+        /// The name: for display only (NM1). It has no `PartialEq` here either: compare nothing by it.
+        pub fn as_bytes(&self) -> &[u8] {
+            self.bytes.get(..self.len as usize).unwrap_or(&[])
+        }
+    }
+
     /// The largest record of any topic (a buffer of this size takes any record whole).
     pub const MAX_BYTES: usize = JobInfo::BYTES;
     const _: () = assert!(
@@ -1019,6 +1089,37 @@ pub mod limits {
     pub const MAX_REGIONS: usize = 16384;
 }
 
+/// Display names (OF6; KERNEL-V1-SPEC, the amendment of 2026-12-03, item 4; INVARIANTS NM1, SYSCALLS.md `object_set_name`).
+///
+/// **Names are for display only. They are not to be relied on as a kernel or OS mechanism for any other purpose**: not to identify, look up, authorise,
+/// rate-limit, order, deduplicate, route or log-filter an object. They are not unique, whoever holds the right sets them, a program can set any name, and
+/// they can be empty. (NM1.) The only call with a name argument is `object_set_name` ([`NAME_ARGUMENT`]); the only way to read one is the NAME topic of
+/// `object_get_info`.
+pub mod name {
+    /// The longest name in bytes.
+    pub const MAX_BYTES: usize = 32;
+    /// The calls (by their [`crate::syscall`] constant names) that have a name argument: exactly `object_set_name`. `abi-conformance` and the docs check hold
+    /// it to this list, so a call that takes a name as a key does not appear without the owner seeing it (NM1).
+    pub const NAME_ARGUMENT: &[&str] = &["OBJECT_SET_NAME"];
+
+    /// Whether `bytes` is a name the kernel accepts: at most [`MAX_BYTES`] bytes of UTF-8 with no control character (a C0 or C1 control, DEL) and no character
+    /// that would let a name spoof a line of a dump (the line and paragraph separators, the bidirectional controls). The empty name is valid.
+    pub fn is_valid(bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_BYTES {
+            return false;
+        }
+        match core::str::from_utf8(bytes) {
+            Ok(s) => !s.chars().any(is_unsafe),
+            Err(_) => false,
+        }
+    }
+
+    fn is_unsafe(c: char) -> bool {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}' | '\u{061c}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{fff9}'..='\u{fffb}')
+    }
+}
+
 /// The timer object (OF1, SYSCALLS.md `timer_set`): the record `timer_set` reads, a versioned `(ptr, size)` record of little-endian `u64` words.
 pub mod timer {
     /// The clock of a deadline: the monotonic clock, `clock_get`'s (nanoseconds since boot).
@@ -1100,6 +1201,8 @@ pub mod syscall {
         HANDLE_CLOSE = 10,
         HANDLE_DUPLICATE = 11,
         HANDLE_REPLACE = 12,
+        /// `object_set_name(handle, ptr, len)` (OF6): replace the object's display name (at most 32 bytes, no control characters; empty is valid). **For display only (NM1).**
+        OBJECT_SET_NAME = 13,
         CHANNEL_CREATE = 20,
         CHANNEL_WRITE = 21,
         CHANNEL_READ = 22,
@@ -1462,5 +1565,59 @@ mod syscall_table_tests {
                 "{gone} is in the table"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::info::NameInfo;
+    use super::name::*;
+
+    #[test]
+    fn a_name_is_at_most_32_bytes_of_utf8_with_no_control_character() {
+        assert!(is_valid(b""));
+        assert!(is_valid(b"netd/rx"));
+        assert!(is_valid("p\u{e9}p\u{e9} \u{1f600}".as_bytes()));
+        assert!(is_valid(&[b'a'; MAX_BYTES]));
+        assert!(!is_valid(&[b'a'; MAX_BYTES + 1]));
+        for bad in [
+            &b"a\nb"[..],
+            b"a\0b",
+            b"\x1b[31m",
+            b"a\x7fb",
+            b"\xff\xfe",
+            "a\u{85}b".as_bytes(),
+            "a\u{2028}b".as_bytes(),
+            "a\u{202e}b".as_bytes(),
+            "a\u{61c}b".as_bytes(),
+            "a\u{200b}b".as_bytes(),
+        ] {
+            assert!(!is_valid(bad), "{bad:?}");
+        }
+        // (a multi-byte character cut at the limit is not UTF-8)
+        let mut cut = [b'a'; MAX_BYTES];
+        cut[MAX_BYTES - 1] = 0xc3;
+        assert!(!is_valid(&cut));
+    }
+
+    #[test]
+    fn the_name_record_round_trips() {
+        for n in [&b""[..], b"x", b"timer/rx", &[b'z'; MAX_BYTES]] {
+            let r = NameInfo::new(n);
+            assert_eq!(r.as_bytes(), n);
+            assert_eq!(NameInfo::from_bytes(&r.to_bytes()).as_bytes(), n);
+        }
+        // (a length word past 32 in a record is clamped, never indexed)
+        let mut b = [0u8; NameInfo::BYTES];
+        b[..8].copy_from_slice(&1000u64.to_le_bytes());
+        assert_eq!(NameInfo::from_bytes(&b).as_bytes().len(), MAX_BYTES);
+    }
+
+    #[test]
+    fn only_object_set_name_takes_a_name() {
+        assert_eq!(NAME_ARGUMENT, &["OBJECT_SET_NAME"]);
+        assert!(super::syscall::TABLE
+            .iter()
+            .any(|&(n, _)| n == "OBJECT_SET_NAME"));
     }
 }

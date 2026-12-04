@@ -1671,6 +1671,7 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
         let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
             id: other,
             no_processes: false,
+            name: Default::default(),
         }));
         p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap().0
     };
@@ -1704,6 +1705,7 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
             let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
                 id: JobId::ROOT,
                 no_processes: false,
+                name: Default::default(),
             }));
             p.handles.insert(&mut w.objs, obj, Rights::ALL).unwrap();
             n += 1;

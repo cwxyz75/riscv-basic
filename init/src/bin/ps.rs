@@ -46,7 +46,21 @@ pub fn app_main() -> i32 {
         out.extend_from_slice(state);
         out.push(b' ');
         let words: Vec<&[u8]> = cmd.split(|&b| b == 0).filter(|w| !w.is_empty()).collect();
-        out.extend_from_slice(&words.join(&b' '));
+        if words.is_empty() {
+            // (no arguments: show the display name, `[name]` as Linux's `ps` does for a kernel task; printed, never matched or sorted by: NM1)
+            // (between the first `(` and the last `)`: a name may hold either)
+            let open = stat.iter().position(|&b| b == b'(');
+            let close = stat.iter().rposition(|&b| b == b')');
+            let name = match (open, close) {
+                (Some(o), Some(c)) if o < c => stat.get(o + 1..c).unwrap_or(b""),
+                _ => b"",
+            };
+            out.push(b'[');
+            out.extend_from_slice(name);
+            out.push(b']');
+        } else {
+            out.extend_from_slice(&words.join(&b' '));
+        }
         out.push(b'\n');
     }
     match p.out(&out) {

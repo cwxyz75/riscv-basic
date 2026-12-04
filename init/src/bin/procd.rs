@@ -162,8 +162,14 @@ impl Procd {
         self.entries.iter().find(|e| e.pid == pid)
     }
 
-    /// The program's name: the first argument.
+    /// The name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is found, matched or ordered
+    /// by it (entries are found by pid), and the shown name is whatever the program or its launcher set.
     fn name_of(e: &Entry) -> String {
+        if let Ok(n) = rt::name::get(e.handle) {
+            if !n.as_bytes().is_empty() {
+                return String::from_utf8_lossy(n.as_bytes()).into_owned();
+            }
+        }
         let first = e.args.split(|&b| b == 0).next().unwrap_or(b"");
         String::from_utf8_lossy(first).into_owned()
     }

@@ -37,7 +37,8 @@ pub const PROCESS_RECORD_BYTES: u64 = 2048;
 /// The same for one VMO record (its slot in the store, and what its page index and its list of mappings hold with their first entries: the
 /// first chunk and spare of each), charged with the VMO object; each leaf of its index is `pagemap::LEAF_BYTES` more. Since T305 B a VMO made
 /// is a family made, so it pays for the family's own heap too (its chunk of slots and the kernel's cell, `vmofam::FAMILY_CELL_BYTES`; a child
-/// joins its source's family and pays the same, a bound). Held by `kcore/tests/record_bytes.rs` (3072 fails it).
+/// joins its source's family and pays the same, a bound). Held by `kcore/tests/record_bytes.rs` (3072 fails it), which since OF6 gives every VMO it measures a
+/// 32-byte display name, the cell the name is kept in (`Vmos::set_name`) being part of what the record pays for.
 pub const VMO_RECORD_BYTES: u64 = 3712;
 /// The same for one region of an address space, charged to the process's job while the region exists (T297): its entry in the space's map of
 /// regions and its entry in its VMO's list of mappings, each its share of its map's chunks (`fmap::entry_bytes`, T254), from the entries' types.

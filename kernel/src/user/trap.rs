@@ -1685,6 +1685,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_RESUME
         | nr::THREAD_SPAWN
         | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
         | nr::PROCESS_EXCEPTION_CHANNEL

@@ -109,6 +109,9 @@ struct KThread {
     name: &'static str,
     /// Nobody will `join` this thread: when it exits, the hart that switches away from it frees it (`finish_switch`).
     detached: bool,
+    /// The display name of a user thread (OF6, NM1: **for display only**): set by `object_set_name`, printed by the dumps, never decided by. Empty for a kernel
+    /// thread (`name` is its label) and until a program sets one.
+    user_name: kcore::name::DisplayName,
 }
 
 // T254: what a thread's entry in `Kernel::threads` and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
@@ -159,6 +162,37 @@ pub fn bind_user(tid: Tid, b: UserBinding) {
     if let Some(t) = kernel().threads.get_mut(&tid) {
         t.user = Some(b);
     }
+}
+
+/// The display name of thread `tid` (OF6, a `TT` lock; `None`: no such thread). **For display only (NM1).**
+pub fn user_name(tid: Tid) -> Option<kcore::name::DisplayName> {
+    kernel().threads.get(&tid).map(|t| t.user_name)
+}
+
+/// Replace the display name of thread `tid` whole (OF6, a `TT` lock; `false`: no such thread). Allocates nothing.
+pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
+    match kernel().threads.get_mut(&tid) {
+        Some(t) => {
+            t.user_name = name;
+            true
+        }
+        None => false,
+    }
+}
+
+/// A user thread's display name and its process id, for a report that may be written while this hart or another holds the thread table (a panic): `None` when the
+/// table is taken, has no such thread or the thread is a kernel thread (it has no process); never waits.
+pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
+    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when taking `TT` is legal now)
+    if crate::percpu::this()
+        .held
+        .with(|h| h.check(klock::Class::Tt, 0).is_err())
+    {
+        return None;
+    }
+    let g = KERNEL.try_lock()?;
+    let t = g.as_ref()?.threads.get(&tid)?;
+    Some((t.user_name, t.user?.pid))
 }
 
 /// What thread `tid`'s return to user mode needs, if the full path has recorded it (a `TT` lock, no big lock).
@@ -317,6 +351,7 @@ pub fn init(boot_prio: Prio) {
             stack: None,
             name: "boot",
             detached: false,
+            user_name: kcore::name::DisplayName::EMPTY,
         },
     );
     *KERNEL.lock() = Some(Kernel {
@@ -396,6 +431,7 @@ pub fn join_scheduler() -> ! {
                 stack: None,
                 name: "idle",
                 detached: false,
+                user_name: kcore::name::DisplayName::EMPTY,
             },
         );
         set_running(tid);
@@ -963,6 +999,7 @@ fn kthread_on(
         stack: Some(stack),
         name,
         detached,
+        user_name: kcore::name::DisplayName::EMPTY,
     }
 }
 
@@ -1343,7 +1380,18 @@ pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
             v.push(line);
         }
     }
+    stall_names(&mut v);
     v
+}
+
+/// The names the programs gave their threads, as stall lines, to read the lines above by (OF6; display only). A frame of its own (KT13).
+#[inline(never)]
+fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
+    for (tid, t) in kernel().threads.iter() {
+        if !t.user_name.as_bytes().is_empty() {
+            v.push(alloc::format!("thread {tid} is named {:?}", t.user_name));
+        }
+    }
 }
 
 /// `hart_states` in every build.
@@ -2313,6 +2361,7 @@ const REPORT_THREADS: usize = 32;
 struct ThreadReport {
     tid: Tid,
     name: &'static str,
+    user_name: kcore::name::DisplayName,
     pid: Option<u64>,
     state: Option<State>,
     ra: u64,
@@ -2372,6 +2421,7 @@ pub fn report_threads(skip: &[Tid]) {
             out.push(ThreadReport {
                 tid,
                 name: t.name,
+                user_name: t.user_name,
                 pid: t.user.map(|u| u.pid),
                 state: sc.state(tid),
                 ra,
@@ -2387,9 +2437,10 @@ pub fn report_threads(skip: &[Tid]) {
     for r in reports {
         // (one line, one print: the console lock is per print, and another hart's output must not land inside it)
         let mut line = alloc::format!(
-            "leak: thread {} {:?} pid {:?} state {:?} on a hart {} in transit {} ra {:#x} [stack",
+            "leak: thread {} {:?} named {:?} pid {:?} state {:?} on a hart {} in transit {} ra {:#x} [stack",
             r.tid,
             r.name,
+            r.user_name,
             r.pid,
             r.state,
             r.on_hart,

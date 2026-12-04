@@ -30,6 +30,7 @@ sys_job_kill
 sys_job_set_limits
 sys_job_set_sched
 sys_object_get_info
+sys_object_set_name
 sys_object_signals
 sys_object_wait
 sys_pager_create

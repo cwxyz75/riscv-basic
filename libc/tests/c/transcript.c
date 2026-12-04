@@ -777,6 +777,8 @@ int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
 int memlimit_test(void);
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
+int names_test(void);
+#define RUN_NAMES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "names") == 0)
 int guard_test(int mapped);
 #define RUN_GUARD(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "guard") == 0 || strcmp((argv)[1], "guard2") == 0))
 int trim_test(void);
@@ -798,6 +800,8 @@ static int posix2_test(void) { return 0; }
 #define RUN_POSIX2(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 #define RUN_MEMLIMIT(argc, argv) 0
+static int names_test(void) { return 0; }
+#define RUN_NAMES(argc, argv) 0
 static int guard_test(int mapped) { (void)mapped; return 0; }
 #define RUN_GUARD(argc, argv) 0
 static int trim_test(void) { return 0; }
@@ -860,6 +864,7 @@ int main(int argc, char **argv) {
     if (RUN_PTS(argc, argv)) return pts_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
+    if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);

@@ -18,6 +18,7 @@
 #include <wctype.h>
 #include <spawn.h>
 #include <semaphore.h>
+#include <pthread.h>
 #include <threads.h>
 extern char **environ;
 #include <locale.h>
@@ -410,6 +411,48 @@ int trim_test(void) {
     if (c != b + 4096 || c[0] != 0 || b[big - 1] != 1) return 8;
     if (munmap(b, big) != 0 || munmap(a, (size_t)(PAGES - CUT) * 4096) != 0) return 9;
     return 0;
+}
+
+/* OF6 (INVARIANTS NM1): `pthread_setname_np` and `pthread_getname_np`. A name is a label for a dump or a debugger, at most 32 bytes: the calling thread names itself
+ * (handle 0), another joinable thread is named through its handle, the main thread has no handle for another thread to use (ESRCH), a name that is too long is ERANGE,
+ * a buffer that is too small is ERANGE, an unsafe character is EINVAL, and the empty name is valid. The return value says which check failed (0: none). */
+static volatile int names_go;
+static volatile int names_child_result;
+static pthread_t names_main;
+
+static void *names_thread(void *arg) {
+    (void)arg;
+    char buf[40];
+    while (!names_go) sched_yield();
+    if (pthread_getname_np(pthread_self(), buf, sizeof buf) != 0 || strcmp(buf, "child") != 0) names_child_result = 10;
+    else if (pthread_setname_np(names_main, "nope") != ESRCH) names_child_result = 11;
+    else if (pthread_setname_np(pthread_self(), "self-named") != 0) names_child_result = 12;
+    else names_child_result = 0;
+    return NULL;
+}
+
+int names_test(void) {
+    char buf[40];
+    char big[40];
+    names_main = pthread_self();
+    if (pthread_setname_np(pthread_self(), "worker-main") != 0) return 1;
+    if (pthread_getname_np(pthread_self(), buf, sizeof buf) != 0 || strcmp(buf, "worker-main") != 0) return 2;
+    if (pthread_getname_np(pthread_self(), buf, 3) != ERANGE) return 3;
+    memset(big, 'x', 33);
+    big[33] = 0;
+    if (pthread_setname_np(pthread_self(), big) != ERANGE) return 4;
+    big[32] = 0;
+    if (pthread_setname_np(pthread_self(), big) != 0) return 5;
+    if (pthread_getname_np(pthread_self(), buf, sizeof buf) != 0 || strcmp(buf, big) != 0) return 6;
+    if (pthread_setname_np(pthread_self(), "a\nb") != EINVAL) return 7;
+    if (pthread_getname_np(pthread_self(), buf, sizeof buf) != 0 || strcmp(buf, big) != 0) return 8; /* a refused name leaves the old one */
+    if (pthread_setname_np(pthread_self(), "") != 0 || pthread_getname_np(pthread_self(), buf, sizeof buf) != 0 || buf[0] != 0) return 9;
+    pthread_t t;
+    if (pthread_create(&t, NULL, names_thread, NULL) != 0) return 13;
+    if (pthread_setname_np(t, "child") != 0) return 14;
+    names_go = 1;
+    pthread_join(t, NULL);
+    return names_child_result;
 }
 
 /* T297 (OD192, OD188): a program whose job has no pages left is told so by `malloc`, which returns NULL with ENOMEM, and is never ended by a
