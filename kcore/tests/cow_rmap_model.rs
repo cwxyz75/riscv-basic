@@ -2,7 +2,7 @@
 //!
 //! Random families (PRIVATE and SNAPSHOT children, nested; children whose last holder goes, so hidden nodes merge into their last child) and random
 //! address spaces with fresh owner ids (regions on random nodes with random windows, read and write faults, unmaps that split a region, spaces that end).
-//! A **change** is the decommit's: a batch of the root VMO's pages leaves its index (`range_step`), and the walk begins in the same hold. The walk then runs
+//! A **change** is the decommit's, of the root or of a node in the middle of the family: a batch of the VMO's pages leaves its index (`range_step`), and the walk begins in the same hold. The walk then runs
 //! **a step at a time, with random operations between the steps**, each step's apply clearing that owner's translations of that node
 //! (`unmap_vmo_pages`), as the decommit's part B does. Checked:
 //!
@@ -95,8 +95,9 @@ impl W {
         self.vmos.audit_maps(&spaces)
     }
 
-    /// A new space with a fresh owner id, mapping one to three nodes (the root more often than the rest), each with some pages faulted in.
-    fn new_space(&mut self, root_only: bool) {
+    /// A new space with a fresh owner id, mapping one to three nodes (the root more often than the rest), each with some pages faulted in; with
+    /// `only`, that node (id, size) alone.
+    fn new_space(&mut self, only: Option<(u64, u64)>) {
         let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
         a.set_owner_fresh(self.next_owner);
         self.spaces.push(Space {
@@ -106,9 +107,12 @@ impl W {
         });
         self.next_owner += 1;
         let i = self.spaces.len() - 1;
-        let n = if root_only { 1 } else { 1 + self.rng.below(3) };
-        for _ in 0..n {
-            let node = if root_only || self.rng.chance(40) {
+        if let Some(node) = only {
+            self.map_node(i, node);
+            return;
+        }
+        for _ in 0..1 + self.rng.below(3) {
+            let node = if self.rng.chance(40) {
                 0
             } else {
                 self.rng.below(self.nodes.len() as u64) as usize
@@ -119,7 +123,11 @@ impl W {
 
     /// Space `i` maps a random window of node `node` (an index into `nodes`) and faults some of its pages in.
     fn map_more(&mut self, i: usize, node: usize) {
-        let (id, size) = self.nodes[node];
+        self.map_node(i, self.nodes[node]);
+    }
+
+    /// Space `i` maps a random window of node `(id, size)` and faults some of its pages in.
+    fn map_node(&mut self, i: usize, (id, size): (u64, u64)) {
         let first = self.rng.below(size);
         let pages = 1 + self.rng.below(size - first);
         let sp = &mut self.spaces[i];
@@ -153,7 +161,7 @@ impl W {
     /// One random operation on the families and the spaces.
     fn op(&mut self) {
         match self.rng.below(100) {
-            0..=19 => self.new_space(false),
+            0..=19 => self.new_space(None),
             20..=34 if !self.spaces.is_empty() => {
                 let i = self.rng.below(self.spaces.len() as u64) as usize;
                 let node = self.rng.below(self.nodes.len() as u64) as usize;
@@ -238,11 +246,11 @@ impl W {
         }
     }
 
-    /// The `(node, owner)` pairs whose window meets pages `first .. first + pages` of the root (the reference: every owner of every node).
-    fn meeting(&self, first: u64, pages: u64) -> BTreeSet<(u64, u64)> {
+    /// The `(node, owner)` pairs whose window meets pages `first .. first + pages` of VMO `top` (the reference: every owner of every node).
+    fn meeting(&self, top: u64, first: u64, pages: u64) -> BTreeSet<(u64, u64)> {
         let mut out = BTreeSet::new();
         let end = first + pages;
-        self.vmos.for_each_below(self.root, 0, &mut |d, base| {
+        self.vmos.for_each_below(top, 0, &mut |d, base| {
             if end <= base {
                 return;
             }
@@ -286,35 +294,35 @@ impl W {
         }
     }
 
-    /// One decommit of a random range of the root, walked by `walker` with random operations between its steps. `Err` says what the checks caught.
-    fn decommit(&mut self, walker: Walker) -> Result<(), String> {
-        let first = self.rng.below(ROOT_PAGES);
-        let end = first + 1 + self.rng.below(ROOT_PAGES - first);
-        if !self
-            .vmos
-            .range_begin(&mut self.jobs, self.root, first, end, None)
-            .map_err(|e| format!("range_begin: {e:?}"))?
-        {
-            return Ok(());
+    /// One decommit of a random range of node `(top, size)` (the root, or a node in the middle of the family), walked by `walker` with random
+    /// operations between its steps. `Err` says what the checks caught.
+    fn decommit(&mut self, (top, size): (u64, u64), walker: Walker) -> Result<(), String> {
+        let first = self.rng.below(size);
+        let end = first + 1 + self.rng.below(size - first);
+        match self.vmos.range_begin(&mut self.jobs, top, first, end, None) {
+            Ok(true) => {}
+            // (a read-only child, or one that is busy: not one to decommit)
+            Ok(false) | Err(_) => return Ok(()),
         }
         let mut result = Ok(());
         loop {
             let mut frames = [0 as Pfn; kcore::aspace::RANGE_STEP];
             // the change, and the walk begun in its hold (or, for the negative control, before it with a mapping in between)
             let early = (walker == Walker::BoundBefore)
-                .then(|| MapperWalk::new(&self.vmos, self.root, first, end - first));
-            self.new_space(true);
+                .then(|| MapperWalk::new(&self.vmos, top, first, end - first));
+            self.new_space(Some((top, size)));
             let st = self
                 .vmos
-                .range_step(&mut self.jobs, self.root, &mut frames, &|_, _| false)
+                .range_step(&mut self.jobs, top, &mut frames, &|_, _| false)
                 .map_err(|e| format!("range_step: {e:?}"))?;
             let (lo, hi) = (st.lo, st.next);
             let mut walk = match early {
                 Some(w) => w,
-                None => MapperWalk::new(&self.vmos, self.root, lo, hi - lo),
+                None => MapperWalk::new(&self.vmos, top, lo, hi - lo),
             };
             let taken: HashSet<Pfn> = frames[..st.n].iter().copied().collect();
-            let want = self.meeting(lo, hi - lo);
+            // (a pair that stops meeting the pages leaves the reference: a mapping made again later is a new one)
+            let mut want = self.meeting(top, lo, hi - lo);
             let mut visited = BTreeSet::new();
             let mut om_cursor = 0u64;
             let bound = walk.bound();
@@ -322,15 +330,13 @@ impl W {
                 for _ in 0..self.rng.below(3) {
                     self.op();
                     self.audit()?;
+                    let now = self.meeting(top, lo, hi - lo);
+                    want.retain(|p| now.contains(p));
                 }
                 let v = match walker {
-                    Walker::OwnerMajor => owner_major_next(
-                        &self.vmos,
-                        self.root,
-                        (lo, hi - lo),
-                        &mut om_cursor,
-                        bound,
-                    ),
+                    Walker::OwnerMajor => {
+                        owner_major_next(&self.vmos, top, (lo, hi - lo), &mut om_cursor, bound)
+                    }
                     Walker::StopAtFirst if !visited.is_empty() => None,
                     _ => walk.next(&self.vmos).map(Step::of),
                 };
@@ -343,8 +349,7 @@ impl W {
                 if let Some(e) = self.stale(&taken) {
                     result = Err(format!("stale translation after the walk: {e}"));
                 } else {
-                    let now = self.meeting(lo, hi - lo);
-                    if let Some(p) = want.intersection(&now).find(|p| !visited.contains(p)) {
+                    if let Some(p) = want.iter().find(|p| !visited.contains(p)) {
                         result = Err(format!(
                             "(node {:#x}, owner {}) met the pages and was not visited",
                             p.0, p.1
@@ -358,8 +363,7 @@ impl W {
                 break;
             }
         }
-        self.vmos
-            .range_end(&mut self.mm, &mut self.jobs, self.root, true);
+        self.vmos.range_end(&mut self.mm, &mut self.jobs, top, true);
         self.audit()?;
         result
     }
@@ -446,8 +450,14 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
         w.audit()?;
     }
     for _ in 0..3 {
-        // (the pages a decommit took read as zeros: write them again, through a space of the root, so that the next one has frames to take)
-        w.new_space(true);
+        // (the walked VMO: the root, or a node of the family, PRIVATE or SNAPSHOT child, at any depth)
+        let top = if w.rng.chance(50) {
+            w.nodes[0]
+        } else {
+            w.nodes[w.rng.below(w.nodes.len() as u64) as usize]
+        };
+        // (the pages a decommit took read as zeros: write them, through a space of the walked VMO, so that it has frames of its own to take)
+        w.new_space(Some(top));
         let i = w.spaces.len() - 1;
         for r in w.spaces[i].a.regions_info() {
             for p in 0..r.pages {
@@ -460,7 +470,7 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
                 );
             }
         }
-        w.decommit(walker)
+        w.decommit(top, walker)
             .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
         for _ in 0..10 {
             w.op();
@@ -479,14 +489,17 @@ fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
     }
 }
 
+/// How many seeds catch `walker`; a control must be caught by at least a tenth of them, or the generator has gone weak.
 fn caught(walker: Walker) -> usize {
-    (0..SEEDS).filter(|&s| run(s, walker).is_err()).count()
+    let n = (0..SEEDS).filter(|&s| run(s, walker).is_err()).count();
+    eprintln!("{walker:?} caught on {n} of {SEEDS} seeds");
+    n
 }
 
 #[test]
 fn negative_control_the_bound_read_before_the_change_is_caught() {
     assert!(
-        caught(Walker::BoundBefore) > 0,
+        caught(Walker::BoundBefore) >= SEEDS as usize / 10,
         "a walk whose bound was read before the change went unnoticed"
     );
 }
@@ -494,7 +507,7 @@ fn negative_control_the_bound_read_before_the_change_is_caught() {
 #[test]
 fn negative_control_a_walk_that_stops_at_the_first_owner_is_caught() {
     assert!(
-        caught(Walker::StopAtFirst) > 0,
+        caught(Walker::StopAtFirst) >= SEEDS as usize / 10,
         "a walk that stopped at its first owner went unnoticed"
     );
 }
@@ -502,7 +515,7 @@ fn negative_control_a_walk_that_stops_at_the_first_owner_is_caught() {
 #[test]
 fn negative_control_an_owner_major_walk_that_skips_a_second_node_is_caught() {
     assert!(
-        caught(Walker::OwnerMajor) > 0,
+        caught(Walker::OwnerMajor) >= SEEDS as usize / 10,
         "an owner-major walk that skips an owner's second node went unnoticed"
     );
 }
@@ -562,5 +575,46 @@ fn a_private_parent_with_many_mapped_children_is_walked_in_o_mappings() {
     assert!(
         w4 < 5 * w1,
         "work grows faster than the mappings: {w1} then {w4}"
+    );
+}
+
+/// A walk below a small node of a large family costs the node's subtree, not the family (the descent of `next_node_below`): a PRIVATE child with one
+/// mapped grandchild, beside `k` mapped siblings.
+fn small_in_large(k: u64) -> (usize, u64) {
+    let mut w = W::new(2);
+    commit_root(&mut w);
+    let child = |w: &mut W, src: u64| {
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, src, 0, ROOT_PAGES, w.job, ChildMode::Private)
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c, src, 0, ROOT_PAGES, ChildMode::Private);
+        w.new_space(Some((c, ROOT_PAGES)));
+        c
+    };
+    let root = w.root;
+    let mid = child(&mut w, root);
+    child(&mut w, mid);
+    for _ in 0..k {
+        child(&mut w, root);
+    }
+    let mut walk = MapperWalk::new(&w.vmos, mid, 0, ROOT_PAGES);
+    let mut visits = 0;
+    while walk.next(&w.vmos).is_some() {
+        visits += 1;
+    }
+    (visits, walk.work())
+}
+
+#[test]
+fn a_walk_below_a_small_node_of_a_large_family_costs_its_subtree() {
+    let (v1, w1) = small_in_large(10);
+    let (v2, w2) = small_in_large(400);
+    assert!(v1 >= 1 && v1 == v2, "the same mappers: {v1} and {v2}");
+    assert_eq!(
+        w1, w2,
+        "the work does not grow with the family: {w1} then {w2}"
     );
 }

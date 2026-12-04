@@ -9,9 +9,11 @@
 //! lock, with nothing held between two calls.
 //!
 //! **Node-major.** The cursor is `(node, owner)`: the nodes below the VMO (the VMO included) in the order of their slots in the family's store, and in
-//! each node the owners in ascending order whose window meets the walk's pages. Each call costs what it looks at: the slots passed, the links climbed to
-//! see that a node is below the VMO, the entries of the node passed over. A whole walk is O(nodes of the family + mappings), whatever the number of
-//! owners: a PRIVATE parent with a thousand mapped children is a thousand visits, not a descent over a thousand children for each of a thousand owners
+//! each node the owners in ascending order whose window meets the walk's pages. Each call costs what it looks at. The next node is found by a descent
+//! from the VMO when its subtree is small (at most 64 nodes: the subtree's nodes), otherwise by a scan of the family's slots from the cursor (the slots
+//! passed, free ones included, and for each mapped node the links climbed to see whether it is below the VMO, at most the family's depth); then the
+//! entries of the node passed over. A whole walk is O(subtree + mappings) for a small subtree and O(slots + mapped nodes x depth + mappings) for a
+//! large one, whatever the number of owners: a PRIVATE parent with a thousand mapped children is a thousand visits, not a descent over a thousand children for each of a thousand owners
 //! (the owner-major walk this replaced). An owner that maps two nodes is visited twice: every apply is idempotent.
 //!
 //! **Why nothing is missed** (the reference is "every owner of every node", `kcore/tests/cow_rmap_model.rs`). Let the change be made at `t0`. A stale
@@ -74,8 +76,10 @@ pub struct MapperWalk {
     slot: usize,
     /// The VMO had no child when the walk first looked for a node: it is the only node, and the walk ends with it.
     alone: bool,
+    /// The next node is looked for by descent from the VMO (until its subtree is found too large for it).
+    descend: bool,
     done: bool,
-    /// What the walk has looked at so far (the cost check of `cow_rmap_model.rs`).
+    /// What the walk has looked at so far: diagnostic only (the cost check of `cow_rmap_model.rs`); nothing decides by it.
     work: u64,
 }
 
@@ -103,6 +107,7 @@ impl MapperWalk {
         owner: None,
         slot: 0,
         alone: false,
+        descend: true,
         done: true,
         work: 0,
     };
@@ -209,6 +214,7 @@ impl MapperWalk {
             self.vmo,
             self.slot,
             (self.first, self.pages),
+            &mut self.descend,
             &mut self.work,
         ) {
             Some((slot, node, base)) => {

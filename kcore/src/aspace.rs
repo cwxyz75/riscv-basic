@@ -1295,6 +1295,17 @@ pub struct Vmos {
     fam_key: u64,
 }
 
+/// The most nodes `Vmos::next_node_below` visits by descent from the walked VMO before it scans the family's slots instead (T335 A, OD281).
+const SUBTREE_DESCENT_NODES: usize = 64;
+
+/// What `Vmos::subtree_next` carries down the subtree.
+struct SubtreeNext {
+    from: usize,
+    end: u64,
+    budget: usize,
+    best: Option<(usize, u64, u64)>,
+}
+
 /// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
@@ -1752,15 +1763,38 @@ impl Vmos {
     }
 
     /// The first node at slot `from` or after that is VMO `root` or below it, has a mapping and shows some of the pages `first .. first + pages` of
-    /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). `work` counts the slots passed and the links climbed. Allocates nothing.
+    /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). Found by descent while `descend` holds and the subtree is small,
+    /// else by a scan of the slots. `work` counts the nodes and slots passed and the links climbed. Allocates nothing.
     pub(crate) fn next_node_below(
         &self,
         root: u64,
         from: usize,
         (first, pages): (u64, u64),
+        descend: &mut bool,
         work: &mut u64,
     ) -> Option<(usize, u64, u64)> {
         let end = first.saturating_add(pages);
+        // (a small subtree is searched by descent from `root`, so that a walk below a node of a large family costs its own subtree, not the family's
+        // table; the answer is the same slot either way. A subtree found too large once is scanned for from then on (`descend` goes false), so a
+        // large walk does not pay for a failed descent at every node)
+        if *descend {
+            let mut small = SubtreeNext {
+                from,
+                end,
+                budget: SUBTREE_DESCENT_NODES,
+                best: None,
+            };
+            if self.subtree_next(
+                root,
+                0,
+                MAX_FAMILY_DEPTH.saturating_add(1),
+                &mut small,
+                work,
+            ) {
+                return small.best;
+            }
+            *descend = false;
+        }
         for i in from..self.slots.len() {
             *work = work.saturating_add(1);
             let Some(slot) = self.slots.get(i) else {
@@ -1796,6 +1830,51 @@ impl Vmos {
             }
         }
         None
+    }
+
+    /// `next_node_below` by descent from node `id` (at `base` under the walked VMO): the least slot at `sub.from` or after among the subtree's
+    /// mapped, non-hidden nodes that show the walk's pages goes in `sub.best`. `false`: the subtree has more nodes than `sub.budget` (the caller
+    /// scans the slots instead). Allocates nothing; recursion is bounded by the family's depth.
+    fn subtree_next(
+        &self,
+        id: u64,
+        base: u64,
+        depth: usize,
+        sub: &mut SubtreeNext,
+        work: &mut u64,
+    ) -> bool {
+        let Some(v) = self.vmo(id) else {
+            return true;
+        };
+        if sub.budget == 0 {
+            return false;
+        }
+        sub.budget = sub.budget.saturating_sub(1);
+        *work = work.saturating_add(1);
+        if !v.hidden && !v.maps.is_empty() && sub.end > base {
+            if let Some(i) = self.slot_index(id) {
+                if i >= sub.from && sub.best.is_none_or(|(b, _, _)| i < b) {
+                    sub.best = Some((i, id, base));
+                }
+            }
+        }
+        if depth == 0 {
+            return true;
+        }
+        for &c in &v.children {
+            if let Some(l) = self.vmo(c).and_then(|cv| cv.parent) {
+                if !self.subtree_next(
+                    c,
+                    base.saturating_add(l.offset),
+                    depth.saturating_sub(1),
+                    sub,
+                    work,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The regions that map `id`, in (owner, base) order.
