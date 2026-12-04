@@ -484,6 +484,10 @@ impl<T: Object> Registry<T> {
 
     /// The ports that bind `obj`, each once (in the order of their ids).
     pub fn for_each_binder(&self, obj: ObjId, f: &mut dyn FnMut(ObjId)) {
+        // (the negative control `fault-port-no-binder-wake`: a touch of a bound object does not evaluate the ports that bind it, so their waiters are never woken by it)
+        if cfg!(feature = "fault-port-no-binder-wake") {
+            return;
+        }
         let mut last = None;
         for (&(_, port, _), _) in self.bound_by.range(Self::bound_span(obj)) {
             if last != Some(port) {
@@ -586,6 +590,21 @@ impl<T: Object> Registry<T> {
                 o.mark_rescan();
             }
         }
+    }
+
+    /// How many slots the registry has (live or not): `live_at` walks them without allocating.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The id of the live object in slot `i`, if there is one.
+    pub fn live_at(&self, i: usize) -> Option<ObjId> {
+        let s = self.slots.get(i)?;
+        s.obj.as_ref()?;
+        Some(ObjId {
+            index: i as u32,
+            gen: s.gen,
+        })
     }
 
     /// Work the ports' ready lists have cost (see the field).

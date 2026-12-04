@@ -18,11 +18,12 @@ fault-skip-pull = []
 fault-cpuclock-relaxed = []
 fault-cpu-alarm-no-retry = []
 # OF3's negative controls (`port_model`, `channel_model`, `port_concurrency` must each fail with one): a packet taken is not removed, a taken packet's charge is not
-# credited, a reported binding stays at the head of the ready list (the others starve), `port_queue` does not touch the port (the waiters are not woken), and
+# credited, a reported binding stays at the head of the ready list (the others starve), a port's binders are not woken when it is touched (the waiters are not woken), and
 # a channel is WRITABLE with room for some message (the rule before OF3).
 fault-port-packet-twice = []
 fault-port-no-credit = []
 fault-port-binding-starves = []
+fault-port-no-binder-wake = []
 fault-writable-some-room = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
 fault-skip-overloaded = []

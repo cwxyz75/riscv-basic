@@ -566,6 +566,8 @@ fn run(seed: u64) {
                     w.table.close(&mut w.reg, w.evh[ev][via]).unwrap();
                     m.evs[ev].open[via] = false;
                     let gone = w.reg.take_gone();
+                    // (a commit between the close and the end of the bindings: the port looks at a binding whose handle is gone, and must stay consistent)
+                    w.commit();
                     if m.evs[ev].alive() {
                         // (handle_gone notes it only when some port binds the object)
                         let ended: Vec<u64> = m
@@ -841,6 +843,24 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
         ipc::signals_of(&reg, &table, port).unwrap(),
         signals::READABLE,
         "right before anything is noted"
+    );
+    // the commit alone (no port call): the overflow makes every port look at its bindings again at once, and the list is exact for the wait table that follows
+    let po = table.get(port).unwrap().obj;
+    ipc::sync_ports(&mut reg);
+    assert!(!reg.bound_unsynced());
+    ipc::port_audit(&reg, po).unwrap();
+    assert_eq!(
+        ipc::port_ready_list(&reg, po).len(),
+        n,
+        "every binding is listed after the commit"
+    );
+    assert_eq!(
+        ipc::signals_of(&reg, &table, port).unwrap(),
+        signals::READABLE
+    );
+    assert!(
+        !ipc::port_rescanning(&reg, po),
+        "and no port is left to scan on every later commit"
     );
     let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 64, true).unwrap();
     assert_eq!(got.len(), 64);

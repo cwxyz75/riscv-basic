@@ -135,7 +135,10 @@ fn port_poll_records<M: PhysMem>(
     // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
     let mut bytes: Vec<u8> = Vec::new();
     bytes
-        .try_reserve_exact(cap * rec)
+        .try_reserve_exact(
+            cap.min(ipc::port_listed_in(objs, &p.handles, h)?)
+                .saturating_mul(rec),
+        )
         .map_err(|_| Status::NoMemory)?;
     let got = ipc::port_poll_many_in(
         objs,

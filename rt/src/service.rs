@@ -100,6 +100,8 @@ pub struct Core<C> {
     /// Connections whose held reply the kernel refused for quota or memory (`Sent`'s `Quota`/`NoMemory`/`Retry`): WRITABLE is up for them (it is about the
     /// client's queue only), so they are not bound for it; `retry_refused` tries them on a timer.
     refused: BTreeSet<u64>,
+    /// The tick at which `retry_refused` next tries them (set when the first one is refused, and after each try).
+    next_retry: u64,
 }
 
 /// What a connection is bound for.
@@ -135,6 +137,7 @@ impl<C> Core<C> {
             closed: Vec::new(),
             exit: None,
             refused: BTreeSet::new(),
+            next_retry: 0,
         }
     }
 
@@ -250,14 +253,14 @@ impl<C> Core<C> {
     /// Bind a connection for what it is waiting for (see `Watch`). A reply held for room waits on the client's WRITABLE, which means room for a message of
     /// the maximum size (OF3): when it is up the reply (at most that size) goes, so the binding never reports without the write succeeding, except when
     /// another writer to the same end took the room first (the signal is then down again, and the binding quiet).
-    fn bind(&self, key: u64, ch: u64, watch: Watch) {
+    fn bind(&self, key: u64, ch: u64, watch: Watch) -> bool {
         sys::port_unbind(self.port, key);
         let mask = match watch {
             Watch::Requests => signals::READABLE | signals::PEER_CLOSED,
             Watch::Room => signals::WRITABLE | signals::PEER_CLOSED,
             Watch::Leaving => signals::PEER_CLOSED,
         };
-        sys::port_bind(self.port, ch, mask, key);
+        sys::port_bind(self.port, ch, mask, key).status() == Some(Status::Ok)
     }
 
     /// Start serving `ch` as a connection of `account`. `None` if it cannot be served (not a channel end we
@@ -445,10 +448,13 @@ impl<C> Core<C> {
 
     /// Bind a connection whose reply the kernel just refused with `why`: for room, wait on WRITABLE; for quota or memory (WRITABLE is up for those), the timer.
     fn watch_held(&mut self, key: u64, ch: u64, why: Option<Status>) {
-        if why == Some(Status::ShouldWait) {
+        if why == Some(Status::ShouldWait) && self.bind(key, ch, Watch::Room) {
             self.refused.remove(&key);
-            self.bind(key, ch, Watch::Room);
         } else {
+            // (quota or memory, or the port could not take the binding: the timer, and the hold timeout ends it if the client never reads)
+            if self.refused.is_empty() {
+                self.next_retry = sys::clock_get().saturating_add(REFUSED_RETRY_TICKS);
+            }
             self.refused.insert(key);
             self.bind(key, ch, Watch::Leaving);
         }
@@ -470,7 +476,10 @@ impl<C> Core<C> {
         match r.status() {
             Some(Status::Ok) => {
                 self.refused.remove(&key);
-                self.bind(key, ch, Watch::Requests);
+                if !self.bind(key, ch, Watch::Requests) {
+                    // (a connection the port cannot watch cannot be served)
+                    self.close_conn(key);
+                }
             }
             Some(Status::ShouldWait)
             | Some(Status::Retry)
@@ -504,6 +513,11 @@ impl<C> Core<C> {
 
     /// Try again every reply the kernel refused for quota or memory (the timer: no signal says that those have room).
     pub fn retry_refused(&mut self) {
+        let now = sys::clock_get();
+        if self.refused.is_empty() || now < self.next_retry {
+            return;
+        }
+        self.next_retry = now.saturating_add(REFUSED_RETRY_TICKS);
         for k in self.refused.iter().copied().collect::<Vec<_>>() {
             self.retry_held(k);
         }
@@ -529,7 +543,7 @@ impl<C> Core<C> {
         let retry = if self.refused.is_empty() {
             None
         } else {
-            Some(sys::clock_get().saturating_add(REFUSED_RETRY_TICKS))
+            Some(self.next_retry)
         };
         match (expiry, retry) {
             (Some(a), Some(b)) => Some(a.min(b)),

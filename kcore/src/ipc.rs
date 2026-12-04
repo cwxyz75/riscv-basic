@@ -1837,6 +1837,11 @@ pub fn port_scan_ready(reg: &Kobjs, port: ObjId) -> Vec<u64> {
     }
 }
 
+/// Is the port marked to look at all its bindings again (tests)?
+pub fn port_rescanning(reg: &Kobjs, port: ObjId) -> bool {
+    matches!(reg.get(port), Some(KObj::Port(p)) if p.rescan)
+}
+
 /// How many bindings and user packets a port holds (tests).
 pub fn port_counts(reg: &Kobjs, port: ObjId) -> (usize, usize) {
     match reg.get(port) {
@@ -2317,8 +2322,14 @@ pub fn sync_ports(reg: &mut Kobjs) {
     }
     let (items, overflow) = reg.take_bound_touched();
     if overflow {
-        // (more bound objects were touched at once than the log holds: every port looks at all its bindings again, when it is next used)
+        // (more bound objects were touched at once than the log holds: every port looks at all its bindings again, now, so the wait table's commit that follows
+        // reads each port's list, and no port is left reading from a scan on every later commit; once per overflow, bounded by the bindings in the system)
         reg.mark_all_rescan();
+        for i in 0..reg.slot_count() {
+            if let Some(id) = reg.live_at(i) {
+                resync_port(reg, id); // (a no-op on anything but a port that is marked)
+            }
+        }
     } else {
         for &obj in &items {
             let signals = object_signals(reg, obj);
@@ -2748,6 +2759,16 @@ pub fn port_poll_in(
         Some(PortItem::Signal { key, observed }) => Some((key, observed)),
         _ => None,
     })
+}
+
+/// How many items the port lists now: an upper bound on what a poll gives (pruning only removes), so a caller can reserve its buffer before the poll takes
+/// anything. Needs WAIT on the port.
+pub fn port_listed_in(reg: &Kobjs, table: &HandleTable, port: Handle) -> Result<usize, Status> {
+    let port_obj = port_of(reg, table, port, Rights::WAIT)?;
+    match reg.get(port_obj) {
+        Some(KObj::Port(p)) => Ok(p.listed),
+        _ => Err(Status::BadHandle),
+    }
 }
 
 /// Up to `max` items at once (`port_wait_many`, AB4): the oldest first, each at most once, as `max` successive `port_poll_one_in` calls would give them (a

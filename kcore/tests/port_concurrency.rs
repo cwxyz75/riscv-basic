@@ -19,6 +19,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, PortItem};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
+use kcore::wait::WaitTable;
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 
@@ -32,35 +33,81 @@ struct Dom {
     jobs: Jobs,
     port: Handle,
     events: Vec<Handle>,
-    /// Consumers registered as waiting (found the port empty).
-    waiting: usize,
+    /// The kernel's wait table: a consumer that finds the port empty is registered in it (check and register in one section) and is not polling until a commit
+    /// releases it.
+    waits: WaitTable,
+    /// Which consumers (ids 1 and 2) are parked in `waits`.
+    parked: [bool; 2],
+    /// Consumers that have used their rounds (they poll no more).
+    finished: [bool; 2],
+    /// Every producer is done: a parked consumer has nothing more to wait for and ends.
+    stop: bool,
+    /// Consumers released by a commit that have not polled yet (a woken thread always polls).
+    owes: [bool; 2],
     /// (key, first payload byte) of every packet delivered.
     packets: Vec<(u64, u8)>,
     signals: usize,
 }
 
 impl Dom {
-    /// The end of every critical section: the kernel's commit.
+    /// The end of every critical section: the kernel's commit (`kernel::user::wake`): the ports follow the touched objects, then the wait table releases the
+    /// registrations the dirty log names.
     fn commit(&mut self) {
         ipc::sync_ports(&mut self.reg);
+        let dirty = self.reg.take_dirty();
+        if !dirty.items.is_empty() || dirty.overflow {
+            let woken = {
+                let reg = &self.reg;
+                self.waits.commit(
+                    |id| ipc::signals_of_object(reg, id),
+                    |id, f| reg.for_each_binder(id, f),
+                    |_, _| false,
+                    &dirty,
+                )
+            };
+            for sl in woken.slices() {
+                for &t in sl {
+                    self.parked[t as usize - 1] = false;
+                    self.owes[t as usize - 1] = true;
+                }
+            }
+            self.waits.recycle(woken);
+        }
+        self.reg.recycle_dirty(dirty);
         let readable =
             ipc::signals_of(&self.reg, &self.table, self.port).unwrap() & signals::READABLE != 0;
-        if readable {
-            self.waiting = 0; // the waiter is woken (it polls again)
-        }
         let po = self.table.get(self.port).unwrap().obj;
         ipc::port_audit(&self.reg, po).unwrap();
+        // no lost wakeup: the port wakes one poller at a time and that poller passes the baton on by polling, so with something to take and a poller parked
+        // there must be a consumer awake (not parked, not finished) to poll; if every live consumer is parked, the commit lost the wake
+        let awake = (0..2).any(|i| !self.parked[i] && !self.finished[i]);
         assert!(
-            !(self.waiting > 0 && readable),
-            "a registered waiter and a readable port after a commit: a lost wakeup"
+            !(readable && self.parked.iter().any(|&p| p) && !awake),
+            "every live consumer is parked and the port is readable after a commit: a lost wakeup"
         );
     }
 }
 
-fn consumer(d: Arc<Mutex<Dom>>, rounds: usize) {
-    for _ in 0..rounds {
+/// A consumer polls `polls` times. One that finds nothing parks (registered in the wait table) and runs no more until a commit releases it, and a released one
+/// polls at once, as a woken thread does (it never leaves without polling, which would drop the baton); one that is still parked when every producer is done ends.
+fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
+    let mut done = 0;
+    loop {
         {
             let mut g = d.lock().unwrap();
+            if done >= polls && !g.owes[id as usize - 1] && !g.parked[id as usize - 1] {
+                break;
+            }
+            if g.parked[id as usize - 1] {
+                if g.stop {
+                    break;
+                }
+                drop(g);
+                thread::yield_now();
+                continue;
+            }
+            done += 1;
+            g.owes[id as usize - 1] = false;
             let Dom {
                 reg,
                 table,
@@ -68,6 +115,7 @@ fn consumer(d: Arc<Mutex<Dom>>, rounds: usize) {
                 port,
                 ..
             } = &mut *g;
+            let po = table.get(*port).unwrap().obj;
             match ipc::port_poll_one_in(reg, table, *port, jobs, true).unwrap() {
                 Some(PortItem::User { key, payload }) => {
                     assert!(payload.iter().all(|&b| b == payload[0]), "a torn payload");
@@ -77,13 +125,18 @@ fn consumer(d: Arc<Mutex<Dom>>, rounds: usize) {
                     assert_eq!(observed, MASK);
                     g.signals += 1;
                 }
-                // empty: register as a waiter under the same lock as the check (the wait table's check-and-register)
-                None => g.waiting += 1,
+                // empty: register as a poller under the same lock as the check (the wait table's check-and-register)
+                None => {
+                    g.waits.admit(id).unwrap();
+                    g.waits.register_poller(id, po, signals::READABLE);
+                    g.parked[id as usize - 1] = true;
+                }
             }
             g.commit();
         }
         thread::yield_now();
     }
+    d.lock().unwrap().finished[id as usize - 1] = true;
 }
 
 fn run_once() {
@@ -126,7 +179,11 @@ fn run_once() {
         jobs,
         port,
         events,
-        waiting: 0,
+        waits: WaitTable::new(),
+        parked: [false; 2],
+        finished: [false; 2],
+        stop: false,
+        owes: [false; 2],
         packets: Vec::new(),
         signals: 0,
     }));
@@ -182,11 +239,17 @@ fn run_once() {
             g.commit();
         }));
     }
-    for _ in 0..2 {
-        let d = d.clone();
-        ts.push(thread::spawn(move || consumer(d, 5)));
-    }
+    let consumers: Vec<_> = (1..=2)
+        .map(|id| {
+            let d = d.clone();
+            thread::spawn(move || consumer(d, id, 6))
+        })
+        .collect();
     for t in ts {
+        t.join().unwrap();
+    }
+    d.lock().unwrap().stop = true;
+    for t in consumers {
         t.join().unwrap();
     }
     // drain what is left (a level binding that stays ready is reported again and again: stop once no packet is left), then everything closes
