@@ -137,3 +137,16 @@ fn a_child_that_must_not_restart_takes_the_supervisor_down_at_once() {
     assert_eq!(s.on_exit(0, 0, false), Action::Down);
     assert_eq!(s.down_reason(), Some(DownReason::NoRestart));
 }
+
+/// The session supervisor saw `consoled` end before the shell on a normal `exit` (a port reports oldest first): that is the
+/// shell ending, not a service dying. A failing `consoled`, or the launcher or `memfsd`, ending is a service dying.
+#[test]
+fn a_clean_consoled_exit_is_the_shell_ending() {
+    assert_eq!(session_end(KEY_SHELL, None), SessionEnd::ShellEnded);
+    assert_eq!(session_end(KEY_HALT, None), SessionEnd::Halt);
+    assert_eq!(session_end(KEY_CONSOLED, Some(0)), SessionEnd::ShellEnded);
+    assert_eq!(session_end(KEY_CONSOLED, Some(5)), SessionEnd::ServiceDied);
+    assert_eq!(session_end(KEY_CONSOLED, None), SessionEnd::ServiceDied);
+    assert_eq!(session_end(2, Some(0)), SessionEnd::ServiceDied);
+    assert_eq!(session_end(3, Some(0)), SessionEnd::ServiceDied);
+}

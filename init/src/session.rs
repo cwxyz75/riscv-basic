@@ -848,8 +848,18 @@ pub fn supervise(
             stop_stack(stack);
             return 42;
         }
-        match r.a1 {
-            9 => {
+        // A port reports the oldest ready thing first, and `consoled` ends (code 0) when the shell's console closes, a moment
+        // before the shell itself is reported ended: that order is the shell ending, not a service dying.
+        let consoled_exit = match (r.a1 as u64, stack.consoled) {
+            (supervise::KEY_CONSOLED, Some(c)) => {
+                let e = sys::process_exit_code(c);
+                (e.status == 0).then_some(e.a1 as u64)
+            }
+            _ => None,
+        };
+        let end = supervise::session_end(r.a1 as u64, consoled_exit);
+        match end {
+            supervise::SessionEnd::Halt => {
                 // `halt`: leave only if the message really was a halt
                 let mut b = [0u8; 8];
                 let m = sys::channel_read(
@@ -865,12 +875,12 @@ pub fn supervise(
                 }
                 sys::debug_write(b"sessiond: a bad halt message\n");
             }
-            0 => {
+            supervise::SessionEnd::ShellEnded => {
                 // the shell ended (exit, Ctrl-D, crash): a fresh session
                 failures = 0;
                 stop_stack(stack);
             }
-            _ => {
+            supervise::SessionEnd::ServiceDied => {
                 sys::debug_write(b"sessiond: a service died, restarting the session\n");
                 failures += 1;
                 stop_stack(stack);
