@@ -1058,13 +1058,13 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     }
 }
 
-/// The sleep of `futex_wait_quiet` and the leave that ends it: true if the thread was still on the futex it queued on (the deadline or an event ended
-/// the wait, and the call starts again on the full path); false if a wake took it out, or a requeue had moved it to another futex, where its wait was
-/// never about the word it now sleeps on: the call is not started again (that would put it back on the word it was moved from), it ends as a spurious
-/// wake, which the contract allows (the caller checks its word and asks again, with the same deadline; the return sees any kill, stop or interrupt
-/// that ended the sleep).
+/// The sleep of `futex_wait_quiet` and the leave that ends it: `None` when the thread is still on the futex it queued on (the deadline or an event ended
+/// the wait and nothing was reported: the full path does the call again); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
+/// another futex and an event or the deadline ended the sleep: the call is not started again (that would put it back on the word it was moved from), it
+/// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
+/// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
 #[inline(never)]
-fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> bool {
+fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> Option<Status> {
     thread::wait_deadline_futex_quiet(
         || {
             ATTENTION.load(Ordering::SeqCst) != seen
@@ -1073,7 +1073,23 @@ fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> b
         },
         deadline,
     );
-    futex_table().leave_at(key, mark, who) == kcore::futex::Left::Home
+    match futex_table().leave_at(key, mark, who) {
+        kcore::futex::Left::Home => None,
+        kcore::futex::Left::Gone => Some(Status::Ok),
+        kcore::futex::Left::Moved => {
+            // (rare: the big lock for the thread's interrupt state, as the full path's report takes it)
+            crate::bkl::lock();
+            let interrupted = super::lifecycle::take_interrupt();
+            crate::bkl::unlock();
+            Some(if interrupted {
+                Status::Interrupted
+            } else if thread::now_ns() >= deadline {
+                Status::TimedOut
+            } else {
+                Status::Ok
+            })
+        }
+    }
 }
 
 /// `futex_wait` from user mode with **no big kernel lock** (L19, T213): the quiet path of the trap handler calls this with the frame past the call
@@ -1085,7 +1101,7 @@ fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> b
 /// thread queued (the frame cannot go: every unmap and decommit takes `AS`); the memory locks are let go before the bucket lock is taken (`FUTEX`
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
 /// it: the deadline, or the attention epoch moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
-/// gone was a wake after all; one that finds it on another futex, where a requeue sent it, ends the call as a spurious wake) and
+/// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
 /// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
@@ -1127,11 +1143,17 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
-    if quiet_sleep(w, seen, who) {
-        // still on the futex it queued on: the deadline or an event ended the wait, and nothing was reported: the full path does the call again
+    let Some(status) = quiet_sleep(w, seen, who) else {
         return false;
-    }
-    reply(frame, Ok((None, None)));
+    };
+    reply(
+        frame,
+        if status == Status::Ok {
+            Ok((None, None))
+        } else {
+            fail(status)
+        },
+    );
     if !activate_current_quiet(seen)
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)

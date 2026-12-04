@@ -31761,15 +31761,12 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() -> Outcome {
             Some(S::BadState),
             "{what}: its page can be replaced by a write"
         );
+        // (a wake names its sleepers by the key and needs no frame: a child made of a VMO must not make every wake of it fail and strand its sleepers)
+        let r = sys::futex_wake_ext((at + 64) as *const u32, 1, FUTEX_SHARED, 0);
         ensure_eq!(
-            st(sys::futex_wake_ext(
-                (at + 64) as *const u32,
-                1,
-                FUTEX_SHARED,
-                0
-            )),
-            Some(S::BadState),
-            "{what}: a shared wake"
+            (r.status, r.a1),
+            (0, 0),
+            "{what}: a shared wake wakes nobody and is not refused"
         );
         ensure_eq!(
             st(sys::futex_lock_pi_flags(
