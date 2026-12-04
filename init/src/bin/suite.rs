@@ -1160,7 +1160,15 @@ fn a_periodic_timer_counts_missed_expiries() -> Outcome {
             n >= lo && n <= hi && n >= 10,
             "the count {n} is outside [{lo}, {hi}] for a take between {before} and {after} (first deadline {first})"
         );
-        ensure!(!signalled(t)?, "the take put the level down");
+        // (the level is down unless the timer fired again: its next deadline is on the grid, so a clock read after the look that is still before
+        // it proves the timer had not; a host that stalls the guest for the rest of a 10 ms period between the take and the look makes it legitimate)
+        let level = signalled(t)?;
+        let looked = sys::clock_ns();
+        let next = first + n * PERIOD;
+        ensure!(
+            !level || looked >= next,
+            "the take put the level down: it is up with the clock at {looked}, before the next deadline {next}"
+        );
         // the deadline moved to the next period of the grid, past the take
         let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
         ensure_eq!(rec.period, PERIOD, "the period");
@@ -1170,11 +1178,7 @@ fn a_periodic_timer_counts_missed_expiries() -> Outcome {
             0,
             "the deadline stayed on its grid"
         );
-        ensure_eq!(
-            rec.deadline,
-            first + n * PERIOD,
-            "and moved past the periods counted"
-        );
+        ensure_eq!(rec.deadline, next, "and moved past the periods counted");
         // it fires again, once, and the next take counts from there
         wait_signal(t, sig::SIGNALED, 2000, "the periodic timer fired again")?;
         let again = ok(sys::timer_take(t), "take again")?.a1;
@@ -1710,26 +1714,32 @@ fn a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time() -> Outcome {
     let r = (|| {
         nap(20)?; // (both are going: the spinner runs, the sleeper is in its wait)
         let step = 30_000_000;
+        // (the wall clock is read before the CPU time it is compared with: the spinner cannot run more than the wall time since, so the wall time
+        // between `started` and the firing is at least `step` however long this thread is stalled in between)
+        let started = sys::clock_ns();
         let (ds, dz) = (thread_cpu(spin)? + step, thread_cpu(sleep)? + step);
         let ts = cpu_timer(CLOCK_THREAD_CPU, spin, ds)?;
         let tz = cpu_timer(CLOCK_THREAD_CPU, sleep, dz)?;
+        // (the spinner runs on its own hart while this thread looks: a host stall of this one can let it reach `ds`, so the timer may be up if the
+        // spinner's CPU time read after the look has reached the deadline; it is not allowed to be up before)
+        let early = signalled(ts)?;
         ensure!(
-            !signalled(ts)? && !signalled(tz)?,
+            !early || thread_cpu(spin)? >= ds,
             "a deadline in the future fired in the call"
         );
-        let started = sys::clock_ns();
+        ensure!(
+            !signalled(tz)?,
+            "a sleeping thread's deadline fired in the call"
+        );
         wait_signal(ts, sig::SIGNALED, 20_000, "the spinning thread's timer")?;
         let (cpu, wall) = (thread_cpu(spin)?, sys::clock_ns() - started);
         ensure!(
             cpu >= ds,
             "the timer fired when the thread had run {cpu} ns, before its deadline {ds}"
         );
-        // (the lateness bound is checked in the kernel's own boot, at four harts; this is the gross figure under a loaded host)
-        ensure!(
-            cpu - ds <= 60_000_000,
-            "the timer fired when the thread had run {cpu} ns, {} ns after its deadline",
-            cpu - ds
-        );
+        // (no bound on how late: the spinner goes on running while this thread is stalled by the host before it reads, so the figure is not the
+        // timer's lateness; that is checked in the kernel's own boot, `cpu_timers_are_late_by_no_more_than_the_interrupt_latency`, with the
+        // host's pauses accounted for)
         ensure!(
             wall >= 25_000_000,
             "the timer fired {wall} ns of the wall clock after it was set, a thread that had to run for 30 ms"
@@ -32627,8 +32637,9 @@ fn shared_pi_owner_death() -> Outcome {
         0,
         "the peer takes the lock"
     );
-    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'U'), 300, 0])?;
+    // (t0 is read before the peer is told, so that a stall of this thread cannot make the delay shorter than it looks)
     let t0 = sys::clock_get();
+    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'U'), 300, 0])?;
     ensure_eq!(
         st(sys::futex_lock_pi_flags(
             w,
@@ -32639,7 +32650,7 @@ fn shared_pi_owner_death() -> Outcome {
         "the lock is handed over by the other process's unlock"
     );
     ensure!(
-        sys::clock_get() >= t0 + 200,
+        sys::clock_get() >= t0 + 250,
         "the lock was not held back until the unlock"
     );
     ensure_eq!(peer.reply(5000)?.0, 0, "the peer's unlock");
