@@ -1,5 +1,10 @@
-# The cases of the directories in `pts.pshared.list` that `ctest pts pshared` does not run, and why: `DIR/NAME` and the reason (a skip for "needs a feature the OS refuses
-# by design" only: OF5). Empty until the group is first run against the fetched suite: that run (`python3 scripts/posix_tests.py --pshared-write`, then the shell test)
-# names what has to be skipped, and writes `pts.pshared.expected`, the transcript the shell test then requires.
+# The cases of the directories in `pts.pshared.list` that `ctest pts pshared` does not run, and why: `DIR/NAME` and the reason. A skip is for a feature the OS refuses by design, or
+# (owner direction, 2026-12-04) `deferred: ` and the cause: a failure that is not about signals nor about OF5's own code (the incomplete C library, the runner), filed as one tidy item.
+# `python3 scripts/posix_tests.py --pshared-write` writes `pts.pshared.expected`, the transcript the shell test then requires.
 #
 # test        why
+sem_open/3-1 deferred: libc lacks setpwent/getpwent/endpwent (the test does not compile)
+sem_unlink/3-1 deferred: libc lacks setpwent/getpwent/endpwent (the test does not compile)
+sem_unlink/5-1 deferred: libc lacks pathconf and _PC_PATH_MAX/_PC_NAME_MAX (the test does not compile)
+sem_init/7-1 needs a limit the OS refuses by design: it tests the SEM_NSEMS_MAX-th sem_init, and sysconf(_SC_SEM_NSEMS_MAX) is -1 here (no limit: semaphores are caller memory), so the test ends UNTESTED; its output carries its own source path besides, which differs per build tree
+sem_unlink/2-2 deferred: the transcript is not comparable with a host's: a child execs /bin/ls and prints a listing of the working directory, which differs per host and interleaves with the case's output (the case itself passes on the OS); the group runner needs a way to hold a case's children's output apart

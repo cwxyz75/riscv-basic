@@ -560,6 +560,11 @@ static NAMED: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
 /// `/tmp/sem.NAME` for a semaphore `name` (`/NAME`, one slash, first, then at least one character), NUL terminated; the errno if the name is no good.
 fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
+    named_path_in(name, b"/tmp/sem.")
+}
+
+/// `prefix` and the name's part after its slash, NUL terminated (`named_path`'s rule, for another family of names).
+fn named_path_in(name: *const c_char, prefix: &[u8]) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     if name.is_null() {
         return Err(EINVAL);
     }
@@ -575,7 +580,7 @@ fn named_path(name: *const c_char) -> Result<(Vec<u8>, Vec<u8>), c_int> {
     if path.try_reserve(bytes.len() + 16).is_err() {
         return Err(ENOMEM);
     }
-    path.extend_from_slice(b"/tmp/sem.");
+    path.extend_from_slice(prefix);
     path.extend_from_slice(&bytes[1..]);
     path.push(0);
     Ok((path, bytes.to_vec()))
@@ -586,6 +591,39 @@ const O_CREAT: c_int = 0x40;
 const O_EXCL: c_int = 0x80;
 const PROT_RW: c_int = 3;
 const MAP_SHARED: c_int = 1;
+
+const O_TRUNC: c_int = 0x200;
+
+/// `shm_open(name, oflag, mode)`: a POSIX shared memory object is a file `/tmp/shm.NAME` (as a semaphore is `/tmp/sem.NAME`) (descriptors here are not close-on-exec at all: `open` ignores `O_CLOEXEC`); it is the file's pages
+/// that `mmap(MAP_SHARED)` of the descriptor shares, between processes that open the same name. `oflag` is `O_RDONLY` or `O_RDWR` with `O_CREAT`, `O_EXCL` and `O_TRUNC`
+/// (`EINVAL` for any other bit); the name is `/NAME` as for `sem_open`.
+#[no_mangle]
+pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uint) -> c_int {
+    let (path, _) = match named_path_in(name, b"/tmp/shm.") {
+        Ok(p) => p,
+        Err(e) => {
+            errno::set(e);
+            return -1;
+        }
+    };
+    if oflag & !(3 | O_CREAT | O_EXCL | O_TRUNC) != 0 || oflag & 3 == 3 || oflag & 3 == 1 {
+        errno::set(EINVAL);
+        return -1;
+    }
+    crate::fd::open(path.as_ptr() as *const c_char, oflag, mode as c_int)
+}
+
+/// `shm_unlink(name)`: remove the name; mappings and descriptors already made keep the object. `ENOENT` for a name nobody made.
+#[no_mangle]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    match named_path_in(name, b"/tmp/shm.") {
+        Ok((path, _)) => crate::fd::unlink(path.as_ptr() as *const c_char),
+        Err(e) => {
+            errno::set(e);
+            -1
+        }
+    }
+}
 
 /// `sem_open(name, oflag, mode, value)`: the last two only with `O_CREAT` (read here as plain arguments, which is how a variadic call passes them).
 #[no_mangle]
@@ -739,7 +777,8 @@ pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
     let (path, key) = match named_path(name) {
         Ok(p) => p,
         Err(e) => {
-            errno::set(e);
+            // (a name that cannot be a semaphore's names none: ENOENT, as glibc says it; the Open POSIX test `sem_unlink/4-1` passes a string of no name at all)
+            errno::set(if e == EINVAL { ENOENT } else { e });
             return -1;
         }
     };
