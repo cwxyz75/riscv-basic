@@ -1072,7 +1072,8 @@ struct SlotTable {
     /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
     /// must not hold a 27 KiB chunk).
     chunk: usize,
-    /// The family's tag (`Vmos::fam_tag`), kept here so that a lookup by id needs only the table (`Vmos::vmo_in`).
+    /// The family's tag (T305 B: the high 32 bits of every id the store makes; 0 for a store of every VMO), kept here so that a lookup by id needs only
+    /// the table (`Vmos::vmo_in`); the store's only copy (OD285 (12)).
     tag: u32,
     /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
     /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
@@ -1285,17 +1286,13 @@ pub struct Vmos {
     /// The thread whose fault or call this section runs (`set_logger`, by the holder of the families as it opens the section): the logger of what the
     /// section logs. 0 when nobody set it (the host tests, which then sync as thread 0).
     logger: u64,
-    /// This section logged an entry (`take_owed`): its logger owes a sync of this family.
-    logged: bool,
-    /// A fault of this section took translations away from its own space (`AddressSpace::take_replaced` is owed, MM8): its thread flushes them before it
-    /// runs on (`take_owed`).
-    replaced: bool,
-    /// The logger has no room to remember one more family (`refuse_logging`): a change that would be logged is refused with `FaultError::NoMemory`,
-    /// as when the log itself has no room (KT9).
-    log_refused: bool,
-    /// Copy walks under way in this family (`copy_sync_begin` to `copy_sync_end`): their entries are out of the log, but not every space has been
-    /// visited, so a takeover still waits and the family is not empty (OD285 (10)).
-    syncing: u32,
+    /// The copy sync's state of this store, in one word so that the store's record stays within its size class (OD285 (12)): the flags `OWE_LOGGED`
+    /// (this section logged an entry: its logger owes a sync of this family, `take_owed`), `OWE_REPLACED` (a fault of this section took translations
+    /// away from its own space, MM8: its thread flushes them before it runs on), `OWE_REFUSED` (the logger has no room to remember one more family,
+    /// `refuse_logging`: a change that would be logged is refused with `FaultError::NoMemory`, as when the log has no room, KT9), and above
+    /// `SYNCING_SHIFT` the copy walks under way in this family (`copy_sync_begin` to `copy_sync_end`: their entries are out of the log but not every
+    /// space has been visited, so a takeover still waits and the family is not empty, OD285 (10)).
+    copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
     /// The zero frame was made by `ensure_zero` (the kernel, at boot): it stays when the last VMO goes. A lazily made one goes with it.
@@ -1307,21 +1304,18 @@ pub struct Vmos {
     notices_due: u32,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
-    rc_slot: usize,
+    /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
+    rc_slot: u32,
     rc_page: u64,
     /// A clean page of a pager's VMO of this family may be there for the reclaim sweep (T321): set when pages are supplied or cleaned and while a sweep
     /// still finds clean pages; the holder of the families keeps the family on a list while it is set (`vmofam`'s reclaim list, as the copy log's).
     reclaim_due: bool,
     /// The swap-out sweep's place (T324): as `rc_slot`, `rc_page`, over the anonymous pages of the family's plain VMOs.
-    sw_slot: usize,
+    sw_slot: u32,
     sw_page: u64,
     /// A resident anonymous page of this family may be there for the swap-out sweep (T324): set when a frame is made for a page (`page_make`) or read back,
     /// and while a sweep still finds some; the holder of the families keeps the family on a list while it is set, as `reclaim_due`'s.
     swap_due: bool,
-    /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
-    /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
-    /// each), and leaves the kernel's flags (`DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
-    fam_tag: u32,
     /// What the holder of the families gave this one to find it again with no lookup (the kernel: its lock's address); every region that maps one of
     /// its VMOs keeps it (`AddressSpace::family_key_at`). 0 in a store of every VMO.
     fam_key: u64,
@@ -1344,6 +1338,12 @@ struct SubtreeNext {
 /// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
+
+/// `Vmos::copy_state`'s flags and the shift of its count of walks under way.
+const OWE_LOGGED: u32 = 1;
+const OWE_REPLACED: u32 = 2;
+const OWE_REFUSED: u32 = 4;
+const SYNCING_SHIFT: u32 = 3;
 
 /// One entry of a family's copy log (T335 (5), OD285): pages `first .. first + count` of VMO `node` became visible or were replaced (MM8), so a
 /// translation of them in `node` or a node below it may show older contents; thread `tid` logged it and is the one that syncs it.
@@ -1459,7 +1459,6 @@ impl Vmos {
             },
             zero,
             zero_pinned: zero.is_some(),
-            fam_tag: tag,
             fam_key: key,
             ..Vmos::default()
         }
@@ -1467,7 +1466,7 @@ impl Vmos {
 
     /// The tag of this family's store (0: a store of every VMO).
     pub fn family_tag(&self) -> u32 {
-        self.fam_tag
+        self.slots.tag
     }
 
     /// The key the holder gave this family (`new_family`).
@@ -1482,14 +1481,14 @@ impl Vmos {
 
     /// Is this store a single family's (it leaves the kernel's flags alone)?
     fn is_family(&self) -> bool {
-        self.fam_tag != 0
+        self.slots.tag != 0
     }
 
     /// The id of the VMO in slot `i` at generation `gen`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < FAMILY_MAX_VMOS in a family (reserve_n refuses more), < 2^32 otherwise; gen <= FAMILY_GEN_MAX in a family
     fn id_at(&self, i: usize, gen: u32) -> u64 {
         if self.is_family() {
-            (u64::from(self.fam_tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
+            (u64::from(self.slots.tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
         } else {
             (u64::from(gen) << 32) | (i as u64 + 1)
         }
@@ -2376,7 +2375,7 @@ impl Vmos {
         }
         self.dma_pages += pages;
         Ok(DmaBuild {
-            fam: self.fam_tag,
+            fam: self.slots.tag,
             job,
             pages,
             leaf_bytes,
@@ -2915,11 +2914,12 @@ impl Vmos {
         nonpaged: &mut dyn FnMut(JobId) -> bool,
     ) -> Option<ReclaimPick> {
         let n = self.slots.len();
-        let (mut i, mut page) = if anon {
+        let (at, mut page) = if anon {
             (self.sw_slot, self.sw_page)
         } else {
             (self.rc_slot, self.rc_page)
         };
+        let mut i = usize::try_from(at).unwrap_or(0);
         for _ in 0..=n {
             if i >= n {
                 i = 0;
@@ -2942,11 +2942,13 @@ impl Vmos {
                 if let Some(sc) =
                     Self::vmo_in(&mut self.slots, id).and_then(|v| v.committed.reclaim_scan(page))
                 {
+                    // (a slot index fits 32 bits, as the id that carries it: `id_at`)
+                    let at = u32::try_from(i).unwrap_or(0);
                     if anon {
-                        (self.sw_slot, self.sw_page) = (i, sc.next);
+                        (self.sw_slot, self.sw_page) = (at, sc.next);
                         self.swap_due = true;
                     } else {
-                        (self.rc_slot, self.rc_page) = (i, sc.next);
+                        (self.rc_slot, self.rc_page) = (at, sc.next);
                         self.reclaim_due = true;
                     }
                     return Some(ReclaimPick {
@@ -4367,27 +4369,29 @@ impl Vmos {
     /// as it opens a section; a section nobody sets it for logs as thread 0.
     pub fn set_logger(&mut self, tid: u64) {
         self.logger = tid;
-        self.log_refused = false;
+        self.copy_state &= !OWE_REFUSED;
     }
 
     /// The logger cannot remember this family (it has no room for one more, OD285 (3)): until the next `set_logger`, a change that would be logged is
     /// refused with `FaultError::NoMemory` (nothing taken), as one is when the log has no room.
     pub fn refuse_logging(&mut self) {
-        self.log_refused = true;
+        self.copy_state |= OWE_REFUSED;
     }
 
     /// What this section left its logger owing, since the last call: (an entry was logged in this family, a fault took translations away from its own
     /// space). The holder of the families reads it as the section ends and keeps it with the thread (`cowsync::Owed`).
     pub fn take_owed(&mut self) -> (bool, bool) {
-        (
-            core::mem::take(&mut self.logged),
-            core::mem::take(&mut self.replaced),
-        )
+        let owed = (
+            self.copy_state & OWE_LOGGED != 0,
+            self.copy_state & OWE_REPLACED != 0,
+        );
+        self.copy_state &= !(OWE_LOGGED | OWE_REPLACED);
+        owed
     }
 
     /// A fault of this section took translations away from its space (`take_owed`).
     fn note_replaced(&mut self) {
-        self.replaced = true;
+        self.copy_state |= OWE_REPLACED;
     }
 
     /// Take one of thread `tid`'s entries out of the log, `(node, first, count)`; `None` when it has none left. Another thread's entries stay for it.
@@ -4403,20 +4407,29 @@ impl Vmos {
     pub fn copy_sync_begin(&mut self, tid: u64) -> Option<crate::mapwalk::MapperWalk> {
         let (node, first, count) = self.take_copy_of(tid)?;
         // (until `copy_sync_end`: the walk is under way, and the family keeps a pending invalidation)
-        self.syncing = self.syncing.saturating_add(1);
+        if self.syncing() < u32::MAX >> SYNCING_SHIFT {
+            self.copy_state = self.copy_state.saturating_add(1 << SYNCING_SHIFT);
+        }
         Some(crate::mapwalk::MapperWalk::new(self, node, first, count))
     }
 
     /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
     pub fn copy_sync_end(&mut self) {
-        debug_assert!(self.syncing > 0, "a copy walk ends that began");
-        self.syncing = self.syncing.saturating_sub(1);
+        debug_assert!(self.syncing() > 0, "a copy walk ends that began");
+        if self.syncing() > 0 {
+            self.copy_state = self.copy_state.saturating_sub(1 << SYNCING_SHIFT);
+        }
     }
 
     /// Is a copy invalidation pending in this family: an entry in the log, or one taken whose walk is under way (a space it has not reached may
     /// still read the frame the copy replaced). A takeover waits for neither (COW1, OD285 (10)).
     fn copies_pending(&self) -> bool {
-        !self.copy_log.is_empty() || self.syncing > 0
+        !self.copy_log.is_empty() || self.syncing() > 0
+    }
+
+    /// The copy walks under way in this family (`copy_state`).
+    fn syncing(&self) -> u32 {
+        self.copy_state >> SYNCING_SHIFT
     }
 
     /// The entries of the copy log (a model test reads who logged what).
@@ -6307,7 +6320,7 @@ impl Vmos {
                 count: 1,
             }),
         }
-        self.logged = true;
+        self.copy_state |= OWE_LOGGED;
     }
 
     /// The second half of `page_for`: a new frame for `page` of VMO `id` (its page is paid for already), zeroed or a copy of the inherited frame
@@ -6343,7 +6356,7 @@ impl Vmos {
             vmo.refs > 1 || !vmo.children.is_empty()
         };
         // (OD285 (3): a logger that cannot remember this family is refused before anything is taken, as for no room in the log)
-        if stale_possible && self.log_refused {
+        if stale_possible && self.copy_state & OWE_REFUSED != 0 {
             return Err(FaultError::NoMemory);
         }
         let pfn = vmo.new_page(mm, jobs, page)?;
