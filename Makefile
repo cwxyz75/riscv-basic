@@ -158,6 +158,16 @@ os-models:
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-binder-wake was not caught by port_concurrency'; exit 1; fi
+	# OF4's negative controls: a shared key that includes the process, a requeue that loses a sleeper, a bitset wake that ignores the bits (the model), a requeue that detaches under one lock and attaches under the other, a give-up that looks under the old key only, an end of process that sweeps the buckets once (loom and shuttle: they must be caught by the interleavings)
+	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@if cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi >/dev/null 2>&1; then echo 'fault-iommu-msi-basic was not caught by iodomain_vectors_model'; exit 1; fi
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --target-dir target/loom
@@ -166,11 +176,11 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle

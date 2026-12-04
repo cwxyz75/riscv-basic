@@ -26,6 +26,7 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::aspace::{Access, AddressSpace};
 use kcore::elf;
+use kcore::futex::Key;
 use kcore::handle::HandleTable;
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, ReadError};

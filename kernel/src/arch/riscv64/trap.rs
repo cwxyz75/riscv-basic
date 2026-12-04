@@ -464,7 +464,15 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
 fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
     use abi::syscall as nr;
     let n = frame.arg(17) as usize;
+    // (OF4: a SHARED futex needs the word's mapping and its VMO, which the full path looks at: the flags word is `a3` of a wait and `a2` of a wake)
+    let shared = match n {
+        nr::FUTEX_WAIT => frame.arg(13),
+        nr::FUTEX_WAKE => frame.arg(12),
+        _ => 0,
+    } & abi::futex_flags::SHARED
+        != 0;
     if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
+        || shared
         || !crate::fp::light_save(frame)
         || !crate::user::user_return_is_quiet()
         || !crate::user::call_from_library(frame.pc())

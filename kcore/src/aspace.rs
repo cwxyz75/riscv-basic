@@ -210,6 +210,17 @@ pub enum ProtectError {
     Block,
 }
 
+/// The mapping a futex word lies in (`AddressSpace::futex_region`, OF4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FutexMap {
+    pub vmo: u64,
+    /// The key of the VMO's family (`Region::fam`): the section that holds the VMO is found by it.
+    pub fam: u64,
+    pub vmo_page: u64,
+    pub start: u64,
+    pub perms: Perms,
+}
+
 /// A region as `process_map_info` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionInfo {
@@ -3293,6 +3304,16 @@ impl Vmos {
         self.vmo(id).is_some_and(|v| v.parent.is_some())
     }
 
+    /// Is every page of the VMO always held in a frame **of its own**, whatever happens in its family (OF4)? A VMO that inherits pages, that has had a
+    /// parent, that has children or is a hidden node can have a write replace a page's frame (a copy-on-write), and a frame under a word can be the
+    /// shared zero frame: a shared futex does not name a word on such a page, because the word a sleeper compared and the word a waker stores to
+    /// could be two frames.
+    pub fn futex_stable(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| {
+            v.parent.is_none() && v.children.is_empty() && !v.had_parent && !v.hidden
+        })
+    }
+
     /// Does the VMO have children (PRIVATE children under it, or the children of a SNAPSHOT are under its hidden node, not it)?
     pub fn has_children(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| !v.children.is_empty())
@@ -6283,6 +6304,47 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn family_at(&self, va: u64) -> Option<(u64, u64)> {
         let (&start, r) = self.regions.range(..=va).next_back()?;
         (va < start + r.pages * PAGE_SIZE).then_some((r.vmo, r.fam))
+    }
+
+    /// The mapping a futex word at `va` lies in (OF4): the VMO, its family's key, the first page of it the region maps, the region's start and what the region
+    /// allows. `None` when no region covers `va` (or the region is being unmapped).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
+    pub fn futex_region(&self, va: u64) -> Option<FutexMap> {
+        let (&start, r) = self.regions.range(..=va).next_back()?;
+        (va < start + r.pages * PAGE_SIZE && !r.dying).then_some(FutexMap {
+            vmo: r.vmo,
+            fam: r.fam,
+            vmo_page: r.vmo_page,
+            start,
+            perms: r.perms,
+        })
+    }
+
+    /// Does this space have a **writable** mapping of byte `offset` of VMO `vmo`? (The owner of a shared PI futex is a thread of a process that has: the
+    /// word is a lock both processes write, and a thread that holds no such mapping is not lent a priority by it, OF4.)
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages and the VMO's offsets were checked when it was inserted
+    pub fn maps_writable(&self, vmo: u64, offset: u64) -> bool {
+        self.regions.values().any(|r| {
+            r.vmo == vmo
+                && !r.dying
+                && r.perms.write
+                && offset >= r.vmo_page * PAGE_SIZE
+                && offset < (r.vmo_page + r.pages) * PAGE_SIZE
+        })
+    }
+
+    /// The address in this space of byte `offset` of VMO `vmo`, in a region that maps it **writable** (the word of a shared PI futex whose owner has
+    /// died, found in a space that still maps it).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `maps_writable`; the address is inside the region
+    pub fn address_of_writable(&self, vmo: u64, offset: u64) -> Option<u64> {
+        self.regions.iter().find_map(|(&start, r)| {
+            (r.vmo == vmo
+                && !r.dying
+                && r.perms.write
+                && offset >= r.vmo_page * PAGE_SIZE
+                && offset < (r.vmo_page + r.pages) * PAGE_SIZE)
+                .then(|| start + (offset - r.vmo_page * PAGE_SIZE))
+        })
     }
 
     /// The permissions of the region covering `va`, if there is one (mapped yet or not).

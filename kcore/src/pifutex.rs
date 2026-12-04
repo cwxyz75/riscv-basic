@@ -26,8 +26,9 @@ pub const OWNER_MASK: u32 = (1 << 30) - 1;
 pub const OWNER_DIED: u32 = 1 << 30;
 pub const WAITERS: u32 = 1 << 31;
 
-/// A PI futex: a process and an address in its address space (the same key as the plain futexes).
-pub type Key = (u64, u64);
+/// A PI futex: a private one (a process and an address in its address space) or a shared one (a VMO and an offset): the same key as the plain futexes
+/// (OF4).
+pub type Key = crate::futex::Key;
 
 /// The 32-bit lock word in user memory, as the kernel reaches it (a physical address with one atomic load and compare-and-swap).
 pub trait Word {
@@ -184,12 +185,13 @@ impl PiFutexes {
         &mut self,
         d: &mut Donations,
         w: &W,
-        key: Key,
+        key: impl Into<Key>,
         me: Tid,
         live: impl Fn(Tid) -> bool,
         wait: bool,
         sink: Sink<'_>,
     ) -> Result<Lock, PiError> {
+        let key = key.into();
         if !fits(me) {
             return Err(PiError::NoId);
         }
@@ -290,10 +292,11 @@ impl PiFutexes {
         &mut self,
         d: &mut Donations,
         w: &W,
-        key: Key,
+        key: impl Into<Key>,
         me: Tid,
         sink: Sink<'_>,
     ) -> Result<Unlock, PiError> {
+        let key = key.into();
         if !fits(me) {
             return Err(PiError::NoId);
         }
@@ -403,10 +406,11 @@ impl PiFutexes {
         &mut self,
         d: &mut Donations,
         dead: Tid,
-        key: Key,
+        key: impl Into<Key>,
         word: Option<u32>,
         sink: Sink<'_>,
     ) -> bool {
+        let key = key.into();
         if self.recs.get(&key).is_none_or(|r| r.owner != dead) {
             return false;
         }

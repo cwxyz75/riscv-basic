@@ -1204,6 +1204,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "futex_wake"
         | "futex_lock_pi"
         | "futex_unlock_pi"
+        | "futex_requeue"
         | "swap_attach"
         | "swap_done"
         | "job_set_nonpaged"

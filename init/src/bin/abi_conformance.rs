@@ -280,6 +280,7 @@ fn run(lib: &Lib, r: &mut Report) {
     memory(lib, r);
     channels(lib, r);
     ports(lib, r);
+    futexes(lib, r);
     events(lib, r);
     timers(lib, r);
     rights(lib, r);
@@ -556,6 +557,84 @@ fn ports(lib: &Lib, r: &mut Report) {
         );
         lib.call("sys_handle_close", [c.a1, 0, 0, 0, 0, 0]);
         lib.call("sys_handle_close", [c.a2, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// OF4: the futex calls take a flags word through the library (ABI 20): a bit not defined is INVALID_ARGS (it was ignored before), `futex_requeue` is a call
+/// of the library, and a shared futex is a place in a VMO: a plain VMO takes the flag.
+fn futexes(lib: &Lib, r: &mut Report) {
+    static WORDS: [core::sync::atomic::AtomicU32; 2] = [
+        core::sync::atomic::AtomicU32::new(0),
+        core::sync::atomic::AtomicU32::new(0),
+    ];
+    let a = WORDS[0].as_ptr() as usize;
+    let b = WORDS[1].as_ptr() as usize;
+    let invalid = Status::InvalidArgs.code();
+    r.expect(
+        lib,
+        lib.call("sys_futex_wait", [a, 0, 0, 4, 0, 0]).status == invalid,
+        "futex_wait: a flag bit not defined is INVALID_ARGS",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_futex_wake", [a, 1, 4, 0, 0, 0]).status == invalid,
+        "futex_wake: a flag bit not defined is INVALID_ARGS",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_futex_wait", [a, 0, 0, 2, 0, 0]).status == invalid,
+        "futex_wait: BITSET with a bitset of 0 is INVALID_ARGS",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_futex_requeue", [a, a, 1, 1, 0, 0]).status == invalid,
+        "futex_requeue: one futex twice is INVALID_ARGS",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_futex_requeue", [a, b, 1, 1, 1, 0]).status == Status::ShouldWait.code(),
+        "futex_requeue: a word that differs is SHOULD_WAIT",
+    );
+    let q = lib.call("sys_futex_requeue", [a, b, 1, 1, 0, 0]);
+    r.expect(
+        lib,
+        q.status == 0 && q.a1 == 0 && q.a2 == 0,
+        "futex_requeue with nobody asleep is (0, 0)",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_futex_requeue", [a, b, 1, 1, 0, 2]).status == invalid,
+        "futex_requeue: a requeue has no bitset",
+    );
+    // a plain VMO takes the SHARED flag, and a poll of an equal word is TIMED_OUT as the private one
+    let v = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]);
+    let me = lib.call("sys_process_self", [0; 6]);
+    if v.status == 0 && me.status == 0 {
+        let m = lib.call(
+            "sys_process_map",
+            [
+                me.a1,
+                v.a1,
+                0,
+                0,
+                4096,
+                3 | abi::map_flags::ANYWHERE as usize,
+            ],
+        );
+        if m.status == 0 {
+            r.expect(
+                lib,
+                lib.call("sys_futex_wait", [m.a1, 0, 0, 1, 0, 0]).status == Status::TimedOut.code(),
+                "futex_wait with SHARED on a plain VMO",
+            );
+            r.expect(
+                lib,
+                lib.call("sys_futex_wake", [m.a1, 1, 1, 0, 0, 0]).status == 0,
+                "futex_wake with SHARED on a writable mapping",
+            );
+            lib.call("sys_process_unmap", [me.a1, m.a1, 0, 0, 0, 0]);
+        }
+        lib.call("sys_handle_close", [v.a1, 0, 0, 0, 0, 0]);
     }
 }
 

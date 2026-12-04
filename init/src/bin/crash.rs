@@ -827,6 +827,10 @@ pub fn app_main() -> i32 {
         145 => return ran_on_fences_only_the_harts_the_space_ran_on(),
         // T16: a client that maps a file's VMO (memfsd's `GetVmo`) and loads and stores through the mapping on command
         146 => return file_mapper(),
+        // OF4: a second process that maps a VMO its parent hands it and runs shared futex calls on command
+        149 => return futex_peer(),
+        // OF4: a clone of a parent's region (`process_clone_region` SHARE, a forked child's MAP_SHARED mapping) sleeps on a shared futex in it
+        150 => return cloned_futex_waiter(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -2876,6 +2880,112 @@ fn cloned_signaller() -> i32 {
         0 => 0,
         s => 10 - s,
     }
+}
+
+/// OF4: the second process of the shared futex tests. The parent sends one message on the bootstrap channel, one byte of mapping permissions (3 read-write, 1
+/// read-only) and a VMO handle; the child maps it, answers `[1]`, and then runs one **32-byte command** at a time, answering each with **12 bytes**
+/// (`status: i32, a1: u32, a2: u32`). A command is `op: u8` at 0, `flags: u32` at 4 (the futex flags word), and the u32s `o1` at 8, `o2` at 12, `a` at 16, `b` at 20,
+/// `c` at 24 (offsets are byte offsets into the mapping):
+/// `b'W'` `futex_wait(o1, expected a, relative timeout b ms (0: poll), flags, bitset c)`; `b'K'` `futex_wake(o1, count a, flags, bitset c)` (a1 is the count);
+/// `b'Q'` `futex_requeue(o1, o2, wake a, requeue b, expected c, flags)` (a1 woken, a2 moved); `b'L'` `futex_lock_pi(o1, relative timeout b ms, flags)`;
+/// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
+/// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`). The process ends when the channel closes or a command is not one of these.
+fn futex_peer() -> i32 {
+    static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+        return 1;
+    }
+    let (mut b, mut got) = ([0u8; 4], [0u64; 1]);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 4, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let v = got[0];
+    let size = rt::sys::vmo_size(v).a1 as u64;
+    let me = rt::sys::process_self().a1 as u64;
+    let m = rt::sys::process_map_anywhere(me, v, 0, size, u64::from(b[0]));
+    if m.status != 0 {
+        return 2;
+    }
+    let base = m.a1 as u64;
+    rt::sys::channel_write(rt::BOOTSTRAP, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+    let word = |off: u32| (base + u64::from(off)) as *const u32;
+    loop {
+        if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
+            return 0;
+        }
+        let mut c = [0u8; 32];
+        let r = rt::sys::channel_read(rt::BOOTSTRAP, c.as_mut_ptr(), 32, core::ptr::null_mut(), 0);
+        if r.status != 0 {
+            return 0;
+        }
+        let f = |at: usize| u32::from_le_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]]);
+        let (flags, o1, o2, a, bb, cc) = (u64::from(f(4)), f(8), f(12), f(16), f(20), f(24));
+        let after = |ms: u32| {
+            if ms == 0 {
+                0
+            } else {
+                rt::sys::clock_get() + u64::from(ms)
+            }
+        };
+        let (status, a1, a2) = match c[0] {
+            b'W' => {
+                let r = rt::sys::futex_wait_ext(word(o1), a, after(bb), flags, cc);
+                (r.status, 0, 0)
+            }
+            b'K' => {
+                let r = rt::sys::futex_wake_ext(word(o1), a, flags, cc);
+                (r.status, r.a1 as u32, 0)
+            }
+            b'Q' => {
+                let r = rt::sys::futex_requeue(word(o1), word(o2), a, bb, cc, flags);
+                (r.status, r.a1 as u32, r.a2 as u32)
+            }
+            b'L' => {
+                let r = rt::sys::futex_lock_pi_flags(word(o1), after(bb), flags);
+                (r.status, 0, 0)
+            }
+            b'U' => (rt::sys::futex_unlock_pi_flags(word(o1), flags).status, 0, 0),
+            b'T' => {
+                // SAFETY: inside the mapping the test sized for it (a read-only mapping faults, which the test would see as the process ending).
+                unsafe { core::ptr::write_volatile(word(o1) as *mut u32, a) };
+                (0, 0, 0)
+            }
+            b'G' => {
+                // SAFETY: as above.
+                (0, unsafe { core::ptr::read_volatile(word(o1)) }, 0)
+            }
+            b'D' => {
+                // (a sleep on a word nobody wakes: the wait ends by its deadline)
+                rt::sys::futex_wait(NEVER.as_ptr(), 0, rt::sys::clock_get() + u64::from(bb));
+                if a == u32::from(b'X') {
+                    return 0;
+                }
+                (rt::sys::futex_unlock_pi_flags(word(o1), flags).status, 0, 0)
+            }
+            _ => return 3,
+        };
+        let mut reply = [0u8; 12];
+        reply[0..4].copy_from_slice(&status.to_le_bytes());
+        reply[4..8].copy_from_slice(&a1.to_le_bytes());
+        reply[8..12].copy_from_slice(&a2.to_le_bytes());
+        rt::sys::channel_write(rt::BOOTSTRAP, reply.as_ptr(), 12, core::ptr::null(), 0);
+    }
+}
+
+/// OF4: the child of `process_clone_region` (SHARE), started with NO_BOOTSTRAP. The parent put the address of the cloned region in the page at `STACK_ARENA_END`;
+/// the child sleeps on the shared futex at that address plus 64 (up to ten seconds) and ends with the call's status (0: woken by the parent's wake).
+fn cloned_futex_waiter() -> i32 {
+    // SAFETY: the parent mapped one readable page there before it started this process (the test says so, and a missing page ends the process).
+    let at = unsafe { core::ptr::read_volatile(rt::abi::user::STACK_ARENA_END as *const u64) };
+    let r = rt::sys::futex_wait_ext(
+        (at + 64) as *const u32,
+        0,
+        rt::sys::clock_get() + 10_000,
+        rt::abi::futex_flags::SHARED,
+        0,
+    );
+    r.status
 }
 
 fn file_mapper() -> i32 {

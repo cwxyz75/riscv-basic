@@ -1024,8 +1024,8 @@ enum QuietEnter {
     Fallback,
     /// The call is complete (a poll, or the word differs): the status to report.
     Done(abi::status::Status),
-    /// The thread is queued: sleep.
-    Sleep(ksys::FutexWord),
+    /// The thread is queued: sleep (the futex, the mark a requeue is found by, and the deadline).
+    Sleep(Key, u64, u64),
 }
 
 /// The first half of `futex_wait_quiet`, in a frame of its own (the memory-lock guards would push the caller over the stack budget): translate, compare
@@ -1037,7 +1037,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, a)
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1054,7 +1054,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     // (the enqueue under the held `AS`, the memory locks let go: `FUTEX` is before them)
     match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, pid, who, &w) {
         ksys::FutexCheck::Done(status) => QuietEnter::Done(status),
-        ksys::FutexCheck::Sleep => QuietEnter::Sleep(w),
+        ksys::FutexCheck::Sleep { key, mark } => QuietEnter::Sleep(key, mark, w.deadline),
     }
 }
 
@@ -1106,18 +1106,18 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             reply(frame, fail(status));
             return true;
         }
-        QuietEnter::Sleep(w) => w,
+        QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
-    let key = (pid, w.addr);
+    let (key, mark, deadline) = w;
     thread::wait_deadline_futex_quiet(
         || {
             ATTENTION.load(Ordering::SeqCst) != seen
                 || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
-                || !futex_table().contains(key, who)
+                || !futex_table().still_queued(key, mark, who)
         },
-        w.deadline,
+        deadline,
     );
-    if futex_table().forget(key, who) {
+    if futex_table().leave(key, mark, who) {
         // still queued: the deadline or an event ended the wait, and nothing was reported: the full path does the call again
         return false;
     }
@@ -1704,6 +1704,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
+        nr::FUTEX_REQUEUE => futex_requeue(a),
+        nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
             // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
             let pid = locked_state(|s| caller_pid(s).unwrap_or(0));

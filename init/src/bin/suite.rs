@@ -31436,6 +31436,633 @@ fn pi_futex_argument_errors() -> Outcome {
     Ok(())
 }
 
+// ---- OF4: shared futexes, requeue, bitsets, shared PI ----
+
+const FUTEX_SHARED: u64 = rt::abi::futex_flags::SHARED;
+const FUTEX_BITSET: u64 = rt::abi::futex_flags::BITSET;
+
+/// The second process of the shared futex tests (`crash` mode 149): it maps a VMO and runs futex calls on command.
+struct FPeer {
+    proc: u64,
+    ch: u64,
+}
+
+fn start_fpeer(vmo: u64, prot: u8) -> Result<FPeer, Detail> {
+    let (proc, ch) = launch(149)?;
+    let d = ok(
+        sys::handle_duplicate(vmo, Rights::SAME.0),
+        "duplicate the VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::channel_write(ch, [prot].as_ptr(), 1, &d, 1)),
+        Some(S::Ok),
+        "send the peer its VMO"
+    );
+    wait_signal(ch, sig::READABLE, 3000, "the peer maps the VMO")?;
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::channel_read(
+            ch,
+            b.as_mut_ptr(),
+            1,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "the peer's answer"
+    );
+    Ok(FPeer { proc, ch })
+}
+
+impl FPeer {
+    /// Send one command (see `futex_peer`): `(op, flags, o1, o2, a, b, c)`.
+    fn send(&self, op: u8, flags: u64, f: [u32; 5]) -> Outcome {
+        let mut c = [0u8; 32];
+        c[0] = op;
+        c[4..8].copy_from_slice(&(flags as u32).to_le_bytes());
+        for (i, v) in f.iter().enumerate() {
+            c[8 + 4 * i..12 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                32,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the peer a command"
+        );
+        Ok(())
+    }
+
+    fn has_reply(&self) -> bool {
+        sys::object_signals(self.ch).a1 as u32 & sig::READABLE != 0
+    }
+
+    /// The peer's answer `(status, a1, a2)`, waited for up to `ticks`.
+    fn reply(&self, ticks: u64) -> Result<(i32, u32, u32), Detail> {
+        wait_signal(self.ch, sig::READABLE, ticks, "the peer answers")?;
+        let mut r = [0u8; 12];
+        ensure_eq!(
+            st(sys::channel_read(
+                self.ch,
+                r.as_mut_ptr(),
+                12,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::Ok),
+            "read the peer's answer"
+        );
+        let w = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        Ok((w(0) as i32, w(4), w(8)))
+    }
+
+    fn call(&self, op: u8, flags: u64, f: [u32; 5]) -> Result<(i32, u32, u32), Detail> {
+        self.send(op, flags, f)?;
+        self.reply(5000)
+    }
+
+    fn end(self) {
+        sys::process_kill(self.proc, 0);
+        let _ = wait_ended(self.proc, 5000);
+        sys::handle_close(self.ch);
+        sys::handle_close(self.proc);
+    }
+}
+
+/// A page of a fresh VMO mapped read-write here: `(vmo, base)`.
+fn shared_page() -> Result<(u64, u64), Detail> {
+    let v = vmo(1)?;
+    let base = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | PF_W),
+        "map the page",
+    )?
+    .a1 as u64;
+    Ok((v, base))
+}
+
+/// OF4 (OD151): two processes that map one VMO (at different addresses) sleep and wake on one word through the SHARED flag, and nothing else is the same
+/// futex: a private wake of the same address does not reach the sleeper, a wake from a mapping that is not writable is refused, a bitset names its sleepers.
+fn shared_futex_wakes_across_processes() -> Outcome {
+    let (v, base) = shared_page()?;
+    let w = (base + 64) as *const u32;
+    let peer = start_fpeer(v, 3)?;
+    // a sleep in the other process, on the word at offset 64 of the VMO
+    peer.send(b'W', FUTEX_SHARED, [64, 0, 0, 10_000, 0])?;
+    for _ in 0..5 {
+        let r = sys::futex_wake(w, 1);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 0),
+            "a private wake of the same address is another futex"
+        );
+        nap(2)?;
+    }
+    ensure!(!peer.has_reply(), "a private wake woke the shared sleeper");
+    // a reader of the VMO may sleep on it but not wake it
+    let ro = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "map it read-only",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::futex_wake_ext(
+            (ro + 64) as *const u32,
+            1,
+            FUTEX_SHARED,
+            0
+        )),
+        Some(S::AccessDenied),
+        "a shared wake through a read-only mapping"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(0x10 as *const u32, 1, FUTEX_SHARED, 0)),
+        Some(S::InvalidArgs),
+        "a shared wake of an address below user memory"
+    );
+    let mut woken = 0;
+    for _ in 0..3000 {
+        let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0);
+        ensure_eq!(r.status, 0, "the shared wake");
+        woken += r.a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(
+        woken,
+        1,
+        "the shared wake found the other process's sleeper"
+    );
+    ensure_eq!(
+        peer.reply(5000)?.0,
+        0,
+        "the sleeper was woken, not timed out"
+    );
+    // the other way: this process sleeps (here, with a deadline that ends it) while the peer wakes by its own address, which differs from ours
+    let r = sys::futex_wait_ext(w, 0, sys::clock_get() + 30, FUTEX_SHARED, 0);
+    ensure_eq!(st(r), Some(S::TimedOut), "a shared wait that nobody wakes");
+    peer.send(b'K', FUTEX_SHARED, [64, 0, 1, 0, 0])?;
+    ensure_eq!(peer.reply(5000)?, (0, 0, 0), "the peer woke nobody");
+    // a bitset: the sleeper answers only to the bits it named
+    peer.send(b'W', FUTEX_SHARED | FUTEX_BITSET, [64, 0, 0, 10_000, 0b10])?;
+    for _ in 0..5 {
+        let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED | FUTEX_BITSET, 0b01);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 0),
+            "a wake that names no bit of the sleeper's"
+        );
+        nap(2)?;
+    }
+    ensure!(!peer.has_reply(), "a wake of another bit woke the sleeper");
+    let mut woken = 0;
+    for _ in 0..3000 {
+        woken += sys::futex_wake_ext(w, 1, FUTEX_SHARED | FUTEX_BITSET, 0b11).a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(woken, 1, "a wake that names a bit of the sleeper's");
+    ensure_eq!(peer.reply(5000)?.0, 0, "the bitset sleeper was woken");
+    peer.end();
+    sys::process_unmap(me()?, ro);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// OF4: a forked child's `MAP_SHARED` mapping (`process_clone_region` SHARE) is the parent's VMO, so the two sleep and wake on one shared futex through it.
+fn a_cloned_shared_region_shares_its_futex() -> Outcome {
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let (v, base) = shared_page()?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the child"))?;
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me()?,
+            t,
+            base,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "clone the shared region"
+    );
+    // the page the child reads the region's address from
+    let a = vmo(1)?;
+    ok(
+        sys::vmo_write(a, 0, base.to_le_bytes().as_ptr(), 8),
+        "write the address",
+    )?;
+    ok(
+        sys::process_map(t, a, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the child",
+    )?;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            150,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start the child"
+    );
+    let w = (base + 64) as *const u32;
+    let mut woken = 0;
+    for _ in 0..3000 {
+        woken += sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0).a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(woken, 1, "the shared wake found the child's sleeper");
+    wait_ended(t, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(t).a1 as i64,
+        0,
+        "the child was woken through its cloned mapping"
+    );
+    for h in [a, t, v] {
+        sys::handle_close(h);
+    }
+    sys::process_unmap(me()?, base);
+    Ok(())
+}
+
+/// OF4: the flag is refused on a mapping whose page a write can replace (BAD_STATE: a private or snapshot child of a VMO, and the VMO under them), a bit
+/// that is not defined is INVALID_ARGS, and a plain VMO is accepted.
+fn a_private_or_cow_mapping_refuses_the_shared_flag() -> Outcome {
+    let (v, base) = shared_page()?;
+    let me = me()?;
+    let w = (base + 64) as *const u32;
+    let wait =
+        |a: *const u32, flags: u64, bitset: u32| st(sys::futex_wait_ext(a, 0, 0, flags, bitset));
+    // a plain VMO of its own: a poll of an equal word is a time-out, as the private one's
+    ensure_eq!(
+        wait(w, FUTEX_SHARED, 0),
+        Some(S::TimedOut),
+        "a plain VMO takes the flag"
+    );
+    // flags that are not defined, and a bitset that is not
+    ensure_eq!(wait(w, 4, 0), Some(S::InvalidArgs), "an undefined flag bit");
+    ensure_eq!(
+        wait(w, FUTEX_BITSET, 0),
+        Some(S::InvalidArgs),
+        "a bitset of 0"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(w, 1, 8, 0)),
+        Some(S::InvalidArgs),
+        "wake: an undefined flag bit"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(w, 1, FUTEX_BITSET, 0)),
+        Some(S::InvalidArgs),
+        "wake: a bitset of 0"
+    );
+    ensure_eq!(
+        wait(w, 0, 0),
+        Some(S::TimedOut),
+        "without BITSET the bitset register is not looked at"
+    );
+    // each kind of child of the VMO, mapped here
+    for (flags, what) in [
+        (
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            "a PRIVATE child",
+        ),
+        (rt::abi::child_flags::SNAPSHOT, "a SNAPSHOT child"),
+    ] {
+        let c = ok(sys::vmo_create_child(v, 0, 4096, 0, flags), what)?.a1 as u64;
+        let at = ok(
+            sys::process_map_anywhere(me, c, 0, 4096, PF_R | PF_W),
+            "map the child",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            wait((at + 64) as *const u32, FUTEX_SHARED, 0),
+            Some(S::BadState),
+            "{what}: its page can be replaced by a write"
+        );
+        ensure_eq!(
+            st(sys::futex_wake_ext(
+                (at + 64) as *const u32,
+                1,
+                FUTEX_SHARED,
+                0
+            )),
+            Some(S::BadState),
+            "{what}: a shared wake"
+        );
+        ensure_eq!(
+            st(sys::futex_lock_pi_flags(
+                (at + 64) as *const u32,
+                0,
+                FUTEX_SHARED
+            )),
+            Some(S::BadState),
+            "{what}: a shared PI lock"
+        );
+        ensure_eq!(
+            st(sys::futex_requeue(
+                (at + 64) as *const u32,
+                (at + 128) as *const u32,
+                1,
+                1,
+                0,
+                FUTEX_SHARED
+            )),
+            Some(S::BadState),
+            "{what}: a shared requeue"
+        );
+        ensure_eq!(
+            wait((at + 64) as *const u32, 0, 0),
+            Some(S::TimedOut),
+            "{what}: a private futex in it is fine"
+        );
+        sys::process_unmap(me, at);
+        sys::handle_close(c);
+    }
+    // the VMO the children hang under is refused too (it has children, or a hidden node under it)
+    ensure_eq!(
+        wait(w, FUTEX_SHARED, 0),
+        Some(S::BadState),
+        "the source of a child: a write by it replaces a page"
+    );
+    sys::process_unmap(me, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+static RQ_A: AtomicU32 = AtomicU32::new(0);
+static RQ_B: AtomicU32 = AtomicU32::new(0);
+static RQ_RESULT: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+
+extern "C" fn rq_sleeper(arg: usize) -> ! {
+    let r = sys::futex_wait(RQ_A.as_ptr(), 0, sys::clock_get() + 10_000);
+    RQ_RESULT[arg % 4].store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(r.status)
+}
+
+/// OF4: `futex_requeue` wakes some sleepers of one word and moves others to a second, only while the first still holds the expected value, and a moved sleeper
+/// is woken by the second word; shared, the same across processes.
+fn requeue_moves_waiters() -> Outcome {
+    RQ_A.store(0, Ordering::SeqCst);
+    RQ_B.store(0, Ordering::SeqCst);
+    for r in &RQ_RESULT {
+        r.store(u32::MAX, Ordering::SeqCst);
+    }
+    let (a, b) = (RQ_A.as_ptr(), RQ_B.as_ptr());
+    let req = |wake: u32, requeue: u32, expected: u32, flags: u64| {
+        sys::futex_requeue(a, b, wake, requeue, expected, flags)
+    };
+    let mut threads = Vec::new();
+    for i in 0..4 {
+        threads.push(new_thread(rq_sleeper, i)?);
+    }
+    // the errors, each by itself
+    ensure_eq!(
+        st(req(1, 1, 1, 0)),
+        Some(S::ShouldWait),
+        "the word differs: nothing is done"
+    );
+    ensure_eq!(
+        st(sys::futex_requeue(a, a, 1, 1, 0, 0)),
+        Some(S::InvalidArgs),
+        "one futex twice"
+    );
+    ensure_eq!(
+        st(req(1, 1, 0, 4)),
+        Some(S::InvalidArgs),
+        "a flag bit not defined"
+    );
+    ensure_eq!(
+        st(req(1, 1, 0, FUTEX_BITSET)),
+        Some(S::InvalidArgs),
+        "a requeue has no bitset"
+    );
+    ensure_eq!(
+        st(sys::futex_requeue(a, 0x10 as *const u32, 1, 1, 0, 0)),
+        Some(S::InvalidArgs),
+        "the second word is not mapped"
+    );
+    // every sleeper to the second word (each is moved by the first call that finds it asleep), then one wake and two moves of the four back
+    let mut moved = 0;
+    for _ in 0..3000 {
+        let r = req(0, u32::MAX, 0, 0);
+        ensure_eq!(r.status, 0, "move them all");
+        moved += r.a2;
+        if moved == 4 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(moved, 4, "all four sleepers moved to the second word");
+    let back = sys::futex_requeue(b, a, 1, 2, 0, 0);
+    ensure_eq!(
+        (back.status, back.a1, back.a2),
+        (0, 1, 2),
+        "one woken, two moved, one left"
+    );
+    ensure_eq!(
+        sys::futex_wake(a, 10).a1,
+        2,
+        "the two moved back wake on the first word"
+    );
+    ensure_eq!(sys::futex_wake(a, 10).a1, 0, "and no more");
+    ensure_eq!(
+        sys::futex_wake(b, 10).a1,
+        1,
+        "the one left wakes on the second"
+    );
+    for &t in &threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+    }
+    ensure!(
+        RQ_RESULT.iter().all(|r| r.load(Ordering::SeqCst) == 0),
+        "every sleeper was woken, none timed out"
+    );
+    // a moved sleeper that gives up (its deadline) is found where it went: it leaves the table, and a later wake finds nobody
+    let t = new_thread(rq_sleeper, 0)?;
+    let mut moved = 0;
+    for _ in 0..3000 {
+        moved += req(0, 1, 0, 0).a2;
+        if moved == 1 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(moved, 1, "the sleeper moved");
+    sys::thread_interrupt(t);
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        RQ_RESULT[0].load(Ordering::SeqCst) as i32,
+        S::Interrupted.code(),
+        "the moved sleeper was interrupted"
+    );
+    ensure_eq!(
+        sys::futex_wake(b, 10).a1,
+        0,
+        "nobody is left on the second word"
+    );
+    // shared: the other process sleeps on offset 64, the parent moves it to offset 128 and wakes it there
+    let (v, base) = shared_page()?;
+    let peer = start_fpeer(v, 3)?;
+    let (w1, w2) = ((base + 64) as *const u32, (base + 128) as *const u32);
+    peer.send(b'W', FUTEX_SHARED, [64, 0, 0, 10_000, 0])?;
+    let mut moved = 0;
+    for _ in 0..3000 {
+        let r = sys::futex_requeue(w1, w2, 0, 1, 0, FUTEX_SHARED);
+        ensure_eq!(r.status, 0, "shared requeue");
+        moved += r.a2;
+        if moved == 1 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(
+        moved,
+        1,
+        "the other process's sleeper moved to the second word"
+    );
+    ensure_eq!(
+        sys::futex_wake_ext(w1, 1, FUTEX_SHARED, 0).a1,
+        0,
+        "it is not on the first any more"
+    );
+    ensure!(!peer.has_reply(), "the requeue did not wake it");
+    ensure_eq!(
+        sys::futex_wake_ext(w2, 1, FUTEX_SHARED, 0).a1,
+        1,
+        "the second word's wake finds it"
+    );
+    ensure_eq!(peer.reply(5000)?.0, 0, "the moved sleeper was woken");
+    // private and shared words are not mixed, and a reader's mapping may not requeue
+    ensure_eq!(
+        st(sys::futex_requeue(w1, w2, 1, 1, 0, 0)).map(|s| s != S::InvalidArgs),
+        Some(true),
+        "a private requeue of the same addresses is its own futexes"
+    );
+    let ro = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "map it read-only",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::futex_requeue(
+            (ro + 64) as *const u32,
+            (ro + 128) as *const u32,
+            1,
+            1,
+            0,
+            FUTEX_SHARED
+        )),
+        Some(S::AccessDenied),
+        "a shared requeue through a read-only mapping"
+    );
+    peer.end();
+    sys::process_unmap(me()?, ro);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// OF4: a shared PI futex works across processes: a lock held in another process is waited for (priority lent to its owner), handed over by the owner's
+/// unlock, and when the owner's process ends holding it the waiter gets BAD_STATE and the word says the owner died.
+fn shared_pi_owner_death() -> Outcome {
+    if let Some(r) = pi_ids_do_not_fit() {
+        return r;
+    }
+    let (v, base) = shared_page()?;
+    let w = (base + 128) as *const u32;
+    let peer = start_fpeer(v, 3)?;
+    // the peer takes the lock (in the kernel: the word is free), and unlocks it after a while: this lock waits for it and is handed it
+    ensure_eq!(
+        peer.call(b'L', FUTEX_SHARED, [128, 0, 0, 0, 0])?.0,
+        0,
+        "the peer takes the lock"
+    );
+    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'U'), 300, 0])?;
+    let t0 = sys::clock_get();
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::Ok),
+        "the lock is handed over by the other process's unlock"
+    );
+    ensure!(
+        sys::clock_get() >= t0 + 200,
+        "the lock was not held back until the unlock"
+    );
+    ensure_eq!(peer.reply(5000)?.0, 0, "the peer's unlock");
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(w, FUTEX_SHARED)),
+        Some(S::Ok),
+        "released by its new owner"
+    );
+    // the peer takes it again and ends without releasing it
+    ensure_eq!(
+        peer.call(b'L', FUTEX_SHARED, [128, 0, 0, 0, 0])?.0,
+        0,
+        "the peer takes it again"
+    );
+    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'X'), 300, 0])?;
+    let t0 = sys::clock_get();
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::BadState),
+        "the owner's process ended holding the lock: the waiter is told it died"
+    );
+    ensure!(
+        sys::clock_get() < t0 + 5_000,
+        "the waiter was left to its deadline, not woken by the owner's end"
+    );
+    // SAFETY: the page is mapped here read-write.
+    let word = unsafe { core::ptr::read_volatile(w) };
+    ensure!(
+        word & (1 << 30) != 0,
+        "the word does not say the owner died"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 100,
+            FUTEX_SHARED
+        )),
+        Some(S::BadState),
+        "a later lock finds it poisoned"
+    );
+    let _ = wait_ended(peer.proc, 5000);
+    peer.end();
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// SCHED-SMP-SPEC 4.5 (task 25): a real-time spinner on every hart does not hang the system. The job's budget (the root's: one whole window
 /// of CPU per 100 ms) is spent by the hogs within a fraction of each window and they are demoted to the top of the normal band until it ends, so
 /// a thread there (this one, at 31) keeps getting the CPU, and the real-time time the job is billed per window stays at its budget.
@@ -36625,6 +37252,11 @@ pub fn app_main() -> i32 {
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
         ("pi_futex_deadlock_is_refused", pi_futex_deadlock_is_refused),
         ("pi_futex_argument_errors", pi_futex_argument_errors),
+        ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
+        ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
+        ("a_private_or_cow_mapping_refuses_the_shared_flag", a_private_or_cow_mapping_refuses_the_shared_flag),
+        ("requeue_moves_waiters", requeue_moves_waiters),
+        ("shared_pi_owner_death", shared_pi_owner_death),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
         ("kill_a_futex_waiter", kill_a_futex_waiter),

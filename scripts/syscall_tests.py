@@ -60,8 +60,8 @@ def test_bodies():
 
 def covers(body, call, status):
     c = camel(status)
-    # (`sys::<call>_in(`: the library wrapper that names the job, AC4; it is the same call)
-    return (f"sys::{call}(" in body or f"sys::{call}_in(" in body) and re.search(rf"\b(?:S|Status)::{c}\b", body) is not None
+    # (`sys::<call>_in(`: the library wrapper that names the job, AC4; `_ext` and `_flags`: the one that takes the futex flags word, OF4; it is the same call)
+    return any(f"sys::{call}{suffix}(" in body for suffix in ("", "_in", "_ext", "_flags")) and re.search(rf"\b(?:S|Status)::{c}\b", body) is not None
 
 
 def best_test(bodies, registered, call, status):
