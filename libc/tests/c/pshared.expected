@@ -1,0 +1,82 @@
+ok: a mutex attribute is private by default
+ok: and shared when set
+ok: a pshared value that is neither is EINVAL
+ok: a condition attribute is private by default
+ok: and shared when set
+ok: a bad condition pshared value is EINVAL
+ok: a read-write lock attribute is private by default
+ok: and shared when set
+ok: a bad read-write lock pshared value is EINVAL
+ok: a barrier attribute is private by default
+ok: and shared when set
+ok: a bad barrier pshared value is EINVAL
+ok: a barrier of no threads is EINVAL
+ok: a mutex is stalled (not robust) by default
+ok: and robust when set
+ok: a bad robust value is EINVAL
+ok: the protocol is none by default
+ok: and priority inheritance when set
+ok: a shared mutex is made
+ok: a shared mutex keeps two processes' increments exact
+ok: trylock of a shared mutex another process holds is EBUSY
+ok: a timed lock of it times out
+ok: a lock waits until the other process lets go
+ok: and that process ends cleanly
+ok: a signal in one process wakes a wait in another
+ok: a timed wait on a shared condition variable times out
+ok: a broadcast from one process, mutex held, wakes three waiting threads of another
+ok: and so does one that has let the mutex go
+ok: a private broadcast under the mutex wakes four waiting threads
+ok: and so does one after the mutex is let go
+ok: a broadcast and a signal with no waiter succeed
+ok: a private condition variable is destroyed right after a broadcast under the mutex
+ok: and right after one with the mutex let go
+ok: a shared one is destroyed right after a broadcast under the mutex
+ok: and right after one with the mutex let go
+ok: a shared read-write lock is made
+ok: two processes hold a shared read lock together
+ok: and a writer is refused while they do
+ok: a write lock is had once the readers are gone
+ok: the other process was refused while it was written and read once it was let go
+ok: a shared barrier of two is made
+ok: a shared barrier holds two processes in step for three rounds
+ok: and one of the two gets the serial thread value at each wait
+ok: the barrier is destroyed once both have left it
+ok: sem_init with pshared set succeeds
+ok: five posts in the child are five waits in the parent
+ok: a semaphore at zero is EAGAIN to trywait
+ok: and times out
+ok: two posts in the parent are two waits in the child
+ok: a name nobody made is ENOENT
+ok: a named semaphore is made
+ok: O_EXCL on a name that exists is EEXIST
+ok: the same name in one process is the same semaphore
+ok: posts through the name in the child are waits in the parent
+ok: both opens are closed
+ok: the name is removed
+ok: and no longer found
+ok: removing it again is ENOENT
+ok: a semaphore keeps its count while it has a name
+ok: a robust shared mutex is made
+ok: consistent on a mutex nobody died holding is EINVAL
+ok: the lock of a mutex whose owner died is EOWNERDEAD, and the lock is held
+ok: it is made consistent
+ok: and then works as any mutex
+ok: it is let go
+ok: a waiter is woken with EOWNERDEAD when the owner dies
+ok: an owner died holding it again
+ok: it is unlocked without being made consistent
+ok: and a lock of it is ENOTRECOVERABLE
+ok: as is a trylock
+ok: a trylock of a robust mutex whose owning thread ended is EOWNERDEAD
+ok: and the mutex works again once it is made consistent
+ok: unlocking a robust mutex that is not held is EPERM
+ok: an error-checking robust mutex locked twice is EDEADLK
+ok: of two processes queued for a robust mutex whose owner dies, one gets EOWNERDEAD and the other the lock
+ok: and it is a working mutex afterwards
+ok: a timed wait on a shared semaphore in ordinary memory times out
+ok: a post from another thread wakes a wait on it
+ok: and a signal wakes a wait on a shared condition variable in ordinary memory
+ok: whose timed wait times out
+ok: a priority-inheritance mutex keeps three threads' increments exact
+pshared: 0 failures

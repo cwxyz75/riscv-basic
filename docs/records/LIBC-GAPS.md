@@ -106,3 +106,50 @@ Still missing from the POSIX base list (headers that do not exist): `iconv.h` (U
 development host has neither header, so the host transcript cannot cover them). Removed from the missing list above: `threads.h`,
 `semaphore.h`.
 
+## OF5 (2026-12-04): process-shared synchronisation, robust mutexes, requeue, named semaphores (object-finish)
+
+The C library half of OF4's shared futexes (`libc/src/thread.rs`, `libc/src/psync.rs`; the headers carry the same text). What there is now, and what was missing before:
+
+* **Process-shared objects.** `pthread_mutexattr_setpshared`/`getpshared`, `pthread_condattr_*pshared`, `pthread_barrierattr_*pshared`, `pthread_rwlockattr_*pshared` and `sem_init` with
+  `pshared` (which was `ENOSYS`) put the object's futex on the VMO and offset of its word (`futex_flags::SHARED`): processes that map the memory (`MAP_SHARED`, a file's mapping, what a
+  `fork` child inherits) lock, wait and wake on one object. `PTHREAD_PROCESS_PRIVATE` (the default) is the plain futex of the process, the same calls as before. Barriers, read-write
+  locks, `pthread_mutex_timedlock`, `pthread_mutexattr_gettype` and the attribute getters did not exist: they do now (the barrier is destroyable as soon as every thread has returned from the
+  wait; the read-write lock prefers readers, as glibc's default does, and waits with a **bitset**, readers and writers on one word, so that an unlock wakes the kind it wants).
+* **Robust mutexes** are PI futexes (OD270): `pthread_mutexattr_setrobust`, `EOWNERDEAD` for the lock that finds the owner dead (the lock is held, the mutex inconsistent),
+  `pthread_mutex_consistent`, `ENOTRECOVERABLE` for a mutex unlocked while inconsistent. The kernel poisons the word only when waiters were queued; a word whose owner died with none is
+  found dead by the next lock (the kernel poisons it then). The mutex keeps its robust state in its own `kind` word, not in the futex word, so that the kernel can queue the waiters of a
+  recovered mutex as on any lock. `PTHREAD_PRIO_INHERIT` makes a mutex a PI futex too; `PTHREAD_PRIO_PROTECT` (a ceiling) is `ENOTSUP`. A mutex that is not robust and whose owner died is
+  `ENOTRECOVERABLE` to the next lock (held for good on any system; the call says so instead of sleeping for ever).
+* **`pthread_cond_broadcast` by `futex_requeue`**: one waiter wakes and the rest move onto the mutex's word, so they wake one after another as it is unlocked and do not all fight for
+  a lock the broadcaster holds. The lock a waiter comes back from the wait with is marked "with sleepers", which is what makes the unlock wake the next. A requeue is made only onto a plain
+  mutex of the same sharing as the condition variable (a PI word's waiters are queued by the kernel's own unlock, which a plain requeue bypasses; there is no requeue-PI), and, for a
+  shared condition variable, only onto a mutex in the same mapping (the two are found by their distance, valid in every process that maps the region: checked with `process_map_info`
+  by each side); every other case, and a requeue that finds the word changed, wake everyone. A condition variable counts its waiters, so a signal or a broadcast with no waiter makes no
+  call. The condition variables do not use bitsets (one kind of waiter). `pthread_cond_t` is 16 bytes (was 4): it keeps the mutex's word for the requeue.
+* **Named semaphores** (`sem_open`, `sem_close`, `sem_unlink`; were `ENOSYS`): a semaphore is a page of a file under `/tmp` (`/tmp/sem.NAME`), as glibc keeps its in `/dev/shm`, mapped
+  `MAP_SHARED`; the mapping is the file's VMO, so the semaphore is process-shared. The creator makes the file with `O_EXCL` and marks the semaphore ready last, an opener waits for
+  the mark. One name in one process is one address until `sem_unlink`. The semaphores are in the C library and no longer header-only (the old `sem_t` over a mutex and a condition
+  variable); `sem_t` is still 32 bytes.
+* **Shared objects in ordinary memory.** The kernel refuses a shared futex (BAD_STATE) in a mapping a write can replace the page of: every private or copy-on-write mapping, which is all the
+  memory of a process that has forked (its globals, heap and stacks). POSIX lets a `PTHREAD_PROCESS_SHARED` object live anywhere, so a shared wait that is refused falls back to the private
+  futex and a shared wake (while any wait has fallen back) also wakes the private key: such an object works among the threads of one process (it cannot be shared with another process,
+  whose copy it is not), and its timed waits time out. A shared PI futex there has no such fallback (`EINVAL`). A condition variable's `pthread_cond_destroy` waits for the waiters a
+  broadcast woke or moved (they touch it once as they leave). A read-write lock and a semaphore keep their sleeper counts in the same 64-bit word as the futex word (both types begin with an
+  `unsigned long`), so that an unlock or a post is one atomic step.
+* **Not as POSIX says.** A mutex that is not robust, whose owner died, is `ENOTRECOVERABLE` (POSIX: it deadlocks). `sem_wait` is not interrupted by a signal handler (`EINTR` is never returned).
+* **Sizes** (pinned by `_Static_assert`s in `libc/tests/c/pshared.c`, built on the OS): mutex 24, mutex attribute 4, condition variable 16, barrier 32, read-write lock 16, `sem_t` 32.
+* **`rt::start_arg` is per thread** (T244, folded in): `rt_start` keeps the argument in a block on the thread's stack that `tp` points to (when the creator gave the thread no `tp` of its
+  own), and the C library's thread control block begins with the same two words. A thread that was started with a `tp` of its own answers 0.
+
+Checked by `ctest pshared` (`libc/tests/c/pshared.c`: the same program on a Linux host, whose transcript is `pshared.expected`) in the shell test, and by the suite's
+`threads_started_at_the_entry_each_read_their_own_argument` (T244). **The Open POSIX Test Suite's tests of these interfaces have not been run**: the sources were not at hand when OF5
+was built (they are fetched, and fetching needs the owner's say). `libc/tests/c/pts.pshared.list` names the directories (`pthread_mutexattr_setpshared`, `pthread_condattr_setpshared`,
+`pthread_barrierattr_setpshared`, `pthread_rwlockattr_setpshared`, `sem_init`, and optionally `sem_open`, `sem_close`, `sem_unlink`, the robust-mutex ones); `ctest pts pshared` runs every
+`.c` in them but what `pts.pshared.skipped` names. The group is built and run only once its transcript is committed (`python3 scripts/posix_tests.py --pshared-write` with the sources
+fetched: read the transcript, list in `pts.pshared.skipped` what the OS cannot pass for a reason of design, run the shell test), because a case that does not compile against the
+C library's headers would stop the build of every program. The `fork/1-1`, `fork/14-1`, `fork/21-1` and `pthread_atfork/3-3` cases of `pts.skipped` named missing `sem_open` and
+process-shared `sem_init` as their reason; both exist now, and the cases have not been run against them.
+
+Not done: `pthread_mutexattr_setprioceiling` and the ceiling protocol, `pthread_condattr_setclock` (a timed wait is on the wall clock, which is time since boot here), requeue onto a
+PI mutex, `pthread_spin_*`.
+

@@ -186,6 +186,25 @@ pub fn app_main() -> i32 {
                 let _ = rt::sys::thread_yield();
             }
         }
+        3001..=3002 => {
+            // T244: a thread started at the entry reads the argument it was started with, whichever other thread entered after it. Each of the
+            // two threads reads its own, waits until both have arrived (so the other's start-up has run), reads again, and ends with its
+            // own number if the two reads agree and 99 if they do not.
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static ARRIVED: AtomicU32 = AtomicU32::new(0);
+            let first = rt::start_arg();
+            ARRIVED.fetch_add(1, Ordering::SeqCst);
+            let until = rt::sys::clock_get() + 2000;
+            while ARRIVED.load(Ordering::SeqCst) < 2 && rt::sys::clock_get() < until {
+                rt::sys::thread_yield();
+            }
+            let again = rt::start_arg();
+            rt::sys::thread_exit(if first == again && first > 3000 {
+                (first - 3000) as i32
+            } else {
+                99
+            })
+        }
         16 => {
             // block forever in a wait (only a kill ends this)
             rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::USER_MASK, u64::MAX);

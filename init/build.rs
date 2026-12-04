@@ -160,6 +160,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/mmap.c"),
             Path::new(dir).join("../libc/tests/c/pts.c"),
             Path::new(dir).join("../libc/tests/c/fork.c"),
+            Path::new(dir).join("../libc/tests/c/pshared.c"),
         ],
         &["-Wall".to_string()],
     )
@@ -179,13 +180,25 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
     if !root.join("include/posixtest.h").exists() {
         return None;
     }
-    let names: Vec<String> = std::fs::read_to_string(&list)
+    let mut names: Vec<String> = std::fs::read_to_string(&list)
         .ok()?
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(String::from)
         .collect();
+    // OF5: the process-shared group, whose entries are directories of the suite (every `.c` in them but the ones `pts.pshared.skipped` names): `ctest pts pshared`
+    let group = Path::new(dir).join("../libc/tests/c/pts.pshared.list");
+    let skipped = Path::new(dir).join("../libc/tests/c/pts.pshared.skipped");
+    println!("cargo:rerun-if-changed={}", group.display());
+    println!("cargo:rerun-if-changed={}", skipped.display());
+    // (only once the group has been run against the fetched suite, which is what commits its transcript: a case that does not compile with the C library's headers would
+    // stop the build of every program, and which ones those are is found by that run: `scripts/posix_tests.py --pshared-write`)
+    let committed = Path::new(dir).join("../libc/tests/c/pts.pshared.expected");
+    println!("cargo:rerun-if-changed={}", committed.display());
+    if committed.exists() {
+        names.extend(pts_group(&root, &group, &skipped));
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?).join("pts_src");
     std::fs::create_dir_all(&out).ok()?;
     let mut files = Vec::new();
@@ -225,6 +238,43 @@ fn build_pts(dir: &str) -> Option<PathBuf> {
             format!("-I{}", root.join("include").display()),
         ],
     )
+}
+
+/// The cases of the process-shared group (OF5): `list` has one directory of `conformance/interfaces` a line (`?DIR` is optional: a suite that has no such directory has
+/// no such case); a case is `DIR/NAME` for each `NAME.c` in it, sorted, that `skipped` (the first word of each line) does not name. The same rule as
+/// `scripts/posix_tests.py`'s `pshared_cases`, whose self-test pins it.
+fn pts_group(root: &Path, list: &Path, skipped: &Path) -> Vec<String> {
+    let lines = |p: &Path| -> Vec<String> {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect()
+    };
+    let skip: Vec<String> = lines(skipped)
+        .iter()
+        .filter_map(|l| l.split_whitespace().next().map(String::from))
+        .collect();
+    let mut out = Vec::new();
+    for entry in lines(list) {
+        let d = entry.trim_start_matches('?');
+        let Ok(rd) = std::fs::read_dir(root.join("conformance/interfaces").join(d)) else {
+            continue;
+        };
+        let mut found: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().into_string().ok()?;
+                n.strip_suffix(".c").map(|b| format!("{d}/{b}"))
+            })
+            .filter(|n| !skip.contains(n))
+            .collect();
+        found.sort();
+        out.extend(found);
+    }
+    out
 }
 
 /// Lua 5.4 (S7d): every upstream source but the compiler front end `luac.c`, unmodified, built with the

@@ -785,6 +785,8 @@ int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
 int fork_test(const char *which);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
+int pshared_test(void);
+#define RUN_PSHARED(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pshared") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -808,6 +810,8 @@ static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
 static int fork_test(const char *which) { (void)which; return 0; }
 #define RUN_FORK(argc, argv) 0
+static int pshared_test(void) { return 0; }
+#define RUN_PSHARED(argc, argv) 0
 #endif
 
 /* PL3: the user build is RVA23U64, so a vector loop and `cbo.zero` run here when the compiler was told so (`__riscv_vector`,
@@ -868,6 +872,7 @@ int main(int argc, char **argv) {
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
     if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
+    if (RUN_PSHARED(argc, argv)) return pshared_test();
     atexit(tail);
     printf("argc %d\n", argc);
     formats();

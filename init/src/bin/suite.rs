@@ -13552,6 +13552,35 @@ fn a_thread_made_by_the_parent_faults_or_exits() -> Outcome {
     Ok(())
 }
 
+/// T244: `rt::start_arg` is per thread. Two threads started at the child's entry with different arguments (3001 and 3002) each read their own after both
+/// have started; with one process-wide store the first would read the second's.
+fn threads_started_at_the_entry_each_read_their_own_argument() -> Outcome {
+    let (p, _m) = launch(16)?;
+    nap(3)?;
+    let a = child_thread(p, 0, 3001)?;
+    let b = child_thread(p, 1, 3002)?;
+    let until = sys::clock_get() + 3000;
+    for t in [a, b] {
+        let w = sys::object_wait(t, sig::TERMINATED, until);
+        ensure_eq!(w.status, 0, "the thread ended");
+    }
+    ensure_eq!(
+        sys::thread_exit_code(a).a1 as i64,
+        1,
+        "the first thread read its own argument both times (99: another thread's)"
+    );
+    ensure_eq!(
+        sys::thread_exit_code(b).a1 as i64,
+        2,
+        "the second thread read its own argument both times (99: another thread's)"
+    );
+    sys::process_kill(p, -9);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// Last in the table: init exits with a blocked, a spinning and a not-yet-run thread alive.
 fn threads_left_behind_when_init_exits() -> Outcome {
     let ev = event()?;
@@ -38463,6 +38492,10 @@ pub fn app_main() -> i32 {
         (
             "a_thread_made_by_the_parent_faults_or_exits",
             a_thread_made_by_the_parent_faults_or_exits,
+        ),
+        (
+            "threads_started_at_the_entry_each_read_their_own_argument",
+            threads_started_at_the_entry_each_read_their_own_argument,
         ),
         (
             "fp_state_is_private_to_each_thread_and_process",
