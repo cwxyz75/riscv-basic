@@ -251,7 +251,7 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
     };
     // (a process with a CPU clock reports the clock's total, the figure a timer on it counts, OF2: the sum below is what the object and the live threads add up
     // to, which leaves out the time of a thread that ended before the process had an object)
-    let total = if p.terminated || p.clock == 0 {
+    let total = if p.terminated || p.clock == 0 || p.clock == kcore::cpuclock::RELEASED {
         None
     } else {
         c.machine.process_clock_ns(p.clock)

@@ -148,8 +148,21 @@ fn world_with(frames: usize) -> (W, u64) {
         jobs: kcore::job::Jobs::new(),
         tlb: Tlb::default(),
     };
+    for pid in [1, 2] {
+        w.jobs.reserve_member(JobId::ROOT).unwrap();
+        w.jobs.add_member(JobId::ROOT, pid);
+    }
     let ph = w.handle_to(2);
     (w, ph)
+}
+
+/// Process `pid` moves to job `job`, in the record and in the jobs' index of their processes (the kernel never moves one: a test's way to build a tree).
+fn rehome(w: &mut W, pid: u64, job: JobId) {
+    let old = w.procs[&pid].job;
+    w.jobs.remove_member(old, pid);
+    w.jobs.reserve_member(job).unwrap();
+    w.jobs.add_member(job, pid);
+    w.procs.get_mut(&pid).unwrap().job = job;
 }
 
 impl W {
@@ -901,7 +914,7 @@ fn job_kill_closes_the_job_and_names_the_victims() {
     let (mut w, _) = world();
     let sub = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let deeper = w.jobs.create(sub, Limits::UNLIMITED).unwrap();
-    w.procs.get_mut(&2).unwrap().job = deeper;
+    rehome(&mut w, 2, deeper);
     let jh = job_handle(&mut w, sub);
     // the caller (1) is outside the job: it is not a victim and not inside
     let (v, inside) = job_kill_victims(&mut w, 1, abi::Handle(jh)).unwrap();
@@ -917,7 +930,7 @@ fn job_kill_closes_the_job_and_names_the_victims() {
         "no new processes or threads"
     );
     // the caller inside: ends last, not named
-    w.procs.get_mut(&1).unwrap().job = sub;
+    rehome(&mut w, 1, sub);
     let (v, inside) = job_kill_victims(&mut w, 1, abi::Handle(jh)).unwrap();
     assert_eq!((v, inside), (vec![2], true));
     let weak = narrow(&mut w, jh, Rights::MANAGE);
@@ -4305,6 +4318,8 @@ fn world_of_four(frames: usize) -> (W, u64, u64) {
     for pid in [3, 4] {
         let p = process(&mut w.mm, &kernel, JobId::ROOT, pid);
         ksys::put_process(&mut w.procs, pid, p);
+        w.jobs.reserve_member(JobId::ROOT).unwrap();
+        w.jobs.add_member(JobId::ROOT, pid);
     }
     let ph3 = w.handle_to(3);
     (w, ph, ph3)

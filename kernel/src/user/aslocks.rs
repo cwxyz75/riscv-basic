@@ -9,50 +9,9 @@
 
 use super::*;
 
-/// The vector `AsLocks::all` fills, made once at boot with room for the most processes there can be (`AS_HELD_MOST`), so that taking every address
-/// space allocates nothing and cannot fail (KT9, T246: the copy-on-write sync after every call needs it). The big lock is held whenever it is taken or
-/// put back, so there is one user at a time.
-struct Scratch(core::cell::UnsafeCell<Vec<ksys::Held>>);
-
-// SAFETY: touched only with the big (object) lock held (`AsLocks::all` and `Drop` run inside `locked_state` or `with_state`), so no two harts use it at
-// once; a held address space is released by the hart that took it, before the lock is. An `AsLocks` is always a local of such a closure, dropped inside it, and never
-// returned, stored or held across a sleep (KT14: that is what keeps `Drop`'s put-back inside the lock).
-unsafe impl Sync for Scratch {}
-
-static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new(Vec::new()));
-
-/// Make the scratch (once, at boot; an allocation failure there is a boot failure by design).
-pub fn reserve_scratch() {
-    // SAFETY: boot, one hart running, nothing holds the scratch.
-    let v = unsafe { &mut *SCRATCH.0.get() };
-    v.reserve_exact(kcore::limits::AS_HELD_MOST);
-}
-
-/// Take the scratch out (an empty vector, with no room, when it is already out: the caller then reserves with a fallible call).
-fn take_scratch() -> Vec<ksys::Held> {
-    // SAFETY: the big lock is held, see `Scratch`.
-    core::mem::take(unsafe { &mut *SCRATCH.0.get() })
-}
-
-/// Put the (empty) vector back, keeping the larger room.
-fn put_scratch(v: Vec<ksys::Held>) {
-    // SAFETY: the big lock is held, see `Scratch`.
-    let slot = unsafe { &mut *SCRATCH.0.get() };
-    if v.capacity() >= slot.capacity() {
-        *slot = v;
-    }
-}
-
 /// Address spaces held until this is dropped (released last taken first, the order the checker and the saved interrupt state expect): a
-/// `ksys::Spaces`, whose vector (every space: `AsLocks::all`) is the boot-time scratch, put back on the drop. One or two spaces are held inline (no
-/// allocation: every call that names a process).
+/// `ksys::Spaces`: none, one or two spaces, held inline (no allocation; the checker's limit for `AS` is two, whatever the number of processes).
 pub(super) struct AsLocks(ksys::Spaces);
-
-impl Drop for AsLocks {
-    fn drop(&mut self) {
-        put_scratch(self.0.release());
-    }
-}
 
 impl core::ops::Deref for AsLocks {
     type Target = ksys::Spaces;
@@ -84,36 +43,25 @@ impl AsLocks {
         AsLocks(ksys::Spaces::none())
     }
 
-    /// The spaces `need` names (`ksys::call_spaces`: the call's handles resolved first). `NoMemory` only for every space (`AsLocks::all`).
-    pub(super) fn need(s: &UserState, need: ksys::SpaceNeed) -> Result<AsLocks, Status> {
-        Ok(match need {
+    /// The spaces `need` names (`ksys::call_spaces`: the call's handles resolved first).
+    pub(super) fn need(s: &UserState, need: ksys::SpaceNeed) -> AsLocks {
+        match need {
             ksys::SpaceNeed::None => AsLocks::none(),
             ksys::SpaceNeed::One(p) => AsLocks::one(s, p),
             ksys::SpaceNeed::Pair(a, b) => AsLocks::pair(s, a, b),
-            ksys::SpaceNeed::Every => AsLocks::all(s)?,
-        })
+        }
     }
 
     /// The spaces the section of call `n` that resolves its handles holds (`ksys::call_spaces`, resolved now: the big lock is held and no `AS`).
-    pub(super) fn of_call(
-        s: &UserState,
-        me: u64,
-        n: usize,
-        a: &[u64; 6],
-    ) -> Result<AsLocks, Status> {
-        AsLocks::need(s, ksys::call_spaces(&s.objs, &s.procs, me, n, a))
-    }
-
-    /// Every process's address space, ascending: only for the copy-on-write sync, which T335 slice E moves (the walks over a VMO's mappings take one
-    /// space at a time since slice C, the shared PI paths a pair or one since slice D). `NoMemory` when the list cannot be made.
-    pub(super) fn all(s: &UserState) -> Result<AsLocks, Status> {
-        match ksys::Spaces::every_in(&s.procs, take_scratch()) {
-            Ok(sp) => Ok(AsLocks(sp)),
-            Err(many) => {
-                put_scratch(many);
-                Err(Status::NoMemory)
+    pub(super) fn of_call(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> AsLocks {
+        // (the negative control of T335 check 6: `process_map` takes every space, as before the lift; the checker allows two)
+        #[cfg(feature = "fault-as-take-all")]
+        if n == nr::PROCESS_MAP {
+            if let Ok(all) = ksys::Spaces::every(&s.procs) {
+                return AsLocks(all);
             }
         }
+        AsLocks::need(s, ksys::call_spaces(&s.objs, &s.procs, me, n, a))
     }
 }
 

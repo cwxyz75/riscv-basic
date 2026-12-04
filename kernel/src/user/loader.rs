@@ -158,7 +158,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             })
             .flatten();
         // (OF2: the process's CPU clock, shared by its object and its threads)
-        let clock = s.clocks.alloc().unwrap_or(0);
+        let clock = s
+            .clocks
+            .alloc()
+            .expect("a CPU clock record for the first process");
         if let Some((handle, obj, _)) = made {
             ipc::process_set_kernel_hold(&mut s.objs, obj, handle);
             ipc::process_set_clock(&mut s.objs, obj, clock);
@@ -269,6 +272,12 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         charged,
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
+    // (the root job's index of its processes, which `put_process` below puts in the table: boot, so no room is a failure to start, T335 F)
+    assert!(
+        jobs.reserve_member(JobId::ROOT).is_ok(),
+        "boot: no memory for the root job's index of its processes"
+    );
+    jobs.add_member(JobId::ROOT, pid);
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
     drop(mem);
     // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by

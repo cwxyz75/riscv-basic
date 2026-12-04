@@ -353,7 +353,7 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     let mut call = ksys::MapInfoCall::default();
     // (the first section: the handle resolved first, then the target's space alone, T335; the copy-on-write sync is the call's tail's, which every call runs)
     let begun = section(
-        |s, me| AsLocks::of_call(s, me, nr::PROCESS_MAP_INFO, &a),
+        |s, me| Ok(AsLocks::of_call(s, me, nr::PROCESS_MAP_INFO, &a)),
         |ctx| ksys::map_info_begin(ctx, &a, &mut call),
     );
     if let Ok(Err(e)) | Err(e) = begun {
@@ -917,7 +917,7 @@ fn replace_section<R>(
             caller_pid(s).unwrap_or(0)
         };
         let mut held = match resolve {
-            Some(a) => AsLocks::of_call(s, me, nr::PROCESS_MAP, a)?,
+            Some(a) => AsLocks::of_call(s, me, nr::PROCESS_MAP, a),
             None => AsLocks::one(s, tpid),
         };
         in_spaces(s, (me, &mut held), f)
@@ -1082,7 +1082,7 @@ fn map_plan(
 ) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
     let me = caller_pid(s)?;
     // (the handles resolved first: the target's space, or a clone's source and target, T335)
-    let mut held = AsLocks::of_call(s, me, n, &a)?;
+    let mut held = AsLocks::of_call(s, me, n, &a);
     in_spaces(s, (me, &mut held), |ctx| {
         let mut a2 = a;
         Ok(ksys::tables_prepare(ctx, n, &mut a2)?.map(|p| (p, a2)))
@@ -1144,10 +1144,7 @@ fn map_final(
     };
     let mut machine = KernelMachine::default();
     // (the handles resolved first: the target's space, or a clone's source and target, T335)
-    let mut held = match AsLocks::of_call(s, me, n, &a) {
-        Ok(l) => l,
-        Err(e) => return Some(bad(e)),
-    };
+    let mut held = AsLocks::of_call(s, me, n, &a);
     map_final_in(s, (me, &mut held), &mut machine, (n, a, plan), walk)
 }
 
@@ -1192,7 +1189,7 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
     // the first part: the handle resolved first, then the target's space alone (T335)
     let call = locked_state(|s| -> Result<ksys::UnmapCall, Status> {
         let me = caller_pid(s)?;
-        let mut held = AsLocks::of_call(s, me, nr::PROCESS_UNMAP, &a)?;
+        let mut held = AsLocks::of_call(s, me, nr::PROCESS_UNMAP, &a);
         in_spaces(s, (me, &mut held), |ctx| ksys::process_unmap_begin(ctx, a))
     });
     let call = match call {
@@ -1256,7 +1253,7 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
     // (the handle resolved first, then the target's space alone: T335)
     let call = locked_state(|s| -> Result<ksys::ProtectCall, Status> {
         let me = caller_pid(s)?;
-        let mut held = AsLocks::of_call(s, me, nr::PROCESS_PROTECT, &a)?;
+        let mut held = AsLocks::of_call(s, me, nr::PROCESS_PROTECT, &a);
         in_spaces(s, (me, &mut held), |ctx| {
             ksys::process_protect_begin(ctx, a)
         })
@@ -1363,7 +1360,7 @@ fn table_call_in_spaces(
 ) -> Reply {
     // (the handles resolved first, then the spaces they name, before the memory locks: none, the caller's, the target's, or a clone's source and
     // target; a SNAPSHOT's write-protect of its source's other mappings is a walk after the section, which it leaves in `machine`: T335 C)
-    let mut held = AsLocks::of_call(s, me, n, &a).map_err(|e| (e, None, None))?;
+    let mut held = AsLocks::of_call(s, me, n, &a);
     snapshot_call_in(s, (me, &mut held), machine, (n, a))
 }
 

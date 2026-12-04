@@ -1337,6 +1337,17 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
     }
 
+    /// Give the scheduler a table of `slots` process CPU clocks (the kernel: one for every process the backstop allows and every slot a dead process's threads
+    /// still hold), before it is shared and before any thread of a process exists (T335 F: no process is left without its clock past the table's old 1024).
+    #[must_use]
+    pub fn with_process_clocks(mut self, slots: usize) -> Self {
+        self.clocks = Arc::new(crate::cpuclock::ClockTable::new(slots));
+        for h in 0..self.harts() {
+            self.lq(h).set_clock_table(self.clocks.clone());
+        }
+        self
+    }
+
     /// Give the scheduler a time source (nanoseconds), before it is shared: every settle then charges the running thread the time since
     /// the hart's last look, which a kernel with no periodic tick needs (the tick used to do it).
     #[must_use]

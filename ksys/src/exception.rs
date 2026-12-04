@@ -579,18 +579,13 @@ fn in_reach(
     jobs: &Jobs,
     target: Result<u64, kcore::job::JobId>,
 ) -> Result<ChunkVec<(Tid, u32)>, Status> {
-    let inside = |pid: u64, p: &Process| match target {
-        Ok(t) => pid == t,
-        Err(j) => jobs.is_within(p.job, j),
-    };
     let n = reach_count(us, jobs, target);
     // (one per thread in reach: in blocks of at most the stated order, OD227 point 7)
     let mut tids: ChunkVec<(Tid, u32)> = ChunkVec::new();
     tids.try_reserve(n).map_err(|_| Status::NoMemory)?;
-    for (pid, p) in us.procs.iter() {
-        if !inside(*pid, p) {
-            continue;
-        }
+    let mut after = 0u64;
+    while let Some((pid, p)) = next_reach(us, jobs, target, after) {
+        after = pid;
         for t in p.live_tids.iter() {
             if let Some(r) = us.threads.get(t) {
                 if tids.len() < n {
@@ -602,18 +597,40 @@ fn in_reach(
     Ok(tids)
 }
 
+/// The first process after id `after` that a new channel on `target` covers: the process `Ok(pid)` itself, or those of job `Err(j)` and below it, from the
+/// job's index of its processes (`Jobs::next_member`, T335 F: a search from a cursor, not a walk of every process of the system). A cursor of `0` starts.
+fn next_reach<'a>(
+    us: &'a UserState,
+    jobs: &Jobs,
+    target: Result<u64, kcore::job::JobId>,
+    after: u64,
+) -> Option<(u64, &'a Process)> {
+    match target {
+        Ok(t) => (after < t)
+            .then(|| us.procs.get(&t))
+            .flatten()
+            .map(|p| (t, &**p)),
+        Err(j) => {
+            let mut cur = after;
+            // (a member that is not in the table is skipped: the index is kept with the table, so this loops once)
+            while let Some(pid) = jobs.next_member(j, cur) {
+                if let Some(p) = us.procs.get(&pid) {
+                    return Some((pid, &**p));
+                }
+                cur = pid;
+            }
+            None
+        }
+    }
+}
+
 /// How many live threads a new channel on `target` covers. A frame of its own (KT13).
 #[inline(never)]
 fn reach_count(us: &UserState, jobs: &Jobs, target: Result<u64, kcore::job::JobId>) -> usize {
-    let mut n = 0usize;
-    for (pid, p) in us.procs.iter() {
-        let inside = match target {
-            Ok(t) => *pid == t,
-            Err(j) => jobs.is_within(p.job, j),
-        };
-        if inside {
-            n = n.saturating_add(p.live_tids.len());
-        }
+    let (mut n, mut after) = (0usize, 0u64);
+    while let Some((pid, p)) = next_reach(us, jobs, target, after) {
+        n = n.saturating_add(p.live_tids.len());
+        after = pid;
     }
     n
 }

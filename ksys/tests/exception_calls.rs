@@ -68,6 +68,10 @@ fn world() -> W {
     let child = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, child));
+    for (pid, job) in [(1, JobId::ROOT), (2, child)] {
+        jobs.reserve_member(job).unwrap();
+        jobs.add_member(job, pid);
+    }
     us.add_thread(5, 2, None).unwrap();
     fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))

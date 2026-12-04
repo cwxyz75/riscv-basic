@@ -305,6 +305,10 @@ fn end_threads(s: &mut UserState, p: &Process) {
     // (and the process's own: its threads are all gone, no more CPU time can pass)
     cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));
     s.clocks.free(p.clock);
+    // (the object lives on until the teardown ends, and the slot may be handed out again meanwhile: its tag must not name the new use)
+    if let Some(o) = p.obj {
+        ipc::process_set_clock(&mut s.objs, o, kcore::cpuclock::RELEASED);
+    }
 }
 
 #[inline(never)]
@@ -313,6 +317,9 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
         if let Some(p) = process.as_ref() {
+            // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
+            // `teardown_end`, so the chain is whole: T335 F)
+            kmem::jobs().jobs().remove_member(p.job, pid);
             // (the frame ledger counts it until its job is credited: T294)
             // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
             // touch builds no table)
@@ -440,12 +447,25 @@ pub fn forget_hart(hart: usize) {
     if !USER_READY.load(Ordering::Acquire) {
         return; // (no process has ever been made)
     }
-    locked_state(|s| {
-        for p in s.procs.values() {
+    // (T335 F, KW1: at most `FORGET_SLICE` spaces in a section, a cursor by process id between them, which survives the table changing and is a switch point;
+    // a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
+    let mut after = 0u64;
+    while let Some(last) = locked_state(|s| {
+        for (n, (&pid, p)) in s.procs.range(after.saturating_add(1)..).enumerate() {
             p.aspace.ran_on().forget(hart);
+            if n.saturating_add(1) >= FORGET_SLICE {
+                return Some(pid);
+            }
         }
-    });
+        None
+    }) {
+        after = last;
+        irq::window();
+    }
 }
+
+/// The spaces `forget_hart` clears in one section.
+const FORGET_SLICE: usize = 128;
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
 const TEARDOWN_CHUNK: u64 = 64;

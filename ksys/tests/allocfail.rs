@@ -979,6 +979,10 @@ fn uworld(created: bool) -> UW {
     ksys::put_process(&mut us.procs, 2, pprocess(&mut mm, &kernel, 2));
     let mut vmos = kcore::aspace::Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
+    for pid in [1, 2] {
+        jobs.reserve_member(kcore::job::JobId::ROOT).unwrap();
+        jobs.add_member(kcore::job::JobId::ROOT, pid);
+    }
     for (pid, at, perms) in [
         (2, CODE, Perms::RX.user()),
         (2, CODE + 0x10_000, Perms::RW.user()),

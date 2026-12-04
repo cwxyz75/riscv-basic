@@ -99,6 +99,7 @@ OS_NOSATP_ELF  := target/os-fault-satp/$(KERNEL_TARGET)/debug/kernel
 OS_NOCOWPROT_ELF := target/os-fault-cowprot/$(KERNEL_TARGET)/debug/kernel
 OS_NODECOMMIT_ELF := target/os-fault-decommit/$(KERNEL_TARGET)/debug/kernel
 OS_NOPROTSHOOT_ELF := target/os-fault-protshoot/$(KERNEL_TARGET)/debug/kernel
+OS_ASTAKEALL_ELF := target/os-fault-astakeall/$(KERNEL_TARGET)/debug/kernel
 OS_NOKTRIM_ELF := target/os-fault-ktrim/$(KERNEL_TARGET)/debug/kernel
 OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
@@ -167,6 +168,8 @@ os-models:
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency'; exit 1; fi
+	# T335 F's negative control: the process clocks' free list of slots without its count of changes (a slot handed out twice)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@if cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_model'; exit 1; fi
@@ -420,6 +423,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOWPROT_ELF) copy_on_write_children_from_user_mode
 	OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODECOMMIT_ELF) decommit_while_siblings_touch
 	OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOPROTSHOOT_ELF) protect_while_siblings_write
+	# T335 F (check 6): `process_map` that takes every space again: the order checker stops the debug kernel at the third `AS` lock, the kernel-only boot with processes
+	cd kernel && cargo build --features fault-as-take-all --target-dir ../target/os-fault-astakeall
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "lock order violation: taking As" $(OS_ASTAKEALL_ELF)
 	# T303 (OD210, TLB2): a trim of kernel-stack slots that frees the frames with no shootdown; the boot self-test that reads a trimmed stack page
 	# from a sibling hart must fail (a kernel-only boot: the self-tests run before init)
 	cd kernel && cargo build --features fault-kstack-trim-no-shootdown --target-dir ../target/os-fault-ktrim

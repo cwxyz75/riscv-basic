@@ -5,9 +5,8 @@
 //! through `AsHold::get_mut(&mut self)`, so the borrow checker sees one holder per space). Nothing in `ksys` reaches a space through
 //! `AsCell::held_mut`.
 //!
-//! [`SpaceNeed::Every`] (every process's space, ascending) is no longer taken by the copy-on-write sync, which its logger walks a space at a time (T335
-//! slice E, OD285), and goes in slice F; the walks over a VMO's mappings (a SNAPSHOT's, a pager's supply and writeback, a copy's sync) take one space
-//! at a time (`crate::walks`, slices C and E).
+//! No call takes every process's space (T335 slice F, OD287): a section holds none, one or two, and the walks over a VMO's mappings (a SNAPSHOT's, a pager's
+//! supply and writeback, a copy's sync) take one space at a time (`crate::walks`, slices C and E). The order checker allows two `AS` locks at once.
 
 use crate::ProcTable;
 use abi::rights::{kind, Need, ProcessRights, Rights};
@@ -29,8 +28,6 @@ pub enum SpaceNeed {
     One(u64),
     /// Two processes' (a source and a target), the lower id taken first; equal ids are one.
     Pair(u64, u64),
-    /// Every process's, ascending (any call `call_spaces` does not name; it goes in T335 slice F).
-    Every,
 }
 
 /// The spaces the section of call `n` (arguments `a`, caller `me`) that resolves its handles holds (T335 section 3 (2)): the process(es) its handle(s)
@@ -45,7 +42,8 @@ pub enum SpaceNeed {
 /// | `object_get_info`, `object_set_name` | the caller's (the answer is copied out) |
 ///
 /// `process_start` and `thread_spawn` copy their record in first, holding the caller's space alone, then hold the target's: [`start_target`] and
-/// [`spawn_target`] resolve the target. Any other call: every space.
+/// [`spawn_target`] resolve the target. Any other call: none (a call that reaches a space must be named here: the first run of one that is not panics in
+/// `Spaces::get_mut`, as every space reached without its lock does).
 pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64; 6]) -> SpaceNeed {
     let target = |h: u64, rights: ProcessRights| -> SpaceNeed {
         match resolve(objs, procs, me, h, rights) {
@@ -78,7 +76,7 @@ pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64;
         | nr::PROCESS_CLONE_HANDLES
         | nr::PROCESS_SYNC_ICACHE => SpaceNeed::None,
         nr::OBJECT_GET_INFO | nr::OBJECT_SET_NAME => SpaceNeed::One(me),
-        _ => SpaceNeed::Every,
+        _ => SpaceNeed::None,
     }
 }
 
@@ -115,8 +113,8 @@ fn resolve(
 pub type Held = (u64, AsHold);
 
 /// The `AS` locks a section holds, released when this is dropped (the last taken first: the order the checker and the saved interrupt states
-/// expect). One or two are held inline (no allocation); every space ([`SpaceNeed::Every`]) is a vector the caller provides (the kernel's is made at
-/// boot, KT9).
+/// expect). One or two, held inline: no allocation, and the checker's limit (`klock::Class::As`). The host tests' worlds may hold more
+/// ([`Spaces::every`]); the kernel never does.
 pub struct Spaces {
     first: Option<Held>,
     second: Option<Held>,
@@ -167,45 +165,36 @@ impl Spaces {
         s
     }
 
-    /// Every process's space, ascending, in `many` (empty, with room for every process: reserved by the caller, or `NoMemory` here and `many` is
-    /// given back through `Err`).
+    /// Every process's space, ascending (the host tests only: a test world has a few processes and no order checker; the kernel's calls hold at most two,
+    /// `klock::Class::As`). `NoMemory` when the list cannot be made.
     #[track_caller]
-    #[allow(clippy::result_large_err)] // (the vector is given back whole: the kernel's is its boot-time scratch, KT9)
-    pub fn every_in(procs: &ProcTable, mut many: Vec<Held>) -> Result<Spaces, Vec<Held>> {
-        if many.try_reserve_exact(procs.len()).is_err() {
-            return Err(many);
-        }
+    pub fn every(procs: &ProcTable) -> Result<Spaces, Status> {
+        let mut many = Vec::new();
+        many.try_reserve_exact(procs.len())
+            .map_err(|_| Status::NoMemory)?;
         many.extend(procs.iter().map(|(&pid, p)| (pid, AsCell::hold(&p.aspace))));
         let mut s = Spaces::none();
         s.many = many;
         Ok(s)
     }
 
-    /// Every process's space, ascending, in a vector made here (the host tests). `NoMemory` when it cannot be made.
-    #[track_caller]
-    pub fn every(procs: &ProcTable) -> Result<Spaces, Status> {
-        Spaces::every_in(procs, Vec::new()).map_err(|_| Status::NoMemory)
-    }
-
-    /// The spaces `need` names (`Every` in a vector made here: the host tests; the kernel passes its scratch to [`Spaces::every_in`]).
+    /// The spaces `need` names.
     #[track_caller]
     pub fn lock(procs: &ProcTable, need: SpaceNeed) -> Result<Spaces, Status> {
         Ok(match need {
             SpaceNeed::None => Spaces::none(),
             SpaceNeed::One(p) => Spaces::one(procs, p),
             SpaceNeed::Pair(a, b) => Spaces::pair(procs, a, b),
-            SpaceNeed::Every => Spaces::every(procs)?,
         })
     }
 
-    /// Release every lock held (the last taken first) and give back the vector `every_in` was given, empty (the kernel puts its scratch back).
-    pub fn release(&mut self) -> Vec<Held> {
+    /// Release every lock held (the last taken first).
+    pub fn release(&mut self) {
         while let Some(h) = self.many.pop() {
             drop(h);
         }
         drop(self.second.take());
         drop(self.first.take());
-        core::mem::take(&mut self.many)
     }
 
     /// The process ids whose spaces are held, ascending (the order they were taken in).
@@ -270,7 +259,7 @@ impl Spaces {
         self.iter().map(|h| h.1.get())
     }
 
-    /// Every held space with its cell, ascending (the walks of the calls not yet moved hold every space: [`SpaceNeed::Every`]).
+    /// Every held space with its cell, ascending (a host test's world that holds them all: [`Spaces::every`]).
     pub fn each_mut(&mut self) -> impl Iterator<Item = (&Arc<AsCell>, &mut AddressSpace)> {
         self.iter_mut().map(|h| h.1.parts())
     }

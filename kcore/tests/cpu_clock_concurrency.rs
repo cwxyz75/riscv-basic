@@ -8,6 +8,8 @@
 //!   the total. The forbidden outcome is both missing it (a store buffer would allow it with weaker orderings). Negative control: `fault-cpuclock-relaxed`.
 //! * **Tags and slots** (loom, shuttle): a charge to a live clock is exact while other slots are freed and handed out again; a tag of a slot that was freed and
 //!   reused names nothing; the count of armed alarms balances; threads started and ended at once leave the right count.
+//! * **The free list of slots** (loom, shuttle; T335 F): slots are handed out and taken back by any hart with no lock; a slot is never live twice, however a pop
+//!   races the pops and pushes of others (the ABA of a stack whose top was taken and put back). Negative control: `fault-clock-pop-aba`.
 //! * **`set_cpu_alarm` against migration** (shuttle): a thread pulled to another hart while its alarm is set (or cleared, as expiry does) still ends with the alarm
 //!   that was set last, and a deadline already reached when it is set raises the hit on some hart. Negative control: `fault-cpu-alarm-no-retry`.
 #![cfg(any(loom, shuttle))]
@@ -78,6 +80,51 @@ fn a_live_clock_is_exact_while_other_slots_come_and_go() {
             !t.any_alarm(),
             "an alarm freed with its record is still counted"
         );
+    });
+}
+
+/// The slot a tag names.
+fn slot(tag: u32) -> u32 {
+    tag & kcore::cpuclock::SLOT_MASK
+}
+
+/// The free list's ABA: one thread pops while another pops twice and puts the first back (the top the first thread read is then the top again, with a different
+/// next). However the steps fall, no slot is live twice, and every slot is handed out in the end.
+#[test]
+fn a_slot_is_never_live_twice_however_the_pops_and_pushes_race() {
+    explore(|| {
+        let t = Arc::new(ClockTable::new(2));
+        let a = {
+            let t = t.clone();
+            thread::spawn(move || t.alloc())
+        };
+        let b = {
+            let t = t.clone();
+            thread::spawn(move || {
+                let x = t.alloc();
+                let y = t.alloc();
+                if let Some(x) = x {
+                    t.free(x);
+                }
+                y
+            })
+        };
+        let mut live: Vec<u32> = Vec::new();
+        live.extend(a.join().unwrap());
+        live.extend(b.join().unwrap());
+        // (what the two hold now, and what is left: every one of the two slots is handed out once, never twice)
+        while let Some(tag) = t.alloc() {
+            live.push(tag);
+        }
+        let mut slots: Vec<u32> = live.iter().map(|&g| slot(g)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(
+            slots.len(),
+            live.len(),
+            "a slot was handed out twice: {live:?}"
+        );
+        assert!(live.len() <= 2, "more live clocks than slots: {live:?}");
     });
 }
 
