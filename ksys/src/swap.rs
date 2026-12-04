@@ -16,7 +16,7 @@
 //! `swap_done` brings the frame in and ends the wait (`Pagers::supply`).
 
 use crate::pager::pager_flush;
-use crate::proc::{Machine, PCtx};
+use crate::proc::{visit_owner, Machine, PCtx, Shoot};
 use crate::reclaim::{Picked, Step};
 use crate::UserState;
 use abi::rights::{JobRights, Rights};
@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use kcore::frame::Pfn;
 use kcore::ipc;
 use kcore::job::SwapAttach;
+use kcore::mapwalk::{MapperWalk, Visit};
 use kcore::pagetable::PhysMem;
 use kcore::swap::{self as ks, Kind, Read, Stage};
 use kcore::vmofam::MemAccess;
@@ -288,7 +289,7 @@ pub fn swap_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     }) else {
         return Picked::Drained;
     };
-    Picked::Step(Step::new(pick, f.vmos.max_mapper(pick.vmo)))
+    Picked::Step(Step::new(f.vmos, pick))
 }
 
 /// Decide, after the aging: the pages whose mappings showed a use keep their frames (their `recent` bit is set again). The run to write out, or `None` when a
@@ -311,59 +312,33 @@ pub fn swap_settle<M: PhysMem, X: Machine>(
     }
 }
 
-/// Begin the write-out of page `page` of VMO `vmo`: the page is in transit and its frame pinned (`kcore::swap::out_begin`). `None`: it is not one to take.
+/// Begin the write-out of page `page` of VMO `vmo`: the page is in transit and its frame pinned (`kcore::swap::out_begin`), and the walk over the spaces
+/// that map it begins in the same hold of the family's lock (T335 A). `None`: it is not one to take.
 pub fn swap_out_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     vmo: u64,
     page: u64,
-) -> Option<Pfn> {
-    ks::out_begin(&mut *c.mem, vmo, page)
+) -> Option<(Pfn, MapperWalk)> {
+    let pfn = ks::out_begin(&mut *c.mem, vmo, page)?;
+    Some((pfn, MapperWalk::new(c.mem.fam(vmo).vmos, vmo, page, 1)))
 }
 
-/// The next process (above `after`, up to `bound`) that maps the VMO or a node below it.
+/// The next space (and node) that maps the page the walk is for, in the VMO or a node below it. `None`: the walk is over.
 pub fn swap_unmap_next<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     vmo: u64,
-    after: u64,
-    bound: u64,
-) -> Option<u64> {
-    c.mem.fam(vmo).vmos.next_mapper(vmo, after, bound)
+    walk: &mut MapperWalk,
+) -> Option<Visit> {
+    walk.next(c.mem.fam(vmo).vmos)
 }
 
-/// The greatest process id that maps the VMO or a node below it now.
-pub fn swap_unmap_bound<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, vmo: u64) -> u64 {
-    c.mem.fam(vmo).vmos.max_mapper(vmo)
-}
-
-/// Take page `page` of VMO `vmo` out of process `owner`'s address space (the caller holds it, and no other), in the VMO and in every node below it, and have
-/// every hart that ran the space drop what it cached if anything was there (TLB2).
-pub fn swap_unmap_owner<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-    vmo: u64,
-    page: u64,
-    owner: u64,
-) {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        ..
-    } = c;
-    let f = mem.fam(vmo);
-    let (mm, vmos) = (f.mm, f.vmos);
-    let Some(p) = procs.get_mut(&owner) else {
-        return;
-    };
-    let mut gone = 0u64;
-    vmos.for_each_below(vmo, 0, &mut |d, nbase| {
-        // (page `page` of the root is page `page - nbase` of a node that starts at `nbase`: a node that starts above the page does not show it)
-        if let Some(first) = page.checked_sub(nbase) {
-            gone = gone.saturating_add(p.aspace.held_mut().unmap_vmo_pages(mm, d, first, 1));
-        }
+/// Take the page out of process `visit.owner`'s address space (the caller holds it, and no other), in the node the visit names, and have every hart that
+/// ran the space drop what it cached if anything was there (TLB2).
+pub fn swap_unmap_owner<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, visit: Visit) {
+    let (first, count) = visit.span();
+    visit_owner(c, &visit, Shoot::Sweep, |a, mm| {
+        a.unmap_vmo_pages(mm, visit.node, first, count)
     });
-    if gone > 0 {
-        machine.shootdown_of(&p.aspace);
-    }
 }
 
 /// Stage the write of page `page` of VMO `vmo` (frame `pfn`, begun, its mappings gone) on an area that takes the VMO's job and has a window page free

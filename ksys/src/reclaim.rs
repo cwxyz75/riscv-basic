@@ -16,34 +16,45 @@
 //! at a time. [`reclaim_all`] runs the steps one after another for the host tests, where nothing runs between them.
 
 use crate::proc::{
-    vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, Machine, PCtx,
-    RangeBatch, RangeCall,
+    visit_owner, vmo_range_finish, vmo_range_take, vmo_range_unmap_all, Machine, PCtx, RangeBatch,
+    RangeCall, Shoot,
 };
 use abi::syscall as nr;
-use kcore::aspace::ReclaimPick;
+use kcore::aspace::{ReclaimPick, Vmos};
+use kcore::mapwalk::{MapperWalk, Visit};
 use kcore::pagetable::PhysMem;
 
 /// What one step has in hand: the pick, the owners walked so far, and what the mappings showed.
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
     pub pick: ReclaimPick,
-    /// The greatest process id that maps the VMO or a node below it when the step began: where the walk of the aging stops. A mapping made later is not
-    /// walked, and need not be (it is made after the pick, so its leaves are made with the flag set and the page stays for this step); the take recomputes
-    /// its own bound.
-    bound: u64,
-    /// The last process whose space was walked (the walk goes up from it).
-    cursor: u64,
+    /// The walk of the aging over the spaces that map the pages of the mask (T335 A), begun with the pick: a mapping made later is not walked, and need
+    /// not be (it is made after the pick, so its leaves are made with the flag set and the page stays for this step); the drop begins its own walk.
+    walk: MapperWalk,
     /// The pages (bits of the leaf) whose mappings had the accessed flag set.
     used: u64,
 }
 
 impl Step {
-    /// A step for `pick`, whose VMO is mapped by processes up to `bound` (T324's swap-out sweep builds its steps as the reclaim sweep does).
-    pub fn new(pick: ReclaimPick, bound: u64) -> Step {
+    /// A step for `pick`, under the family's lock in the hold that made the pick (T324's swap-out sweep builds its steps as the reclaim sweep does): the
+    /// aging's walk over the pages the mask names begins here.
+    pub fn new(vmos: &Vmos, pick: ReclaimPick) -> Step {
+        let mask = pick.aged | pick.victims();
+        let walk = if mask == 0 {
+            MapperWalk::EMPTY
+        } else {
+            let lo = u64::from(mask.trailing_zeros());
+            let hi = 64u64.saturating_sub(u64::from(mask.leading_zeros()));
+            MapperWalk::new(
+                vmos,
+                pick.vmo,
+                pick.base.saturating_add(lo),
+                hi.saturating_sub(lo),
+            )
+        };
         Step {
             pick,
-            bound,
-            cursor: 0,
+            walk,
             used: 0,
         }
     }
@@ -80,67 +91,39 @@ pub fn reclaim_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     let Some(pick) = f.vmos.reclaim_scan(&mut |j| jobs.ledger().is_nonpaged(j)) else {
         return Picked::Drained;
     };
-    Picked::Step(Step {
-        pick,
-        bound: f.vmos.max_mapper(pick.vmo),
-        cursor: 0,
-        used: 0,
-    })
+    Picked::Step(Step::new(f.vmos, pick))
 }
 
-/// The next process (above the last one walked) that maps the step's VMO or a node below it, if any.
+/// The next space (and node) the aging visits: one that maps some of the step's pages, in the VMO or a node below it. `None`: the walk is over.
 pub fn reclaim_age_next<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
-    step: &Step,
-) -> Option<u64> {
-    if step.mask() == 0 {
-        return None;
-    }
-    c.mem
-        .fam(step.pick.vmo)
-        .vmos
-        .next_mapper(step.pick.vmo, step.cursor, step.bound)
+    step: &mut Step,
+) -> Option<Visit> {
+    step.walk.next(c.mem.fam(step.pick.vmo).vmos)
 }
 
-/// Age: take the accessed flag from the pages of the step in process `owner`'s space (the caller holds it, and no other), for the VMO and every node
-/// below it, and have every hart drop what it cached if anything changed. The pages whose flag was set are noted in the step.
+/// Age: take the accessed flag from the pages of the step in process `visit.owner`'s space (the caller holds it, and no other), in the node the visit
+/// names, and have every hart drop what it cached if anything changed (a downgrade, OD233). The pages whose flag was set are noted in the step.
 pub fn reclaim_age_owner<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     step: &mut Step,
-    owner: u64,
+    visit: Visit,
 ) {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        ..
-    } = c;
-    let f = mem.fam(step.pick.vmo);
-    let (mm, vmos) = (f.mm, f.vmos);
-    step.cursor = owner;
-    let Some(p) = procs.get_mut(&owner) else {
-        return;
+    let (base, mask, nbase) = (step.pick.base, step.mask(), visit.base);
+    // (the leaf's page `base + i` of the root is page `base + i - nbase` of the node: the bits move up when the node starts above the leaf)
+    let (first, m, up) = if nbase <= base {
+        (base.saturating_sub(nbase), mask, 0)
+    } else {
+        let up = nbase.saturating_sub(base);
+        if up >= 64 {
+            return;
+        }
+        (0, mask >> up, up)
     };
-    let (base, mask) = (step.pick.base, step.mask());
-    let mut used = 0u64;
-    vmos.for_each_below(step.pick.vmo, 0, &mut |d, nbase| {
-        // (the leaf's page `base + i` of the root is page `base + i - nbase` of the node: the bits move up when the node starts above the leaf)
-        let (first, m, up) = if nbase <= base {
-            (base.saturating_sub(nbase), mask, 0)
-        } else {
-            let up = nbase.saturating_sub(base);
-            if up >= 64 {
-                return;
-            }
-            (0, mask >> up, up)
-        };
-        used |= p.aspace.held_mut().age_vmo_pages(mm, d, first, m) << up;
+    let used = visit_owner(c, &visit, Shoot::Sweep, |a, mm| {
+        a.age_vmo_pages(mm, visit.node, first, m)
     });
-    step.used |= used;
-    if used != 0 {
-        // (the harts that ran this space and the pages whose flag went: a downgrade, OD233)
-        machine.shootdown_of(&p.aspace);
-    }
+    step.used |= used << up;
 }
 
 /// Decide, after the aging: the victims whose mappings showed a use stay (their `recent` bit is set again), and the counters move. Whether the run may be
@@ -197,9 +180,7 @@ pub fn reclaim_drop_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, step: &S
             ok = false;
             break;
         }
-        while let Some(owner) = vmo_range_next_owner(c, call, &batch) {
-            vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, call, &mut batch, owner);
-        }
+        vmo_range_unmap_all(c, nr::VMO_DECOMMIT, call, &mut batch);
         dropped = dropped.saturating_add(batch.pages());
         match vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch) {
             Ok(true) => break,
@@ -230,8 +211,8 @@ pub fn reclaim_all<M: PhysMem, X: Machine>(
             Picked::Drained => continue,
             Picked::Step(s) => s,
         };
-        while let Some(owner) = reclaim_age_next(c, &step) {
-            reclaim_age_owner(c, &mut step, owner);
+        while let Some(v) = reclaim_age_next(c, &mut step) {
+            reclaim_age_owner(c, &mut step, v);
         }
         if reclaim_settle(c, &step) {
             dropped = dropped.saturating_add(reclaim_drop_all(c, &step));

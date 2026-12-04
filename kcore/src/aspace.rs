@@ -1726,26 +1726,12 @@ impl Vmos {
         found
     }
 
-    /// The first owner above `after` (and not above `bound`) that has a mapping of VMO `id` or of a node below it, and the greatest owner of all of them
-    /// (`bound` for the walk that starts now). `None` when there is no such owner.
-    pub fn next_mapper(&self, id: u64, after: u64, bound: u64) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        self.for_each_below(id, 0, &mut |d, _| {
-            if let Some(v) = self.vmo(d) {
-                if let Some((&(o, _), _)) = v.maps.range((after.saturating_add(1), 0)..).next() {
-                    if o <= bound && best.is_none_or(|b| o < b) {
-                        best = Some(o);
-                    }
-                }
-            }
-        });
-        best
-    }
-
-    /// The greatest owner that maps VMO `id` or a node below it (0 for none).
-    pub fn max_mapper(&self, id: u64) -> u64 {
+    /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`). `work`
+    /// counts the nodes looked at.
+    pub(crate) fn max_mapper_below(&self, id: u64, work: &mut u64) -> u64 {
         let mut best = 0u64;
         self.for_each_below(id, 0, &mut |d, _| {
+            *work = work.saturating_add(1);
             if let Some(v) = self.vmo(d) {
                 if let Some((&(o, _), _)) = v.maps.iter().next_back() {
                     best = best.max(o);
@@ -1753,6 +1739,63 @@ impl Vmos {
             }
         });
         best
+    }
+
+    /// The list of mappings of VMO `id` (`None`: no such VMO).
+    pub(crate) fn maps_of(&self, id: u64) -> Option<&crate::fmap::FMap<(u64, u64), MapRef>> {
+        self.vmo(id).map(|v| &v.maps)
+    }
+
+    /// Has VMO `id` no child (a VMO that is gone has none)?
+    pub(crate) fn childless(&self, id: u64) -> bool {
+        self.vmo(id).is_none_or(|v| v.children.is_empty())
+    }
+
+    /// The first node at slot `from` or after that is VMO `root` or below it, has a mapping and shows some of the pages `first .. first + pages` of
+    /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). `work` counts the slots passed and the links climbed. Allocates nothing.
+    pub(crate) fn next_node_below(
+        &self,
+        root: u64,
+        from: usize,
+        (first, pages): (u64, u64),
+        work: &mut u64,
+    ) -> Option<(usize, u64, u64)> {
+        let end = first.saturating_add(pages);
+        for i in from..self.slots.len() {
+            *work = work.saturating_add(1);
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            // (a hidden node is never mapped; a node with an empty list has nothing to visit)
+            let Some(v) = slot
+                .vmo
+                .as_ref()
+                .filter(|v| !v.hidden && !v.maps.is_empty())
+            else {
+                continue;
+            };
+            let id = self.id_at(i, slot.gen);
+            // (climb to `root`, adding the links' offsets: the node's base under it)
+            let (mut cur, mut base, mut link) = (id, 0u64, v.parent);
+            let mut budget = MAX_FAMILY_DEPTH.saturating_add(1);
+            let below = loop {
+                if cur == root {
+                    break true;
+                }
+                let Some(l) = link.filter(|_| budget > 0) else {
+                    break false;
+                };
+                *work = work.saturating_add(1);
+                budget = budget.saturating_sub(1);
+                base = base.saturating_add(l.offset);
+                cur = l.id;
+                link = self.vmo(cur).and_then(|p| p.parent);
+            };
+            if below && end > base {
+                return Some((i, id, base));
+            }
+        }
+        None
     }
 
     /// The regions that map `id`, in (owner, base) order.

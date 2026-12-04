@@ -6,6 +6,7 @@ use common::FakeMem;
 use kcore::aspace::{Access, AddressSpace, FaultError, RegionError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
+use kcore::mapwalk::MapperWalk;
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
 
@@ -297,15 +298,18 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     b.set_owner_fresh(9);
     b.map_region(&mut vmos, BASE, 10, id, 20, Perms::R).unwrap();
-    assert_eq!(vmos.max_mapper(id), 9);
-    assert_eq!(vmos.next_mapper(id, 0, 100), Some(7));
-    assert_eq!(vmos.next_mapper(id, 7, 100), Some(9));
-    assert_eq!(vmos.next_mapper(id, 9, 100), None);
-    assert_eq!(
-        vmos.next_mapper(id, 0, 6),
-        None,
-        "above the bound is not seen"
-    );
+    // (the walk over pages 0 .. 50 visits both owners in order; over 0 .. 20 only owner 7, whose window meets it)
+    let owners = |first, pages| {
+        let mut w = MapperWalk::new(&vmos, id, first, pages);
+        let mut v = Vec::new();
+        while let Some(x) = w.next(&vmos) {
+            v.push(x.owner);
+        }
+        (w.bound(), v)
+    };
+    assert_eq!(owners(0, 50), (9, vec![7, 9]));
+    assert_eq!(owners(0, 20), (9, vec![7]));
+    assert_eq!(owners(25, 1), (9, vec![7, 9]));
     let jobs_of = |o: u64| match o {
         7 => Some(job),
         9 => Some(other_job),
@@ -334,7 +338,7 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
         "page 7 of the source is page 2 of the child"
     );
     assert!(!vmos.maps_other_job(id, 16, 4, job, &jobs_of2));
-    assert_eq!(vmos.max_mapper(id), 11);
+    assert_eq!(MapperWalk::new(&vmos, id, 0, 50).bound(), 11);
 }
 
 /// T305 B (TLB2): a step gives no region's VMO reference back; it holds them in `Gone` for the caller, who shoots down first and only then
