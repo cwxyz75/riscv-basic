@@ -459,6 +459,8 @@ pub extern "C" fn sysconf(name: c_int) -> core::ffi::c_long {
         4 => crate::fd::MAX_FDS as core::ffi::c_long, // _SC_OPEN_MAX
         30 => 4096,                                   // _SC_PAGESIZE
         2 => CLK_TCK as core::ffi::c_long,            // _SC_CLK_TCK
+        32 => -1, // _SC_SEM_NSEMS_MAX: no limit (the result is -1 with errno untouched, which POSIX says of an indeterminate limit)
+        33 => 0x7fff_ffff, // _SC_SEM_VALUE_MAX
         _ => {
             crate::errno::set(22);
             -1

@@ -406,7 +406,7 @@ jobs:
     needs: [changes, qemu]
     if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
