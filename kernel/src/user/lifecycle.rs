@@ -305,6 +305,10 @@ fn end_threads(s: &mut UserState, p: &Process) {
     // (and the process's own: its threads are all gone, no more CPU time can pass)
     cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));
     s.clocks.free(p.clock);
+    // (the object lives on until the teardown ends, and the slot may be handed out again meanwhile: its tag must not name the new use)
+    if let Some(o) = p.obj {
+        ipc::process_set_clock(&mut s.objs, o, kcore::cpuclock::RELEASED);
+    }
 }
 
 #[inline(never)]

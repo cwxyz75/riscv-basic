@@ -38829,6 +38829,17 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         "process_clone_region SNAPSHOT of a region N processes map"
     );
     ensure_eq!(map_base(t2, first.1)?, first.1, "the snapshot is mapped");
+    // (this process maps the shared page and the first private child too: its own translations show what the walks did)
+    let mine_shared = map_anywhere(me()?, shared, 4096, PF_R | PF_W, "map the shared page here")?;
+    let mine_child = map_anywhere(me()?, first.3, 4096, PF_R, "map a private child here")?;
+    // SAFETY: both pages were just mapped here, readable.
+    let (s0, c0) = unsafe {
+        (
+            core::ptr::read_volatile(mine_shared as *const u8),
+            core::ptr::read_volatile(mine_child as *const u8),
+        )
+    };
+    ensure_eq!((s0, c0), (7, 1), "the pages as mapped here");
     // a SNAPSHOT child of the shared VMO: a later write is not seen by it
     let snap = ok(
         sys::vmo_create_child(shared, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
@@ -38854,6 +38865,13 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         (7, 9),
         "the snapshot kept the contents, the source has the write"
     );
+    // SAFETY: as above.
+    let seen = unsafe { core::ptr::read_volatile(mine_shared as *const u8) };
+    ensure_eq!(
+        seen,
+        9,
+        "a mapper of the source sees the write through its translation"
+    );
     // a write to the PRIVATE parent: every child reads it
     ok(
         sys::vmo_write(base, 0, [5u8].as_ptr(), 1),
@@ -38864,6 +38882,13 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         ok(sys::vmo_read(c, 0, z.as_mut_ptr(), 1), "read a child")?;
         ensure_eq!(z[0], 5, "a private child reads the parent's new contents");
     }
+    // SAFETY: as above.
+    let seen = unsafe { core::ptr::read_volatile(mine_child as *const u8) };
+    ensure_eq!(
+        seen,
+        5,
+        "a private child's mapping shows the parent's new contents"
+    );
     // a started process that gets another thread, while N others exist
     let (cp, cm) = launch(16)?;
     held.0.extend([cp, cm]);
@@ -39009,30 +39034,39 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
 /// T335 check 5, the `mappers` row: `n` processes map one VMO; a walk over its mappings costs per mapper (the figure is per mapper, and may not double).
 fn scale_mappers(n: u64) -> Result<Figures, Detail> {
     let v = vmo(1)?;
-    let mut held = Closing(vec![v]);
-    ok(sys::vmo_write(v, 0, [1u8].as_ptr(), 1), "fill")?;
+    let empty = vmo(1)?; // (no mapper: the fixed cost of the same calls, taken off so the figure is the walk's alone)
+    let mut held = Closing(vec![v, empty]);
+    for h in [v, empty] {
+        ok(sys::vmo_write(h, 0, [1u8].as_ptr(), 1), "fill")?;
+    }
     for _ in 0..n {
         let p = proc_create()?;
         held.0.push(p);
         map_anywhere(p, v, 4096, PF_R | PF_W, "a mapper")?;
     }
-    let snap = instr_per_op(2, || {
-        let c = ok(
-            sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
-            "snapshot",
-        )?
-        .a1 as u64;
-        sys::handle_close(c);
-        Ok(())
-    })?;
-    let decommit = instr_per_op(2, || {
-        ok(sys::vmo_decommit(v, 0, 4096), "decommit")?;
-        ok(sys::vmo_write(v, 0, [1u8].as_ptr(), 1), "commit again")?;
-        Ok(())
-    })?;
+    let snap = |h: u64| {
+        instr_per_op(2, || {
+            let c = ok(
+                sys::vmo_create_child(h, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            sys::handle_close(c);
+            Ok(())
+        })
+    };
+    let decommit = |h: u64| {
+        instr_per_op(2, || {
+            ok(sys::vmo_decommit(h, 0, 4096), "decommit")?;
+            ok(sys::vmo_write(h, 0, [1u8].as_ptr(), 1), "commit again")?;
+            Ok(())
+        })
+    };
+    let (s1, s0) = (snap(v)?, snap(empty)?);
+    let (d1, d0) = (decommit(v)?, decommit(empty)?);
     Ok(vec![
-        ("snapshot_per_mapper", snap / n),
-        ("decommit_per_mapper", decommit / n),
+        ("snapshot_per_mapper", s1.saturating_sub(s0) / n),
+        ("decommit_per_mapper", d1.saturating_sub(d0) / n),
     ])
 }
 

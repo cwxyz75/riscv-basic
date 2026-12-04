@@ -74,7 +74,7 @@ fault-skip-cow-protect = []
 fault-decommit-no-shootdown = []
 fault-protect-no-shootdown = []
 # T335 F, check 6 (tier 2, standing): `process_map` takes every process's address space again, as before the lift. The lock-order checker panics on the third `AS` lock
-# in the debug kernel; in a release kernel `many_processes_and_the_calls_that_once_locked_every_space` and the `idle_processes` row of the cost-growth harness fail
+# in the debug kernel; in a release kernel only the `idle_processes` row of the cost-growth harness (`os-count`) would show it (not wired here)
 # (`make os-boot-test-smp-neg`, soak tier).
 fault-as-take-all = []
 # T303 (OD210, TLB2): a trim of kernel-stack slots unmaps their pages and frees the frames with this hart's flush only, no shootdown; the self-test

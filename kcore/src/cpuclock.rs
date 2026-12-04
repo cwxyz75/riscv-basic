@@ -57,6 +57,9 @@ pub const MIN_STEP: u64 = 20_000;
 
 /// The most records a table holds: one for each slot a tag can name.
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
+/// The tag a process object carries once its clock was freed (the record is gone while the object lives on until its teardown ends): never issued, since no table
+/// has the slot it would name (`ClockTable::new` stops one short of 2^20 records), so it names nothing.
+pub const RELEASED: ClockTag = u32::MAX;
 /// The end of the free list.
 const NONE: u32 = u32::MAX;
 
@@ -130,7 +133,7 @@ impl ClockTable {
     /// A table of `n` records (at most [`MAX_PROC_CLOCKS`]), all free, on the free list in order.
     #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^20, so an index plus one fits 32 bits
     pub fn new(n: usize) -> ClockTable {
-        let n = n.min(MAX_PROC_CLOCKS);
+        let n = n.min(MAX_PROC_CLOCKS - 1);
         let mut recs = crate::chunkvec::ChunkVec::with_capacity(n);
         for i in 0..n {
             recs.push(Rec {

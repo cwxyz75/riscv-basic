@@ -199,7 +199,7 @@ fn make_record(
         return Err(Status::NoMemory);
     };
     // (the process's CPU clock: a record of a table made at boot with a slot for every process the backstop allows and for every slot a dead process's
-    // threads hold, so a full table is not reachable; it is refused all the same, not a process with no clock, T335 F)
+    // threads hold until reaped (at most one for each kernel-stack slot), so a full table is not expected; it is refused all the same, not a process with no clock, T335 F)
     let Some(clock) = us.clocks.alloc() else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);

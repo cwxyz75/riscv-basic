@@ -158,7 +158,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             })
             .flatten();
         // (OF2: the process's CPU clock, shared by its object and its threads)
-        let clock = s.clocks.alloc().unwrap_or(0);
+        let clock = s
+            .clocks
+            .alloc()
+            .expect("a CPU clock record for the first process");
         if let Some((handle, obj, _)) = made {
             ipc::process_set_kernel_hold(&mut s.objs, obj, handle);
             ipc::process_set_clock(&mut s.objs, obj, clock);
