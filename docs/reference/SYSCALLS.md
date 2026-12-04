@@ -1309,8 +1309,8 @@ The area holds the window VMO while it lives: a shrink of it (`vmo_set_size`) is
 area makes no VMO (`pager_create_vmo` is BAD_STATE for it).
 
 The **protocol**: the kernel picks a page of an eligible job (the sweep, with the accessed-flag ageing of reclaim; a clean pager's page is dropped first), puts
-it **in transit**, takes it out of every address space that maps it (one shootdown for each space: TLB2, the frame is not freed before every hart has dropped
-its translation), copies it into a window page and writes a request on the pager's channel: 5 little-endian words, the kind (1 WRITE, 2 READ), the window
+it **in transit**, takes it out of every address space that maps it (one shootdown for each visit of the walk that changed a space, a space that maps
+two nodes of the family once for each: TLB2, the frame is not freed before every hart has dropped its translation), copies it into a window page and writes a request on the pager's channel: 5 little-endian words, the kind (1 WRITE, 2 READ), the window
 page's index, the area-local slot, 4096 and 0. The service does the I/O against the window (`vmo_read` of it for a WRITE, `vmo_write` into it for a READ)
 and answers with `swap_done`. The frame is freed **only when a WRITE is acknowledged with status 0 and the page was not used, written or moved meanwhile**
 (a store's fault, a snapshot, a decommit and a kill each end the transit: the write is given up and the slot freed; a mapping or a pin on the frame keeps it, too); a failed write keeps the page. The pin the write-out takes on the frame is held until the page is copied into the window.

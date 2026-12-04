@@ -1295,6 +1295,20 @@ pub struct Vmos {
     fam_key: u64,
 }
 
+/// The most nodes `Vmos::next_node_below` visits by descent from the walked VMO before it scans the family's slots instead (T335 A, OD281).
+const SUBTREE_DESCENT_NODES: usize = 64;
+/// The deepest the descent goes (links below the walked VMO): a deeper subtree is scanned for instead, so the descent's recursion is at most this many
+/// frames (KT13).
+const SUBTREE_DESCENT_DEPTH: usize = 8;
+
+/// What `Vmos::subtree_next` carries down the subtree.
+struct SubtreeNext {
+    from: usize,
+    end: u64,
+    budget: usize,
+    best: Option<(usize, u64, u64)>,
+}
+
 /// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
@@ -1726,26 +1740,12 @@ impl Vmos {
         found
     }
 
-    /// The first owner above `after` (and not above `bound`) that has a mapping of VMO `id` or of a node below it, and the greatest owner of all of them
-    /// (`bound` for the walk that starts now). `None` when there is no such owner.
-    pub fn next_mapper(&self, id: u64, after: u64, bound: u64) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        self.for_each_below(id, 0, &mut |d, _| {
-            if let Some(v) = self.vmo(d) {
-                if let Some((&(o, _), _)) = v.maps.range((after.saturating_add(1), 0)..).next() {
-                    if o <= bound && best.is_none_or(|b| o < b) {
-                        best = Some(o);
-                    }
-                }
-            }
-        });
-        best
-    }
-
-    /// The greatest owner that maps VMO `id` or a node below it (0 for none).
-    pub fn max_mapper(&self, id: u64) -> u64 {
+    /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`). `work`
+    /// counts the nodes looked at.
+    pub(crate) fn max_mapper_below(&self, id: u64, work: &mut u64) -> u64 {
         let mut best = 0u64;
         self.for_each_below(id, 0, &mut |d, _| {
+            *work = work.saturating_add(1);
             if let Some(v) = self.vmo(d) {
                 if let Some((&(o, _), _)) = v.maps.iter().next_back() {
                     best = best.max(o);
@@ -1753,6 +1753,128 @@ impl Vmos {
             }
         });
         best
+    }
+
+    /// The list of mappings of VMO `id` (`None`: no such VMO).
+    pub(crate) fn maps_of(&self, id: u64) -> Option<&crate::fmap::FMap<(u64, u64), MapRef>> {
+        self.vmo(id).map(|v| &v.maps)
+    }
+
+    /// Has VMO `id` no child (a VMO that is gone has none)?
+    pub(crate) fn childless(&self, id: u64) -> bool {
+        self.vmo(id).is_none_or(|v| v.children.is_empty())
+    }
+
+    /// The first node at slot `from` or after that is VMO `root` or below it, has a mapping and shows some of the pages `first .. first + pages` of
+    /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). Found by descent while `descend` holds and the subtree is small,
+    /// else by a scan of the slots. `work` counts the nodes and slots passed and the links climbed. Allocates nothing.
+    pub(crate) fn next_node_below(
+        &self,
+        root: u64,
+        from: usize,
+        (first, pages): (u64, u64),
+        descend: &mut bool,
+        work: &mut u64,
+    ) -> Option<(usize, u64, u64)> {
+        let end = first.saturating_add(pages);
+        // (a small subtree is searched by descent from `root`, so that a walk below a node of a large family costs its own subtree, not the family's
+        // table; the answer is the same slot either way. A subtree found too large once is scanned for from then on (`descend` goes false), so a
+        // large walk does not pay for a failed descent at every node)
+        if *descend {
+            let mut small = SubtreeNext {
+                from,
+                end,
+                budget: SUBTREE_DESCENT_NODES,
+                best: None,
+            };
+            if self.subtree_next(root, 0, SUBTREE_DESCENT_DEPTH, &mut small, work) {
+                return small.best;
+            }
+            *descend = false;
+        }
+        for i in from..self.slots.len() {
+            *work = work.saturating_add(1);
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            // (a hidden node is never mapped; a node with an empty list has nothing to visit)
+            let Some(v) = slot
+                .vmo
+                .as_ref()
+                .filter(|v| !v.hidden && !v.maps.is_empty())
+            else {
+                continue;
+            };
+            let id = self.id_at(i, slot.gen);
+            // (climb to `root`, adding the links' offsets: the node's base under it)
+            let (mut cur, mut base, mut link) = (id, 0u64, v.parent);
+            let mut budget = MAX_FAMILY_DEPTH.saturating_add(1);
+            let below = loop {
+                if cur == root {
+                    break true;
+                }
+                let Some(l) = link.filter(|_| budget > 0) else {
+                    break false;
+                };
+                *work = work.saturating_add(1);
+                budget = budget.saturating_sub(1);
+                base = base.saturating_add(l.offset);
+                cur = l.id;
+                link = self.vmo(cur).and_then(|p| p.parent);
+            };
+            if below && end > base {
+                return Some((i, id, base));
+            }
+        }
+        None
+    }
+
+    /// `next_node_below` by descent from node `id` (at `base` under the walked VMO): the least slot at `sub.from` or after among the subtree's
+    /// mapped, non-hidden nodes that show the walk's pages goes in `sub.best`. `false`: the subtree has more nodes than `sub.budget` or is deeper
+    /// than `depth` links (the caller scans the slots instead). Allocates nothing; the recursion is at most `SUBTREE_DESCENT_DEPTH` frames (KT13).
+    fn subtree_next(
+        &self,
+        id: u64,
+        base: u64,
+        depth: usize,
+        sub: &mut SubtreeNext,
+        work: &mut u64,
+    ) -> bool {
+        let Some(v) = self.vmo(id) else {
+            return true;
+        };
+        if sub.budget == 0 {
+            return false;
+        }
+        sub.budget = sub.budget.saturating_sub(1);
+        *work = work.saturating_add(1);
+        if !v.hidden && !v.maps.is_empty() && sub.end > base {
+            if let Some(i) = self.slot_index(id) {
+                if i >= sub.from && sub.best.is_none_or(|(b, _, _)| i < b) {
+                    sub.best = Some((i, id, base));
+                }
+            }
+        }
+        if v.children.is_empty() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        for &c in &v.children {
+            if let Some(l) = self.vmo(c).and_then(|cv| cv.parent) {
+                if !self.subtree_next(
+                    c,
+                    base.saturating_add(l.offset),
+                    depth.saturating_sub(1),
+                    sub,
+                    work,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The regions that map `id`, in (owner, base) order.
@@ -2368,11 +2490,35 @@ impl Vmos {
         Some(v.committed.frame_mask(first, n))
     }
 
-    /// Is page `page` of VMO `id`'s own index in transit to swap (T324)? What a fault-around leaves unmapped: a mapping of it would end the write-out.
-    pub fn in_transit(&self, id: u64, page: u64) -> bool {
-        self.vmo(id).is_some_and(|v| {
-            v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
-        })
+    /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
+    /// node the page is found in, the VMO's own or an ancestor's. A fault-around leaves such a page unmapped: a mapping of it would not end the write-out
+    /// (a fault does, by `touch`), and PIN4 says a fault-around never maps a page in transit. (ASC1's model found the inherited case: a child, or the source of
+    /// a SNAPSHOT, mapped its parent's page in transit through a fault-around.)
+    pub fn neighbour_frame(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
+        let own0 = !self.vmo(id).is_some_and(|v| v.read_only);
+        let (mut cur, mut pg, mut own) = (id, page, own0);
+        for _ in 0..=MAX_FAMILY_DEPTH {
+            let v = self.vmo(cur)?;
+            match v.committed.entry(pg) {
+                Entry::Frame(pfn) => {
+                    if v.pager.is_none() && v.committed.state(pg) == Some(PageState::Transit) {
+                        return None;
+                    }
+                    // (a page of a pager's VMO that is not dirty is not mapped writable, T317: as `frame_info`)
+                    return Some((pfn, own && self.writable_page(id, page)));
+                }
+                Entry::Hole | Entry::Swap(_) => return None,
+                Entry::None => {}
+            }
+            let link = v.parent?;
+            if pg >= v.inherit {
+                return None;
+            }
+            pg = pg.checked_add(link.offset)?;
+            cur = link.id;
+            own = false;
+        }
+        None
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -3305,6 +3451,16 @@ impl Vmos {
             }
         }
         Some((l.id, op))
+    }
+
+    /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
+    pub fn is_hidden(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.hidden)
+    }
+
+    /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?
@@ -8534,14 +8690,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         out: &mut MappedPages,
     ) -> bool {
         let (vmo, qpage) = (plan.vmo, plan.vmo_page + (q - plan.start) / PAGE_SIZE);
-        let Some((qpfn, qown)) = vmos.frame_info(vmo, qpage) else {
+        // (T324: a page in transit to swap, the VMO's own or inherited, is not mapped by fault-around (PIN4): `neighbour_frame` says no for it, in the one
+        // walk that finds the frame, since this is the fault path's hot loop)
+        let Some((qpfn, qown)) = vmos.neighbour_frame(vmo, qpage) else {
             return false;
         };
-        // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen. Asked only of a page that has a
-        // frame: most neighbours of a fault have none, and this is the fault path's hot loop)
-        if vmos.in_transit(vmo, qpage) {
-            return false;
-        }
         // (as `fault_map`: a page the VMO only inherits is mapped read-only)
         let perms = Perms {
             write: plan.perms.write && qown,

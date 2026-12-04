@@ -306,7 +306,7 @@ fn a_pass_goes_round_the_families_and_gives_everything_back() {
 }
 
 /// A clean page mapped in two processes and in a PRIVATE child of the pager's VMO (COW1: the child reads the pager's page): the first pass takes the
-/// accessed flag from the pages in every one of the three mappings, one shootdown for each of the two spaces that changed (TLB2: a downgrade); a page
+/// accessed flag from the pages in every one of the three mappings, one shootdown for each of the three visits that changed a space (TLB2: a downgrade); a page
 /// whose mapping has the flag set again (Svadu hardware) is a use, and keeps its run; the next pass drops, and every mapping goes with the page.
 #[test]
 fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs() {
@@ -360,8 +360,8 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
     );
     assert_eq!(
         w.tlb.asked - asked,
-        2,
-        "one shootdown for each space that changed (process 1 maps the VMO and its child: one walk, one shootdown)"
+        3,
+        "one shootdown for each visit that changed a space (the walk is node-major, T335 A: process 1 maps the VMO and its child, two visits)"
     );
     for (pid, va) in [(1, VA), (2, VA), (1, VA + 0x100_0000)] {
         let t = w.mapped(pid, va).expect("the page is still mapped");

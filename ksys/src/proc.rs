@@ -13,6 +13,7 @@ use kcore::aspace::Vmos;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs};
 use kcore::job::{JobId, Jobs, Payer};
+use kcore::mapwalk::{MapperWalk, Visit};
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -469,10 +470,9 @@ pub struct RangeBatch {
     /// The step took the last pages of the range.
     pub done: bool,
     err: Option<kcore::aspace::VmoError>,
-    /// The greatest process id that maps the VMO or a node below it when the batch was taken: a mapping made later cannot reach a detached frame.
-    bound: u64,
-    /// The last process whose space was cleared (the walk goes up from it).
-    cursor: u64,
+    /// The walk over the spaces that map the batch's span (T335 A, `kcore::mapwalk`), begun in the hold that took the frames: a mapping made later
+    /// cannot reach a detached frame.
+    walk: MapperWalk,
     cleared: u64,
 }
 
@@ -486,8 +486,7 @@ impl RangeBatch {
         n: 0,
         done: false,
         err: None,
-        bound: 0,
-        cursor: 0,
+        walk: MapperWalk::EMPTY,
         cleared: 0,
     };
 
@@ -500,7 +499,7 @@ impl RangeBatch {
     fn clear(&mut self) {
         self.frames.fill(0);
         (self.lo, self.next, self.n, self.done, self.err) = (0, 0, 0, false, None);
-        (self.bound, self.cursor, self.cleared) = (0, 0, 0);
+        (self.walk, self.cleared) = (MapperWalk::EMPTY, 0);
     }
 }
 
@@ -520,65 +519,84 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
         })
         .map_err(range_status)?;
     (b.lo, b.next, b.n, b.done, b.err) = (st.lo, st.next, st.n, st.done, st.err);
-    b.bound = vmos.max_mapper(call.id);
+    b.walk = MapperWalk::new(vmos, call.id, b.lo, b.next.saturating_sub(b.lo));
     Ok(())
 }
 
-/// The next process (above the last one cleared) that maps the batch's span, if any.
+/// The next space (and node) the batch's walk visits: one that maps some of the batch's span, in the VMO or a node below it. `None`: the walk is over.
 pub fn vmo_range_next_owner<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: RangeCall,
-    batch: &RangeBatch,
-) -> Option<u64> {
-    if batch.next <= batch.lo {
-        return None;
-    }
-    c.mem
-        .fam(call.id)
-        .vmos
-        .next_mapper(call.id, batch.cursor, batch.bound)
+    batch: &mut RangeBatch,
+) -> Option<Visit> {
+    batch.walk.next(c.mem.fam(call.id).vmos)
 }
 
-/// B: clear the batch's span in the address space of process `owner` (the caller holds it, and no other), for the VMO and every node below it.
+/// B: clear the batch's span in the address space of process `visit.owner` (the caller holds it, and no other), in the node the visit names.
 pub fn vmo_range_unmap_owner<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    n: usize,
+    batch: &mut RangeBatch,
+    visit: Visit,
+) {
+    let (first, count) = visit.span();
+    // (the translations go from every hart before the locks drop (SMP5): a sibling that faults the page in meanwhile must not leave another hart
+    // writing the frame this clear took away)
+    let cleared = visit_owner(c, &visit, Shoot::Call(n), |a, mm| {
+        a.unmap_vmo_pages(mm, visit.node, first, count)
+    });
+    batch.cleared = batch.cleared.saturating_add(cleared);
+}
+
+/// B whole: every space the batch's walk visits, one after another (the host tests, where nothing runs between the visits). A frame of its own (KT13).
+#[inline(never)]
+pub fn vmo_range_unmap_all<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     n: usize,
     call: RangeCall,
     batch: &mut RangeBatch,
-    owner: u64,
 ) {
+    while let Some(v) = vmo_range_next_owner(c, call, batch) {
+        vmo_range_unmap_owner(c, n, batch, v);
+    }
+}
+
+/// How a visit's apply has the harts that ran the space drop what they cached.
+#[derive(Debug, Clone, Copy)]
+pub enum Shoot {
+    /// For call `n` (`Machine::shootdown_of_call`).
+    Call(usize),
+    /// For the kernel's own sweeps (`Machine::shootdown_of`).
+    Sweep,
+}
+
+/// One visit of a `MapperWalk` (T335 A): `apply` changes process `visit.owner`'s space (the caller holds its `AS` lock and no other, then the family's
+/// lock), and when it says it changed something (a non-zero answer), every hart that ran the space drops what it cached before the locks go (TLB2:
+/// by the space's `ran_on` read after the change). A process that is gone holds its own frame references, which its teardown drops: nothing to do.
+pub fn visit_owner<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    visit: &Visit,
+    shoot: Shoot,
+    apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
+) -> u64 {
     let PCtx {
         procs,
         mem,
         machine,
         ..
     } = c;
-    let f = mem.fam(call.id);
-    let (mm, vmos) = (f.mm, f.vmos);
-    batch.cursor = owner;
-    let Some(p) = procs.get_mut(&owner) else {
-        return; // (a process that is gone holds its own frame references; its teardown drops them)
+    let mm = mem.fam(visit.node).mm;
+    let Some(p) = procs.get_mut(&visit.owner) else {
+        return 0;
     };
-    let (first, count) = (batch.lo, batch.next.saturating_sub(batch.lo));
-    let mut cleared = 0u64;
-    vmos.for_each_below(call.id, 0, &mut |d, base| {
-        if let Some(f) = first
-            .checked_sub(base)
-            .or((first.saturating_add(count) > base).then_some(0))
-        {
-            let k = first
-                .saturating_add(count)
-                .saturating_sub(base)
-                .saturating_sub(f);
-            cleared = cleared.saturating_add(p.aspace.held_mut().unmap_vmo_pages(mm, d, f, k));
+    let changed = apply(p.aspace.held_mut(), mm);
+    if changed != 0 {
+        match shoot {
+            Shoot::Call(n) => machine.shootdown_of_call(&p.aspace, n),
+            Shoot::Sweep => machine.shootdown_of(&p.aspace),
         }
-    });
-    batch.cleared = batch.cleared.saturating_add(cleared);
-    if cleared > 0 {
-        // the translations go from every hart before the locks drop (SMP5): a sibling that faults the page in meanwhile must not leave another hart
-        // writing the frame this clear took away
-        machine.shootdown_of_call(&p.aspace, n);
     }
+    changed
 }
 
 /// C: the VMO gives the frames back (B shot the translations down in each section, so no hart caches one: TLB2). Returns
@@ -607,9 +625,7 @@ pub fn vmo_range_step<M: PhysMem, X: Machine>(
 ) -> Result<bool, Status> {
     let mut batch = RangeBatch::EMPTY;
     vmo_range_take(c, call, &mut batch)?;
-    while let Some(owner) = vmo_range_next_owner(c, call, &batch) {
-        vmo_range_unmap_owner(c, n, call, &mut batch, owner);
-    }
+    vmo_range_unmap_all(c, n, call, &mut batch);
     vmo_range_finish(c, n, call, &mut batch)
 }
 

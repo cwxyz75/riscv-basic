@@ -48,10 +48,10 @@ pub use proc::{
     process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
     process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
     process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
-    tables_prepare, tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish,
+    tables_prepare, tables_step, tables_undo_step, visit_owner, vmo_range_begin, vmo_range_finish,
     vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine,
     MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
-    ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
+    ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
     REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};

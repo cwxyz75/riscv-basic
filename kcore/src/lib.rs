@@ -58,6 +58,7 @@ pub mod kwindow;
 pub mod latch;
 pub mod limits;
 pub mod linestate;
+pub mod mapwalk;
 pub mod memmap;
 pub mod msiid;
 pub mod name;

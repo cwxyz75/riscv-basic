@@ -325,6 +325,35 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     }
 }
 
+/// One part of `vmo_range_call` under the locks the part needs: `own` is the address space to hold (none for A and C); `f` gets the call's context.
+fn range_section<R>(
+    must: bool, // (false for C: the frames taken must go back whatever became of the caller)
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> Result<R, Status> {
+    locked_state(|s| -> Result<R, Status> {
+        let me = if must {
+            caller_pid(s)?
+        } else {
+            caller_pid(s).unwrap_or(0)
+        };
+        let mut machine = KernelMachine::default();
+        let _as = match own {
+            Some(pid) => AsLocks::one(s, pid),
+            None => AsLocks::none(),
+        };
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        Ok(f(&mut ctx))
+    })
+}
+
 /// `vmo_decommit` and `vmo_set_size` (T207 PR 3a, 3d): the pages go a batch at a time, and each batch in three parts under different locks, with nothing
 /// held between them: **A** the frames leave the VMO's index (memory locks only; from here a fault sees zeros), **B** each process that maps the span
 /// has it cleared, one address space at a time, found by the VMO's list of mappings, **C** every hart drops its translations and the frames go back.
@@ -332,83 +361,68 @@ fn map_info_call(a: [u64; 6]) -> Reply {
 /// leaves the batches before it done.
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
-    // one part under the locks the part needs: `own` is the address space to hold (none for A and C); `f` gets the call's context
-    fn section<R>(
-        must: bool, // (false for C: the frames taken must go back whatever became of the caller)
-        own: Option<u64>,
-        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-    ) -> Result<R, Status> {
-        locked_state(|s| -> Result<R, Status> {
-            let me = if must {
-                caller_pid(s)?
-            } else {
-                caller_pid(s).unwrap_or(0)
-            };
-            let mut machine = KernelMachine::default();
-            let _as = match own {
-                Some(pid) => AsLocks::one(s, pid),
-                None => AsLocks::none(),
-            };
-            let mut mem = crate::vmofam::Session::call();
-            let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
-                procs: &mut s.procs,
-                me,
-                mem: &mut mem,
-                machine: &mut machine,
-            };
-            Ok(f(&mut ctx))
-        })
-    }
-    let call = match section(true, None, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
+    let call = match range_section(true, None, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
         Ok(Ok(Some(c))) => c,
         Ok(Ok(None)) => return Ok((None, None)),
         Ok(Err(e)) | Err(e) => return bad(e),
     };
-    // (the batch is filled in place by each step: one copy of its frames, in this frame, KT13)
-    let mut batch = ksys::RangeBatch::EMPTY;
-    let r: Result<(), Status> = (|| loop {
-        // A
-        section(true, None, |ctx| {
-            ksys::vmo_range_take(ctx, call, &mut batch)
-        })??;
-        // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
-        let mut walked: Result<(), Status> = Ok(());
-        loop {
-            let owner = match section(true, None, |ctx| {
-                ksys::vmo_range_next_owner(ctx, call, &batch)
-            }) {
-                Ok(Some(o)) => o,
-                Ok(None) => break,
-                Err(e) => {
-                    walked = Err(e);
-                    break;
-                }
-            };
-            if let Err(e) = section(true, Some(owner), |ctx| {
-                ksys::vmo_range_unmap_owner(ctx, n, call, &mut batch, owner)
-            }) {
-                walked = Err(e);
-                break;
-            }
-        }
-        // C
-        let done = section(false, None, |ctx| {
-            ksys::vmo_range_finish(ctx, n, call, &mut batch)
-        })??;
-        walked?;
-        if done {
-            return Ok(());
-        }
-        // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
-        irq::window();
-    })();
+    let r = range_batches(n, call);
     // (T317: a pager's VMO kept its dirty pages: the clean ones went, and the call says BAD_STATE)
     let kept = range_finish_call(call, r.is_ok());
     match r {
         Ok(()) if kept => bad(Status::BadState),
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
+    }
+}
+
+/// The batches of `vmo_range_call`, with a switch point between two. A frame of its own (KT13): the batch is filled in place by each, one copy of its
+/// frames, in this frame.
+#[inline(never)]
+fn range_batches(n: usize, call: ksys::RangeCall) -> Result<(), Status> {
+    let mut batch = ksys::RangeBatch::EMPTY;
+    loop {
+        if range_batch(n, call, &mut batch)? {
+            return Ok(());
+        }
+        // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
+        irq::window();
+    }
+}
+
+/// One batch of `vmo_range_call`, its three parts A, B and C: whether the range is done. A frame of its own (KT13).
+#[inline(never)]
+fn range_batch(
+    n: usize,
+    call: ksys::RangeCall,
+    batch: &mut ksys::RangeBatch,
+) -> Result<bool, Status> {
+    // A
+    range_section(true, None, |ctx| ksys::vmo_range_take(ctx, call, batch))??;
+    // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
+    let walked = range_walk(n, call, batch);
+    // C
+    let done = range_section(false, None, |ctx| {
+        ksys::vmo_range_finish(ctx, n, call, batch)
+    })??;
+    walked?;
+    Ok(done)
+}
+
+/// Part B of `vmo_range_call`: each process that maps the batch's span has it cleared, one address space (and one node of the family) at a time, found
+/// by the walk over the VMO's list of mappings (T335 A). A frame of its own (KT13).
+#[inline(never)]
+fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> Result<(), Status> {
+    loop {
+        let visit = match range_section(true, None, |ctx| {
+            ksys::vmo_range_next_owner(ctx, call, batch)
+        })? {
+            Some(v) => v,
+            None => return Ok(()),
+        };
+        range_section(true, Some(visit.owner), |ctx| {
+            ksys::vmo_range_unmap_owner(ctx, n, batch, visit)
+        })?;
     }
 }
 
@@ -472,9 +486,9 @@ fn reclaim_step() -> Option<u64> {
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
-    while let Some(owner) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &step)) {
-        reclaim_section(Some(owner), |c| {
-            ksys::reclaim::reclaim_age_owner(c, &mut step, owner)
+    while let Some(v) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        reclaim_section(Some(v.owner), |c| {
+            ksys::reclaim::reclaim_age_owner(c, &mut step, v)
         });
     }
     if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
@@ -524,9 +538,9 @@ fn reclaim_drop(s: &mut UserState, step: &ksys::reclaim::Step) -> u64 {
 /// shot down. A frame of its own (KT13).
 #[inline(never)]
 fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
-    while let Some(owner) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
-        reclaim_in(s, Some(owner), |c| {
-            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, call, batch, owner)
+    while let Some(v) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
+        reclaim_in(s, Some(v.owner), |c| {
+            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, batch, v)
         });
     }
 }
@@ -587,9 +601,9 @@ fn swap_step() -> Option<u64> {
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
-    while let Some(owner) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &step)) {
-        reclaim_section(Some(owner), |c| {
-            ksys::reclaim::reclaim_age_owner(c, &mut step, owner)
+    while let Some(v) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+        reclaim_section(Some(v.owner), |c| {
+            ksys::reclaim::reclaim_age_owner(c, &mut step, v)
         });
     }
     let Some((first, end)) = reclaim_section(None, |c| ksys::swap::swap_settle(c, &step)) else {
@@ -619,18 +633,12 @@ fn swap_step() -> Option<u64> {
 /// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
 #[inline(never)]
 fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
-    let Some(pfn) = reclaim_section(None, |c| ksys::swap::swap_out_begin(c, vmo, page)) else {
+    let Some((pfn, mut walk)) = reclaim_section(None, |c| ksys::swap::swap_out_begin(c, vmo, page))
+    else {
         return kcore::swap::Stage::GivenUp;
     };
-    let bound = reclaim_section(None, |c| ksys::swap::swap_unmap_bound(c, vmo));
-    let mut cursor = 0u64;
-    while let Some(owner) =
-        reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, cursor, bound))
-    {
-        reclaim_section(Some(owner), |c| {
-            ksys::swap::swap_unmap_owner(c, vmo, page, owner)
-        });
-        cursor = owner;
+    while let Some(v) = reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
+        reclaim_section(Some(v.owner), |c| ksys::swap::swap_unmap_owner(c, v));
     }
     locked_state(|s| {
         let _as = AsLocks::none();
