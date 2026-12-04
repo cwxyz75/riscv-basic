@@ -1755,6 +1755,43 @@ fn a_periodic_cpu_timer_counts_periods_of_cpu_time() -> Outcome {
     r
 }
 
+/// OF2 (the subject-gone rule, review finding 11): the threads of a process that is killed end with it, not one by one; a timer on the CPU clock of such a thread
+/// fires once when the process ends, and one set on it afterwards fires in the call.
+fn a_thread_cpu_timer_fires_when_its_process_is_killed() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    let (p, mine) = launch(71)?;
+    let ts = [child_thread(p, 0, 71)?, child_thread(p, 1, 71)?];
+    let r = (|| {
+        ensure!(reports_arrive(mine, 500), "the threads count");
+        let far = thread_cpu(ts[0])? + 3_600_000_000_000;
+        let t = cpu_timer(CLOCK_THREAD_CPU, ts[0], far)?;
+        ensure!(
+            !signalled(t)?,
+            "a deadline an hour of CPU time away is not reached"
+        );
+        ensure_eq!(st(sys::process_kill(p, -4)), Some(S::Ok), "kill");
+        wait_ended(p, 1000)?;
+        ensure!(
+            signalled(t)?,
+            "the timer on a thread killed with its process did not fire"
+        );
+        ensure_eq!(sys::timer_take(t).a1, 1, "once");
+        let late = cpu_timer(CLOCK_THREAD_CPU, ts[1], far)?;
+        ensure!(
+            signalled(late)?,
+            "a timer set on a thread that ended with its process did not fire in the call"
+        );
+        for h in [t, late] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    for h in ts.into_iter().chain([p, mine]) {
+        sys::handle_close(h);
+    }
+    r
+}
+
 /// OF2: only so many timers may wait on CPU clocks at once (256): the next set is QUOTA and changes nothing, re-arming one that waits is fine, and a
 /// cancel makes room.
 fn cpu_timers_are_bounded_and_a_refused_set_changes_nothing() -> Outcome {
@@ -37193,6 +37230,10 @@ pub fn app_main() -> i32 {
         (
             "a_periodic_cpu_timer_counts_periods_of_cpu_time",
             a_periodic_cpu_timer_counts_periods_of_cpu_time,
+        ),
+        (
+            "a_thread_cpu_timer_fires_when_its_process_is_killed",
+            a_thread_cpu_timer_fires_when_its_process_is_killed,
         ),
         (
             "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",

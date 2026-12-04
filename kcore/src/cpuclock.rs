@@ -22,7 +22,7 @@
 //! times it in CPU time (the other threads run on meanwhile). A deadline already passed when the timer is set fires in the call. There is no slack on a CPU
 //! clock: the alarm is exact.
 
-use crate::sync::{AtomicU64, Ordering};
+use crate::sync::{fence, AtomicU64, Ordering};
 use alloc::vec::Vec;
 
 /// No alarm: a thread or a process with no armed CPU timer.
@@ -52,11 +52,41 @@ pub const MIN_STEP: u64 = 20_000;
 /// How many processes' clocks the table holds (the process backstop is at most `limits::AS_HELD_MOST`, 64, today; T214 raises it and this must follow).
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
 
+/// The state of a record's slot in the low two bits of `Rec::state`: free, in use, or being made.
+const FREE: u64 = 0;
+const LIVE: u64 = 1;
+const MAKING: u64 = 2;
+/// The process is gone but a thread of it still has a scheduler record carrying the tag (it can still be charged): the slot is held until the last record is
+/// reaped, so that a slot handed out again never receives the charge of a dead process's thread.
+const DYING: u64 = 3;
+/// In `Rec::refs`: `free` was called (the slot is released when the count of scheduler records reaches 0).
+const FREED: u64 = 1 << 32;
+
+/// The ordering of the pairs a deadline crossed between two harts depends on (the charge's add and read of the alarm, the alarm's store and the read of the
+/// total): sequentially consistent, or, under the negative control `fault-cpuclock-relaxed`, relaxed (the loom test must then fail).
+const fn sc() -> Ordering {
+    if cfg!(feature = "fault-cpuclock-relaxed") {
+        Ordering::Relaxed
+    } else {
+        Ordering::SeqCst
+    }
+}
+
+/// The full fence between a store and the load of the other side's variable (the store-buffering shape of a deadline crossed between a charge and an arming);
+/// absent under the negative control.
+fn full_fence() {
+    if !cfg!(feature = "fault-cpuclock-relaxed") {
+        fence(Ordering::SeqCst);
+    }
+}
+
 struct Rec {
-    /// The generation of the slot's use; bumped when the slot is handed out, so a tag of an earlier use is dropped.
-    generation: AtomicU64,
-    /// Handed out and not yet freed (1) or free (0).
-    used: AtomicU64,
+    /// The generation of the slot's use (from bit 2) and its state (`FREE`, `LIVE`, `MAKING`, the low two bits) in one word, so that a tag of an earlier use
+    /// never matches a later use (one load decides it, there is no window between a generation and a flag). The generation is bumped when the slot is handed
+    /// out.
+    state: AtomicU64,
+    /// The scheduler records that carry this record's tag (low 32 bits: every charge of such a record may reach this record) and [`FREED`].
+    refs: AtomicU64,
     /// What the threads of the process have run, nanoseconds, as charged by the scheduler (a thread's last interval is charged when it stops running or when a
     /// reader brings the accounts up to date). Only grows.
     accrued: AtomicU64,
@@ -86,8 +116,8 @@ impl ClockTable {
             armed: AtomicU64::new(0),
             recs: (0..n)
                 .map(|_| Rec {
-                    generation: AtomicU64::new(0),
-                    used: AtomicU64::new(0),
+                    state: AtomicU64::new(0),
+                    refs: AtomicU64::new(0),
                     accrued: AtomicU64::new(0),
                     alarm: AtomicU64::new(NEVER),
                     threads: AtomicU64::new(0),
@@ -100,9 +130,16 @@ impl ClockTable {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a shift and a mask of a 64-bit tag
     fn rec(&self, tag: ClockTag) -> Option<&Rec> {
         let r = self.recs.get((tag & ((1 << SLOT_BITS) - 1)) as usize)?;
-        (tag != 0
-            && r.generation.load(Ordering::Relaxed) == u64::from(tag >> SLOT_BITS)
-            && r.used.load(Ordering::Relaxed) == 1)
+        (tag != 0 && r.state.load(Ordering::Acquire) == (u64::from(tag >> SLOT_BITS) << 2 | LIVE))
+            .then_some(r)
+    }
+
+    /// The record `tag` names while a scheduler record can still charge it (in use, or freed but held for them).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a shift and a mask of a 64-bit tag
+    fn rec_charged(&self, tag: ClockTag) -> Option<&Rec> {
+        let r = self.recs.get((tag & ((1 << SLOT_BITS) - 1)) as usize)?;
+        let s = r.state.load(Ordering::Acquire);
+        (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | DYING))
             .then_some(r)
     }
 
@@ -110,39 +147,77 @@ impl ClockTable {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 22 bits and the slot index is below 1024 (see `MAX_PROC_CLOCKS`)
     pub fn alloc(&self) -> Option<ClockTag> {
         for (i, r) in self.recs.iter().enumerate() {
-            if r.used
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Relaxed)
+            let s = r.state.load(Ordering::Relaxed);
+            if s & 3 != FREE {
+                continue;
+            }
+            let g = (((s >> 2) + 1) & 0x3f_ffff).max(1);
+            // (MAKING: nobody reads a record that is not LIVE, so the fields are set before it is shown)
+            if r.state
+                .compare_exchange(s, g << 2 | MAKING, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                // (2: being made; nobody reads a record that is not 1, so the fields are set before it is shown)
-                let g = (r.generation.load(Ordering::Relaxed) + 1) & 0x3f_ffff;
-                let g = g.max(1);
-                r.generation.store(g, Ordering::Relaxed);
                 r.accrued.store(0, Ordering::Relaxed);
                 r.alarm.store(NEVER, Ordering::Relaxed);
                 r.threads.store(0, Ordering::Relaxed);
-                r.used.store(1, Ordering::Release);
+                r.refs.store(0, Ordering::Relaxed);
+                r.state.store(g << 2 | LIVE, Ordering::Release);
                 return Some(((g as u32) << SLOT_BITS) | i as u32);
             }
         }
         None
     }
 
-    /// The process is gone: its record is free again, and a tag of this use is stale.
+    /// The process is gone: a tag of this use is stale for every call but the charges of scheduler records that still carry it, and the record is free again
+    /// once the last of them is reaped (now, if there is none). The timer table that sets the alarm runs under the object lock the caller holds.
     pub fn free(&self, tag: ClockTag) {
+        let Some(r) = self.rec(tag) else { return };
+        if r.alarm.swap(NEVER, sc()) != NEVER {
+            self.armed.fetch_sub(1, Ordering::SeqCst);
+        }
+        let s = r.state.load(Ordering::Relaxed);
+        r.state.store(s & !3 | DYING, Ordering::Release);
+        if r.refs.fetch_or(FREED, Ordering::AcqRel) & (FREED - 1) == 0 {
+            r.state.store(s & !3 | FREE, Ordering::Release);
+        }
+    }
+
+    /// A scheduler record now carries `tag` (a thread of the process was made).
+    pub fn thread_ref(&self, tag: ClockTag) {
         if let Some(r) = self.rec(tag) {
-            if r.alarm.swap(NEVER, Ordering::SeqCst) != NEVER {
-                self.armed.fetch_sub(1, Ordering::Relaxed);
-            }
-            r.used.store(0, Ordering::Release);
+            r.refs.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A scheduler record that carried `tag` is gone (reaped): the last one of a freed record releases the slot.
+    pub fn thread_unref(&self, tag: ClockTag) {
+        let Some(r) = self.rec_charged(tag) else {
+            return;
+        };
+        if r.refs.fetch_sub(1, Ordering::AcqRel) == FREED | 1 {
+            let s = r.state.load(Ordering::Relaxed);
+            r.state.store(s & !3 | FREE, Ordering::Release);
         }
     }
 
     /// A thread of the process ran for `dt` nanoseconds. Returns whether the clock is now at or past its alarm. A stale or zero tag: no.
+    ///
+    /// While no process clock has an alarm this is one relaxed add (the total is exact all the same: it is what `object_get_info` reads, and the add is the
+    /// only way a thread's time reaches the process). While one has, the add and the read of the alarm are sequentially consistent, which with the alarm's
+    /// store and the read of the total that follows it ([`ClockTable::set_alarm`], [`ClockTable::reached`]) means a deadline crossed between the two is seen by
+    /// one of them. The one window left is a relaxed charge racing the first arming: it is closed by the arming itself, which makes every hart look again
+    /// (an inter-hart interrupt) and reads the total when it arms the hardware timer, long after that add has landed.
     pub fn charge(&self, tag: ClockTag, dt: u64) -> bool {
-        let Some(r) = self.rec(tag) else { return false };
-        let now = r.accrued.fetch_add(dt, Ordering::SeqCst).saturating_add(dt);
-        now >= r.alarm.load(Ordering::SeqCst)
+        let Some(r) = self.rec_charged(tag) else {
+            return false;
+        };
+        if self.armed.load(Ordering::Relaxed) == 0 {
+            r.accrued.fetch_add(dt, Ordering::Relaxed);
+            return false;
+        }
+        let now = r.accrued.fetch_add(dt, sc()).saturating_add(dt);
+        full_fence();
+        now >= r.alarm.load(sc())
     }
 
     /// The CPU time the process has run, as charged so far (`None`: a stale tag).
@@ -161,13 +236,14 @@ impl ClockTable {
     /// read, so a deadline crossed meanwhile is never lost (a store buffer would otherwise let both miss).
     pub fn set_alarm(&self, tag: ClockTag, at: u64) {
         if let Some(r) = self.rec(tag) {
-            let was = r.alarm.swap(at, Ordering::SeqCst);
+            let was = r.alarm.swap(at, sc());
+            full_fence();
             match (was == NEVER, at == NEVER) {
                 (true, false) => {
-                    self.armed.fetch_add(1, Ordering::Relaxed);
+                    self.armed.fetch_add(1, Ordering::SeqCst);
                 }
                 (false, true) => {
-                    self.armed.fetch_sub(1, Ordering::Relaxed);
+                    self.armed.fetch_sub(1, Ordering::SeqCst);
                 }
                 _ => {}
             }
@@ -181,8 +257,7 @@ impl ClockTable {
 
     /// Whether the process's clock has reached `at` (read after [`ClockTable::set_alarm`]).
     pub fn reached(&self, tag: ClockTag, at: u64) -> bool {
-        self.rec(tag)
-            .is_some_and(|r| r.accrued.load(Ordering::SeqCst) >= at)
+        self.rec(tag).is_some_and(|r| r.accrued.load(sc()) >= at)
     }
 
     /// A thread of the process came into being.
@@ -216,7 +291,7 @@ impl ClockTable {
         if alarm == NEVER {
             return None;
         }
-        let left = alarm.saturating_sub(r.accrued.load(Ordering::SeqCst));
+        let left = alarm.saturating_sub(r.accrued.load(Ordering::Relaxed));
         let k = r.threads.load(Ordering::Relaxed).min(parallel).max(1);
         // (a floor: when fewer threads run than the count says, each early interrupt finds 1/k of what is left, a tail of back-to-back interrupts; the floor ends it
         // and costs at most [`MIN_STEP`] of lateness when all k do run)

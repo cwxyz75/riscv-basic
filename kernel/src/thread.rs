@@ -1456,10 +1456,9 @@ pub fn timer_interrupt() -> bool {
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
-    // (OF2) a CPU clock at its alarm: the running thread is charged up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
-    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one lock of its
-    // own hart's queue and a flag test.
-    sched().charge_now(h);
+    // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
+    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
+    // own hart's queue lock and a flag test.
     if sched().cpu_poll(h) {
         crate::user::timers::cpu_tick(h);
     }

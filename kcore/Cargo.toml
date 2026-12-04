@@ -13,6 +13,10 @@ iommucore = { path = "../iommucore" }
 # Negative control (L11d): a hart never pulls work from another hart's queue. Off in every real build; the kernel's
 # `fault-skip-pull` turns it on and the test that needs the pull must then fail.
 fault-skip-pull = []
+# OF2's negative controls: the sequentially consistent pairs of the process CPU clocks made relaxed, and `set_cpu_alarm` not looking for a thread that moved
+# (the concurrency tests must fail with them)
+fault-cpuclock-relaxed = []
+fault-cpu-alarm-no-retry = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
 fault-skip-overloaded = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.

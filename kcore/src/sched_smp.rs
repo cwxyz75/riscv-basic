@@ -749,11 +749,19 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         any
     }
 
-    /// The timer interrupt of hart `h`, after its running thread was charged (OF2): whether a CPU clock is at its alarm, here or, while a process's clock has
+    /// The timer interrupt of hart `h`: its running thread is charged up to now, and (OF2) whether a CPU clock is at its alarm, here or, while a process's clock has
     /// an alarm, anywhere (every hart's accounts are brought up to date, so that a clock that crossed its alarm by the time of threads running on several harts is
     /// found by whichever hart's interrupt comes first, not by the one that happened to charge last).
     pub fn cpu_poll(&self, h: usize) -> bool {
-        let mut hit = self.take_cpu_hit(h);
+        // (hart h's running thread is charged up to now and its hit taken under one take of its queue's lock: one lock where `charge_now` and `take_cpu_hit` were two)
+        let (mut hit, look) = {
+            let mut q = self.lq(h);
+            let look = self.clock.is_some_and(|f| q.charge(f()));
+            (q.take_cpu_hit(), look)
+        };
+        if look {
+            self.mark(h); // (as `charge_now`: the budgets changed what should run here)
+        }
         if self.clocks.any_alarm() && self.clock.is_some() {
             self.charge_all();
             hit |= self.take_all_cpu_hits();
@@ -783,6 +791,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                     drop(q);
                     self.mark(h);
                     return Ok(());
+                }
+                if cfg!(feature = "fault-cpu-alarm-no-retry") {
+                    return Ok(()); // negative control: the thread moved, the alarm is lost
                 }
             }
             core::hint::spin_loop();
