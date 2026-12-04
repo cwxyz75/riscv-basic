@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -137,10 +137,27 @@ kernel: kernel-main
 os-test:
 	cargo test -p abi -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio
 	$(MAKE) os-models
+	$(MAKE) os-models-futex
 
 # AR1 (OD143): the kernel compiles against the AArch64 stub in kernel/src/arch/aarch64 (no code is built or run for it).
 os-aarch64-check:
 	cd kernel && cargo check --target aarch64-unknown-none
+
+# OF4's negative controls, a job of their own (each rebuilds kcore with a fault feature: eleven builds, which the `models` job's budget cannot hold; TESTING.md, "Budgets"):
+# a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
+# its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
+os-models-futex:
+	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
 
 # The loom and shuttle model checkers alone (CI runs them as their own job, parallel to the host tests).
 os-models:
@@ -158,18 +175,6 @@ os-models:
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-binder-wake was not caught by port_concurrency'; exit 1; fi
-	# OF4's negative controls: a shared key that includes the process, a requeue that loses a sleeper, a bitset wake that ignores the bits (the model), a requeue that detaches under one lock and attaches under the other, a give-up that looks under the old key only, an end of process that sweeps the buckets once (loom and shuttle: they must be caught by the interleavings)
-	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@if cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi >/dev/null 2>&1; then echo 'fault-iommu-msi-basic was not caught by iodomain_vectors_model'; exit 1; fi
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --target-dir target/loom
@@ -655,7 +660,7 @@ epic-bisect:
 # Tier 0, the feature gate (OD144, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # the host tests, the model checkers, and a build of everything for the target. Nothing here starts QEMU (the docs check refuses it).
 # CI runs it (the `host`, `models` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint test os-models os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check lint test os-models os-models-futex os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the
