@@ -67,10 +67,13 @@ pub use vmo::{
 };
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
-    channel_call_send_staged, futex_pi_resolve, futex_pi_word_present, futex_wait_check,
-    futex_wait_enqueue, futex_wait_report, futex_wait_resolve, futex_wait_resolve_in, futex_wake,
-    futex_wake_args, object_wait_check, object_wait_report, port_poll_many, port_wait_many_check,
-    port_wait_many_report, signals_of, Call, FutexCheck, FutexWord, ObjectWait, PiWord,
+    channel_call_send_staged, futex_flags, futex_pi_maps_shared, futex_pi_resolve,
+    futex_pi_word_present, futex_pi_word_present_shared, futex_requeue, futex_requeue_resolve,
+    futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
+    futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
+    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
+    port_wait_many_check, port_wait_many_report, signals_of, Call, FutexCheck, FutexFlags,
+    FutexWord, ObjectWait, PiWord, RequeueWord, WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};

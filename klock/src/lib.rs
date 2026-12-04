@@ -39,6 +39,7 @@ pub enum Class {
     Obj = 1,
     As = 2,
     Procs = 3,
+    /// One instance per bucket (its index): two at once only in `futex_requeue`, ascending (`allows_two`).
     Futex = 4,
     /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
     /// families exists; the instance is the family's tag.
@@ -90,9 +91,13 @@ impl Class {
     ];
 
     /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,
-    /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id); every other class "never two" (3.3).
+    /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), and the futex
+    /// buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4); every other class "never two" (3.3).
     pub fn allows_two(self) -> bool {
-        matches!(self, Class::Rq | Class::As | Class::Tt | Class::Kstack)
+        matches!(
+            self,
+            Class::Rq | Class::As | Class::Tt | Class::Kstack | Class::Futex
+        )
     }
 
     /// How many locks of this class one hart may hold at once, when `allows_two`: two run queues, and as many address spaces as there are

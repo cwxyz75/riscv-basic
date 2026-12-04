@@ -23,6 +23,8 @@ struct W {
     jobs: kcore::job::Jobs,
     mm: Mm<FakeMem>,
     futexes: kcore::futex::FutexTable<kcore::futex::LocalBuckets>,
+    /// The VMO process 1 maps at `MEM` (4 pages).
+    vmo: u64,
 }
 
 /// `futex_wake` as the kernel runs it, collecting the ids it would wake.
@@ -32,26 +34,17 @@ fn wake(w: &W, pid: u64, a: [u64; 6]) -> Result<Vec<u64>, Status> {
     Ok(ids)
 }
 
-fn world() -> W {
-    let mut mm = Mm {
-        db: FrameDb::new(3000, 400),
-        mem: FakeMem::default(),
-    };
-    let kernel = PageTable::new(&mut mm).unwrap();
-    let mut vmos = Vmos::new();
-    let mut jobs = kcore::job::Jobs::new();
-    let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
-    let v = vmos.create(&mut jobs, 4);
-    aspace
-        .map_region(&mut vmos, MEM, 4, v, 0, Perms::RW.user())
-        .unwrap();
-    let p = Process {
+fn process(pid: u64, aspace: AddressSpace) -> Process {
+    Process {
         live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(1, aspace)),
+        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
         handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
             .ok()
             .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
+        tag: kcore::asid::AsTag {
+            asid: pid as u16,
+            gen: 1,
+        },
         vmos: Vec::new(),
         entry: 0,
         arg: 0,
@@ -70,7 +63,23 @@ fn world() -> W {
         stack_hint: 0,
         libsys: Default::default(),
         clock: 0,
+    }
+}
+
+fn world() -> W {
+    let mut mm = Mm {
+        db: FrameDb::new(3000, 400),
+        mem: FakeMem::default(),
     };
+    let kernel = PageTable::new(&mut mm).unwrap();
+    let mut vmos = Vmos::new();
+    let mut jobs = kcore::job::Jobs::new();
+    let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
+    let v = vmos.create(&mut jobs, 4);
+    aspace
+        .map_region(&mut vmos, MEM, 4, v, 0, Perms::RW.user())
+        .unwrap();
+    let p = process(1, aspace);
     let mut us = UserState::new();
     ksys::put_process(&mut us.procs, 1, p);
     W {
@@ -79,6 +88,7 @@ fn world() -> W {
         jobs,
         mm,
         futexes: kcore::futex::FutexTable::new(kcore::futex::LocalBuckets::new()),
+        vmo: v,
     }
 }
 
@@ -417,20 +427,36 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
 
 // ---- futex ----
 
+use kcore::futex::Key;
+use ksys::FutexCheck;
+
+/// `futex_wait` of `who` in process `pid`, by the kernel's two halves.
+fn wait_in(w: &mut W, pid: u64, who: u64, a: [u64; 6]) -> Result<FutexCheck, Status> {
+    ksys::futex_wait_check(
+        &mut w.us,
+        &w.futexes,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        pid,
+        who,
+        a,
+    )
+}
+
+/// The key and the mark of a wait that went to sleep.
+fn slept(c: Result<FutexCheck, Status>) -> (Key, u64) {
+    match c.unwrap() {
+        FutexCheck::Sleep { key, mark } => (key, mark),
+        other => panic!("not asleep: {other:?}"),
+    }
+}
+
 #[test]
 fn futex_wait_compares_polls_and_enqueues() {
     let mut w = world();
     w.poke(MEM, &5u32.to_le_bytes());
     let who = 42;
     let check = |w: &mut W, addr: u64, expected: u64, deadline: u64| {
-        ksys::futex_wait_check(
-            &mut w.us,
-            &w.futexes,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            who,
-            [addr, expected, deadline, 0, 0, 0],
-        )
+        wait_in(w, 1, who, [addr, expected, deadline, 0, 0, 0])
     };
     assert_eq!(
         check(&mut w, MEM, 1 << 32, 9),
@@ -449,37 +475,36 @@ fn futex_wait_compares_polls_and_enqueues() {
     );
     assert_eq!(
         check(&mut w, MEM, 6, 9).unwrap(),
-        ksys::FutexCheck::Done(Status::ShouldWait),
+        FutexCheck::Done(Status::ShouldWait),
         "the word changed: do not sleep"
     );
     assert_eq!(
         check(&mut w, MEM, 5, 0).unwrap(),
-        ksys::FutexCheck::Done(Status::TimedOut),
+        FutexCheck::Done(Status::TimedOut),
         "a poll"
     );
-    assert!(
-        !w.futexes.contains((1, MEM), who),
-        "neither refusal enqueued"
-    );
-    assert_eq!(check(&mut w, MEM, 5, 9).unwrap(), ksys::FutexCheck::Sleep);
-    assert!(w.futexes.contains((1, MEM), who));
+    let key = Key::private(1, MEM);
+    assert!(!w.futexes.contains(key, who), "neither refusal enqueued");
+    let (k, mark) = slept(check(&mut w, MEM, 5, 9));
+    assert_eq!(k, key);
+    assert!(w.futexes.contains(key, who));
     // woken by futex_wake: removed from the table, so the report is a plain success
     let ids = wake(&w, 1, [MEM, 1, 0, 0, 0, 0]).unwrap();
     assert_eq!(ids, vec![who]);
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, (1, MEM), who, || true),
+        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
         Ok((None, None))
     );
     // a sleeper whose deadline passed is still in the table: the report removes it
-    assert_eq!(check(&mut w, MEM, 5, 9).unwrap(), ksys::FutexCheck::Sleep);
+    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, (1, MEM), who, || false),
+        ksys::futex_wait_report(&w.futexes, key, mark, who, || false),
         Err((Status::TimedOut, None, None))
     );
-    assert!(!w.futexes.contains((1, MEM), who));
-    assert_eq!(check(&mut w, MEM, 5, 9).unwrap(), ksys::FutexCheck::Sleep);
+    assert!(!w.futexes.contains(key, who));
+    let (_, mark) = slept(check(&mut w, MEM, 5, 9));
     assert_eq!(
-        ksys::futex_wait_report(&w.futexes, (1, MEM), who, || true),
+        ksys::futex_wait_report(&w.futexes, key, mark, who, || true),
         Err((Status::Interrupted, None, None))
     );
 }
@@ -496,18 +521,7 @@ fn futex_wake_checks_the_address_and_counts() {
     }
     w.poke(MEM, &5u32.to_le_bytes());
     for who in [1u64, 2, 3] {
-        assert_eq!(
-            ksys::futex_wait_check(
-                &mut w.us,
-                &w.futexes,
-                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-                1,
-                who,
-                [MEM, 5, 9, 0, 0, 0]
-            )
-            .unwrap(),
-            ksys::FutexCheck::Sleep
-        );
+        slept(wait_in(&mut w, 1, who, [MEM, 5, 9, 0, 0, 0]));
     }
     assert_eq!(
         wake(&w, 1, [MEM, 2, 0, 0, 0, 0]).unwrap(),
@@ -518,6 +532,370 @@ fn futex_wake_checks_the_address_and_counts() {
     assert_eq!(
         wake(&w, 1, [MEM, 9, 0, 0, 0, 0]).unwrap(),
         Vec::<u64>::new()
+    );
+}
+
+/// A second process that maps pages `first .. first + 4 - first` of the first one's VMO at `at` with `perms` (OF4: two processes that share a VMO).
+fn share(w: &mut W, pid: u64, at: u64, first: u64, perms: Perms) {
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    let mut space = AddressSpace::new(PageTable::new_with_kernel_half(&mut w.mm, &kernel).unwrap());
+    space
+        .map_region(&mut w.vmos, at, 4 - first, w.vmo, first, perms.user())
+        .unwrap();
+    ksys::put_process(&mut w.us.procs, pid, process(pid, space));
+}
+
+const SHARED: u64 = abi::futex_flags::SHARED;
+const BITSET: u64 = abi::futex_flags::BITSET;
+const OTHER: u64 = 0x70_0000;
+
+#[test]
+fn a_shared_futex_is_the_vmo_and_the_offset() {
+    let mut w = world();
+    // process 2 maps the VMO's pages 1.. at OTHER: its word at OTHER is the byte 0x1000 of the VMO, which process 1 has at MEM + 0x1000
+    share(&mut w, 2, OTHER, 1, Perms::RW);
+    w.poke(MEM + 0x1000, &7u32.to_le_bytes());
+    let (k, _) = slept(wait_in(&mut w, 2, 20, [OTHER, 7, 9, SHARED, 0, 0]));
+    assert_eq!(k, Key::shared(w.vmo, 0x1000));
+    // a private sleeper on the same word does not meet it, and one on another word of the VMO neither
+    slept(wait_in(&mut w, 1, 10, [MEM + 0x1000, 7, 9, 0, 0, 0]));
+    w.poke(MEM + 0x1004, &7u32.to_le_bytes());
+    slept(wait_in(&mut w, 1, 11, [MEM + 0x1004, 7, 9, SHARED, 0, 0]));
+    let mut ids = Vec::new();
+    let n = ksys::futex_wake_in(
+        &w.futexes,
+        w.us.procs.get(&1).unwrap().aspace.held_ref(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        [MEM + 0x1000, 9, SHARED, 0, 0, 0],
+        |t| ids.extend_from_slice(t),
+    )
+    .unwrap();
+    assert_eq!(
+        (n, ids),
+        (1, vec![20]),
+        "the wake from process 1 reaches process 2's sleeper only"
+    );
+    assert_eq!(
+        wake(&w, 1, [MEM + 0x1000, 9, 0, 0, 0, 0]).unwrap(),
+        vec![10]
+    );
+}
+
+#[test]
+fn a_shared_wake_needs_a_writable_mapping() {
+    let mut w = world();
+    share(&mut w, 2, OTHER, 0, Perms::R);
+    w.poke(MEM, &1u32.to_le_bytes());
+    slept(wait_in(&mut w, 2, 20, [OTHER, 1, 9, SHARED, 0, 0]));
+    let mut ids = Vec::new();
+    let mut try_wake = |w: &mut W, pid: u64, addr: u64| {
+        ksys::futex_wake_in(
+            &w.futexes,
+            w.us.procs.get(&pid).unwrap().aspace.held_ref(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            pid,
+            [addr, 9, SHARED, 0, 0, 0],
+            |t| ids.extend_from_slice(t),
+        )
+    };
+    // a reader may sleep (above) but not wake (OD151); an unmapped word is INVALID_ARGS before the permission
+    assert_eq!(try_wake(&mut w, 2, OTHER), Err(Status::AccessDenied));
+    assert_eq!(try_wake(&mut w, 2, 0x10), Err(Status::InvalidArgs));
+    assert_eq!(try_wake(&mut w, 1, MEM), Ok(1));
+    assert_eq!(ids, vec![20]);
+}
+
+#[test]
+fn a_private_or_cow_mapping_refuses_the_shared_flag() {
+    use kcore::aspace::ChildMode;
+    let mut w = world();
+    w.poke(MEM, &1u32.to_le_bytes());
+    // a PRIVATE child and a SNAPSHOT child of the VMO, each mapped by process 2
+    for (mode, at) in [
+        (ChildMode::Private, OTHER),
+        (ChildMode::Snapshot, OTHER + 0x10_0000),
+    ] {
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
+            .unwrap();
+        w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
+        if w.us.procs.get(&2).is_none() {
+            share(&mut w, 2, 0x90_0000, 0, Perms::R);
+        }
+        let space = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+        space
+            .map_region(&mut w.vmos, at, 4, c, 0, Perms::RW.user())
+            .unwrap();
+        w.poke(MEM, &1u32.to_le_bytes());
+        assert_eq!(
+            wait_in(&mut w, 2, 30, [at, 0, 9, SHARED, 0, 0]),
+            Err(Status::BadState),
+            "{mode:?} child: its page can be replaced by a write"
+        );
+        // (a private wait on the child's word is fine)
+        assert!(matches!(
+            wait_in(&mut w, 2, 30, [at, 5, 9, 0, 0, 0]),
+            Ok(FutexCheck::Done(Status::ShouldWait))
+        ));
+    }
+    // the source of the children has children now (or a hidden node under it): it is refused too
+    assert_eq!(
+        wait_in(&mut w, 1, 31, [MEM, 1, 9, SHARED, 0, 0]),
+        Err(Status::BadState),
+        "a VMO with children"
+    );
+    // a plain mapping of a VMO of its own is fine; the refusal is made before the page is read
+    let v2 = w.vmos.create(&mut w.jobs, 1);
+    let space = w.us.procs.get_mut(&1).unwrap().aspace.held_mut();
+    space
+        .map_region(&mut w.vmos, 0x80_0000, 1, v2, 0, Perms::RW.user())
+        .unwrap();
+    assert!(matches!(
+        wait_in(&mut w, 1, 32, [0x80_0000, 0, 9, SHARED, 0, 0]),
+        Ok(FutexCheck::Sleep { .. })
+    ));
+}
+
+#[test]
+fn the_flags_word_and_the_bitset_are_checked() {
+    let mut w = world();
+    w.poke(MEM, &1u32.to_le_bytes());
+    let mut c = |a3: u64, a4: u64| wait_in(&mut w, 1, 50, [MEM, 1, 9, a3, a4, 0]);
+    assert_eq!(c(4, 0), Err(Status::InvalidArgs), "an undefined bit");
+    assert_eq!(c(1 << 40, 0), Err(Status::InvalidArgs));
+    assert_eq!(c(BITSET, 0), Err(Status::InvalidArgs), "a bitset of 0");
+    assert_eq!(
+        c(BITSET, 1 << 32),
+        Err(Status::InvalidArgs),
+        "a bitset over 32 bits"
+    );
+    // without BITSET the register is not looked at
+    assert!(matches!(c(0, 0), Ok(FutexCheck::Sleep { .. })));
+    let mut w2 = world();
+    w2.poke(MEM, &1u32.to_le_bytes());
+    assert_eq!(wake(&w2, 1, [MEM, 1, 4, 0, 0, 0]), Err(Status::InvalidArgs));
+    assert_eq!(
+        wake(&w2, 1, [MEM, 1, BITSET, 0, 0, 0]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        wake(&w2, 1, [MEM, 1, BITSET, 1 << 32, 0, 0]),
+        Err(Status::InvalidArgs)
+    );
+    // the private wake of the quiet path does not take SHARED
+    assert_eq!(
+        wake(&w2, 1, [MEM, 1, SHARED, 0, 0, 0]),
+        Err(Status::BadState)
+    );
+}
+
+#[test]
+fn a_bitset_wake_leaves_the_sleepers_it_does_not_name() {
+    let mut w = world();
+    w.poke(MEM, &1u32.to_le_bytes());
+    slept(wait_in(&mut w, 1, 1, [MEM, 1, 9, BITSET, 0b0011, 0]));
+    slept(wait_in(&mut w, 1, 2, [MEM, 1, 9, BITSET, 0b0100, 0]));
+    slept(wait_in(&mut w, 1, 3, [MEM, 1, 9, 0, 0, 0])); // every bit
+    assert_eq!(
+        wake(&w, 1, [MEM, 9, BITSET, 0b1000, 0, 0]).unwrap(),
+        vec![3],
+        "only the plain sleeper answers to bit 3"
+    );
+    assert_eq!(
+        wake(&w, 1, [MEM, 9, BITSET, 0b0110, 0, 0]).unwrap(),
+        vec![1, 2]
+    );
+}
+
+/// `futex_requeue` in process `pid`, by the kernel's two halves.
+fn requeue(w: &mut W, pid: u64, a: [u64; 6]) -> Result<(usize, usize, Vec<u64>), Status> {
+    let r = ksys::futex_requeue_resolve(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        pid,
+        a,
+    )?;
+    let mut ids = Vec::new();
+    let (n, m) = ksys::futex_requeue(&w.futexes, &w.mm.mem, &r, |t| ids.extend_from_slice(t))?;
+    Ok((n, m, ids))
+}
+
+#[test]
+fn requeue_moves_waiters_and_checks_in_order() {
+    let mut w = world();
+    let (a1, a2) = (MEM, MEM + 8);
+    w.poke(a1, &5u32.to_le_bytes());
+    let keys: Vec<_> = (1..=4u64)
+        .map(|who| slept(wait_in(&mut w, 1, who, [a1, 5, 9, 0, 0, 0])))
+        .collect();
+    // errors, each by itself
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a2, 1, 1, 1 << 32, 0]),
+        Err(Status::InvalidArgs),
+        "expected is 32 bits"
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a2, 1, 1, 5, 4]),
+        Err(Status::InvalidArgs),
+        "a flag not defined"
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a2, 1, 1, 5, BITSET]),
+        Err(Status::InvalidArgs),
+        "a requeue has no bitset"
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1 + 1, a2, 1, 1, 5, 0]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1, 0x10, 1, 1, 5, 0]),
+        Err(Status::InvalidArgs),
+        "the second word is unmapped"
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a1, 1, 1, 5, 0]),
+        Err(Status::InvalidArgs),
+        "one futex twice"
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a2, 1, 1, 6, 0]),
+        Err(Status::ShouldWait),
+        "the word changed: nothing is done"
+    );
+    assert_eq!(w.futexes.len(), 4);
+    // wake 1, move 2: the oldest wakes, the next two go to a2, the last stays
+    assert_eq!(
+        requeue(&mut w, 1, [a1, a2, 1, 2, 5, 0]),
+        Ok((1, 2, vec![1]))
+    );
+    assert!(
+        w.futexes.contains(Key::private(1, a2), 2) && w.futexes.contains(Key::private(1, a2), 3)
+    );
+    assert!(w.futexes.contains(Key::private(1, a1), 4));
+    // the moved sleepers answer to a wake of the new word and report by the mark they hold
+    assert_eq!(wake(&w, 1, [a2, 9, 0, 0, 0, 0]).unwrap(), vec![2, 3]);
+    let (key, mark) = keys[3];
+    assert_eq!(
+        ksys::futex_wait_report(&w.futexes, key, mark, 4, || false),
+        Err((Status::TimedOut, None, None))
+    );
+    assert!(w.futexes.is_empty());
+    // a sleeper that was moved and then times out is found where it went
+    let (k, mark) = slept(wait_in(&mut w, 1, 7, [a1, 5, 9, 0, 0, 0]));
+    assert_eq!(requeue(&mut w, 1, [a1, a2, 0, 9, 5, 0]), Ok((0, 1, vec![])));
+    assert_eq!(
+        ksys::futex_wait_report(&w.futexes, k, mark, 7, || false),
+        Err((Status::TimedOut, None, None))
+    );
+    assert!(w.futexes.is_empty());
+}
+
+#[test]
+fn a_shared_requeue_needs_both_words_writable_and_shared_keys() {
+    let mut w = world();
+    share(&mut w, 2, OTHER, 0, Perms::RW);
+    w.poke(MEM, &5u32.to_le_bytes());
+    slept(wait_in(&mut w, 2, 20, [OTHER, 5, 9, SHARED, 0, 0]));
+    slept(wait_in(&mut w, 2, 21, [OTHER, 5, 9, SHARED, 0, 0]));
+    // a private requeue of the same words does not see them
+    assert_eq!(
+        requeue(&mut w, 1, [MEM, MEM + 8, 9, 9, 5, 0]),
+        Ok((0, 0, vec![]))
+    );
+    assert_eq!(
+        requeue(&mut w, 1, [MEM, MEM + 8, 1, 9, 5, SHARED]),
+        Ok((1, 1, vec![20]))
+    );
+    assert_eq!(
+        wake(&w, 1, [MEM + 8, 9, SHARED, 0, 0, 0]).unwrap_or_default(),
+        Vec::<u64>::new()
+    );
+    let mut ids = Vec::new();
+    let n = ksys::futex_wake_in(
+        &w.futexes,
+        w.us.procs.get(&2).unwrap().aspace.held_ref(),
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        2,
+        [OTHER + 8, 9, SHARED, 0, 0, 0],
+        |t| ids.extend_from_slice(t),
+    );
+    assert_eq!((n, ids), (Ok(1), vec![21]));
+    // a reader's mapping may not requeue
+    share(&mut w, 3, 0x91_0000, 0, Perms::R);
+    assert_eq!(
+        requeue(&mut w, 3, [0x91_0000, 0x91_0008, 1, 1, 5, SHARED]),
+        Err(Status::AccessDenied)
+    );
+}
+
+#[test]
+fn a_child_made_after_the_wait_does_not_strand_the_sleeper() {
+    use kcore::aspace::ChildMode;
+    for mode in [ChildMode::Private, ChildMode::Snapshot] {
+        let mut w = world();
+        share(&mut w, 2, OTHER, 0, Perms::RW);
+        w.poke(MEM, &1u32.to_le_bytes());
+        slept(wait_in(&mut w, 2, 20, [OTHER, 1, 9, SHARED, 0, 0]));
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, w.vmo, 0, 4, JobId::ROOT, mode)
+            .unwrap();
+        w.vmos.child_attach(&mut w.jobs, c, w.vmo, 0, 4, mode);
+        // the wake, the requeue and the sleeper's own report go by the key: the VMO has a child now, and none of them is refused
+        let mut ids = Vec::new();
+        let n = ksys::futex_wake_in(
+            &w.futexes,
+            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [MEM + 8, 9, SHARED, 0, 0, 0],
+            |t| ids.extend_from_slice(t),
+        );
+        assert_eq!(
+            (n, ids.len()),
+            (Ok(0), 0),
+            "{mode:?}: a wake of another word is fine"
+        );
+        let mut ids = Vec::new();
+        let n = ksys::futex_wake_in(
+            &w.futexes,
+            w.us.procs.get(&1).unwrap().aspace.held_ref(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [MEM, 9, SHARED, 0, 0, 0],
+            |t| ids.extend_from_slice(t),
+        );
+        assert_eq!((n, ids), (Ok(1), vec![20]), "{mode:?}");
+        // a new sleeper is refused, as the VMO is not stable
+        assert_eq!(
+            wait_in(&mut w, 2, 21, [OTHER, 1, 9, SHARED, 0, 0]),
+            Err(Status::BadState)
+        );
+    }
+}
+
+#[test]
+fn a_shared_requeue_reports_its_arguments_before_its_rights() {
+    let mut w = world();
+    share(&mut w, 3, 0x91_0000, 0, Perms::R);
+    let (a1, a2) = (0x91_0000, 0x91_0008);
+    // one futex twice and an unmapped second word are INVALID_ARGS even where the mapping is a reader's
+    assert_eq!(
+        requeue(&mut w, 3, [a1, a1, 1, 1, 5, SHARED]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        requeue(&mut w, 3, [a1, 0x10, 1, 1, 5, SHARED]),
+        Err(Status::InvalidArgs)
+    );
+    assert_eq!(
+        requeue(&mut w, 3, [a1, a2, 1, 1, 5, SHARED]),
+        Err(Status::AccessDenied)
     );
 }
 

@@ -284,7 +284,10 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 // an owner dies (it is not blocked: dead threads do not wait)
                 5 if !blocked && r.owner.values().any(|&o| o == t) => {
                     let (woken, _) = pi.owner_died(&mut d, t, |kk| {
-                        Some(words[((kk.1 - 0x1000) / 4) as usize].0.get())
+                        let kcore::futex::Key::Private { addr, .. } = kk else {
+                            return None;
+                        };
+                        Some(words[((addr - 0x1000) / 4) as usize].0.get())
                     });
                     let mut want: Vec<u64> = Vec::new();
                     let mut stale_woken: Vec<u64> = Vec::new();

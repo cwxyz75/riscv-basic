@@ -13,6 +13,7 @@ sys_event_create
 sys_event_signal
 sys_exception_resume
 sys_futex_lock_pi
+sys_futex_requeue
 sys_futex_unlock_pi
 sys_futex_wait
 sys_futex_wake

@@ -952,9 +952,68 @@ pub mod sys {
             [addr as usize, expected as usize, deadline as usize, 0, 0, 0],
         )
     }
+    /// `futex_wait` with the flags word (`abi::futex_flags`: SHARED, BITSET) and the bitset (used with BITSET; else 0). The deadline is in milliseconds as
+    /// `futex_wait`'s (OF4).
+    pub fn futex_wait_ext(
+        addr: *const u32,
+        expected: u32,
+        deadline: u64,
+        flags: u64,
+        bitset: u32,
+    ) -> Ret {
+        syscall(
+            FUTEX_WAIT,
+            [
+                addr as usize,
+                expected as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+            ],
+        )
+    }
     /// Wake up to `count` threads of this process sleeping on `addr`; returns how many.
     pub fn futex_wake(addr: *const u32, count: u32) -> Ret {
         syscall(FUTEX_WAKE, [addr as usize, count as usize, 0, 0, 0, 0])
+    }
+    /// `futex_wake` with the flags word and the bitset (OF4). With SHARED the futex is the VMO and the offset of `addr`, and the caller's mapping of it
+    /// must be writable (ACCESS_DENIED otherwise); with BITSET only the sleepers whose bitset shares a bit with `bitset` wake.
+    pub fn futex_wake_ext(addr: *const u32, count: u32, flags: u64, bitset: u32) -> Ret {
+        syscall(
+            FUTEX_WAKE,
+            [
+                addr as usize,
+                count as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `futex_requeue` (OF4): if the word at `addr1` still equals `expected`, wake up to `wake` of its sleepers and move up to `requeue` of the rest to
+    /// `addr2`. `a1` is how many woke and `a2` how many moved. SHOULD_WAIT when the word differed (nothing was done); INVALID_ARGS for one futex twice
+    /// or a flag not SHARED; with SHARED both words must be in writable mappings (ACCESS_DENIED) of VMOs of their own (BAD_STATE).
+    pub fn futex_requeue(
+        addr1: *const u32,
+        addr2: *const u32,
+        wake: u32,
+        requeue: u32,
+        expected: u32,
+        flags: u64,
+    ) -> Ret {
+        syscall(
+            FUTEX_REQUEUE,
+            [
+                addr1 as usize,
+                addr2 as usize,
+                wake as usize,
+                requeue as usize,
+                expected as usize,
+                flags as usize,
+            ],
+        )
     }
     /// Take the priority-inheritance futex at `addr` (the slow path: user code first tries a compare-and-swap of 0 to its tid, bits 0 to 29 of the
     /// word); `deadline` in milliseconds as `futex_wait`. OK when the caller owns it. While it waits the owner runs at least at the caller's priority.
@@ -969,9 +1028,28 @@ pub mod sys {
             [addr as usize, deadline as usize, 0, 0, 0, 0],
         )
     }
+    /// `futex_lock_pi` with the flags word (SHARED: the futex is the VMO and the offset, and the owner may be a thread of another process that maps the
+    /// word writable, OF4). The deadline is in milliseconds as `futex_lock_pi`'s.
+    pub fn futex_lock_pi_flags(addr: *const u32, deadline: u64, flags: u64) -> Ret {
+        syscall(
+            FUTEX_LOCK_PI,
+            [
+                addr as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
     /// Release the priority-inheritance futex at `addr` (the slow path): the lock goes to the highest-priority waiter, or the word becomes 0.
     pub fn futex_unlock_pi(addr: *const u32) -> Ret {
         syscall(FUTEX_UNLOCK_PI, [addr as usize, 0, 0, 0, 0, 0])
+    }
+    /// `futex_unlock_pi` with the flags word (SHARED, OF4).
+    pub fn futex_unlock_pi_flags(addr: *const u32, flags: u64) -> Ret {
+        syscall(FUTEX_UNLOCK_PI, [addr as usize, flags as usize, 0, 0, 0, 0])
     }
     pub fn interrupt_create(resource: u64, irq: u32) -> Ret {
         syscall(

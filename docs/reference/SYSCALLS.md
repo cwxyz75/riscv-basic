@@ -280,10 +280,11 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | event_create | `a0` job (0: the caller's) | `a1` handle | capped(objects) + sliced(objects, 256) |
 | event_signal | `a0` event, `a1` clear, `a2` set |  | capped(user threads, queued bytes) |
 | exception_resume | `a0` exception (MANAGE), `a1` how |  | capped(jobs, objects) + sliced(threads, 16) |
-| futex_lock_pi | `a0` address, `a1` deadline |  | capped(user threads) + blocking(the lock, a page a pager owes) |
-| futex_unlock_pi | `a0` address |  | capped(user threads) + blocking(a page a pager owes) |
-| futex_wait | `a0` address, `a1` expected, `a2` deadline |  | capped(user threads) + blocking(the word, a page a pager owes) |
-| futex_wake | `a0` address, `a1` count | `a1` woken | capped(user threads) |
+| futex_lock_pi | `a0` address, `a1` deadline, `a2` flags |  | capped(user threads) + blocking(the lock, a page a pager owes) |
+| futex_requeue | `a0` address 1, `a1` address 2, `a2` wake, `a3` requeue, `a4` expected, `a5` flags | `a1` woken, `a2` requeued | capped(user threads) + blocking(a page a pager owes) |
+| futex_unlock_pi | `a0` address, `a1` flags |  | capped(user threads) + blocking(a page a pager owes) |
+| futex_wait | `a0` address, `a1` expected, `a2` deadline, `a3` flags, `a4` bitset |  | capped(user threads) + blocking(the word, a page a pager owes) |
+| futex_wake | `a0` address, `a1` count, `a2` flags, `a3` bitset | `a1` woken | capped(user threads) |
 | handle_close | `a0` handle |  | sliced(references, 256) + capped(objects, queued bytes) |
 | handle_duplicate | `a0` handle, `a1` rights | `a1` new handle | const |
 | handle_replace | `a0` handle, `a1` rights | `a1` new handle | capped(queued bytes) |
@@ -971,25 +972,32 @@ The oldest unread record of the domain's ring of 16 (IOMMU-SPEC 7.4), removed: `
 `a2` the I/O address. DEVICE_FAULT stays raised while a record waits. Needs INSPECT. Errors, in order: BAD_HANDLE; WRONG_TYPE;
 ACCESS_DENIED; SHOULD_WAIT (the ring is empty).
 
-### futex_wait(address, expected, deadline) -> status
+### futex_wait(address, expected, deadline, flags, bitset) -> status
 
 Sleep if the 32-bit word at `address` (in the caller's address space) still equals `expected`. The
 check and the enqueue are one step under the key's bucket lock (no big kernel lock is held while it sleeps, and `futex_wake` takes it only for a switch its wake asked for, or when a kill, stop or dirty FP state needs the full path: L14), so a wake that follows a user-mode store
 to the word is never lost; the word is read with one aligned atomic load. `deadline` is an absolute
 time in nanoseconds: `0` polls (equal: TIMED_OUT at once, no sleep), `u64::MAX` waits forever. OK when woken (the
 sleeper left the table because of a `futex_wake`); spurious wakeups are allowed, so callers re-check.
-Errors, in order: INVALID_ARGS (`address` not 4-aligned, outside user memory, not readable or not
-mappable; `expected` wider than 32 bits); SHOULD_WAIT (the word differs from `expected`: nothing
-slept); NO_MEMORY (the kernel has no room to queue the sleeper: it did not sleep, and callers that loop re-check as for a spurious wakeup); TIMED_OUT (the deadline passed, never earlier, or a poll of an equal word). A kill ends the
-sleep; the sleeper leaves the table whichever way it ends. No rights are involved: a futex is a
-(process, address) pair and naming one grants nothing the process could not do with its own memory.
 
-### futex_wake(address, count) -> status, woken
+**The flags word** (`abi::futex_flags`, OF4, ABI 20: the register was ignored before) has two bits, and a bit not defined is INVALID_ARGS. **SHARED (1)** names a *shared* futex: its key is the VMO the word's mapping maps and the byte offset of the word in it (not the process and the address), so that every process that maps the VMO, at whatever address, sleeps and wakes on the one word. The VMO is named by the id the kernel gives it, which is never reused (CNT1), so a futex does not outlive its VMO into another. A sleeper needs the word readable, as a private one. A call that reads or stores the word through its frame (a wait, a PI lock, a requeue's first word) on a mapping whose page can be replaced by a write is refused with BAD_STATE: a mapping of a PRIVATE or SNAPSHOT child, of the VMO a child hangs under, of one that has had a parent (a copy-on-write, the same word is then two frames at two moments); the check is made at the call, and a child made afterwards does not unmake a sleeper, and a wake, a PI unlock and a requeue's second word, which name sleepers by the key, are not refused for it (but user code that loads the word sees the copy, and a new wait is refused: do not make children of a VMO whose futexes are in use). **BITSET (2)** (`futex_wait` and `futex_wake` only): `bitset` (`a4` of a wait, `a3` of a wake) is a non-zero 32-bit mask; a wake whose mask shares no bit with the sleeper's leaves it asleep. Without BITSET the mask is every bit and the register is not looked at. The plain call is `flags` 0.
 
-Wake up to `count` sleepers on `address` **in the caller's process**, oldest first (FIFO); `woken` is
-how many. Another process sleeping on the same address number is not touched. `count` 0 wakes
-nobody. INVALID_ARGS if `address` is not 4-aligned or outside user memory; NO_MEMORY if the kernel has no room for the list of those it would wake (nobody was woken: retry). (The address need not be
-mapped: nobody can be sleeping on an address the sleeper could not read.)
+Errors, in order: INVALID_ARGS (a flag bit not defined; BITSET with a bitset of 0 or wider than 32 bits; `expected` wider than 32 bits; `address` not 4-aligned, outside user memory, not readable or not mappable; SHARED and `address` in no mapping); BAD_STATE (SHARED and the mapping is copy-on-write, above); SHOULD_WAIT (the word differs from `expected`: nothing
+slept); NO_MEMORY (the kernel has no room to queue the sleeper: it did not sleep, and callers that loop re-check as for a spurious wakeup); TIMED_OUT (the deadline passed, never earlier, or a poll of an equal word); RETRY (a page a pager owes, waited for); INTERRUPTED. A kill ends the
+sleep (a sleeper that `futex_requeue` moved and that an event elsewhere in the system woke, with no interrupt for it and its deadline not passed, returns OK as a spurious wake: the caller checks its word and calls again with the same deadline); the sleeper leaves the table whichever way it ends (a sleeper that `futex_requeue` moved is found where it went). No rights are involved: a private futex is a
+(process, address) pair and naming one grants nothing the process could not do with its own memory; a shared one is the same for a process that maps the VMO, and the right to *wake* it is the right to write it (`futex_wake`).
+
+### futex_wake(address, count, flags, bitset) -> status, woken
+
+Wake up to `count` sleepers on `address`, oldest first (FIFO), that answer to the bitset; `woken` is
+how many. Without SHARED the futex is the caller's process's: another process sleeping on the same address number is not touched. With SHARED the futex is the VMO and the offset of the word in the caller's mapping, and **only a process with a writable mapping of the word may wake it** (OD151: a reader of a VMO can sleep on a word but not wake the writers' sleepers, so a process that can only read cannot be used to wake another process's futex): ACCESS_DENIED otherwise. `count` 0 wakes
+nobody. Errors, in order: INVALID_ARGS (a flag bit not defined; BITSET with a bitset of 0 or wider than 32 bits; `address` not 4-aligned or outside user memory; SHARED and `address` in no mapping); ACCESS_DENIED (SHARED and the mapping is not writable). A wake is not refused for the state of the VMO's pages (the sleepers are named by the key). A private wake needs no mapping (nobody can be sleeping on an address the sleeper could not read), and the kernel needs no memory to wake or to requeue (the lists it works on are the sleepers' own records), so a wake cannot run out of memory.
+
+### futex_requeue(address1, address2, wake, requeue, expected, flags) -> status, woken, requeued
+
+Linux's `FUTEX_CMP_REQUEUE` (OF4): if the word at `address1` still holds `expected`, wake up to `wake` of its sleepers (oldest first, every bit), then move up to `requeue` of the rest to `address2`'s futex, in order, each keeping its bitset and its process; `woken` and `requeued` are the counts. The compare, the wakes and the moves are one step with both futexes' buckets locked (the lower bucket first), so a sleeper is on the one futex or the other at every moment, never in neither: a wake of `address2` that follows the call finds it. `flags` is 0 (both futexes private) or SHARED (both shared: both words in writable mappings of VMOs whose pages are their own, as for `futex_wake`); BITSET is not defined for it. A condition variable uses it to move the sleepers of the variable to the mutex's word without waking them all.
+
+Errors, in order: INVALID_ARGS (a flag bit not defined, BITSET included; `expected` wider than 32 bits; an address not 4-aligned or outside user memory, or in no mapping; the two addresses name one futex; SHARED and the first word's mapping not readable); ACCESS_DENIED (SHARED and a mapping is not writable); BAD_STATE (SHARED and the first word's mapping is copy-on-write: the second word is only a key); RETRY (the first word's page is one a pager owes: waited for); SHOULD_WAIT (the first word differs from `expected`: nothing was done); NO_MEMORY (the second futex's queue could not be made or grown: sleepers that had moved stay moved, and `requeued` says how many; a call that moved none and woke none changed nothing, and the caller asks again). The second word is not read.
 
 ### interrupt_create(resource, source, job) -> status, handle
 
@@ -1663,7 +1671,7 @@ Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_hel
 | system_set_placement | specified and implemented (PM4) |
 | hart_set_online, hart_info | specified and implemented (PM1) |
 | system_suspend | specified; the firmware path is not built (PM3, T229): always NOT_SUPPORTED |
-| futex_wait, futex_wake | specified and implemented (S7b) |
+| futex_wait, futex_wake | specified and implemented (S7b); the flags word, SHARED, BITSET and `futex_requeue` (OF4, ABI 20) |
 
 ## Planned changes (SCHED-SMP-SPEC.md; **none of this is implemented**)
 
@@ -1762,20 +1770,19 @@ base priority of every thread in the job and its descendants that is above it. E
 ACCESS_DENIED (no SET_LIMITS; or a value above the parent's); INVALID_ARGS. `object_get_info`'s JOB topic reads them back (`max_prio`, `rt_budget`, `cpu_weight`), with `rt_used` (RT time used this window) and
 `cpu_ns` (CPU nanoseconds used by the job's subtree).
 
-### futex_lock_pi(address, deadline) -> status
+### futex_lock_pi(address, deadline, flags) -> status
 
 The word at `address` holds 0 (free) or the owner's tid in bits 0-29, with bit 31 set while threads wait in the
 kernel and bit 30 if an owner died holding it. A thread takes a free lock in user mode by compare-and-swap from 0 to
 its tid and releases an uncontended one by compare-and-swap back to 0; it calls the kernel only when either fails.
 `futex_lock_pi` returns OK when the caller owns the lock; while it waits, the owner runs at least at the caller's
-effective priority. A deadline of 0 polls (TIMED_OUT if it would wait). **Built (L23).** The tid is the kernel thread id (`object_get_info`'s THREAD topic with handle 0 names the caller's); a thread whose tid does not fit in 30 bits cannot use PI futexes (NOT_SUPPORTED). A waiter that gives up leaves the `WAITERS` bit set; the next unlock finds no queue and writes 0. Errors: INVALID_ARGS (as `futex_wait`); BAD_STATE (the word names no live thread of this process, and the kernel then poisons it; the lock is poisoned; the caller owns it already; or waiting would close a cycle of waiting threads: a deadlock; a waiter whose owner dies holding it, with the word poisoned, gets this too); NOT_SUPPORTED (the caller's tid does not fit); NO_MEMORY (the kernel could not make the room its queue needs, which it does before it touches the word or the donation graph: nothing changed, as for `futex_wait`; try again); TIMED_OUT; INTERRUPTED.
+effective priority. A deadline of 0 polls (TIMED_OUT if it would wait). **Built (L23).** The tid is the kernel thread id (`object_get_info`'s THREAD topic with handle 0 names the caller's); a thread whose tid does not fit in 30 bits cannot use PI futexes (NOT_SUPPORTED). A waiter that gives up leaves the `WAITERS` bit set; the next unlock finds no queue and writes 0. **`flags`** is 0 or SHARED (OF4; any other bit is INVALID_ARGS): a *shared* PI futex is the VMO and the offset of the word, the word must be in a **writable** mapping of a VMO whose pages are its own (ACCESS_DENIED, BAD_STATE as `futex_wake`), and its owner is a thread of **any process that maps the word writable** (the kernel reads the owner's thread id from the word and finds its process), so priority is lent across processes and the owner-died bit is set, and the waiters woken with BAD_STATE, when the owner's thread or process ends holding it (the word is found through whichever process still maps it writable; with none, the next lock finds the owner gone and poisons it). Errors: INVALID_ARGS (as `futex_wait`); BAD_STATE (the word names no live thread of this process (a shared futex's: of a process that maps the word writable), and the kernel then poisons it; the lock is poisoned; the caller owns it already; or waiting would close a cycle of waiting threads: a deadlock; a waiter whose owner dies holding it, with the word poisoned, gets this too); NOT_SUPPORTED (the caller's tid does not fit); NO_MEMORY (the kernel could not make the room its queue needs, which it does before it touches the word or the donation graph: nothing changed, as for `futex_wait`; try again); TIMED_OUT; INTERRUPTED.
 (A chain of waiters deeper than 8 is BAD_STATE too, and a lock word in a page of a pager's VMO that is not there is RETRY, once the kernel has waited for it: call again.)
 
-### futex_unlock_pi(address) -> status
+### futex_unlock_pi(address, flags) -> status
 
 Hands the lock to the waiter with the best effective priority at that moment (first come among equals) or frees it. Errors:
-INVALID_ARGS; ACCESS_DENIED (the caller does not own it, or the word is poisoned); NOT_SUPPORTED (the caller's tid does not fit in 30 bits); RETRY (a pager's page, waited for); BAD_STATE (the caller's process is gone). `futex_wait` and `futex_wake` gain a flags argument whose
-bit 0 (shared key) is reserved: NOT_SUPPORTED.
+INVALID_ARGS; ACCESS_DENIED (the caller does not own it, or the word is poisoned); NOT_SUPPORTED (the caller's tid does not fit in 30 bits); RETRY (a pager's page, waited for); BAD_STATE (the caller's process is gone). `flags` is 0 or SHARED, as for `futex_lock_pi`; a shared unlock needs the word writable in the caller's mapping (ACCESS_DENIED) and, naming its waiters by the key, makes no check of the VMO's pages (a child made after a lock was taken does not stop the owner from releasing it).
 
 ### channel_call, priority (L22, built)
 

@@ -548,6 +548,20 @@ pub mod port_packet {
     pub const OFF_PAYLOAD: usize = 16;
 }
 
+/// The flags word of the futex calls (OF4, SYSCALLS.md): `futex_wait` (`a3`), `futex_wake` (`a2`), `futex_requeue` (`a5`), `futex_lock_pi` (`a2`) and `futex_unlock_pi`
+/// (`a1`). The plain calls pass 0. A bit not defined for a call is INVALID_ARGS.
+pub mod futex_flags {
+    /// The futex is **shared**: its key is the VMO the word's mapping maps and the byte offset in it, not the process and the address, so that processes that
+    /// map the VMO sleep and wake on one word. The mapping must be of a VMO whose pages are always its own (no copy-on-write child, no VMO with children), and a wake
+    /// needs a writable mapping (OD151).
+    pub const SHARED: u64 = 1;
+    /// `futex_wait` and `futex_wake` only: the call has a 32-bit bitset in its next argument (`a4` of a wait, `a3` of a wake), which must not be 0. A wake leaves a
+    /// sleeper whose bitset shares no bit with its own asleep. Without the flag the bitset is every bit.
+    pub const BITSET: u64 = 2;
+    /// Every bit defined.
+    pub const ALL: u64 = SHARED | BITSET;
+}
+
 pub mod port_flags {
     /// The binding disarms itself when `port_wait` reports it, until `port_rearm`.
     pub const ONESHOT: u64 = 1;
@@ -1191,6 +1205,9 @@ pub mod syscall {
         FUTEX_WAKE = 111,
         FUTEX_LOCK_PI = 112,
         FUTEX_UNLOCK_PI = 113,
+        /// `futex_requeue(addr1, addr2, wake, requeue, expected, flags) -> (woken, requeued)`: if the word at `addr1` still holds `expected`, wake up to `wake` sleepers of
+        /// it and move up to `requeue` of the rest to `addr2` (OF4; Linux's `FUTEX_CMP_REQUEUE`).
+        FUTEX_REQUEUE = 114,
         /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
         MEMORY_PRESSURE_CREATE = 89,
         /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
