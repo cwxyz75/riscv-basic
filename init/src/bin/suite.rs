@@ -6161,6 +6161,18 @@ static INV_START: AtomicU64 = AtomicU64::new(0);
 static INV_STORES: AtomicU64 = AtomicU64::new(0);
 static INV_LONGEST: AtomicU64 = AtomicU64::new(0);
 static INV_RELEASED: AtomicU64 = AtomicU64::new(0);
+/// The best effective priority main saw the walker run at while the faulter was held off.
+static INV_PEAK: AtomicU64 = AtomicU64::new(0);
+/// A `thread_set_sched` of the walker's or the faulter's that failed (its status), 0 if none.
+static INV_SCHED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// `thread_set_sched` of the calling thread, a failure kept in `INV_SCHED_BAD`.
+fn inv_set_sched(priority: u8) {
+    let st = sys::thread_set_sched(0, priority, 0).status;
+    if st != 0 {
+        INV_SCHED_BAD.store(st as u64, Ordering::SeqCst);
+    }
+}
 
 /// Sleep until `INV_START` (the faulter waits for the walker to be into its walk).
 fn inv_wait_start() {
@@ -6172,7 +6184,7 @@ fn inv_wait_start() {
 
 /// The walker: at priority 5, a SNAPSHOT of `INV_VMO` (whose walk over its mappers is long), then the time it returned.
 extern "C" fn inv_walker(_: usize) -> ! {
-    sys::thread_set_sched(0, 5, 0);
+    inv_set_sched(5);
     let r = sys::vmo_create_child(
         INV_VMO.load(Ordering::SeqCst),
         0,
@@ -6189,7 +6201,7 @@ extern "C" fn inv_walker(_: usize) -> ! {
 
 /// Stores at priority 30 into the walked VMO's page, mapped here, from `INV_START` until one is held off and goes through (the walk has ended).
 extern "C" fn inv_faulter(_: usize) -> ! {
-    sys::thread_set_sched(0, 30, 0);
+    inv_set_sched(30);
     inv_wait_start();
     let at = INV_AT.load(Ordering::SeqCst) as *mut u64;
     let mut n = 0u64;
@@ -6216,6 +6228,7 @@ extern "C" fn inv_faulter(_: usize) -> ! {
 /// One run of `a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker`: how long after the busy threads started the held store went through,
 /// `None` when the faulter was never held off (the walk ended before the busy threads started, or had not reached this process).
 fn inv_run(hogs: &[FPeer], stop: u64) -> Result<Option<u64>, Detail> {
+    INV_SCHED_BAD.store(0, Ordering::SeqCst);
     INV_STOP.store(0, Ordering::SeqCst);
     INV_DONE.store(0, Ordering::SeqCst);
     INV_STORES.store(0, Ordering::SeqCst);
@@ -6234,7 +6247,21 @@ fn inv_run(hogs: &[FPeer], stop: u64) -> Result<Option<u64>, Detail> {
     nap(5)?;
     let faulter = new_thread(inv_faulter, 0)?;
     let walker = new_thread(inv_walker, 0)?;
-    let ended = sys::object_wait(walker, sig::TERMINATED, sys::clock_get() + 20_000).status == 0;
+    // (main, at 31, looks at the walker's effective priority every 2 ms until it ends: the lend itself, seen while the faulter is held off)
+    let (mut peak, deadline) = (0u64, sys::clock_get() + 20_000);
+    let mut ended = false;
+    while !ended && sys::clock_get() < deadline {
+        ended = sys::object_wait(walker, sig::TERMINATED, sys::clock_get() + 2).status == 0;
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        if !ended && sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status == 0 {
+            let at = rt::abi::info::ThreadInfo::from_bytes(&buf);
+            // (from the start, when the faulter begins to store, until its held store went through; nothing else here lends to the walker)
+            if INV_RELEASED.load(Ordering::SeqCst) == 0 && sys::clock_get() > start {
+                peak = peak.max(at.effective_priority);
+            }
+        }
+    }
+    INV_PEAK.store(peak, Ordering::SeqCst);
     INV_STOP.store(1, Ordering::SeqCst);
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile(stop as *mut u32, 1) };
@@ -6243,9 +6270,14 @@ fn inv_run(hogs: &[FPeer], stop: u64) -> Result<Option<u64>, Detail> {
         sys::handle_close(t);
     }
     for h in hogs {
-        h.reply(10_000)?;
+        ensure_eq!(h.reply(10_000)?.0, 0, "a busy peer's thread_set_sched(20)");
     }
     ensure!(ended, "the walker never ended");
+    ensure_eq!(
+        INV_SCHED_BAD.load(Ordering::SeqCst),
+        0,
+        "the walker's and the faulter's thread_set_sched"
+    );
     let released = INV_RELEASED.load(Ordering::SeqCst);
     Ok((released > start).then(|| released - start))
 }
@@ -6256,7 +6288,9 @@ fn inv_run(hogs: &[FPeer], stop: u64) -> Result<Option<u64>, Detail> {
 /// own (a call from this process the walk would refuse, and hold off until its end), keeps the harts busy and a thread at 30 stores to the VMO: the
 /// fence holds it off and it lends its priority to the walker, which runs over the busy threads and ends the walk long before they stop. (Without the
 /// lend the walker waits for the busy threads to end, three seconds after they start.)
-/// A run in which the faulter was never held off (the walk ended first, on a fast host) proves nothing and is made again, three times at most.
+/// Main, at 31, also reads the walker's effective priority (the THREAD topic) every 2 ms while the faulter is held off, and must see 30: the lend
+/// itself, not only its effect on timing. A run in which the faulter was never held off (the walk ended first, on a fast host) proves nothing and is
+/// made again, three times at most; every `thread_set_sched` the test makes is checked.
 fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome {
     const PAGES: u64 = 8192;
     let harts = job_use(root_job()?, R::Processors)?.0;
@@ -6314,12 +6348,17 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
     sys::handle_close(v);
     sys::handle_close(hv);
     let took = took.ok_or_else(|| detail("in three runs the faulter was never held off: the walk ended before the busy threads started"))??;
-    println!("inversion: the walk ended {took} ms after the busy threads started");
+    let peak = INV_PEAK.load(Ordering::SeqCst);
+    println!("inversion: the walk ended {took} ms after the busy threads started; the walker seen at {peak}");
     ensure!(
         took < 1500,
         "the walk ended {took} ms after the busy threads started: the walker was kept off its hart (no lend; the faulter stored {} times, its longest store {} ms)",
         INV_STORES.load(Ordering::SeqCst),
         INV_LONGEST.load(Ordering::SeqCst)
+    );
+    ensure!(
+        peak >= 30,
+        "the walker was seen at effective priority {peak} at best while the faulter at 30 was held off (no lend)"
     );
     Ok(())
 }

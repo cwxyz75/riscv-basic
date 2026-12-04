@@ -23,10 +23,19 @@ pub struct WalkRec {
 /// The walk records, by the fenced VMO's id.
 pub type Walkers = FMap<u64, WalkRec>;
 
-/// The calling thread `walker` walks the VMOs `vmos` fence (in the section that put the fence up, after `Walkers::reserve`).
+/// The calling thread `walker` walks the VMOs `vmos` fence (in the section that put the fence up, after `Walkers::reserve`). A record still there
+/// belongs to an earlier walk of the same VMO that has ended (its mark is down, or this walk could not have begun) but whose end has not yet woken its
+/// sleepers (that is done after the walk's last section, with nothing held): this walk takes the record over **with its list**, so the sleepers stay
+/// reachable. Whichever end comes first wakes them; each takes back its own lend as it leaves (`UThread::fence_lent`), and a sleeper of this walk that
+/// the earlier end woke finds this walk still running and joins it again.
 pub fn register(walkers: &mut Walkers, vmos: &[u64], walker: Tid) {
     for &v in vmos {
-        walkers.insert_reserved(v, WalkRec { walker, head: None });
+        match walkers.get_mut(&v) {
+            Some(r) => r.walker = walker,
+            None => {
+                let _ = walkers.insert_reserved(v, WalkRec { walker, head: None });
+            }
+        }
     }
 }
 
@@ -66,6 +75,9 @@ pub fn fence_enter(
     let mut ch = Changes::default();
     let lent = walker != me && d.donate_into(me, walker, &mut ch).is_ok();
     sink(ch.as_slice());
+    if let Some(t) = threads.get_mut(&me) {
+        t.fence_lent = lent;
+    }
     if lent {
         Entered::Lent
     } else {
@@ -81,7 +93,7 @@ pub fn is_fenced(threads: &Threads, me: Tid) -> bool {
 }
 
 /// Thread `me` leaves its wait (woken, killed): off the walk's sleepers if the end has not taken it off already, its mark cleared, and its lend to
-/// the walker revoked (a lend of its to anyone else is left alone).
+/// the walker it lent to when it joined revoked if it is still in place (a lend of its to anyone else is left alone).
 pub fn fence_leave(
     (threads, walkers): (&mut Threads, &mut Walkers),
     d: &mut Donations,
@@ -96,11 +108,12 @@ pub fn fence_leave(
     };
     let woken = core::mem::take(&mut t.fence_woken);
     let (prev, next) = (t.fence_prev.take(), t.fence_next.take());
-    let walker = walker_of(walkers, vmo);
+    let lent = core::mem::take(&mut t.fence_lent);
     if !woken {
         unlink((threads, walkers), vmo, (prev, next));
     }
-    if let Some(w) = walker {
+    // (asleep, the thread's one edge is the lend it made on joining: to that walker, whichever walk holds the record now)
+    if let Some(w) = d.target(me).filter(|_| lent) {
         fence_unlend(d, me, w, sink);
     }
 }
@@ -108,6 +121,7 @@ pub fn fence_leave(
 /// A thread's record goes (it ended) while it is still on a walk's list of sleepers: it is taken off, so the list stays whole (its lend goes with its
 /// node in the graph, `Donations::remove_thread`).
 pub(crate) fn forget((threads, walkers): (&mut Threads, &mut Walkers), t: &mut crate::UThread) {
+    t.fence_lent = false;
     if let (Some(vmo), false) = (t.fence.take(), core::mem::take(&mut t.fence_woken)) {
         let (prev, next) = (t.fence_prev.take(), t.fence_next.take());
         unlink((threads, walkers), vmo, (prev, next));

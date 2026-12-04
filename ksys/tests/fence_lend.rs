@@ -238,3 +238,122 @@ fn a_sleeper_whose_record_goes_leaves_the_list_whole() {
     woken.sort();
     assert_eq!(woken, vec![1, 3], "both others are still found");
 }
+
+/// `end_walk` for a walker other than `WALKER`.
+fn end_walk_by(
+    threads: &mut Threads,
+    walkers: &mut Walkers,
+    d: &mut Donations,
+    vmos: &[u64],
+    walker: u64,
+) -> Vec<u64> {
+    let mut woken = Vec::new();
+    // (bounded, as `end_walk`)
+    for _ in 0..50 {
+        let mut out = [0u64; 16];
+        let mut n = 0;
+        for &v in vmos {
+            n += fence_wake((threads, walkers), v, &mut out[n..]);
+        }
+        if n == 0 {
+            break;
+        }
+        for &t in &out[..n] {
+            fence_unlend(d, t, walker, &mut |_| {});
+        }
+        woken.extend_from_slice(&out[..n]);
+    }
+    unregister(walkers, vmos, walker);
+    woken.sort();
+    woken
+}
+
+fn enter(threads: &mut Threads, walkers: &mut Walkers, d: &mut Donations, me: u64) -> Entered {
+    fence_enter((threads, walkers), d, (me, SRC), &mut |_| {})
+}
+
+fn leave(threads: &mut Threads, walkers: &mut Walkers, d: &mut Donations, me: u64) {
+    fence_leave((threads, walkers), d, me, &mut |_| {});
+}
+
+/// Review 2, finding 1: a walk's last section has run (its mark is down) but its end has not yet woken its sleepers when a second walk of the same
+/// VMO registers. The second walk takes the record over **with its list**: whichever end comes first wakes the first walk's sleeper, and that
+/// sleeper's own leave takes back its lend to the first walker (`fence_lent`), never left in place. This order: the second walk ends first.
+#[test]
+fn a_second_walk_of_the_vmo_keeps_the_first_walks_sleepers_when_it_ends_first() {
+    const W2: u64 = 11;
+    let (mut threads, mut walkers, mut d) = world(&[(1, 50), (2, 40), (W2, 6)]);
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 1), Entered::Lent);
+    assert_eq!(d.eff(WALKER), Some(50));
+    // the first walk's last section has run; before its end wakes anyone, W2 begins a walk of the same VMO
+    walkers.reserve(1).unwrap();
+    register(&mut walkers, &[SRC], W2);
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 2), Entered::Lent);
+    assert_eq!(d.eff(W2), Some(40), "a new sleeper lends to the new walker");
+    // W2's end comes first: it wakes both, and takes back only the lend made to it
+    assert_eq!(
+        end_walk_by(&mut threads, &mut walkers, &mut d, &[SRC], W2),
+        vec![1, 2],
+        "the first walk's sleeper is not lost"
+    );
+    assert_eq!(d.eff(W2), Some(6));
+    assert_eq!(d.eff(WALKER), Some(50), "1's lend is to the first walker");
+    // each woken thread leaves: 1's lend to the first walker goes with it
+    leave(&mut threads, &mut walkers, &mut d, 1);
+    leave(&mut threads, &mut walkers, &mut d, 2);
+    assert_eq!(d.eff(WALKER), Some(5), "no lend outlives its wait (DN3)");
+    // the first walk's end, late, finds nobody and takes its own other record
+    assert_eq!(
+        end_walk(&mut threads, &mut walkers, &mut d, &[SRC, CHILD]),
+        Vec::<u64>::new()
+    );
+    assert!(walkers.is_empty(), "the records went");
+    for t in [1, 2] {
+        let r = threads.get(&t).unwrap();
+        assert_eq!((r.fence, r.fence_lent, r.fence_woken), (None, false, false));
+    }
+    d.audit().unwrap();
+}
+
+/// The other order: the first walk's end wakes every sleeper on the record, the second walk's too; the second walk's sleeper, its walk still
+/// running, joins it again and lends again, and the record stays the second walk's until its end. A sleeper of the second walk killed mid-list
+/// leaves the list whole.
+#[test]
+fn a_second_walk_of_the_vmo_keeps_the_first_walks_sleepers_when_the_first_ends_first() {
+    const W2: u64 = 11;
+    let (mut threads, mut walkers, mut d) = world(&[(1, 50), (2, 40), (3, 45), (W2, 6)]);
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 1), Entered::Lent);
+    walkers.reserve(1).unwrap();
+    register(&mut walkers, &[SRC], W2);
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 2), Entered::Lent);
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 3), Entered::Lent);
+    assert_eq!(d.eff(W2), Some(45));
+    // 3 is killed in the middle of the list (2 before it, 1 after it): the list stays whole
+    leave(&mut threads, &mut walkers, &mut d, 3);
+    assert_eq!(d.eff(W2), Some(40));
+    // the first walk's end: both remaining sleepers woken; only the lend to the first walker goes
+    assert_eq!(
+        end_walk(&mut threads, &mut walkers, &mut d, &[SRC, CHILD]),
+        vec![1, 2]
+    );
+    assert_eq!(d.eff(WALKER), Some(5));
+    assert_eq!(d.eff(W2), Some(40), "2's lend is to the second walker");
+    assert!(
+        walkers.get(&SRC).is_some(),
+        "the second walk's record stays"
+    );
+    leave(&mut threads, &mut walkers, &mut d, 1);
+    // 2 leaves (its lend goes), finds its walk still running and joins it again
+    leave(&mut threads, &mut walkers, &mut d, 2);
+    assert_eq!(d.eff(W2), Some(6));
+    assert_eq!(enter(&mut threads, &mut walkers, &mut d, 2), Entered::Lent);
+    assert_eq!(d.eff(W2), Some(40));
+    assert_eq!(
+        end_walk_by(&mut threads, &mut walkers, &mut d, &[SRC], W2),
+        vec![2]
+    );
+    leave(&mut threads, &mut walkers, &mut d, 2);
+    assert_eq!(d.eff(W2), Some(6));
+    assert!(walkers.is_empty());
+    d.audit().unwrap();
+}

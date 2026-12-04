@@ -212,7 +212,7 @@ impl SupplyCall {
 
 /// `pager_supply`'s first section (holding no `AS` lock): every argument checked, and refused for what is wrong with the VMOs before any mapping
 /// is touched; then the source is marked as supplying (`Vmos::supply_hold`: from here a fault on it is held off, and a call that would change it
-/// answers RETRY) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
+/// waits for the supply, lending, and is made again: OD284) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
 /// `pager_supply_finish`, which takes the mark down.
 pub fn pager_supply_begin<M: PhysMem>(
     us: &UserState,
@@ -254,7 +254,14 @@ pub fn pager_supply_finish<M: PhysMem>(
         (call.src, call.sfirst),
     ) {
         Ok(n) => (n, None),
-        Err((n, e)) => (n, Some(e)),
+        Err((n, e)) => {
+            // (refused before any page moved, by a writeback walk over the destination: nothing changed, so the call waits for that walk,
+            // lending, and is made again, `walk_refused`; once pages have moved, RETRY as before)
+            if n == 0 && e == kcore::aspace::VmoError::Busy {
+                let _ = mem.fam(call.vmo).vmos.busy_for_call(call.vmo);
+            }
+            (n, Some(e))
+        }
     };
     us.pagers.supply(call.pager, call.vmo, call.first, moved);
     match err {
@@ -681,7 +688,7 @@ pub fn pager_writeback_begin<M: PhysMem>(
 }
 
 /// `pager_writeback_begin`'s first section (holding no `AS` lock): the dirty pages of the window go in transit and, when any did, the VMO is marked
-/// (`Vmos::protect_begin`: another range call, supply or writeback of it answers RETRY until the walk ends) and the walk that takes the write
+/// (`Vmos::protect_begin`: another range call, supply or writeback of it waits for the walk's end, lending, and is made again: OD284) and the walk that takes the write
 /// permission off its mappings of the window begins, in the same hold of the family's lock (T335 C). The kernel runs the walk a space at a time and
 /// then its end (`crate::walks::walk_end`) before the call returns: when any page went in transit (the answer is not 0), `walk` is that walk. A VMO a
 /// walk is under way for already is RETRY, and nothing changed.

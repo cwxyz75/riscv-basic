@@ -1775,7 +1775,7 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
-/// change it answers RETRY); the walk takes the source's pages out of every space that maps them, a space at a time with a switch point between; the
+/// change it waits for the supply, lending, and is made again: OD284); the walk takes the source's pages out of every space that maps them, a space at a time with a switch point between; the
 /// last section moves the frames and takes the mark down, whatever became of the caller meanwhile.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {

@@ -2910,7 +2910,8 @@ fn cloned_signaller() -> i32 {
 /// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
 /// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep until the
-/// clock reads `b`, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test). The process ends when the channel closes or a command is not one of these.
+/// clock reads `b`, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
+/// status is `thread_set_sched`'s). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -3004,7 +3005,7 @@ fn futex_peer() -> i32 {
             b'H' => {
                 // (a busy thread in a process of its own: at priority `a`, asleep until the clock reads `bb`, then on the CPU for `cc` ms or until
                 // the word at o2 is set; the sleep is on a word of this process's, so a walk over another process's space does not hold it)
-                rt::sys::thread_set_sched(0, a as u8, 0);
+                let set = rt::sys::thread_set_sched(0, a as u8, 0).status;
                 rt::sys::futex_wait(NEVER.as_ptr(), 0, u64::from(bb));
                 let until = rt::sys::clock_get() + u64::from(cc);
                 // SAFETY: as above (the stop word at o2).
@@ -3013,7 +3014,7 @@ fn futex_peer() -> i32 {
                 {
                     core::hint::spin_loop();
                 }
-                (0, 0, 0)
+                (set, 0, 0)
             }
             b'D' => {
                 // (a sleep on a word nobody wakes: the wait ends by its deadline)

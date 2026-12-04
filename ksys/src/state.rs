@@ -61,6 +61,10 @@ pub struct UThread {
     /// The thread's neighbours on its walk's list of sleepers.
     pub fence_prev: Option<Tid>,
     pub fence_next: Option<Tid>,
+    /// The thread lent when it joined (the graph did not refuse). Asleep, its only edge in the donation graph is that lend, to the walker it joined
+    /// under, so its leave takes back its edge, whichever walk's end woke it: a second walk of the same VMO can take the record over before the first
+    /// walk's end has woken its sleepers (`crate::fence::register`). (A flag, not the walker's id: the record is at the frame budget, KT13.)
+    pub fence_lent: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
     /// given back when the thread's record goes (`unregister_thread`).
     pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,

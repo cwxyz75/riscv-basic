@@ -99,7 +99,7 @@ pub enum FaultError {
     /// A walk over the VMO's mappings holds the access off for its length (T335 slice C): a **write** to a page the VMO does not own while a SNAPSHOT
     /// of it is under way (the fence: no copy is made until every mapper of the source has lost its write permission), or any access to the source of
     /// a `pager_supply` under way (its frames are leaving it). Nothing was changed: a user fault returns to the instruction (after a switch point),
-    /// a kernel copy answers RETRY, a call on the VMO answers RETRY.
+    /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284).
     Fenced,
 }
 
@@ -5205,15 +5205,18 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(u64, Committed, u64), VmoError> {
+        // (the source of a supply under way: the call waits for the supply's walk, lending, and is made again: `walk_refused`)
+        if self.vmo(id).is_some_and(|v| {
+            v.kind != VmoKind::Device && !v.read_only && v.walk & WALK_SUPPLYING != 0
+        }) {
+            return Err(self.walk_refused(id));
+        }
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
-        }
-        if vmo.walk & WALK_SUPPLYING != 0 {
-            return Err(VmoError::Busy);
         }
         let end = first.checked_add(pages).ok_or(VmoError::OutOfRange)?;
         if end > vmo.pages {
