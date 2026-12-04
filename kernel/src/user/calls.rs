@@ -89,7 +89,54 @@ pub(super) struct KernelMachine {
     /// A thread's display name (OF6), which lives in the scheduler's record under `TT`, a lock ordered before the frame ledger's that a call holds: for the NAME
     /// topic the name of the thread asked about, read with the CPU times (`read_cpu`); for `object_set_name` the name the call gave a thread, written to the record
     /// after the call has dropped the memory locks (`process_table_locked`). **For display only (NM1).**
-    label: Option<(kcore::sched::Tid, kcore::name::DisplayName)>,
+    ///
+    /// Or (T335 C, `ksys::walks`; the calls that make a SNAPSHOT never name a thread) the SNAPSHOT the call's section made, whose walk over the source's
+    /// mappings the call runs a space at a time after the section (`snapshot_run`), before it answers (`Machine::defer_snapshot`). One field for the
+    /// two, so the record, which every call's frame holds, does not grow (KT13).
+    after: After,
+}
+
+/// What a call leaves its `KernelMachine` to do after its section (`KernelMachine::after`).
+#[derive(Default, Clone, Copy)]
+enum After {
+    #[default]
+    Nothing,
+    /// A thread's display name: the one read for the NAME topic, or the one `object_set_name` gave (written to the scheduler after the section).
+    Label(kcore::sched::Tid, kcore::name::DisplayName),
+    /// The SNAPSHOT `(source, child)` whose walk is owed.
+    Snapshot(u64, u64),
+}
+
+impl KernelMachine {
+    /// The thread's display name the call read or gave, if any.
+    fn label(&self) -> Option<(kcore::sched::Tid, kcore::name::DisplayName)> {
+        match self.after {
+            After::Label(t, n) => Some((t, n)),
+            _ => None,
+        }
+    }
+
+    /// The SNAPSHOT whose walk the call's section left (taken).
+    fn take_snapshot(&mut self) -> Option<(u64, u64)> {
+        match self.after {
+            After::Snapshot(s, c) => {
+                self.after = After::Nothing;
+                Some((s, c))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for KernelMachine {
+    #[allow(clippy::panic)] // INVARIANT: every path that makes a SNAPSHOT takes its walk (`take_snapshot`); one that did not would leave the source and the child fenced for good, a kernel bug the first run finds
+    fn drop(&mut self) {
+        // (a SNAPSHOT's walk left here and never run would leave its source and child fenced for good)
+        assert!(
+            !matches!(self.after, After::Snapshot(..)),
+            "a SNAPSHOT's walk was left in the machine and never run"
+        );
+    }
 }
 
 impl KernelMachine {
@@ -106,7 +153,9 @@ impl KernelMachine {
             abi::info::NAME if a[0] == 0 => {
                 let tid = thread::current();
                 self.current_tid = tid;
-                self.label = thread::user_name(tid).map(|n| (tid, n));
+                if let Some(n) = thread::user_name(tid) {
+                    self.after = After::Label(tid, n);
+                }
             }
             abi::info::NAME => self.read_thread_label(s, &caller.handles, h),
             abi::info::THREAD if a[0] == 0 => {
@@ -158,7 +207,9 @@ impl KernelMachine {
         }
         .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
-            self.label = thread::user_name(t).map(|n| (t, n));
+            if let Some(n) = thread::user_name(t) {
+                self.after = After::Label(t, n);
+            }
         }
     }
 
@@ -243,11 +294,15 @@ impl ksys::Machine for KernelMachine {
     }
     fn thread_name(&self, tid: kcore::sched::Tid) -> Option<kcore::name::DisplayName> {
         // (read before the memory locks, `read_cpu`: the scheduler's lock is not taken under them)
-        self.label.filter(|(t, _)| *t == tid).map(|(_, n)| n)
+        self.label().filter(|(t, _)| *t == tid).map(|(_, n)| n)
     }
     fn set_thread_name(&mut self, tid: kcore::sched::Tid, name: kcore::name::DisplayName) -> bool {
         // (written after the call, `process_table_locked`, for the same reason)
-        self.label = Some((tid, name));
+        self.after = After::Label(tid, name);
+        true
+    }
+    fn defer_snapshot(&mut self, (source, child): (u64, u64)) -> bool {
+        self.after = After::Snapshot(source, child);
         true
     }
     fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
@@ -440,6 +495,43 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     });
     super::waits::wake_pager_waiters();
     kept
+}
+
+/// A walk over a VMO's mappings that a call's first section began (T335 C, `ksys::walks`: a SNAPSHOT's, a supply's, a writeback's), a space at a
+/// time: the next space under the family's lock alone, then its visit holding that space's `AS` lock alone (and the shootdown of the harts that ran it
+/// before the locks go), a switch point between two visits, never two spaces at once; then the walk's end (a supply's is the supply's own last
+/// section). It runs to its end whatever became of the caller: the mark it took down would otherwise stay. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn walk_run(mut w: ksys::VmoWalk) {
+    loop {
+        let next = range_section(false, None, |ctx| ksys::walks::walk_next_in(ctx, &mut w))
+            .ok()
+            .flatten();
+        let Some(v) = next else {
+            break;
+        };
+        let _ = range_section(false, Some(v.owner), |ctx| {
+            ksys::walks::walk_visit_in(ctx, &w, v)
+        });
+        // (the switch point between two spaces: nothing is held)
+        irq::window();
+    }
+    if w.end != ksys::WalkEnd::Supply {
+        let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+        // (the threads the walk held off look again)
+        super::fence::ended();
+    }
+}
+
+/// The walk of a SNAPSHOT a call's section made (`(source, child)`, its fence up): begun in a section of its own, then `walk_run`. A frame of its own
+/// (KT13).
+#[inline(never)]
+fn snapshot_run(sc: (u64, u64)) {
+    let mut w = ksys::VmoWalk::EMPTY;
+    let _ = range_section(false, None, |ctx| {
+        ksys::walks::snapshot_walk_begin(ctx, sc, &mut w)
+    });
+    walk_run(w);
 }
 
 /// One section of the reclaim sweep (T321) under the locks it needs: the object lock, the memory locks, and the address space of process `own` if there is
@@ -930,7 +1022,12 @@ fn map_attempt(n: usize, a: [u64; 6]) -> Attempt {
         map_undo(&mut plan);
         return Attempt::Done(bad(e));
     }
-    let made = locked_state(|s| map_final(s, (n, a2), &plan));
+    let mut walk = None;
+    let made = locked_state(|s| map_final(s, (n, a2), &plan, &mut walk));
+    // (a SNAPSHOT clone's write-protect of its source's mappings, a space at a time, before the call answers: COW1, T335 C)
+    if let Some(sc) = walk {
+        snapshot_run(sc);
+    }
     map_finish(&mut plan, made)
 }
 
@@ -1032,6 +1129,7 @@ fn map_final(
     s: &mut UserState,
     (n, a): (usize, [u64; 6]),
     plan: &ksys::TablePlan,
+    walk: &mut Option<(u64, u64)>,
 ) -> Option<Reply> {
     let me = match caller_pid(s) {
         Ok(me) => me,
@@ -1043,7 +1141,7 @@ fn map_final(
         Ok(l) => l,
         Err(e) => return Some(bad(e)),
     };
-    map_final_in(s, (me, &mut held), &mut machine, (n, a, plan))
+    map_final_in(s, (me, &mut held), &mut machine, (n, a, plan), walk)
 }
 
 /// `map_final` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
@@ -1053,6 +1151,7 @@ fn map_final_in(
     (me, held): (u64, &mut ksys::Spaces),
     machine: &mut KernelMachine,
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
+    walk: &mut Option<(u64, u64)>,
 ) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
@@ -1066,10 +1165,9 @@ fn map_final_in(
     if !ksys::tables_current(&mut ctx, n, &a, plan) {
         return None;
     }
-    Some(match ksys::proc_call_prebuilt(n, a, &mut ctx) {
-        Some(r) => r,
-        None => bad(Status::BadSyscall),
-    })
+    let r = ksys::proc_call_prebuilt(n, a, &mut ctx).unwrap_or_else(|| bad(Status::BadSyscall));
+    *walk = ctx.machine.take_snapshot();
+    Some(r)
 }
 
 /// `process_unmap` (T207 PR 3b): the regions are marked dying under the locks of the call (every failure is there), then the mappings go a batch at a
@@ -1204,12 +1302,23 @@ pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
     {
         thread::charge_running(); // (the CPU time of what runs now, the caller included, is brought up to date before it is read: AB6)
     }
-    locked_state(|s| process_table_locked(s, n, a))
+    let mut walk = None;
+    let r = locked_state(|s| process_table_locked(s, n, a, &mut walk));
+    // (a SNAPSHOT's write-protect of its source's mappings, a space at a time, before the call answers: COW1)
+    if let Some(sc) = walk {
+        snapshot_run(sc);
+    }
+    r
 }
 
 /// `process_table_call` under the object lock: the CPU times it may report, the address spaces it needs, then the call.
 #[inline(never)]
-fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
+fn process_table_locked(
+    s: &mut UserState,
+    n: usize,
+    a: [u64; 6],
+    walk: &mut Option<(u64, u64)>,
+) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let mut machine = KernelMachine::default();
     if n == nr::OBJECT_SET_NAME {
@@ -1222,7 +1331,8 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
         }
     }
     let r = table_call_in_spaces(s, me, &mut machine, n, a);
-    match machine.label {
+    *walk = machine.take_snapshot();
+    match machine.label() {
         Some(label) if n == nr::OBJECT_SET_NAME && r.is_ok() => give_label(label),
         _ => r,
     }
@@ -1238,7 +1348,7 @@ fn table_call_in_spaces(
     a: [u64; 6],
 ) -> Reply {
     // (the handles resolved first, then the spaces they name, before the memory locks: none, the caller's, the target's, or a clone's source and
-    // target; every space only for a SNAPSHOT, whose write-protect walks them all until T335 slice C)
+    // target; a SNAPSHOT's write-protect of its source's other mappings is a walk after the section, which it leaves in `machine`: T335 C)
     let mut held = AsLocks::of_call(s, me, n, &a).map_err(|e| (e, None, None))?;
     proc_call_in(s, (me, &mut held), machine, n, a)
 }
@@ -1632,23 +1742,41 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
+///
+/// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
+/// change it answers RETRY); the walk takes the source's pages out of every space that maps them, a space at a time with a switch point between; the
+/// last section moves the frames and takes the mark down, whatever became of the caller meanwhile.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
-    let r = locked_state(|s| match pager_supply_locked(s, a) {
-        Ok(()) => Ok((None, None)),
+    let mut call = ksys::pager::SupplyCall::EMPTY;
+    let r = match locked_state(|s| pager_supply_first(s, a, &mut call)) {
+        Ok(()) => {
+            walk_run(call.walk);
+            let r = match locked_state(|s| {
+                ksys::pager::pager_supply_finish(s, &mut crate::vmofam::Session::call(), &call)
+            }) {
+                Ok(()) => Ok((None, None)),
+                Err(e) => bad(e),
+            };
+            // (the source's mark is down: the threads it held off look again)
+            super::fence::ended();
+            r
+        }
         Err(e) => bad(e),
-    });
+    };
     super::waits::wake_pager_waiters();
     r
 }
 
-/// `pager_supply` under the object lock, every address space held (the supply may map into any of them).
+/// `pager_supply`'s first section, under the object lock and the memory locks (no address space: a frame of its own, KT13).
 #[inline(never)]
-fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
+fn pager_supply_first(
+    s: &mut UserState,
+    a: [u64; 6],
+    call: &mut ksys::pager::SupplyCall,
+) -> Result<(), Status> {
     let me = caller_pid(s)?;
-    let mut held = AsLocks::all(s)?;
-    let mut mem = crate::vmofam::Session::call();
-    ksys::pager::pager_supply(s, &mut held, &mut mem, &mut KernelMachine::default(), me, a)
+    ksys::pager::pager_supply_begin(s, &mut crate::vmofam::Session::call(), me, a, call)
 }
 
 /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317).
@@ -1677,23 +1805,25 @@ fn query_dirty_in(
     ksys::pager::pager_query_dirty(s, space, &mut crate::vmofam::Session::call(), me, a)
 }
 
-/// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317): every address space is held, as `pager_supply`'s: the write permission goes
-/// off every mapping of the pages, and the harts that ran them drop their translations, before the call answers.
+/// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317): the write permission goes off every mapping of the pages, and the harts that ran
+/// them drop their translations, before the call answers. The first section puts the pages in transit and marks the VMO; the walk takes the write
+/// permission away a space at a time, with a switch point between (T335 C, `ksys::walks`); its end takes the mark down.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_begin_call(a: [u64; 6]) -> Reply {
-    locked_state(|s| match pager_writeback_begin_locked(s, a) {
-        Ok(n) => Ok((Some(n), None)),
+    let mut w = ksys::VmoWalk::EMPTY;
+    let started = locked_state(|s| {
+        let me = caller_pid(s)?;
+        ksys::pager::pager_writeback_start(s, &mut crate::vmofam::Session::call(), me, a, &mut w)
+    });
+    match started {
+        Ok(n) => {
+            if n > 0 {
+                walk_run(w);
+            }
+            Ok((Some(n), None))
+        }
         Err(e) => bad(e),
-    })
-}
-
-/// `pager_writeback_begin` under the object lock, every address space held.
-#[inline(never)]
-fn pager_writeback_begin_locked(s: &mut UserState, a: [u64; 6]) -> Result<u64, Status> {
-    let me = caller_pid(s)?;
-    let mut held = AsLocks::all(s)?;
-    let mut mem = crate::vmofam::Session::call();
-    ksys::pager::pager_writeback_begin(s, &mut held, &mut mem, &mut KernelMachine::default(), me, a)
+    }
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317).

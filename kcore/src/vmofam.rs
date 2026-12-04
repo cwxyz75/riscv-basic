@@ -645,28 +645,39 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
     }
 }
 
-/// `pager_supply` over any [`MemAccess`] (MM9, OD213 (7)): give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager's VMO
-/// `dst`, the frames moved, not copied, a batch (`SUPPLY_STEP` pages) at a time and **one family at a time**: the frames leave the source under the
-/// source's family (`Vmos::supply_out`) and are in transit, enter the destination under its own (`supply_in`), and the source settles under its
-/// family again (`supply_back`: the holes go, a RESERVE source gives the commit back, and what the destination did not take goes back). The caller
-/// has checked both (`supply_check`) and unmapped the source's pages everywhere. `Ok(n)`: every page done; `Err((n, e))`: the first `n` pages
-/// were supplied (taken or there already) and the call stopped at the next.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
+/// The whole of a `pager_supply`'s move with nothing mapping the source's range (the host tests, and a store of every VMO: `Vmos::supply`): the
+/// source is checked and marked (`Vmos::supply_hold`), then the frames move (`supply_held`) and the mark goes: the kernel's path with no walk between,
+/// as there is nothing to walk.
 pub fn supply<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (dst, dpage): (u64, u64),
     count: u64,
     (src, spage): (u64, u64),
 ) -> Result<u64, (u64, VmoError)> {
-    // (a range refused for a page near its end moves nothing: the whole source range is checked under its family first, and the source is
-    // marked as supplying until the end, so no `commit` fills a hole between the phases and every batch's `supply_out` finds what was checked)
     {
         let s = mem.fam(src);
-        s.vmos
-            .supply_begin(s.mm, src, spage, count)
-            .map_err(|e| (0, e))?;
+        s.vmos.supply_hold(src, spage, count).map_err(|e| (0, e))?;
     }
-    let r = supply_batches(mem, (dst, dpage), count, (src, spage));
+    supply_held(mem, (dst, dpage), count, (src, spage))
+}
+
+/// The last part of a supply whose source `Vmos::supply_hold` marked (T335 C: the source's mappings were taken out between the two, a space at a time):
+/// the source's pages are checked to be held by nothing but the source now, then they move as [`supply`] moves them, and the source's mark goes
+/// whatever happens. The pages supplied, or how many moved before the error.
+pub fn supply_held<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    count: u64,
+    (src, spage): (u64, u64),
+) -> Result<u64, (u64, VmoError)> {
+    let ready = {
+        let s = mem.fam(src);
+        s.vmos.supply_held_ready(s.mm, src, spage, count)
+    };
+    let r = match ready {
+        Ok(()) => supply_batches(mem, (dst, dpage), count, (src, spage)),
+        Err(e) => Err((0, e)),
+    };
     let s = mem.fam(src);
     s.vmos.supply_end(src);
     r

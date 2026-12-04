@@ -52,7 +52,7 @@ fn resolve<M: PhysMem>(
 
 /// The status a user copy reports for a fault the walk could not resolve (OD161; SYSCALLS.md, "Copying from and to user memory", whose
 /// table `kcore/tests/usercopy_status.rs` checks this against). A bad address is the status the caller would have met touching the memory
-/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), RETRY only a page a pager owes (it has been waited for when the call returns: AC6). Every arm is
+/// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), RETRY only a page a pager owes (it has been waited for when the call returns: AC6) or a page a walk over its VMO's mappings holds off (T335 C). Every arm is
 /// named: a new kind of fault must be given its status here, deliberately.
 pub fn fault_status(e: &FaultError) -> Status {
     match e {
@@ -72,6 +72,9 @@ pub fn fault_status(e: &FaultError) -> Status {
         FaultError::NeedPager(_) => Status::Retry,
         // (OD192) the page is of a RESERVE VMO and was never committed: the caller's own access would fault
         FaultError::Uncommitted => Status::InvalidArgs,
+        // (T335 C) a walk over the VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
+        // changed, call again
+        FaultError::Fenced => Status::Retry,
     }
 }
 

@@ -65,6 +65,12 @@ pub trait Machine {
     fn random_below(&mut self, _n: u64) -> u64 {
         0
     }
+    /// A SNAPSHOT of VMO `source` that made `child` put its fence up (T335 C, `crate::walks`): `true` when the machine takes the walk over the
+    /// source's mappings to run after the call's section, a space at a time, before the call answers (the kernel: `Spaces` holds one space or two
+    /// there); `false` (the default) and the section runs the walk whole, holding every space it visits (the host tests' one-go form).
+    fn defer_snapshot(&mut self, _source_child: (u64, u64)) -> bool {
+        false
+    }
     /// Negative control (MM8): leave out the write-protection of a SNAPSHOT's source mappings. Never true in a real kernel.
     fn skip_cow_protect(&self) -> bool {
         false
@@ -585,13 +591,23 @@ pub fn visit_owner<M: PhysMem, X: Machine>(
     shoot: Shoot,
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        spaces,
-        ..
-    } = c;
+    visit_in(
+        (&*c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        (visit, shoot),
+        apply,
+    )
+}
+
+/// `visit_owner` over the parts of a context (the pager calls' walks have no `PCtx`: `crate::walks::walk_visit`).
+pub(crate) fn visit_in<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut crate::Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (visit, shoot): (&Visit, Shoot),
+    apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
+) -> u64 {
     let mm = mem.fam(visit.node).mm;
     if !procs.contains_key(&visit.owner) {
         return 0;
@@ -1749,26 +1765,6 @@ pub fn cow_sync<M: PhysMem, X: Machine>(
     }
 }
 
-/// A SNAPSHOT moved the pages of VMO `vmo` to a node it shares with the child: take the write permission off every translation of it, and
-/// have every hart drop what it cached, before anything runs (COW1; the negative control `fault-skip-cow-protect` leaves it out).
-fn snapshot_protect<M: PhysMem, X: Machine>(
-    spaces: &mut crate::Spaces,
-    mm: &mut Mm<M>,
-    machine: &mut X,
-    vmo: u64,
-) {
-    if machine.skip_cow_protect() {
-        return;
-    }
-    for (cell, space) in spaces.each_mut() {
-        let here = space.write_protect_vmo(mm, vmo);
-        if here > 0 {
-            // (this space's harts and ASIDs, read after its entries were changed, and the pages that lost write: OD158 (1), T312)
-            machine.shootdown_of((cell, space));
-        }
-    }
-}
-
 /// `None`: `n` is not one of these calls. Each call is a frame of its own (KT13): this one only routes.
 pub fn proc_call<M: PhysMem, X: Machine>(
     n: usize,
@@ -2184,9 +2180,8 @@ fn child_publish<M: PhysMem, X: Machine>(
         objs,
         procs,
         mem,
-        machine,
         me,
-        spaces,
+        ..
     } = c;
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     let f = mem.fam(id);
@@ -2212,7 +2207,10 @@ fn child_publish<M: PhysMem, X: Machine>(
     };
     f.vmos.child_attach(f.jobs, child, id, first, pages, mode);
     if mode == kcore::aspace::ChildMode::Snapshot {
-        snapshot_protect(spaces, f.mm, &mut **machine, id);
+        // (the fence goes up in the hold that attached the child: no write anywhere copies a page of either until the walk has taken the write
+        // permission off every mapping of the source, T335 C)
+        f.vmos.snapshot_fence(id, child);
+        crate::walks::snapshot_walk(c, id, child);
     }
     Ok(handle.0)
 }
@@ -2414,24 +2412,22 @@ fn clone_attach<M: PhysMem, X: Machine>(
     ch: u64,
     region: &kcore::aspace::RegionInfo,
 ) {
-    let PCtx {
-        mem,
-        machine,
-        spaces,
-        ..
-    } = c;
-    let f = mem.fam(region.vmo);
-    let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
-    vmos.child_attach(
-        jobs,
-        ch,
-        region.vmo,
-        region.vmo_page,
-        region.pages,
-        kcore::aspace::ChildMode::Snapshot,
-    );
-    let _ = vmos.release(mm, jobs, ch);
-    snapshot_protect(spaces, mm, &mut **machine, region.vmo);
+    {
+        let f = c.mem.fam(region.vmo);
+        let (mm, vmos, jobs) = (f.mm, f.vmos, f.jobs);
+        vmos.child_attach(
+            jobs,
+            ch,
+            region.vmo,
+            region.vmo_page,
+            region.pages,
+            kcore::aspace::ChildMode::Snapshot,
+        );
+        let _ = vmos.release(mm, jobs, ch);
+        // (the fence goes up in the hold that attached the child, as `child_publish`'s)
+        vmos.snapshot_fence(region.vmo, ch);
+    }
+    crate::walks::snapshot_walk(c, region.vmo, ch);
 }
 
 /// `process_clone_region`'s checks, before anything is charged: the source's region that starts at `a[2]` (the target has no region in its

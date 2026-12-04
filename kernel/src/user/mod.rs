@@ -523,6 +523,7 @@ pub enum LoadError {
 mod aslocks;
 mod calls;
 pub(crate) mod dying;
+mod fence;
 mod kobjects;
 mod lifecycle;
 mod loader;

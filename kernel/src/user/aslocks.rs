@@ -104,8 +104,8 @@ impl AsLocks {
         AsLocks::need(s, ksys::call_spaces(&s.objs, &s.procs, me, n, a))
     }
 
-    /// Every process's address space, ascending: only for the calls T335 has not yet moved (a SNAPSHOT's write-protect, a pager's supply and
-    /// writeback, a shared PI futex's owner, the copy-on-write sync: slices C to E); they walk every space. `NoMemory` when the list cannot be made.
+    /// Every process's address space, ascending: only for the copy-on-write sync, which T335 slice E moves (the walks over a VMO's mappings take one
+    /// space at a time since slice C, the shared PI paths a pair or one since slice D). `NoMemory` when the list cannot be made.
     pub(super) fn all(s: &UserState) -> Result<AsLocks, Status> {
         match ksys::Spaces::every_in(&s.procs, take_scratch()) {
             Ok(sp) => Ok(AsLocks(sp)),

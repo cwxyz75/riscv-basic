@@ -5,8 +5,8 @@
 //! through `AsHold::get_mut(&mut self)`, so the borrow checker sees one holder per space). Nothing in `ksys` reaches a space through
 //! `AsCell::held_mut`.
 //!
-//! [`SpaceNeed::Every`] (every process's space, ascending) stays only for the calls not yet moved (a SNAPSHOT's write-protect walk, a pager's supply
-//! and writeback, the shared-PI owner, the copy-on-write sync: T335 slices C to E), and goes with them (slice F).
+//! [`SpaceNeed::Every`] (every process's space, ascending) stays only for the copy-on-write sync (T335 slice E) and goes with it (slice F); the walks
+//! over a VMO's mappings (a SNAPSHOT's, a pager's supply and writeback) take one space at a time (`crate::walks`, slice C).
 
 use crate::ProcTable;
 use abi::rights::{kind, Need, ProcessRights, Rights};
@@ -28,7 +28,7 @@ pub enum SpaceNeed {
     One(u64),
     /// Two processes' (a source and a target), the lower id taken first; equal ids are one.
     Pair(u64, u64),
-    /// Every process's, ascending (the rows of T335 section 1 not yet moved).
+    /// Every process's, ascending (the copy-on-write sync, until T335 slice E; and any call `call_spaces` does not name).
     Every,
 }
 
@@ -39,9 +39,8 @@ pub enum SpaceNeed {
 /// | Call | Spaces |
 /// |---|---|
 /// | `process_map` (and REPLACE's begin and end), `process_unmap`, `process_protect`, `process_map_info` (its first section) | the target |
-/// | `process_clone_region` SHARE | the source and the target |
-/// | `process_clone_region` SNAPSHOT, `vmo_create_child` SNAPSHOT | every space (the write-protect walk: ASC3) |
-/// | `vmo_create_child` PRIVATE, `process_self`, `process_clone_handles`, `process_sync_icache`, `memory_pressure_create`, `resource_swap` | none |
+/// | `process_clone_region` SHARE or SNAPSHOT | the source and the target (a SNAPSHOT's write-protect of the source's mappings is a walk after the section, a space at a time: `crate::walks`) |
+/// | `vmo_create_child` PRIVATE or SNAPSHOT (its walk after the section, as above), `process_self`, `process_clone_handles`, `process_sync_icache`, `memory_pressure_create`, `resource_swap` | none |
 /// | `object_get_info`, `object_set_name` | the caller's (the answer is copied out) |
 ///
 /// `process_start` and `thread_spawn` copy their record in first, holding the caller's space alone, then hold the target's: [`start_target`] and
@@ -62,9 +61,7 @@ pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64;
             Err(_) => SpaceNeed::One(me),
         },
         nr::PROCESS_CLONE_REGION => {
-            if a[3] == abi::clone_mode::SNAPSHOT {
-                return SpaceNeed::Every;
-            }
+            // (SNAPSHOT too: its write-protect of the source's other mappers is a walk a space at a time after the call's section, T335 C)
             let source = resolve(objs, procs, me, a[0], ProcessRights::CLONE_FROM);
             let dest = resolve(objs, procs, me, a[1], ProcessRights::MAP_INTO);
             match (source, dest) {
@@ -72,13 +69,8 @@ pub fn call_spaces(objs: &Kobjs, procs: &ProcTable, me: u64, n: usize, a: &[u64;
                 _ => SpaceNeed::One(me),
             }
         }
-        nr::VMO_CREATE_CHILD => {
-            if a[4] == abi::child_flags::SNAPSHOT {
-                SpaceNeed::Every
-            } else {
-                SpaceNeed::None
-            }
-        }
+        // (PRIVATE and SNAPSHOT: a SNAPSHOT's write-protect is a walk a space at a time after the call's section, T335 C)
+        nr::VMO_CREATE_CHILD => SpaceNeed::None,
         nr::PROCESS_SELF
         | nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP

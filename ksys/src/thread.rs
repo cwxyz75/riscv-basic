@@ -199,11 +199,23 @@ pub fn thread_spawn_sections<M: PhysMem>(
         let mut own = crate::Spaces::one(&us.procs, me);
         thread_spawn_record(us, &mut own, mem, me, a)?
     };
+    thread_spawn_target_section(us, mem, (me, creator_prio), a, &rec)
+}
+
+/// `thread_spawn_sections`'s second section, holding the target's space (a frame of its own: KT13).
+#[inline(never)]
+fn thread_spawn_target_section<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    a: [u64; 6],
+    rec: &SpawnRecord,
+) -> Result<Spawn, Status> {
     let mut target = match crate::spawn_target(&us.objs, &us.procs, me, a[0]) {
         Some(t) => crate::Spaces::one(&us.procs, t),
         None => crate::Spaces::none(),
     };
-    thread_spawn(us, &mut target, mem, (me, creator_prio), a, &rec)
+    thread_spawn(us, &mut target, mem, (me, creator_prio), a, rec)
 }
 
 /// `thread_spawn(process, args, size) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3) once its record `rec` is read ([`thread_spawn_record`]): create and

@@ -1242,3 +1242,45 @@ fn still_queued(
 ) -> Result<(usize, usize), ipc::ReadError> {
     ipc::channel_peek(objs, handles, abi::Handle(client), Some(7), 4096, 4)
 }
+
+/// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try
+/// that runs ends the loop with its outcome; the `PI_RECHECKS`th recheck answers RETRY, and an error ends the loop as it is.
+#[test]
+fn a_shared_pi_lock_starts_again_with_the_owner_it_finds_and_answers_retry_after_eight_rechecks() {
+    use ksys::{pi_lock_rechecking, PiTry, PI_RECHECKS};
+    assert_eq!(PI_RECHECKS, 8);
+    // the word names owner 3, then 5: two tries, the second holding 5's space
+    let mut held = Vec::new();
+    let r = pi_lock_rechecking(Some(3), |o| {
+        held.push(o);
+        Ok(if o == Some(5) {
+            PiTry::Done("locked")
+        } else {
+            PiTry::Recheck(Some(5))
+        })
+    });
+    assert_eq!(r, Ok("locked"));
+    assert_eq!(held, vec![Some(3), Some(5)]);
+    // a word rewritten under every try: eight rechecks, then RETRY
+    let mut tries = 0;
+    let r: Result<(), _> = pi_lock_rechecking(None, |o| {
+        tries += 1;
+        Ok(PiTry::Recheck(Some(o.map_or(1, |p| p + 1))))
+    });
+    assert_eq!(r, Err(Status::Retry));
+    assert_eq!(tries, PI_RECHECKS, "the eighth recheck answers RETRY");
+    // seven rechecks, then the step runs
+    let mut tries = 0;
+    let r = pi_lock_rechecking(None, |_| {
+        tries += 1;
+        Ok(if tries == PI_RECHECKS {
+            PiTry::Done(())
+        } else {
+            PiTry::Recheck(None)
+        })
+    });
+    assert_eq!(r, Ok(()));
+    // an error of a try is the call's
+    let r: Result<(), _> = pi_lock_rechecking(Some(2), |_| Err(Status::BadState));
+    assert_eq!(r, Err(Status::BadState));
+}

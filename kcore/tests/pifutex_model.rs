@@ -5,7 +5,7 @@ mod common;
 use common::{Rng, SEEDS, STEPS};
 use kcore::donate::Donations;
 use kcore::pifutex::{
-    fits, Lock, Outcome, PiError, PiFutexes, Unlock, Word, OWNER_DIED, OWNER_MASK,
+    fits, Lock, Outcome, Owner, PiError, PiFutexes, Unlock, Word, OWNER_DIED, OWNER_MASK,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -459,4 +459,61 @@ fn a_dead_owner_that_no_one_handed_the_lock_on_poisons_it() {
         Err(PiError::BadState),
         "and stays poisoned"
     );
+}
+
+/// T335 slice D: a shared PI futex's lock holds the address space of the owner it read from the word before its locks. Under the bucket lock the word
+/// may name another owner (a process rewrote it): `live` answers `Recheck`, and the lock changes nothing (no word, no record, no donation) and says which
+/// owner to start again with.
+#[test]
+fn an_owner_the_caller_did_not_prepare_for_is_answered_recheck_with_nothing_changed() {
+    let mut d = Donations::new();
+    let mut pi = PiFutexes::new();
+    let w = W(Cell::new(0));
+    for t in 1..=3 {
+        d.add_thread(t, 5).unwrap();
+    }
+    // thread 1 holds it with a waiter (thread 2), so there is a record and a donation to keep
+    assert_eq!(
+        pi.lock(&mut d, &w, (1, 0), 1, |_| true, true, &mut |_| {}),
+        Ok(Lock::Acquired)
+    );
+    assert_eq!(
+        pi.lock(&mut d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
+        Ok(Lock::Blocked)
+    );
+    let word = w.0.get();
+    // thread 3's call prepared for owner 7 (another process): the word names 1
+    let r = pi.lock(
+        &mut d,
+        &w,
+        (1, 0),
+        3,
+        |t| if t == 7 { Owner::Live } else { Owner::Recheck },
+        true,
+        &mut |_| {},
+    );
+    assert_eq!(r, Ok(Lock::Recheck(1)));
+    assert_eq!(w.0.get(), word, "the word is as it was");
+    assert!(!pi.still_waiting(3), "nothing was queued");
+    d.audit().unwrap();
+    pi.audit(&d).unwrap();
+    // a poll is answered the same way
+    assert_eq!(
+        pi.lock(
+            &mut d,
+            &w,
+            (1, 0),
+            3,
+            |_| Owner::Recheck,
+            false,
+            &mut |_| {}
+        ),
+        Ok(Lock::Recheck(1))
+    );
+    // and an owner that is gone is still poisoned, as before
+    assert_eq!(
+        pi.lock(&mut d, &w, (1, 0), 3, |_| Owner::Gone, true, &mut |_| {}),
+        Err(PiError::BadState)
+    );
+    assert!(w.0.get() & OWNER_DIED != 0);
 }

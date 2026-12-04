@@ -838,7 +838,11 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u32) {
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
     {
-        rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind));
+        // (RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again, or the waiters are never woken)
+        while Status::from_code(
+            rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
+        ) == Some(Status::Retry)
+        {}
     }
 }
 

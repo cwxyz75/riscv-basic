@@ -130,7 +130,7 @@ impl World {
                 .child_prepare(&mut self.jobs, source, off, len, self.job_ids[job], mode)?;
         self.vmos
             .child_attach(&mut self.jobs, c, source, off, len, mode);
-        // (the kernel write-protects the source's mappings after a SNAPSHOT, `ksys::snapshot_protect`)
+        // (the kernel write-protects the source's mappings after a SNAPSHOT, a space at a time: `ksys::walks`)
         if mode == ChildMode::Snapshot {
             for s in self.spaces.iter_mut() {
                 s.write_protect_vmo(&mut self.mm, source);
