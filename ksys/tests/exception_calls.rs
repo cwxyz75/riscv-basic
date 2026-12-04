@@ -607,3 +607,30 @@ fn a_job_that_denies_channels_refuses_an_exception_channel_and_charges_nothing()
         "the mask only grows"
     );
 }
+
+/// T335 F: the sweep walks the processes' handle tables by a cursor on the process id, with no list of them (so it allocates nothing and has no size limit): it
+/// passes every process in id order, skips one that goes while it runs, and ends.
+#[test]
+fn a_sweep_walks_the_processes_by_a_cursor_and_survives_one_that_goes() {
+    let mut w = world();
+    let ended = |us: &mut UserState, drop_two: bool| {
+        assert!(us.sweep_start(), "a sweep starts");
+        assert_eq!(us.root_scan_next, 0);
+        let mut seen_past_one = false;
+        for _ in 0..10_000 {
+            let _ = us.sweep_slice(2);
+            if us.root_scan_next > 1 {
+                seen_past_one = true;
+                if drop_two {
+                    us.procs.remove(&2);
+                }
+            }
+            if !us.objs.sweep_active() {
+                return seen_past_one;
+            }
+        }
+        panic!("the sweep does not end");
+    };
+    assert!(ended(&mut w.us, false), "the cursor passed process 1");
+    assert!(ended(&mut w.us, true), "a sweep that loses process 2 ends");
+}

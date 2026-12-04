@@ -138,9 +138,11 @@ pub struct UserState {
     pub next_token: usize,
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
     pub ktable: HandleTable,
-    /// The processes whose handle tables a running sweep has yet to shade (T206): taken from the end, the kernel's own table last.
-    pub root_scan: Vec<u64>,
-    /// The slot of the process table (the last of `root_scan`, or the kernel's own) a root scan has reached (T206).
+    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
+    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
+    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
+    pub root_scan_next: u64,
+    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
     pub root_cursor: usize,
     /// Threads waiting on an object's signals (slice W step 3): woken by id when a touched object's
     /// signals match, instead of by the global queue.
@@ -176,33 +178,16 @@ impl UserState {
         }
     }
 
-    /// Room in the sweep's root list for one more process than the table holds (T257): made by whatever puts a process in the table
-    /// (`process_create`, the boot loader), so a sweep begun while that process is torn down (its kill, which cannot be refused) allocates nothing.
-    /// The list keeps its room between sweeps.
-    pub fn reserve_root_scan(&mut self) -> Result<(), abi::status::Status> {
-        let need = self.procs.len().saturating_add(1);
-        self.root_scan
-            .try_reserve_exact(need.saturating_sub(self.root_scan.len()))
-            .map_err(|_| abi::status::Status::NoMemory)
-    }
-
     /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
     pub fn sweep_start(&mut self) -> bool {
-        // (T177: the room first; with none, no sweep starts, which is safe: it only means garbage floats until the next one. T265: the list
-        // keeps its room between sweeps, so it allocates only when the process table has grown past every earlier sweep's, and a teardown that
-        // must begin a sweep does not fail for want of memory again and again while the table stays the size it was)
+        // (T335 F: no list of roots is made: the walk is a cursor by process id, so a sweep allocates nothing and the kill of a process cannot be refused for it)
         if self.objs.sweep_active() {
-            return false;
-        }
-        self.root_scan.clear();
-        if self.root_scan.try_reserve_exact(self.procs.len()).is_err() {
             return false;
         }
         if !self.objs.sweep_begin_pending() {
             return false;
         }
-        let procs = &self.procs;
-        self.root_scan.extend(procs.keys().rev().copied());
+        self.root_scan_next = 0;
         self.root_cursor = 0;
         true
     }
@@ -218,7 +203,12 @@ impl UserState {
         if self.objs.sweep_active() && self.objs.roots_are_pending() {
             // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
             let from = self.root_cursor;
-            match self.root_scan.last().copied() {
+            match self
+                .procs
+                .range(self.root_scan_next..)
+                .next()
+                .map(|(&p, _)| p)
+            {
                 Some(pid) => {
                     let len = self.procs.get(&pid).map_or(0, |q| q.handles.slot_count());
                     let to = len.min(from.saturating_add(budget));
@@ -228,7 +218,7 @@ impl UserState {
                         }
                     }
                     if to >= len {
-                        self.root_scan.pop();
+                        self.root_scan_next = pid.saturating_add(1);
                         self.root_cursor = 0;
                     } else {
                         self.root_cursor = to;
@@ -284,7 +274,7 @@ impl UserState {
             next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            root_scan: Vec::new(),
+            root_scan_next: 0,
             root_cursor: 0,
             job_exc: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),

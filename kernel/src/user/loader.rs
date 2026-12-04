@@ -284,8 +284,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // default) and registered, as `thread_spawn` does (its first act is to take the object lock). Boot: running out of memory here is a failure to start.
     let tid = with_state(|s| {
         let (entry, arg) = (process.entry, process.arg);
-        s.reserve_root_scan()
-            .expect("memory for the sweep's root list"); // (T257: the kill of this process allocates nothing)
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its job objects' NO_PROCESSES falls, T308)
         kcore::ipc::sync_job_signals(&mut s.objs, kmem::jobs().jobs(), JobId::ROOT);
