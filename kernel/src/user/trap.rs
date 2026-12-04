@@ -1301,7 +1301,7 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
         // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // was mapped; the thread sleeps until a walk ends, so the walker runs whatever its priority, and the instruction is tried again)
         super::calls::cow_sync();
-        super::fence::wait(seen, false);
+        super::fence::wait(seen);
         return;
     }
     // (MM9) the page is a pager's and was not supplied: wait for it with no lock held (PG1); on a supply the access is tried again, and
@@ -1610,6 +1610,13 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     while restarts < FENCE_RESTARTS && fence_restart(frame) {
         restarts = restarts.saturating_add(1);
         dispatch_call(frame, n, a);
+        // (a call made again goes through the reclaim retries again too)
+        let mut tries = 0u32;
+        while tries < super::calls::SWAP_RETRIES && retry_after_reclaim(frame, n, a, tries) {
+            tries = tries.saturating_add(1);
+            crate::irq::window();
+            dispatch_call(frame, n, a);
+        }
     }
     if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
         && nr::TABLE.iter().all(|&(_, m)| m != n)
@@ -1624,7 +1631,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
 const FENCE_RESTARTS: u32 = 64;
 
 /// Did the call answer RETRY because a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`, is the
-/// calling thread's)? Then sleep until a walk has ended, and say whether to make the call again (not when the thread was killed or interrupted
+/// calling thread's)? Then sleep until a walk has ended, and say whether to make the call again (not when the thread was killed
 /// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
 #[inline(never)]
 fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
@@ -1640,7 +1647,7 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
         irq::without(|| crate::vmofam::put_need(need));
         return false;
     }
-    super::fence::wait(need.page, true)
+    super::fence::wait(need.page)
 }
 
 /// The call's own path: the calls that take a path of their own, the direct calls, then the object calls (a frame of its own: KT13).

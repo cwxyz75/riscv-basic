@@ -19,16 +19,18 @@ const RECHECK_NS: u64 = 10_000_000;
 /// The threads asleep on a walk's end (0: a free slot).
 static SLEEPERS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
-/// Sleep until a walk over a VMO's mappings has ended since `seen` (the value of `WALKS_ENDED` when the access was refused), or the thread is killed (or,
-/// in a call, interrupted). Whether a walk ended (the caller then tries again).
-pub(super) fn wait(seen: u64, in_call: bool) -> bool {
+/// Sleep until a walk over a VMO's mappings has ended since `seen` (the value of `WALKS_ENDED` when the access was refused), or the thread is killed.
+/// An interrupt does not end it (the walk is bounded, KW1, as a lock is: a thread that ended its wait for an interrupt and tried again would spin
+/// over a walker of lower priority). Whether a walk ended (false: the thread was killed, and the caller gives up). A kill is seen at the next
+/// look, at most `RECHECK_NS` later (the thread is not in the wait table a kill wakes).
+pub(super) fn wait(seen: u64) -> bool {
     let me = thread::current();
     let ended = || kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst) != seen;
     let mut slot: Option<usize> = None;
     let mut done = false;
     while !done {
         done = thread::wait_deadline_registered(
-            || ended() || killed_now().is_some() || (in_call && interrupted_now()),
+            || ended() || killed_now().is_some(),
             || {
                 if slot.is_none() {
                     slot = claim(me);
