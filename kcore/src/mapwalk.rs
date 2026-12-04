@@ -50,6 +50,20 @@ impl Visit {
     }
 }
 
+impl Visit {
+    /// Aging's window in this node (reclaim and swap-out, T321): `mask` names pages `leaf + i` of the walked VMO (bit `i`); the same pages of the node
+    /// are `(first, mask >> up)` with bit `j` page `first + j` of the node, and the bits it answers move back up by `up`. `None`: the node starts past the
+    /// leaf's 64 pages.
+    pub fn age_window(&self, leaf: u64, mask: u64) -> Option<(u64, u64, u64)> {
+        if self.base <= leaf {
+            Some((leaf.saturating_sub(self.base), mask, 0))
+        } else {
+            let up = self.base.saturating_sub(leaf);
+            (up < 64).then(|| (0, mask >> up, up))
+        }
+    }
+}
+
 /// The pages `first .. first + pages` of the walked VMO as pages `lo .. hi` of a node at `base`, `None` when the node shows none of them.
 fn node_window(first: u64, pages: u64, base: u64) -> Option<(u64, u64)> {
     let end = first.saturating_add(pages);
@@ -130,6 +144,13 @@ impl MapperWalk {
             work,
             ..MapperWalk::EMPTY
         }
+    }
+
+    /// The same walk, finding every next node by the scan of the family's slots and never by descent (the model runs the walk both ways, so that the
+    /// scan, which a large subtree takes, is checked under random changes too).
+    pub fn without_descent(mut self) -> MapperWalk {
+        self.descend = false;
+        self
     }
 
     /// The greatest owner the walk visits.

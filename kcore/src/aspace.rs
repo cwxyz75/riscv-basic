@@ -2490,11 +2490,35 @@ impl Vmos {
         Some(v.committed.frame_mask(first, n))
     }
 
-    /// Is page `page` of VMO `id`'s own index in transit to swap (T324)? What a fault-around leaves unmapped: a mapping of it would end the write-out.
+    /// Is the frame page `page` of VMO `id` shows in transit to swap (T324), in the VMO's own index or in the ancestor's it inherits the page from (the
+    /// node `lookup_hit` finds it in)? What a fault-around leaves unmapped: a mapping of it would not end the write-out, and the frame would be freed at
+    /// its commit under the mapping (ASC1's model found the inherited case: a PRIVATE child, or the source of a SNAPSHOT, read its parent's page in
+    /// transit through a fault-around).
     pub fn in_transit(&self, id: u64, page: u64) -> bool {
-        self.vmo(id).is_some_and(|v| {
-            v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
-        })
+        let (mut cur, mut page) = (id, page);
+        for _ in 0..=MAX_FAMILY_DEPTH {
+            let Some(v) = self.vmo(cur) else {
+                return false;
+            };
+            match v.committed.entry(page) {
+                Entry::Frame(_) => {
+                    return v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
+                }
+                Entry::None => {}
+                Entry::Hole | Entry::Swap(_) => return false,
+            }
+            let Some(link) = v.parent else {
+                return false;
+            };
+            if page >= v.inherit {
+                return false;
+            }
+            let Some(up) = page.checked_add(link.offset) else {
+                return false;
+            };
+            (cur, page) = (link.id, up);
+        }
+        false
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -3427,6 +3451,16 @@ impl Vmos {
             }
         }
         Some((l.id, op))
+    }
+
+    /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
+    pub fn is_hidden(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.hidden)
+    }
+
+    /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?

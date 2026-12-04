@@ -109,16 +109,8 @@ pub fn reclaim_age_owner<M: PhysMem, X: Machine>(
     step: &mut Step,
     visit: Visit,
 ) {
-    let (base, mask, nbase) = (step.pick.base, step.mask(), visit.base);
-    // (the leaf's page `base + i` of the root is page `base + i - nbase` of the node: the bits move up when the node starts above the leaf)
-    let (first, m, up) = if nbase <= base {
-        (base.saturating_sub(nbase), mask, 0)
-    } else {
-        let up = nbase.saturating_sub(base);
-        if up >= 64 {
-            return;
-        }
-        (0, mask >> up, up)
+    let Some((first, m, up)) = visit.age_window(step.pick.base, step.mask()) else {
+        return;
     };
     let used = visit_owner(c, &visit, Shoot::Sweep, |a, mm| {
         a.age_vmo_pages(mm, visit.node, first, m)

@@ -11,6 +11,10 @@
 //!   been reused: a translation of one is stale);
 //! * every `(node, owner)` whose window met the pages at the change, and still does at the end, was visited.
 //!
+//! The same walker also runs a **swap-out** (a page in transit, rooted at a hidden node most of the time, with operations between the steps) and **reclaim
+//! aging** (a random mask, the kernel's own window arithmetic `Visit::age_window`, used pages against the translations' flags), and every walk runs both
+//! by descent and by the slot scan (`without_descent`).
+//!
 //! **Negative controls** (each must be caught; they are standing tests here, not hand edits): the bound read before the change (a space that maps the
 //! VMO in between is left stale); a walk that stops at the first owner; an owner-major walk that visits each owner in the first node it finds it in and
 //! skips its second node.
@@ -39,6 +43,8 @@ const SEEDS: u64 = if cfg!(miri) { 4 } else { 150 };
 enum Walker {
     /// `MapperWalk`, begun in the hold of the change.
     Real,
+    /// The same, finding every next node by the scan of the family's slots (`without_descent`): the path a large subtree takes.
+    RealScan,
     /// `MapperWalk`, begun before the change, with a new space mapping the VMO in between (negative control).
     BoundBefore,
     /// `MapperWalk`, stopped after its first visit (negative control).
@@ -286,6 +292,168 @@ impl W {
         None
     }
 
+    /// A walk over pages `first .. first + pages` of `top`, begun now, by descent or (`RealScan`) by the slot scan.
+    fn walk(&self, top: u64, first: u64, pages: u64, walker: Walker) -> MapperWalk {
+        let w = MapperWalk::new(&self.vmos, top, first, pages);
+        if walker == Walker::RealScan {
+            w.without_descent()
+        } else {
+            w
+        }
+    }
+
+    /// The hidden nodes of the family (a SNAPSHOT's): found above the nodes the test holds.
+    fn hidden(&self) -> Vec<u64> {
+        let mut out = BTreeSet::new();
+        for &(id, _) in &self.nodes {
+            let mut cur = id;
+            while let Some(p) = self.vmos.parent_of(cur) {
+                if self.vmos.is_hidden(p) {
+                    out.insert(p);
+                }
+                cur = p;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A swap-out's walk (T324), rooted at a hidden node when there is one (a hidden node's pages are the anonymous pages the sweep picks most in a
+    /// forked family), else at a node of the test: one page goes in transit (`swap_begin`), the walk takes it out of every space that maps it, a step
+    /// at a time with random operations between. If the page is still in transit at the end (no fault touched it, which ends the transit and gives the
+    /// write-out up), no space translates its frame; every `(node, owner)` that met the page throughout was visited.
+    fn swap_out(&mut self, walker: Walker) -> Result<(), String> {
+        let hidden = self.hidden();
+        let top = if !hidden.is_empty() && self.rng.chance(80) {
+            hidden[self.rng.below(hidden.len() as u64) as usize]
+        } else {
+            self.nodes[self.rng.below(self.nodes.len() as u64) as usize].0
+        };
+        let start = self.rng.below(ROOT_PAGES);
+        let Some((page, pfn)) = (0..ROOT_PAGES)
+            .map(|i| (start + i) % ROOT_PAGES)
+            .find_map(|p| self.vmos.swap_begin(top, p, &|_| false).map(|f| (p, f)))
+        else {
+            return Ok(());
+        };
+        let mut walk = self.walk(top, page, 1, walker);
+        let mut want = self.meeting(top, page, 1);
+        let mut visited = BTreeSet::new();
+        loop {
+            for _ in 0..self.rng.below(3) {
+                self.op();
+                self.audit()?;
+                let now = self.meeting(top, page, 1);
+                want.retain(|p| now.contains(p));
+            }
+            let v = match walker {
+                Walker::StopAtFirst if !visited.is_empty() => None,
+                _ => walk.next(&self.vmos).map(Step::of),
+            };
+            let Some(v) = v else { break };
+            visited.insert((v.node, v.owner));
+            self.apply(&v);
+            self.audit()?;
+        }
+        let mut result = Ok(());
+        if self.vmos.swap_transit_frame(top, page) == Some(pfn) {
+            if let Some(e) = self.stale(&HashSet::from([pfn])) {
+                result = Err(format!("swap-out of {top:#x} page {page}: {e}"));
+            }
+        }
+        if let Some(p) = want.iter().find(|p| !visited.contains(p)) {
+            result = Err(format!(
+                "swap-out: (node {:#x}, owner {}) met the page and was not visited",
+                p.0, p.1
+            ));
+        }
+        self.vmos.swap_cancel(top, page, pfn);
+        result
+    }
+
+    /// Reclaim aging's walk (T321) over a random mask of pages of a node (the root, a node of the test or a hidden one), with the apply the kernel's
+    /// (`Visit::age_window`, then `age_vmo_pages`, the answer shifted back). No operation runs between the steps (a fault between them sets the flag
+    /// again, which is a use, not a miss), so the reference is exact: the pages answered used are those some translation showed accessed at the start,
+    /// and no translation of a page of the mask keeps its flag.
+    fn age(&mut self, walker: Walker) -> Result<(), String> {
+        let hidden = self.hidden();
+        let top = if !hidden.is_empty() && self.rng.chance(40) {
+            hidden[self.rng.below(hidden.len() as u64) as usize]
+        } else {
+            self.nodes[self.rng.below(self.nodes.len() as u64) as usize].0
+        };
+        let mask = self.rng.next() & ((1u64 << ROOT_PAGES) - 1);
+        if mask == 0 {
+            return Ok(());
+        }
+        let mut bases = std::collections::HashMap::new();
+        self.vmos.for_each_below(top, 0, &mut |d, b| {
+            bases.insert(d, b);
+        });
+        // (the reference: every translation of a page of the mask, and whether it shows the flag)
+        let mut expect = 0u64;
+        let mut flagged = Vec::new();
+        for (i, sp) in self.spaces.iter().enumerate() {
+            for r in sp.a.regions_info() {
+                let Some(&b) = bases.get(&r.vmo) else {
+                    continue;
+                };
+                for p in 0..r.pages {
+                    let page = r.vmo_page + p + b;
+                    if page >= 64 || mask >> page & 1 == 0 {
+                        continue;
+                    }
+                    let va = r.start + p * PAGE;
+                    if let Some(t) = sp.a.table().translate(&self.mm, va) {
+                        if t.accessed {
+                            expect |= 1 << page;
+                            flagged.push((i, va));
+                        }
+                    }
+                }
+            }
+        }
+        let lo = u64::from(mask.trailing_zeros());
+        let hi = 64 - u64::from(mask.leading_zeros());
+        let mut walk = self.walk(top, lo, hi - lo, walker);
+        let want = self.meeting(top, lo, hi - lo);
+        let (mut used, mut visited) = (0u64, BTreeSet::new());
+        loop {
+            let v = match walker {
+                Walker::StopAtFirst if !visited.is_empty() => None,
+                _ => walk.next(&self.vmos),
+            };
+            let Some(v) = v else { break };
+            visited.insert((v.node, v.owner));
+            if let Some((first, m, up)) = v.age_window(0, mask) {
+                if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
+                    used |= sp.a.age_vmo_pages(&mut self.mm, v.node, first, m) << up;
+                }
+            }
+            self.audit()?;
+        }
+        if used != expect {
+            return Err(format!(
+                "aging {top:#x} mask {mask:#x}: used {used:#x}, the translations showed {expect:#x}"
+            ));
+        }
+        for (i, va) in flagged {
+            let t = self.spaces[i].a.table().translate(&self.mm, va);
+            if t.is_some_and(|t| t.accessed) {
+                return Err(format!(
+                    "aging {top:#x}: owner {} still shows the flag at {va:#x}",
+                    self.spaces[i].owner
+                ));
+            }
+        }
+        if let Some(p) = want.iter().find(|p| !visited.contains(p)) {
+            return Err(format!(
+                "aging: (node {:#x}, owner {}) met the pages and was not visited",
+                p.0, p.1
+            ));
+        }
+        Ok(())
+    }
+
     /// The decommit's part B apply: owner `v.owner` clears its translations of the walk's pages of node `v.node` (`v.span` of them).
     fn apply(&mut self, v: &Step) {
         let (first, count) = v.span;
@@ -318,7 +486,7 @@ impl W {
             let (lo, hi) = (st.lo, st.next);
             let mut walk = match early {
                 Some(w) => w,
-                None => MapperWalk::new(&self.vmos, top, lo, hi - lo),
+                None => self.walk(top, lo, hi - lo, walker),
             };
             let taken: HashSet<Pfn> = frames[..st.n].iter().copied().collect();
             // (a pair that stops meeting the pages leaves the reference: a mapping made again later is a new one)
@@ -472,6 +640,15 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
         }
         w.decommit(top, walker)
             .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
+        if matches!(
+            walker,
+            Walker::Real | Walker::RealScan | Walker::StopAtFirst
+        ) {
+            w.swap_out(walker)
+                .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
+            w.age(walker)
+                .map_err(|e| format!("seed {seed}, {walker:?}: {e}"))?;
+        }
         for _ in 0..10 {
             w.op();
             w.audit()?;
@@ -487,6 +664,45 @@ fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
             panic!("{e}");
         }
     }
+}
+
+#[test]
+fn the_walker_by_the_slot_scan_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
+    for seed in 0..SEEDS {
+        if let Err(e) = run(seed, Walker::RealScan) {
+            panic!("{e}");
+        }
+    }
+}
+
+/// How often the swap-out and aging walks ran, and from a hidden node (the model must reach them: a generator that never did would pass vacuously).
+#[test]
+fn the_model_reaches_hidden_roots_swap_outs_and_aging() {
+    let (mut hidden, mut swaps, mut ages) = (0, 0, 0);
+    for seed in 0..SEEDS {
+        let mut w = W::new(seed);
+        commit_root(&mut w);
+        for _ in 0..40 {
+            w.op();
+        }
+        let h = w.hidden();
+        hidden += usize::from(!h.is_empty());
+        if let Some(&top) = h.first() {
+            swaps += usize::from((0..ROOT_PAGES).any(|p| {
+                w.vmos.swap_begin(top, p, &|_| false).is_some_and(|f| {
+                    w.vmos.swap_cancel(top, p, f);
+                    !w.meeting(top, p, 1).is_empty()
+                })
+            }));
+            ages += usize::from(!w.meeting(top, 0, ROOT_PAGES).is_empty());
+        }
+    }
+    eprintln!(
+        "hidden {hidden}, swap-outs with mappers {swaps}, aging with mappers {ages} of {SEEDS}"
+    );
+    assert!(
+        hidden >= SEEDS as usize / 4 && swaps >= SEEDS as usize / 10 && ages >= SEEDS as usize / 10
+    );
 }
 
 /// How many seeds catch `walker`; a control must be caught by at least a tenth of them, or the generator has gone weak.
@@ -617,4 +833,47 @@ fn a_walk_below_a_small_node_of_a_large_family_costs_its_subtree() {
         w1, w2,
         "the work does not grow with the family: {w1} then {w2}"
     );
+}
+
+/// The bug this model found (T324's fault-around, fixed here): a fault in a PRIVATE child mapped its neighbour, a page the child inherits from a parent
+/// whose page was in transit to swap, without ending the transit; the write-out's commit would then free a frame a mapping still showed. A fault-around
+/// leaves such a page unmapped (`Vmos::in_transit` asks the node that holds the frame), and the transit goes on.
+#[test]
+fn a_fault_around_does_not_map_an_inherited_page_in_transit() {
+    let mut w = W::new(3);
+    commit_root(&mut w);
+    w.vmos.reserve_n(2).unwrap();
+    let c = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            w.root,
+            0,
+            ROOT_PAGES,
+            w.job,
+            ChildMode::Private,
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, c, w.root, 0, ROOT_PAGES, ChildMode::Private);
+    let pfn = w
+        .vmos
+        .swap_begin(w.root, 1, &|_| false)
+        .expect("a clean page");
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(w.next_owner);
+    a.map_region(&mut w.vmos, BASE, ROOT_PAGES, c, 0, Perms::R)
+        .unwrap();
+    a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
+        .unwrap();
+    assert!(
+        a.table().translate(&w.mm, BASE + 2 * PAGE).is_some(),
+        "the fault-around maps the neighbours that are not in transit"
+    );
+    assert_ne!(
+        a.table().translate(&w.mm, BASE + PAGE).map(|t| t.pfn),
+        Some(pfn),
+        "the inherited page in transit was mapped by the fault-around"
+    );
+    assert_eq!(w.vmos.swap_transit_frame(w.root, 1), Some(pfn));
 }
