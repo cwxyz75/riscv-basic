@@ -163,6 +163,17 @@ fn random_walk_against_the_reference() {
                     assert!(got.iter().all(|k| table.is_held(*k)));
                     let held_keys = table.held_keys();
                     assert!(got.iter().all(|k| held_keys.contains(k)));
+                    // the loop's deadline for ending connections: the first instant at which something has expired
+                    match table.next_expiry(30) {
+                        None => assert!(held_keys.is_empty(), "seed {seed} step {step}"),
+                        Some(t) => {
+                            assert!(!table.expired(t, 30).is_empty(), "seed {seed} step {step}");
+                            assert!(
+                                table.expired(t - 1, 30).is_empty(),
+                                "seed {seed} step {step}"
+                            );
+                        }
+                    }
                 }
                 8 if live.len() > 1 => {
                     let a = live[1 + rng.below(live.len() as u64 - 1) as usize];

@@ -279,6 +279,7 @@ fn run(lib: &Lib, r: &mut Report) {
     );
     memory(lib, r);
     channels(lib, r);
+    ports(lib, r);
     events(lib, r);
     timers(lib, r);
     rights(lib, r);
@@ -438,6 +439,124 @@ fn channels(lib: &Lib, r: &mut Report) {
         "a write to a channel whose peer closed is PEER_CLOSED",
     );
     lib.call("sys_handle_close", [b, 0, 0, 0, 0, 0]);
+}
+
+/// OF3: user packets and the versioned wait record through the library (ABI 19): `port_queue` posts a key and four words, `port_wait_many` takes 48-byte records
+/// (`abi::port_packet`: key, observed, kind, payload), a record shorter than that leaves the packet queued (the library's 16-byte `sys_port_wait` among them),
+/// the record size is checked, and the right to queue is WRITE. A channel end is WRITABLE while its peer's queue has room for a maximum-size message.
+fn ports(lib: &Lib, r: &mut Report) {
+    let p = lib.call("sys_port_create", [0; 6]);
+    r.expect(lib, p.status == 0, "port_create");
+    let port = p.a1;
+    let q = lib.call("sys_port_queue", [port, 0x1234, 1, 2, 3, 4]);
+    r.expect(lib, q.status == 0, "port_queue");
+    let sig = lib.call("sys_object_signals", [port, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        sig.status == 0 && sig.a1 & (1 << 0) != 0,
+        "a port with a packet is READABLE",
+    );
+    // the 16-byte wrapper cannot take the payload: the packet stays queued
+    let w = lib.call("sys_port_wait", [port, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        w.status == Status::BufferTooSmall.code(),
+        "sys_port_wait leaves a user packet queued (BUFFER_TOO_SMALL)",
+    );
+    let mut rec = [0u64; 12];
+    let at = rec.as_mut_ptr() as usize;
+    for (size, what) in [
+        (0usize, "port_wait_many: record size 0 is INVALID_ARGS"),
+        (15, "port_wait_many: record size 15 is INVALID_ARGS"),
+        (4097, "port_wait_many: record size 4097 is INVALID_ARGS"),
+    ] {
+        let e = lib.call("sys_port_wait_many", [port, at, 1, 0, size, 0]);
+        r.expect(lib, e.status == Status::InvalidArgs.code(), what);
+    }
+    let t = lib.call(
+        "sys_port_wait_many",
+        [port, at, 1, 0, abi::limits::PORT_PACKET_BYTES, 0],
+    );
+    let key = rec[0];
+    let kind = rec[1] >> 32;
+    r.expect(
+        lib,
+        t.status == 0 && t.a1 == 1 && key == 0x1234 && kind == u64::from(abi::port_packet::USER),
+        "port_wait_many takes the packet with its key and kind",
+    );
+    r.expect(
+        lib,
+        rec[2..6] == [1, 2, 3, 4],
+        "the payload is the four words, in order",
+    );
+    let again = lib.call(
+        "sys_port_wait_many",
+        [port, at, 1, 0, abi::limits::PORT_PACKET_BYTES, 0],
+    );
+    r.expect(
+        lib,
+        again.status == Status::TimedOut.code(),
+        "a packet is delivered once",
+    );
+    // WRITE is the right to queue
+    let ro = lib.call(
+        "sys_handle_duplicate",
+        [
+            port,
+            (abi::rights::Rights::WAIT.0 | abi::rights::Rights::MANAGE.0) as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    if ro.status == 0 {
+        let d = lib.call("sys_port_queue", [ro.a1, 1, 0, 0, 0, 0]);
+        r.expect(
+            lib,
+            d.status == Status::AccessDenied.code(),
+            "port_queue needs WRITE",
+        );
+        lib.call("sys_handle_close", [ro.a1, 0, 0, 0, 0, 0]);
+    }
+    lib.call("sys_handle_close", [port, 0, 0, 0, 0, 0]);
+    // WRITABLE is room for a maximum-size message
+    static mut BIG: [u8; 65536] = [0; 65536];
+    let c = lib.call("sys_channel_create", [0; 6]);
+    if c.status == 0 {
+        // (the conformance program is single-threaded, and `BIG` is used only here)
+        let big = core::ptr::addr_of_mut!(BIG) as usize;
+        let writable = |h: usize| {
+            let s = lib.call("sys_object_signals", [h, 0, 0, 0, 0, 0]);
+            s.a1 & (1 << 1) != 0
+        };
+        let mut ok = writable(c.a1);
+        for _ in 0..3 {
+            ok &= lib
+                .call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
+                .status
+                == 0;
+        }
+        ok &= writable(c.a1); // room for exactly one maximum message
+        ok &= lib
+            .call("sys_channel_write", [c.a1, big, 1, 0, 0, 0])
+            .status
+            == 0;
+        r.expect(
+            lib,
+            ok && !writable(c.a1),
+            "a channel end is not WRITABLE with less than a maximum message of room",
+        );
+        r.expect(
+            lib,
+            lib.call("sys_channel_write", [c.a1, big, 65536, 0, 0, 0])
+                .status
+                == Status::ShouldWait.code(),
+            "and a maximum message does not fit",
+        );
+        lib.call("sys_handle_close", [c.a1, 0, 0, 0, 0, 0]);
+        lib.call("sys_handle_close", [c.a2, 0, 0, 0, 0, 0]);
+    }
 }
 
 fn events(lib: &Lib, r: &mut Report) {

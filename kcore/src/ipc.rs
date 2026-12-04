@@ -33,6 +33,9 @@ pub struct Message {
 const MSG_OVERHEAD: usize = 64;
 /// What one port binding costs.
 const BINDING_COST: usize = 32;
+/// What one queued user packet costs (OF3): a slot of the port (the key, the 32 bytes of payload and the links), against the port's job and the system-wide
+/// queued-data budget, as a binding is.
+pub const PACKET_COST: usize = 64;
 
 impl Message {
     /// What this message counts against the IPC budget: bytes, a fixed overhead, and its
@@ -46,6 +49,26 @@ impl Message {
 impl Channel {
     fn queued_bytes(&self) -> usize {
         self.queue.iter().map(|m| m.data.len()).sum()
+    }
+
+    /// Does this end's queue have room for one more message of `len` bytes (a free message slot, and `len` bytes under the queue's limit)? The test of every
+    /// write (`write_peer`, `exception_peer`) and, for `MAX_MSG_BYTES`, the peer's WRITABLE (OF3, `writable`): one rule, so the signal and the write agree.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the queue's bytes are bounded by MAX_QUEUED_BYTES and len by MAX_MSG_BYTES
+    fn has_room_for(&self, len: usize) -> bool {
+        self.queue.len() < MAX_QUEUED_MSGS && self.queued_bytes() + len <= MAX_QUEUED_BYTES
+    }
+
+    /// A writer of the peer end is WRITABLE while this queue has room for a message of the largest size (`MAX_MSG_BYTES`) and a free message slot (OF3, as a pipe is
+    /// writable for `PIPE_BUF`: a write of up to the maximum would succeed now). The queue only, not the quota of this end's job (QUOTA stays its own error, OD266 D3);
+    /// the handles of a message are not limited by the queue (they cost the job's quota). Another writer of the same end may take the room first.
+    fn writable(&self) -> bool {
+        // (the negative control `fault-writable-some-room`: the rule before OF3, room for some message)
+        let need = if cfg!(feature = "fault-writable-some-room") {
+            1
+        } else {
+            MAX_MSG_BYTES
+        };
+        self.has_room_for(need)
     }
 }
 
@@ -211,14 +234,242 @@ struct Binding {
     oneshot: bool,
     /// A disarmed binding is never ready until `port_rearm`.
     armed: bool,
+    /// The bound object is gone (a touch of it found no signals): the binding is on the port's dead chain, waiting to be pruned and credited.
+    dead: bool,
+}
+
+/// A user packet a thread posted with `port_queue` (OF3): the caller's key and 32 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Packet {
+    key: u64,
+    payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+}
+
+/// What a port's slot holds.
+enum Item {
+    Free,
+    Binding(Binding),
+    Packet(Packet),
+}
+
+/// The "no slot" of the links.
+const NIL: u32 = u32::MAX;
+
+/// One slot of a port (OF3): a binding or a packet, and its place in the port's **ready list**, the one first-come order of everything a poll can report.
+/// A packet is always in the list; a binding is in it exactly while it is ready (armed, its object alive with a watched signal asserted: P1).
+struct PortSlot {
+    item: Item,
+    /// The ready list's links (`NIL` when the slot is not in it).
+    prev: u32,
+    next: u32,
+    listed: bool,
+    /// A free slot's successor on the free list; a dead binding's successor on the dead chain.
+    link: u32,
+}
+
+/// What a poll takes from a port's ready list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PortItem {
+    /// A bound object's signals: the binding's key and `signals & mask`.
+    Signal { key: u64, observed: u32 },
+    /// A packet posted with `port_queue`.
+    User {
+        key: u64,
+        payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+    },
 }
 
 /// A wait set. Bindings hold no references: a destroyed object's binding is pruned.
+///
+/// **The ready list (OF3, W-SPEC 3, T220).** The slots are a slab (a binding keeps its slot for its life, so the registry's reverse index can name it); the ready
+/// list threads through them, oldest first. A touch of a bound object (`binding_signals`) puts its bindings in the list when they become ready, at the tail,
+/// and takes them out when they stop; a poll takes the head; a binding it reports that stays ready (level) goes to the tail, behind everything that was
+/// waiting. So a poll costs O(1) per packet it reports, and a touch O(1) per binding of the touched object, whatever the number of bindings. The scan of the
+/// bindings (`scan_ready`) is kept as the test oracle (P1).
 pub struct PortObj {
-    /// (in blocks of the stated order: a port may bind thousands, OD227 point 7)
-    bindings: crate::chunkvec::ChunkVec<Binding>,
-    /// Where the next poll starts, so ready bindings are reported in turn.
-    next: usize,
+    slots: crate::chunkvec::ChunkVec<PortSlot>,
+    /// The first free slot.
+    free: u32,
+    /// Head (oldest) and tail of the ready list, and its length.
+    head: u32,
+    tail: u32,
+    listed: usize,
+    /// How many slots hold a binding and how many a packet.
+    bindings: usize,
+    packets: usize,
+    /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
+    dead: u32,
+    /// The log of touches overflowed (`Registry::take_bound_touched`): the list cannot be trusted until `resync_port` has looked at every binding; the port's
+    /// signal is worked out from its bindings meanwhile.
+    rescan: bool,
+}
+
+impl PortObj {
+    fn new() -> PortObj {
+        PortObj {
+            slots: crate::chunkvec::ChunkVec::new(),
+            free: NIL,
+            head: NIL,
+            tail: NIL,
+            listed: 0,
+            bindings: 0,
+            packets: 0,
+            dead: NIL,
+            rescan: false,
+        }
+    }
+
+    /// Room for one more slot (an R point: nothing has changed when it fails).
+    fn room(&mut self) -> Result<(), crate::fmap::NoMem> {
+        if self.free != NIL {
+            return Ok(());
+        }
+        self.slots.try_reserve(1)
+    }
+
+    /// A slot holding `item`, not in the list (the room was made by `room`: this allocates nothing).
+    fn take_slot(&mut self, item: Item) -> u32 {
+        if self.free != NIL {
+            let i = self.free;
+            if let Some(s) = self.slots.get_mut(i as usize) {
+                self.free = s.link;
+                *s = PortSlot {
+                    item,
+                    prev: NIL,
+                    next: NIL,
+                    listed: false,
+                    link: NIL,
+                };
+            }
+            return i;
+        }
+        self.slots.push(PortSlot {
+            item,
+            prev: NIL,
+            next: NIL,
+            listed: false,
+            link: NIL,
+        });
+        u32::try_from(self.slots.len().saturating_sub(1)).unwrap_or(NIL)
+    }
+
+    /// Give slot `i` back (it must not be in the list or the dead chain).
+    fn free_slot(&mut self, i: u32) {
+        if let Some(s) = self.slots.get_mut(i as usize) {
+            s.item = Item::Free;
+            s.link = self.free;
+            self.free = i;
+        }
+    }
+
+    /// Slot `i` to the tail of the ready list (if it is not in it already).
+    fn list_push(&mut self, i: u32) {
+        let tail = self.tail;
+        match self.slots.get_mut(i as usize) {
+            Some(s) if !s.listed => {
+                s.listed = true;
+                s.prev = tail;
+                s.next = NIL;
+            }
+            _ => return,
+        }
+        if let Some(t) = self.slots.get_mut(tail as usize) {
+            t.next = i;
+        } else {
+            self.head = i;
+        }
+        self.tail = i;
+        self.listed = self.listed.saturating_add(1);
+    }
+
+    /// Slot `i` out of the ready list (if it is in it).
+    fn list_remove(&mut self, i: u32) {
+        let (prev, next) = match self.slots.get_mut(i as usize) {
+            Some(s) if s.listed => {
+                s.listed = false;
+                let r = (s.prev, s.next);
+                s.prev = NIL;
+                s.next = NIL;
+                r
+            }
+            _ => return,
+        };
+        match self.slots.get_mut(prev as usize) {
+            Some(p) => p.next = next,
+            None => self.head = next,
+        }
+        match self.slots.get_mut(next as usize) {
+            Some(n) => n.prev = prev,
+            None => self.tail = prev,
+        }
+        self.listed = self.listed.saturating_sub(1);
+    }
+
+    fn binding(&self, i: u32) -> Option<&Binding> {
+        match self.slots.get(i as usize) {
+            Some(PortSlot {
+                item: Item::Binding(b),
+                ..
+            }) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn binding_mut(&mut self, i: u32) -> Option<&mut Binding> {
+        match self.slots.get_mut(i as usize) {
+            Some(PortSlot {
+                item: Item::Binding(b),
+                ..
+            }) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The slot of the binding with `key`, if any (a scan: `port_bind`, `port_unbind` and `port_rearm` look bindings up by key).
+    fn find_key(&self, key: u64) -> Option<u32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match &s.item {
+                Item::Binding(b) if b.key == key => u32::try_from(i).ok(),
+                _ => None,
+            })
+    }
+
+    /// The binding in `i` is ready now, given its object's `signals` (`None`: gone).
+    fn ready_with(&self, i: u32, signals: Option<u32>) -> bool {
+        self.binding(i)
+            .is_some_and(|b| b.armed && !b.dead && signals.is_some_and(|s| s & b.mask != 0))
+    }
+
+    /// Bring binding `i` into line with its object's signals: into the list when it is ready and is not in it, out when it is not and is; a dead one on the
+    /// dead chain. The one step of the list's upkeep (every change of a binding's readiness goes through it).
+    fn note(&mut self, i: u32, signals: Option<u32>) {
+        if signals.is_none() {
+            let dead = self.dead;
+            if let Some(b) = self.binding_mut(i) {
+                if !b.dead {
+                    b.dead = true;
+                    if let Some(s) = self.slots.get_mut(i as usize) {
+                        s.link = dead;
+                    }
+                    self.dead = i;
+                }
+            }
+        }
+        let ready = self.ready_with(i, signals);
+        let listed = self.slots.get(i as usize).is_some_and(|s| s.listed);
+        if ready && !listed {
+            self.list_push(i);
+        } else if !ready && listed {
+            self.list_remove(i);
+        }
+    }
+
+    /// Is the port readable (something in the ready list)?
+    fn readable(&self) -> bool {
+        self.listed > 0
+    }
 }
 
 /// Every kernel object kind so far; later milestones add variants.
@@ -309,11 +560,25 @@ impl Object for KObj {
         }
     }
 
-    fn for_each_watched(&self, f: &mut dyn FnMut(ObjId)) {
+    fn for_each_watched(&self, f: &mut dyn FnMut(ObjId, u32)) {
         if let KObj::Port(p) = self {
-            for b in &p.bindings {
-                f(b.obj);
+            for (i, s) in p.slots.iter().enumerate() {
+                if let Item::Binding(b) = &s.item {
+                    f(b.obj, u32::try_from(i).unwrap_or(NIL));
+                }
             }
+        }
+    }
+
+    fn binding_signals(&mut self, slot: u32, signals: Option<u32>) {
+        if let KObj::Port(p) = self {
+            p.note(slot, signals);
+        }
+    }
+
+    fn mark_rescan(&mut self) {
+        if let KObj::Port(p) = self {
+            p.rescan = true;
         }
     }
 
@@ -355,22 +620,22 @@ impl Object for KObj {
         )
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding counts are bounded by the port's binding limit
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
     fn meter(&self) -> usize {
         match self {
             KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
             KObj::Socket(s) => s.buf.len(),
-            KObj::Port(p) => p.bindings.len() * BINDING_COST,
+            KObj::Port(p) => p.bindings * BINDING_COST + p.packets * PACKET_COST,
             _ => 0,
         }
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding counts are bounded by the port's binding limit
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
     fn charged_bytes(&self) -> usize {
         match self {
             KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
             KObj::Socket(s) => s.buf.len(),
-            KObj::Port(p) => p.bindings.len() * BINDING_COST,
+            KObj::Port(p) => p.bindings * BINDING_COST + p.packets * PACKET_COST,
             _ => 0,
         }
     }
@@ -736,10 +1001,7 @@ fn exception_peer(
     let peer = this.peer.ok_or(Status::PeerClosed)?;
     match reg.get(peer) {
         Some(KObj::Channel(p)) => {
-            if p.queue.len() >= MAX_QUEUED_MSGS
-                || p.queue.len() >= p.queue.capacity()
-                || p.queued_bytes() + len > MAX_QUEUED_BYTES
-            {
+            if p.queue.len() >= p.queue.capacity() || !p.has_room_for(len) {
                 return Err(Status::ShouldWait);
             }
             Ok(peer)
@@ -945,7 +1207,7 @@ fn write_peer(
     let peer = peer.ok_or(Status::PeerClosed)?;
     match reg.get(peer) {
         Some(KObj::Channel(p)) => {
-            if p.queue.len() >= MAX_QUEUED_MSGS || p.queued_bytes() + data_len > MAX_QUEUED_BYTES {
+            if !p.has_room_for(data_len) {
                 return Err(Status::ShouldWait);
             }
         }
@@ -1393,41 +1655,212 @@ pub fn signals_of_object(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     object_signals(reg, obj)
 }
 
-/// Audit (KT9, T177): the index of which ports bind which objects (`Registry::bound_by`) holds, for every live port, at least the multiplicity of each of its
-/// bindings (a pair for a dead bound object may linger until the port prunes it), and no insert into it ever found no reserved room.
+/// Audit (KT9, T177, OF3): for every live port, its slab, its ready list and its dead chain are consistent and the list equals the scan (P1), the reverse
+/// index of bindings (`Registry::bound_by`) holds exactly the bindings of the live ports (an entry of a dead bound object lingers until the port prunes it,
+/// with its binding), and no insert into it ever found no reserved room.
 pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
     if reg.bound_short_inserts() != 0 {
         return Err("the bound index took an insert with no room reserved".into());
     }
-    for port in reg.live_ids() {
-        audit_port_bindings(reg, port)?;
+    let mut bindings = 0usize;
+    for port in reg.live_ids().iter().copied() {
+        if let Some(KObj::Port(p)) = reg.get(port) {
+            bindings = bindings.saturating_add(p.bindings);
+        }
+        port_audit(reg, port)?;
+    }
+    if reg.bound_pairs() != bindings {
+        return Err(alloc::format!(
+            "the bound index holds {} bindings, the ports {bindings}",
+            reg.bound_pairs()
+        ));
     }
     Ok(())
 }
 
-/// `audit_bound_index` for one object (a frame of its own: KT13).
+/// The audit of one port (a frame of its own: KT13). Nothing for anything that is not a live port.
 #[inline(never)]
-fn audit_port_bindings(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of slots, bounded by the system-wide budget
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
+pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
     let Some(KObj::Port(p)) = reg.get(port) else {
         return Ok(());
     };
-    for b in p.bindings.iter() {
-        let n = p.bindings.iter().filter(|c| c.obj == b.obj).count();
-        if (reg.bound_count(b.obj, port) as usize) < n {
-            return Err(alloc::format!(
-                "port {port:?} binds {:?} {n} time(s), the index says {}",
-                b.obj,
-                reg.bound_count(b.obj, port)
-            ));
+    let (mut nb, mut np, mut nfree, mut ndead) = (0usize, 0usize, 0usize, 0usize);
+    for (i, s) in p.slots.iter().enumerate() {
+        let i = i as u32;
+        match &s.item {
+            Item::Free => {
+                nfree += 1;
+                if s.listed {
+                    return Err(alloc::format!("{port:?}: free slot {i} is listed"));
+                }
+            }
+            Item::Packet(_) => {
+                np += 1;
+                if !s.listed {
+                    return Err(alloc::format!("{port:?}: packet slot {i} is not listed"));
+                }
+            }
+            Item::Binding(b) => {
+                nb += 1;
+                if !reg.bound_has(b.obj, port, i) {
+                    return Err(alloc::format!(
+                        "{port:?}: binding {i} of {:?} is not in the index",
+                        b.obj
+                    ));
+                }
+                if b.dead {
+                    ndead += 1;
+                    if s.listed {
+                        return Err(alloc::format!("{port:?}: dead binding {i} is listed"));
+                    }
+                }
+                // P1: listed exactly when ready (checked against the scan unless the port has yet to look again)
+                if !p.rescan && !reg.bound_unsynced() {
+                    let ready = b.armed
+                        && !b.dead
+                        && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0);
+                    if ready != s.listed {
+                        return Err(alloc::format!(
+                            "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
+                            b.key,
+                            s.listed
+                        ));
+                    }
+                }
+            }
         }
     }
+    if (nb, np) != (p.bindings, p.packets) || nfree + nb + np != p.slots.len() {
+        return Err(alloc::format!(
+            "{port:?}: counts say {} bindings and {} packets, the slots hold {nb} and {np} ({nfree} free of {})",
+            p.bindings,
+            p.packets,
+            p.slots.len()
+        ));
+    }
+    // the ready list: links both ways, the head and tail, the length
+    let (mut cur, mut prev, mut n) = (p.head, NIL, 0usize);
+    while cur != NIL {
+        let Some(s) = p.slots.get(cur as usize) else {
+            return Err(alloc::format!("{port:?}: the list names slot {cur}"));
+        };
+        if !s.listed || s.prev != prev {
+            return Err(alloc::format!("{port:?}: slot {cur} is linked wrongly"));
+        }
+        n += 1;
+        if n > p.slots.len() {
+            return Err(alloc::format!("{port:?}: the list loops"));
+        }
+        prev = cur;
+        cur = s.next;
+    }
+    if prev != p.tail || n != p.listed {
+        return Err(alloc::format!(
+            "{port:?}: the list has {n} slots, ends at {prev}; the port says {} and {}",
+            p.listed,
+            p.tail
+        ));
+    }
+    if p.slots.iter().filter(|s| s.listed).count() != n {
+        return Err(alloc::format!(
+            "{port:?}: a slot is listed and not in the list"
+        ));
+    }
+    // the dead chain and the free list
+    let (mut cur, mut k) = (p.dead, 0usize);
+    while cur != NIL {
+        match p.binding(cur) {
+            Some(b) if b.dead => {}
+            _ => return Err(alloc::format!("{port:?}: the dead chain names slot {cur}")),
+        }
+        k += 1;
+        if k > ndead {
+            return Err(alloc::format!("{port:?}: the dead chain is too long"));
+        }
+        cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
+    }
+    if k != ndead {
+        return Err(alloc::format!(
+            "{port:?}: the dead chain has {k}, {ndead} are dead"
+        ));
+    }
+    let (mut cur, mut k) = (p.free, 0usize);
+    while cur != NIL {
+        match p.slots.get(cur as usize) {
+            Some(PortSlot {
+                item: Item::Free,
+                link,
+                ..
+            }) => cur = *link,
+            _ => return Err(alloc::format!("{port:?}: the free list names slot {cur}")),
+        }
+        k += 1;
+        if k > nfree {
+            return Err(alloc::format!("{port:?}: the free list is too long"));
+        }
+    }
+    if k != nfree {
+        return Err(alloc::format!(
+            "{port:?}: the free list has {k}, {nfree} are free"
+        ));
+    }
     Ok(())
+}
+
+/// The ready list of a port, oldest first: `(is a user packet, key)` (the test oracle's other half: `port_scan_ready`).
+pub fn port_ready_list(reg: &Kobjs, port: ObjId) -> Vec<(bool, u64)> {
+    let mut out = Vec::new();
+    if let Some(KObj::Port(p)) = reg.get(port) {
+        let mut cur = p.head;
+        while let Some(s) = p.slots.get(cur as usize) {
+            match &s.item {
+                Item::Binding(b) => out.push((false, b.key)),
+                Item::Packet(k) => out.push((true, k.key)),
+                Item::Free => {}
+            }
+            cur = s.next;
+            if out.len() > p.slots.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The keys of the bindings of a port that are ready now, found by the scan of every binding (P1's definition; `port_ready_list` must name the same bindings).
+pub fn port_scan_ready(reg: &Kobjs, port: ObjId) -> Vec<u64> {
+    match reg.get(port) {
+        Some(KObj::Port(p)) => scan_ready(reg, p).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Is the port marked to look at all its bindings again (tests)?
+pub fn port_rescanning(reg: &Kobjs, port: ObjId) -> bool {
+    matches!(reg.get(port), Some(KObj::Port(p)) if p.rescan)
+}
+
+/// How many bindings and user packets a port holds (tests).
+pub fn port_counts(reg: &Kobjs, port: ObjId) -> (usize, usize) {
+    match reg.get(port) {
+        Some(KObj::Port(p)) => (p.bindings, p.packets),
+        _ => (0, 0),
+    }
 }
 
 /// The objects a port binds (empty for anything that is not a live port).
 pub fn port_bound_objects(reg: &Kobjs, port: ObjId) -> Vec<ObjId> {
     match reg.get(port) {
-        Some(KObj::Port(p)) => p.bindings.iter().map(|b| b.obj).collect(),
+        Some(KObj::Port(p)) => p
+            .slots
+            .iter()
+            .filter_map(|s| match &s.item {
+                Item::Binding(b) => Some(b.obj),
+                _ => None,
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1512,7 +1945,7 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             if c.peer_closed {
                 s |= signals::PEER_CLOSED;
             } else if let Some(KObj::Channel(p)) = c.peer.and_then(|p| reg.get(p)) {
-                if p.queue.len() < MAX_QUEUED_MSGS && p.queued_bytes() < MAX_QUEUED_BYTES {
+                if p.writable() {
                     s |= signals::WRITABLE;
                 }
             }
@@ -1536,7 +1969,15 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             s
         }
         KObj::Port(p) => {
-            if p.bindings.iter().any(|b| binding_ready(reg, b)) {
+            // (OF3) READABLE: something is in the ready list. The list is up to date whenever the lock is let go (the commit brings the ports up to date
+            // before it evaluates a waiter); a read while touches are still to be noted, or while the port has to look at its bindings again, is worked out
+            // from the bindings, which is what the list is kept equal to (P1)
+            let ready = if p.rescan || reg.bound_unsynced() {
+                p.packets > 0 || scan_ready(reg, p).next().is_some()
+            } else {
+                p.readable()
+            };
+            if ready {
                 signals::READABLE
             } else {
                 0
@@ -1545,10 +1986,17 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     })
 }
 
-/// Is the binding's object alive with a watched signal asserted? (Ports cannot be bound,
-/// so this never recurses.)
-fn binding_ready(reg: &Kobjs, b: &Binding) -> bool {
-    b.armed && matches!(object_signals(reg, b.obj), Some(s) if s & b.mask != 0)
+/// The keys of the bindings of `p` that are ready now, found by looking at every binding: the definition of "ready" that the ready list is kept equal to (P1).
+/// The test oracle, and the fallback for a port that has to look again.
+fn scan_ready<'a>(reg: &'a Kobjs, p: &'a PortObj) -> impl Iterator<Item = u64> + 'a {
+    p.slots.iter().filter_map(move |s| match &s.item {
+        Item::Binding(b)
+            if b.armed && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0) =>
+        {
+            Some(b.key)
+        }
+        _ => None,
+    })
 }
 
 // --- sockets ---
@@ -1858,58 +2306,96 @@ pub fn port_create_in(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     q.objects(reg, 1, abi::deny::PORT)?;
-    let obj = reg.create_charged(
-        KObj::Port(PortObj {
-            bindings: crate::chunkvec::ChunkVec::new(),
-            next: 0,
-        }),
-        q.job(),
-    );
+    let obj = reg.create_charged(KObj::Port(PortObj::new()), q.job());
     Ok(table
         .insert(reg, obj, Rights::PORT)
         .expect("room was checked"))
 }
 
-/// Drop the bindings whose object has been destroyed (the spec says they disappear at once,
-/// so every operation that looks at the binding set prunes first).
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bindings.len() (loop bound)
-fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
-    // One pass (not a search and a shift per dead binding: quadratic under the big kernel lock when
-    // thousands of bindings die at once, review 2026-11-14). `next` keeps pointing at the same
-    // surviving binding. The bindings are moved out while they are checked against the registry and moved back: no allocation, so a pruning
-    // cannot fail for lack of memory (KT9).
-    let mut bindings = match reg.get_mut(port_obj) {
-        Some(KObj::Port(p)) => core::mem::take(&mut p.bindings),
-        _ => return,
-    };
-    let next = match reg.get(port_obj) {
-        Some(KObj::Port(p)) => p.next,
-        _ => 0,
-    };
-    let before_next = bindings
-        .iter()
-        .take(next)
-        .filter(|b| !reg.is_alive(b.obj))
-        .count();
-    let before = bindings.len();
-    // (kept in order, by swapping them down: a dead binding's pair leaves the index as it goes, which a `retain` closure could not do)
-    let mut keep = 0;
-    for i in 0..before {
-        if reg.is_alive(bindings[i].obj) {
-            bindings.swap(keep, i);
-            keep += 1;
-        } else {
-            reg.bound_remove(bindings[i].obj, port_obj);
+/// Bring every port up to date with the bound objects touched since it last was (OF3): each touched object is told its signals as they are now (`None`: it is
+/// gone), and tells its bindings, which put themselves in their port's ready list or take themselves out (`PortObj::note`). The kernel's commit does it before
+/// it evaluates a waiter, so a port's signal read from the list is exact whenever the lock is let go; every port call does it first, so that none of them,
+/// and no test, needs a commit to see the list right. Nothing is allocated. A touch costs one unit per binding of the touched object.
+pub fn sync_ports(reg: &mut Kobjs) {
+    if !reg.bound_unsynced() {
+        return;
+    }
+    let (items, overflow) = reg.take_bound_touched();
+    if overflow {
+        // (more bound objects were touched at once than the log holds: every port looks at all its bindings again, now, so the wait table's commit that follows
+        // reads each port's list, and no port is left reading from a scan on every later commit; once per overflow, bounded by the bindings in the system)
+        reg.mark_all_rescan();
+        for i in 0..reg.slot_count() {
+            if let Some(id) = reg.live_at(i) {
+                resync_port(reg, id); // (a no-op on anything but a port that is marked)
+            }
+        }
+    } else {
+        for &obj in &items {
+            let signals = object_signals(reg, obj);
+            reg.for_each_binding_mut(obj, signals);
         }
     }
-    bindings.truncate(keep);
-    let removed = before - bindings.len();
-    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
-        p.bindings = bindings;
-        p.next -= before_next.min(p.next);
+    reg.recycle_bound_touched(items);
+}
+
+/// A port that has to look at all its bindings again (`PortObj::rescan`) does, now: each binding is brought into line with its object (`note`), in the
+/// order of the slots (the order of arrival was lost with the log).
+#[inline(never)]
+fn resync_port(reg: &mut Kobjs, port_obj: ObjId) {
+    let n = match reg.get(port_obj) {
+        Some(KObj::Port(p)) if p.rescan => p.slots.len(),
+        _ => return,
+    };
+    for i in 0..n {
+        let i = i as u32;
+        let obj = match reg.get(port_obj) {
+            Some(KObj::Port(p)) => p.binding(i).map(|b| b.obj),
+            _ => return,
+        };
+        let Some(obj) = obj else { continue };
+        let signals = object_signals(reg, obj);
+        reg.port_units_add(1);
+        if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+            p.note(i, signals);
+        }
     }
-    reg.meter_sub(removed * BINDING_COST);
-    credit_bytes(reg, jobs, port_obj, removed * BINDING_COST);
+    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+        p.rescan = false;
+    }
+}
+
+/// Drop the bindings whose object has been destroyed (the spec says they disappear at once, so every operation that looks at the binding set prunes first).
+/// The ports are brought up to date first (`sync_ports`), which puts each dead binding on the port's dead chain; this takes the chain: one unit of work per
+/// dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of memory (KT9).
+fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
+    sync_ports(reg);
+    resync_port(reg, port_obj);
+    let mut removed = 0usize;
+    loop {
+        let (slot, obj) = match reg.get(port_obj) {
+            Some(KObj::Port(p)) if p.dead != NIL => {
+                let i = p.dead;
+                match p.binding(i) {
+                    Some(b) => (i, b.obj),
+                    None => return, // (the audit names this)
+                }
+            }
+            _ => break,
+        };
+        if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+            p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
+            p.list_remove(slot);
+            p.free_slot(slot);
+            p.bindings = p.bindings.saturating_sub(1);
+        }
+        reg.bound_remove(obj, port_obj, slot);
+        reg.watch_adjust(obj, -1);
+        removed = removed.saturating_add(1);
+    }
+    reg.port_units_add(removed as u64);
+    reg.meter_sub(removed.saturating_mul(BINDING_COST));
+    credit_bytes(reg, jobs, port_obj, removed.saturating_mul(BINDING_COST));
 }
 
 pub fn port_bind_in(
@@ -2002,7 +2488,7 @@ fn bind_add(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    if p.bindings.iter().any(|b| b.key == key) {
+    if p.find_key(key).is_some() {
         return Err(Status::InvalidArgs);
     }
     // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
@@ -2013,30 +2499,36 @@ fn bind_add(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    p.bindings.try_reserve(1).map_err(|_| Status::NoMemory)?;
+    p.room().map_err(|_| Status::NoMemory)?;
     reg.bound_reserve().map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would
     charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
+    // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
+    let signals = object_signals(reg, obj);
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    p.bindings.push(Binding {
+    let slot = p.take_slot(Item::Binding(Binding {
         via,
         obj,
         mask,
         key,
         oneshot: flags & abi::port_flags::ONESHOT != 0,
         armed: true,
-    });
+        dead: false,
+    }));
+    p.bindings = p.bindings.saturating_add(1);
+    p.note(slot, signals);
     reg.meter_add(BINDING_COST);
     reg.watch_adjust(obj, 1);
-    reg.bound_add(obj, port_obj);
+    reg.bound_add(obj, port_obj, slot);
+    // (the port's waiters look again: it may have become readable)
+    reg.touch(port_obj);
     Ok(())
 }
 
 /// Handles to bound objects were removed (`Registry::take_gone`): every binding of every port made through one of them ends (L21c, T61: closing,
 /// replacing or sending the handle a binding was made through ends it). The ports are touched, so that their waiters look again.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: i < bindings.len() (loop bound); `next` is at most the length and counts the bindings before it
 pub fn end_bindings_made_through(
     reg: &mut Kobjs,
     jobs: &mut Jobs,
@@ -2053,86 +2545,75 @@ pub fn end_bindings_made_through(
         set.insert(g);
     }
     let gone = set;
-    for port in ports_binding(reg, &gone) {
-        // (looked at without logging it: only a port that loses a binding is touched)
-        let any = match reg.get(port) {
-            Some(KObj::Port(p)) => p
-                .bindings
-                .iter()
-                .any(|b| gone.contains(&(b.obj, b.via.0, b.via.1))),
-            _ => false,
-        };
-        if !any {
-            continue;
-        }
-        end_port_bindings(reg, jobs, port, &gone);
-    }
-}
-
-/// The ports that bind one of the objects in `gone` (`end_bindings_made_through`), from the binder index: a set of small nodes, not a vector of
-/// every live object, which would be one block the size of the registry; this runs in class N, where the heap takes at most a frame at a time
-/// (T271 PR B). A frame of its own (KT13).
-#[inline(never)]
-fn ports_binding(
-    reg: &Kobjs,
-    gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
-) -> alloc::collections::BTreeSet<ObjId> {
-    let mut ports = alloc::collections::BTreeSet::new();
     let mut last = None;
-    for &(obj, _, _) in gone {
-        if last != Some(obj) {
-            reg.for_each_binder(obj, &mut |p| {
-                ports.insert(p);
-            });
-            last = Some(obj);
+    for &(obj, _, _) in &gone {
+        if last == Some(obj) {
+            continue; // (its bindings were all looked at, against every gone handle of it)
         }
+        last = Some(obj);
+        end_object_bindings(reg, jobs, obj, &gone);
     }
-    ports
 }
 
-/// `end_bindings_made_through` for one port that has bindings in `gone`: they go, with their watches, their charges and the port's cursor.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of a port's bindings, bounded by its binding limit
-fn end_port_bindings(
+/// `end_bindings_made_through` for the bindings of one object: those made through a handle in `gone` end, with their watches, their places in the ready
+/// list and their charges, and each port that lost one is touched. The index names the bindings of the object, so the work is one unit per binding of it,
+/// whatever the number of ports or of bindings in them. A frame of its own (KT13).
+#[inline(never)]
+fn end_object_bindings(
     reg: &mut Kobjs,
     jobs: &mut Jobs,
-    port: ObjId,
+    obj: ObjId,
     gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
 ) {
-    let mut ended: Vec<ObjId> = Vec::new();
-    let mut bindings = match reg.get_mut(port) {
-        Some(KObj::Port(p)) => core::mem::take(&mut p.bindings),
-        _ => return,
-    };
-    let mut before_next = 0;
-    let next = match reg.get(port) {
-        Some(KObj::Port(p)) => p.next,
-        _ => 0,
-    };
-    let mut i = 0;
-    bindings.retain(|b| {
-        let end = gone.contains(&(b.obj, b.via.0, b.via.1));
-        if end {
-            ended.push(b.obj);
-            if i < next {
-                before_next += 1;
-            }
+    // (the index's keys of `obj` one at a time, after the last looked at: a removal does not disturb the walk, and nothing is collected)
+    let mut after = None;
+    while let Some((port, slot)) = reg.bound_next(obj, after) {
+        after = Some((port, slot));
+        reg.port_units_add(1);
+        let via = match reg.get(port) {
+            Some(KObj::Port(p)) => p.binding(slot).map(|b| b.via),
+            _ => None,
+        };
+        let Some(via) = via else { continue };
+        if !gone.contains(&(obj, via.0, via.1)) {
+            continue;
         }
-        i += 1;
-        !end
-    });
-    if let Some(KObj::Port(p)) = reg.get_mut(port) {
-        p.bindings = bindings;
-        p.next -= before_next.min(p.next);
+        remove_binding(reg, port, slot, obj);
+        reg.meter_sub(BINDING_COST);
+        credit_bytes(reg, jobs, port, BINDING_COST);
+        reg.touch(port);
     }
-    for o in &ended {
-        reg.watch_adjust(*o, -1);
-        reg.bound_remove(*o, port);
-    }
-    reg.meter_sub(ended.len() * BINDING_COST);
-    credit_bytes(reg, jobs, port, ended.len() * BINDING_COST);
 }
 
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: next is at least 1 when a binding is removed behind it
+/// Binding `slot` of `port`, which names `obj`, is removed: out of the ready list, its slot freed, its entry of the index and its watch gone (the caller
+/// settles the meter and the charge).
+fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
+    if let Some(KObj::Port(p)) = reg.get_mut(port) {
+        let dead = p.binding(slot).is_some_and(|b| b.dead);
+        if dead {
+            // (off the dead chain too: it is a singly linked chain, found by walking; a dead binding ended by its handle going is rare)
+            let mut cur = p.dead;
+            let mut prev = NIL;
+            while cur != NIL && cur != slot {
+                prev = cur;
+                cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
+            }
+            if cur == slot {
+                let next = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
+                match p.slots.get_mut(prev as usize) {
+                    Some(pr) => pr.link = next,
+                    None => p.dead = next,
+                }
+            }
+        }
+        p.list_remove(slot);
+        p.free_slot(slot);
+        p.bindings = p.bindings.saturating_sub(1);
+    }
+    reg.bound_remove(obj, port, slot);
+    reg.watch_adjust(obj, -1);
+}
+
 pub fn port_unbind_in(
     reg: &mut Kobjs,
     table: &HandleTable,
@@ -2145,133 +2626,218 @@ pub fn port_unbind_in(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    let at = p
-        .bindings
-        .iter()
-        .position(|b| b.key == key)
-        .ok_or(Status::InvalidArgs)?;
-    let gone_obj = p.bindings.remove(at).ok_or(Status::InvalidArgs)?.obj;
-    if p.next > at {
-        p.next -= 1;
-    }
-    reg.watch_adjust(gone_obj, -1);
-    reg.bound_remove(gone_obj, port_obj);
+    let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
+    let gone_obj = p.binding(at).ok_or(Status::InvalidArgs)?.obj;
+    remove_binding(reg, port_obj, at, gone_obj);
     reg.meter_sub(BINDING_COST);
     credit_bytes(reg, jobs, port_obj, BINDING_COST);
+    // (the list lost an entry, if it had one: waiters look again)
+    reg.touch(port_obj);
     Ok(())
 }
 
-/// One ready binding as `(key, observed)`, rotating, after pruning bindings whose object is
-/// gone; `None` if nothing is ready. Needs WAIT on the port.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n is the binding count and is non-zero here; next < n
+/// The head of the port's ready list is taken (a poll): a user packet is freed and credited; a binding is reported with the signals its object shows now,
+/// and goes to the tail if it stays ready (level: behind everything that was waiting, which is the fairness argument: a binding reported goes after every
+/// other ready one, so each ready binding is reported within as many polls as the list is long), or leaves the list if it is one-shot (and is disarmed until
+/// `port_rearm`). `user_ok` says whether the caller's record has room for a user packet's payload: if it has not and the head is a user packet, the packet
+/// stays and the poll reports BUFFER_TOO_SMALL, so a packet is never taken and lost. `None`: the list is empty.
+fn take_head(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    port_obj: ObjId,
+    user_ok: bool,
+) -> Result<Option<PortItem>, Status> {
+    let (head, is_packet) = match reg.get(port_obj) {
+        Some(KObj::Port(p)) if p.head == NIL => return Ok(None),
+        Some(KObj::Port(p)) => match p.slots.get(p.head as usize).map(|s| &s.item) {
+            Some(Item::Packet(_)) => (p.head, true),
+            Some(Item::Binding(_)) => (p.head, false),
+            _ => return Err(Status::BadState), // (a free slot in the list: the audit names this)
+        },
+        _ => return Err(Status::BadHandle),
+    };
+    reg.port_units_add(1);
+    if is_packet {
+        if !user_ok {
+            return Err(Status::BufferTooSmall);
+        }
+        Ok(Some(take_packet(reg, jobs, port_obj, head)))
+    } else {
+        Ok(Some(report_binding(reg, port_obj, head)))
+    }
+}
+
+/// The head of the list is a user packet and the record has room for it: free it, credit it, report it.
+#[inline(never)] // (KT13: the packet's 32 bytes stay out of the caller's frame)
+fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> PortItem {
+    let mut item = PortItem::User {
+        key: 0,
+        payload: [0; 32],
+    };
+    // (the negative control `fault-port-packet-twice`: the packet is reported and stays queued, so it is reported again)
+    let keep = cfg!(feature = "fault-port-packet-twice");
+    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+        if let Some(Item::Packet(k)) = p.slots.get(head as usize).map(|s| &s.item) {
+            item = PortItem::User {
+                key: k.key,
+                payload: k.payload,
+            };
+        }
+        if !keep {
+            p.list_remove(head);
+            p.free_slot(head);
+            p.packets = p.packets.saturating_sub(1);
+        }
+    }
+    if !keep {
+        reg.meter_sub(PACKET_COST);
+        // (the negative control `fault-port-no-credit`: the charge is not given back)
+        if !cfg!(feature = "fault-port-no-credit") {
+            credit_bytes(reg, jobs, port_obj, PACKET_COST);
+        }
+    }
+    item
+}
+
+/// The head of the list is a binding: report it with the signals its object shows now; a level binding goes to the tail, a one-shot leaves the list.
+#[inline(never)] // (KT13)
+fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
+    let Some((obj, mask, key, oneshot)) = (match reg.get(port_obj) {
+        Some(KObj::Port(p)) => p.binding(head).map(|b| (b.obj, b.mask, b.key, b.oneshot)),
+        _ => None,
+    }) else {
+        return PortItem::Signal {
+            key: 0,
+            observed: 0,
+        }; // (`take_head` found a binding there a moment ago)
+    };
+    let observed = object_signals(reg, obj).map_or(0, |s| s & mask);
+    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+        if oneshot {
+            p.list_remove(head);
+            if let Some(b) = p.binding_mut(head) {
+                b.armed = false; // delivered: stays quiet until `port_rearm`
+            }
+        } else if !cfg!(feature = "fault-port-binding-starves") {
+            // a level binding stays ready: behind everything that was waiting
+            p.list_remove(head);
+            p.list_push(head);
+        }
+        // (the negative control `fault-port-binding-starves`: it stays at the head, so the bindings behind it are never reported)
+    }
+    PortItem::Signal { key, observed }
+}
+
+/// One item of the port's ready list, the oldest (`port_wait_many` of a record of one): `None` if nothing is ready. Needs WAIT on the port. See `take_head`
+/// for `user_ok`.
+pub fn port_poll_one_in(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    port: Handle,
+    jobs: &mut Jobs,
+    user_ok: bool,
+) -> Result<Option<PortItem>, Status> {
+    let port_obj = port_of(reg, table, port, Rights::WAIT)?;
+    prune_port(reg, jobs, port_obj);
+    let r = take_head(reg, jobs, port_obj, user_ok);
+    if matches!(r, Ok(Some(_))) {
+        // (a poll that took something touches the port: the waiters behind it look again, and the baton is passed on, L21b)
+        reg.touch(port_obj);
+    }
+    r
+}
+
+/// One signal packet as `(key, observed)` with the ledger (the poll of a port that has bindings only: a user packet at the head is BUFFER_TOO_SMALL, as it is for a
+/// record of 16 bytes); `None` if nothing is ready. The tests of bindings use it.
 pub fn port_poll_in(
     reg: &mut Kobjs,
     table: &HandleTable,
     port: Handle,
     jobs: &mut Jobs,
 ) -> Result<Option<(u64, u32)>, Status> {
-    let port_obj = port_of(reg, table, port, Rights::WAIT)?;
-    prune_port(reg, jobs, port_obj);
-    let picked = match reg.get(port_obj) {
-        Some(KObj::Port(p)) => {
-            let n = p.bindings.len();
-            (0..n)
-                .map(|i| (p.next + i) % n)
-                .find(|&i| binding_ready(reg, &p.bindings[i]))
-                .map(|i| (i, p.bindings[i].key, p.bindings[i].mask, p.bindings[i].obj))
-        }
-        _ => return Err(Status::BadHandle),
-    };
-    let observed =
-        picked.and_then(|(_, key, mask, obj)| object_signals(reg, obj).map(|s| (key, s & mask)));
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    if let Some((i, ..)) = picked {
-        p.next = i + 1;
-        if p.bindings[i].oneshot {
-            p.bindings[i].armed = false; // delivered: stays quiet until `port_rearm`
-        }
-    }
-    Ok(observed)
+    Ok(match port_poll_one_in(reg, table, port, jobs, false)? {
+        Some(PortItem::Signal { key, observed }) => Some((key, observed)),
+        _ => None,
+    })
 }
 
-/// Up to `max` ready bindings at once (`port_wait_many`, AB4): each ready binding at most once, in the order `max` successive
-/// `port_poll_in` calls would give them, with the same effects (the cursor moves past the last one given, a delivered one-shot binding
-/// disarms). Empty if nothing is ready. Needs WAIT on the port.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n is the binding count and is non-zero in the loop; next < n
+/// How many items the port lists now: an upper bound on what a poll gives (pruning only removes), so a caller can reserve its buffer before the poll takes
+/// anything. Needs WAIT on the port.
+pub fn port_listed_in(reg: &Kobjs, table: &HandleTable, port: Handle) -> Result<usize, Status> {
+    let port_obj = port_of(reg, table, port, Rights::WAIT)?;
+    match reg.get(port_obj) {
+        Some(KObj::Port(p)) => Ok(p.listed),
+        _ => Err(Status::BadHandle),
+    }
+}
+
+/// Up to `max` items at once (`port_wait_many`, AB4): the oldest first, each at most once, as `max` successive `port_poll_one_in` calls would give them (a
+/// binding that stays ready goes behind the others; a one-shot one disarms). Stops before a user packet the record has no room for (`user_ok`), and if that
+/// is the first item the call is BUFFER_TOO_SMALL. Empty if nothing is ready. Needs WAIT on the port.
 pub fn port_poll_many_in(
     reg: &mut Kobjs,
     table: &HandleTable,
     port: Handle,
     jobs: &mut Jobs,
     max: usize,
-) -> Result<Vec<(u64, u32)>, Status> {
+    user_ok: bool,
+) -> Result<Vec<PortItem>, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
     prune_port(reg, jobs, port_obj);
-    // (both lists are reserved before anything is taken: NO_MEMORY here leaves the port as it was, T248)
-    let (picked, mut observed) = poll_many_pick(reg, port_obj, max)?;
-    observed.extend(
-        picked
-            .iter()
-            .filter_map(|&(_, key, mask, obj)| object_signals(reg, obj).map(|s| (key, s & mask))),
-    );
-    poll_many_mark(reg, port_obj, &picked)?;
-    Ok(observed)
-}
-
-/// `port_poll_many_in`'s choice: up to `max` ready bindings from the cursor on, and the room for what they show (a frame of its own: KT13).
-#[allow(
-    clippy::type_complexity,
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing
-)] // INVARIANT: indices modulo the bindings' count
-fn poll_many_pick(
-    reg: &Kobjs,
-    port_obj: ObjId,
-    max: usize,
-) -> Result<(Vec<(usize, u64, u32, ObjId)>, Vec<(u64, u32)>), Status> {
-    let mut picked: Vec<(usize, u64, u32, ObjId)> = Vec::new();
-    let mut observed: Vec<(u64, u32)> = Vec::new();
-    match reg.get(port_obj) {
-        Some(KObj::Port(p)) => {
-            let n = p.bindings.len();
-            let room = n.min(max);
-            picked
-                .try_reserve_exact(room)
-                .map_err(|_| Status::NoMemory)?;
-            observed
-                .try_reserve_exact(room)
-                .map_err(|_| Status::NoMemory)?;
-            picked.extend(
-                (0..n)
-                    .map(|i| (p.next + i) % n)
-                    .filter(|&i| binding_ready(reg, &p.bindings[i]))
-                    .take(max)
-                    .map(|i| (i, p.bindings[i].key, p.bindings[i].mask, p.bindings[i].obj)),
-            );
-        }
+    let n = match reg.get(port_obj) {
+        Some(KObj::Port(p)) => p.listed.min(max),
         _ => return Err(Status::BadHandle),
+    };
+    // (the list is reserved before anything is taken: NO_MEMORY here leaves the port as it was, T248)
+    let mut out: Vec<PortItem> = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    // (n counts the items at the start: a binding that goes behind the others is not taken twice)
+    for _ in 0..n {
+        match take_head(reg, jobs, port_obj, user_ok) {
+            Ok(Some(item)) => out.push(item),
+            Ok(None) => break,
+            Err(Status::BufferTooSmall) if !out.is_empty() => break,
+            Err(e) => return Err(e),
+        }
     }
-    Ok((picked, observed))
+    if !out.is_empty() {
+        reg.touch(port_obj);
+    }
+    Ok(out)
 }
 
-/// `port_poll_many_in`'s marks: the cursor moves past each binding reported, and a one-shot one is disarmed (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the indices were taken from the bindings under the same lock
-fn poll_many_mark(
+/// `port_queue(port, key, payload)` (OF3): post a user packet at the tail of the port's ready list. Rights: WRITE on the port. The packet is made, and charged
+/// (`PACKET_COST`) to the port's job and the system-wide queued-data budget, here and not when a thread waits, so waiting never allocates; it is freed, and
+/// credited, when a poll takes it or the port is destroyed. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; NO_MEMORY (the system-wide budget or
+/// the slot); QUOTA (the port's job is at its queued-data limit). Nothing changes on an error. The port is touched, so its waiters look again.
+pub fn port_queue_in(
     reg: &mut Kobjs,
-    port_obj: ObjId,
-    picked: &[(usize, u64, u32, ObjId)],
+    table: &HandleTable,
+    port: Handle,
+    key: u64,
+    payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+    jobs: &mut Jobs,
 ) -> Result<(), Status> {
+    settle(reg, jobs);
+    let port_obj = port_of(reg, table, port, Rights::WRITE)?;
+    // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
+    prune_port(reg, jobs, port_obj);
+    if reg.meter().saturating_add(PACKET_COST) > reg.ipc_cap() {
+        return Err(Status::NoMemory);
+    }
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    for &(i, ..) in picked {
-        p.next = i + 1;
-        if p.bindings[i].oneshot {
-            p.bindings[i].armed = false;
-        }
-    }
+    p.room().map_err(|_| Status::NoMemory)?;
+    charge_bytes(reg, jobs, port_obj, PACKET_COST)?;
+    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
+        return Err(Status::BadHandle);
+    };
+    let slot = p.take_slot(Item::Packet(Packet { key, payload }));
+    p.packets = p.packets.saturating_add(1);
+    p.list_push(slot);
+    reg.meter_add(PACKET_COST);
+    // (the port was borrowed with `get_mut`, which logged it as touched: the commit wakes its waiters)
     Ok(())
 }
 
@@ -2289,12 +2855,20 @@ pub fn port_rearm_in(
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
     };
-    let b = p
-        .bindings
-        .iter_mut()
-        .find(|b| b.key == key)
-        .ok_or(Status::InvalidArgs)?;
-    b.armed = true;
+    let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
+    let obj = match p.binding_mut(at) {
+        Some(b) => {
+            b.armed = true;
+            b.obj
+        }
+        None => return Err(Status::InvalidArgs),
+    };
+    // (ready at once if its object's signals match now: it joins the list, behind what is waiting)
+    let signals = object_signals(reg, obj);
+    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+        p.note(at, signals);
+    }
+    reg.touch(port_obj);
     Ok(())
 }
 
@@ -3499,18 +4073,44 @@ pub fn port_unbind(
 ) -> Result<(), Status> {
     port_unbind_in(reg, table, port, key, &mut Jobs::new())
 }
+/// A batch poll for the signal packets of a port (the tests of bindings: `(key, observed)` pairs; a user packet is BUFFER_TOO_SMALL, as it is for a record of
+/// 16 bytes).
 pub fn port_poll_many(
     reg: &mut Kobjs,
     table: &HandleTable,
     port: Handle,
     max: usize,
 ) -> Result<Vec<(u64, u32)>, Status> {
-    port_poll_many_in(reg, table, port, &mut Jobs::new(), max)
+    Ok(
+        port_poll_many_in(reg, table, port, &mut Jobs::new(), max, false)?
+            .into_iter()
+            .filter_map(|i| match i {
+                PortItem::Signal { key, observed } => Some((key, observed)),
+                PortItem::User { .. } => None,
+            })
+            .collect(),
+    )
 }
+/// A poll for one signal packet (see `port_poll_many`).
 pub fn port_poll(
     reg: &mut Kobjs,
     table: &HandleTable,
     port: Handle,
 ) -> Result<Option<(u64, u32)>, Status> {
-    port_poll_in(reg, table, port, &mut Jobs::new())
+    Ok(
+        match port_poll_one_in(reg, table, port, &mut Jobs::new(), false)? {
+            Some(PortItem::Signal { key, observed }) => Some((key, observed)),
+            _ => None,
+        },
+    )
+}
+/// `port_queue` with no ledger (the tests).
+pub fn port_queue(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    port: Handle,
+    key: u64,
+    payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+) -> Result<(), Status> {
+    port_queue_in(reg, table, port, key, payload, &mut Jobs::new())
 }

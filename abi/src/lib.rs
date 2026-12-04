@@ -367,8 +367,11 @@ pub mod rights {
         pub const SOCKET: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
         );
-        pub const PORT: Rights =
-            Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::WAIT.0);
+        /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
+        /// queued-data quota, so a duplicate given to a sender carries WRITE only when that is meant.
+        pub const PORT: Rights = Rights(
+            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::WAIT.0 | Self::WRITE.0,
+        );
         /// An exception (EX2): resolve it (`exception_resume`), pass it on, hand it to another thread.
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
@@ -528,6 +531,21 @@ pub mod clone_mode {
     pub const SHARE: u64 = 1;
     /// The target maps a SNAPSHOT child of the source's VMO.
     pub const SNAPSHOT: u64 = 2;
+}
+
+/// The records of `port_wait_many` and the payload of `port_queue` (OF3, SYSCALLS.md): `key: u64` at 0, `observed: u32` at 8, `kind: u32` at 12, the payload at 16.
+pub mod port_packet {
+    /// A binding's signals changed: `observed` is `signals & mask`, the payload is zero. (The word was zero before OF3: the old record is a signal record.)
+    pub const SIGNAL: u32 = 0;
+    /// A packet a thread posted with `port_queue`: `key` is the caller's, `observed` is 0 and the payload is what was posted.
+    pub const USER: u32 = 1;
+    /// Bytes of a user packet's payload (four registers).
+    pub const PAYLOAD_BYTES: usize = 32;
+    /// Offsets of the fields in a record.
+    pub const OFF_KEY: usize = 0;
+    pub const OFF_OBSERVED: usize = 8;
+    pub const OFF_KIND: usize = 12;
+    pub const OFF_PAYLOAD: usize = 16;
 }
 
 pub mod port_flags {
@@ -941,8 +959,13 @@ pub mod deny {
 pub mod limits {
     /// Most packets one `port_wait_many` returns (AB4).
     pub const PORT_PACKETS_MAX: usize = 64;
-    /// Bytes in one `port_wait_many` record: `key: u64`, `observed: u32`, four bytes of zero.
-    pub const PORT_PACKET_BYTES: usize = 16;
+    /// Bytes in the first part of a `port_wait_many` record, the part every record size has: `key: u64`, `observed: u32`, `kind: u32` ([`crate::port_packet`]).
+    /// It is all a signal packet needs (and what the record was before OF3, with `kind` where four zero bytes were).
+    pub const PORT_PACKET_MIN: usize = 16;
+    /// Bytes in the record the kernel knows (a user packet's): the first part and the 32 bytes of payload.
+    pub const PORT_PACKET_BYTES: usize = 48;
+    /// The largest record size `port_wait_many` accepts (the rule of the versioned records).
+    pub const PORT_PACKET_MAX_RECORD: usize = 4096;
     pub const MAX_MSG_BYTES: usize = 65536;
     pub const MAX_MSG_HANDLES: usize = 64;
     pub const MAX_QUEUED_MSGS: usize = 128;
@@ -1153,6 +1176,8 @@ pub mod syscall {
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
+        /// `port_queue(port, key, p0, p1, p2, p3)` (OF3): post a user packet, a key and 32 bytes of payload in four registers, charged to the port's job.
+        PORT_QUEUE = 83,
         PORT_REARM = 84,
         /// Up to `PORT_PACKETS_MAX` ready bindings in one call (AB4).
         PORT_WAIT_MANY = 85,

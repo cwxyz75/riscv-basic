@@ -185,7 +185,7 @@ fn port_basics_levels_and_rotation() {
     );
     event_signal(&mut reg, &t, e1, 0, 1 << 24).unwrap();
     event_signal(&mut reg, &t, e2, 0, 1 << 24).unwrap();
-    // three ready bindings are reported in turn
+    // three ready bindings are reported in turn (first come, first reported: a binding that stays ready goes behind the others)
     let mut seen = vec![];
     for _ in 0..6 {
         seen.push(port_poll(&mut reg, &t, port).unwrap().unwrap().0);
@@ -197,13 +197,13 @@ fn port_basics_levels_and_rotation() {
             "fair: {seen:?}"
         );
     }
-    // observed is signals & mask
+    // observed is signals & mask: e1 also has a bit (25) that no binding watches, and no report shows it
     event_signal(&mut reg, &t, e1, 0, 1 << 25).unwrap();
-    let r = port_poll(&mut reg, &t, port).unwrap().unwrap();
-    assert!(
-        r.1 & !(1 << 24) == 0,
-        "only masked bits are reported: {r:?}"
-    );
+    for _ in 0..6 {
+        let r = port_poll(&mut reg, &t, port).unwrap().unwrap();
+        let mask = if r.0 == 1 { signals::READABLE } else { 1 << 24 };
+        assert!(r.1 & !mask == 0, "only masked bits are reported: {r:?}");
+    }
 }
 
 #[test]
@@ -633,9 +633,24 @@ fn a_batch_wait_equals_that_many_single_waits() {
                 _ => {
                     let max = 1 + rng.below(8) as usize;
                     let (reg_a, t_a, port_a, _) = &mut worlds[0];
-                    let many = port_poll_many_in(reg_a, t_a, *port_a, &mut jobs, max).unwrap();
+                    let many: Vec<(u64, u32)> =
+                        port_poll_many_in(reg_a, t_a, *port_a, &mut jobs, max, false)
+                            .unwrap()
+                            .into_iter()
+                            .map(|i| match i {
+                                PortItem::Signal { key, observed } => (key, observed),
+                                PortItem::User { .. } => unreachable!("no packets are queued here"),
+                            })
+                            .collect();
                     let (reg_b, t_b, port_b, _) = &mut worlds[1];
-                    // the same number of single polls (a poll to "see if the rotation came round" would move the cursor)
+                    // the same number of single polls (one more would take a binding twice); when the batch found nothing, one poll must find nothing too
+                    if many.is_empty() {
+                        assert_eq!(
+                            port_poll_in(reg_b, t_b, *port_b, &mut jobs).unwrap(),
+                            None,
+                            "seed {seed}: the batch found nothing and a single poll did"
+                        );
+                    }
                     let single: Vec<(u64, u32)> = (0..many.len())
                         .map(|_| {
                             port_poll_in(reg_b, t_b, *port_b, &mut jobs)

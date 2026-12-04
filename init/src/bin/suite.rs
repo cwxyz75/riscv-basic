@@ -13575,15 +13575,15 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     ensure_eq!((r.status, r.a1), (0, 64), "64 ready bindings in one call");
     for (i, rec) in buf.iter().enumerate() {
         ensure_eq!(
-            (rec.key, rec.observed, rec.zero),
-            (i as u64 + 1, m, 0),
+            (rec.key, rec.observed, rec.kind, rec.payload),
+            (i as u64 + 1, m, 0, [0; 4]),
             "record {i}"
         );
     }
-    // a smaller batch continues the rotation where port_wait would: 8 now, the next 8 after them
+    // every binding stays ready, so each went behind the others when it was reported: a smaller batch is the oldest 8 again, and the next 8 after them
     let r = sys::port_wait_many(p, &mut buf[..8], 0);
     ensure_eq!((r.status, r.a1), (0, 8), "a batch of 8");
-    ensure_eq!(buf[0].key, 1, "the cursor wrapped to the first");
+    ensure_eq!(buf[0].key, 1, "the oldest is the first again");
     let r = sys::port_wait_many(p, &mut buf[..8], 0);
     ensure_eq!((r.status, r.a1, buf[0].key), (0, 8, 9), "the next 8");
     let single = sys::port_wait(p, 0);
@@ -13596,7 +13596,14 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     let call = |h: u64, buf: usize, cap: usize| {
         st(rt::syscall(
             rt::abi::syscall::PORT_WAIT_MANY,
-            [h as usize, buf, cap, 0, 0, 0],
+            [
+                h as usize,
+                buf,
+                cap,
+                0,
+                core::mem::size_of::<PortPacket>(),
+                0,
+            ],
         ))
     };
     let at = buf.as_mut_ptr() as usize;
@@ -13616,6 +13623,429 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
         call(p ^ (1u64 << 40), at, 4),
         Some(S::BadHandle),
         "a wide handle"
+    );
+    // the record size (OF3, the versioned record): 16 to 4096 bytes, checked with the capacity, before anything is taken
+    let quiet = port()?; // (a port with nothing ready: `p` has 64 level bindings that are)
+    let rec = |size: usize| {
+        st(rt::syscall(
+            rt::abi::syscall::PORT_WAIT_MANY,
+            [quiet as usize, at, 4, 0, size, 0],
+        ))
+    };
+    ensure_eq!(rec(0), Some(S::InvalidArgs), "record size 0");
+    ensure_eq!(rec(15), Some(S::InvalidArgs), "record size 15");
+    ensure_eq!(rec(4097), Some(S::InvalidArgs), "record size 4097");
+    ensure_eq!(
+        rec(16),
+        Some(S::TimedOut),
+        "record size 16 is the signal-only record"
+    );
+    ensure_eq!(
+        rec(64),
+        Some(S::TimedOut),
+        "a longer record is the same record and zeros"
+    );
+    Ok(())
+}
+
+/// A thread that posts a user packet after a short sleep (`arg` is the port).
+extern "C" fn worker_queue_later(arg: usize) -> ! {
+    sleep_in_thread(6);
+    let r = sys::port_queue(arg as u64, 9, [1, 2, 3, 4]);
+    sys::thread_exit(r.status as i32)
+}
+
+/// OF3: `port_queue` posts a user packet (a key and 32 bytes); each post is kept (no coalescing), they come out in the order posted with their kind and payload,
+/// a record too short for the payload leaves a packet queued instead of losing it, and a waiter blocked on the port is woken by a post.
+fn port_queue_posts_user_packets_in_order() -> Outcome {
+    use rt::PortPacket;
+    let p = port()?;
+    for i in 0..3u64 {
+        ensure_eq!(
+            st(sys::port_queue(p, 100 + i, [i, i + 10, i + 20, i + 30])),
+            Some(S::Ok),
+            "post {i}"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32,
+        sig::READABLE,
+        "a port with a packet is READABLE"
+    );
+    // the system library's `port_wait` is a record of 16 bytes: no room for a payload, so the packet stays
+    ensure_eq!(
+        st(sys::port_wait(p, 0)),
+        Some(S::BufferTooSmall),
+        "port_wait leaves a user packet queued"
+    );
+    let mut buf = [PortPacket::default(); 4];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "all three, none lost");
+    for (i, rec) in buf[..3].iter().enumerate() {
+        let i = i as u64;
+        ensure_eq!(
+            (rec.key, rec.observed, rec.kind, rec.payload),
+            (100 + i, 0, 1, [i, i + 10, i + 20, i + 30]),
+            "packet {i}"
+        );
+    }
+    ensure_eq!(sys::object_signals(p).a1, 0, "taken: no longer READABLE");
+    ensure_eq!(
+        st(sys::port_wait_many(p, &mut buf, 0)),
+        Some(S::TimedOut),
+        "each is delivered once"
+    );
+    // two equal posts are two packets (a level would have coalesced them)
+    for _ in 0..2 {
+        ensure_eq!(st(sys::port_queue(p, 7, [5, 0, 0, 0])), Some(S::Ok), "post");
+    }
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 2), "equal posts are both kept");
+    // a record of 32 bytes is too short for a payload as well (the payload ends at byte 48): the packet stays, and a signal before it is still reported
+    let e = event()?;
+    ensure_eq!(st(sys::port_bind(p, e, 1 << 24, 1)), Some(S::Ok), "bind");
+    sys::event_signal(e, 0, 1 << 24);
+    ensure_eq!(st(sys::port_queue(p, 8, [6, 0, 0, 0])), Some(S::Ok), "post");
+    let mut small = [0u8; 4 * 32];
+    let r = sys::port_wait_many_sized(p, small.as_mut_ptr(), 4, 32, 0);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 1),
+        "the signal before the packet, then stop"
+    );
+    ensure_eq!(
+        st(sys::port_wait_many_sized(p, small.as_mut_ptr(), 4, 32, 0)),
+        Some(S::BufferTooSmall),
+        "the packet is at the head now (the signal went behind it): nothing fits, and nothing is taken"
+    );
+    sys::event_signal(e, 1 << 24, 0);
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!(
+        (r.status, r.a1, buf[0].key, buf[0].kind),
+        (0, 1, 8, 1),
+        "the packet is still there"
+    );
+    // a waiter blocked on the port is woken by a post
+    let t = new_thread(worker_queue_later, p as usize)?;
+    let r = sys::port_wait_many(p, &mut buf, sys::clock_get() + 500);
+    ensure_eq!(
+        (r.status, r.a1, buf[0].key, buf[0].payload),
+        (0, 1, 9, [1, 2, 3, 4]),
+        "woken by the post"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500)),
+        Some(S::Ok),
+        "the poster ended"
+    );
+    ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the poster's status");
+    Ok(())
+}
+
+/// OF3: `port_queue` checks its handle and its right (WRITE), and nothing is queued by a refused call.
+fn port_queue_checks_handles_and_rights() -> Outcome {
+    let p = port()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::port_queue(BAD, 1, [0; 4])),
+        Some(S::BadHandle),
+        "bad handle"
+    );
+    ensure_eq!(
+        st(sys::port_queue(e, 1, [0; 4])),
+        Some(S::WrongType),
+        "an event is no port"
+    );
+    let ro = weaker(p, Rights::WAIT.0 | Rights::MANAGE.0)?;
+    ensure_eq!(
+        st(sys::port_queue(ro, 1, [0; 4])),
+        Some(S::AccessDenied),
+        "WAIT and MANAGE are not the right to queue"
+    );
+    ensure_eq!(
+        st(sys::port_queue(p ^ (1u64 << 40), 1, [0; 4])),
+        Some(S::BadHandle),
+        "a wide handle"
+    );
+    ensure_eq!(
+        sys::object_signals(p).a1,
+        0,
+        "nothing was queued by the refused calls"
+    );
+    let w = weaker(p, Rights::WRITE.0)?;
+    ensure_eq!(
+        st(sys::port_queue(w, 1, [0; 4])),
+        Some(S::Ok),
+        "WRITE alone is the right to queue"
+    );
+    ensure_eq!(
+        st(sys::port_wait(w, 0)),
+        Some(S::AccessDenied),
+        "and it is not the right to wait"
+    );
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32,
+        sig::READABLE,
+        "the post went in"
+    );
+    Ok(())
+}
+
+/// OF3: a packet is charged to the port's job when it is posted (QUOTA when the job is at its limit, nothing queued by the refused post) and credited back when it
+/// is taken and with the port. The port is made in a job with a 40 KiB queued-data budget (`port_create` names the job it charges); a packet costs 64 bytes of it.
+fn port_queue_is_charged_to_the_ports_job() -> Outcome {
+    use rt::PortPacket;
+    let root = root_job()?;
+    let j = ok(
+        sys::job_create(
+            root,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                100,
+                40 * 1024,
+                0,
+                u64::MAX,
+            ],
+        ),
+        "a job with a 40 KiB queue budget",
+    )?
+    .a1 as u64;
+    let p = ok(sys::port_create_in(j), "a port in that job")?.a1 as u64;
+    let mut posted = 0u64;
+    loop {
+        let r = sys::port_queue(p, posted, [posted, 0, 0, 0]);
+        if r.status == 0 {
+            posted += 1;
+            ensure!(posted <= 1000, "no QUOTA after {posted} packets");
+            continue;
+        }
+        ensure_eq!(st(r), Some(S::Quota), "the post that does not fit is QUOTA");
+        break;
+    }
+    ensure_eq!(
+        posted,
+        40 * 1024 / 64,
+        "packets posted before QUOTA (64 bytes each)"
+    );
+    job_is(j, R::IpcBytes, posted * 64)?;
+    ensure_eq!(
+        st(sys::port_queue(p, 0, [0; 4])),
+        Some(S::Quota),
+        "and the refused post changed nothing"
+    );
+    job_is(j, R::IpcBytes, posted * 64)?;
+    // taking a packet credits it, and the room is the port's job's again
+    let mut buf = [PortPacket::default(); 4];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "four taken");
+    ensure_eq!(buf[0].key, 0, "oldest first");
+    job_is(j, R::IpcBytes, (posted - 4) * 64)?;
+    for k in 0..4 {
+        ensure_eq!(
+            st(sys::port_queue(p, k, [0; 4])),
+            Some(S::Ok),
+            "the room is back"
+        );
+    }
+    ensure_eq!(
+        st(sys::port_queue(p, 9, [0; 4])),
+        Some(S::Quota),
+        "and only that much"
+    );
+    // the packets go with the port: every byte is credited back
+    sys::handle_close(p);
+    job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::Objects, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// OF3 (W-SPEC 2): user packets and ready bindings are one first-come order, and a poll reports the oldest: a binding that became ready before a packet was
+/// posted comes before it; a binding that stays ready (a level) is reported and goes behind everything waiting; a one-shot is reported once until re-armed.
+fn a_port_reports_the_oldest_ready_first() -> Outcome {
+    use rt::PortPacket;
+    let p = port()?;
+    let m = 1u32 << 24;
+    let (e1, e2, e3) = (event()?, event()?, event()?);
+    for (k, e) in [(1u64, e1), (2, e2), (3, e3)] {
+        ensure_eq!(st(sys::port_bind(p, e, m, k)), Some(S::Ok), "bind {k}");
+    }
+    // ready in the order 3, (a packet), 2, 1: each signal is its own call
+    sys::event_signal(e3, 0, m);
+    ensure_eq!(
+        st(sys::port_queue(p, 50, [50, 0, 0, 0])),
+        Some(S::Ok),
+        "post"
+    );
+    sys::event_signal(e2, 0, m);
+    sys::event_signal(e1, 0, m);
+    let mut buf = [PortPacket::default(); 8];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "four things were ready");
+    let got: Vec<(u64, u32)> = buf[..4].iter().map(|r| (r.key, r.kind)).collect();
+    ensure_eq!(
+        got,
+        vec![(3, 0), (50, 1), (2, 0), (1, 0)],
+        "oldest first, the packet in its place"
+    );
+    // the bindings still hold their level: each went behind the others in the order reported, and the packet is gone
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "three level bindings");
+    let got: Vec<u64> = buf[..3].iter().map(|r| r.key).collect();
+    ensure_eq!(
+        got,
+        vec![3, 2, 1],
+        "a binding that stays ready goes behind the others"
+    );
+    // a packet posted now is behind the three that are waiting
+    ensure_eq!(st(sys::port_queue(p, 51, [0; 4])), Some(S::Ok), "post");
+    let r = sys::port_wait_many(p, &mut buf[..4], 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "the three and the packet");
+    let got: Vec<u64> = buf[..4].iter().map(|r| r.key).collect();
+    ensure_eq!(
+        got,
+        vec![3, 2, 1, 51],
+        "the packet came after the bindings that were already waiting"
+    );
+    // fairness: with all three ready, nine single waits report each binding three times
+    sys::port_wait_many(p, &mut buf, 0); // (drain the batch's re-queue order: 3, 2, 1 are waiting again)
+    let mut seen = [0u32; 4];
+    for _ in 0..9 {
+        let r = sys::port_wait(p, 0);
+        ensure_eq!(r.status, 0, "a ready binding");
+        seen[r.a1 as usize] += 1;
+    }
+    ensure_eq!(seen, [0, 3, 3, 3], "no ready binding starves");
+    // a one-shot is reported once and stays quiet until it is re-armed
+    sys::event_signal(e1, m, 0);
+    sys::event_signal(e2, m, 0);
+    sys::event_signal(e3, m, 0);
+    let e4 = event()?;
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            p,
+            e4,
+            m,
+            4,
+            rt::abi::port_flags::ONESHOT
+        )),
+        Some(S::Ok),
+        "a one-shot binding"
+    );
+    sys::event_signal(e4, 0, m);
+    let r = sys::port_wait(p, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "reported");
+    ensure_eq!(
+        st(sys::port_wait(p, 0)),
+        Some(S::TimedOut),
+        "and quiet while still asserted"
+    );
+    ensure_eq!(st(sys::port_rearm(p, 4)), Some(S::Ok), "re-arm");
+    let r = sys::port_wait(p, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "reported again after the re-arm");
+    Ok(())
+}
+
+/// A thread that reads one message from the channel end `arg` after a short sleep.
+extern "C" fn worker_read_one_later(arg: usize) -> ! {
+    sleep_in_thread(6);
+    let mut buf = alloc::vec![0u8; 65536];
+    let r = sys::channel_read(
+        arg as u64,
+        buf.as_mut_ptr(),
+        buf.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    sys::thread_exit(r.status as i32)
+}
+
+/// OF3 (W-SPEC 3, OD266 D3): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes) and a free slot, so a
+/// write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message still goes in and the signal is down; reading makes it
+/// rise, and a thread waiting for WRITABLE is woken.
+fn a_writable_channel_takes_a_maximum_message() -> Outcome {
+    let (a, b) = channel()?;
+    let big = alloc::vec![0xabu8; 65536];
+    let write = |len: usize| {
+        st(sys::channel_write(
+            a,
+            big.as_ptr(),
+            len,
+            core::ptr::null(),
+            0,
+        ))
+    };
+    let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    ensure!(writable(), "a fresh channel is WRITABLE");
+    for i in 0..3 {
+        ensure!(writable(), "WRITABLE with {i} maximum messages queued");
+        ensure_eq!(write(65536), Some(S::Ok), "a maximum message {i}");
+    }
+    // 192 KiB queued: exactly one maximum message of room is left
+    ensure!(
+        writable(),
+        "WRITABLE with room for exactly one maximum message"
+    );
+    ensure_eq!(write(1), Some(S::Ok), "one byte more");
+    ensure!(!writable(), "63 KiB and 1023 bytes of room is not WRITABLE");
+    ensure_eq!(
+        write(65536),
+        Some(S::ShouldWait),
+        "and a maximum message does not fit"
+    );
+    ensure_eq!(write(100), Some(S::Ok), "a small message still does");
+    // a thread waits for WRITABLE while the reader frees a maximum message's room
+    let t = new_thread(worker_read_one_later, b as usize)?;
+    let r = sys::object_wait(a, sig::WRITABLE, sys::clock_get() + 500);
+    ensure_eq!(
+        (r.status, r.a1 as u32 & sig::WRITABLE),
+        (0, sig::WRITABLE),
+        "woken by the read"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500)),
+        Some(S::Ok),
+        "the reader ended"
+    );
+    ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the reader's status");
+    // 128 messages is the other bound: the slot
+    let (c, d) = channel()?;
+    for i in 0..128 {
+        ensure!(
+            sys::object_signals(c).a1 as u32 & sig::WRITABLE != 0,
+            "WRITABLE with {i} messages"
+        );
+        ensure_eq!(
+            st(sys::channel_write(c, big.as_ptr(), 0, core::ptr::null(), 0)),
+            Some(S::Ok),
+            "message {i}"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
+        0,
+        "no free slot: not WRITABLE"
+    );
+    let mut one = [0u8; 4];
+    ensure_eq!(
+        st(sys::channel_read(
+            d,
+            one.as_mut_ptr(),
+            4,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read one"
+    );
+    ensure_eq!(
+        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
+        sig::WRITABLE,
+        "a slot is free again"
     );
     Ok(())
 }
@@ -13639,7 +14069,14 @@ fn port_wait_many_leaves_everything_on_a_bad_buffer() -> Outcome {
     sys::event_signal(ev, 0, m);
     let r = st(rt::syscall(
         rt::abi::syscall::PORT_WAIT_MANY,
-        [p as usize, 0x10, 4, 0, 0, 0],
+        [
+            p as usize,
+            0x10,
+            4,
+            0,
+            core::mem::size_of::<PortPacket>(),
+            0,
+        ],
     ));
     ensure_eq!(r, Some(S::InvalidArgs), "a bad buffer");
     // the one-shot packet was not taken: a good call still gets it, once
@@ -36348,6 +36785,26 @@ pub fn app_main() -> i32 {
         (
             "port_wait_many_leaves_everything_on_a_bad_buffer",
             port_wait_many_leaves_everything_on_a_bad_buffer,
+        ),
+        (
+            "port_queue_posts_user_packets_in_order",
+            port_queue_posts_user_packets_in_order,
+        ),
+        (
+            "port_queue_checks_handles_and_rights",
+            port_queue_checks_handles_and_rights,
+        ),
+        (
+            "port_queue_is_charged_to_the_ports_job",
+            port_queue_is_charged_to_the_ports_job,
+        ),
+        (
+            "a_port_reports_the_oldest_ready_first",
+            a_port_reports_the_oldest_ready_first,
+        ),
+        (
+            "a_writable_channel_takes_a_maximum_message",
+            a_writable_channel_takes_a_maximum_message,
         ),
         (
             "port_wait_levels_timeouts_and_fairness",

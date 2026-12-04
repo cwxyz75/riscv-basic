@@ -150,6 +150,14 @@ os-models:
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency'; exit 1; fi
+	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
+	@if cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-binding-starves was not caught by port_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-writable-some-room was not caught by channel_model'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_concurrency'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_concurrency'; exit 1; fi
+	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-binder-wake was not caught by port_concurrency'; exit 1; fi
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@if cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi >/dev/null 2>&1; then echo 'fault-iommu-msi-basic was not caught by iodomain_vectors_model'; exit 1; fi
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --target-dir target/loom
@@ -172,6 +180,7 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.

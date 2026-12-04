@@ -221,18 +221,32 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
 #[test]
 fn port_wait_many_takes_a_full_register_handle_and_reports() {
     assert_eq!(
-        ksys::port_wait_many_check([1 << 32, MEM, 1, 7, 0, 0]),
-        Ok((abi::Handle(1 << 32), MEM, 1, 7))
+        ksys::port_wait_many_check([1 << 32, MEM, 1, 7, 48, 0]),
+        Ok((abi::Handle(1 << 32), MEM, 1, 7, 48))
     );
     assert_eq!(
-        ksys::port_wait_many_check([3, MEM, 64, 7, 0, 0]),
-        Ok((abi::Handle(3), MEM, 64, 7))
+        ksys::port_wait_many_check([3, MEM, 64, 7, 16, 0]),
+        Ok((abi::Handle(3), MEM, 64, 7, 16))
     );
     for cap in [0, 65, 1 << 32] {
         assert_eq!(
-            ksys::port_wait_many_check([3, MEM, cap, 7, 0, 0]),
+            ksys::port_wait_many_check([3, MEM, cap, 7, 48, 0]),
             Err(Status::InvalidArgs),
             "capacity {cap}"
+        );
+    }
+    // the record size (OF3): 16 to 4096
+    for rec in [0u64, 1, 15, 4097, 1 << 32] {
+        assert_eq!(
+            ksys::port_wait_many_check([3, MEM, 4, 7, rec, 0]),
+            Err(Status::InvalidArgs),
+            "record size {rec}"
+        );
+    }
+    for rec in [16u64, 48, 64, 4096] {
+        assert!(
+            ksys::port_wait_many_check([3, MEM, 4, 7, rec, 0]).is_ok(),
+            "record size {rec}"
         );
     }
     assert_eq!(
@@ -279,6 +293,7 @@ fn a_port_poll_finds_a_ready_binding() {
             h,
             MEM,
             1,
+            48,
         )
     };
     assert_eq!(poll(&mut w, port), Ok(0));
@@ -291,12 +306,113 @@ fn a_port_poll_finds_a_ready_binding() {
     )
     .unwrap();
     assert_eq!(poll(&mut w, port), Ok(1));
-    // the record the library's `port_wait` reads back: the key, the observed signals, four zero bytes
-    let rec = w.peek(MEM, 16);
+    // the record: the key, the observed signals, the kind (SIGNAL) and a zero payload
+    let rec = w.peek(MEM, 48);
     assert_eq!(u64::from_le_bytes(rec[..8].try_into().unwrap()), 77);
     assert_eq!(u32::from_le_bytes(rec[8..12].try_into().unwrap()), 1 << 24);
-    assert_eq!(&rec[12..], &[0; 4]);
+    assert_eq!(
+        u32::from_le_bytes(rec[12..16].try_into().unwrap()),
+        abi::port_packet::SIGNAL
+    );
+    assert_eq!(&rec[16..], &[0; 32]);
     assert_eq!(poll(&mut w, abi::Handle(0x999)), Err(Status::BadHandle));
+}
+
+/// OF3: the record's size decides what a poll may take. A 48-byte record carries a user packet (kind, key, payload) and a longer one is the same record and
+/// zeros; a record of 16 bytes (the library's `port_wait`) has no room for the payload, so a packet is left queued, never lost: BUFFER_TOO_SMALL when it is
+/// first, and in a batch the records before it are written and the call stops.
+#[test]
+fn a_port_poll_writes_user_packets_by_the_record_size() {
+    let mut w = world();
+    let p = w.us.procs.get_mut(&1).unwrap();
+    let port = ipc::port_create_in(&mut w.us.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap();
+    let e = w.event();
+    let post = |w: &mut W, key: u64, tag: u8| {
+        let p = w.us.procs.get(&1).unwrap();
+        ipc::port_queue_in(
+            &mut w.us.objs,
+            &p.handles,
+            port,
+            key,
+            [tag; 32],
+            &mut w.jobs,
+        )
+        .unwrap();
+    };
+    let poll = |w: &mut W, cap: usize, rec: usize| {
+        ksys::port_poll_many(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            port,
+            MEM,
+            cap,
+            rec,
+        )
+    };
+    post(&mut w, 5, 0xab);
+    // the 16-byte record: no room for the payload
+    assert_eq!(poll(&mut w, 1, 16), Err(Status::BufferTooSmall));
+    assert_eq!(poll(&mut w, 4, 16), Err(Status::BufferTooSmall));
+    assert_eq!(
+        poll(&mut w, 4, 47),
+        Err(Status::BufferTooSmall),
+        "47 is short as well"
+    );
+    // a 64-byte record: the 48 bytes and zeros
+    w.poke(MEM, &[0xee; 256]);
+    assert_eq!(poll(&mut w, 1, 64), Ok(1));
+    let rec = w.peek(MEM, 64);
+    assert_eq!(u64::from_le_bytes(rec[..8].try_into().unwrap()), 5);
+    assert_eq!(u32::from_le_bytes(rec[8..12].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(rec[12..16].try_into().unwrap()),
+        abi::port_packet::USER
+    );
+    assert_eq!(&rec[16..48], &[0xab; 32]);
+    assert_eq!(
+        &rec[48..64],
+        &[0; 16],
+        "the tail of a longer record is zeros"
+    );
+    assert_eq!(
+        w.peek(MEM + 64, 8),
+        vec![0xee; 8],
+        "and nothing past the records is written"
+    );
+    assert_eq!(poll(&mut w, 1, 48), Ok(0), "taken once");
+    // a batch: a signal, a packet, a signal: with 16-byte records the call writes the first and stops at the packet
+    let p = w.us.procs.get(&1).unwrap();
+    ipc::port_bind_in(
+        &mut w.us.objs,
+        &p.handles,
+        port,
+        abi::Handle(e),
+        1 << 24,
+        9,
+        &mut w.jobs,
+    )
+    .unwrap();
+    ipc::event_signal(
+        &mut w.us.objs,
+        &w.us.procs[&1].handles,
+        abi::Handle(e),
+        0,
+        1 << 24,
+    )
+    .unwrap();
+    ipc::sync_ports(&mut w.us.objs); // (the kernel's commit at the end of the signal's critical section)
+    post(&mut w, 6, 1);
+    assert_eq!(poll(&mut w, 4, 16), Ok(1), "the signal before the packet");
+    assert_eq!(
+        poll(&mut w, 4, 16),
+        Err(Status::BufferTooSmall),
+        "the packet is first now"
+    );
+    assert_eq!(poll(&mut w, 4, 48), Ok(2), "both, oldest first");
+    let rec = w.peek(MEM, 96);
+    assert_eq!(u64::from_le_bytes(rec[..8].try_into().unwrap()), 6);
+    assert_eq!(u64::from_le_bytes(rec[48..56].try_into().unwrap()), 9);
 }
 
 // ---- futex ----

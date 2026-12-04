@@ -534,19 +534,26 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     Ok(())
 }
 
-/// `port_wait_many(port, buffer, capacity, deadline)` (AB4): wait until a binding is ready (the port's READABLE signal), then return up to
-/// `capacity` ready bindings, in turn, as records in `buffer` and their count in `a1` (`port_wait` is the system library's wrapper of one
+/// `port_wait_many(port, buffer, capacity, deadline, record_size)` (AB4, OF3): wait until something is ready (the port's READABLE signal: a binding or a user packet), then return up to
+/// `capacity` items, oldest first, as records of `record_size` bytes in `buffer` and their count in `a1` (`port_wait` is the system library's wrapper of one
 /// record, OD158 (3)).
 pub(super) fn port_wait_many(a: [u64; 6]) -> Reply {
-    let (h, buf, cap, deadline) = ksys::port_wait_many_check(a).map_err(|e| (e, None, None))?;
-    let got = port_wait_many_until(h, buf, cap, deadline)?;
+    let (h, buf, cap, deadline, rec) =
+        ksys::port_wait_many_check(a).map_err(|e| (e, None, None))?;
+    let got = port_wait_many_until(h, buf, cap, rec, deadline)?;
     ksys::port_wait_many_report(got, deadline, take_interrupt)
 }
 
 /// `port_wait_many`'s polls and sleeps: how many records it wrote.
 #[inline(never)]
-fn port_wait_many_until(h: Handle, buf: u64, cap: usize, deadline: u64) -> Result<usize, ReplyErr> {
-    let poll = || in_process_mem(|s, mem, me| ksys::port_poll_many(s, mem, me, h, buf, cap));
+fn port_wait_many_until(
+    h: Handle,
+    buf: u64,
+    cap: usize,
+    rec: usize,
+    deadline: u64,
+) -> Result<usize, ReplyErr> {
+    let poll = || in_process_mem(|s, mem, me| ksys::port_poll_many(s, mem, me, h, buf, cap, rec));
     let mut got = poll()?;
     while got == 0 && port_may_wait(deadline) {
         port_block(h, deadline)?;

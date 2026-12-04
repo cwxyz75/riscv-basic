@@ -49,13 +49,14 @@ pub fn source() -> String {
         mult = page::TIME_MULT * 8,
         shift = page::TIME_SHIFT * 8,
     ));
-    // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record, in a 32-byte frame on the caller's
-    // stack (the record, and `a3`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
+    // OD158 (3), T313: `port_wait(port, deadline) -> key, observed` is `port_wait_many` of one record of the first 16 bytes (`PORT_PACKET_MIN`: a signal packet), in a 32-byte frame on the caller's
+    // stack (the record, and `a3` and `a4`, saved: like every wrapper it changes no register but `a7` and the results); on an error the two
     // values are 0. The record's word is written first, so a stack that cannot take it faults here, in user mode, as any store to it would, and
     // the kernel's check of the buffer sees a page that is there. The kernel has no `port_wait` of its own
     s.push_str(&std::format!(
-        "    .globl sys_port_wait\n    .type sys_port_wait,@function\nsys_port_wait:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size sys_port_wait, .-sys_port_wait\n",
+        "    .globl sys_port_wait\n    .type sys_port_wait,@function\nsys_port_wait:\n    addi sp, sp, -32\n    sd zero, 0(sp)\n    sd a3, 16(sp)\n    sd a4, 24(sp)\n    mv a3, a1\n    mv a1, sp\n    li a2, 1\n    li a4, {rec}\n    li a7, {many}\n    ecall\n    ld a3, 16(sp)\n    ld a4, 24(sp)\n    li a1, 0\n    li a2, 0\n    bnez a0, 1f\n    ld a1, 0(sp)\n    lwu a2, 8(sp)\n1:\n    addi sp, sp, 32\n    ret\n    .size sys_port_wait, .-sys_port_wait\n",
         many = abi::syscall::PORT_WAIT_MANY,
+        rec = abi::limits::PORT_PACKET_MIN,
     ));
     // AB9: the version of the ABI, read from the data page in user mode (no trap): `a0 = 0`, `a1 = major`, `a2 = minor` (AC1b). Features are probed by calling, not by this number
     s.push_str(&std::format!(

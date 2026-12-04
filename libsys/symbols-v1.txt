@@ -40,6 +40,7 @@ sys_pager_writeback_begin
 sys_pager_writeback_done
 sys_port_bind
 sys_port_create
+sys_port_queue
 sys_port_rearm
 sys_port_unbind
 sys_port_wait
