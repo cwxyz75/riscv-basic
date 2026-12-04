@@ -14,15 +14,31 @@ another agent's checkout. The job includes:
   fail (a host test, or one targeted boot with `make kquick` when only the machine can show it). Then write the code.
 * Writing the code and the tests that verify it, in the places `TESTING.md` says (logic on the host, syscall behaviour in
   the suite, only what the machine shows in QEMU).
-* **A code review** by a separate agent on your own feature PR, before it merges. Use a **Fable** reviewer when the
-  ticket's `complexity` or `change_risk` is H, or when the change is kernel or security code; otherwise an **Opus**
-  reviewer. Areas to review: conformance with the written specification, subtle bugs (races, lock order, error paths),
-  efficiency, and security (privilege escalation). Fix every real finding in this PR; do not defer one.
+* **A code review** by a separate agent on your own feature PR, before it merges (see "Reviews" below for which
+  reviewer and how many). Areas to review: conformance with the written specification, subtle bugs (races, lock order,
+  error paths), efficiency, and security (privilege escalation). Fix every real finding in this PR; do not defer one.
 * **A pull request into the epic branch** (not `main`), squash-merged when CI's **feature gate** (build, host tests, no
   QEMU) is green. Do not run the gate locally, and run no tests as a routine: CI is the check. Targeted experiments are
-  welcome (the one test you are writing, one boot to see the acceptance check fail and pass, a mutation check of a new
-  test, a reproduction while debugging).
-* Making sure the PR is merged. Do not close the ticket (`work.py done`); the manager does that at the end of the epic.
+  welcome (the one test you are writing, a mutation check of a new test, a reproduction while debugging). **At most two
+  local QEMU boots per ticket**, both of the new test alone at one hart count: one to see it fail, one to see it pass. No
+  full-shard boots and no runs at several hart counts "to be sure"; the epic gate covers those.
+* Making sure the PR is merged. Wait for CI with a bounded wait that also stops on a failure (for example
+  `timeout 1800 gh pr checks <n> --watch --fail-fast`), never a loop that waits only for the merge: a red check means
+  the PR will not merge, and the fix is yours. If auto-merge stalls while every check is green and the PR is clean,
+  merge it yourself (`gh pr merge <n> --squash`). Report as soon as it has merged, with no further review passes or
+  checks. Do not close the ticket (`work.py done`); the manager does that at the end of the epic.
+
+## Reviews
+
+Reviews are expensive (a Fable review especially), so a PR gets one review, and a second only when the fixes need it.
+
+1. **One first review per PR**, by a fresh-context agent. Use a **Fable** reviewer when the ticket's `complexity` or
+   `change_risk` is H, or when the change is kernel or security code; otherwise an **Opus** reviewer.
+2. **A re-review only when the fixes are complex enough to need their own review**: new or changed concurrency, lock or
+   wake logic, or a changed protocol or state machine. Mechanical fixes, comment and documentation fixes and added tests
+   get no re-review.
+3. **Every re-review is by an Opus reviewer, scoped to the fix diff only**, never Fable and never the whole PR again. A
+   further re-review only if that one found a real bug in a fix.
 
 ## Rules
 
@@ -68,8 +84,10 @@ ticket; the task is to make the epic green.
 3. If the failure does not reproduce, it is rule 11's business: investigate whether an epic commit could cause it, try five
    times to reproduce it, and only then file it as intermittent (below). Do not re-run the gate to make it pass.
 4. Fix the cause on a feature branch cut from the epic, with a regression test where one fits (and a mutation check that
-   the test catches the bug). Review (Fable if the broken change was kernel or security code, else Opus), and squash-merge into the
-   epic when the feature gate is green, as in ticket mode.
+   the test catches the bug). Review as in "Reviews" (the first review Fable if the broken change was kernel or security
+   code, else Opus), and squash-merge into the epic when the feature gate is green, waiting on CI as in ticket mode.
+   A fixer may boot more than the two boots of ticket mode, as many as finding and confirming the cause needs, but only
+   the failing test or the failing target, one boot at a time: never the full suite or every hart count.
 5. Report as above, adding: the failing target, the commit found, the cause named, and whether the fix reproduces the
    original failure when reverted. If after honest effort you cannot find or fix the cause, say so; do not paper over
    it.
