@@ -36,6 +36,8 @@ struct Tlb {
     icache_pages: u64,
     /// Draws from the entropy pool (ANYWHERE).
     randoms: u32,
+    /// The hart sets `process_sync_icache` was asked to fence (T208): the target space's `ran_on`, one entry for each call.
+    icache_spaces: Vec<u64>,
 }
 impl Machine for Tlb {
     fn shootdown_batch(
@@ -58,6 +60,10 @@ impl Machine for Tlb {
     }
     fn icache_sync(&mut self, pages: u64) {
         self.icache_pages += pages;
+    }
+    fn icache_sync_space(&mut self, cell: &klock::aslock::AsCell) {
+        self.icache_spaces
+            .push(cell.ran_on().targets_after_change());
     }
     fn random_below(&mut self, _n: u64) -> u64 {
         self.randoms += 1;
@@ -1218,26 +1224,35 @@ fn info_buffer(w: &mut W) -> u64 {
     buf
 }
 
-fn info(w: &mut W, buf: u64, ph: u64, at: u64) -> ([u64; 6], u64) {
-    let next = w
-        .ok(nr::PROCESS_MAP_INFO, [ph, at, buf, 0, 0, 0])
-        .0
-        .unwrap();
-    let mut rec = [0u64; 6];
+/// `process_map_info` at `at` with a record of `size` bytes at `buf`: the status-or-answer (`next`, `actual`).
+fn info_sized(w: &mut W, buf: u64, ph: u64, at: u64, size: u64) -> (Option<u64>, Option<u64>) {
+    w.ok(nr::PROCESS_MAP_INFO, [ph, at, buf, size, 0, 0])
+}
+
+/// The bytes at `buf` in process 1's memory.
+fn read_buf(w: &mut W, buf: u64, n: usize) -> Vec<u8> {
     let t = w.procs.get_mut(&1).unwrap();
-    let bytes = copy_from_user(
+    copy_from_user(
         t.aspace.held_mut(),
         &mut w.mm,
         &mut w.vmos,
         &mut w.jobs,
         buf,
-        48,
+        n,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The record `process_map_info` writes for `at` (the whole 64 bytes: `abi::info::MapInfo`) and the base of the next mapping.
+fn info(w: &mut W, buf: u64, ph: u64, at: u64) -> ([u64; 8], u64) {
+    let (next, actual) = info_sized(w, buf, ph, at, abi::info::MapInfo::BYTES as u64);
+    assert_eq!(actual, Some(64), "the whole record");
+    let bytes = read_buf(w, buf, 64);
+    let mut rec = [0u64; 8];
     for (i, r) in rec.iter_mut().enumerate() {
         *r = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
     }
-    (rec, next)
+    (rec, next.unwrap())
 }
 
 #[test]
@@ -1396,6 +1411,468 @@ fn map_info_walks_the_regions_and_a_protect_splits_and_merges_them() {
     // an address in a hole reports the next region; past the last, nothing
     let (c, _) = info(&mut w, buf, ph, VA + 8 * 4096);
     assert_eq!(c[1], 0, "no region at or after");
+    assert_eq!(c, [0; 8], "nothing: a record of zeros");
+}
+
+/// The koid of the object handle `h` of process 1 names.
+fn koid_of(w: &W, h: u64) -> u64 {
+    let e = w.procs[&1].handles.get(abi::Handle(h)).unwrap();
+    w.objs.koid(e.obj).unwrap()
+}
+
+#[test]
+fn map_info_reports_the_koid_of_the_vmo_object_and_never_the_store_id() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let buf = info_buffer(&mut w);
+    // (objects made first, so that no VMO's koid happens to be its store id)
+    let _spare = w.vmo(1, JobId::ROOT);
+    let (v, id) = w.vmo_and_id(8, JobId::ROOT);
+    let (u, uid) = w.vmo_and_id(4, JobId::ROOT);
+    let (kv, ku) = (koid_of(&w, v), koid_of(&w, u));
+    assert!(
+        kv != ku && kv != id && ku != uid,
+        "the koids and the store ids are different numbers: {kv} {ku} {id} {uid}"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 8 * 4096, R | W]);
+    w.ok(nr::PROCESS_MAP, [ph, u, VA + 0x10_0000, 0, 4 * 4096, R]);
+    let (a, next) = info(&mut w, buf, ph, VA);
+    assert_eq!(
+        a[4], kv,
+        "the koid of the object whose handle was mapped (the word is `vmo_koid`)"
+    );
+    assert_ne!(
+        a[4], id,
+        "mutation: the store id is what the record used to carry"
+    );
+    assert_eq!(next, VA + 0x10_0000);
+    let (b, _) = info(&mut w, buf, ph, next);
+    assert_eq!(b[4], ku, "another VMO, another koid");
+    // a protect splits the mapping: both pieces are of the same object, and they merge again with it
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 2 * 4096, 3 * 4096, R, 0, 0]);
+    let (lo, n1) = info(&mut w, buf, ph, VA);
+    let (mid, _) = info(&mut w, buf, ph, n1);
+    assert_eq!((lo[4], mid[4]), (kv, kv), "each piece of a split mapping");
+    // a duplicate handle is the same object: the same koid; mapping through it merges with the neighbour
+    let dup = weaker(&mut w, v, Rights::VMO);
+    assert_eq!(koid_of(&w, dup), kv);
+    w.ok(nr::PROCESS_MAP, [ph1, dup, VA, 0, 8 * 4096, R | W]);
+    assert_eq!(info(&mut w, buf, ph1, VA).0[4], kv);
+    // the handle closed: the mapping keeps the memory alive, and still says which object it came from (the koid is never reused, CNT1)
+    w.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .close(&mut w.objs, abi::Handle(v))
+        .unwrap();
+    let (c, _) = info(&mut w, buf, ph, VA);
+    assert_eq!(c[4], kv);
+    // a cloned region: SHARE maps the same object, a SNAPSHOT a copy-on-write child the kernel made, which has no object
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 8 * 4096, 0, 0, 0]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert_eq!(info(&mut w, buf, ph, VA).0[4], kv, "SHARE");
+    w.ok(nr::PROCESS_UNMAP, [ph, VA, 8 * 4096, 0, 0, 0]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(info(&mut w, buf, ph, VA).0[4], 0, "SNAPSHOT: no object");
+    // a REPLACE: the new mapping's object, and the old one's gone
+    w.ok(nr::PROCESS_MAP, [ph, u, VA, 0, 4 * 4096, R | REPLACE]);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[4],
+        ku,
+        "a replacement is of the new object"
+    );
+}
+
+#[test]
+fn map_info_flags_say_guard_and_large() {
+    let (mut w, ph) = world_with(2400);
+    let ph1 = w.handle_to(1);
+    let buf = info_buffer(&mut w);
+    let v = w.vmo(8, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 8 * 4096, R | W]);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[6],
+        0,
+        "an ordinary mapping: no flag"
+    );
+    // no permission at all: a guard (bit 1), mapped so or protected so; a protect that gives access back clears it
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 2 * 4096, 2 * 4096, 0, 0, 0]);
+    let (lo, n1) = info(&mut w, buf, ph, VA);
+    let (g, n2) = info(&mut w, buf, ph, n1);
+    let (hi, _) = info(&mut w, buf, ph, n2);
+    assert_eq!((lo[6], g[6], hi[6]), (0, abi::map_info_flags::GUARD, 0));
+    assert_eq!(
+        (g[2], g[3]),
+        (0, 0b111),
+        "perms 0, the ceiling still the handle's"
+    );
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 2 * 4096, 2 * 4096, R, 0, 0]);
+    assert_eq!(info(&mut w, buf, ph, VA).0[6], 0, "merged back, no flag");
+    w.ok(nr::PROCESS_MAP, [ph, v, VA + 0x20_0000, 0, 4096, 0]);
+    assert_eq!(
+        info(&mut w, buf, ph, VA + 0x20_0000).0[6],
+        2,
+        "mapped with no permission"
+    );
+    // a LARGE VMO (bit 0), and a LARGE guard (both)
+    let (lv, _) = large_vmo(&mut w, 2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, lv, 8 * BLOCK, 0, 2 * BLOCK, W | R]);
+    assert_eq!(
+        info(&mut w, buf, ph1, 8 * BLOCK).0[6],
+        abi::map_info_flags::LARGE
+    );
+    w.ok(nr::PROCESS_PROTECT, [ph1, 8 * BLOCK, 2 * BLOCK, 0, 0, 0]);
+    assert_eq!(
+        info(&mut w, buf, ph1, 8 * BLOCK).0[6],
+        abi::map_info_flags::LARGE | abi::map_info_flags::GUARD
+    );
+    // (the reserved bits read 0: the flags are a mask of two)
+    assert_eq!(info(&mut w, buf, ph1, 8 * BLOCK).0[6] & !3, 0);
+}
+
+#[test]
+fn map_info_counts_the_committed_pages_of_the_window_before_and_after_a_touch_and_a_decommit() {
+    let (mut w, ph) = world();
+    let buf = info_buffer(&mut w);
+    let (v, _) = w.vmo_and_id(8, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 8 * 4096, R | W]);
+    assert_eq!(info(&mut w, buf, ph, VA).0[7], 0, "nothing committed yet");
+    touch(&mut w, 2, VA + 4096);
+    touch(&mut w, 2, VA + 3 * 4096);
+    touch(&mut w, 2, VA + 3 * 4096 + 8);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[7],
+        2,
+        "two pages have a frame (a second touch of one is not another)"
+    );
+    // only the window counts: a protect splits the mapping, and each piece counts its own pages
+    w.ok(nr::PROCESS_PROTECT, [ph, VA + 2 * 4096, 6 * 4096, R, 0, 0]);
+    let (lo, n1) = info(&mut w, buf, ph, VA);
+    let (hi, _) = info(&mut w, buf, ph, n1);
+    assert_eq!(
+        (lo[7], hi[7]),
+        (1, 1),
+        "page 1 in the first piece, page 3 in the second"
+    );
+    w.ok(
+        nr::PROCESS_PROTECT,
+        [ph, VA + 2 * 4096, 6 * 4096, R | W, 0, 0],
+    );
+    // a mapping of part of the VMO, in another place and process: its own window of the same pages
+    let ph1 = w.handle_to(1);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 3 * 4096, 4 * 4096, R]);
+    assert_eq!(
+        info(&mut w, buf, ph1, VA).0[7],
+        1,
+        "pages 3 to 6 of the VMO: page 3 only"
+    );
+    // a decommit takes pages back, from every mapping
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 2 * 4096, 0, 0, 0]);
+    assert_eq!(info(&mut w, buf, ph, VA).0[7], 1, "page 1 is gone");
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 8 * 4096, 0, 0, 0]);
+    assert_eq!(info(&mut w, buf, ph, VA).0[7], 0);
+    assert_eq!(info(&mut w, buf, ph1, VA).0[7], 0);
+    // a read of an uncommitted page of a plain VMO commits a frame of zeros of its own
+    assert_eq!(byte(&mut w, 2, VA + 5 * 4096), 0);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[7],
+        1,
+        "a plain VMO's read commits a page of its own (a frame of zeros)"
+    );
+}
+
+#[test]
+fn map_info_counts_a_snapshot_childs_own_pages_and_not_those_it_sees_through_its_parent() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let buf = info_buffer(&mut w);
+    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, W | R]);
+    for i in 0..4 {
+        put(&mut w, 1, VA + i * 4096, 1);
+    }
+    assert_eq!(info(&mut w, buf, ph1, VA).0[7], 4);
+    // the snapshot in process 2: it reads the four pages through the parent, and has none of its own until it writes
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0],
+    );
+    assert_eq!(byte(&mut w, 2, VA), 1);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[7],
+        0,
+        "the pages are the parent's"
+    );
+    // (and the parent's own index is as empty: the snapshot moved the pages to a node the two share, so the parent's own count is what it has written since)
+    assert_eq!(
+        info(&mut w, buf, ph1, VA).0[7],
+        0,
+        "the snapshot's source too"
+    );
+    put(&mut w, 1, VA, 3);
+    assert_eq!(
+        info(&mut w, buf, ph1, VA).0[7],
+        1,
+        "the parent's page written since"
+    );
+    put(&mut w, 2, VA + 4096, 9);
+    assert_eq!(
+        info(&mut w, buf, ph, VA).0[7],
+        1,
+        "one page of the child's own"
+    );
+}
+
+#[test]
+fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes() {
+    let (mut w, ph) = world_with(3000);
+    let ph1 = w.handle_to(1);
+    // 70 leaves of 64 pages, one committed page in each: two slices of at most 64 leaves, and the right sum
+    let pages = 70 * 64;
+    let (v, id) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    for leaf in 0..70 {
+        w.vmos
+            .commit(&mut w.mm, &mut w.jobs, id, leaf * 64 + 5, 1)
+            .unwrap();
+    }
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, pages * 4096, R]);
+    let buf = info_buffer(&mut w);
+    // (the sections the kernel runs apart: begin, the slices, finish; the record comes back through the caller's buffer)
+    let run_sized = |w: &mut W, ph: u64, at: u64, size: u64| -> (u64, u32) {
+        let mut c = PCtx {
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        let mut call = ksys::MapInfoCall::default();
+        ksys::map_info_begin(&mut c, &[ph, at, buf, size, 0, 0], &mut call).unwrap();
+        let mut slices = 0;
+        while !ksys::map_info_count(&mut c, &mut call) {
+            slices += 1;
+            assert!(slices < 1000, "the count makes progress");
+        }
+        ksys::map_info_finish(&mut c, &call).unwrap();
+        let rec = read_buf(w, buf, 64);
+        (
+            u64::from_le_bytes(rec[56..64].try_into().unwrap()),
+            slices + 1,
+        )
+    };
+    let run = |w: &mut W, ph: u64, at: u64| run_sized(w, ph, at, 64);
+    let (sum, slices) = run(&mut w, ph, VA);
+    assert_eq!(sum, 70, "one page in each of 70 leaves");
+    assert_eq!(
+        slices,
+        2,
+        "64 leaves, then 6: {} leaves a slice",
+        ksys::MAP_INFO_SLICE_LEAVES
+    );
+    // a size that stops before the last word (56 or less: the `fork` walk asks for 48) counts nothing, not even the first slice; 57, a byte of the word, counts
+    assert_eq!(run_sized(&mut w, ph, VA, 48).1, 1, "no slice for 48 bytes");
+    assert_eq!(run_sized(&mut w, ph, VA, 56).1, 1, "no slice for 56 bytes");
+    assert_eq!(
+        run_sized(&mut w, ph, VA, 57).1,
+        2,
+        "the slices for 57 bytes"
+    );
+    // a huge mapping with almost nothing committed is not a long count: the holes cost nothing (a RESERVE VMO of 2^19 pages, 2 GiB: its page tables are charged when it is mapped, which is what limits the size here)
+    let big = 1u64 << 19;
+    let (bv, bid) = w.vmo_and_id_with(big, JobId::ROOT, true);
+    w.vmos.commit(&mut w.mm, &mut w.jobs, bid, 3, 1).unwrap();
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, bid, big - 2, 1)
+        .unwrap();
+    w.ok(nr::PROCESS_MAP, [ph1, bv, 0x10_0000_0000, 0, big * 4096, R]);
+    let (sum, slices) = run(&mut w, ph1, 0x10_0000_0000);
+    assert_eq!((sum, slices), (2, 1), "two leaves in 2^19 pages: one slice");
+}
+
+#[test]
+fn the_record_takes_any_size_from_a_word_to_4096_and_writes_the_prefix_it_has() {
+    let (mut w, ph) = world();
+    let buf = info_buffer(&mut w);
+    let v = w.vmo(8, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 8 * 4096, R | W]);
+    touch(&mut w, 2, VA);
+    let (full, _) = info(&mut w, buf, ph, VA);
+    assert_eq!(full[7], 1);
+    let sentinel = |w: &mut W| {
+        let t = w.procs.get_mut(&1).unwrap();
+        copy_to_user(
+            t.aspace.held_mut(),
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            buf,
+            &[0xa5; 4096],
+        )
+        .unwrap();
+    };
+    let whole: Vec<u8> = full.iter().flat_map(|x| x.to_le_bytes()).collect();
+    // every size from the smallest to a page: the first min(size, 64) bytes of the record, `actual` says how many, the rest of the buffer is not touched
+    for size in 8..=4096u64 {
+        if size > 80 && size % 61 != 0 && size != 4096 {
+            continue; // (every size to 80, then a spread that includes the last)
+        }
+        sentinel(&mut w);
+        let (next, actual) = info_sized(&mut w, buf, ph, VA, size);
+        assert_eq!(next, Some(0));
+        let n = size.min(64) as usize;
+        assert_eq!(actual, Some(n as u64), "size {size}");
+        let got = read_buf(&mut w, buf, 4096);
+        assert_eq!(&got[..n], &whole[..n], "size {size}: the prefix");
+        assert!(
+            got[n..].iter().all(|&b| b == 0xa5),
+            "size {size}: the tail of the buffer is the caller's"
+        );
+    }
+    // a size outside 8..=4096: INVALID_ARGS, before the pointer is looked at, and nothing written
+    for size in [0u64, 1, 7, 4097, 4104, 1 << 20, u64::MAX] {
+        sentinel(&mut w);
+        assert_eq!(
+            w.err(nr::PROCESS_MAP_INFO, [ph, VA, buf, size, 0, 0]),
+            Status::InvalidArgs,
+            "size {size}"
+        );
+        assert!(
+            read_buf(&mut w, buf, 64).iter().all(|&b| b == 0xa5),
+            "size {size}: nothing written"
+        );
+        assert_eq!(
+            w.err(nr::PROCESS_MAP_INFO, [ph, VA, 0xdead_0000_0000, size, 0, 0]),
+            Status::InvalidArgs,
+            "size {size}, a bad pointer too"
+        );
+    }
+    // a bad pointer (unmapped, kernel half, a record that runs past the mapping): INVALID_ARGS, nothing changes
+    for (name, at) in [
+        ("unmapped", 0x7777_0000u64),
+        ("kernel", 0xffff_ffc0_0000_0000),
+        ("running off the page", buf + 4096 - 8),
+    ] {
+        assert_eq!(
+            w.err(nr::PROCESS_MAP_INFO, [ph, VA, at, 64, 0, 0]),
+            Status::InvalidArgs,
+            "{name}"
+        );
+    }
+    // the handle comes first: BAD_HANDLE with a bad size, WRONG_TYPE, ACCESS_DENIED without INSPECT
+    assert_eq!(
+        w.err(nr::PROCESS_MAP_INFO, [0x9999, VA, buf, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_MAP_INFO, [v, VA, buf, 0, 0, 0]),
+        Status::WrongType
+    );
+    let blind = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(
+                &mut w.objs,
+                abi::Handle(ph),
+                Rights::DUPLICATE.union(ProcessRights::MAP_INTO.rights()),
+            )
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        w.err(nr::PROCESS_MAP_INFO, [blind, VA, buf, 0, 0, 0]),
+        Status::AccessDenied,
+        "no INSPECT: before the size"
+    );
+    // nothing at or after the address: a zero record, `next` 0, the size still 64 written
+    let (z, nz) = info(&mut w, buf, ph, VA + 0x100_0000);
+    assert_eq!((z, nz), ([0; 8], 0));
+}
+
+#[test]
+fn process_sync_icache_fences_the_harts_that_ran_the_space_and_checks_its_arguments() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let v = w.vmo(2, JobId::ROOT);
+    // (a hart that ran the target's space: the fence reaches it; a space no hart has run reaches none but the caller's own)
+    w.ok(nr::PROCESS_SYNC_ICACHE, [ph, VA, 4096, 0, 0, 0]);
+    assert_eq!(
+        w.tlb.icache_spaces,
+        vec![0],
+        "no hart ran the target: nothing remote"
+    );
+    w.procs[&2].aspace.ran_on().note(3);
+    w.procs[&2].aspace.ran_on().note(1);
+    w.procs[&1].aspace.ran_on().note(2);
+    w.ok(nr::PROCESS_SYNC_ICACHE, [ph, VA, 4096, 0, 0, 0]);
+    assert_eq!(
+        w.tlb.icache_spaces,
+        vec![0, 0b1010],
+        "harts 1 and 3: those that ran the target, not the caller's"
+    );
+    w.ok(nr::PROCESS_SYNC_ICACHE, [ph1, 0x1234, 1, 0, 0, 0]);
+    assert_eq!(
+        w.tlb.icache_spaces.last(),
+        Some(&0b100),
+        "the caller's own space (an unaligned range, nothing need be mapped there)"
+    );
+    // the range: non-empty and inside the user half (any alignment, mapped or not)
+    for (name, at, len) in [
+        ("empty", VA, 0u64),
+        ("below the user range", 0, 4096),
+        ("the kernel half", 0xffff_ffc0_0000_0000, 4096),
+        ("over the top", TOP - 4096, 8192),
+        ("wrapping", u64::MAX - 4095, 8192),
+        ("a length that wraps", VA, u64::MAX),
+    ] {
+        let before = w.tlb.icache_spaces.len();
+        assert_eq!(
+            w.err(nr::PROCESS_SYNC_ICACHE, [ph, at, len, 0, 0, 0]),
+            Status::InvalidArgs,
+            "{name}"
+        );
+        assert_eq!(w.tlb.icache_spaces.len(), before, "{name}: nothing fenced");
+    }
+    w.ok(nr::PROCESS_SYNC_ICACHE, [ph, TOP - 4096, 4096, 0, 0, 0]);
+    // the handle: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without MAP_INTO (what lets the caller write code into the target)
+    assert_eq!(
+        w.err(nr::PROCESS_SYNC_ICACHE, [0x9999, VA, 4096, 0, 0, 0]),
+        Status::BadHandle
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_SYNC_ICACHE, [v, VA, 4096, 0, 0, 0]),
+        Status::WrongType
+    );
+    let weak = {
+        let p = w.procs.get_mut(&1).unwrap();
+        p.handles
+            .duplicate(
+                &mut w.objs,
+                abi::Handle(ph),
+                Rights::DUPLICATE.union(Rights::INSPECT),
+            )
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        w.err(nr::PROCESS_SYNC_ICACHE, [weak, VA, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    // an ended process: BAD_STATE (checked before the range)
+    w.procs.get_mut(&2).unwrap().exit_code = Some(0);
+    assert_eq!(
+        w.err(nr::PROCESS_SYNC_ICACHE, [ph, VA, 4096, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(
+        w.err(nr::PROCESS_SYNC_ICACHE, [ph, 0, 0, 0, 0, 0]),
+        Status::BadState
+    );
 }
 
 #[test]

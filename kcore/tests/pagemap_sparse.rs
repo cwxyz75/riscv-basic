@@ -277,3 +277,53 @@ fn frame_mask_agrees_with_get_page_by_page() {
         }
     }
 }
+
+/// T208: `count_frames_slice` (the sliced count behind `process_map_info`'s committed pages): slices of at most `max_leaves` leaves add up to `count_frames_in` for
+/// every range and every slice size, make progress, never visit more leaves than allowed, and a range of holes (no leaf) is one slice however long it is.
+#[test]
+fn a_sliced_count_adds_up_to_the_whole_count_in_slices_of_bounded_work() {
+    let mut r = Rng(0x51_1ce5);
+    let mut m = PageMap::new();
+    let mut o: BTreeMap<u64, u64> = BTreeMap::new();
+    for _ in 0..3000 {
+        let p = r.next() % (1 << 22);
+        if r.next().is_multiple_of(4) {
+            m.insert_hole(p).unwrap();
+            o.entry(p).or_insert(u64::MAX);
+        } else if m.insert(p, 7000 + p).is_ok() {
+            o.insert(p, 7000 + p);
+        }
+    }
+    for _ in 0..300 {
+        let a = r.next() % (1 << 22);
+        let b = a + r.next() % (1 << 21);
+        let max = 1 + (r.next() % 70) as usize;
+        let (mut at, mut total, mut slices) = (a, 0, 0u32);
+        while at < b {
+            let (n, next) = m.count_frames_slice(at, b, max);
+            assert!(next > at, "progress: {at} -> {next}");
+            // (the leaves the slice visited: those that exist between `at` and `next`, at most `max`)
+            let seen = (at / 64..=((next.min(b) - 1) / 64))
+                .filter(|k| (k * 64..k * 64 + 64).any(|p| o.contains_key(&p)))
+                .count();
+            assert!(seen <= max, "a slice of {max} leaves visited {seen}");
+            total += n;
+            at = next;
+            slices += 1;
+        }
+        let want = o.range(a..b).filter(|(_, v)| **v != u64::MAX).count() as u64;
+        assert_eq!(total, want, "[{a}, {b}) in slices of {max} leaves");
+        assert_eq!(total, m.count_frames_in(a, b));
+        assert!(slices >= 1);
+    }
+    // holes in the range cost nothing: a 2^30-page range with one frame at each end is two leaves, so one slice
+    let mut m = PageMap::new();
+    m.insert(5, 1).unwrap();
+    m.insert((1 << 30) - 3, 2).unwrap();
+    assert_eq!(m.count_frames_slice(0, 1 << 30, 64), (2, 1 << 30));
+    assert_eq!(
+        m.count_frames_slice(0, 1 << 30, 1),
+        (1, ((1 << 30) - 3) / 64 * 64)
+    );
+    assert_eq!(m.count_frames_slice(7, 5, 64), (0, 5), "an empty range");
+}

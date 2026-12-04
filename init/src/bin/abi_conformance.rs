@@ -287,6 +287,7 @@ fn run(lib: &Lib, r: &mut Report) {
     records(lib, r);
     topics(lib, r);
     names(lib, r);
+    mappings(lib, r);
 }
 
 /// `"sys_"` and the constant's name in lower case, in a buffer (no allocation here).
@@ -1261,6 +1262,141 @@ fn names(lib: &Lib, r: &mut Report) {
     for h in [vmo, process, event] {
         lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
     }
+}
+
+/// The mapping record and the instruction-cache call (T208): `process_map_info` is a versioned `(ptr, size)` record carrying the VMO's koid, flags and committed
+/// pages, and `process_sync_icache` takes a range of the user half.
+fn mappings(lib: &Lib, r: &mut Report) {
+    use abi::info::{self, HandleBasic, MapInfo};
+    let invalid = Status::InvalidArgs.code();
+    let me = lib.call("sys_process_self", [0; 6]).a1;
+    let vmo = lib.call("sys_vmo_create", [4 * 4096, 0, 0, 0, 0, 0]).a1;
+    let m = lib.call(
+        "sys_process_map",
+        [
+            me,
+            vmo,
+            0,
+            0,
+            4 * 4096,
+            3 | abi::map_flags::ANYWHERE as usize,
+        ],
+    );
+    r.expect(
+        lib,
+        m.status == 0,
+        "process_map ANYWHERE for the mapping record",
+    );
+    let at = m.a1;
+    let mut basic = [0u8; HandleBasic::BYTES];
+    info(lib, vmo, info::HANDLE_BASIC, &mut basic);
+    let koid = HandleBasic::from_bytes(&basic).koid;
+    unsafe { core::ptr::write_volatile(at as *mut u8, 1) }; // (a page committed)
+    let mut rec = [0u8; MapInfo::BYTES];
+    let call = |buf: &mut [u8], size: usize, vaddr: usize| {
+        lib.call(
+            "sys_process_map_info",
+            [me, vaddr, buf.as_mut_ptr() as usize, size, 0, 0],
+        )
+    };
+    let got = call(&mut rec, MapInfo::BYTES, at);
+    let i = MapInfo::from_bytes(&rec);
+    r.expect(
+        lib,
+        got.status == 0 && got.a2 == MapInfo::BYTES,
+        "process_map_info answers the record's size in a2",
+    );
+    r.expect(
+        lib,
+        i.base == at as u64
+            && i.length == 4 * 4096
+            && i.perms == 3
+            && i.vmo_offset == 0
+            && i.committed_pages == 1,
+        "process_map_info: base, length, permissions, offset and one committed page",
+    );
+    r.expect(
+        lib,
+        i.vmo_koid == koid && koid != 0,
+        "process_map_info carries the VMO's koid, as HANDLE_BASIC reports it",
+    );
+    r.expect(lib, i.flags == 0, "an ordinary mapping has no flag");
+    lib.call("sys_process_protect", [me, at, 4096, 0, 0, 0]);
+    let mut rec2 = [0u8; MapInfo::BYTES];
+    call(&mut rec2, MapInfo::BYTES, at);
+    r.expect(
+        lib,
+        MapInfo::from_bytes(&rec2).flags == abi::map_info_flags::GUARD
+            && MapInfo::from_bytes(&rec2).perms == 0
+            && MapInfo::from_bytes(&rec2).vmo_koid == koid,
+        "a range protected with none is a guard, of the same object",
+    );
+    // the sizes: a prefix of the record, and the rest of the buffer untouched; below one word and above 4096 INVALID_ARGS
+    let mut buf = [0xa5u8; 4096];
+    let w = call(&mut buf, 8, at);
+    r.expect(
+        lib,
+        w.status == 0 && w.a2 == 8 && buf[..8] == rec2[..8] && buf[8] == 0xa5,
+        "process_map_info with a buffer of one word writes one word",
+    );
+    let long = call(&mut buf, 4096, at);
+    r.expect(
+        lib,
+        long.status == 0 && long.a2 == MapInfo::BYTES && buf[MapInfo::BYTES] == 0xa5,
+        "process_map_info with a longer buffer writes the record and leaves the rest",
+    );
+    for size in [0usize, 7, 4097] {
+        r.expect(
+            lib,
+            call(&mut buf, size, at).status == invalid,
+            "process_map_info with a size below 8 or above 4096 is INVALID_ARGS",
+        );
+    }
+    r.expect(
+        lib,
+        lib.call("sys_process_map_info", [me, at, 8, 64, 0, 0])
+            .status
+            == invalid,
+        "process_map_info with a bad buffer is INVALID_ARGS",
+    );
+    // process_sync_icache: the range is non-empty and in the user half (mapped or not); the handle is a process with MAP_INTO
+    r.expect(
+        lib,
+        lib.call("sys_process_sync_icache", [me, at, 4096, 0, 0, 0])
+            .status
+            == 0,
+        "process_sync_icache of a range",
+    );
+    for (vaddr, len) in [
+        (at, 0usize),
+        (0, 4096),
+        (usize::MAX - 4095, 8192),
+        (at, usize::MAX),
+    ] {
+        r.expect(
+            lib,
+            lib.call("sys_process_sync_icache", [me, vaddr, len, 0, 0, 0])
+                .status
+                == invalid,
+            "process_sync_icache of an empty range or one outside the user half is INVALID_ARGS",
+        );
+    }
+    r.expect(
+        lib,
+        lib.call("sys_process_sync_icache", [vmo, at, 4096, 0, 0, 0])
+            .status
+            == Status::WrongType.code()
+            && lib
+                .call(
+                    "sys_process_sync_icache",
+                    [usize::MAX >> 8, at, 4096, 0, 0, 0],
+                )
+                .status
+                == Status::BadHandle.code(),
+        "process_sync_icache: a handle that is not a process is WRONG_TYPE, none is BAD_HANDLE",
+    );
+    lib.call("sys_process_unmap", [me, at, 4 * 4096, 0, 0, 0]);
+    lib.call("sys_handle_close", [vmo, 0, 0, 0, 0, 0]);
 }
 
 #[panic_handler]

@@ -432,6 +432,21 @@ pub fn icache_sync(pages: u64) {
     crate::arch::icache_shootdown(online_mask() & !(1u64 << me));
 }
 
+/// `process_sync_icache` (T208): `fence.i` here and SBI `remote_fence_i` on every other online hart that has run the space of `cell` (its `ran_on`, SCHED-SMP-SPEC 3.10,
+/// TLB2), after the caller's stores of the code (`targets_after_change` begins with a full fence: a hart noted later fetches what was stored). One firmware call
+/// whatever the range. A hart that comes online runs `fence.i` before it runs anything (`HART_STARTING`), so one that is not in the set loses nothing. Counted with
+/// `icache_sync`'s (`debug_stat` 111).
+pub fn icache_sync_space(cell: &klock::aslock::AsCell) {
+    ICACHE_SYNCS.fetch_add(1, Ordering::Relaxed);
+    let targets = cell.ran_on().targets_after_change();
+    crate::arch::icache_flush_local();
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    let set = kcore::ranon::targets(targets, online_mask(), me);
+    if set != 0 {
+        crate::arch::icache_shootdown(set);
+    }
+}
+
 /// Executable pages mapped by faults so far.
 pub fn icache_pages() -> u64 {
     ICACHE_PAGES.load(Ordering::Relaxed)

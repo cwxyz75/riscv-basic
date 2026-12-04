@@ -53,6 +53,9 @@ pub trait Machine {
     }
     /// `pages` executable pages were just made visible (PL7): make every hart's instruction fetches agree with memory.
     fn icache_sync(&mut self, _pages: u64) {}
+    /// `process_sync_icache` (T208): `fence.i` on this hart and on every other online hart that has run the space in `cell` (its `ran_on`, read after the caller's
+    /// stores: TLB2), so that code written through another mapping is what those harts fetch next. One firmware call, whatever the range.
+    fn icache_sync_space(&mut self, _cell: &klock::aslock::AsCell) {}
     /// A number below `n` from the kernel's entropy pool (HD1), for the placement of a mapping that asked for ANYWHERE; 0 where there is no pool.
     fn random_below(&mut self, _n: u64) -> u64 {
         0
@@ -1231,7 +1234,8 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
     if tpid != call.tpid {
         return Some(Err(Status::BadState));
     }
-    let r = replace_swap(c, call, (vid, a[3] / 4096), (perms, max_perms))?;
+    let koid = map_koid(c.objs, c.procs, c.me, a);
+    let r = replace_swap(c, call, (vid, koid, a[3] / 4096), (perms, max_perms))?;
     cow_sync(c.procs, &mut *c.mem, &mut *c.machine);
     Some(r)
 }
@@ -1242,7 +1246,7 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
 fn replace_swap<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: &ReplaceCall,
-    (vid, vmo_page): (u64, u64),
+    (vid, koid, vmo_page): (u64, u64, u64),
     (perms, max_perms): (Perms, Perms),
 ) -> Option<Result<(), Status>> {
     let PCtx { procs, mem, .. } = c;
@@ -1273,7 +1277,7 @@ fn replace_swap<M: PhysMem, X: Machine>(
     space.replace_swap_in(
         &mut **mem,
         (call.start, call.end),
-        (vid, vmo_page, fam),
+        (vid, koid, vmo_page, fam),
         (perms, max_perms),
     );
     Some(Ok(()))
@@ -1539,8 +1543,42 @@ fn whole_region_in_stack_arena(target: &Process, vaddr: u64) -> bool {
         .is_some_and(|r| in_stack_arena(r.start, r.pages.saturating_mul(4096)))
 }
 
-/// Where an ANYWHERE mapping of `bytes` goes (MM7): the mapping arena `[MAP_ARENA_BASE, the stack arena)`, at a random page-aligned place: eight
-/// random positions are tried, then the first gap that fits from a random start, wrapping once; `None` when nothing fits.
+/// The mapping arena without the zones ANYWHERE keeps out of (the stack below `STACK_TOP` with its gaps, the main stack `own` with its gaps, the top's gap): up
+/// to three stretches in address order, the unused ones empty. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the arena bounds are constants below the canonical limit; the gaps saturate
+#[inline(never)]
+fn arena_stretches(own: Option<(u64, u64)>) -> [(u64, u64); 3] {
+    const GAP: u64 = abi::user::ANYWHERE_STACK_GAP_PAGES * 4096;
+    let hi = abi::user::STACK_ARENA_BASE - GAP;
+    let mut zones = [
+        (
+            abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP,
+            abi::user::STACK_TOP + GAP,
+        ),
+        (hi, hi),
+    ];
+    if let Some((lo, end)) = own {
+        zones[1] = (lo.saturating_sub(GAP), end.saturating_add(GAP));
+        if zones[1].0 < zones[0].0 {
+            zones.swap(0, 1);
+        }
+    }
+    let mut out = [(0u64, 0u64); 3];
+    let mut cut = abi::user::MAP_ARENA_BASE;
+    for (slot, (z_lo, z_hi)) in out.iter_mut().zip(zones) {
+        *slot = (cut, z_lo.min(hi).max(cut));
+        cut = cut.max(z_hi);
+    }
+    if let Some(last) = out.get_mut(2) {
+        *last = (cut.min(hi), hi);
+    }
+    out
+}
+
+/// Where an ANYWHERE mapping of `bytes` goes (MM7): the mapping arena `[MAP_ARENA_BASE, the stack arena)`, at a random page-aligned place that keeps
+/// `ANYWHERE_STACK_GAP_PAGES` pages (T208, OD266 D2) from the main stack on both sides: the stack below `STACK_TOP` where a fixed-address program's is (the loader's
+/// and `rt::spawn`'s), the base of the stack arena, and the main stack a started process has (`AddressSpace::main_stack`, where its spawner put it). Eight random positions are tried, then the first gap that
+/// fits from a random start, wrapping once; `None` when nothing fits. Other mappings may be adjacent.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the arena bounds are constants below the canonical limit; the chosen start is below `span`
 pub fn place_anywhere(
     random_below: &mut dyn FnMut(u64) -> u64,
@@ -1550,7 +1588,11 @@ pub fn place_anywhere(
 ) -> Option<u64> {
     const LO: u64 = abi::user::MAP_ARENA_BASE;
     const BLOCK: u64 = kcore::aspace::BLOCK_BYTES;
-    let hi = abi::user::STACK_ARENA_BASE;
+    const GAP: u64 = abi::user::ANYWHERE_STACK_GAP_PAGES * 4096;
+    // (the stack and its gaps: nothing of ANYWHERE's lands in `[ZONE_LO, ZONE_HI)`, nor within a gap of the arena's top)
+    const ZONE_LO: u64 = abi::user::STACK_TOP - abi::user::STACK_PAGES * 4096 - GAP;
+    const ZONE_HI: u64 = abi::user::STACK_TOP + GAP;
+    let hi = abi::user::STACK_ARENA_BASE - GAP;
     // (T318: for a LARGE VMO mapped from page `phase` of it, a place whose page number is congruent to `phase` modulo a block, so that the mapping's whole
     // blocks are 2 MiB leaves; the gap searched is a block longer, and the place is the first such address inside it)
     let slack = if phase.is_some() { BLOCK } else { 0 };
@@ -1565,19 +1607,33 @@ pub fn place_anywhere(
         }
         None => at,
     };
+    let own = aspace.main_stack();
+    let near_stack = |at: u64, len: u64| {
+        own.is_some_and(|(lo, end)| {
+            at < end.saturating_add(GAP) && at + len > lo.saturating_sub(GAP)
+        })
+    };
     let slots = (hi - LO - bytes - slack) / 4096 + 1;
     // eight random positions first; then the first gap that fits from a random start, wrapping once
     for _ in 0..8 {
         let at = fit(LO + random_below(slots) * 4096);
-        if !aspace.has_region_in(at, at + bytes) {
+        if !aspace.has_region_in(at, at + bytes)
+            && !(at < ZONE_HI && at + bytes > ZONE_LO)
+            && !near_stack(at, bytes)
+        {
             return Some(at);
         }
     }
+    // (the two sides of the stack's zone, in order: the gap is searched in each from the random start, then from the start of each)
+    let sides = arena_stretches(own);
+    let search = |from: u64| {
+        sides
+            .iter()
+            .filter(|&&(lo, end)| end > lo)
+            .find_map(|&(lo, end)| aspace.find_gap(lo, end, bytes + slack, from.max(lo)))
+    };
     let from = LO + random_below(slots) * 4096;
-    aspace
-        .find_gap(LO, hi, bytes + slack, from)
-        .or_else(|| aspace.find_gap(LO, hi, bytes + slack, LO))
-        .map(fit)
+    search(from).or_else(|| search(LO)).map(fit)
 }
 
 fn resolve_map_args(
@@ -1719,6 +1775,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
         nr::PROCESS_CLONE_HANDLES => process_clone_handles(a, c),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
+        nr::PROCESS_SYNC_ICACHE => process_sync_icache(a, c),
         // `object_get_info(handle, topic, buffer, size)` (AC5): the record of the topic, a prefix of it copied to the caller
         nr::OBJECT_GET_INFO => crate::info::object_get_info(a, c),
         // `object_set_name(handle, ptr, len)` (OF6): replace the display name; **for display only (NM1)**
@@ -1747,6 +1804,7 @@ pub fn call_holds_no_space(n: usize) -> bool {
             | nr::MEMORY_PRESSURE_CREATE
             | nr::RESOURCE_SWAP
             | nr::PROCESS_CLONE_HANDLES
+            | nr::PROCESS_SYNC_ICACHE
     )
 }
 
@@ -1769,15 +1827,15 @@ fn process_map<M: PhysMem, X: Machine>(
     ready_target(c.procs, c.mem.jobs(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
+    let koid = map_koid(c.objs, c.procs, c.me, a);
     let PCtx { procs, mem, .. } = c;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
-    let length = a[4];
     map_commit(
         target,
         mem,
         caller_job,
-        (vid, vaddr, a[3], length),
-        (perms, max_perms, prebuilt),
+        (vid, koid, vaddr),
+        (a, perms, max_perms, prebuilt),
     )?;
     Ok((anywhere.then_some(vaddr), None))
 }
@@ -1793,6 +1851,17 @@ fn map_handles(
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
     Ok((tpid, vid, max_perms, caller.job))
+}
+
+/// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
+/// handles were checked by `map_handles` in the same section. A frame of its own (KT13).
+#[inline(never)]
+fn map_koid(objs: &Kobjs, procs: &ProcTable, me: u64, a: &[u64; 6]) -> u64 {
+    procs
+        .get(&me)
+        .and_then(|p| p.handles.get(Handle(a[1])).ok())
+        .and_then(|e| objs.koid(e.obj))
+        .unwrap_or(0)
 }
 
 /// For an ANYWHERE mapping of a LARGE VMO `vid` from byte `offset`: the first page it maps, so that it is placed where its address and its offset
@@ -1893,9 +1962,10 @@ fn map_commit<M: PhysMem>(
     target: &mut Process,
     mem: &mut dyn MemAccess<M>,
     caller_job: JobId,
-    (vid, vaddr, offset, length): (u64, u64, u64, u64),
-    (perms, max_perms, prebuilt): (Perms, Perms, bool),
+    (vid, koid, vaddr): (u64, u64, u64),
+    (a, perms, max_perms, prebuilt): (&[u64; 6], Perms, Perms, bool),
 ) -> Result<(), Status> {
+    let (offset, length) = (a[3], a[4]);
     // (V1: a stranger's VMO is committed over the range, and not being taken away)
     map_admit(mem, caller_job, target.job, (vid, offset, length))?;
     let f = mem.fam(vid);
@@ -1908,14 +1978,12 @@ fn map_commit<M: PhysMem>(
         .held_mut()
         .reserve_regions(f.jobs, 1)
         .map_err(region_status)?;
-    if let Err(x) = target.aspace.held_mut().map_region_max(
+    if let Err(x) = target.aspace.held_mut().map_region_obj(
         f.vmos,
         vaddr,
         length / 4096,
-        vid,
-        offset / 4096,
-        perms,
-        max_perms,
+        (vid, koid, offset / 4096),
+        (perms, max_perms),
     ) {
         target.aspace.held_mut().settle_regions(f.jobs);
         return Err(match x {
@@ -2281,7 +2349,6 @@ struct CloneCall {
     tpid: u64,
     vaddr: u64,
     region: kcore::aspace::RegionInfo,
-    end: u64,
     vmo_job: JobId,
     target_job: JobId,
     snapshot: bool,
@@ -2304,7 +2371,12 @@ fn clone_do<M: PhysMem, X: Machine>(
         c,
         cl.tpid,
         &cl.region,
-        (cl.vaddr, cl.end, cl.target_job, prebuilt),
+        (
+            cl.vaddr,
+            cl.vaddr + cl.region.pages * 4096,
+            cl.target_job,
+            prebuilt,
+        ),
         (map_vmo, map_page, child),
     )?;
     if let Some(ch) = child {
@@ -2356,30 +2428,25 @@ fn clone_check<M: PhysMem>(
 ) -> Result<CloneCall, Status> {
     let vaddr = a[2];
     let (spid, tpid, caller_job) = clone_procs(objs, procs, me, a)?;
-    let (region, end, target_job) = clone_region_of(procs, mem.jobs(), (spid, tpid), vaddr)?;
-    let vmos = &*mem.fam(region.vmo).vmos;
-    let vmo_job = clone_v1(procs, vmos, &region, (caller_job, target_job), snapshot)?;
+    let region = clone_region_of(procs, (spid, tpid), vaddr)?;
+    let target_job = clone_room(procs, mem.jobs(), tpid, vaddr, region.pages)?;
     Ok(CloneCall {
         tpid,
         vaddr,
+        vmo_job: clone_v1(procs, mem, &region, (caller_job, target_job), snapshot)?,
         region,
-        end,
-        vmo_job,
         target_job,
         snapshot,
     })
 }
 
-/// The source's region that starts at `vaddr` (both processes running; the target has no region in its range and room for one more): the
-/// region, its end, and the target's job.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's page count was checked when it was mapped
+/// The source's region that starts at `vaddr` (both processes running).
 #[inline(never)]
 fn clone_region_of(
     procs: &ProcTable,
-    jobs: &Jobs,
     (spid, tpid): (u64, u64),
     vaddr: u64,
-) -> Result<(kcore::aspace::RegionInfo, u64, JobId), Status> {
+) -> Result<kcore::aspace::RegionInfo, Status> {
     let source = procs.get(&spid).ok_or(Status::BadState)?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
     if source.exit_code.is_some()
@@ -2389,14 +2456,24 @@ fn clone_region_of(
     {
         return Err(Status::BadState);
     }
-    let region = source
-        .aspace
-        .held_ref()
-        .region_at_or_after(vaddr)
-        .filter(|r| r.start == vaddr)
-        .ok_or(Status::InvalidArgs)?;
-    let end = target_room(target, jobs, vaddr, region.pages)?;
-    Ok((region, end, target.job))
+    match source.aspace.held_ref().region_at_or_after(vaddr) {
+        Some(region) if region.start == vaddr => Ok(region),
+        _ => Err(Status::InvalidArgs),
+    }
+}
+
+/// The target of a clone: its job, if it has room for `pages` pages at `vaddr`.
+#[inline(never)]
+fn clone_room(
+    procs: &ProcTable,
+    jobs: &Jobs,
+    tpid: u64,
+    vaddr: u64,
+    pages: u64,
+) -> Result<JobId, Status> {
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    target_room(target, jobs, vaddr, pages)?;
+    Ok(target.job)
 }
 
 /// The target of a clone of `pages` pages at `vaddr`: no region of its own in the range, and room for one more (so that the mapping cannot fail
@@ -2447,13 +2524,14 @@ fn clone_procs(
 
 /// `clone_check`'s V1 checks of the region's VMO (as `vmo_create_child` for a SNAPSHOT, as `process_map` for a SHARE): the VMO's job.
 #[inline(never)]
-fn clone_v1(
+fn clone_v1<M: PhysMem>(
     procs: &ProcTable,
-    vmos: &Vmos,
+    mem: &mut dyn MemAccess<M>,
     region: &kcore::aspace::RegionInfo,
     (caller_job, target_job): (JobId, JobId),
     snapshot: bool,
 ) -> Result<JobId, Status> {
+    let vmos = &*mem.fam(region.vmo).vmos;
     let vid = region.vmo;
     let vmo_job = vmos.job_of(vid).ok_or(Status::BadHandle)?;
     if snapshot {
@@ -2549,14 +2627,18 @@ fn clone_place<M: PhysMem>(
 ) -> Result<(), Status> {
     let aspace = target.aspace.held_mut();
     let f = mem.fam(map_vmo);
-    if let Err(x) = aspace.map_region_max(
+    // (a shared mapping is of the same VMO object as the source's; the copy-on-write child of a snapshot is a VMO of the kernel's own, with no object: koid 0)
+    let koid = if map_vmo == region.vmo {
+        region.koid
+    } else {
+        0
+    };
+    if let Err(x) = aspace.map_region_obj(
         f.vmos,
         vaddr,
         region.pages,
-        map_vmo,
-        map_page,
-        region.perms,
-        region.max_perms,
+        (map_vmo, koid, map_page),
+        (region.perms, region.max_perms),
     ) {
         aspace.settle_regions(f.jobs);
         return Err(match x {
@@ -2619,64 +2701,170 @@ fn clone_map<M: PhysMem, X: Machine>(
     Ok(())
 }
 
-/// `proc_call`'s `nr::PROCESS_MAP_INFO` (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
-// INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
+/// How many leaves of a VMO's page index one slice of `process_map_info`'s count of committed pages visits (T208, KW1: the leaves that exist, 64 pages each, so
+/// a slice is at most `MAP_INFO_SLICE_LEAVES * 64` pages and a few thousand slot reads; the call runs as many slices as the mapping has leaves, with a switch point
+/// between them).
+pub const MAP_INFO_SLICE_LEAVES: usize = 64;
+
+/// `process_map_info` under way (T208): what the first section found, and where the count of committed pages stands. The kernel runs `map_info_begin`, then
+/// `map_info_count` until it says it is done (a switch point between them, no lock held), then `map_info_finish`; `proc_call` runs the three in one go (the host
+/// tests').
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MapInfoCall {
+    /// The record so far: everything but the committed pages.
+    record: abi::info::MapInfo,
+    /// The base of the next mapping, or 0 (`a1`).
+    next: u64,
+    /// The caller's buffer and `size` (checked to be 8 to 4096), as the call was given them.
+    buf: u64,
+    size: u64,
+    /// The VMO store id and the window of its pages the mapping shows: the count goes from `at` to `end`.
+    vmo: u64,
+    at: u64,
+    end: u64,
+}
+
+/// The base of the first region at or above `va`, or 0 (`process_map_info`'s "next"). A frame of its own (KT13).
+#[inline(never)]
+fn next_region_start(space: &kcore::aspace::AddressSpace, va: u64) -> u64 {
+    space.region_at_or_after(va).map_or(0, |n| n.start)
+}
+
+/// `process_map_info`'s first section: the handle (INSPECT), `size`, and the record of the region at or after `a[1]` in the target (every word but the committed
+/// pages). The target's space is read, so the caller holds it (and runs `cow_sync` after, as `proc_call` does). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages were checked when it was mapped
+#[inline(never)]
+pub fn map_info_begin<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    a: &[u64; 6],
+    call: &mut MapInfoCall,
+) -> Result<(), Status> {
+    let PCtx {
+        objs, procs, me, ..
+    } = c;
+    let (vaddr, buf, size) = (a[1], a[2], a[3]);
+    let tpid = target_with(objs, procs, *me, a[0], Rights::INSPECT)?;
+    // (the record's size, before the pointer is looked at: "Versioned records")
+    if !(abi::map_info::MIN_BYTES..=abi::map_info::MAX_BYTES).contains(&size) {
+        return Err(Status::InvalidArgs);
+    }
+    let target = procs.get(&tpid).ok_or(Status::BadState)?;
+    let space = target.aspace.held_ref();
+    call.buf = buf;
+    call.size = size;
+    map_info_record(space, vaddr, call);
+    Ok(())
+}
+
+/// `map_info_begin`'s record of the region at or after `vaddr` in `space`, into `call` (nothing if there is none). A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages were checked when it was mapped
+#[inline(never)]
+fn map_info_record(space: &kcore::aspace::AddressSpace, vaddr: u64, call: &mut MapInfoCall) {
+    let Some(r) = space.region_at_or_after(vaddr) else {
+        return;
+    };
+    let len = r.pages * 4096;
+    let bits = |p: Perms| u64::from(p.read) | u64::from(p.write) << 1 | u64::from(p.exec) << 2;
+    call.next = next_region_start(space, r.start + len);
+    let m = &mut call.record;
+    (m.base, m.length) = (r.start, len);
+    (m.perms, m.max_perms) = (bits(r.perms), bits(r.max_perms));
+    (m.vmo_koid, m.vmo_offset) = (r.koid, r.vmo_page * 4096);
+    if space.region_is_large(r.start) {
+        m.flags |= abi::map_info_flags::LARGE;
+    }
+    if m.perms == 0 {
+        m.flags |= abi::map_info_flags::GUARD;
+    }
+    // (the committed pages are the record's last word: a caller whose buffer stops before it, `size` of 56 or less, is not given it, and the call counts
+    // nothing: the C library's walk of its regions for `fork` asks for six words and pays for none of this)
+    (call.vmo, call.at, call.end) = (r.vmo, r.vmo_page, r.vmo_page + r.pages);
+    if call.size <= abi::info::MapInfo::BYTES as u64 - 8 {
+        call.at = call.end;
+    }
+}
+
+/// One slice of the count of committed pages: at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index (under the VMO family's lock alone), added to
+/// the record. Whether the count is done. The VMO may have been freed since the last slice (its mapping was unmapped meanwhile): its id is never valid again
+/// (CNT1), and the count ends with what it had. A frame of its own (KT13).
+#[inline(never)]
+pub fn map_info_count<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    call: &mut MapInfoCall,
+) -> bool {
+    if call.at >= call.end {
+        return true;
+    }
+    let f = c.mem.fam(call.vmo);
+    match f
+        .vmos
+        .committed_slice(call.vmo, (call.at, call.end), MAP_INFO_SLICE_LEAVES)
+    {
+        Some((n, next)) => {
+            call.record.committed_pages = call.record.committed_pages.saturating_add(n);
+            call.at = next;
+        }
+        None => call.at = call.end,
+    }
+    call.at >= call.end
+}
+
+/// The last section: the record's first `min(size, 64)` bytes are written to the caller's buffer, and the call answers the base of the next mapping and the bytes
+/// written. A bad buffer is INVALID_ARGS and changes nothing. A frame of its own (KT13).
+#[inline(never)]
+pub fn map_info_finish<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    call: &MapInfoCall,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let PCtx { procs, mem, me, .. } = c;
+    let bytes = call.record.to_bytes();
+    let n = bytes.len().min(call.size as usize);
+    let out = bytes.get(..n).ok_or(Status::InvalidArgs)?;
+    let caller = procs.get_mut(me).ok_or(Status::BadState)?;
+    kcore::usercopy::copy_to_user_in(caller.aspace.held_mut(), mem, call.buf, out)
+        .map_err(|_| Status::InvalidArgs)?;
+    Ok((Some(call.next), Some(n as u64)))
+}
+
+/// `proc_call`'s `nr::PROCESS_MAP_INFO` without a switch point between the slices (the host tests'; the kernel runs the sections apart, with one between). A frame of
+/// its own (KT13).
 #[inline(never)]
 fn process_map_info<M: PhysMem, X: Machine>(
+    a: &[u64; 6],
+    c: &mut PCtx<'_, M, X>,
+) -> Result<(Option<u64>, Option<u64>), Status> {
+    let mut call = MapInfoCall::default();
+    map_info_begin(c, a, &mut call)?;
+    while !map_info_count(c, &mut call) {}
+    map_info_finish(c, &call)
+}
+
+/// `proc_call`'s `nr::PROCESS_SYNC_ICACHE(process, vaddr, length)` (T208; a frame of its own: KT13): the caller wrote code through one mapping and will run it through another;
+/// every hart that ran the target's space fences its instruction fetches (`Machine::icache_sync_space`). Rights: MAP_INTO (the right that lets the caller make
+/// memory of the target executable: AC2). Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED; BAD_STATE (the process has ended); INVALID_ARGS (`length` 0, or the
+/// range not inside the user half). The range need not be mapped (the fence is the hart's, not the page's) and is not changed: constant work.
+#[inline(never)]
+fn process_sync_icache<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut PCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let PCtx {
         objs,
         procs,
-        mem,
+        machine,
         me,
         ..
     } = c;
-    let me = *me;
-    let (vaddr, buf) = (a[1], a[2]);
-    let tpid = target_with(objs, procs, me, a[0], Rights::INSPECT)?;
+    let tpid = map_target(objs, procs, *me, a[0])?;
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    let mut bytes = [0u8; 48];
-    let next = map_record(target.aspace.held_ref(), vaddr, &mut bytes);
-    let caller = procs.get_mut(&me).ok_or(Status::BadState)?;
-    kcore::usercopy::copy_to_user_in(caller.aspace.held_mut(), mem, buf, &bytes)
-        .map_err(|_| Status::InvalidArgs)?;
-    Ok((Some(next), None))
-}
-
-/// `process_map_info`'s record of the region at or after `vaddr` in `aspace` (none: a zeroed record), as six little-endian words in `bytes`
-/// (no allocation: `concat` would make a vector, which cannot fail here, T177); and the start of the region after it (0: none). A frame of its
-/// own (KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages were checked when it was mapped
-#[inline(never)]
-fn map_record(aspace: &AddressSpace, vaddr: u64, bytes: &mut [u8; 48]) -> u64 {
-    let bits = |p: Perms| u64::from(p.read) | u64::from(p.write) << 1 | u64::from(p.exec) << 2;
-    let (record, next) = match aspace.region_at_or_after(vaddr) {
-        Some(r) => {
-            let len = r.pages * 4096;
-            let next = aspace
-                .region_at_or_after(r.start + len)
-                .map_or(0, |n| n.start);
-            (
-                [
-                    r.start,
-                    len,
-                    bits(r.perms),
-                    bits(r.max_perms),
-                    r.vmo,
-                    r.vmo_page * 4096,
-                ],
-                next,
-            )
-        }
-        None => ([0; 6], 0),
-    };
-    for (out, w) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(record.iter()) {
-        *out = w.to_le_bytes();
+    if target.exit_code.is_some() || target.killed.is_some() {
+        return Err(Status::BadState);
     }
-    next
+    if !in_user_range(a[1], a[2]) {
+        return Err(Status::InvalidArgs);
+    }
+    machine.icache_sync_space(&target.aspace);
+    Ok((None, None))
 }
 
 /// `proc_call`'s `nr::MEMORY_PRESSURE_CREATE` (T320, OD236 (4); a frame of its own: KT13): a memory-pressure object at the level the machine is at now, for a

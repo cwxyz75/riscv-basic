@@ -44,14 +44,15 @@ pub use lifecycle::{
 };
 pub use proc::{
     call_holds_caller_space_only, call_holds_no_space, cow_sync, lib_map, lib_unmap,
-    place_anywhere, proc_call, proc_call_prebuilt, process_protect_begin, process_protect_end,
-    process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
-    process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
-    process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
-    vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
-    LibRange, LibSeg, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
-    RangeCall, ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, REPLACE_RESTARTS,
-    TABLE_CHUNK_PAGES,
+    map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call, proc_call_prebuilt,
+    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
+    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
+    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
+    tables_prepare, tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish,
+    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine,
+    MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
+    REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
 pub use thread::{

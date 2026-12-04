@@ -823,6 +823,10 @@ fn start_rest<M: PhysMem>(
             return Err(e);
         }
     };
+    // (T208: the region the first thread's stack pointer ends is the main stack; ANYWHERE keeps its gap from it, whichever arena the spawner put it in)
+    if let Some(p) = us.procs.get_mut(&tpid) {
+        p.aspace.held_mut().note_main_stack(a[2]);
+    }
     Ok(start_register(
         us,
         mem.jobs(),

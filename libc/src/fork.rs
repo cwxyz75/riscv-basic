@@ -205,8 +205,9 @@ fn regions(me: u64, out: &mut Vec<Region>) -> Result<(), c_int> {
     };
     let mut at = 0u64;
     loop {
-        let mut rec = [0u64; 6];
-        let r = sys::process_map_info(me, at, rec.as_mut_ptr());
+        // (the layout only: six words, so the kernel counts no committed pages, T208)
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info_raw(me, at, rec.as_mut_ptr() as usize, 48);
         if r.status != 0 {
             return Err(mem_errno(r.status));
         }

@@ -1178,6 +1178,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "thread_interrupt"
         | "thread_set_sched"
         | "process_map_info"
+        | "process_sync_icache"
         | "process_clone_region"
         | "process_clone_handles"
         | "thread_suspend"

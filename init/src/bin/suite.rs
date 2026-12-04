@@ -44,8 +44,8 @@ fn ok(r: Ret, what: &str) -> Result<Ret, Detail> {
 fn my_stack_top() -> usize {
     let local = 0u8;
     let me = sys::process_self().a1 as u64;
-    let mut rec = [0u64; 6];
-    let _ = sys::process_map_info(me, core::ptr::addr_of!(local) as u64, rec.as_mut_ptr());
+    let mut rec = [0u64; 8];
+    let _ = sys::process_map_info(me, core::ptr::addr_of!(local) as u64, &mut rec);
     (rec[0] + rec[1]) as usize
 }
 
@@ -53,14 +53,14 @@ fn my_stack_top() -> usize {
 fn print_mappings(process: u64, lo: u64, hi: u64) {
     let mut at = lo;
     for _ in 0..4096 {
-        let mut rec = [0u64; 6];
-        let r = sys::process_map_info(process, at, rec.as_mut_ptr());
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(process, at, &mut rec);
         if r.status != 0 || rec[1] == 0 || rec[0] >= hi {
             break;
         }
         if rec[0] + rec[1] > lo {
             println!(
-                "  mapping {:#x}..{:#x} ({} pages) perms {:#b} vmo {} offset {:#x}",
+                "  mapping {:#x}..{:#x} ({} pages) perms {:#b} vmo koid {} offset {:#x}",
                 rec[0],
                 rec[0] + rec[1],
                 rec[1] / 4096,
@@ -4574,12 +4574,8 @@ fn programs_are_placed_at_random() -> Outcome {
             let mut at = 0u64;
             let (mut text, mut stack) = (0u64, 0u64);
             for _ in 0..64 {
-                let mut rec = [0u64; 6];
-                let next = ok(
-                    sys::process_map_info(proc, at, rec.as_mut_ptr()),
-                    "map_info",
-                )?
-                .a1 as u64;
+                let mut rec = [0u64; 8];
+                let next = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?.a1 as u64;
                 if rec[2] & 0b100 != 0 {
                     text = rec[0];
                 } else if rec[1] == 64 * 4096 && rec[2] & 0b010 != 0 {
@@ -4698,8 +4694,8 @@ fn the_system_library_is_in_every_process() -> Outcome {
     let (mut text, mut data) = (None, None);
     let mut at = 0u64;
     for _ in 0..4096 {
-        let mut rec = [0u64; 6];
-        let next = ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?.a1 as u64;
+        let mut rec = [0u64; 8];
+        let next = ok(sys::process_map_info(me, at, &mut rec), "map_info")?.a1 as u64;
         if rec[0] == base as u64 {
             text = Some(rec);
         } else if rec[0] > base as u64 && rec[0] < base as u64 + 0x10000 && rec[1] == 4096 {
@@ -4733,12 +4729,8 @@ fn the_system_library_is_in_every_process() -> Outcome {
         let mut at = 0u64;
         let mut small = (0u64, u64::MAX);
         for _ in 0..4096 {
-            let mut rec = [0u64; 6];
-            let next = ok(
-                sys::process_map_info(p, at, rec.as_mut_ptr()),
-                "child map_info",
-            )?
-            .a1 as u64;
+            let mut rec = [0u64; 8];
+            let next = ok(sys::process_map_info(p, at, &mut rec), "child map_info")?.a1 as u64;
             // (the library's text: the smallest executable mapping)
             if rec[2] & 0b100 != 0 && rec[1] < small.1 {
                 small = (rec[0], rec[1]);
@@ -8895,6 +8887,309 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     Ok(())
 }
 
+/// T208: `process_map_info`'s record from user mode: the koid of the VMO object (HANDLE_BASIC's, not a store id), the flags (a guard), the committed pages before
+/// and after a touch and a decommit, the prefix a short buffer gets, the sizes that are refused, and the next base.
+fn process_map_info_reports_koid_flags_committed() -> Outcome {
+    use rt::abi::info::MapInfo;
+    let me = me()?;
+    let v = vmo(8)?;
+    let koid = sys::koids(v).a1 as u64;
+    ensure!(koid != 0, "the VMO has a koid");
+    let a = ok(
+        sys::process_map_anywhere(me, v, 0, 8 * 4096, PF_R | PF_W),
+        "ANYWHERE",
+    )?
+    .a1 as u64;
+    let info = |at: u64| -> Result<(MapInfo, u64), Detail> {
+        let mut rec = [0u64; 8];
+        let r = ok(sys::process_map_info(me, at, &mut rec), "map_info")?;
+        ensure_eq!(r.a2 as u64, 64, "the whole record is written");
+        Ok((MapInfo::from_words(&rec), r.a1 as u64))
+    };
+    let (i, _) = info(a)?;
+    ensure_eq!(
+        (i.base, i.length, i.perms, i.max_perms, i.vmo_offset),
+        (a, 8 * 4096, 0b011, 0b111, 0),
+        "the mapping"
+    );
+    ensure_eq!(i.vmo_koid, koid, "the koid of the VMO's object");
+    ensure_eq!(
+        (i.flags, i.committed_pages),
+        (0, 0),
+        "no flag, nothing committed"
+    );
+    // SAFETY: the pages are mapped read-write; each store commits its page.
+    unsafe {
+        core::ptr::write_volatile((a + 4096) as *mut u8, 1);
+        core::ptr::write_volatile((a + 5 * 4096) as *mut u8, 1);
+    }
+    ensure_eq!(info(a)?.0.committed_pages, 2, "two pages touched");
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, 2 * 4096)),
+        Some(S::Ok),
+        "decommit the first two pages"
+    );
+    ensure_eq!(info(a)?.0.committed_pages, 1, "one page left");
+    // a guard: protected with none, it is a region of its own with the flag; the pieces keep the koid
+    ensure_eq!(
+        st(sys::process_protect(me, a + 2 * 4096, 2 * 4096, 0)),
+        Some(S::Ok),
+        "protect two pages with none"
+    );
+    let (lo, n1) = info(a)?;
+    let (g, n2) = info(n1)?;
+    ensure_eq!(
+        (lo.flags, g.flags, g.perms, g.vmo_koid, g.vmo_offset),
+        (0, rt::abi::map_info_flags::GUARD, 0, koid, 2 * 4096),
+        "the guard"
+    );
+    ensure_eq!(n2, a + 4 * 4096, "the next mapping is the rest");
+    // the sizes: a prefix of the record, one word to a page; the bytes after it are the caller's
+    let mut buf = [0xa5u8; 4096];
+    let (words, bytes) = (buf.as_mut_ptr() as usize, buf.len());
+    for size in [8usize, 12, 48, 56, 63, 64, 65, 4096] {
+        buf.fill(0xa5);
+        let r = ok(
+            sys::process_map_info_raw(me, a, words, size),
+            "map_info with a size",
+        )?;
+        let n = size.min(64);
+        ensure_eq!(r.a2, n, "bytes written for a size of {size}");
+        ensure!(buf[..8] == a.to_le_bytes(), "the base, first");
+        ensure!(
+            buf[n..bytes].iter().all(|&b| b == 0xa5),
+            "past the prefix is the caller's"
+        );
+    }
+    for size in [0usize, 7, 4097, 1 << 20] {
+        ensure_eq!(
+            st(sys::process_map_info_raw(me, a, words, size)),
+            Some(S::InvalidArgs),
+            "a size of {size} is refused"
+        );
+    }
+    ensure_eq!(
+        st(sys::process_map_info_raw(me, a, 8, 64)),
+        Some(S::InvalidArgs),
+        "a bad buffer"
+    );
+    // handles
+    ensure_eq!(
+        st(sys::process_map_info_raw(0xdead_beef, a, words, 64)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::process_map_info_raw(v, a, words, 64)),
+        Some(S::WrongType),
+        "a VMO is not a process"
+    );
+    let blind = weaker(me, Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::process_map_info_raw(blind, a, words, 64)),
+        Some(S::AccessDenied),
+        "no INSPECT"
+    );
+    sys::handle_close(blind);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, a, 8 * 4096)),
+        Some(S::Ok),
+        "unmap"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// The runner of `code_written_through_one_mapping_runs_through_another_after_the_icache_call`: a thread, on whatever hart, that runs the code at `ICACHE_CODE` each
+/// time `ICACHE_ROUND` moves on, and leaves the result in `ICACHE_RESULT`.
+static ICACHE_CODE: AtomicU64 = AtomicU64::new(0);
+static ICACHE_ROUND: AtomicU64 = AtomicU64::new(0);
+static ICACHE_RESULT: AtomicU64 = AtomicU64::new(0);
+static ICACHE_QUIT: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn icache_runner(_arg: u64, _tid: u64) -> ! {
+    let mut seen = 0;
+    while ICACHE_QUIT.load(Ordering::Acquire) == 0 {
+        let round = ICACHE_ROUND.load(Ordering::Acquire);
+        if round != seen {
+            seen = round;
+            // SAFETY: the main thread mapped the page executable, wrote `addi a0, zero, round; ret` through another mapping and called `process_sync_icache` before
+            // it moved the round on: the call is what makes this hart's fetch see it. There is no `fence.i` here.
+            let got = unsafe {
+                let f: extern "C" fn() -> u64 =
+                    core::mem::transmute(ICACHE_CODE.load(Ordering::Acquire) as usize);
+                f()
+            };
+            ICACHE_RESULT.store(got << 32 | round, Ordering::Release);
+        }
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// T208, KERNEL-V1-SPEC 3.5 (the amendment of 2026-12-03, item 6), INVARIANTS M2: code written through one mapping and run through another is run only after
+/// `process_sync_icache`. A VMO is mapped writable at one address and executable at another (M2 holds per mapping, not per frame); a program writes
+/// `addi a0, zero, N ; ret` through the first, calls `process_sync_icache` on the second's range, and runs it, on this thread and on a thread that is (at two or more
+/// harts) on another hart. The code is rewritten and run again for several N. The call's arguments are checked too: the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED
+/// for a handle without MAP_INTO, BAD_STATE for a process that has ended) and the range (INVALID_ARGS).
+///
+/// **The negative control cannot fail on QEMU.** A run that leaves the call out would, on hardware with a separate instruction cache (the cache keeps the old
+/// instructions until `fence.i`), run the old code sometimes; QEMU's translator notices a store to a page it has translated code from and drops the translation,
+/// so a run without the call always sees the new code, and a test that required the stale result would fail on the machine that is not wrong (the same as the
+/// instruction-cache synchronisation of a fault, PL7, and `a_jit_style_program...`: "invisible on QEMU; correct on hardware by review"). What the call does is
+/// shown where it can be: `ksys/tests/proc_calls.rs` (`process_sync_icache_fences_the_harts_that_ran_the_space...` asks the machine for exactly the harts that ran
+/// the space, and fails when the call asks for none) and the counter `debug_stat` 111 here (the call counts as one synchronisation, however long the range).
+fn code_written_through_one_mapping_runs_through_another_after_the_icache_call() -> Outcome {
+    let me = me()?;
+    let v = vmo(1)?;
+    let w = ok(
+        sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W),
+        "the writable view",
+    )?
+    .a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_X),
+        "the executable view",
+    )?
+    .a1 as u64;
+    ensure!(w != x, "two views of the VMO at two addresses");
+    ICACHE_CODE.store(x, Ordering::Release);
+    ICACHE_ROUND.store(0, Ordering::Release);
+    ICACHE_QUIT.store(0, Ordering::Release);
+    let t = ok(
+        sys::thread_spawn(me, &spawn_rec(icache_runner)),
+        "the runner thread",
+    )?
+    .a1 as u64;
+    let before = sys::debug_stat(111);
+    let r = (|| -> Outcome {
+        for round in 1..=12u64 {
+            // addi a0, zero, round ; ret
+            let code: [u32; 2] = [(round as u32) << 20 | 0x0000_0513, 0x0000_8067];
+            // SAFETY: the page is mapped read-write at `w`.
+            unsafe {
+                core::ptr::write_volatile(w as *mut u32, code[0]);
+                core::ptr::write_volatile((w + 4) as *mut u32, code[1]);
+            }
+            ensure_eq!(
+                st(sys::process_sync_icache(me, x, 8)),
+                Some(S::Ok),
+                "the call, after the writes"
+            );
+            // SAFETY: the page at `x` is executable and holds the two instructions just written; the call synchronised this hart's fetch.
+            let got = unsafe {
+                let f: extern "C" fn() -> u64 = core::mem::transmute(x as usize);
+                f()
+            };
+            ensure_eq!(
+                got,
+                round,
+                "the code written through the other mapping ran (round {round})"
+            );
+            ICACHE_ROUND.store(round, Ordering::Release);
+            let end = sys::clock_get() + SLOW_MS;
+            while ICACHE_RESULT.load(Ordering::Acquire) & 0xffff_ffff != round {
+                ensure!(
+                    sys::clock_get() < end,
+                    "the runner thread ran the new code (round {round})"
+                );
+                core::hint::spin_loop();
+            }
+            ensure_eq!(
+                ICACHE_RESULT.load(Ordering::Acquire) >> 32,
+                round,
+                "the other thread, on its hart, ran the new code (round {round})"
+            );
+        }
+        ensure!(
+            sys::debug_stat(111) >= before + 12,
+            "each call counts as a synchronisation of the instruction stream"
+        );
+        Ok(())
+    })();
+    ICACHE_QUIT.store(1, Ordering::Release);
+    let _ = sys::object_wait(t, 1 << 3, sys::clock_get() + SLOW_MS);
+    sys::handle_close(t);
+    r?;
+    ensure_eq!(
+        st(sys::process_unmap_range(me, w, 4096)),
+        Some(S::Ok),
+        "unmap the writable view"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, x, 4096)),
+        Some(S::Ok),
+        "unmap the executable view"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T208: the errors of `process_sync_icache`, in order: the handle, then the process, then the range.
+fn process_sync_icache_errors() -> Outcome {
+    let me = me()?;
+    ensure_eq!(
+        st(sys::process_sync_icache(0xdead_beef, 0x1000, 4096)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    let v = vmo(1)?;
+    ensure_eq!(
+        st(sys::process_sync_icache(v, 0x1000, 4096)),
+        Some(S::WrongType),
+        "a VMO is not a process"
+    );
+    let weak = weaker(me, Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
+    ensure_eq!(
+        st(sys::process_sync_icache(weak, 0x1000, 4096)),
+        Some(S::AccessDenied),
+        "no MAP_INTO"
+    );
+    sys::handle_close(weak);
+    // a range: any alignment, mapped or not, in the user half
+    for (what, at, len) in [
+        ("a page nothing maps", 0x1000u64, 4096u64),
+        ("one byte", 0x1234, 1),
+        ("unaligned", 0x1001, 4097),
+    ] {
+        ensure_eq!(
+            st(sys::process_sync_icache(me, at, len)),
+            Some(S::Ok),
+            "{what}"
+        );
+    }
+    for (what, at, len) in [
+        ("empty", 0x1000u64, 0u64),
+        ("below the user range", 0, 4096),
+        ("the kernel half", 0xffff_ffc0_0000_0000, 4096),
+        ("past the top", rt::abi::user::TOP - 4096, 8192),
+        ("wrapping", u64::MAX - 4095, 8192),
+        ("a length that wraps", 0x1000, u64::MAX),
+    ] {
+        ensure_eq!(
+            st(sys::process_sync_icache(me, at, len)),
+            Some(S::InvalidArgs),
+            "{what}"
+        );
+    }
+    // a process that has ended
+    let p = proc_create()?;
+    ensure_eq!(
+        st(sys::process_sync_icache(p, 0x1000, 4096)),
+        Some(S::Ok),
+        "a process not yet started"
+    );
+    ensure_eq!(st(sys::process_kill(p, 1)), Some(S::Ok), "kill it");
+    ensure_eq!(
+        st(sys::process_sync_icache(p, 0x1000, 4096)),
+        Some(S::BadState),
+        "a process that has ended"
+    );
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// MM7: ranges, protect and info from user mode: the "map twice the size and trim" idiom, ANYWHERE, a JIT-style flip from writable to
 /// executable that then runs (and write with execute refused), the error rows, and `process_map_info`'s record.
 fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
@@ -8937,8 +9232,8 @@ fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
         core::ptr::write_volatile((a + 2 * 4096) as *mut u32, 0xabcd);
         core::ptr::write_volatile((a + 5 * 4096) as *mut u32, 0xef01);
     }
-    let mut rec = [0u64; 6];
-    let next = ok(sys::process_map_info(me, a, rec.as_mut_ptr()), "map_info")?.a1 as u64;
+    let mut rec = [0u64; 8];
+    let next = ok(sys::process_map_info(me, a, &mut rec), "map_info")?.a1 as u64;
     ensure_eq!(
         (rec[0], rec[1], rec[2], rec[5]),
         (a + 2 * 4096, 4 * 4096, 0b011, 2 * 4096),
@@ -12684,9 +12979,9 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         let mut n = 0u64;
         let mut at = 0u64;
         for _ in 0..256 {
-            let mut rec = [0u64; 6];
+            let mut rec = [0u64; 8];
             let next = ok(
-                sys::process_map_info(p, at, rec.as_mut_ptr()),
+                sys::process_map_info(p, at, &mut rec),
                 "the child's mappings",
             )?
             .a1 as u64;
@@ -12911,9 +13206,9 @@ fn child_entry(p: u64) -> Result<u64, Detail> {
     let mut at = 0u64;
     let mut best = (0u64, 0u64);
     for _ in 0..64 {
-        let mut rec = [0u64; 6];
+        let mut rec = [0u64; 8];
         let next = ok(
-            sys::process_map_info(p, at, rec.as_mut_ptr()),
+            sys::process_map_info(p, at, &mut rec),
             "the child's mappings",
         )?
         .a1 as u64;
@@ -33309,8 +33604,8 @@ fn prot_none_is_a_guard_page() -> Outcome {
         Some(S::Ok),
         "map with no permissions"
     );
-    let mut rec = [0u64; 6];
-    ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?;
+    let mut rec = [0u64; 8];
+    ok(sys::process_map_info(me, at, &mut rec), "map_info")?;
     ensure_eq!((rec[0], rec[2]), (at, 0), "a region with no permissions");
     GUARD_AT.store(at, Ordering::SeqCst);
     let ch = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
@@ -33750,11 +34045,8 @@ extern "C" fn split_stack_probe(me: u64, _tid: u64) -> ! {
     let sp: u64;
     // SAFETY: reads one register.
     unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
-    let mut rec = [0u64; 6];
-    if sys::process_map_info(me, sp, rec.as_mut_ptr()).status == 0
-        && rec[0] <= sp
-        && sp < rec[0] + rec[1]
-    {
+    let mut rec = [0u64; 8];
+    if sys::process_map_info(me, sp, &mut rec).status == 0 && rec[0] <= sp && sp < rec[0] + rec[1] {
         SPLIT_STACK[0].store(rec[0], Ordering::SeqCst);
         SPLIT_STACK[1].store(rec[1], Ordering::SeqCst);
         if sys::process_protect(me, rec[0], 4096, 0).status == 0 {
@@ -33797,8 +34089,8 @@ fn a_split_thread_stack_is_freed() -> Outcome {
     // (the stack goes with the thread's teardown, which may finish a moment after TERMINATED: poll)
     let mut left = 0u64;
     for _ in 0..100 {
-        let mut rec = [0u64; 6];
-        ok(sys::process_map_info(me, lo, rec.as_mut_ptr()), "map_info")?;
+        let mut rec = [0u64; 8];
+        ok(sys::process_map_info(me, lo, &mut rec), "map_info")?;
         // (the region at or after `lo`: none of it may be in the stack's range)
         left = if rec[1] != 0 && rec[0] < lo + len {
             rec[0]
@@ -35379,9 +35671,9 @@ fn thread_spawn_into_another_process_provisions_the_stack_there() -> Outcome {
             && sp.is_multiple_of(16),
         "it starts on an aligned stack in the arena ({sp:#x})"
     );
-    let mut info = [0u64; 6];
+    let mut info = [0u64; 8];
     ok(
-        sys::process_map_info(p, sp - 16, info.as_mut_ptr()),
+        sys::process_map_info(p, sp - 16, &mut info),
         "the child's mapping under sp",
     )?;
     ensure!(
@@ -35430,9 +35722,9 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
             sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
             "its registers",
         )?;
-        let mut info = [0u64; 6];
+        let mut info = [0u64; 8];
         ok(
-            sys::process_map_info(me, regs[1] - 16, info.as_mut_ptr()),
+            sys::process_map_info(me, regs[1] - 16, &mut info),
             "its stack",
         )?;
         made.push((h, info[0], info[0] + info[1]));
@@ -35445,11 +35737,8 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
     );
     // nothing else is mapped in the big guard either
     for (lo, hi) in [(a_start - BIG, a_start), (a_end, a_end + BIG)] {
-        let mut info = [0u64; 6];
-        ok(
-            sys::process_map_info(me, lo, info.as_mut_ptr()),
-            "the guard",
-        )?;
+        let mut info = [0u64; 8];
+        ok(sys::process_map_info(me, lo, &mut info), "the guard")?;
         ensure!(
             info[1] == 0 || info[0] >= hi || info[0] + info[1] <= lo,
             "a mapping in the guard [{lo:#x}, {hi:#x}): {info:x?}"
@@ -35490,9 +35779,9 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
         Some(S::InvalidArgs),
         "unmap a page of a stack"
     );
-    let mut info = [0u64; 6];
+    let mut info = [0u64; 8];
     ok(
-        sys::process_map_info(me, a_start, info.as_mut_ptr()),
+        sys::process_map_info(me, a_start, &mut info),
         "the stack after",
     )?;
     ensure_eq!(
@@ -38050,6 +38339,18 @@ pub fn app_main() -> i32 {
         (
             "process_protect_and_range_unmap_from_user_mode",
             process_protect_and_range_unmap_from_user_mode,
+        ),
+        (
+            "process_map_info_reports_koid_flags_committed",
+            process_map_info_reports_koid_flags_committed,
+        ),
+        (
+            "code_written_through_one_mapping_runs_through_another_after_the_icache_call",
+            code_written_through_one_mapping_runs_through_another_after_the_icache_call,
+        ),
+        (
+            "process_sync_icache_errors",
+            process_sync_icache_errors,
         ),
         (
             "a_write_to_a_protected_page_ends_the_process",
