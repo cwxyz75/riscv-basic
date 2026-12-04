@@ -307,3 +307,22 @@ fn an_offline_hart_pulls_nothing() {
         "nothing was pulled onto the offline hart"
     );
 }
+
+/// OF2 (review finding 6): a CPU clock found at its alarm on a hart whose interrupt has not taken it yet is not lost when the hart goes offline: its hit is
+/// moved to an online hart (the thread that reached its deadline may be blocked, and no later charge would find it).
+#[test]
+fn a_cpu_hit_on_a_hart_that_goes_offline_moves_to_an_online_hart() {
+    let s = Sched2::new(2, FixedPrio::new);
+    s.adopt_current_on(0, attr(20), None).unwrap();
+    s.raise_cpu_hit(1); // (a charge on hart 1 found a clock at its alarm)
+    s.begin_offline(1).unwrap();
+    settle(&s, 2, &[false, true]);
+    assert!(
+        !s.take_cpu_hit(1),
+        "the offline hart keeps a hit nobody will take"
+    );
+    assert!(
+        s.take_cpu_hit(0),
+        "the hit was lost when its hart went offline"
+    );
+}
