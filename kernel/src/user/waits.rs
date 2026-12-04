@@ -649,7 +649,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     // (T335 C: not a pager's page but a walk's fence: sleep until a walk has ended, then try again)
     if need.pager == kcore::aspace::FENCE_PAGER {
         // (a killed thread gives up: `channel_call` stops taking its reply again; the kill ends the thread on its way out)
-        return if super::fence::wait(need.page) {
+        return if super::fence::wait(need) {
             Ok(())
         } else {
             Err(Status::BadState)
@@ -913,6 +913,14 @@ fn call_reply(call: &ksys::Call) -> Reply {
         // again, since a retry by the caller would send the request a second time
         if matches!(&r, Err((Status::Retry, _, _))) {
             if let Some(need) = irq::without(crate::vmofam::take_need) {
+                // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
+                let me = thread::current();
+                locked_state(|s| {
+                    if let Some(t) = s.thread_mut(me) {
+                        t.call = None;
+                    }
+                    thread::pi_revoke(me);
+                });
                 match pager_wait(need, true) {
                     Ok(()) => continue,
                     Err(e) => return Err((e, None, None)),

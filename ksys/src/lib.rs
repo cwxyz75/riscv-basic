@@ -32,6 +32,7 @@ mod proc;
 pub mod reclaim;
 mod spaces;
 pub use spaces::{call_spaces, spawn_target, start_target, Held, SpaceNeed, Spaces};
+pub mod fence;
 mod state;
 pub mod swap;
 mod thread;

@@ -442,7 +442,14 @@ fn range_start<M: PhysMem>(
     {
         Ok(true) => Ok(Some(RangeCall { id })),
         Ok(false) => Ok(None),
-        Err(e) => Err(range_status(e)),
+        Err(e) => {
+            // (a walk over the VMO's mappings refused it: the kernel waits for its end, lending the walker its priority, and makes the call again,
+            // OD284; nothing has changed)
+            if e == kcore::aspace::VmoError::Busy {
+                let _ = f.vmos.busy_for_call(id);
+            }
+            Err(range_status(e))
+        }
     }
 }
 
@@ -2071,7 +2078,7 @@ fn map_admit<M: PhysMem>(
         return Err(Status::BadState);
     }
     // (a stranger's mapping of pages being taken away would outlive the promise above: wait for the call to end)
-    if vmo_job != Some(target_job) && f.vmos.is_busy(vid) {
+    if vmo_job != Some(target_job) && f.vmos.busy_for_call(vid) {
         return Err(Status::Retry);
     }
     Ok(())
@@ -2569,7 +2576,7 @@ fn clone_v1<M: PhysMem>(
         // (V1, as `process_map`: a stranger's VMO must already be paid for, unless it is a pager's, and a read-only child is untracked: OD234)
         return Err(Status::BadState);
     }
-    if vmo_job != target_job && vmos.is_busy(vid) {
+    if vmo_job != target_job && mem.fam(vid).vmos.busy_for_call(vid) {
         return Err(Status::Retry);
     }
     Ok(vmo_job)

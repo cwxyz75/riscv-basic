@@ -160,6 +160,11 @@ impl Donations {
         Some(to)
     }
 
+    /// The threads lending to `tid` (its donors), in list order (a walk over a walker's donors at the walk's end: T335 C, OD284).
+    pub fn donors(&self, tid: Tid) -> impl Iterator<Item = Tid> + '_ {
+        self.ins(tid)
+    }
+
     pub fn eff(&self, tid: Tid) -> Option<Prio> {
         self.nodes.get(&tid).map(|n| n.eff)
     }

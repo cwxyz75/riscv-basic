@@ -6153,6 +6153,216 @@ fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     Ok(())
 }
 
+static INV_VMO: AtomicU64 = AtomicU64::new(0);
+static INV_AT: AtomicU64 = AtomicU64::new(0);
+static INV_STOP: AtomicU32 = AtomicU32::new(0);
+static INV_DONE: AtomicU64 = AtomicU64::new(0);
+static INV_START: AtomicU64 = AtomicU64::new(0);
+static INV_STORES: AtomicU64 = AtomicU64::new(0);
+static INV_LONGEST: AtomicU64 = AtomicU64::new(0);
+static INV_RELEASED: AtomicU64 = AtomicU64::new(0);
+/// The best effective priority main saw the walker run at while the faulter was held off.
+static INV_PEAK: AtomicU64 = AtomicU64::new(0);
+/// A `thread_set_sched` of the walker's or the faulter's that failed (its status), 0 if none.
+static INV_SCHED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// `thread_set_sched` of the calling thread, a failure kept in `INV_SCHED_BAD`.
+fn inv_set_sched(priority: u8) {
+    let st = sys::thread_set_sched(0, priority, 0).status;
+    if st != 0 {
+        INV_SCHED_BAD.store(st as u64, Ordering::SeqCst);
+    }
+}
+
+/// Sleep until `INV_START` (the faulter waits for the walker to be into its walk).
+fn inv_wait_start() {
+    let start = INV_START.load(Ordering::SeqCst);
+    while sys::clock_get() < start {
+        let _ = nap(start.saturating_sub(sys::clock_get()).max(1));
+    }
+}
+
+/// The walker: at priority 5, a SNAPSHOT of `INV_VMO` (whose walk over its mappers is long), then the time it returned.
+extern "C" fn inv_walker(_: usize) -> ! {
+    inv_set_sched(5);
+    let r = sys::vmo_create_child(
+        INV_VMO.load(Ordering::SeqCst),
+        0,
+        4096,
+        0,
+        rt::abi::child_flags::SNAPSHOT,
+    );
+    INV_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
+    if r.status == 0 {
+        sys::handle_close(r.a1 as u64);
+    }
+    sys::thread_exit(0)
+}
+
+/// Stores at priority 30 into the walked VMO's page, mapped here, from `INV_START` until one is held off and goes through (the walk has ended).
+extern "C" fn inv_faulter(_: usize) -> ! {
+    inv_set_sched(30);
+    inv_wait_start();
+    let at = INV_AT.load(Ordering::SeqCst) as *mut u64;
+    let mut n = 0u64;
+    let until = INV_START.load(Ordering::SeqCst) + 5000;
+    while INV_STOP.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        n += 1;
+        let t0 = sys::clock_get();
+        let walking = INV_DONE.load(Ordering::SeqCst) == 0;
+        // SAFETY: the test mapped the page read-write here and unmaps it only after this thread ended.
+        unsafe { core::ptr::write_volatile(at, n) };
+        let t1 = sys::clock_get();
+        INV_LONGEST.fetch_max(t1 - t0, Ordering::SeqCst);
+        INV_STORES.store(n, Ordering::SeqCst);
+        // (held at least 5 ms while the walker had not returned: the fence, not a pause of the host. Stop here, so that on one hart this thread does
+        // not keep the walker from finishing its call)
+        if walking && t1 - t0 >= 5 {
+            INV_RELEASED.store(t1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// One run of `a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker`: how long after the busy threads started the held store went through,
+/// `None` when the faulter was never held off (the walk ended before the busy threads started, or had not reached this process).
+fn inv_run(hogs: &[FPeer], stop: u64) -> Result<Option<u64>, Detail> {
+    INV_SCHED_BAD.store(0, Ordering::SeqCst);
+    INV_STOP.store(0, Ordering::SeqCst);
+    INV_DONE.store(0, Ordering::SeqCst);
+    INV_STORES.store(0, Ordering::SeqCst);
+    INV_LONGEST.store(0, Ordering::SeqCst);
+    INV_RELEASED.store(0, Ordering::SeqCst);
+    // SAFETY: `stop` is the busy peers' stop word, mapped read-write here by the caller.
+    unsafe { core::ptr::write_volatile(stop as *mut u32, 0) };
+    // the busy threads (in processes of their own: a call of theirs is not one the walk over this process refuses) and the faulter sleep until
+    // `start`; the walker begins alone, at once
+    let start = sys::clock_get() + 40;
+    INV_START.store(start, Ordering::SeqCst);
+    for h in hogs {
+        h.send(b'H', 0, [0, 0, 20, start as u32, 3000])?;
+    }
+    // (a moment for the peers to take the command and go to sleep at 20 before the walk begins: their default priority may be below the walker's)
+    nap(5)?;
+    let faulter = new_thread(inv_faulter, 0)?;
+    let walker = new_thread(inv_walker, 0)?;
+    // (main, at 31, looks at the walker's effective priority every 2 ms until it ends: the lend itself, seen while the faulter is held off)
+    let (mut peak, deadline) = (0u64, sys::clock_get() + 20_000);
+    let mut ended = false;
+    while !ended && sys::clock_get() < deadline {
+        ended = sys::object_wait(walker, sig::TERMINATED, sys::clock_get() + 2).status == 0;
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        if !ended && sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status == 0 {
+            let at = rt::abi::info::ThreadInfo::from_bytes(&buf);
+            // (from the start, when the faulter begins to store, until its held store went through; nothing else here lends to the walker)
+            if INV_RELEASED.load(Ordering::SeqCst) == 0 && sys::clock_get() > start {
+                peak = peak.max(at.effective_priority);
+            }
+        }
+    }
+    INV_PEAK.store(peak, Ordering::SeqCst);
+    INV_STOP.store(1, Ordering::SeqCst);
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(stop as *mut u32, 1) };
+    for t in [faulter, walker] {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+    }
+    for h in hogs {
+        ensure_eq!(h.reply(10_000)?.0, 0, "a busy peer's thread_set_sched(20)");
+    }
+    ensure!(ended, "the walker never ended");
+    ensure_eq!(
+        INV_SCHED_BAD.load(Ordering::SeqCst),
+        0,
+        "the walker's and the faulter's thread_set_sched"
+    );
+    let released = INV_RELEASED.load(Ordering::SeqCst);
+    Ok((released > start).then(|| released - start))
+}
+
+/// T335 C (OD284): no unbounded priority inversion on the SNAPSHOT fence. A walker at priority 5 takes a SNAPSHOT of a VMO twelve other processes map
+/// whole, every page touched (each visit write-protects 8192 translations: a long walk). It starts alone (every other thread here sleeps), and this
+/// process, the lowest id, is visited first, so a store here faults from then on. Then one thread more than harts at 20, each in a peer process of its
+/// own (a call from this process the walk would refuse, and hold off until its end), keeps the harts busy and a thread at 30 stores to the VMO: the
+/// fence holds it off and it lends its priority to the walker, which runs over the busy threads and ends the walk long before they stop. (Without the
+/// lend the walker waits for the busy threads to end, three seconds after they start.)
+/// Main, at 31, also reads the walker's effective priority (the THREAD topic) every 2 ms while the faulter is held off, and must see 30: the lend
+/// itself, not only its effect on timing. A run in which the faulter was never held off (the walk ended first, on a fast host) proves nothing and is
+/// made again, three times at most; every `thread_set_sched` the test makes is checked.
+fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome {
+    const PAGES: u64 = 8192;
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    let v = vmo(PAGES)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the first page here")?;
+    let mut peers = Vec::new();
+    for _ in 0..12 {
+        let peer = start_fpeer(v, 3)?;
+        ensure_eq!(
+            peer.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+            PAGES,
+            "a mapper touches every page"
+        );
+        peers.push(peer);
+    }
+    // (the busy threads: one more than harts, so every hart stays busy at 20 whatever the placement does, each a peer process mapping a page of
+    // their own whose first word stops them)
+    let hv = vmo(1)?;
+    let stop = map_anywhere(
+        me,
+        hv,
+        4096,
+        PF_R | PF_W,
+        "map the busy peers' stop word here",
+    )?;
+    let mut hogs = Vec::new();
+    for _ in 0..harts + 1 {
+        hogs.push(start_fpeer(hv, 3)?);
+    }
+    INV_VMO.store(v, Ordering::SeqCst);
+    INV_AT.store(at, Ordering::SeqCst);
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    let mut took = None;
+    for _ in 0..3 {
+        // SAFETY: mapped read-write above: this process's own writable translation, which the next walk takes away.
+        unsafe { core::ptr::write_volatile(at as *mut u64, 1) };
+        match inv_run(&hogs, stop) {
+            Ok(None) => continue,
+            run => {
+                took = Some(run.map(|r| r.unwrap_or(0)));
+                break;
+            }
+        }
+    }
+    let _ = sys::thread_set_sched(0, 10, 0);
+    for peer in peers.into_iter().chain(hogs) {
+        peer.end();
+    }
+    unmap_here(at);
+    unmap_here(stop);
+    sys::handle_close(v);
+    sys::handle_close(hv);
+    let took = took.ok_or_else(|| detail("in three runs the faulter was never held off: the walk ended before the busy threads started"))??;
+    let peak = INV_PEAK.load(Ordering::SeqCst);
+    println!("inversion: the walk ended {took} ms after the busy threads started; the walker seen at {peak}");
+    ensure!(
+        took < 1500,
+        "the walk ended {took} ms after the busy threads started: the walker was kept off its hart (no lend; the faulter stored {} times, its longest store {} ms)",
+        INV_STORES.load(Ordering::SeqCst),
+        INV_LONGEST.load(Ordering::SeqCst)
+    );
+    ensure!(
+        peak >= 30,
+        "the walker was seen at effective priority {peak} at best while the faulter at 30 was held off (no lend)"
+    );
+    Ok(())
+}
+
 /// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
 /// change, and its address. A RESERVE VMO's mapping costs its page tables only.
 const KW1_MAP_BYTES: u64 = 1 << 30;
@@ -39376,6 +39586,10 @@ pub fn app_main() -> i32 {
         (
             "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it",
             a_store_and_a_copy_during_a_snapshot_walk_wait_for_it,
+        ),
+        (
+            "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
+            a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
         ),
         (
             "process_map_takes_windows_in_slices",

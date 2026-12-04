@@ -52,6 +52,19 @@ pub struct UThread {
     pub interrupt: bool,
     /// Inside `cleanup_dead` (a per-thread recursion guard, T63).
     pub cleaning: bool,
+    /// The VMO whose walk (over its mappings) the thread is asleep on, held off by its fence (T335 C, OD284): set while the thread is on that walk's
+    /// list of sleepers (`fence_prev`/`fence_next`, intrusive: nothing is allocated) or woken and not yet left, lending its effective priority to the
+    /// walker (`crate::fence`).
+    pub fence: Option<u64>,
+    /// The walk's end has taken the thread off the list and woken it; it leaves its wait (`fence_leave`) as it runs again.
+    pub fence_woken: bool,
+    /// The thread's neighbours on its walk's list of sleepers.
+    pub fence_prev: Option<Tid>,
+    pub fence_next: Option<Tid>,
+    /// The thread lent when it joined (the graph did not refuse). Asleep, its only edge in the donation graph is that lend, to the walker it joined
+    /// under, so its leave takes back its edge, whichever walk's end woke it: a second walk of the same VMO can take the record over before the first
+    /// walk's end has woken its sleepers (`crate::fence::register`). (A flag, not the walker's id: the record is at the frame budget, KT13.)
+    pub fence_lent: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
     /// given back when the thread's record goes (`unregister_thread`).
     pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
@@ -103,6 +116,10 @@ pub struct UserState {
     /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
     /// writes is a field here, so nothing after the spawn can fail for want of memory).
     pub threads: kcore::fmap::FMap<Tid, UThread>,
+    /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
+    /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
+    /// woken.
+    pub walkers: crate::fence::Walkers,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
     pub kernel_cleaning: kcore::fmap::FSet<Tid>,
     /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
@@ -274,6 +291,7 @@ impl UserState {
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             threads: kcore::fmap::FMap::new(),
+            walkers: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
@@ -442,6 +460,15 @@ impl UserState {
     #[inline(never)]
     pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
         let mut t = self.threads.remove(&tid)?;
+        self.unregister_rest(tid, &mut t, jobs);
+        Some(t)
+    }
+
+    /// `unregister_thread`'s accounts of the record taken out (a frame of its own: KT13, the record is large).
+    #[inline(never)]
+    fn unregister_rest(&mut self, tid: Tid, t: &mut UThread, jobs: &mut kcore::job::Jobs) {
+        // (a thread that ends asleep on a walk leaves its list of sleepers whole, OD284)
+        crate::fence::forget((&mut self.threads, &mut self.walkers), t);
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.live_tids.remove(&tid);
         }
@@ -458,7 +485,6 @@ impl UserState {
         if t.pending_regs.is_some() {
             self.n_pending_regs = self.n_pending_regs.saturating_sub(1);
         }
-        Some(t)
     }
 
     /// Room, before a call changes anything, for one more thread record, one more `live_tids` entry of `pid` and one more start.
