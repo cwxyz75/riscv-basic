@@ -582,23 +582,33 @@ pub fn futex_pi_word_present<M: PhysMem>(
     })
 }
 
-/// The word of the **shared** PI futex `(vmo, offset)`, found in whichever process maps it writable and has its page present (the owner has died, and the
-/// word is a place in the VMO: any process that maps it names it). Nothing is allocated or faulted in. The caller holds every address space's lock
-/// (`SpaceNeed::Every`, until T335 slice D finds the word through the dying owner's own space).
-pub fn futex_pi_word_present_shared<M: PhysMem>(
+/// The word of the **shared** PI futex `(vmo, offset)` whose owner, a thread of process `pid`, has ended (T335 slice D, F5): found through `pid`'s own
+/// writable mapping of it with its page present (the caller holds `pid`'s space, and no other), or, when `pid` maps it no longer (it unmapped it before
+/// the end, or its space is being torn down), in the VMO itself: the page at `offset`, present and **owned by that VMO** (`Vmos::own_frame_for_write`,
+/// under the family's lock; a child made since the lock may have made the page inherited, and an inherited page is not written). `None`: neither, and
+/// the word is not poisoned (the waiters still get BAD_STATE from the record, and the next lock finds the owner gone and poisons it). Nothing is
+/// allocated or faulted in.
+pub fn futex_pi_word_of_owner<M: PhysMem>(
     spaces: &crate::Spaces,
-    mm: &kcore::Mm<M>,
-    vmo: u64,
-    offset: u64,
+    mem: &mut dyn MemAccess<M>,
+    pid: u64,
+    (vmo, offset): (u64, u64),
 ) -> Option<PiWord> {
-    spaces.each().find_map(|space| {
-        let addr = space.address_of_writable(vmo, offset)?;
-        let pa = kcore::usercopy::resolve_user_word_present(space, mm, addr)?;
-        Some(PiWord {
-            addr,
-            pa,
-            key: Key::shared(vmo, offset),
-        })
+    let key = Key::shared(vmo, offset);
+    if spaces.holds(pid) {
+        let space = spaces.get(pid);
+        let mapped = space.address_of_writable(vmo, offset).and_then(|addr| {
+            kcore::usercopy::resolve_user_word_present(space, mem.mm(), addr).map(|pa| (addr, pa))
+        });
+        if let Some((addr, pa)) = mapped {
+            return Some(PiWord { addr, pa, key });
+        }
+    }
+    let pfn = mem.fam(vmo).vmos.own_frame_for_write(vmo, offset / 4096)?;
+    Some(PiWord {
+        addr: 0,
+        pa: pfn.saturating_mul(4096) | (offset & 0xfff),
+        key,
     })
 }
 

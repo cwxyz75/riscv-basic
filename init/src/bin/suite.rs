@@ -32702,6 +32702,81 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
+/// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
+/// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
+/// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
+/// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
+/// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
+fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
+    if let Some(r) = pi_ids_do_not_fit() {
+        return r;
+    }
+    if job_use(root_job()?, R::Processors)?.0 < 2 {
+        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
+    }
+    let (v, base) = shared_page()?;
+    let w = (base + 256) as *const u32;
+    let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
+    // each peer's thread id: it takes the lock (the word is its id), the word is read, it lets go
+    let mut tids = [0u32; 2];
+    for (peer, tid) in [&p1, &p2].into_iter().zip(tids.iter_mut()) {
+        ensure_eq!(
+            peer.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+            0,
+            "a peer takes the lock"
+        );
+        *tid = peer.call(b'G', 0, [256, 0, 0, 0, 0])?.1;
+        ensure_eq!(
+            peer.call(b'U', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+            0,
+            "and lets it go"
+        );
+    }
+    ensure!(
+        tids[0] != 0 && tids[1] != 0 && tids[0] != tids[1],
+        "two owners"
+    );
+    // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
+    // a free word would be taken)
+    // SAFETY: the page is mapped here read-write.
+    unsafe { core::ptr::write_volatile(w as *mut u32, tids[0]) };
+    // (this thread at the top of the normal band, above the peers: the rewriter, woken by the command, does not take this thread's hart but an idle
+    // one, so the two run at once; the word can change under a call only then)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    p1.send(b'F', 0, [256, 0, tids[0], 3000, tids[1]])?;
+    let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
+    let until = sys::clock_get() + 2500;
+    while retries == 0 && sys::clock_get() < until {
+        polls += 1;
+        match st(sys::futex_lock_pi_flags(w, 0, FUTEX_SHARED)) {
+            Some(S::Retry) => retries += 1,
+            Some(S::TimedOut) => held += 1,
+            other => {
+                let _ = sys::thread_set_sched(0, 10, 0);
+                p1.end();
+                p2.end();
+                return Err(detail(&format!(
+                    "a poll of a lock whose owner keeps changing answered {other:?}"
+                )));
+            }
+        }
+    }
+    ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+    let flips = p1.reply(10_000)?.1;
+    p1.end();
+    p2.end();
+    unmap_here(base);
+    sys::handle_close(v);
+    ensure!(
+        retries > 0,
+        "no RETRY in {polls} polls ({held} found it held) while the word changed {flips} times"
+    );
+    Ok(())
+}
+
 /// SCHED-SMP-SPEC 4.5 (task 25): a real-time spinner on every hart does not hang the system. The job's budget (the root's: one whole window
 /// of CPU per 100 ms) is spent by the hogs within a fraction of each window and they are demoted to the top of the normal band until it ends, so
 /// a thread there (this one, at 31) keeps getting the CPU, and the real-time time the job is billed per window stays at its budget.
@@ -38586,6 +38661,10 @@ pub fn app_main() -> i32 {
         ("requeue_moves_waiters", requeue_moves_waiters),
         ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
         ("shared_pi_owner_death", shared_pi_owner_death),
+        (
+            "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
+            a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+        ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
         ("kill_a_futex_waiter", kill_a_futex_waiter),

@@ -554,19 +554,9 @@ struct Vmo {
     /// A chunked `decommit` or shrink is under way (T207 PR 3a): the pages from `.0` to `.1` are still to go. The VMO is refused to another such call,
     /// to a child, to a supply and to a foreign mapping until it ends (`Vmos::range_end`).
     busy: Option<(u64, u64)>,
-    /// The source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families' sections
-    /// with the family's lock let go between them, so a `commit` (the one call the supply's locks do not exclude) is refused (`Busy`) until
-    /// `supply_end`.
-    supplying: bool,
-    /// A SNAPSHOT of this VMO (or the child it made) is walking the source's mappings a space at a time to take their write permission away (T335
-    /// slice C, the SNAPSHOT fence): until the walk's last section a **write** that would give the VMO a page of its own (a copy, a takeover, a fresh
-    /// page) takes no frame and answers `FaultError::Fenced` (the faulting instruction or the call is tried again); reads are not held. Set on the
-    /// source and the child in the hold that attaches the child (`snapshot_fence`), cleared by `snapshot_unfence`. Another call that would change
-    /// the VMO's pages or its family meanwhile is refused `Busy` (RETRY).
-    snapshotting: bool,
-    /// A `pager_writeback_begin` of this pager's VMO is walking its mappings to take their write permission away (T335 slice C): another range call,
-    /// supply, writeback or reclaim of the VMO is refused `Busy` (RETRY) until the walk ends (`protect_end`). Faults are not held.
-    protecting: bool,
+    /// The walks over the VMO's mappings under way that hold other changes to it off (T335 slice C), as bits (one byte: a VMO's slot is held at its
+    /// size, KT13): `WALK_SUPPLYING`, `WALK_SNAPSHOT`, `WALK_PROTECT` (each one's comment says what it holds off).
+    walk: u8,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
     restore: Option<(u64, u64)>,
     /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
@@ -592,6 +582,20 @@ struct Vmo {
     /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
     name: Option<crate::fbox::FBox<crate::name::DisplayName>>,
 }
+
+/// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
+/// sections with the family's lock let go between them, so a `commit` is refused (`Busy`) until `supply_end`; and since T335 slice C the walk that
+/// takes its pages out of every space runs before the frames move, so from `supply_hold` on a fault on it is `FaultError::Fenced` (no page is mapped
+/// again before its frame moves).
+const WALK_SUPPLYING: u8 = 1;
+/// `Vmo::walk`: a SNAPSHOT of this VMO (or the child it made) is walking the source's mappings a space at a time to take their write permission away
+/// (T335 slice C, the SNAPSHOT fence): until the walk's last section a **write** that would give the VMO a page of its own (a copy, a takeover, a fresh
+/// page) takes no frame and answers `FaultError::Fenced` (the faulting instruction or the call is tried again); reads are not held. Set on the source
+/// and the child in the hold that attaches the child (`snapshot_fence`), cleared by `snapshot_unfence`.
+const WALK_SNAPSHOT: u8 = 2;
+/// `Vmo::walk`: a `pager_writeback_begin` of this pager's VMO is walking its mappings to take their write permission away (T335 slice C), until
+/// `protect_end`. Faults are not held.
+const WALK_PROTECT: u8 = 4;
 
 impl Vmo {
     /// Is the index of this VMO charged to its job (T249)? A device VMO is the kernel's own and never is.
@@ -2208,9 +2212,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
-            snapshotting: false,
-            protecting: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -2247,9 +2249,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
-            snapshotting: false,
-            protecting: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -3267,7 +3267,13 @@ impl Vmos {
     /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
     /// begin's)? A call that would change the VMO's pages, its family or its writeback state meanwhile is refused `Busy` (RETRY).
     fn walking(v: &Vmo) -> bool {
-        v.supplying || v.snapshotting || v.protecting
+        v.walk != 0
+    }
+
+    /// Is the VMO held by a range call (`busy`) or a walk (`walking`)? A frame of its own (KT13: the callers are near their budget).
+    #[inline(never)]
+    fn held_off(v: &Vmo) -> bool {
+        v.busy.is_some() || v.walk != 0
     }
 
     /// Is a walk over the mappings of VMO `id` under way (`walking`)?
@@ -3281,7 +3287,7 @@ impl Vmos {
     pub fn snapshot_fence(&mut self, source: u64, child: u64) {
         for id in [source, child] {
             if let Some(v) = Self::vmo_in(&mut self.slots, id) {
-                v.snapshotting = true;
+                v.walk |= WALK_SNAPSHOT;
             }
         }
     }
@@ -3291,31 +3297,31 @@ impl Vmos {
     pub fn snapshot_unfence(&mut self, source: u64, child: u64) {
         for id in [source, child] {
             if let Some(v) = Self::vmo_in(&mut self.slots, id) {
-                v.snapshotting = false;
+                v.walk &= !WALK_SNAPSHOT;
             }
         }
     }
 
     /// Is VMO `id` fenced by a SNAPSHOT walk under way?
     pub fn is_snapshotting(&self, id: u64) -> bool {
-        self.vmo(id).is_some_and(|v| v.snapshotting)
+        self.vmo(id).is_some_and(|v| v.walk & WALK_SNAPSHOT != 0)
     }
 
     /// A `pager_writeback_begin` of VMO `id` walks its mappings from here until `protect_end` (T335 slice C): another walk, range call, supply,
     /// writeback or reclaim of the VMO is refused `Busy` meanwhile. `Busy` when a walk is under way already, and nothing is changed.
     pub fn protect_begin(&mut self, id: u64) -> Result<(), VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-        if Self::walking(v) || v.busy.is_some() {
+        if Self::walking(v) {
             return Err(VmoError::Busy);
         }
-        v.protecting = true;
+        v.walk |= WALK_PROTECT;
         Ok(())
     }
 
     /// The end of the walk `protect_begin` started.
     pub fn protect_end(&mut self, id: u64) {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
-            v.protecting = false;
+            v.walk &= !WALK_PROTECT;
         }
     }
 
@@ -3337,7 +3343,7 @@ impl Vmos {
             return Err(VmoError::NotSuppliable);
         }
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-            v.supplying = true;
+            v.walk |= WALK_SUPPLYING;
         }
         Ok(())
     }
@@ -3353,7 +3359,7 @@ impl Vmos {
         count: u64,
     ) -> Result<(), VmoError> {
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
-        if s.busy.is_some() || !s.supplying {
+        if s.busy.is_some() || s.walk & WALK_SUPPLYING == 0 {
             return Err(VmoError::Busy);
         }
         let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
@@ -3381,7 +3387,7 @@ impl Vmos {
         self.supply_swap_ready(src, spage, count)?;
         self.supply_src_ready(mm, src, spage, count)?;
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-            v.supplying = true;
+            v.walk |= WALK_SUPPLYING;
         }
         Ok(())
     }
@@ -3389,7 +3395,7 @@ impl Vmos {
     /// The end of a supply `supply_begin` started (on every path).
     pub fn supply_end(&mut self, src: u64) {
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-            v.supplying = false;
+            v.walk &= !WALK_SUPPLYING;
         }
     }
 
@@ -3461,7 +3467,7 @@ impl Vmos {
         if d.pager.is_none() || d.kind != VmoKind::Plain {
             return (0, 0, Some(VmoError::NotSuppliable));
         }
-        if d.busy.is_some() || Self::walking(d) {
+        if Self::held_off(d) {
             return (0, 0, Some(VmoError::Busy));
         }
         match dpage.checked_add(frames.len() as u64) {
@@ -3906,9 +3912,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
-            snapshotting: false,
-            protecting: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -4374,6 +4378,16 @@ impl Vmos {
         if self.zero_frame(mm).is_ok() {
             self.zero_pinned = true;
         }
+    }
+
+    /// The frame of page `page` of VMO `id` when the VMO itself owns it (in its own index: not inherited, not out on swap, no walk over the VMO's
+    /// mappings under way), **taken as written**: the caller is about to write it through the kernel's map (a dead PI owner's word, F5, T335 slice D),
+    /// so a write-out of it to swap that is under way ends and a pager's page is dirty. `None`: the VMO does not own a frame there, and nothing changed.
+    pub fn own_frame_for_write(&mut self, id: u64, page: u64) -> Option<Pfn> {
+        let v = self.vmo(id).filter(|v| !v.hidden && !Self::walking(v))?;
+        let pfn = v.committed.get(page)?;
+        self.mark_written(id, page.saturating_mul(PAGE_SIZE), 1);
+        Some(pfn)
     }
 
     /// How many entries the copy log holds (a model test sees whether a store logged a copy).
@@ -5212,7 +5226,7 @@ impl Vmos {
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
         }
-        if vmo.supplying {
+        if vmo.walk & WALK_SUPPLYING != 0 {
             return Err(VmoError::Busy);
         }
         let end = first.checked_add(pages).ok_or(VmoError::OutOfRange)?;
@@ -5489,7 +5503,8 @@ impl Vmos {
 
     /// Is a chunked decommit or shrink of the VMO under way, or a walk over its mappings (a supply, a SNAPSHOT, a writeback's begin: T335 C)?
     pub fn is_busy(&self, id: u64) -> bool {
-        self.vmo(id).is_some_and(|v| v.busy.is_some() || Self::walking(v))
+        self.vmo(id)
+            .is_some_and(|v| v.busy.is_some() || Self::walking(v))
     }
 
     /// Start taking the pages `first .. end` from a plain VMO (a decommit), or, with `shrink_to`, change its size to that and take the tail
@@ -5532,7 +5547,7 @@ impl Vmos {
         } else if end > vmo.pages || first > end {
             return Err(VmoError::OutOfRange);
         }
-        if vmo.busy.is_some() || Self::walking(vmo) {
+        if Self::held_off(vmo) {
             return Err(VmoError::Busy);
         }
         let Some(v) = Self::vmo_in(&mut self.slots, id) else {
@@ -5985,6 +6000,9 @@ impl Vmos {
         may_take: bool,
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
+        if self.fenced(id, page, write) {
+            return Err(FaultError::Fenced);
+        }
         if let Some(r) = self.read_only_page(mm, id, page, write) {
             return r;
         }
@@ -5995,6 +6013,19 @@ impl Vmos {
             PageFound::Done(pfn, own) => Ok((pfn, own)),
             PageFound::Make(hit, inherits) => self.page_make(mm, jobs, id, page, hit, inherits),
         }
+    }
+
+    /// Does a walk over the mappings of VMO `id` hold this access to its page `page` off (T335 slice C, `FaultError::Fenced`)? The source of a supply
+    /// under way, whole (a page mapped again now would keep its frame from moving); and, while a SNAPSHOT of the VMO walks, a **write** to a page the VMO
+    /// does not own (the SNAPSHOT fence: a copy, a takeover or a fresh page waits for the walk that takes the write permission off the source's
+    /// mappings, since until then a space not yet visited may still store into the frame the child now shares, and a copy made here would not see that
+    /// store). A frame of its own (KT13).
+    #[inline(never)]
+    fn fenced(&self, id: u64, page: u64, write: bool) -> bool {
+        self.vmo(id).is_some_and(|v| {
+            v.walk & WALK_SUPPLYING != 0
+                || (write && v.walk & WALK_SNAPSHOT != 0 && v.committed.get(page).is_none())
+        })
     }
 
     /// The first half of `page_for`: the page as the family has it (`Done`: the frame to map, and whether the VMO owns it, or an inherited

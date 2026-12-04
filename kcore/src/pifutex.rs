@@ -61,6 +61,31 @@ pub enum Lock {
     /// The caller is queued and donating to the owner: block until the lock is handed over, a kill, an interrupt or the deadline. The effective
     /// priorities the donation moved went to the sink.
     Blocked,
+    /// The word names an owner the caller did not prepare for (`live` answered `Owner::Recheck`: a shared futex's lock holds the address space of the
+    /// owner it read before its locks, and a process rewrote the word since, T335 slice D). Nothing was changed: the caller starts again with this owner.
+    Recheck(Tid),
+}
+
+/// What the caller of `lock` knows of the thread a lock word names (`live`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A live thread that may own the lock: it is waited for (and lent a priority).
+    Live,
+    /// Not a live thread that may own it: the lock is poisoned (`OWNER_DIED`) and the call answers BAD_STATE.
+    Gone,
+    /// The caller cannot tell (it does not hold what it needs to ask: a shared futex's owner in a process whose address space it did not lock): `lock`
+    /// answers `Lock::Recheck` and changes nothing.
+    Recheck,
+}
+
+impl From<bool> for Owner {
+    fn from(live: bool) -> Owner {
+        if live {
+            Owner::Live
+        } else {
+            Owner::Gone
+        }
+    }
 }
 
 /// What `unlock` did.
@@ -181,16 +206,19 @@ impl PiFutexes {
     /// `still_waiting`/`cancel`; the priority changes of a `Blocked` and of a stale record's dissolution go to `sink` (and `drain_wake` names the
     /// waiters that were ended). `NoMemory` is reported before the word or anything else is changed.
     #[allow(clippy::too_many_arguments)] // the word, the graph, the key, the caller, its process's threads, whether to wait, and where the changes go
-    pub fn lock<W: Word>(
+    pub fn lock<W: Word, L>(
         &mut self,
         d: &mut Donations,
         w: &W,
         key: impl Into<Key>,
         me: Tid,
-        live: impl Fn(Tid) -> bool,
+        live: impl Fn(Tid) -> L,
         wait: bool,
         sink: Sink<'_>,
-    ) -> Result<Lock, PiError> {
+    ) -> Result<Lock, PiError>
+    where
+        L: Into<Owner>,
+    {
         let key = key.into();
         if !fits(me) {
             return Err(PiError::NoId);
@@ -211,10 +239,15 @@ impl PiFutexes {
             if owner == me {
                 return Err(PiError::BadState); // a relock would wait for itself
             }
-            if !live(owner) {
-                // the owner is gone and no one handed the lock over: poison it, as an owner that died with waiters would have
-                let _ = w.cas(v, (v | OWNER_DIED) & !WAITERS);
-                return Err(PiError::BadState);
+            match live(owner).into() {
+                Owner::Live => {}
+                Owner::Gone => {
+                    // the owner is gone and no one handed the lock over: poison it, as an owner that died with waiters would have
+                    let _ = w.cas(v, (v | OWNER_DIED) & !WAITERS);
+                    return Err(PiError::BadState);
+                }
+                // (an owner the caller cannot ask about: nothing is changed, the caller starts again with it)
+                Owner::Recheck => return Ok(Lock::Recheck(owner)),
             }
             if !wait {
                 return Ok(Lock::WouldBlock);

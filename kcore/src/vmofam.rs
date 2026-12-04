@@ -672,6 +672,28 @@ pub fn supply<M: PhysMem>(
     r
 }
 
+/// The last part of a supply whose source `Vmos::supply_hold` marked (T335 C: the source's mappings were taken out between the two, a space at a time):
+/// the source's pages are checked to be held by nothing but the source now, then they move as [`supply`] moves them, and the source's mark goes
+/// whatever happens. The pages supplied, or how many moved before the error.
+pub fn supply_held<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    count: u64,
+    (src, spage): (u64, u64),
+) -> Result<u64, (u64, VmoError)> {
+    let ready = {
+        let s = mem.fam(src);
+        s.vmos.supply_held_ready(s.mm, src, spage, count)
+    };
+    let r = match ready {
+        Ok(()) => supply_batches(mem, (dst, dpage), count, (src, spage)),
+        Err(e) => Err((0, e)),
+    };
+    let s = mem.fam(src);
+    s.vmos.supply_end(src);
+    r
+}
+
 /// Pages in one batch of [`supply`]: half a `RANGE_STEP`, so the batch's frames fit the stack budget of the frame that holds them (KT13).
 pub const SUPPLY_STEP: usize = RANGE_STEP / 2;
 

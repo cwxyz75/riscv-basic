@@ -1023,7 +1023,13 @@ impl W {
             None => {
                 if self.spaces[i]
                     .a
-                    .handle_fault(&mut self.mm, &mut self.vmos, &mut self.jobs, va, Access::Write)
+                    .handle_fault(
+                        &mut self.mm,
+                        &mut self.vmos,
+                        &mut self.jobs,
+                        va,
+                        Access::Write,
+                    )
                     .is_err()
                 {
                     return false;
@@ -1041,7 +1047,10 @@ impl W {
     /// What the translation of `va` in space `i` shows (the first word of its frame), `None` when there is none.
     fn shown(&self, i: usize, va: u64) -> Option<u64> {
         let t = self.spaces[i].a.table().translate(&self.mm, va)?;
-        Some(kcore::pagetable::PhysMem::read_u64(&self.mm.mem, t.pfn << 12))
+        Some(kcore::pagetable::PhysMem::read_u64(
+            &self.mm.mem,
+            t.pfn << 12,
+        ))
     }
 
     /// The spaces and addresses that map page `p` of VMO `vmo`.
@@ -1091,9 +1100,16 @@ impl W {
         let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
         a.set_owner_fresh(self.next_owner);
         self.next_owner += 1;
-        a.map_region(&mut self.vmos, BASE, 1, child, q, Perms::R).ok()?;
+        a.map_region(&mut self.vmos, BASE, 1, child, q, Perms::R)
+            .ok()?;
         let r = a
-            .handle_fault(&mut self.mm, &mut self.vmos, &mut self.jobs, BASE, Access::Read)
+            .handle_fault(
+                &mut self.mm,
+                &mut self.vmos,
+                &mut self.jobs,
+                BASE,
+                Access::Read,
+            )
             .ok()
             .and_then(|()| a.table().translate(&self.mm, BASE))
             .map(|t| kcore::pagetable::PhysMem::read_u64(&self.mm.mem, t.pfn << 12));

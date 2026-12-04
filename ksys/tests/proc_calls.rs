@@ -38,8 +38,18 @@ struct Tlb {
     randoms: u32,
     /// The hart sets `process_sync_icache` was asked to fence (T208): the target space's `ran_on`, one entry for each call.
     icache_spaces: Vec<u64>,
+    /// Take a SNAPSHOT's walk to run after the section, as the kernel does (T335 C): the tests that run each section as the kernel runs it.
+    defer_snapshots: bool,
+    /// The SNAPSHOT `(source, child)` whose walk a section left.
+    snapshot: Option<(u64, u64)>,
 }
 impl Machine for Tlb {
+    fn defer_snapshot(&mut self, sc: (u64, u64)) -> bool {
+        if self.defer_snapshots {
+            self.snapshot = Some(sc);
+        }
+        self.defer_snapshots
+    }
     fn shootdown_batch(
         &mut self,
         cell: &klock::aslock::AsCell,
@@ -4460,11 +4470,11 @@ fn a_clone_holds_its_source_and_its_target_the_lower_id_first() {
         Status::InvalidArgs,
         "(the target has a region there)"
     );
-    // SNAPSHOT's write-protect still walks every space (T335 slice C moves it)
+    // SNAPSHOT: the pair too (its write-protect of the source's other mappers is a walk after the section, T335 C: below)
     let a = [ph3, ph, VA + 0x10_0000, abi::clone_mode::SNAPSHOT, 0, 0];
     assert_eq!(
         ksys::call_spaces(&w.objs, &w.procs, 1, nr::PROCESS_CLONE_REGION, &a),
-        ksys::SpaceNeed::Every
+        ksys::SpaceNeed::Pair(3, 2)
     );
 }
 
@@ -4476,11 +4486,11 @@ fn a_private_child_holds_no_space() {
     let (held, r) = w.held_call(nr::VMO_CREATE_CHILD, a);
     assert!(held.is_empty(), "PRIVATE: no space");
     r.expect("the child is made");
-    // SNAPSHOT's write-protect still walks every space (T335 slice C moves it)
+    // SNAPSHOT: none either (its write-protect is a walk after the section, T335 C: below)
     let a = [v, 0, 4096, 0, abi::child_flags::SNAPSHOT, 0];
     assert_eq!(
         ksys::call_spaces(&w.objs, &w.procs, 1, nr::VMO_CREATE_CHILD, &a),
-        ksys::SpaceNeed::Every
+        ksys::SpaceNeed::None
     );
 }
 
@@ -4534,4 +4544,152 @@ fn a_large_mapping_whose_handle_closes_before_its_final_section_starts_again() {
             .1
         {}
     }
+}
+
+// ---- T335 slice C (ASC3): a SNAPSHOT's write-protect of its source's mappings is a walk, one space at a time, never two nested ----
+
+impl W {
+    /// The walk of the SNAPSHOT a section left (`ksys::walks::snapshot_walk`), run as the kernel runs it: begun with no space held, each next with no
+    /// space held, each visit holding its owner's space alone, then the end with none. The owners visited, in order. Every section's held set is
+    /// checked as it runs.
+    fn run_walk(&mut self, sc: (u64, u64)) -> Vec<u64> {
+        let mut walk = ksys::VmoWalk::EMPTY;
+        let (held, ()) = self.holding(ksys::SpaceNeed::None, |c| {
+            ksys::walks::snapshot_walk_begin(c, sc, &mut walk)
+        });
+        assert!(held.is_empty(), "a walk's begin holds no space");
+        let mut owners = Vec::new();
+        loop {
+            let (held, v) = self.holding(ksys::SpaceNeed::None, |c| {
+                ksys::walks::walk_next_in(c, &mut walk)
+            });
+            assert!(held.is_empty(), "a walk's next holds no space: {held:?}");
+            let Some(v) = v else { break };
+            let (held, _) = self.holding(ksys::SpaceNeed::One(v.owner), |c| {
+                ksys::walks::walk_visit_in(c, &walk, v)
+            });
+            assert_eq!(held, vec![v.owner], "a visit holds its owner's space alone");
+            owners.push(v.owner);
+        }
+        let (held, _) = self.holding(ksys::SpaceNeed::None, |c| {
+            ksys::walks::walk_end_in(c, &walk)
+        });
+        assert!(held.is_empty(), "a walk's end holds no space");
+        owners
+    }
+
+    /// Is the translation of `va` in process `pid` writable?
+    fn writable(&self, pid: u64, va: u64) -> bool {
+        self.procs[&pid]
+            .aspace
+            .held_ref()
+            .table()
+            .translate(&self.mm, va)
+            .is_some_and(|t| t.perms.write)
+    }
+}
+
+/// `vmo_create_child` SNAPSHOT: the call's section holds no space (it names none); the write-protect of the source's three mappers is a walk after it,
+/// each visit holding one space, and while the walk is under way a write that would copy is held off (RETRY for a kernel copy) and a second SNAPSHOT
+/// of the source answers RETRY.
+#[test]
+fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
+    let (mut w, ph, ph3) = world_of_four(800);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    for (h, pid) in [(ph1, 1u64), (ph, 2), (ph3, 3)] {
+        w.ok(nr::PROCESS_MAP, [h, v, VA, 0, 4 * 4096, W | R]);
+        put(&mut w, pid, VA, pid as u8);
+        assert!(w.writable(pid, VA));
+    }
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::VMO_CREATE_CHILD, &a),
+        ksys::SpaceNeed::None,
+        "a SNAPSHOT names no process: its section holds no space"
+    );
+    w.tlb.defer_snapshots = true;
+    let (held, (r, walk)) = w.section((nr::VMO_CREATE_CHILD, &a), |c| {
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    assert!(held.is_empty(), "the call's section held {held:?}");
+    let child = r.unwrap().0.unwrap();
+    let walk = walk.expect("the write-protect is left for a walk");
+    // the fence: until the walk ends, a write that would copy is held off, and the source is busy for another SNAPSHOT
+    assert!(w.vmos.is_snapshotting(id));
+    let t = w.procs.get_mut(&3).unwrap();
+    assert_eq!(
+        kcore::usercopy::copy_to_user_in(
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            VA + 4096,
+            &[9],
+        ),
+        Err(Status::Retry),
+        "a kernel copy that would copy the page waits for the walk"
+    );
+    assert_eq!(
+        w.err(nr::VMO_CREATE_CHILD, a),
+        Status::Retry,
+        "a second SNAPSHOT of the source while the walk runs"
+    );
+    let owners = w.run_walk(walk);
+    assert_eq!(
+        owners,
+        vec![1, 2, 3],
+        "each mapper of the source, ascending"
+    );
+    assert!(!w.vmos.is_snapshotting(id), "the fence is down");
+    for pid in [1, 2, 3] {
+        assert!(
+            !w.writable(pid, VA),
+            "process {pid} still writes the source"
+        );
+    }
+    // the child kept the snapshot; a write through the source copies and is not seen in it
+    w.ok(nr::PROCESS_MAP, [ph, child, VA + 0x10_0000, 0, 4 * 4096, R]);
+    assert_eq!(byte(&mut w, 2, VA + 0x10_0000), 3);
+    put(&mut w, 1, VA, 70);
+    assert_eq!(byte(&mut w, 1, VA), 70);
+    assert_eq!(byte(&mut w, 3, VA), 70, "every mapper of the source agrees");
+    assert_eq!(
+        byte(&mut w, 2, VA + 0x10_0000),
+        3,
+        "the child does not see it"
+    );
+}
+
+/// `process_clone_region` SNAPSHOT: the call's section holds its source and its target (the pair, ascending), then the walk over the source VMO's
+/// other mappers holds one space at a time.
+#[test]
+fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
+    let (mut w, ph, ph3) = world_of_four(800);
+    let v = w.vmo(4, JobId::ROOT);
+    let ph4 = w.handle_to(4);
+    // the source region is process 3's; process 4 maps the same VMO (a bystander the walk must reach); the clone goes to process 2
+    for (h, pid) in [(ph3, 3u64), (ph4, 4)] {
+        w.ok(nr::PROCESS_MAP, [h, v, VA, 0, 4 * 4096, W | R]);
+        put(&mut w, pid, VA, pid as u8);
+    }
+    let a = [ph3, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::PROCESS_CLONE_REGION, &a),
+        ksys::SpaceNeed::Pair(3, 2),
+        "a SNAPSHOT clone names its source and its target"
+    );
+    w.tlb.defer_snapshots = true;
+    let (held, (r, walk)) = w.section((nr::PROCESS_CLONE_REGION, &a), |c| {
+        let r = proc_call(nr::PROCESS_CLONE_REGION, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    assert_eq!(held, vec![2, 3], "the pair, the lower id first");
+    r.unwrap();
+    let owners = w.run_walk(walk.expect("a walk"));
+    assert_eq!(owners, vec![3, 4], "the source VMO's mappers");
+    assert!(!w.writable(3, VA) && !w.writable(4, VA));
+    assert_eq!(byte(&mut w, 2, VA), 4, "the clone has the snapshot");
+    put(&mut w, 4, VA, 40);
+    assert_eq!(byte(&mut w, 3, VA), 40, "the source's mappers agree");
+    assert_eq!(byte(&mut w, 2, VA), 4, "the clone does not see it");
 }

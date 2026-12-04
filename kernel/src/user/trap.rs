@@ -1295,7 +1295,15 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
 #[inline(never)]
 fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let va = fault.address;
-    let (mut resolved, pager_need) = resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
+    let (mut resolved, pager_need, fenced) =
+        resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
+    if fenced {
+        // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
+        // was mapped; the rest of the time slice goes to whoever runs, the walk among them, and the instruction is tried again)
+        super::calls::cow_sync();
+        thread::yield_now();
+        return;
+    }
     // (MM9) the page is a pager's and was not supplied: wait for it with no lock held (PG1); on a supply the access is tried again, and
     // a pager that failed or died raises a PAGER exception
     let mut pager_status = None;
@@ -1347,8 +1355,12 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 /// met (the slot a kernel copy reads is emptied: the fault carries the need itself).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
-fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>) {
-    let (mut ok, mut need, mut no_memory) = resolve_user_fault_once(va, access);
+fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
+    let (mut ok, mut need, miss) = resolve_user_fault_once(va, access);
+    if miss == Miss::Fenced {
+        return (false, None, true);
+    }
+    let mut no_memory = miss == Miss::NoMemory;
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
     if no_memory
         && crate::bkl::released(|| {
@@ -1359,7 +1371,9 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
             )
         }) > 0
     {
-        (ok, need, no_memory) = resolve_user_fault_once(va, access);
+        let miss;
+        (ok, need, miss) = resolve_user_fault_once(va, access);
+        no_memory = miss == Miss::NoMemory;
     }
     // (T324, OD254: committed memory is always there to be had. With swap attached, a thread that finds no frame has pages written out and waits for one to
     // be freed; the page it needs is the next to be found, or the area died and the access fails as it did)
@@ -1369,18 +1383,31 @@ fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::P
         && crate::bkl::released(|| super::calls::swap_make_room(1, false))
     {
         tries = tries.saturating_add(1);
-        (ok, need, no_memory) = resolve_user_fault_once(va, access);
+        let miss;
+        (ok, need, miss) = resolve_user_fault_once(va, access);
+        no_memory = miss == Miss::NoMemory;
     }
-    (ok, need)
+    (ok, need, false)
 }
 
-/// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and whether it failed for want of memory.
+/// Why `resolve_user_fault_once` did not resolve a fault, where the caller acts on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// Resolved, or a refusal the caller does not act on here.
+    Other,
+    /// No memory: a reclaim pass, or swap, and the fault is tried again.
+    NoMemory,
+    /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the instruction is tried again after a switch point.
+    Fenced,
+}
+
+/// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and why it missed where the caller acts on it (`Miss`).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault_once(
     va: u64,
     access: Access,
-) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
+) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
     let pid = with_state(|s| s.pid_of(thread::current()));
     match pid {
         Some(pid) if va < abi::user::TOP => {
@@ -1412,23 +1439,24 @@ fn resolve_user_fault_once(
                     fault_log_failed(e, pid, va);
                 }
             }
-            (
-                r.is_ok(),
-                pager_need,
-                matches!(&r, Err(kcore::aspace::FaultError::NoMemory)),
-            )
+            let miss = match &r {
+                Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
+                Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
+                _ => Miss::Other,
+            };
+            (r.is_ok(), pager_need, miss)
         }
         Some(pid) => {
             if cfg!(feature = "fault-log") {
                 fault_log_above_top(pid, va);
             }
-            (false, None, false)
+            (false, None, Miss::Other)
         }
         None => {
             if cfg!(feature = "fault-log") {
                 fault_log_no_process();
             }
-            (false, None, false)
+            (false, None, Miss::Other)
         }
     }
 }
