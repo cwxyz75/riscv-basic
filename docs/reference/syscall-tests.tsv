@@ -417,6 +417,8 @@ timer_set	ACCESS_DENIED	timer_set_errors
 timer_set	BAD_HANDLE	timer_set_errors
 timer_set	INVALID_ARGS	timer_set_errors
 timer_set	NOT_SUPPORTED	timer_set_errors
+timer_set	NO_MEMORY	UNTESTED
+timer_set	QUOTA	cpu_timers_are_bounded_and_a_refused_set_changes_nothing
 timer_set	WRONG_TYPE	timer_set_errors
 timer_take	ACCESS_DENIED	timer_set_errors
 timer_take	BAD_HANDLE	timer_set_errors

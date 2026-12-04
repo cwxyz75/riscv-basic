@@ -1911,7 +1911,8 @@ pub(super) fn dispatch(
     if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
         // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
         // the timer (interrupts off, the hart it was homed on)
-        thread::program_timer();
+        // (OF2: and the pokes a CPU timer's new alarm owes to the harts that may run its subject)
+        thread::timer_call_done();
     }
     r
 }
@@ -1962,6 +1963,7 @@ fn wide_sections(
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
         nr::RESOURCE_DTB => resource_dtb_call(objs, p, a),
+        nr::TIMER_SET => timer_set_call(objs, p, a),
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
@@ -2087,6 +2089,49 @@ fn ksys_calls(
         return r;
     }
     ksys::job_call(n, a, ctx)
+}
+
+/// `timer_set(timer, ptr, size)` (OF1, OF2) in two sections: the record is read over the caller's memory and the memory locks (`ksys::timer_set_read`), which are let go; then
+/// the timer is armed with only the object lock (`ksys::timer_set_apply`): a timer on a CPU clock reads the scheduler's accounts and sets an alarm in it, which takes
+/// run-queue locks, and those come before the memory locks in the order (SCHED-SMP-SPEC 3.3).
+#[inline(never)]
+fn timer_set_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) -> Reply {
+    let rec = timer_set_record(objs, p, &a).map_err(|e| (e, None, None))?;
+    ksys::timer_set_apply(
+        objs,
+        &p.handles,
+        Handle(a[0]),
+        &thread::timer_env(nr::TIMER_SET),
+        rec,
+    )
+    .map(|()| (None, None))
+    .map_err(|e| (e, None, None))
+}
+
+/// `timer_set`'s first section: the memory locks are held in here only.
+#[inline(never)]
+fn timer_set_record(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    a: &[u64; 6],
+) -> Result<(kcore::timer::Spec, u64), Status> {
+    let as_cell = p.aspace.clone();
+    let _as = klock::aslock::AsCell::hold(&as_cell);
+    let mut mem = crate::vmofam::Session::call();
+    let mut ctx = ksys::Ctx {
+        objs,
+        handles: &mut p.handles,
+        job: p.job,
+        aspace: as_cell.held_mut(),
+        mem: &mut mem,
+        faults: ksys_faults(),
+        timer: thread::timer_env(nr::TIMER_SET),
+        job_sched: thread::job_sched(),
+        windows: crate::kmem::device_windows(),
+        defer_out: false,
+        deferred: None,
+    };
+    ksys::timer_set_read(a, &mut ctx)
 }
 
 /// `system_set_placement(resource, policy)`.

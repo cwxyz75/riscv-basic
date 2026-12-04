@@ -124,6 +124,7 @@ fn publish<M: PhysMem>(
         Err(e) => {
             // (the cell is the record's alone: it goes back to the pool, and the rest of the record is dropped in its box, not copied out: KT13)
             let cell = alloc::sync::Arc::clone(&record.aspace);
+            us.clocks.free(record.clock);
             drop(record);
             us.as_pool.push(cell);
             PageTable::destroy_user(table, mm);
@@ -138,6 +139,7 @@ fn publish<M: PhysMem>(
     );
     arm_space(&mut record, table, (pid, job));
     record.obj = Some(obj);
+    ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
     Ok(handle.0)
 }
@@ -172,6 +174,8 @@ fn make_record(
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
     };
+    // (the process's CPU clock: a record of a table made at boot, so nothing can fail here; a full table leaves the process with no CPU clock)
+    let clock = us.clocks.alloc().unwrap_or(0);
     // (the record is built in its box: KT13)
     Ok(room.fill_with(move || Process {
         live_tids: Default::default(),
@@ -195,5 +199,6 @@ fn make_record(
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
         libsys: Default::default(),
+        clock,
     }))
 }

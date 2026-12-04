@@ -275,6 +275,38 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
 
 // (the three steps of `teardown` are functions of their own, never merged into one frame: the optimised kernel's stack budget, KT13, T173)
 
+/// The timers on a CPU clock whose subject has ended fire (OF2); a frame of its own, for the batch they are collected in (KT13).
+#[inline(never)]
+fn cpu_subject_gone(objs: &mut kcore::ipc::Kobjs, subject: kcore::timer::Subject) {
+    ipc::cpu_subject_gone(objs, subject);
+}
+
+/// The threads that end with the process: their CPU time goes to their objects and the process's total (AB6), their timers fire (OF2), and the
+/// process's clock record is free for another process. A frame of its own (KT13).
+#[inline(never)]
+fn end_threads(s: &mut UserState, p: &Process) {
+    for tid in p.live_tids.iter() {
+        // (its exception room goes back to its job: T257)
+        let tobj = s
+            .unregister_thread(*tid, kmem::jobs().jobs())
+            .and_then(|t| t.obj);
+        ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
+        // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
+        cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Thread(*tid));
+        if let Some(o) = tobj {
+            ipc::thread_set_gone(&mut s.objs, o);
+        }
+        s.clocks.thread_ended(p.clock);
+    }
+    // (the process object keeps the clock's total once the record is gone: the PROCESS topic does not step back)
+    if let (Some(o), Some(total)) = (p.obj, s.clocks.accrued(p.clock)) {
+        ipc::process_cpu_floor(&mut s.objs, o, total);
+    }
+    // (and the process's own: its threads are all gone, no more CPU time can pass)
+    cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));
+    s.clocks.free(p.clock);
+}
+
 #[inline(never)]
 pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     any_state(|s| {
@@ -293,14 +325,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             if !p.live_tids.is_empty() {
                 thread::charge_running(); // (the threads that end with the process may be running on any hart)
             }
-            for tid in p.live_tids.iter() {
-                // (the threads that end with the process: their CPU time goes to their objects and the process's total, AB6)
-                // (its exception room goes back to its job: T257)
-                let tobj = s
-                    .unregister_thread(*tid, kmem::jobs().jobs())
-                    .and_then(|t| t.obj);
-                ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
-            }
+            end_threads(s, p);
         }
         // nobody of this process sleeps on a futex any more (a killed sleeper has normally left
         // already; this is the backstop)
@@ -715,7 +740,12 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     let tid = thread::current();
     let (pid, tobj) = retire_thread(s, tid)?;
     pi_thread_gone(s, tid, pid); // (a PI futex it owned is poisoned, and it leaves the donation graph: L23; nothing allocated, T257)
-    let UserState { objs, procs, .. } = s;
+    let UserState {
+        objs,
+        procs,
+        clocks,
+        ..
+    } = s;
     let p = procs.get_mut(&pid)?;
     p.live_tids.remove(&tid);
     // A code the process was already given by a kill wins over this thread's own.
@@ -723,6 +753,8 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     let first = whole && p.killed.is_none();
     let cpu = thread::charge_and_cpu_ns(); // (this thread's last interval counts; it runs here)
     ipc::thread_cpu_final(objs, tobj, p.obj, cpu);
+    cpu_subject_gone(objs, kcore::timer::Subject::Thread(tid)); // (OF2: see `teardown_take`)
+    clocks.thread_ended(p.clock);
     if let Some(o) = tobj {
         ipc::thread_mark_terminated(objs, o, code);
     }

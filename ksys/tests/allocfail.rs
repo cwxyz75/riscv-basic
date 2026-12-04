@@ -637,6 +637,7 @@ fn pprocess(
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 

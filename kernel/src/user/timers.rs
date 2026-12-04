@@ -15,6 +15,7 @@ pub(super) fn init(objs: &mut ipc::Kobjs) {
         .set_harts(crate::smp::started())
         .expect("the per-hart timer queues");
     objs.timers.set_hints(&TIMER_HINTS);
+    objs.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
 }
 
 /// Is a timer on `hart` due at `now`? Two loads, no lock; false before the user state exists.
@@ -44,6 +45,29 @@ pub fn tick(hart: usize, now: u64) {
             .timer_fired
             .fetch_add(n as u64, Ordering::Relaxed);
         wake::commit_wake_held(false);
+    }
+    if !held {
+        crate::bkl::unlock();
+    }
+}
+
+/// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand as `tick`
+/// does, the timers on CPU clocks whose deadline has been reached fire (at most one batch), their waiters are woken in the same section; a full batch means more
+/// may be due, and the hart's hit is raised again so that its next event is now.
+pub fn cpu_tick(hart: usize) {
+    let held = crate::bkl::holds();
+    if !held {
+        crate::bkl::lock();
+    }
+    let n = with_state(|s| ipc::cpu_timers_expire(&mut s.objs));
+    if n > 0 {
+        crate::percpu::hart(hart)
+            .timer_fired
+            .fetch_add(n as u64, Ordering::Relaxed);
+        wake::commit_wake_held(false);
+    }
+    if n >= kcore::timer::BATCH {
+        crate::thread::raise_cpu_hit(hart);
     }
     if !held {
         crate::bkl::unlock();
@@ -98,9 +122,33 @@ pub mod probe {
                 period,
                 slack: Some(0),
             };
-            locked_state(|s| ipc::timer_set_in(&mut s.objs, &s.ktable, t, &env, spec))?;
+            locked_state(|s| ipc::timer_set_in(&mut s.objs, &s.ktable, t, &env, (spec, 0)))?;
             crate::thread::program_timer();
             Ok(env.hart)
+        })
+    }
+
+    /// Arm `t` on a CPU clock (OF2: `CLOCK_THREAD_CPU` with a thread's id, or `CLOCK_PROCESS_CPU` with a process clock's tag) for the absolute CPU time
+    /// `deadline`, with the same re-arming of the hart's hardware timer as the call.
+    pub fn arm_cpu(
+        t: Handle,
+        subject: kcore::timer::CpuSubject,
+        deadline: u64,
+    ) -> Result<(), abi::status::Status> {
+        let clock = match subject {
+            kcore::timer::CpuSubject::Process(_) => abi::timer::CLOCK_PROCESS_CPU,
+            _ => abi::timer::CLOCK_THREAD_CPU,
+        };
+        crate::irq::off(|| {
+            let spec = kcore::timer::Spec {
+                clock,
+                deadline,
+                period: 0,
+                slack: Some(0),
+            };
+            locked_state(|s| ipc::timer_set_cpu_in(&mut s.objs, &s.ktable, t, spec, subject))?;
+            crate::thread::timer_call_done();
+            Ok(())
         })
     }
 

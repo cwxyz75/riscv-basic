@@ -77,6 +77,9 @@ pub struct UserState {
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
     pub as_pool: Vec<alloc::sync::Arc<klock::aslock::AsCell>>,
+    /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
+    /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
+    pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
     /// The next call number.
     pub next_call: u64,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
@@ -257,6 +260,7 @@ impl UserState {
             objs: Kobjs::new(),
             procs: kcore::fmap::FMap::new(),
             as_pool: Vec::new(),
+            clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,

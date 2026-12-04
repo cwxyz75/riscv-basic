@@ -75,6 +75,8 @@ pub struct ProcessObj {
     /// CPU nanoseconds run by the threads that have ended (the live ones are read from the scheduler when asked); the whole figure once
     /// the process is over (the PROCESS topic's CPU time, AB6).
     pub cpu_ns: u64,
+    /// The process's CPU clock (OF2): its tag in the scheduler's `ClockTable`; 0 if the table had no free record (the process then has no CPU clock).
+    pub clock: crate::cpuclock::ClockTag,
     /// Destroying this object (the last handle closing) kills a still-running process. False
     /// for processes the kernel itself started: their `process_self` handles are only views.
     pub kill_on_close: bool,
@@ -94,6 +96,8 @@ pub struct ThreadObj {
     pub exit_code: i32,
     /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
+    /// The thread ended with its process, which does not mark the object terminated (its handle may be held): a timer on its CPU clock is set on a subject that is gone (OF2).
+    pub gone: bool,
 }
 
 /// Which level an exception was offered at (EX2): the process's own channel, then the job's and each ancestor's.
@@ -2755,20 +2759,86 @@ pub fn timer_set_check(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<()
     timer_of(reg, table, h, abi::rights::TimerRights::SET).map(|_| ())
 }
 
-/// `timer_set` (OF1): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have; nothing changes on
-/// an error. The signal changing is touched, so waiters and ports see it in the same commit.
+/// The subject of a timer on a CPU clock, from the handle `h` the record names (OF2): a thread handle for `CLOCK_THREAD_CPU`, a process handle for
+/// `CLOCK_PROCESS_CPU`, either with INSPECT. BAD_HANDLE, WRONG_TYPE (the other kind of object), ACCESS_DENIED (no INSPECT), NO_MEMORY (the process has no CPU clock:
+/// the table of clocks was full when it was made). A subject that has ended is [`crate::timer::CpuSubject::Gone`].
+fn cpu_subject_of(
+    reg: &Kobjs,
+    table: &HandleTable,
+    clock: u64,
+    h: Handle,
+) -> Result<crate::timer::CpuSubject, Status> {
+    use crate::timer::CpuSubject;
+    let entry = table.get(h)?;
+    let allowed = entry.rights.contains(Rights::INSPECT);
+    match (clock, reg.get(entry.obj)) {
+        (abi::timer::CLOCK_THREAD_CPU, Some(KObj::Thread(t))) => {
+            if !allowed {
+                return Err(Status::AccessDenied);
+            }
+            Ok(match t.tid {
+                Some(tid) if !t.terminated && !t.gone => CpuSubject::Thread(tid),
+                _ => CpuSubject::Gone,
+            })
+        }
+        (abi::timer::CLOCK_PROCESS_CPU, Some(KObj::Process(p))) => {
+            if !allowed {
+                return Err(Status::AccessDenied);
+            }
+            if p.terminated {
+                Ok(CpuSubject::Gone)
+            } else if p.clock == 0 {
+                Err(Status::NoMemory)
+            } else {
+                Ok(CpuSubject::Process(p.clock))
+            }
+        }
+        (_, Some(_)) => Err(Status::WrongType),
+        (_, None) => Err(Status::BadHandle),
+    }
+}
+
+/// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
+/// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; QUOTA at
+/// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit.
 pub fn timer_set_in(
     reg: &mut Kobjs,
     table: &HandleTable,
     h: Handle,
     env: &crate::timer::Env,
-    spec: crate::timer::Spec,
+    (spec, subject): (crate::timer::Spec, u64),
 ) -> Result<(), Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    if spec.clock != abi::timer::CLOCK_MONOTONIC {
-        return Err(Status::InvalidArgs);
+    let changed = match spec.clock {
+        abi::timer::CLOCK_MONOTONIC => {
+            if subject != 0 {
+                return Err(Status::InvalidArgs);
+            }
+            reg.timers.set(slot, env.hart, env.now, spec)
+        }
+        abi::timer::CLOCK_THREAD_CPU | abi::timer::CLOCK_PROCESS_CPU => {
+            let sub = cpu_subject_of(reg, table, spec.clock, Handle(subject))?;
+            reg.timers.set_cpu(slot, spec, sub)?
+        }
+        _ => return Err(Status::InvalidArgs),
+    };
+    if changed {
+        reg.touch(obj);
     }
-    if reg.timers.set(slot, env.hart, env.now, spec) {
+    Ok(())
+}
+
+/// `timer_set` on a CPU clock whose subject the caller already has (the kernel's own self-tests, which hold no handle to a thread): the same call after the
+/// handle is resolved.
+pub fn timer_set_cpu_in(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    spec: crate::timer::Spec,
+    subject: crate::timer::CpuSubject,
+) -> Result<(), Status> {
+    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    if reg.timers.set_cpu(slot, spec, subject)? {
         reg.touch(obj);
     }
     Ok(())
@@ -2791,7 +2861,8 @@ pub fn timer_take_in(
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    let (n, changed) = reg.timers.take_on(slot, env.hart, env.now);
+    let now = reg.timers.clock_time(slot, env.now);
+    let (n, changed) = reg.timers.take_on(slot, env.hart, now);
     if changed {
         reg.touch(obj);
     }
@@ -2806,6 +2877,7 @@ pub fn timer_reading(
     now: u64,
 ) -> Result<crate::timer::Reading, Status> {
     let (_, slot) = timer_of(reg, table, h, Rights::INSPECT)?;
+    let now = reg.timers.clock_time(slot, now);
     reg.timers.reading(slot, now).ok_or(Status::BadHandle)
 }
 
@@ -2819,6 +2891,31 @@ pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
         reg.touch(*o);
     }
     n
+}
+
+/// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
+/// every one is touched, as `timers_expire`'s are. Returns how many fired: a full batch means more may be due (the caller raises the hart's hit again).
+pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
+    let mut out = [None; crate::timer::BATCH];
+    let n = reg.timers.expire_cpu(&mut out);
+    for o in out.iter().take(n).flatten() {
+        reg.touch(*o);
+    }
+    n
+}
+
+/// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
+pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
+    loop {
+        let mut out = [None; crate::timer::BATCH];
+        let n = reg.timers.subject_gone(subject, &mut out);
+        for o in out.iter().take(n).flatten() {
+            reg.touch(*o);
+        }
+        if n < crate::timer::BATCH {
+            break;
+        }
+    }
 }
 
 /// The job behind a job handle that carries `need`.
@@ -2927,6 +3024,7 @@ pub fn process_object_create_in(
             stopped: false,
             exit_code: 0,
             cpu_ns: 0,
+            clock: 0,
             kill_on_close,
             kernel_hold: None,
         }),
@@ -2962,6 +3060,7 @@ pub fn process_object_create_own_in(
             stopped: false,
             exit_code: 0,
             cpu_ns: 0,
+            clock: 0,
             kill_on_close,
             kernel_hold: None,
         }),
@@ -2979,6 +3078,14 @@ pub fn process_object_create_own_in(
         obj,
         pid,
     ))
+}
+
+/// Give the process object `obj` its CPU clock (OF2): the tag of the record the kernel took from the scheduler's `ClockTable` for the process. Every object that
+/// stands for the process (a creator's, a `process_self` view) carries the same tag.
+pub fn process_set_clock(reg: &mut Kobjs, obj: ObjId, clock: crate::cpuclock::ClockTag) {
+    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+        p.clock = clock;
+    }
 }
 
 /// Record that `hold` (a handle in the kernel's table) keeps the process object `obj` alive for the loader's process (see `ProcessObj::kernel_hold`).
@@ -3035,6 +3142,20 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
 
 /// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
 /// Record the kernel thread a thread object stands for.
+/// The thread behind `obj` ended with its process (OF2): a timer set on its CPU clock now finds its subject gone.
+pub fn thread_set_gone(reg: &mut Kobjs, obj: ObjId) {
+    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+        t.gone = true;
+    }
+}
+
+/// The process behind `obj` has run at least `ns` (OF2: its CPU clock's total when it ends, which counts what its object's own sum may have missed).
+pub fn process_cpu_floor(reg: &mut Kobjs, obj: ObjId, ns: u64) {
+    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+        p.cpu_ns = p.cpu_ns.max(ns);
+    }
+}
+
 pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
     if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
         t.tid = Some(tid);
@@ -3133,6 +3254,7 @@ pub fn thread_object_create_in(
             suspended: false,
             exit_code: 0,
             cpu_ns: 0,
+            gone: false,
         }),
         q.job(),
     );
@@ -3161,6 +3283,7 @@ pub fn thread_object_promised(
             suspended: false,
             exit_code: 0,
             cpu_ns: 0,
+            gone: false,
         }),
         job,
     );

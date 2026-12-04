@@ -204,6 +204,8 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         crate::kstack::MAX_SLOTS as usize,
     );
     s.backstops = b;
+    // (OF2) the processes' CPU clocks are the scheduler's table: its accounting of a thread adds to the record of the thread's process
+    s.clocks = thread::clock_table();
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
     s.objs.set_caps(b.objects, b.ipc_bytes);

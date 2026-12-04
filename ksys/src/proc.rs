@@ -46,6 +46,11 @@ pub trait Machine {
         let remote = !self.skip_shootdown(call);
         self.shootdown_batch(cell, &batch, remote);
     }
+    /// The CPU time the process whose CPU clock is `tag` has run, its ended threads included (OF2: the clock's own total, which is what a timer on the process
+    /// counts, so the PROCESS topic and the clock agree whatever happened to the process object's own sum); `None` where there is no such clock.
+    fn process_clock_ns(&self, _tag: kcore::cpuclock::ClockTag) -> Option<u64> {
+        None
+    }
     /// `pages` executable pages were just made visible (PL7): make every hart's instruction fetches agree with memory.
     fn icache_sync(&mut self, _pages: u64) {}
     /// A number below `n` from the kernel's entropy pool (HD1), for the placement of a mapping that asked for ANYWHERE; 0 where there is no pool.
@@ -168,6 +173,8 @@ pub struct Process {
     pub stack_hint: u64,
     /// Where the system library (AB7) is mapped in this process: its base and its text range (all zero when it is not).
     pub libsys: LibRange,
+    /// The process's CPU clock (OF2): its tag in `UserState::clocks`, shared by its object and its threads' scheduler records; 0 when the table had no free record.
+    pub clock: kcore::cpuclock::ClockTag,
 }
 
 /// Where the system library lies in a process: the base the kernel chose, and the text range (the only place `ecall` is allowed from, AB8).
@@ -2797,6 +2804,7 @@ fn self_view(
             return Err(e);
         }
     };
+    ipc::process_set_clock(objs, obj, p.clock);
     if first {
         p.obj = Some(obj);
     }
