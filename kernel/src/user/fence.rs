@@ -111,6 +111,12 @@ pub(super) fn ended(vmos: &[u64]) {
                 }
             })
         });
+        // (one drain: a pass short of a full batch saw the lists empty, and no thread joins this walk after its end's bump. A thread on a list now
+        // joined a second walk of the VMO that took the record over (`ksys::fence::register`): that walk's end wakes it, not this one, which would
+        // only wake it again and again while that walk runs)
+        if n < batch.len() {
+            break;
+        }
     }
     any_state(|s| ksys::fence::unregister(&mut s.walkers, vmos, walker));
 }
