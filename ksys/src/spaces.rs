@@ -272,28 +272,6 @@ impl Spaces {
         self.hold_mut(pid).parts()
     }
 
-    /// Two different processes' held spaces at once (a clone's source and target). Panics as [`Spaces::get_mut`], and when `a == b`.
-    #[track_caller]
-    #[allow(clippy::panic)] // INVARIANT: as `hold_mut`; the callers pass two different processes
-    pub fn two_mut(&mut self, a: u64, b: u64) -> (&mut AddressSpace, &mut AddressSpace) {
-        assert!(a != b, "two_mut of one space");
-        let mut x = None;
-        let mut y = None;
-        for h in self.iter_mut() {
-            if h.0 == a {
-                x = Some(&mut h.1);
-            } else if h.0 == b {
-                y = Some(&mut h.1);
-            }
-        }
-        match (x, y) {
-            (Some(x), Some(y)) => (x.get_mut(), y.get_mut()),
-            _ => {
-                panic!("the address spaces of processes {a} and {b} reached without their AS locks")
-            }
-        }
-    }
-
     /// Every held space, for reading, ascending (as [`Spaces::each_mut`]).
     pub fn each(&self) -> impl Iterator<Item = &AddressSpace> {
         self.iter().map(|h| h.1.get())

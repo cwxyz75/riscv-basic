@@ -1028,8 +1028,9 @@ pub fn tables_step<M: PhysMem, X: Machine>(
 }
 
 /// Whether the tables `plan` built are all still there and are the ones the final section needs, checked in the section that makes the mapping (`n` and `a`
-/// are the call's, as `tables_prepare` was given them): `false` if a table may have been freed since, or the region a clone maps is not the one planned. The
-/// caller then gives the slices back (`tables_undo_step`) and starts the call again.
+/// are the call's, as `tables_prepare` was given them): `false` if a table may have been freed since, the region a clone maps is not the one planned, or the
+/// call's handle no longer names the process the plan built for (closed or replaced while the locks were let go: the section holds the spaces the handles name
+/// now, `call_spaces`, and the next plan answers the handle's error). The caller then gives the slices back (`tables_undo_step`) and starts the call again.
 pub fn tables_current<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     n: usize,
@@ -1038,6 +1039,14 @@ pub fn tables_current<M: PhysMem, X: Machine>(
 ) -> bool {
     if !c.procs.contains_key(&plan.tpid) {
         return true; // (the final section says BadState)
+    }
+    let now = if n == nr::PROCESS_CLONE_REGION {
+        clone_procs(c.objs, c.procs, c.me, a).map(|(_, t, _)| t)
+    } else {
+        map_target(c.objs, c.procs, c.me, a[0])
+    };
+    if now != Ok(plan.tpid) || !c.spaces.holds(plan.tpid) {
+        return false;
     }
     if c.spaces.get(plan.tpid).prune_gen() != plan.gen {
         return false;

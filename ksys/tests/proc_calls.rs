@@ -4483,3 +4483,55 @@ fn a_private_child_holds_no_space() {
         ksys::SpaceNeed::Every
     );
 }
+
+/// The review of ASC2: a large mapping's handle closed between its plan and its final section. The final section holds what the handles name now (the
+/// caller's alone), so the plan's target is not held: `tables_current` says the plan is stale (the slices go back and the call starts again) and reaches no
+/// space it does not hold. For `process_map` and for `process_clone_region`.
+#[test]
+fn a_large_mapping_whose_handle_closes_before_its_final_section_starts_again() {
+    let (mut w, _, ph3) = world_of_four(8000);
+    let pages = ksys::TABLE_CHUNK_PAGES + 10;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    // a region of process 3 for the clone
+    w.held_call(nr::PROCESS_MAP, [ph3, v, VA, 0, pages * 4096, R | W])
+        .1
+        .unwrap();
+    for n in [nr::PROCESS_MAP, nr::PROCESS_CLONE_REGION] {
+        // (a handle of its own to the target for each round: it is closed between the plan and the final section)
+        let t = w.handle_to(2);
+        let mut a = if n == nr::PROCESS_MAP {
+            [t, v, VA, 0, pages * 4096, R | W]
+        } else {
+            [ph3, t, VA, abi::clone_mode::SHARE, 0, 0]
+        };
+        let a0 = a;
+        let (_, plan) = w.section((n, &a0), |c| ksys::tables_prepare(c, n, &mut a));
+        let mut plan = plan.unwrap().expect("planned");
+        assert_eq!(plan.tpid, 2);
+        while !w
+            .holding(ksys::SpaceNeed::One(plan.tpid), |c| {
+                ksys::tables_step(c, &mut plan)
+            })
+            .1
+            .unwrap()
+        {}
+        w.procs
+            .get_mut(&1)
+            .unwrap()
+            .handles
+            .close(&mut w.objs, abi::Handle(t))
+            .unwrap();
+        let (held, current) = w.section((n, &a), |c| ksys::tables_current(c, n, &a, &plan));
+        assert!(
+            !held.contains(&2),
+            "{n}: the final section does not hold the old target"
+        );
+        assert!(!current, "{n}: the plan is stale");
+        while !w
+            .holding(ksys::SpaceNeed::One(plan.tpid), |c| {
+                ksys::tables_undo_step(c, &mut plan)
+            })
+            .1
+        {}
+    }
+}
