@@ -808,3 +808,10 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 5. **Mappings.** A region records its VMO object. `process_map_info` is a versioned record carrying the VMO's koid, a flags word and the committed pages. An ANYWHERE mapping keeps a gap from the main stack on both sides (a number of pages that SYSCALLS states; Linux's `stack_guard_gap` is 1 MiB).
 6. **The instruction cache.** INVARIANTS M2 (W^X) holds per mapping, not per frame. Code written through one mapping and executed through another becomes visible to execution only after `process_sync_icache`, the caller's duty, as with Linux's `riscv_flush_icache`; a page that becomes executable through `process_protect` is synchronised by the kernel as before.
 7. The ABI major is bumped (WRITABLE changes meaning); until the freeze every ABI-changing PR bumps the version once (OD255).
+
+## Amendment 2026-12-04: harts are a set sized at boot; the object domain is split (OD275, OD276, OD279) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-04, answering D1 (b) and D9 of the IPC and synchronisation review, OD275); an agent may not amend a spec without it.**
+
+1. **Section 5.2 ("Sixty-four harts").** The kernel takes its hart count from the device tree and sizes every per-hart structure and every hart set from it, at most **4096** harts; a device tree with more is refused at boot with a message (never truncated). No hart set is a 64-bit mask and no per-hart table is a static array of 64. The other bullets of 5.2 stand.
+2. **Section 6 ("Locking after v1").** "The object domain stays one lock, with the trigger of SCHED-SMP-SPEC 3.13 evaluated at 16 harts" is withdrawn. The object domain is split as SCHED-SMP-SPEC's amendment of 2026-12-04 (b) says: a lock per handle table, a lock per object, a leaf lock per port's ready list, a residual global lock for what has no owner, and handle lookups that take no lock (epoch-based reclamation). The rest of section 6 stands, including the condition that the accessors handing out `&'static mut` to shared state are gone when the legacy lock is.

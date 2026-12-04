@@ -1,0 +1,38 @@
+---
+id: SIO3
+kind: slice
+title: "server-io 3: block I/O by ring with multi-sector requests; fsd serves cache misses without blocking other clients; multi-page pager supply"
+area: fs
+horizon: long
+complexity: H
+change_risk: M
+epic: server-io
+blocked_by: [SIO2]
+refs: [SIO0, OD278, OD280, FS-SPEC, S4-SPEC, F5A, docs/prompts/sync-scale.md]
+---
+
+**What.**
+1. **The block protocol** (`proto::blk`) gains a ring transport (SIO1): requests and completions as records, data in a shared
+   buffer VMO the client owns.
+   - A request may cover up to the protocol's limit (`MAX_IO_SECTORS` is 16 today; raise it to at least 256 sectors, 128 KiB,
+     and record the figure in an OD entry).
+   - The channel protocol stays for control (attach, discard and info, F5A).
+   - The block server (the virtio-blk driver's server) serves the ring.
+2. **fsd** uses it through SIO2's pipelined pattern.
+   - A cache miss issues its read and returns to the loop. The request that needed it continues when the completion arrives.
+     Other clients' requests that hit the cache are served meanwhile.
+   - Read-ahead of the next extent on sequential access.
+   - The per-call `Vec` allocation of `rt/src/blk.rs` goes.
+3. **Pager supply.** fsd's pager supplies a run of pages with one `vmo_create` of the run's size and one `pager_supply`, not four
+   calls per 4 KiB page (`init/src/bin/fsd.rs` about lines 129-132). The `retry` helper's `thread_yield` spin (about lines 88-98)
+   becomes a wait on the condition it retries for. Find which status it retries on; a quota or pressure wait uses the memory
+   pressure object.
+
+**Acceptance, written first.**
+- Host: the blk ring codec and the fsd cache's miss continuation logic (doofs or proto tests), against the synchronous version as
+  the reference: same bytes, any completion order.
+- Suite `a_cache_miss_does_not_stall_other_clients`: client A reads an uncached file while client B reads a cached one. B's 100
+  reads complete while A's first is outstanding, shown by an fsd counter or ordering, not by time.
+- The existing fs suites, the crash harness and the SQLite port stay green.
+
+**Review.** Default. **PR.** One PR into `epic/server-io`.
