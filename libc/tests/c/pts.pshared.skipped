@@ -1,0 +1,5 @@
+# The cases of the directories in `pts.pshared.list` that `ctest pts pshared` does not run, and why: `DIR/NAME` and the reason (a skip for "needs a feature the OS refuses
+# by design" only: OF5). Empty until the group is first run against the fetched suite: that run (`python3 scripts/posix_tests.py --pshared-write`, then the shell test)
+# names what has to be skipped, and writes `pts.pshared.expected`, the transcript the shell test then requires.
+#
+# test        why

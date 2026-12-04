@@ -1878,10 +1878,43 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
             sys::exit(EXIT_ABI_MISMATCH);
         }
     }
-    START_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
+    // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
+    let block = ThreadBlock {
+        magic: THREAD_BLOCK_MAGIC,
+        start_arg: arg,
+    };
+    if thread_pointer() == 0 {
+        set_thread_pointer(&block as *const ThreadBlock as usize);
+    }
+    core::hint::black_box(&block);
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
+}
+
+/// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
+/// own thread control block begins that block with these two words (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry.
+#[repr(C)]
+pub struct ThreadBlock {
+    /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
+    pub magic: usize,
+    /// The start argument.
+    pub start_arg: usize,
+}
+
+/// The first word of a [`ThreadBlock`].
+pub const THREAD_BLOCK_MAGIC: usize = 0x7274_5f74_6862_6c6b;
+
+fn thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reads the thread pointer register.
+    unsafe { core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack)) };
+    tp
+}
+
+fn set_thread_pointer(tp: usize) {
+    // SAFETY: writes the thread pointer register, which nothing in Rust code here uses; the kernel saves and restores it for each thread.
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nomem, nostack)) };
 }
 
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
@@ -1896,11 +1929,23 @@ struct AbiNote([u8; abi::version::NOTE_BYTES]);
 #[link_section = ".note.sysabi"]
 static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
-static START_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// The start argument the kernel passed in `a0`.
+/// The start argument the kernel passed in `a0` to the calling thread when it entered at the program's entry (`rt_start`): each thread's own, however many were
+/// started with other arguments (T244). 0 for a thread that did not enter there, or that was started with a `tp` of its own.
 pub fn start_arg() -> usize {
-    START_ARG.load(core::sync::atomic::Ordering::Relaxed)
+    let tp = thread_pointer();
+    if tp == 0 {
+        return 0;
+    }
+    // SAFETY: a `tp` that is not 0 is a block `rt_start` made on this thread's stack (alive for as long as `app_main` runs), a C library's control block, which begins with
+    // the same two words, or a value its creator chose for the thread (checked by the magic word: a creator that gives a thread a `tp` points it at memory of its own).
+    unsafe {
+        let block = tp as *const ThreadBlock;
+        if core::ptr::read_volatile(&(*block).magic) == THREAD_BLOCK_MAGIC {
+            core::ptr::read_volatile(&(*block).start_arg)
+        } else {
+            0
+        }
+    }
 }
 
 #[panic_handler]

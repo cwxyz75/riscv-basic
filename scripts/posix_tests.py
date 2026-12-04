@@ -8,9 +8,14 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py            print the host's transcript
     posix_tests.py --fork     print the host's transcript of the `fork` and `pthread_atfork` cases (the suite's `ctest pts fork`)
     posix_tests.py --list     print the cases (one per line)
+    posix_tests.py --pshared  print the host's transcript of the process-shared group (`pts.pshared.list`: the suite's `pthread_*attr_setpshared`, `sem_init`, ... directories; the
+                              shell test's `ctest pts pshared`)
+    posix_tests.py --pshared-write    write that transcript to `pts.pshared.expected` (once, with the sources fetched and the output read: it is what the shell test then requires)
+    posix_tests.py --pshared-c        print the host's transcript of `libc/tests/c/pshared.c` (`ctest pshared`)
     posix_tests.py --self-test
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,12 +23,43 @@ import tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SRC = os.path.join(ROOT, "third_party", "fetched", "posixtest", "src", "testcases", "open_posix_testsuite")
 LIST = os.path.join(ROOT, "libc", "tests", "c", "pts.list")
+PSHARED_LIST = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.list")
+PSHARED_SKIPPED = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.skipped")
+PSHARED_EXPECTED = os.path.join(ROOT, "libc", "tests", "c", "pts.pshared.expected")
 RUNNER = os.path.join(ROOT, "libc", "tests", "c", "pts.c")
 
 
 def cases():
     with open(LIST) as f:
         return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+
+def _lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+
+
+def group_cases(root, entries, skipped):
+    """The cases of a group of directories (OF5): `entries` is the lines of `pts.pshared.list` (a directory of `root`'s `conformance/interfaces`; `?DIR` is optional) and
+    `skipped` the lines of `pts.pshared.skipped` (the first word of each is a case). A case is `DIR/NAME` for each `NAME.c` in a directory, sorted, that is not skipped.
+    `init/build.rs`'s `pts_group` is the same rule. A required directory that is not there is an error."""
+    skip = {l.split()[0] for l in skipped}
+    out = []
+    for e in entries:
+        d = e.lstrip("?")
+        path = os.path.join(root, "conformance", "interfaces", d)
+        if not os.path.isdir(path):
+            if e.startswith("?"):
+                continue
+            raise SystemExit(f"pts.pshared.list names {d}, which the suite does not have")
+        out.extend(sorted(f"{d}/{n[:-2]}" for n in os.listdir(path) if n.endswith(".c") and f"{d}/{n[:-2]}" not in skip))
+    return out
+
+
+def pshared_cases():
+    return group_cases(SRC, _lines(PSHARED_LIST), _lines(PSHARED_SKIPPED))
 
 
 def fetched():
@@ -56,8 +92,8 @@ def write_sources(d, names):
     return files
 
 
-def host_transcript(forks=False):
-    names = cases()
+def host_transcript(forks=False, pshared=False):
+    names = cases() + (pshared_cases() if pshared else [])
     with tempfile.TemporaryDirectory() as d:
         files = write_sources(d, names)
         exe = os.path.join(d, "pts_host")
@@ -65,7 +101,8 @@ def host_transcript(forks=False):
         cc = subprocess.run(cmd, capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit("could not build the host oracle: " + cc.stderr[-600:])
-        run = subprocess.run([exe, "pts"] + (["fork"] if forks else []), capture_output=True, text=True, timeout=300, cwd=d)
+        group = ["fork"] if forks else ["pshared"] if pshared else []
+        run = subprocess.run([exe, "pts"] + group, capture_output=True, text=True, timeout=300, cwd=d)
         if run.returncode != 0:
             raise SystemExit(f"the host oracle exited {run.returncode}: {run.stdout[-300:]}")
         return run.stdout.splitlines()
@@ -117,21 +154,99 @@ def pts_expected(forks=False):
     return want
 
 
+def host_pshared_c_transcript():
+    """`libc/tests/c/pshared.c` built and run on the host: the transcript `ctest pshared` must print."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "pshared_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "pshared.c"), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host pshared program: " + cc.stderr[-600:])
+        run = subprocess.run([exe], capture_output=True, text=True, timeout=300, cwd=d)
+        if run.returncode != 0:
+            raise SystemExit(f"the host pshared program exited {run.returncode}: {run.stdout[-600:]}")
+        return run.stdout.splitlines()
+
+
+def pshared_c_expected():
+    """What `ctest pshared` must print: on a Linux host (CI) the program is built and run there and must agree with the committed `pshared.expected` (so the file cannot go
+    stale); on another host (Apple's has no barriers, robust mutexes or unnamed process-shared semaphores) the committed file is the transcript."""
+    want = committed("pshared.expected")
+    if linux():
+        live = host_pshared_c_transcript()
+        if live != want:
+            raise SystemExit("pshared.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want) + "\n(regenerate it from the host's output)")
+    return want
+
+
+def pshared_expected():
+    """The transcript `ctest pts pshared` must print, or None while there is none: it is the host's, written once by `--pshared-write` against the fetched suite (the cases are
+    `pts.pshared.list`'s directories, minus `pts.pshared.skipped`). On a Linux host it is built live and must equal the committed `pts.pshared.expected`."""
+    if not os.path.exists(PSHARED_EXPECTED):
+        return None
+    want = committed("pts.pshared.expected")
+    if linux():
+        live = host_transcript(pshared=True)
+        if live != want:
+            raise SystemExit("pts.pshared.expected is not what the host prints:\n" + "\n".join(l for l in live if l not in want))
+    return want
+
+
+def group_self_test():
+    """The rule that turns a directory list into cases, on a tree made here (no fetched sources needed): the files of each directory, sorted, minus the skipped; an optional
+    directory that is absent is no case and a required one is an error."""
+    with tempfile.TemporaryDirectory() as d:
+        base = os.path.join(d, "conformance", "interfaces")
+        for dirname, files in (("a_dir", ["2-1.c", "1-1.c", "1-2.sh", "1-10.c"]), ("b_dir", ["1-1.c"]), ("empty", [])):
+            os.makedirs(os.path.join(base, dirname))
+            for f in files:
+                open(os.path.join(base, dirname, f), "w").close()
+        got = group_cases(d, ["a_dir", "?absent", "b_dir"], ["a_dir/1-1  the reason", "other/1-1  another"])
+        assert got == ["a_dir/1-10", "a_dir/2-1", "b_dir/1-1"], got
+        assert group_cases(d, ["empty", "?absent"], []) == []
+        try:
+            group_cases(d, ["absent"], [])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("a required directory that is missing was not refused")
+    entries = _lines(PSHARED_LIST)
+    assert entries and len(set(entries)) == len(entries), "the group's list is empty or names a directory twice"
+    for e in entries:
+        assert re.fullmatch(r"\??[a-z_0-9]+", e), e
+    for l in _lines(PSHARED_SKIPPED):
+        assert len(l.split(None, 1)) == 2, f"a skipped case without its reason: {l}"
+        assert l.split()[0].split("/")[0] in {e.lstrip("?") for e in entries}, f"a skipped case of a directory that is not listed: {l}"
+    assert pshared_c_expected_shape(), "pshared.expected is not a transcript"
+
+
+def pshared_c_expected_shape():
+    want = committed("pshared.expected")
+    return want and want[-1] == "pshared: 0 failures" and all(l.startswith("ok: ") for l in want[:-1])
+
+
 def self_test():
+    group_self_test()
     assert cases(), "no cases"
     assert len(set(cases())) == len(cases()), "a case twice"
     for n in cases():
         k, _, t = n.partition("/")
         assert k in ("mmap", "munmap", "fork", "pthread_atfork") and t, n
+    if linux():
+        pshared_c_expected()
     if not fetched():
         print("posix_tests: sources not fetched; list only")
         return
     for n in cases():
         assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
+    if os.path.exists(PSHARED_EXPECTED):
+        # (the group is validated, and so built and run, once its transcript is committed)
+        for n in pshared_cases():
+            assert os.path.isfile(os.path.join(SRC, "conformance", "interfaces", n + ".c")), n
     if linux():
         pts_expected()
         pts_expected(True)
         mmap_expected()
+        pshared_expected()
     t = host_transcript()
     assert t and t[-1].startswith("pts: "), t[-3:]
     bad = [l for l in t if ": exit " in l and not l.endswith((" 0", " 4"))]
@@ -145,6 +260,18 @@ if __name__ == "__main__":
         print("\n".join(cases()))
     elif "--self-test" in sys.argv:
         self_test()
+    elif "--pshared-c" in sys.argv:
+        print("\n".join(host_pshared_c_transcript()))
+    elif "--pshared" in sys.argv or "--pshared-write" in sys.argv:
+        if not fetched():
+            raise SystemExit("the Open POSIX Test Suite is not fetched (make fetch-third-party)")
+        lines = host_transcript(pshared=True)
+        if "--pshared-write" in sys.argv:
+            with open(PSHARED_EXPECTED, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            print(f"wrote pts.pshared.expected ({len(lines)} lines): read it, and list in pts.pshared.skipped what the OS cannot pass")
+        else:
+            print("\n".join(lines))
     else:
         if not fetched():
             raise SystemExit("the Open POSIX Test Suite is not fetched (make fetch-third-party)")

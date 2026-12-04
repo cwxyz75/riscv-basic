@@ -7,17 +7,36 @@ typedef unsigned long pthread_t;
 typedef struct { unsigned long stacksize; int detached; } pthread_attr_t;
 typedef struct { unsigned state, kind, count; unsigned long owner; } pthread_mutex_t;
 typedef struct { unsigned kind; } pthread_mutexattr_t;
-typedef struct { unsigned seq; } pthread_cond_t;
+/* seq, state (bit 0 process-shared, bit 1 a broadcast may requeue onto the mutex, the waiters counted from bit 8), the mutex's lock word */
+typedef struct { unsigned seq, state; unsigned long mutex; } pthread_cond_t;
 typedef int pthread_condattr_t;
+typedef struct { unsigned in_use, lock, arrived, count, gen, flags; unsigned long reserved; } pthread_barrier_t;
+typedef struct { unsigned pshared; } pthread_barrierattr_t;
+typedef struct { unsigned state, rwait, wwait, flags; } pthread_rwlock_t;
+typedef struct { unsigned pshared; } pthread_rwlockattr_t;
 typedef unsigned pthread_once_t;
 typedef unsigned pthread_key_t;
 #define PTHREAD_MUTEX_INITIALIZER {0, 0, 0, 0}
-#define PTHREAD_COND_INITIALIZER {0}
+#define PTHREAD_COND_INITIALIZER {0, 0, 0}
+#define PTHREAD_RWLOCK_INITIALIZER {0, 0, 0, 0}
 #define PTHREAD_ONCE_INIT 0
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1
 #define PTHREAD_MUTEX_ERRORCHECK 2
 #define PTHREAD_MUTEX_DEFAULT 0
+/* Process-shared objects (OF5): `pthread_mutexattr_setpshared` and the like put the object's futex on the VMO and offset of its word, so that processes that map the
+ * memory (MAP_SHARED, a file's mapping, what a fork child inherits) lock, wait and wake on one object. PTHREAD_PROCESS_PRIVATE is the default and the process's own futex. */
+#define PTHREAD_PROCESS_PRIVATE 0
+#define PTHREAD_PROCESS_SHARED 1
+/* A robust mutex (OF5) is a priority-inheritance futex: the thread that locks one whose owner died holding it gets EOWNERDEAD, holds it, and either calls
+ * pthread_mutex_consistent after repairing what it protects or unlocks it, which makes it unusable (ENOTRECOVERABLE). */
+#define PTHREAD_MUTEX_STALLED 0
+#define PTHREAD_MUTEX_ROBUST 1
+/* PTHREAD_PRIO_INHERIT is supported; PTHREAD_PRIO_PROTECT (a ceiling) is ENOTSUP from pthread_mutexattr_setprotocol. */
+#define PTHREAD_PRIO_NONE 0
+#define PTHREAD_PRIO_INHERIT 1
+#define PTHREAD_PRIO_PROTECT 2
+#define PTHREAD_BARRIER_SERIAL_THREAD (-1)
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
 int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*start)(void *), void *arg);
@@ -36,17 +55,52 @@ int pthread_attr_setdetachstate(pthread_attr_t *a, int state);
 int pthread_mutexattr_init(pthread_mutexattr_t *a);
 int pthread_mutexattr_destroy(pthread_mutexattr_t *a);
 int pthread_mutexattr_settype(pthread_mutexattr_t *a, int kind);
+int pthread_mutexattr_gettype(const pthread_mutexattr_t *a, int *kind);
+int pthread_mutexattr_setpshared(pthread_mutexattr_t *a, int pshared);
+int pthread_mutexattr_getpshared(const pthread_mutexattr_t *a, int *pshared);
+int pthread_mutexattr_setrobust(pthread_mutexattr_t *a, int robust);
+int pthread_mutexattr_getrobust(const pthread_mutexattr_t *a, int *robust);
+int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int protocol);
+int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *a, int *protocol);
 int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a);
 int pthread_mutex_destroy(pthread_mutex_t *m);
 int pthread_mutex_lock(pthread_mutex_t *m);
 int pthread_mutex_trylock(pthread_mutex_t *m);
 int pthread_mutex_unlock(pthread_mutex_t *m);
+int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abs);
+int pthread_mutex_consistent(pthread_mutex_t *m);
+int pthread_condattr_init(pthread_condattr_t *a);
+int pthread_condattr_destroy(pthread_condattr_t *a);
+int pthread_condattr_setpshared(pthread_condattr_t *a, int pshared);
+int pthread_condattr_getpshared(const pthread_condattr_t *a, int *pshared);
 int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a);
 int pthread_cond_destroy(pthread_cond_t *c);
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);
 int pthread_cond_signal(pthread_cond_t *c);
 int pthread_cond_broadcast(pthread_cond_t *c);
+/* A broadcast wakes one waiter and requeues the others onto the mutex (private and shared, a plain mutex of the same sharing; else it wakes them all). */
+int pthread_barrierattr_init(pthread_barrierattr_t *a);
+int pthread_barrierattr_destroy(pthread_barrierattr_t *a);
+int pthread_barrierattr_setpshared(pthread_barrierattr_t *a, int pshared);
+int pthread_barrierattr_getpshared(const pthread_barrierattr_t *a, int *pshared);
+int pthread_barrier_init(pthread_barrier_t *b, const pthread_barrierattr_t *a, unsigned count);
+int pthread_barrier_wait(pthread_barrier_t *b);
+int pthread_barrier_destroy(pthread_barrier_t *b);
+/* Readers are preferred (a reader gets in while no writer holds the lock), as glibc's default is. */
+int pthread_rwlockattr_init(pthread_rwlockattr_t *a);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t *a);
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *a, int pshared);
+int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *a, int *pshared);
+int pthread_rwlock_init(pthread_rwlock_t *l, const pthread_rwlockattr_t *a);
+int pthread_rwlock_destroy(pthread_rwlock_t *l);
+int pthread_rwlock_rdlock(pthread_rwlock_t *l);
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *l);
+int pthread_rwlock_timedrdlock(pthread_rwlock_t *l, const struct timespec *abs);
+int pthread_rwlock_wrlock(pthread_rwlock_t *l);
+int pthread_rwlock_trywrlock(pthread_rwlock_t *l);
+int pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *abs);
+int pthread_rwlock_unlock(pthread_rwlock_t *l);
 int pthread_once(pthread_once_t *once, void (*f)(void));
 #define PTHREAD_CANCEL_ENABLE 0
 #define PTHREAD_CANCEL_DISABLE 1

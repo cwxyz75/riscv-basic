@@ -27,17 +27,17 @@ munmap/1-2    the same
 munmap/10-1   a shell script
 munmap/2-1    maps /dev/zero (MAP_PRIVATE): a device server's file has no VMO, so ENODEV; MAP_ANONYMOUS is how memory is asked for here
 munmap/7-1    a shell script
-fork/1-1      needs sem_open (named semaphores: not supported)
+fork/1-1      was: needs sem_open. The C library has it since OF5 (named semaphores in a file under /tmp); this case has not been run against it (the sources were not at hand)
 fork/11-1     needs record locks held across a fork: every lock is granted and none is held (advisory, `fcntl`), so the child finds none
 fork/13-1     needs setitimer for ITIMER_VIRTUAL and ITIMER_PROF (only ITIMER_REAL)
-fork/14-1     needs sem_open
+fork/14-1     was: needs sem_open (see fork/1-1)
 fork/16-1     needs shm_open
 fork/17-1     needs sched_setscheduler (the C library has no scheduling policies)
 fork/17-2     the same
 fork/18-1     needs timer_create (POSIX timers are not in the C library)
 fork/19-1     needs mq_open (POSIX message queues are not in the C library)
 fork/2-1      needs SA_ONSTACK and SA_NOCLDWAIT (no alternate signal stacks; a child's waited-for exit is always kept); the inheritance of handlers is checked by `ctest fork snapshot`
-fork/21-1     needs sem_open
+fork/21-1     was: needs sem_open (see fork/1-1)
 fork/22-1     needs CPU-time clocks (clock_getcpuclockid, sysconf(_SC_CPUTIME)); a skipped call is UNTESTED there
 fork/7-1      needs message catalogs (catopen, gencat)
 fork/8-1      times: the child's CPU time must start from 0 and the parent's tms_cutime must count the waited child; `times` here has no children's time
@@ -46,5 +46,5 @@ pthread_atfork/1-2  forks from a second thread: a process with two threads canno
 pthread_atfork/2-2  the same
 pthread_atfork/4-1  the same
 pthread_atfork/3-2  the same (and prints how many iterations ran before an ENOMEM, which varies between runs)
-pthread_atfork/3-3  needs process-shared unnamed semaphores (sem_init with pshared), and forks from a thread
+pthread_atfork/3-3  was: needs process-shared unnamed semaphores (sem_init with pshared), which exist since OF5; it also forks from a thread (SCHED-SMP-SPEC 5.9: ENOSYS), which stays
 fork/6-1      prints how many entries the current directory has, which is each host's own

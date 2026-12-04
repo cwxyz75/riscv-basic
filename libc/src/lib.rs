@@ -30,6 +30,7 @@ mod math;
 mod misc;
 mod netdb;
 mod posix2;
+mod psync;
 mod random;
 mod search;
 mod setjmp;

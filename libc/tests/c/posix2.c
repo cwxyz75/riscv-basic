@@ -243,7 +243,11 @@ int posix2_test(void) {
         if (soon.tv_nsec >= 1000000000L) { soon.tv_sec++; soon.tv_nsec -= 1000000000L; }
         CHECK(sem_timedwait(&t_sem, &soon) == -1 && errno == ETIMEDOUT, "sem_timedwait times out");
         CHECK(sem_post(&t_sem) == 0 && sem_timedwait(&t_sem, &soon) == 0, "and succeeds after a post");
-        CHECK(sem_open("/x", 0) == SEM_FAILED && errno == ENOSYS, "named semaphores are not supported");
+        /* (OF5: a named semaphore is a page of a file under /tmp, mapped shared; `pshared.c` shares one with a child) */
+        sem_unlink("/posix2_named");
+        sem_t *ns = sem_open("/posix2_named", O_CREAT | O_EXCL, 0600, 1);
+        int nv = -1;
+        CHECK(ns != SEM_FAILED && sem_wait(ns) == 0 && sem_getvalue(ns, &nv) == 0 && nv == 0 && sem_close(ns) == 0 && sem_unlink("/posix2_named") == 0, "a named semaphore is made, waited, closed and removed");
         CHECK(mtx_trylock(&t_mtx) == thrd_success && mtx_trylock(&t_mtx) == thrd_busy && mtx_unlock(&t_mtx) == thrd_success, "mtx_trylock");
     }
     {

@@ -69,9 +69,14 @@ static int run_forked(const struct pts_case *c) {
 }
 
 /* The cases of `fork` and `pthread_atfork` run in the suite (a program the launcher starts has a job of one process, so it cannot fork: S4-SPEC 4.5b),
- * with `ctest pts fork`; the shell test runs the others with `ctest pts`. */
-static int is_fork_case(const char *name) {
-    return strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0;
+ * with `ctest pts fork`; the shell test runs the others with `ctest pts`, and the process-shared group (OF5: the `pthread_*` and `sem_*` directories named by
+ * `pts.pshared.list`) with `ctest pts pshared`. */
+enum { G_MAIN, G_FORK, G_PSHARED };
+
+static int group_of(const char *name) {
+    if (strncmp(name, "fork/", 5) == 0 || strncmp(name, "pthread_atfork/", 15) == 0) return G_FORK;
+    if (strncmp(name, "pthread_", 8) == 0 || strncmp(name, "sem_", 4) == 0) return G_PSHARED;
+    return G_MAIN;
 }
 
 int pts_test(int argc, char **argv) {
@@ -90,9 +95,10 @@ int pts_test(int argc, char **argv) {
         return 3;
     }
     int forks = argc > 2 && strcmp(argv[2], "fork") == 0;
+    int want = forks ? G_FORK : argc > 2 && strcmp(argv[2], "pshared") == 0 ? G_PSHARED : G_MAIN;
     int passed = 0, ran = 0;
     for (int i = 0; i < pts_ncases; i++) {
-        if (is_fork_case(pts_cases[i].name) != forks) continue;
+        if (group_of(pts_cases[i].name) != want) continue;
         ran++;
         if ((forks ? run_forked(&pts_cases[i]) : run_one(argv[0], pts_cases[i].name)) == 0) passed++;
     }
