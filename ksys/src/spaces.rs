@@ -5,8 +5,9 @@
 //! through `AsHold::get_mut(&mut self)`, so the borrow checker sees one holder per space). Nothing in `ksys` reaches a space through
 //! `AsCell::held_mut`.
 //!
-//! [`SpaceNeed::Every`] (every process's space, ascending) stays only for the copy-on-write sync (T335 slice E) and goes with it (slice F); the walks
-//! over a VMO's mappings (a SNAPSHOT's, a pager's supply and writeback) take one space at a time (`crate::walks`, slice C).
+//! [`SpaceNeed::Every`] (every process's space, ascending) is no longer taken by the copy-on-write sync, which its logger walks a space at a time (T335
+//! slice E, OD285), and goes in slice F; the walks over a VMO's mappings (a SNAPSHOT's, a pager's supply and writeback, a copy's sync) take one space
+//! at a time (`crate::walks`, slices C and E).
 
 use crate::ProcTable;
 use abi::rights::{kind, Need, ProcessRights, Rights};
@@ -28,7 +29,7 @@ pub enum SpaceNeed {
     One(u64),
     /// Two processes' (a source and a target), the lower id taken first; equal ids are one.
     Pair(u64, u64),
-    /// Every process's, ascending (the copy-on-write sync, until T335 slice E; and any call `call_spaces` does not name).
+    /// Every process's, ascending (any call `call_spaces` does not name; it goes in T335 slice F).
     Every,
 }
 

@@ -31,6 +31,7 @@ pub mod aspace;
 pub mod buddy;
 pub mod chaos;
 pub mod chunkvec;
+pub mod cowsync;
 pub mod cpuclock;
 pub mod devwin;
 pub mod donate;

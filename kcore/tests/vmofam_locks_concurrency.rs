@@ -39,9 +39,7 @@
 
 mod common;
 use common::FakeMem;
-use kcore::aspace::{
-    invalidate_copies, Access, AddressSpace, ChildMode, FaultError, VmoTotals, Vmos,
-};
+use kcore::aspace::{Access, AddressSpace, ChildMode, FaultError, VmoTotals, Vmos};
 use kcore::buddy::AuditError;
 use kcore::frame::{FrameDb, FrameSource, Pfn, Record};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, Resource};
@@ -399,9 +397,6 @@ impl MemAccess<SharedMem> for Acc {
     fn transit(&mut self, delta: i64) {
         self.transit += delta;
     }
-    fn copies(&mut self) -> Option<Sec<'_, SharedMem>> {
-        None // (family A's copy log is synced by its writer, under A)
-    }
     fn notices(&mut self) -> Option<Sec<'_, SharedMem>> {
         None // (no pager here)
     }
@@ -585,7 +580,7 @@ fn store(sys: &'static Sys, a_src: u64, m: usize, page: u64, v: u8) {
             .handle_fault_mapped_in(&mut acc, va, Access::Write)
             .unwrap();
         let f = acc.fam(a_src);
-        invalidate_copies([&mut *s0, &mut *s1].into_iter(), f.mm, f.vmos);
+        common::sync_every_copy([&mut *s0, &mut *s1].into_iter(), f.mm, f.vmos);
     }
     panic!("the store never resolved");
 }

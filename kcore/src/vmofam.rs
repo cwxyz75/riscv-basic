@@ -52,11 +52,8 @@ pub trait MemAccess<M: PhysMem> {
     /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
     /// ledger's audit counts them (J6): called with the frame database held, in the section that moved them.
     fn transit(&mut self, delta: i64);
-    /// The section of the next family whose copy log has entries (COW1: `invalidate_copies` empties it), `None` when no family has one. A
-    /// family is handed out once for each time its log filled (the kernel: the families owed a copy sync are a list under `VMOSTORE`).
-    fn copies(&mut self) -> Option<Sec<'_, M>>;
     /// The section of the next family that owes a pager a dirty notice (T317: `Vmos::take_notice`), `None` when no family does. A family is handed
-    /// out once for each time a notice became due (the kernel: a list under `VMOSTORE`, as the copy log's).
+    /// out once for each time a notice became due (the kernel: a list under `VMOSTORE`).
     fn notices(&mut self) -> Option<Sec<'_, M>>;
     /// The section of the next family a reclaim sweep may find a clean page of a pager's VMO in (T321: `Vmos::has_reclaim`), `None` when no family is
     /// due. The kernel keeps the families due on a list under `VMOSTORE` and hands each out in turn, so the sweep goes round them; a family still due
@@ -90,9 +87,6 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
     fn transit(&mut self, delta: i64) {
         (**self).transit(delta)
-    }
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        (**self).copies()
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         (**self).notices()
@@ -151,13 +145,6 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     }
     fn transit(&mut self, delta: i64) {
         self.transit = self.transit.saturating_add(delta);
-    }
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        if self.vmos.has_copies() {
-            Some(self.fam_keyed(0, 0))
-        } else {
-            None
-        }
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         if self.vmos.has_notices() {
@@ -554,24 +541,6 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
 
     fn transit(&mut self, delta: i64) {
         self.fams.transit = self.fams.transit.saturating_add(delta);
-    }
-
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        self.close();
-        let i = self
-            .fams
-            .fams
-            .iter()
-            .position(|f| f.as_ref().is_some_and(|f| f.has_copies()))?;
-        let room = self.dma_room(Some(i));
-        self.open = Some(i);
-        let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room);
-        Some(Sec {
-            mm: &mut *self.mm,
-            vmos: f,
-            jobs: &mut *self.jobs,
-        })
     }
 
     fn notices(&mut self) -> Option<Sec<'_, M>> {

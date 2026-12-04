@@ -315,7 +315,7 @@ fn write_is_all_or_nothing() {
     vmos.child_attach(&mut jobs, snap, base, 0, 8, ChildMode::Snapshot);
     vmos.write(&mut mm, &mut jobs, base, 0, &[8u8; 4096])
         .unwrap();
-    let _ = vmos.take_copy_log();
+    while vmos.take_copy_of(0).is_some() {}
     // the job at its limit: every page it may have is charged
     lim.pages = used(&jobs, j);
     jobs.set_limits(j, lim).unwrap();

@@ -983,21 +983,22 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             space.handle_fault_mapped_in(&mut mem, fault.address, access)
         };
         // (MM8) translations this fault took away from the space (a write that replaced a shared page): every hart drops its TLB **before** the
-        // thread runs on, and by this fault's own hart, not by whichever hart syncs the global copy log first, so that the duty is not lost to it. The
-        // memory locks are let go first, as `cow_sync` does it.
+        // thread runs on, by this fault's own hart. The memory locks are let go first, as `copy_sync` does it.
         if space.take_replaced() > 0 {
             // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
             crate::smp::flush_space(cell, &space.take_batch(), true);
         }
-        // The copy log (`COPY_PENDING`) is read while the lock is held: a sync takes every address space's lock, so none is running now, and
-        // one that follows finds what this fault logged. If it is set the big lock serialises with a sync that is already under way.
-        // (T317: and the notice a store to a clean page of a pager's VMO owes the pager)
-        (
-            r,
-            kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
-                || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire),
-        )
+        // (T317: the notice a store to a clean page of a pager's VMO owes the pager)
+        (r, kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire))
     };
+    // (T335 slice E, OD285) what this thread owes before it runs on is its own, read after `AS` is let go: its space's flush is done just above, and a
+    // copy this fault logged is synced by this thread alone, on the full return (the walk takes the big lock and can switch threads). No global flag,
+    // and nothing another hart does can add to it.
+    let log_pending = log_pending
+        || crate::percpu::this().owed.with(|o| {
+            o.take_own();
+            o.is_pending()
+        });
     let Ok(m) = r else {
         return false;
     };
@@ -1046,9 +1047,12 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
         // (the harts and ASIDs that ran this space, read now that its entries are gone, and the page that was replaced: OD158 (1), T312)
         crate::smp::flush_space(cell, &space.take_batch(), true);
     }
-    // (MM8, COW1) a first touch of a page of a VMO that has children logs a copy that every address space must drop before this thread sleeps or
-    // returns: the full path syncs it (`cow_sync`), and nothing is queued yet, so it does the call again
-    if kcore::aspace::COPY_PENDING.load(Ordering::Acquire) {
+    // (MM8, COW1, T335 slice E) a first touch of a page of a VMO that has children logs a copy, under this thread's id, that it must sync before it
+    // sleeps or returns: the full path syncs it (`cow_sync`), and nothing is queued yet, so it does the call again. Its own record, no global flag.
+    if crate::percpu::this().owed.with(|o| {
+        o.take_own();
+        o.is_pending()
+    }) {
         return QuietEnter::Fallback;
     }
     // (the enqueue under the held `AS`, the memory locks let go: `FUTEX` is before them)
@@ -1126,7 +1130,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     if cell.is_null()
         || SUSPEND_STATES.load(Ordering::Acquire) != 0
         || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
-        || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || me.owed.with(|o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
         return false;
@@ -1155,7 +1159,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         },
     );
     if !activate_current_quiet(seen)
-        || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
+        || crate::percpu::this().owed.with(|o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {

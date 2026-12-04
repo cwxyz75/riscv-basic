@@ -35,6 +35,9 @@ pub enum WalkEnd {
     Writeback,
     /// A `pager_supply`'s: the supply itself (`pager::pager_supply_finish`) ends it.
     Supply,
+    /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it; nothing to take
+    /// down (the entry left the log as the walk began, and no fence is up: a fault meanwhile sees the new page).
+    Copy,
 }
 
 /// A walk over the mappings of a VMO's pages that a call carries out a space at a time (the module's comment). `Copy` and allocation-free: the kernel
@@ -68,14 +71,28 @@ impl VmoWalk {
         self.walk = MapperWalk::own(vmos, vmo, first, pages);
     }
 
+    /// Begin, in place, the walk of the next copy-log entry thread `tid` logged in this family (`Vmos::copy_sync_begin`: the entry is taken and the
+    /// bound read in this hold of the family's lock). `false`: the thread has nothing left to sync here. A frame of its own (KT13).
+    #[inline(never)]
+    pub fn begin_copy(&mut self, vmos: &mut kcore::aspace::Vmos, tid: u64) -> bool {
+        match vmos.copy_sync_begin(tid) {
+            Some(w) => {
+                self.end = WalkEnd::Copy;
+                self.walk = w;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The walked VMO (its family's lock is the one each step takes).
     pub fn vmo(&self) -> u64 {
         self.walk.vmo()
     }
 
-    /// Does a visit take the write permission away (a SNAPSHOT, a writeback), or the translations (a supply)?
+    /// Does a visit take the write permission away (a SNAPSHOT, a writeback), or the translations (a supply, a copy's sync)?
     fn protects(&self) -> bool {
-        !matches!(self.end, WalkEnd::Supply)
+        !matches!(self.end, WalkEnd::Supply | WalkEnd::Copy)
     }
 }
 
@@ -124,7 +141,7 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) {
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
         WalkEnd::Writeback => f.vmos.protect_end(w.vmo()),
-        WalkEnd::Supply => {}
+        WalkEnd::Supply | WalkEnd::Copy => {}
     }
 }
 
@@ -202,4 +219,46 @@ pub fn walk_visit_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk
 /// `walk_end` in a call's context (a section that holds no `AS`).
 pub fn walk_end_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk) {
     walk_end(&mut *c.mem, w);
+}
+
+/// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
+/// entry thread `tid` logged there and begin its walk in `w`. `false`: the thread has no entry left in that family. The kernel then visits each owner as
+/// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, and takes the next entry, until this answers `false`; the thread
+/// runs on only after that, for every family it logged into (`kcore::cowsync::Owed`).
+pub fn copy_next<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    fam: u64,
+    tid: u64,
+    w: &mut VmoWalk,
+) -> bool {
+    let f = mem.fam(fam);
+    w.begin_copy(f.vmos, tid)
+}
+
+/// `copy_next` in a call's context (a section that holds no `AS`).
+pub fn copy_next_in<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    (fam, tid): (u64, u64),
+    w: &mut VmoWalk,
+) -> bool {
+    copy_next(&mut *c.mem, fam, tid, w)
+}
+
+/// Thread `tid`'s whole copy sync of the family of `fam` in one section that holds every space it may visit (the host tests' one-go form of what the
+/// kernel runs a space at a time at the thread's tail). Returns how many translations went.
+pub fn copy_sync_all<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (fam, tid): (u64, u64),
+) -> u64 {
+    let mut w = VmoWalk::EMPTY;
+    let mut cleared = 0u64;
+    while copy_next(mem, fam, tid, &mut w) {
+        while let Some(v) = walk_next(mem, &mut w) {
+            cleared =
+                cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
+        }
+    }
+    cleared
 }
