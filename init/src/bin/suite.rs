@@ -7471,7 +7471,28 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     // the rest of the way down to CRITICAL, from the unmarked job (the suite's own VMOs: nothing ends them but this test)
     let mut held = HeldVmos::default();
     memd_climb(jb, &mut held.0, 2, crit)?;
+    // The machine's own idle work gives memory back while the level is bad (the clean pages of pagers' VMOs, T321; free kernel-stack slots, T303), and
+    // how much there is to give back depends on what the tests before this one left (a bigger boot image, a heavier fork case): the level can leave
+    // CRITICAL under the test's hands (the counts boot's CI run: `memd` came up at LOW). Let that work run out, taking what it frees, until the level
+    // has held for a while: only then is "nothing marked" a test of `memd`'s policy and not of the machine's timing.
+    let mut steady = 0;
+    for _ in 0..80 {
+        rt::io::nap(25);
+        if sys::debug_stat(280) == 2 {
+            steady += 1;
+            if steady >= 4 {
+                break;
+            }
+        } else {
+            steady = 0;
+            memd_climb(jb, &mut held.0, 2, crit)?;
+        }
+    }
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
+    ensure!(
+        steady >= 4,
+        "the level held at CRITICAL once the machine's own reclaim had run out"
+    );
     // NT's default: a commit that does not fit is refused
     ensure_eq!(
         st(sys::vmo_create_in(sys::debug_stat(285) + 64, jb)),
